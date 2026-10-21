@@ -1,0 +1,54 @@
+/* Hidden theme images keep real SSR sources; native lazy loading fetches the visible layer. */
+.jambo-finance-bronze-scene[data-theme="dark"] { display: none; }
+:root[data-theme="dark"] .jambo-finance-bronze-scene[data-theme="light"] { display: none; }
+:root[data-theme="dark"] .jambo-finance-bronze-scene[data-theme="dark"] { display: block; }
+
+.jambo-finance-bronze-scene {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.jambo-finance-bronze-object {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 2;
+  mask-image: linear-gradient(#000 88%, transparent 96%);
+}
+
+.jambo-finance-bronze-image {
+  position: absolute;
+  left: -.075321466%;
+  top: -.549863968%;
+  width: 102.060095412%;
+  height: auto;
+  max-width: none;
+  object-fit: contain;
+}
+
+.jambo-finance-bronze-lettering {
+  position: absolute;
+  left: 12.8389154705%;
+  top: 39.3939393939%;
+  width: 76.9537480064%;
+  height: 17.5438596491%;
+  overflow: visible;
+  fill: #fff8eb;
+  stroke: none;
+  font-family: var(--font-jambo-finance-paint), Arial, sans-serif;
+  font-weight: 400;
+  font-synthesis: none;
+  font-kerning: normal;
+}
+
+.jambo-finance-bronze-lettering [hidden] { display: none; }
+
+.jambo-finance-bronze-scene[data-theme="dark"] .jambo-finance-bronze-image {
+  left: 0;
+  top: 0;
+  width: 100%;
+  filter: brightness(.75);
+  clip-path: inset(2.8708133971% 0 0);
+}

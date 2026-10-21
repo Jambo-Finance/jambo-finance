@@ -1,0 +1,25 @@
+Jambo Finance landing continuation — photographed leaf-shadow asset
+
+Photographer: Pawel Czerwinski.
+Original: Shadows of leaves on a textured wall.
+Source: https://unsplash.com/photos/shadows-of-leaves-on-a-textured-wall-idTSGtTsTy4
+License: Unsplash License, https://unsplash.com/license
+License observation and download provenance: docs/design/research/photographic-board-sources.json and photographic-board-downloads.json (local reference pack).
+
+Retained master: docs/design/assets/photographic-board/leaf-light.jpg, 5757 x 3838 JPEG, 3,889,595 bytes, SHA-256 5b8ac2330e98f376da5de5b9da2b31e22ed4d76cabc7a1c9540a98ae0e53565d.
+Consumed source: exact existing 900 x 600 JPEG embedded as --js-leaf-photo in the approved live Welcome, carried through runtime exports/interface-system/hero/carved-architecture.html.
+Runtime source SHA-256: ccb6c538468ddd6da0150835e417487919161be2a92b50b7271e6ca3a8a7f5c0.
+Application asset: /images/jambo-finance-landing-leaf-shadow.jpg, 47,552 bytes, SHA-256 070c70798a6bfecbcfc3672931c66e3fbd52a36f0c8249c5c05c2a76b189cc2a.
+This is a previously resized/lossy JPEG derivative copied without further transformation, not a pixel-identical encoding of the full master or AI-created leaf scenery.
+Use: restrained photographed backdrop for Protection, People and the closing action. CSS scrims/theme colors retain stable text contrast; the wall photograph remains stationary.
+
+The retained Unsplash license observation permits downloading, modifying and commercial use. Depicted property/artwork releases and the entire application's public-release rights/policies have not been independently certified by this copy operation. The original master and source evidence remain in the excluded local reference pack; no source-photo rights are inferred from the separate generated safari remasters.
+
+October15 reviewed delivery derivatives
+  The exact consumed900x600JPEG above remains the fallback/provenance baseline.
+  Additional900x600AVIF50/effort9/4:4:4 and WebP82/effort6 files retain its crop.
+  Names: jambo-finance-landing-leaf-shadow-900.avif (19572B) and .webp (27344B).
+  Agent-reviewed lossy conversions; fine texture differs, no pixel-equality claim.
+  The full master and original JPEG remain. Encoding ran only in independent
+  temporary tooling workspace; no Sharp app dependency/build step is introduced.
+  Hashes/settings/comparison: docs/output/homepage-standardization/image-preparation-review.json.

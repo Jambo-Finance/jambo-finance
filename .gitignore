@@ -1,0 +1,37 @@
+# Owner-selected local documentation/generated design material (D-048/D-050)
+/docs/
+# Legacy root placement guard; publishing copies now belong in docs/design/sites/
+/sites/
+
+# Generated documentation and temporary render files (including legacy paths)
+/docs/output/
+/output/
+/tmp/
+/docs/published/
+
+# Local tools and OS metadata
+/.local/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Application build/dependency output when implementation begins
+node_modules/
+.next/
+.next-comparisons/
+coverage/
+playwright-report/
+test-results/
+*.tsbuildinfo
+
+# Environment values stay local; sanitized templates remain versioned
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Private keys and certificate bundles stay local
+*.pem
+*.key
+*.p12
+*.pfx

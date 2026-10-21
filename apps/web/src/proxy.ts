@@ -1,0 +1,27 @@
+import createMiddleware from 'next-intl/middleware';
+import { NextRequest } from 'next/server';
+import { routing } from './localization/routing';
+
+const handleLocaleRouting = createMiddleware(routing);
+
+export default function proxy(request: NextRequest) {
+  // Preserve next-intl's URL/cookie handling without automatic browser-language selection.
+  const headers = new Headers(request.headers);
+  headers.set('accept-language', routing.defaultLocale);
+
+  const response = handleLocaleRouting(new NextRequest(request, { headers }));
+
+  // A shared cache must not reuse a visitor's language redirect or preference cookie.
+  if (
+    (response.status >= 300 && response.status < 400) ||
+    response.headers.has('set-cookie')
+  ) {
+    response.headers.set('Cache-Control', 'private, no-store');
+  }
+
+  return response;
+}
+
+export const config = {
+  matcher: '/((?!api|healthz/?$|_next|_vercel|.*\\..*).*)',
+};

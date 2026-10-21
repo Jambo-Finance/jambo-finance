@@ -1,0 +1,15 @@
+{
+  "name": "jambo-finance",
+  "private": true,
+  "packageManager": "pnpm@12.14.0",
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "24.21.0",
+      "onFail": "download"
+    }
+  },
+  "scripts": {
+    "local-db": "node .local/database.mjs"
+  }
+}

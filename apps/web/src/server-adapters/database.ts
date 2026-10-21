@@ -1,0 +1,44 @@
+import 'server-only';
+
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool } from 'pg';
+
+function createDatabase() {
+  const connectionString = process.env.DATABASE_URL;
+
+  if (!connectionString?.trim()) {
+    throw new Error('DATABASE_URL is required for database access.');
+  }
+
+  const pool = new Pool({
+    connectionString,
+    max: 10,
+    connectionTimeoutMillis: 5_000,
+  });
+
+  pool.on('error', (error: NodeJS.ErrnoException) => {
+    console.error('PostgreSQL idle connection error:', error.code ?? 'UNKNOWN');
+  });
+
+  return drizzle({ client: pool });
+}
+
+type Database = ReturnType<typeof createDatabase>;
+
+const databaseGlobal = globalThis as typeof globalThis & {
+  jamboFinanceDatabase?: Database;
+};
+
+let database: Database | undefined;
+
+export function getDatabase(): Database {
+  if (process.env.NODE_ENV === 'development') {
+    databaseGlobal.jamboFinanceDatabase ??= createDatabase();
+
+    return databaseGlobal.jamboFinanceDatabase;
+  }
+
+  database ??= createDatabase();
+
+  return database;
+}

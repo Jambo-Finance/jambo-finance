@@ -1,0 +1,366 @@
+Jambo Finance hero asset provenance
+
+October 20 separate-layer contact refinement — current day delivery
+  Owner selection: preserve the independently responsive landscape and foreground;
+  refine the transparent foreground contact rather than substitute a fixed fused
+  scene. The day foreground derives from the surviving1254x627 field-tone WebP
+  (SHA-2566de3c2241854cfc9d99781116949b63a4bd25b936b1a1b6789e43d5835c0306b).
+  The earlier1774x887 field-tone master described below is currently unavailable;
+  no historical replacement master was substituted.
+  A reference-guided AI grass retouch contributes RGB only through a bounded,
+  feathered lower-ground mask. The1254x627 PNG master retains exact original
+  alpha, stone/plaque/posts/small-stone pixels and pixels outside that mask.
+  Delivery URLs: /images/jambo-finance-bronze-marker-day-contact-{width}.{avif,webp}
+  Widths512/628/800/960/1254. These resized/lossy exports pass SSIM>=0.98 against
+  the refined resized reference on both theme backgrounds and retain its exact
+  decoded alpha. Exact protected RGB applies to the master, not lossy delivery.
+  No landscape, geometry, contrast overlay, greeting or theme-startup change.
+  Night retains the existing delivery: its retouch had negligible visual benefit
+  and increased bytes. No full-scene fusion or faster-Lighthouse claim is made.
+  Source, masks, codec settings, hashes and review limits:
+  local docs/output/hero-contact-integration/foreground/{receipt,encoding-receipt,review}.json.
+  This retouch does not expand rights in the original landscape reference.
+
+October 18 A/Sage replacement — superseded day delivery selection
+  The following dated entries preserve source/rights history. They do not make
+  every historical derivative an active application file.
+  The active day bronze uses the selected field-tone master1774x887:
+  SHA-2564e79e1b7653a00b82a851c7b6491b5e7a9d9bbade07ef3563fb29c7b4f23ff13.
+  Delivery URLs: /images/jambo-finance-bronze-marker-day-field-tone-{width}.{avif,webp}
+  Widths512/628/800/960/1254. The628AVIF is the exact selected review copy;
+  other resized/lossy copies derive from the preserved master. Night delivery
+  retains the selected historical night cell. Both use A's shared2:1 wrapper
+  and sign-face registration, rather than the old100%/75% composition rules.
+  Detailed source/encoding/hash evidence: local docs/output/landing-design-review/hero-promotion.json.
+  Sage scene/warm-home photo rights and deliveries have their own accompanying
+  notices in this directory and local production-assets.json. Outfit/OFL is the
+  UI/CTA font; Finger Paint400 remains the greeting. Earlier font/scene entries
+  below are dated history. The original landscape rights limit remains open.
+
+Application assets
+  /images/jambo-finance-hero-day.webp
+    Dimensions: 1672 x 941 pixels
+    Bytes: 391100
+    SHA-256: 16a7a0d2c258e34ba14ff5bc5d5d354ccb27c7f7f1ac7fa8aa9c7f4072971f6a
+  /images/jambo-finance-hero-night.webp
+    Dimensions: 1672 x 941 pixels
+    Bytes: 278370
+    SHA-256: 7b448d55578d4029495a6a835352acab3d9fba2fc5ef471a6a31ba525d975d55
+
+Source and extraction
+  OpenDesign project: jambo-finance-unified-prototype-v1
+  Live source: exports/interface-system/hero/carved-architecture.html
+  Source SHA-256: 54f87abc59583fb9e5aaa5fbfa853ea210f9fdcb5d8c93cc5d17beacedbb8668
+  Source provenance: exports/interface-system/hero/PROVENANCE.md
+  Staged on: 2026-10-05
+  These files are exact decoded copies of the embedded day and night runtime
+  WebP payloads. No resizing, recoloring, recompression or other transformation
+  was performed during application staging. They contain photographs only;
+  they are not captures of the complete Carved architecture scene.
+
+Owner-selected masters
+  The owner selected the revised lilac daytime remaster and nighttime remaster
+  on 2026-10-01. Both masters are 1672 x 941 pixels.
+  Day: remaster-day-v2-lilac.png
+    SHA-256: 03905101f892fdbd2e56e92e7e302972064cbb13d3acd819fd2061e9470b9411
+  Night: remaster-night.png
+    SHA-256: 63248e48768d55b1357f37a59133da5c91115997a9b4a380bb317879eabc9205
+  Selection record: docs/design/assets/hero-remaster-review-v1/review-manifest.json
+  The remasters were made with the built-in image-generation reference-edit
+  workflow. Fine branches, grass and stars may be reinterpreted. These are
+  selected creative remasters, not pixel-identical scenery, recovered detail
+  or higher-resolution 4K sources.
+
+Rights and publication status
+  The earlier generated day/night pair derives from the owner-supplied
+  owner-baobab-evening.jpeg reference. The day image was an edit and landscape
+  expansion of that reference; the night image was a lighting edit of the day
+  image. The retained generation manifest records the reference as authorized
+  for the study, with its original license not established.
+  Reference record: docs/design/assets/day-night-generated-review-v1/manifest.json
+  This provenance record does not grant a license in the original reference
+  or establish public-release clearance. Owner selection and authorized local
+  application staging do not settle that source-photo rights question.
+  Publication approval and source-photo rights clearance remain separate.
+  The source runtime's Poly Haven CC0 material and Manrope OFL font notices
+  do not license these photographs. No CC0 or stock-photo license is claimed
+  for this pair.
+
+October 5 responsive compression selection
+  The owner directly selected responsive sizes/srcsets and advanced compression
+  retaining visual quality for the autoplay/mobile-performance increment.
+  The original staged WebPs and selected PNG masters above remain unchanged.
+  Derivatives are generated from the PNG masters, not recompressed WebPs.
+  AVIF and WebP derivatives use Lanczos3 proportional resizing at widths
+  960, 1280 and 1672 pixels, with no enlargement or artwork substitution.
+  Phones up to 450 CSS pixels use the original centered visible region:
+  left 375, top 0, width 922, height 941 pixels, with proportional delivery
+  widths 512, 800 and 922. The maximum source is unchanged; integer resized
+  dimensions shift framing by at most 0.194 CSS pixels in the measured states.
+  This removes only pixels outside the existing phone framing. Wider layouts
+  retain the full landscape composition. Superseded 768-width files were
+  hash-checked and removed after current srcset/preload and browser verification.
+  These are deliberately lossy delivery encodings, not pixel-identical copies.
+  AVIF uses quality 50/effort 9/4:4:4; WebP uses quality 84/effort 6.
+  Current AVIF/WebP encoding settings, dimensions, bytes and SHA-256 hashes are
+  recorded in docs/output/jambo-finance-responsive-hero-image-review.json.
+  Application builds use the consumed public/images derivatives directly;
+  excluded documentation/PNG masters are not runtime/build dependencies.
+  This selection preserves the separate original-reference rights/release gate.
+  Refreshed live full-landing source SHA-256 on this pass:
+  dcf7d209b4147fe09646430e8875f2c5bf792105ba2d4e642da3367463e8c9ed.
+  Earlier extraction identity above is historical; original payloads are retained.
+
+October 7 selected Bronze marker / Painted application staging
+
+The owner selected the original Finger Paint lettering and authorized Agent-mode
+application promotion of the current Bronze marker / Painted review on 2026-10-07.
+The working live Prototype Canvas remains unchanged. This foreground supersedes
+the active prepared Carved scene in the selected application implementation;
+historical masters, prior review evidence and renderer-source history remain local.
+
+Foreground application assets
+  /images/jambo-finance-bronze-marker-day-1254.webp
+    Dimensions: 1254 x 627 pixels
+    Bytes: 288856
+    SHA-256: 97de1f6a24d4ec193b0d20ad7875904568ec8b277edd72cd4036c880dcf6fe9e
+  /images/jambo-finance-bronze-marker-day-628.webp
+    Dimensions: 628 x 314 pixels
+    Bytes: 85022
+    SHA-256: b770bd5b3f12e6dc5446355f57f7a429633a3d998dc721dd7f3fbd12b02a4883
+  /images/jambo-finance-bronze-marker-night-1254.webp
+    Dimensions: 1254 x 627 pixels
+    Bytes: 241590
+    SHA-256: 9b6115423c7b13bb025ad99238ececea3b4b737da27b5dbe3fad27d57a40a4ba
+  /images/jambo-finance-bronze-marker-night-628.webp
+    Dimensions: 628 x 314 pixels
+    Bytes: 75192
+    SHA-256: eea7421279c3c225cfd325e9739fac2a6656abc0299cfcb69f20759dc80e351a
+
+Selected artwork provenance
+  Master: artwork/bronze-marker-original-grass-review-master.png
+  Master dimensions: 1254 x 1254 pixels (paired DAY/NIGHT)
+  Master bytes: 2325388
+  Master SHA-256: 8095a666d9618a0359471a92b36368fce5e71268ffe3c7850060a85db9d02093
+  Local source archive: docs/design/previews/banner-rock-greeting-studies/
+  Receipt: bronze-material-refinement-receipt.json -> originalGrassStoneRevision
+  Built-in image-generation output: exec-3a61eb4e-c1d9-403c-bee5-102f763c6215.png
+  Tool mode: built-in image_gen, transparent background, 2026-10-07.
+  The selected first new-grass candidate supplies the DAY upper and NIGHT lower
+  source cells. Master/sign geometry, exact prompts, input/output hashes and
+  original/current/proposed grass crops are retained in the local receipt.
+  Subsequent two stone corrections were rejected and remain tool-source history.
+
+Delivery treatment and visual limits
+  These WebP files are exact byte copies of the selected review derivatives.
+  Each theme has a 1254 x 627 source-cell delivery and a 628 x 314 phone delivery.
+  WebP quality 94 / alphaQuality 100 / effort 6 / smartSubsample true.
+  Phone resizing uses Lanczos3. RGB delivery is deliberately lossy, not pixel-identical.
+  Decoded alpha matches the source-cell baseline, or the resized PNG baseline
+  for phone files; this does not imply pixel equality to the unresized master.
+  Fine material/grass detail softens under lossy encoding and phone resizing.
+  A native top clip removes the lower-cell DAY spill; the master is unchanged.
+  NIGHT image-only brightness remains 0.75; this is not baked illumination.
+  The broad rock form remains selected despite unresolved raised/cellular texture.
+  Fine wiry stems and a local earth belt remain; accepted source selection does
+  not establish physical relighting, exact photographic contact or new detail.
+  No full-photo bake, public release, copyright clearance or 99+ score is claimed.
+  Existing hero photograph source/reference rights and publication limits above
+  remain applicable; generated foreground provenance does not settle those rights.
+
+October 7 glyph-preserving English/Swahili font delivery
+
+  Application: src/fonts/jambo-finance-sans-en-sw-variable.woff2
+  Bytes: 16776
+  SHA-256: 3642f631fffa50d79e4f7afe6e767724d92fcee31c3810a41de7620db3190f58
+  Internal family: JamboFinanceSans; style normal; variable weight 200-800.
+  Source: full Manrope WOFF2, 53892 bytes.
+  Source SHA-256: 30b83738add8c9edd9e3450b98036a9a8fb5668d0cbd4eb0ce5fe6761197f21f
+  Application licence: /licenses/jambo-finance-manrope-font-license.txt
+  Original copyright and OFL notice are retained unchanged.
+
+  Application: src/fonts/jambo-finance-paint-en-sw-regular.woff2
+  Bytes: 16468
+  SHA-256: 77e7d1a5dd790aab08f14e5e1dfe5a0a6f34500fbfdd68652e00e706cc022e9f
+  Internal family: JamboFinancePaint; style normal; weight 400.
+  Source: full Finger Paint WOFF2, 51036 bytes.
+  Source SHA-256: cdb17b2fe96586eb721894e7e6c07cc2efa8dde74e110954e042e9f5bab2d8b9
+  Owner-selected usage: rotating bronze greeting and primary Get Started CTA
+  with larger letter spacing; original glyph outlines remain unchanged.
+  The delivery derivative is internally renamed to respect the Reserved Font Name.
+  No outline edits, synthetic bolding or decorative glyph changes are applied.
+  Original delivery source: https://fonts.gstatic.com/s/fingerpaint/v21/0QInMXVJ-o-oRn_7dron8YW-9JzT0gBOsg.woff2
+  CSS source: https://fonts.googleapis.com/css2?family=Finger+Paint:wght@400&display=swap
+  Copyright (c) 2011 by Ralph du Carrois, Reserved Font Name Finger Paint.
+  SIL Open Font License 1.1 (OFL-1.1).
+  Application licence: /licenses/jambo-finance-finger-paint-font-license.txt
+  Licence SHA-256: d336c098ea798bf14de111cd90dff7d6bc340852405246511345d0f8564fe76e
+  Licence source: https://raw.githubusercontent.com/google/fonts/main/ofl/fingerpaint/OFL.txt
+  Historical original selection: local painted-font-comparison-receipt.json.
+
+  Sans retains printable ASCII and the current English/Swahili catalog and
+  greeting characters: 99 requested codepoints, all covered. Its 16776-byte
+  delivery is unchanged from the previously verified subset.
+  Paint retains the 36 characters used by the twelve greetings and English/
+  Swahili Get Started labels, plus 10 Latin auto-hint reference characters:
+  CELOQSZqvx. This is a 46-codepoint, 47-glyph delivery; reference characters
+  preserve observed raster behavior and do not add any painted product copy.
+  All greeting and Get Started/Anza characters, including U+2019, are covered.
+  Unused glyphs are removed; retained outlines, horizontal metrics and Unicode
+  mappings match the originals. All nine sampled Manrope weights preserve
+  outlines/metrics; the full 200-800 variable axis and relevant features remain.
+  Current Paint passed 98 exact alpha, bounds and advance comparisons: fourteen
+  painted strings at 13/16/20/22/26/40/100px in Pillow12.3.0/FreeType2.14.3 BASIC.
+  The unchanged Sans inherits its 3708 exact raster comparisons. The earlier
+  4120-check broad-font proof and 31352-byte Paint remain in the source-history
+  archive; that historical Paint proof is not claimed for unrelated body copy
+  in the narrower delivery. Combined delivery is 33244 bytes, down from 48128.
+  A 13032-byte usage-only trial was rejected after 97 of 98 raster checks failed
+  despite equal outlines/advances; it was not served or audited. Retaining the
+  Latin reference-glyph closure restored exact parity in the tested engine.
+  Reference: https://raw.githubusercontent.com/freetype/freetype/master/src/autofit/afblue.dat
+  Units per em and vertical metrics remain unchanged. Recalculated head/hhea
+  glyph-extrema fields were identical between the rejected and accepted trials.
+  BASIC raster proof does not establish browser HarfBuzz/GPOS parity or universal
+  operating-system raster equality; production browser confirmation is separate.
+  Proof: local docs/output/bronze-hero-implementation/jambo-finance-font-delivery-subsets.json.
+  Full original binaries and notices remain byte-exact in the local source
+  archive bronze-alignment-before.zip under font-delivery-full-sources/.
+  Regeneration reads that archive after unused application masters are removed.
+  Regeneration collects body-catalog characters for Sans and only greeting/CTA
+  usage for Paint. New painted characters require Paint regeneration before
+  release even when Sans already covers them. A future painted arrow retains
+  the original font's missing U+2192 fallback behavior.
+  Both fonts are application-owned and locally bundled; application builds
+  depend only on the selected delivery files and retained licence notices.
+
+October 7 reviewed AVIF foreground delivery
+
+The owner authorized visually reviewed lossy delivery; root and material agents
+reviewed equivalent PNG decodes of AVIF90 and selected WebP94, across day/night
+and full/phone source sizes, on identical static edge-colour plates.
+AVIF90 remains selected for full-resolution delivery; the later root-reviewed
+AVIF84 phone selection below reduces only the two 628px files. WebPs remain fallbacks.
+This is an encoding choice from the same selected source, not an art remaster.
+
+  /images/jambo-finance-bronze-marker-day-1254.avif
+    Dimensions: 1254 x 627 pixels
+    Bytes: 232760
+    SHA-256: a3b3be634eaaea8d8293f1396675ba92a0a528a27078f3655869d585863b368b
+    Saving versus selected WebP: 56096 bytes (19.4%)
+  /images/jambo-finance-bronze-marker-day-628.avif
+    Dimensions: 628 x 314 pixels
+    Bytes: 62501
+    SHA-256: e08b7e0eb6832d0986b06d08732ada33c9a7ddc566c1a0b078f50fd1371fa24d
+    Saving versus selected WebP: 22521 bytes (26.5%)
+    Saving versus previous AVIF90: 14944 bytes (19.3%)
+  /images/jambo-finance-bronze-marker-night-1254.avif
+    Dimensions: 1254 x 627 pixels
+    Bytes: 194160
+    SHA-256: 6fa89f4ed2cef2bbb62f5543bad0a8cd802f76d4527c2332695dbf47cb887482
+    Saving versus selected WebP: 47430 bytes (19.6%)
+  /images/jambo-finance-bronze-marker-night-628.avif
+    Dimensions: 628 x 314 pixels
+    Bytes: 51960
+    SHA-256: 939b1cd3c5cf760f30922172fbda454da899b613568b762028d108143a92738a
+    Saving versus selected WebP: 23232 bytes (30.9%)
+    Saving versus previous AVIF90: 12762 bytes (19.7%)
+
+AVIF quality 90 full-resolution / quality 84 phone / effort 5 / subsampling 4:4:4.
+Encoded from the retained selected PNG cells, not recompressed WebP copies.
+AVIF colour and alpha are lossy. Full-resolution maximum alpha difference is
+5/255; selected phone maxima are 6/255 day and 7/255 night, with full-image
+mean absolute alpha differences 0.1049/0.1242 respectively.
+Small surface/edge differences are expected; no exact decoded-RGBA claim.
+The image dimensions, selected source geometry and intrinsic tone are retained.
+Root inspected the 290px-wide day/night Q90/Q84/Q82/Q80 comparison and selected
+Q84 conservatively to retain reviewed sign edges, rock grain and grass tone.
+The trial source/resizing/settings reproduced current Q90 byte-for-byte before
+comparison. Desktop AVIF90 and all WebP94 fallbacks remain unchanged.
+Previous phone Q90 bytes are retained in local bronze-alignment-before.zip under
+phone-avif-before-quality84/. Unselected temporary candidates were removed.
+Technical source-view review does not establish every on-page/browser/device
+state, repair the unresolved stone texture, or claim a measured Lighthouse score.
+Compact source, size, alpha and hash evidence is retained locally at
+docs/output/bronze-hero-implementation/jambo-finance-bronze-marker-asset-delivery-review.json.
+Phone comparison/selection:
+docs/output/bronze-hero-implementation/jambo-finance-bronze-mobile-avif-quality-experiment.json.
+
+October 15 owner-approved smaller photograph delivery
+
+  The owner reviewed day/night phone and tablet comparisons and explicitly
+  selected smaller delivery copies for this Turbopack performance pass.
+  All six phone AVIFs retain their existing centered crop and 512/800/922px
+  widths; quality is now 36 / effort 9 / 4:4:4 from the pristine PNG masters.
+  This is lossy compression: fine grass/branch detail may soften.
+  For 451-1000 CSS-pixel viewports the hero selects the existing 960px
+  landscape photograph, including its unchanged WebP fallback. This reduces
+  density; tablet fine detail is visibly softer, as shown before selection.
+  Above 1000px the original 960/1280/1672 landscape source set remains.
+  The foreground rock/sign assets, crop/framing, colours and animation stay
+  unchanged. Phone WebP fallbacks also retain their previous approved bytes.
+  Six prior AVIF files are preserved with verified manifest in the local
+  phone-avif-before-quality36.zip archive; source masters remain unchanged.
+  The early preload and picture sources share the same delivery definition.
+  Source hashes, dimensions, settings and actual bytes are recorded in
+  docs/output/homepage-performance-97/image-candidates/approved-phone-quality36-candidate-receipt.json.
+  Production audit evidence is separate; encoding does not establish97+
+  or physical-device/field performance, and source-rights limits still apply.
+
+October 15 follow-up: owner-approved landscape Q36 delivery
+
+  After reviewing the additional current-versus-Q36 comparison, the owner
+  explicitly selected both 960x540 landscape AVIF copies for application use.
+  Encoding: AVIF quality36, effort9, 4:4:4 from the retained pristine full
+  1672x941 PNG masters, using the same Lanczos3 resize and full-landscape framing.
+  Day:39721 ->19488 bytes; night:28782 ->12291 bytes. These are lossy copies:
+  fine background branches/grass soften; decoded-pixel equality is not claimed.
+  Current Q50 files were regenerated byte-for-byte from those masters before
+  review, establishing the exact source/framing pipeline. The two prior Q50
+  files and their manifest are preserved in the local verified archive
+  docs/design/assets/hero-remaster-review-v1/landscape-avif-before-quality36.zip.
+  Foreground rock/sign, fonts, other landscape sizes, all WebP fallbacks,
+  responsive breakpoints, theme logic and native motion remain unchanged.
+  Promotion/hash/archive evidence:
+  docs/output/homepage-performance-97/landscape-quality36-promotion.json.
+  Independent image/source verification:
+  docs/output/homepage-performance-97/landscape-quality36-independent-verification.json.
+  Production Lighthouse results are recorded separately and do not establish
+  public PSI/field or physical-device acceptance. Original rights limits remain.
+
+October 15 standardization — owner-authorized reviewed foreground compression
+
+  Current bronze derivatives are regenerated from the same preserved paired PNG
+  master/cells with the same628x314 and1254x627 geometry. AVIF now uses quality72,
+  effort9,4:4:4; WebP uses quality86,alphaQuality100,effort6,smartSubsample.
+  These are lossy RGB derivatives; AVIF alpha also differs by at most9-10/255.
+  WebP alpha is exact against each prepared source/resized baseline. No pixel-
+  equality or material-remaster claim. Sign, rock and grass geometry/tone persist.
+  Agent reviewed phone/full day/night contact sheets and both WebP fallbacks.
+  Prior public files are hash-verified under local docs/output/homepage-
+  standardization/before-assets. Source/master provenance and rights remain.
+  Selected bytes/hashes, codec versions, alpha checks and reproduction tests:
+  docs/output/homepage-standardization/image-preparation-review.json.
+  Processing ran in a disposable independent /private/tmp tooling workspace
+  with its own Sharp0.35.5 installation; Sharp was not added to app dependencies
+  and no app build/visit executes the preparation tool.
+
+October15 standard responsive bronze delivery tiers
+
+  Additional512x256,560x280 and960x480 delivery copies now complement628/1254.
+  Both day/night AVIF and WebP use the same retained selected source-cell crop,
+  proportional Lanczos3 resize and current Q72/Q86 codec settings above.
+  The512tier fits roughly290CSSpx at1.75DPR;560 fits roughly306CSSpx at1.75DPR.
+  The960tier avoids a jump from628 straight to1254. Native srcset/sizes chooses
+  the actual response; these sizes do not create a device-specific loader.
+  Agent reviewed same-size day/night AVIF/WebP plates; some fine resampling
+  detail differs. WebP alpha is exact to resized baseline; AVIF maximum alpha
+  difference is10-11/255. No exact RGB/RGBA equality or score claim.
+  AVIF bytes day512/560/960:32092/37502/90307; night:27469/31006/73315.
+  WebP bytes day:42498/50208/129444; night:36748/42986/107314.
+  Source hashes, sizes, output SHA-256, comparisons and selection:
+  docs/output/homepage-standardization/image-candidates/responsive/responsive-candidate-review.json.
+  Existing tiers/masters/prior bytes are preserved. Twelve duplicate candidate
+  binaries were removed only after byte/hash-equal application copies existed.
+  Processing was isolated in disposable /private/tmp tooling; no application
+  Sharp dependency, Docker process, build hook or runtime encoder was added.

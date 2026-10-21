@@ -1,0 +1,63 @@
+import { passkey } from '@better-auth/passkey';
+import type { BetterAuthOptions } from 'better-auth';
+import { APIError } from 'better-auth/api';
+import { twoFactor } from 'better-auth/plugins/two-factor';
+
+function requireVerifiedPasskey(userVerified: boolean | undefined): void {
+  if (userVerified !== true) {
+    throw new APIError('FORBIDDEN', {
+      code: 'PASSKEY_USER_VERIFICATION_REQUIRED',
+      message: 'Device verification is required to use a passkey.',
+    });
+  }
+}
+
+export const authenticationOptions = {
+  appName: 'JamboFinance',
+
+  emailAndPassword: {
+    enabled: true,
+    requireEmailVerification: true,
+  },
+
+  emailVerification: {
+    sendOnSignUp: true,
+  },
+
+  session: {
+    expiresIn: 8 * 60 * 60,
+    disableSessionRefresh: true,
+    cookieCache: {
+      enabled: false,
+    },
+  },
+
+  rateLimit: {
+    enabled: true,
+    storage: 'database',
+  },
+
+  plugins: [
+    twoFactor({
+      issuer: 'JamboFinance',
+    }),
+
+    passkey({
+      authenticatorSelection: {
+        userVerification: 'required',
+      },
+
+      registration: {
+        afterVerification({ verification }) {
+          requireVerifiedPasskey(verification.registrationInfo?.userVerified);
+        },
+      },
+
+      authentication: {
+        afterVerification({ verification }) {
+          requireVerifiedPasskey(verification.authenticationInfo.userVerified);
+        },
+      },
+    }),
+  ],
+} satisfies BetterAuthOptions;

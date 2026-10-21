@@ -1,0 +1,419 @@
+.landing-continuation {
+  overflow-x: clip;
+}
+.landing-continuation h2 {
+  font-size: clamp(2.125rem, 4.8vw, 3.25rem);
+  font-weight: 500;
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.landing-chapter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(2.5rem, 6vw, 6rem);
+  padding: 6rem var(--landing-gutter) 5.5rem;
+  align-items: center;
+}
+.chapter-copy {
+  min-width: 0;
+}
+.chapter-description {
+  margin-top: 1.625rem;
+  max-width: 49ch;
+  font-size: 1.125rem;
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+.chapter-note {
+  margin-top: 1.5rem;
+  max-width: 56ch;
+  color: var(--muted-foreground);
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+.protection-flow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.125rem 1.5rem;
+  margin-top: 1.75rem;
+  list-style: none;
+}
+.protection-flow li {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.9375rem;
+}
+.protection-flow svg {
+  width: 1.375rem;
+  height: 1.375rem;
+  flex: none;
+}
+.jambo-finance-continuation-interaction {
+  min-width: 0;
+}
+.choice-summary {
+  padding: 2rem;
+  background: var(--landing-field);
+  border-radius: 0.5rem;
+  min-height: 13rem;
+}
+.choice-summary > svg {
+  width: 2.25rem;
+  height: 2.25rem;
+  margin-bottom: 1.25rem;
+  color: var(--primary);
+}
+.choice-summary h3,
+.review-summary h3 {
+  font-size: 1.5rem;
+  font-weight: 550;
+  line-height: 1.25;
+}
+.choice-summary p {
+  margin-top: 1rem;
+  font-size: 1.125rem;
+  line-height: 1.5;
+  max-width: 30ch;
+}
+.choice-summary ul {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1.25rem;
+  list-style: none;
+}
+.choice-summary li {
+  padding-left: 1rem;
+  border-left: 0.125rem solid var(--border);
+  color: var(--muted-foreground);
+}
+.choice-summary li[data-selected='true'] {
+  color: var(--foreground);
+  border-color: var(--primary);
+}
+.jambo-finance-continuation-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+.jambo-finance-continuation-choice {
+  padding: 0.625rem 0.875rem;
+  font-size: 0.9375rem;
+}
+.jambo-finance-continuation-choice[aria-pressed='true'] {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-color: var(--primary);
+}
+.jambo-finance-continuation-choice-description {
+  min-height: 5.5rem;
+  margin-top: 1rem;
+  max-width: 54ch;
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--muted-foreground);
+}
+.chapter-introduction {
+  display: block;
+  padding-bottom: 3rem;
+  background: var(--landing-field);
+}
+.chapter-introduction .chapter-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: clamp(2.5rem, 6vw, 6rem);
+  row-gap: 1.5rem;
+  align-items: start;
+}
+.chapter-introduction h2 {
+  grid-column: 1;
+  grid-row: 1 / 3;
+}
+.chapter-introduction .chapter-description,
+.chapter-introduction .chapter-note {
+  grid-column: 2;
+  margin-top: 0;
+}
+.household-explanation {
+  padding: 0 var(--landing-gutter) 3rem;
+  background: var(--landing-field);
+}
+.household-explanation h3 {
+  margin: 0 0 1rem;
+  max-width: 45ch;
+  font-size: 1.125rem;
+  font-weight: 650;
+  line-height: 1.4;
+}
+.household-explanation p {
+  margin: 0;
+  max-width: 65ch;
+  color: var(--muted-foreground);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+.people-chapter {
+  background: var(--landing-field);
+}
+.people-chapter .choice-summary {
+  background: var(--landing-surface);
+}
+.support-chapter {
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+  background: var(--landing-field);
+}
+.warm-home-photograph {
+  position: relative;
+  display: block;
+  min-height: 36.875rem;
+  overflow: hidden;
+  background: var(--landing-surface);
+}
+.warm-home-photograph img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.support-copy {
+  align-self: center;
+  padding: 4.0625rem var(--landing-gutter) 4.0625rem 2.75rem;
+}
+.case-note {
+  max-width: 42ch;
+  margin-top: 1.75rem;
+  padding: 1.1875rem 1.375rem;
+  background: var(--landing-surface);
+  border-radius: 0.5rem;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.case-note + .case-note {
+  margin: 0.75rem 0 0 1.75rem;
+  max-width: calc(100% - 1.75rem);
+}
+.review-summary {
+  padding: 2.5rem;
+  background: var(--landing-field);
+  border-radius: 0.5rem;
+}
+.review-summary > svg {
+  width: 2.5rem;
+  height: 2.5rem;
+  margin-bottom: 1.25rem;
+  color: var(--primary);
+}
+.review-summary ul {
+  margin-top: 1.5rem;
+  padding-left: 1.25rem;
+  display: grid;
+  gap: 1rem;
+  font-size: 1.0625rem;
+  line-height: 1.5;
+}
+.faq-chapter {
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 2rem;
+  padding-top: 3rem;
+  background: var(--landing-field);
+}
+.faq-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 1rem;
+}
+.faq-card {
+  padding: clamp(1.5rem, 2.5vw, 1.75rem);
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--landing-surface);
+}
+.faq-card:last-child {
+  grid-column: 1 / -1;
+}
+.faq-card h3 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: balance;
+}
+.faq-card p {
+  max-width: 65ch;
+  margin-top: 1rem;
+  font-size: 1rem;
+  line-height: 1.65;
+  color: var(--muted-foreground);
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .faq-card {
+    transition: transform 180ms ease;
+  }
+  .faq-card:hover {
+    transform: translateY(-2px) rotate(0.35deg);
+  }
+}
+.close-chapter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3.875rem;
+  padding: 5.3125rem var(--landing-gutter);
+  background: var(--landing-close);
+  color: #fff8f1;
+}
+.close-chapter h2 {
+  max-width: 21ch;
+}
+.close-chapter > div > p {
+  max-width: 40ch;
+  margin-top: 1.5rem;
+  font-size: 1.1875rem;
+  line-height: 1.5;
+}
+.close-action {
+  width: 23rem;
+  max-width: 100%;
+}
+.close-action .jambo-finance-get-started-button {
+  background: #f4e8fc;
+  color: #361448;
+  border-color: transparent;
+}
+.close-action > p {
+  margin-top: 0.6875rem !important;
+  font-size: 0.875rem !important;
+}
+.close-chapter :focus-visible {
+  outline-color: #fff8f1;
+}
+.landing-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 2rem;
+  padding: 2.125rem var(--landing-gutter) 2.375rem;
+}
+.landing-footer .brand span {
+  font-size: 1.125rem;
+}
+.landing-footer .brand img {
+  width: 1.875rem;
+  height: 2.125rem;
+}
+.landing-footer p {
+  margin-top: 0.8125rem;
+  font-size: 0.875rem;
+  color: var(--muted-foreground);
+}
+.landing-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.5rem;
+  font-size: 0.875rem;
+}
+.landing-footer nav a {
+  text-decoration: underline;
+  text-underline-offset: 0.3125rem;
+}
+.landing-footer nav button {
+  color: var(--muted-foreground);
+}
+@media (max-width: 850px) {
+  .landing-chapter {
+    gap: 2rem;
+  }
+  .chapter-introduction .chapter-copy {
+    column-gap: 2rem;
+  }
+  .support-chapter {
+    display: block;
+  }
+  .warm-home-photograph {
+    min-height: 0;
+    aspect-ratio: 3/2;
+  }
+  .support-copy {
+    padding: 2.875rem var(--landing-gutter);
+  }
+  .close-chapter {
+    grid-template-columns: minmax(0, 1fr) 16.25rem;
+    gap: 2rem;
+  }
+  .close-action {
+    width: 100%;
+  }
+  .close-action .jambo-finance-get-started-button {
+    font-size: 1.125rem;
+  }
+}
+@media (max-width: 650px) {
+  .landing-chapter {
+    grid-template-columns: minmax(0, 1fr);
+    padding-block: 4.0625rem;
+  }
+  .landing-continuation h2 {
+    font-size: 2.1875rem;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+  }
+  .chapter-description {
+    font-size: 1.0625rem;
+    line-height: 1.6;
+  }
+  .choice-summary,
+  .review-summary {
+    padding: 1.5rem;
+  }
+  .jambo-finance-continuation-choice-description {
+    min-height: 0;
+  }
+  .chapter-introduction {
+    padding-bottom: 2rem;
+  }
+  .chapter-introduction .chapter-copy {
+    display: block;
+  }
+  .chapter-introduction .chapter-description {
+    margin-top: 1.625rem;
+  }
+  .chapter-introduction .chapter-note {
+    margin-top: 1.5rem;
+  }
+  .support-copy {
+    padding: 2.625rem var(--landing-gutter) 3.625rem;
+  }
+  .warm-home-photograph {
+    aspect-ratio: 4/3;
+  }
+  .case-note {
+    padding: 1.1875rem 1.25rem;
+  }
+  .faq-chapter {
+    padding-top: 0;
+  }
+  .faq-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .close-chapter {
+    display: block;
+    padding: 3.875rem var(--landing-gutter);
+  }
+  .close-action {
+    margin-top: 1.8125rem;
+  }
+  .landing-footer {
+    display: block;
+  }
+  .landing-footer p {
+    max-width: 31ch;
+  }
+  .landing-footer nav {
+    margin-top: 1.625rem;
+    gap: 1.375rem;
+  }
+}

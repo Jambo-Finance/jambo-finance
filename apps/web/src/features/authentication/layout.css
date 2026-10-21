@@ -1,0 +1,345 @@
+/* Balanced canvas composition. These roles stay inside authentication. */
+.authentication-layout {
+  --authentication-ground: light-dark(#f8f5fc, #050409);
+  --authentication-ink: light-dark(#2e1a47, #f8f5fc);
+  --authentication-panel: light-dark(rgb(248 245 252 / .72), rgb(23 20 28 / .78));
+  --authentication-panel-border: light-dark(rgb(46 26 71 / .22), rgb(205 184 255 / .28));
+  --authentication-panel-highlight: light-dark(rgb(255 255 255 / .8), rgb(248 245 252 / .07));
+  --authentication-structural-glass: light-dark(rgb(248 245 252 / .84), rgb(23 20 28 / .86));
+  --authentication-structural-highlight: light-dark(rgb(255 255 255 / .72), rgb(248 245 252 / .06));
+  --authentication-shadow: light-dark(rgb(46 26 71 / .1), rgb(5 4 9 / .2));
+  --authentication-control: light-dark(rgb(248 245 252 / .94), rgb(5 4 9 / .9));
+  --authentication-solid-surface: light-dark(#f8f5fc, #17141c);
+  --authentication-field: light-dark(#fff, #17141c);
+  --authentication-photo-tint: light-dark(rgb(248 245 252 / .035), rgb(46 26 71 / .1));
+  --authentication-photo-edge: light-dark(rgb(46 26 71 / .09), rgb(5 4 9 / .28));
+  --foreground: var(--authentication-ink);
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-block-size: 100svh;
+  color: var(--authentication-ink);
+  background: var(--authentication-ground);
+  font-family: var(--font-jambo-finance-sans), sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
+  container: authentication / inline-size;
+}
+
+.authentication-layout *,
+.authentication-layout *::before,
+.authentication-layout *::after {
+  box-sizing: border-box;
+}
+
+.authentication-background {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--authentication-ground);
+}
+
+.authentication-photograph {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: var(--authentication-photo-position);
+  opacity: 0;
+  transition: opacity 1100ms cubic-bezier(.33, 1, .68, 1);
+}
+
+.authentication-photograph[data-current="true"] { opacity: 1; }
+
+.authentication-slideshow-toggle {
+  position: absolute;
+  inset-block-end: 1.5rem;
+  inset-inline-end: 2.25rem;
+  z-index: 1;
+  border-radius: .625rem;
+  padding: .5625rem;
+  color: var(--authentication-ink);
+  cursor: pointer;
+}
+
+.authentication-slideshow-toggle svg {
+  inline-size: 1.0625rem;
+  block-size: 1.0625rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.authentication-slideshow-toggle:disabled { cursor: default; }
+
+:root[data-theme="dark"] .authentication-photograph {
+  filter: brightness(.61) saturate(.84);
+}
+
+.authentication-background::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, var(--authentication-control), transparent 27%, transparent 82%, var(--authentication-photo-edge)),
+    var(--authentication-photo-tint);
+}
+
+.authentication-header {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1.625rem 2.25rem;
+}
+
+/* Authentication's compact variant leaves the shared Logo defaults intact. */
+.authentication-header .brand {
+  gap: .6875rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  color: inherit;
+  text-decoration: none;
+}
+
+.authentication-header .brand img {
+  inline-size: 1.8125rem;
+  block-size: 2.125rem;
+}
+
+.authentication-header .brand span {
+  min-inline-size: 0;
+  max-inline-size: none;
+  font-size: 1.1875rem;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.015em;
+}
+
+.authentication-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+
+.authentication-settings .authentication-language,
+.authentication-settings .authentication-theme {
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+  border-radius: .625rem;
+  color: var(--authentication-ink);
+  font-family: inherit;
+  font-size: .875rem;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.authentication-settings .authentication-language {
+  appearance: none;
+  max-inline-size: 100%;
+  padding: .5625rem 2rem .5625rem .6875rem;
+}
+
+.authentication-settings .authentication-theme {
+  padding: .5625rem;
+}
+
+.authentication-settings .authentication-theme svg {
+  inline-size: 1.0625rem;
+  block-size: 1.0625rem;
+}
+
+.authentication-main {
+  display: grid;
+  grid-template-columns: minmax(0, 22.8125rem) 30rem;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(1.75rem, calc(12.5cqw - 6rem), 4rem);
+  inline-size: 100%;
+  max-inline-size: 65rem;
+  min-block-size: 46.75rem;
+  margin-inline: auto;
+  padding: .75rem 2.25rem 5rem;
+}
+
+.authentication-introduction {
+  min-inline-size: 0;
+  max-inline-size: 22.8125rem;
+}
+
+.authentication-welcome {
+  display: inline-block;
+  border-radius: .875rem;
+  padding: 1rem 1.125rem;
+}
+
+/* The canvas shares this glass treatment across the supporting surfaces. */
+.authentication-welcome,
+.authentication-slideshow-toggle,
+.authentication-settings .authentication-language,
+.authentication-settings .authentication-theme {
+  border: 1px solid var(--authentication-panel-border);
+  background: var(--authentication-structural-glass);
+  box-shadow:
+    inset 0 1px 0 var(--authentication-structural-highlight),
+    0 .375rem 1.125rem var(--authentication-shadow);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+}
+
+.authentication-welcome h2 {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.015em;
+  white-space: pre-line;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.authentication-welcome p {
+  max-inline-size: 28ch;
+  margin: .875rem 0 0;
+  font-size: 1.0625rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.authentication-panel {
+  min-inline-size: 0;
+  border: 1px solid var(--authentication-panel-border);
+  border-radius: .875rem;
+  padding: 1.6875rem 1.75rem;
+  background: var(--authentication-panel);
+  box-shadow:
+    inset 0 1px 0 var(--authentication-panel-highlight),
+    0 .75rem 2.25rem var(--authentication-shadow);
+  -webkit-backdrop-filter: blur(5px);
+  backdrop-filter: blur(5px);
+  overflow-wrap: anywhere;
+}
+
+.authentication-panel:focus {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.authentication-skip {
+  position: absolute;
+  inset-block-start: 1rem;
+  inset-inline-start: 1rem;
+  z-index: 3;
+  transform: translateY(-180%);
+  border-radius: .625rem;
+  padding: .75rem 1rem;
+  background: var(--authentication-field);
+  color: var(--authentication-ink);
+  font-size: .875rem;
+}
+
+.authentication-skip:focus {
+  transform: none;
+}
+
+.authentication-layout :is(a, button, select):focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .authentication-slideshow-toggle:enabled:hover { background: var(--authentication-field); }
+  .authentication-settings :is(.authentication-language, .authentication-theme):hover {
+    background: var(--authentication-field);
+    color: var(--authentication-ink);
+  }
+}
+
+@container authentication (max-width: 53.75rem) {
+  .authentication-header { padding: 1.375rem; }
+  .authentication-main {
+    grid-template-columns: minmax(0, 30rem);
+    min-block-size: 44.375rem;
+    padding: 1.5rem 1.375rem 7.5rem;
+  }
+  .authentication-introduction { display: none; }
+  .authentication-panel { padding: 1.6875rem 1.5625rem; }
+  .authentication-photograph { object-position: var(--authentication-photo-mobile-position); }
+  .authentication-slideshow-toggle {
+    inset-block-end: 1.375rem;
+    inset-inline-end: 1.375rem;
+  }
+  .authentication-background::after {
+    background:
+      linear-gradient(180deg, var(--authentication-control), transparent 24%, transparent 86%, light-dark(rgb(46 26 71 / .1), rgb(5 4 9 / .35))),
+      light-dark(transparent, rgb(46 26 71 / .1));
+  }
+  .authentication-header .brand { gap: .5rem; }
+  .authentication-header .brand img { inline-size: 1.5625rem; block-size: 1.875rem; }
+  .authentication-header .brand span { font-size: 1.0625rem; }
+}
+
+@container authentication (max-width: 22.5rem) {
+  .authentication-header { gap: .5rem; padding: 1.125rem .875rem; }
+  .authentication-header .brand { gap: .375rem; }
+  .authentication-header .brand span { font-size: .9375rem; }
+  .authentication-settings { gap: .3125rem; }
+  .authentication-main { padding-inline: .875rem; }
+  .authentication-panel { padding: 1.5625rem 1.3125rem; }
+  .authentication-slideshow-toggle { inset-inline-end: .875rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .authentication-photograph { transition: none; }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .authentication-panel,
+  .authentication-welcome,
+  .authentication-slideshow-toggle,
+  .authentication-settings .authentication-language,
+  .authentication-settings .authentication-theme {
+    background: var(--authentication-solid-surface);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .authentication-panel,
+  .authentication-welcome,
+  .authentication-slideshow-toggle,
+  .authentication-settings .authentication-language,
+  .authentication-settings .authentication-theme {
+    background: var(--authentication-solid-surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .authentication-background { display: none; }
+  .authentication-settings .authentication-language { appearance: auto; padding-inline-end: .6875rem; }
+  .authentication-settings > span > svg { display: none; }
+  .authentication-panel,
+  .authentication-welcome,
+  .authentication-slideshow-toggle,
+  .authentication-settings .authentication-language,
+  .authentication-settings .authentication-theme {
+    border-color: CanvasText;
+    background: Canvas;
+    color: CanvasText;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}

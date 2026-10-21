@@ -1,0 +1,144 @@
+@import "tailwindcss";
+@import "./[locale]/(public)/_components/hero/bronze-greeting.css";
+@import "./[locale]/(public)/_components/hero/hero.css";
+@import "./[locale]/(public)/_components/continuation/continuation.css";
+@import "./[locale]/(public)/_components/journey/journey.css";
+@import "./[locale]/(public)/_components/journey/motion.css";
+@import "./[locale]/(public)/_components/get-started-button.css";
+@import "../components/branding/logo.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* Adopted canvas foundation tokens and selected landing-page surfaces. */
+:root {
+  --landing-gutter: clamp(1.375rem, 4.5vw, 3.5rem);
+  --landing-field: #eae2f0;
+  --landing-surface: #fffafd;
+  --landing-close: #321144;
+  --journey-register-ground: #f2edf7;
+  --journey-verify-ground: #e8dfef;
+  --journey-situation-ground: #eee6f5;
+  --journey-documents-ground: #e1d5ec;
+  --hero-fallback: #5e534f;
+  color-scheme: light;
+  --background: #f8f5fc;
+  --foreground: #2e1a47;
+  --primary: #4b0082;
+  --primary-foreground: #ffffff;
+  --secondary: #ffffff;
+  --secondary-foreground: #2e1a47;
+  --muted: #ffffff;
+  --muted-foreground: #594765;
+  --border: #ded5e5;
+  --input: #ded5e5;
+  --ring: #4b0082;
+  --radius: 10px;
+  /* Current control specimens have more specific colors than surface tokens. */
+  --jambo-finance-button-secondary-background: #ffffff;
+  --jambo-finance-button-secondary-border: #b9adbf;
+  --jambo-finance-button-disabled-background: #e3dde7;
+  --jambo-finance-button-disabled-foreground: #756c7d;
+  --jambo-finance-button-disabled-border: #e3dde7;
+  /* Reserved Button variant; review its use with any destructive workflow. */
+  --destructive: #b42318;
+}
+
+:root[data-theme="dark"] {
+  --landing-field: #241b2f;
+  --landing-surface: #30243b;
+  --landing-close: #1d1029;
+  --journey-register-ground: #19131f;
+  --journey-verify-ground: #261d30;
+  --journey-situation-ground: #21172b;
+  --journey-documents-ground: #30213c;
+  --hero-fallback: #0d0910;
+  color-scheme: dark;
+  --background: #100d15;
+  --foreground: #f8f3fc;
+  --primary: #cdb8ff;
+  --primary-foreground: #160d21;
+  --secondary: #17141c;
+  --secondary-foreground: #ffffff;
+  --muted: #17141c;
+  --muted-foreground: #d8d0e1;
+  --border: #4d4555;
+  --input: #4d4555;
+  --ring: #cdb8ff;
+  --jambo-finance-button-secondary-background: #1a1720;
+  --jambo-finance-button-secondary-border: #5d5268;
+  --jambo-finance-button-disabled-background: #302b36;
+  --jambo-finance-button-disabled-foreground: #99909f;
+  --jambo-finance-button-disabled-border: #403848;
+  --destructive: #fda29b;
+}
+
+@media (max-width: 850px) { :root { --landing-gutter: 2rem; } }
+@media (max-width: 650px) { :root { --landing-gutter: 1.375rem; } }
+@media (max-width: 355px) { :root { --landing-gutter: 1rem; } }
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-jambo-finance-button-secondary: var(--jambo-finance-button-secondary-background);
+  --color-jambo-finance-button-secondary-border: var(--jambo-finance-button-secondary-border);
+  --color-jambo-finance-button-disabled: var(--jambo-finance-button-disabled-background);
+  --color-jambo-finance-button-disabled-foreground: var(--jambo-finance-button-disabled-foreground);
+  --color-jambo-finance-button-disabled-border: var(--jambo-finance-button-disabled-border);
+  --font-sans: var(--font-jambo-finance-sans), Arial, sans-serif;
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius);
+}
+
+@layer base {
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+  }
+}
+
+/* next-themes selects the palette before hydration. Never paint the other photo. */
+:root[data-theme="dark"] [data-jambo-finance-hero-photograph][data-appearance="day"],
+:root[data-theme="light"] [data-jambo-finance-hero-photograph][data-appearance="night"] {
+  display: none;
+}
+
+/* Keep keyboard skip navigation outside document flow when it becomes visible. */
+.jambo-finance-skip-navigation:focus {
+  position: fixed;
+  top: .75rem;
+  left: .75rem;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: .75rem;
+  overflow: visible;
+  clip: auto;
+  clip-path: none;
+  white-space: normal;
+}
+
+/* Canvas accessibility fallbacks take precedence over glass utilities. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :is([data-jambo-finance-button-appearance="glass"], [data-jambo-finance-glass-surface]) {
+    background: var(--background);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :is([data-jambo-finance-button-appearance="glass"], [data-jambo-finance-glass-surface]) {
+    background: var(--background);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}

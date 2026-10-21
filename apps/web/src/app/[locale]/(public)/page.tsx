@@ -1,0 +1,101 @@
+import type { Metadata } from "next";
+import { hasLocale } from "next-intl";
+import { getTranslations } from "next-intl/server";
+import { notFound } from "next/navigation";
+import { LandingHero } from "./_components/hero/hero";
+import { LandingContinuation } from "./_components/continuation/continuation";
+import { LandingFooter } from "./_components/footer";
+import type { LandingContinuationLabels } from "./_components/continuation/continuation-labels";
+import { PublicHeader } from "./_components/header";
+import { routing } from "@/localization/routing";
+
+export async function generateMetadata({
+  params,
+}: PageProps<"/[locale]">): Promise<Metadata> {
+  const { locale } = await params;
+
+  if (!hasLocale(routing.locales, locale)) {
+    notFound();
+  }
+
+  const t = await getTranslations({ locale, namespace: "Metadata" });
+  const title = t("title");
+  const description = t("description");
+  const image = {
+    url: "/images/homepage-social-preview.png",
+    width: 1200,
+    height: 630,
+    type: "image/png",
+    alt: "Jambo Finance. Personal tax help. A personal guide by your side. A violet ribbon surrounds a personal document folder on warm ivory.",
+  };
+
+  return {
+    openGraph: {
+      type: "website",
+      siteName: "Jambo Finance",
+      url: `/${locale}`,
+      title,
+      description,
+      images: [image],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title,
+      description,
+      images: [image],
+    },
+  };
+}
+
+export default async function PublicLandingPage({
+  params,
+}: PageProps<"/[locale]">) {
+  const { locale } = await params;
+
+  if (!hasLocale(routing.locales, locale)) {
+    notFound();
+  }
+
+  const getHeroTranslation = await getTranslations({
+    locale,
+    namespace: "Landing.Hero",
+  });
+  const getNavigationTranslation = await getTranslations({
+    locale,
+    namespace: "LocaleNavigation",
+  });
+  const getThemeTranslation = await getTranslations({
+    locale,
+    namespace: "ThemeSwitch",
+  });
+  const getLandingTranslation = await getTranslations({ locale, namespace: "Landing" });
+  const continuationLabels = getLandingTranslation.raw("Continuation") as LandingContinuationLabels;
+
+  return (
+    <div className="@container/jambo-finance-hero relative">
+      <a href="#jambo-finance-hero-purpose" className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground shadow-lg focus:outline-2 focus:outline-offset-2 focus:outline-ring">
+        {continuationLabels.Accessibility.skipToContent}
+      </a>
+      <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1} className="min-h-svh">
+        <LandingHero
+          header={<PublicHeader currentLocale={locale} labels={{
+            home: getNavigationTranslation("home"),
+            navigation: getNavigationTranslation("navigation"),
+            language: getNavigationTranslation("label"),
+            howItWorks: getHeroTranslation("howItWorks"),
+            toNight: getThemeTranslation("toNight"),
+            toDay: getThemeTranslation("toDay"),
+          }} />}
+          labels={{
+            heading: getHeroTranslation("heading"),
+            guide: getHeroTranslation("guide"),
+            getStarted: getHeroTranslation("getStarted"),
+            registrationHelper: getHeroTranslation("registrationHelper"),
+          }}
+        />
+        <LandingContinuation labels={continuationLabels} primaryActionLabel={getHeroTranslation("getStarted")} />
+      </main>
+      <LandingFooter labels={continuationLabels} currentLocale={locale} homeLabel={getNavigationTranslation("home")} />
+    </div>
+  );
+}

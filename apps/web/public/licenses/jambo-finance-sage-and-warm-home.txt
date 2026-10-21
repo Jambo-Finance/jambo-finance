@@ -1,0 +1,27 @@
+Jambo Finance selected Sage journey and warm-home imagery
+
+Sage illustrations: own-generated OpenAI image outputs, selected October18,2026.
+No Storyset or third-party illustration-library assets were used as references.
+Not represented as CC0, public domain, real clients or exclusive artwork.
+Source prompts and generation/edit records are retained privately with provenance.
+Native responsive AVIF/WebP delivery widths: 480, 640, 880 and 1280 pixels.
+The October18 reviewed640px copies retain the original framing, palette and alpha;
+they use the same selected lossy codec settings as the existing width variants.
+Original masters and the four main stills remain unchanged. On October18 the owner
+approved the stricter SSIM>=0.98 delivery set for five secondary WebP motion tiles.
+Their dimensions and alpha pixels remain exact; RGB is lossy. The other three
+secondary tiles remain unchanged. SSIM measures structural similarity, not a
+literal percentage of visible quality loss. Source/output hashes, per-file measures
+and the selected application outcome are retained in the local reference pack:
+docs/output/.tmp/mobile-97-investigation/illustration-review/application-receipt.json
+Its sourceReceipt identifies the detailed comparison and dimension records.
+
+Warm-home photograph: Monstera Production, Pexels9429554.
+https://www.pexels.com/photo/crop-unrecognizable-black-woman-using-laptop-and-writing-notes-9429554/
+https://www.pexels.com/license/
+Pexels permits commercial website use and modification; attribution is appreciated,
+not required. Do not imply endorsement by the model or actual Jambo Finance service use.
+The original photograph is retained privately. Delivery files are resized, reviewed
+lossy AVIF/WebP copies; phone crop retains both hands and the laptop.
+
+Outfit: the unchanged SIL Open Font License and copyright are distributed in outfit-OFL.txt.

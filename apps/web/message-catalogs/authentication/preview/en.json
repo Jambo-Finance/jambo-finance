@@ -1,0 +1,8 @@
+{
+  "introductionHeading": "Shared authentication frame",
+  "introductionDescription": "Review the header, changing landscape and content panel together.",
+  "heading": "Authentication layout preview",
+  "description": "This preview checks the layout only. No account information is submitted.",
+  "draftLabel": "Test draft",
+  "draftHint": "Keep this field focused to pause automatic landscape changes."
+}

@@ -1,0 +1,175 @@
+{
+  "Metadata": {
+    "title": "Jambo Finance",
+    "description": "Tax preparation, with personal guidance."
+  },
+  "Landing": {
+    "Hero": {
+      "getStarted": "Get started",
+      "registrationHelper": "Create your account to begin",
+      "howItWorks": "How it works",
+      "heading": "Personal tax help.",
+      "guide": "A personal guide by your side."
+    },
+    "Continuation": {
+      "Protection": {
+        "heading": "Protection is a promise.",
+        "copy": "Personal information deserves thoughtful handling. Encryption protects it during transfer and in storage. Document access follows case roles, permissions and the work being done.",
+        "note": "A clear place to share, understand the next step and keep your say in the process.",
+        "Choices": {
+          "encryption": {
+            "label": "Encryption",
+            "title": "Your information",
+            "visualCopy": "Protected during transfer. Protected in storage.",
+            "detail": "Encryption protects information between your browser and the service, and in private storage."
+          },
+          "access": {
+            "label": "Access",
+            "title": "Access with a purpose",
+            "visualCopy": "Case roles. Current permissions. The work being done.",
+            "detail": "Document access follows case roles, permissions and approved preparation or review needs."
+          },
+          "account": {
+            "label": "Account",
+            "title": "A protected account",
+            "visualCopy": "Verify your sign-in. Add an authentication step.",
+            "detail": "Account verification and multi-factor authentication help protect access to taxpayer information."
+          }
+        },
+        "Flow": {
+          "protectedAccount": "Protected account",
+          "privateCase": "One private case",
+          "humanCare": "Human care"
+        }
+      },
+      "Begin": {
+        "heading": "A clear beginning. A useful next step.",
+        "copy": "Create and verify your account, then tell us about your filing situation and household. Your checklist explains which documents are needed for your case.",
+        "note": "An extra authentication step helps protect access to taxpayer information. Uploads are checked before they become available for review.",
+      "journeyHeading": "Your first steps",
+      "Household": {
+          "question": "Why do we ask about your household?",
+          "answer": "Your answers help determine relevant follow-up questions and requested documents. Selecting a filing status is an answer for review, rather than an automatic eligibility decision."
+        },
+        "Steps": {
+          "register": {
+            "heading": "Register",
+            "copy": "Create your individual account. It gives your documents, questions and next steps one place to stay together."
+          },
+          "verify": {
+            "heading": "Verify",
+            "copy": "Confirm your account and add the required sign-in protection before opening protected taxpayer information."
+          },
+          "situation": {
+            "heading": "Describe your situation",
+            "copy": "Choose your filing status and answer questions about your household. Your answers guide the next questions and requested documents."
+          },
+          "documents": {
+            "heading": "Your requested documents",
+            "copy": "See the items requested for your case and upload them from your phone or files. Requests and replacements stay in the same case."
+          }
+        }
+      },
+      "People": {
+        "heading": "The care is human.",
+        "copy": "A preparer works through your case, and a reviewer checks the prepared return. Requests for more information stay with the documents and next steps they relate to.",
+        "note": "You provide information and answer questions. The team prepares, checks and explains what needs attention.",
+        "Choices": {
+          "client": {
+            "label": "Your part",
+            "title": "One case. Shared care.",
+            "detail": "Provide requested information and answer questions, with a clear place to correct what needs attention."
+          },
+          "team": {
+            "label": "The team's part",
+            "title": "Human preparation",
+            "detail": "The team prepares the return, checks the work and explains requests for more information."
+          },
+          "review": {
+            "label": "Your review",
+            "title": "Your review",
+            "detail": "Read the complete prepared return and complete required authorization and signatures before filing."
+          }
+        },
+        "Scene": {
+          "information": "Your information",
+          "preparation": "Human preparation",
+          "review": "Your review"
+        }
+      },
+      "Support": {
+        "heading": "Keep the context. Lose the uncertainty.",
+        "copy": "See what needs attention, replace an unclear document and send a question in the same case. Return to the conversation when a team reply is available.",
+        "note": "Permitted draft answers can be updated. Later corrections are reviewed with the case, so important changes remain attributable.",
+        "Scene": {
+          "questionContext": "Your question stays with its document and case.",
+          "nextRequest": "The next request stays in the same place."
+        },
+        "photoAlt": "Hands using a laptop and notebook at home."
+      },
+      "Review": {
+        "heading": "Understand the result. Keep your say.",
+        "copy": "Review your complete prepared return and its reviewed refund or balance due. Complete the required authorization and signatures before the team's final filing checks.",
+        "note": "Prepared figures come from professional tax software. Filing progress is separate from refund payment; official follow-up stays with your case.",
+        "Scene": {
+          "heading": "Your prepared return",
+          "readReturn": "Read the complete return.",
+          "signatures": "Review and complete required signatures.",
+          "filingFollowUp": "Authorization → Filing follow-up"
+        }
+      },
+      "FAQ": {
+        "heading": "Your questions",
+        "Questions": {
+          "protection": {
+            "question": "How are my documents protected?",
+            "answer": "Encryption during transfer and storage, restricted document access and upload checks protect the handling of your information."
+          },
+          "access": {
+            "question": "Who can see my documents?",
+            "answer": "Access follows approved case roles and permissions, including authorized preparation and review work and applicable approved providers."
+          },
+          "checklist": {
+            "question": "Which documents will I need?",
+            "answer": "Your checklist follows your filing and household answers and the requirements reviewed for your case."
+          },
+          "replacement": {
+            "question": "Can I replace an unclear document?",
+            "answer": "Yes. Replacements are checked and reviewed within the same case, with relevant document history retained."
+          },
+          "filing": {
+            "question": "What happens before filing?",
+            "answer": "Human preparation and review come first. You review the complete prepared return and complete required authorization and signatures before filing."
+          }
+        }
+      },
+      "Close": {
+        "heading": "A steady place to begin.",
+        "copy": "Your documents, questions and next steps—with human care along the way.",
+        "registrationHelper": "Create your account to begin."
+      },
+      "Footer": {
+        "description": "Human-guided U.S. tax preparation",
+        "howItWorks": "How it works",
+        "about": "About",
+        "privacy": "Privacy",
+        "terms": "Terms"
+      },
+      "Accessibility": {
+        "skipToContent": "Skip to main content",
+        "protectionChoices": "Information protection choices",
+        "peopleChoices": "Case responsibilities",
+        "footerNavigation": "Footer navigation"
+      }
+    }
+  },
+  "LocaleNavigation": {
+    "home": "Jambo Finance home",
+    "label": "Page language",
+    "navigation": "Main navigation"
+  },
+  "ThemeSwitch": {
+    "toNight": "Switch to night theme",
+    "toDay": "Switch to day theme"
+  }
+}

@@ -1,0 +1,28 @@
+/* The server-rendered picture remains the complete default and failure state. */
+.journey-motion [data-journey-scene] .journey-artwork-patch,
+.journey-motion [data-journey-scene] [data-journey-detail] {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .journey-artwork-overlay {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .journey-motion [data-journey-motion='ready'] .journey-artwork-patch,
+  .journey-motion [data-journey-motion='playing'] .journey-artwork-patch {
+    opacity: 1;
+  }
+
+  .journey-motion [data-journey-motion='ready'] img[data-journey-erase],
+  .journey-motion [data-journey-motion='playing'] img[data-journey-erase] {
+    -webkit-mask-image: var(--journey-artwork-mask);
+    mask-image: var(--journey-artwork-mask);
+    -webkit-mask-size: 100% 100%;
+    mask-size: 100% 100%;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+  }
+}

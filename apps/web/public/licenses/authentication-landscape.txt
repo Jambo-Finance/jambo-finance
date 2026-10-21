@@ -1,0 +1,43 @@
+Authentication layout: local visual-preview slideshow photographs
+Recorded October 18, 2026.
+
+File: /images/authentication/lewa-hills.jpg
+Photographer: David Clode
+Subject/location: Lewa Wildlife Conservancy toward the hills of Samburu, Kenya.
+Photo page: https://unsplash.com/photos/aerial-photography-of-green-mountains-during-daytime-9TT6JjaE77g
+License: https://unsplash.com/license
+The exact photo page was rechecked October 18, 2026 and identifies this image as
+free to use under the Unsplash License. The license permits commercial use
+without mandatory attribution; its resale/competing-service restrictions remain.
+
+This is the existing 960 x 602 lossy review derivative used by the approved canvas.
+It is copied byte-for-byte from the local design source with no re-encoding.
+It is not an original master or finalized responsive production delivery.
+SHA-256: 3c3e7d30624c5055d6c3fabd338e8ac6b99df8ab6ca35f0ad6da3fda52c6d7a0
+Download source recorded by the earlier canvas receipt:
+https://images.unsplash.com/photo-1535338881181-3646e5ab2ee2?auto=format&fit=max&w=960&q=68&fm=jpg
+
+File: /images/authentication/serengeti-giraffe.jpg
+Photographer: Mustafa Masetic
+Subject/location: giraffe in Serengeti National Park, Tanzania.
+Photo page: https://unsplash.com/photos/a-giraffe-standing-in-a-grassy-field-with-trees-in-the-background-Ya5ROMorHpg
+Dimensions: 960 x 640; existing lossy canvas review derivative.
+SHA-256: 4993268b4d99a8e1d194119163ae76e1367113fdb638de9fa3079dd05c78d1bf
+Download source:
+https://images.unsplash.com/photo-1738701243287-df5b46011c2f?auto=format&fit=max&w=960&q=68&fm=jpg
+
+File: /images/authentication/tsavo-elephants.jpg
+Photographer: Evans Dims
+Subject/location: elephants by water in Tsavo, Kenya.
+Photo page: https://unsplash.com/photos/a-herd-of-elephants-standing-next-to-a-body-of-water-9aIS6zFni5w
+Dimensions: 960 x 618; existing lossy canvas review derivative.
+SHA-256: 168ae5c035f99fd428fbaa17f082138ca5c8594066ff72107eff15b3904dc00c
+Download source:
+https://images.unsplash.com/photo-1732548314474-2aff3b4e8e55?auto=format&fit=max&w=960&q=68&fm=jpg
+
+The two additional exact photo pages were checked October 18, 2026 and identify
+these photographs as free under the same Unsplash License. All three derivatives
+are copied byte-for-byte, with no image processing. Final responsive production
+delivery remains pending; this pass preserves the approved slideshow behavior.
+
+Internal source receipt: docs/design/exports/interface-system/authentication/slideshow-assets/download-receipt.json

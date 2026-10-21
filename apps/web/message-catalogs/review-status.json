@@ -1,0 +1,131 @@
+{
+  "schemaVersion": 2,
+  "updatedOn": "2026-10-18",
+  "scope": "public_landing_alpha",
+  "enabledLocales": [
+    "en",
+    "sw"
+  ],
+  "defaultLocale": "en",
+  "regionalLanguageTag": "sw-TZ",
+  "currentFrontendReview": {
+    "buildId": "pC8HoKhMwBboxvauG4LqD",
+    "phase": "Current simplified local public homepage; owner-selected all-screen vertical journey and visible household/FAQ answers. Owner completion, native copy review and performance targets remain open.",
+    "type": "Outfit UI, separate brand name and primary CTA; original Finger Paint400 only for bronze greeting.",
+    "delivery": "Standard Turbopack/Next static serving; two initial-HTML native theme pictures selected by standard next-themes data-theme CSS, lazy/high priority; existing responsive sources. Loading-only journey content-visibility under scripting:enabled, ordinary ready/unavailable/no-JS fallback. Seamless next-intl retained; no custom bootstrap/compression/new package.",
+    "composition": "Transparent photo-overlay header, selected stronger light scrim and no added night scrim; owner retained current mobile CTA placement.",
+    "motion": "Ordinary vertical flow on every screen; no horizontal/sticky/timeline controller. Finite secondary details cross stable artwork viewport midpoint, keep people fixed and replay after full departure. Late-ready tiles preserve an already-visible complete still. Current retained build passes focused53/53 and settled raster184/184 with32exactpairs; cold756/756 and fallback58/58 remain the original xWFVehv3dkHJG_hcGx5Ac executions, supported by the retained public-source proof.",
+    "destinations": "How it works/Begin anchors work; registration/About/Privacy/Terms remain pending. Choice controls are illustrative local state.",
+    "implementationCheckpoint": "docs/architecture/DEVELOPMENT_HANDOFF.md#04-current-learning-checkpoint",
+    "implementationReceipt": "docs/output/frontend-simplification-review.json",
+    "canvasCheckpoint": "docs/design/PROTOTYPE_CANVAS.md",
+    "scriptWarning": "docs/output/landing-design-review/script-warning-investigation.json",
+    "loadingEvidence": "Latest measured build ebzWHP5jcxwK1yEQSsBxO:12 original-profile simulated cold full-motion samples, phone95/tablet94–95/desktop100, A/BP/SEO100 and CLS0. One sample/context;97+/99+ unmet. Retained pC8HoKhMwBboxvauG4LqD has no fresh Lighthouse run; public43source/config11/delivery92 identities match the measured baseline.",
+    "loadingReceipt": "docs/output/.tmp/landing-revamp-qa/runs/frontend-guide-shared-logo-final-01-lighthouse/summary.json",
+    "loadingBrowserReceipt": "docs/output/frontend-learning-guide/browser-review.json",
+    "contentStructure": "Begin H2 -> static household H3/answer -> Journey H3 -> four step H4s with left-aligned paragraphs. FAQ H2 Your questions/Maswali yako -> five static article H3/paragraphs; responsive grid and fine-pointer/no-reduced tiny CSS hover. Existing question/answer texts unchanged.",
+    "handbook": "docs/output/jambo-finance-frontend-learning-guide.pdf",
+    "handbookScope": "Full same-path46-page current-frontend rewrite completed; all rendered pages and source excerpts checked. Final source/render evidence: docs/output/frontend-learning-guide-review.json. No memory fix or97+ claim.",
+    "status": "SOURCE_BROWSER_AND_HANDBOOK_RENDER_CHECKED",
+    "sourceProof": "docs/output/frontend-learning-guide/final-retained-source-proof.json",
+    "sourceInventory": {
+      "receipt": "docs/output/frontend-learning-guide/source-inventory.json",
+      "modules": 48,
+      "publicReachableModules": 43,
+      "separateAuthenticationOrDevelopmentPreviewModules": 5,
+      "recordedInputs": 61,
+      "catalogLeavesPerLocale": {
+        "total": 100,
+        "public": 95,
+        "authenticationSlideshow": 5
+      }
+    },
+    "memoryEvidence": "Owner-reported980+MB Brave tab-hover warning occurred on fresh localhost:3000 load without code updates. Owner-identified rendererPID27572 independently reached physical lifetime peak865.9MiB and later approximately187MiB. Isolated controls did not reproduce it; cause unresolved. The two-file lifecycle trial showed no worthwhile memory improvement and was fully reverted.",
+    "memoryReceipt": "docs/output/frontend-learning-guide/memory-review.json"
+  },
+  "copyReview": {
+    "method": "Owner manual localization review and targeted human feedback; not whole-catalog native approval.",
+    "matchingNonemptyLeaves": 95,
+    "targetedReviewedCopy": "Four retained human-reviewed Protection values remain verbatim; hero heading and guide recombine to exact earlier wording, with changed text roles. Intentional Tax and primary CTA Tufanye kazi pamoja retained.",
+    "draftBoundary": "Expanded journey paragraphs, contextual photograph alt text and new headings Hatua za kuanza / Maswali yako remain draft pending native/owner review. Existing FAQ question/answer texts are unchanged; key parity is not linguistic acceptance.",
+    "ownerManualBrowserReview": "pending",
+    "futureSecureContent": "Qualified legal/security/tax-content review remains separately required.",
+    "matchingNonemptyLeavesScope": "95 base public/shared strings plus3 shared auth strings,6 preview strings and2 registration metadata strings;106 combined nonempty leaves per locale.",
+    "totalCatalogNonemptyLeaves": 106,
+    "separateAuthenticationSlideshowLeaves": 2,
+    "separateAuthenticationPreviewLeaves": 6,
+    "separateAuthenticationSharedLeaves": 3,
+    "separateAuthenticationRegistrationLeaves": 2
+  },
+  "authenticationSlideshowCopy": {
+    "scope": "Two shared Pause/Play action labels restored for one bottom-right button; no Previous/Next/location labels.",
+    "source": "Current live Local Codex authentication prototype, inspected October 18, 2026.",
+    "status": "Matching nonempty keys. Exact previously reviewed live-canvas action strings reused; comprehensive native-language/accessibility acceptance remains pending.",
+    "catalogs": [
+      "authentication/shared/en.json",
+      "authentication/shared/sw.json"
+    ],
+    "namespace": "Authentication.Slideshow",
+    "receipt": "docs/output/authentication-layout-pairing/pause-metadata-review.json"
+  },
+  "historicalEvidence": {
+    "archive": "docs/output/landing-design-review/restoration/homepage-Os266Gc--lQXUl3vsPpsn.zip",
+    "member": "workspace/apps/web/message-catalogs/review-status.json",
+    "originalBytes": 62143,
+    "originalSha256": "5b1b59dc7a9f220166124d75f4716179e7a4178525738bf21429fc7d72dbbaf3",
+    "method": "Verified exact original metadata bytes in restoration ZIP before consolidating this file. All dated build narratives remain there and in canonical handoff/output receipts.",
+    "priorHandbookIdentity": "October15 teaching snapshot1kS3NK81hYjClEywv1i3H,44pages: historical identity only, superseded by the full same-path current-frontend rewrite. Prior hash/size and current46-page render evidence live in docs/output/frontend-learning-guide-review.json."
+  },
+  "limits": [
+    "No physical-device/field INP/Core Web Vitals or public PageSpeed certification.",
+    "Measured Chrome requests only the selected native theme photograph; no universal engine/download guarantee. Native lazy eligibility is browser-dependent; failed hydration may leave loading artwork containment active.",
+    "No owner-deemed homepage completion, real authentication/intake, GitHub/CI/VPS deployment or publication."
+  ],
+  "catalogOrganization": {
+    "base": "en.json and sw.json currently hold homepage/shared namespaces (95 string leaves each).",
+    "authenticationShared": "authentication/shared/en.json and sw.json hold Authentication.skipToContent and Slideshow.pause/play;3 leaves each.",
+    "authenticationPages": "Each actual auth page gets a semantic page folder containing en.json and sw.json as implemented; the loader assigns each page its own namespace.",
+    "browserBoundary": "Current root NextIntlClientProvider keeps messages=null; server components pass necessary translated labels to client components.",
+    "receipt": "docs/output/authentication-layout-pairing/catalog-split-review.json",
+    "authenticationPreview": "authentication/preview/en.json and sw.json hold6 fixture strings each under Authentication.Preview.",
+    "authenticationRegistration": "authentication/registration/en.json and sw.json hold2 Metadata leaves each, composed under Authentication.Registration. Owner values relocated unchanged from shared files. No real route/hook exists yet.",
+    "currentReceipt": "docs/output/authentication-layout-pairing/pause-metadata-review.json"
+  },
+  "authenticationPreviewCopy": {
+    "scope": "Six development-only layout-preview strings per language; shared skipToContent lives under Authentication.",
+    "catalogs": [
+      "authentication/preview/en.json",
+      "authentication/preview/sw.json"
+    ],
+    "namespace": "Authentication.Preview",
+    "status": "Matching nonempty keys; Swahili is an unapproved draft pending native/owner review.",
+    "receipt": "docs/output/authentication-layout-pairing/control-removal-review.json"
+  },
+  "authenticationSharedCopy": {
+    "catalogs": [
+      "authentication/shared/en.json",
+      "authentication/shared/sw.json"
+    ],
+    "namespace": "Authentication",
+    "scope": "One shared skipToContent string and two shared slideshow action labels.",
+    "status": "English/Swahili parity; owner skip text unchanged, earlier canvas Pause/Play translations restored.",
+    "receipt": "docs/output/authentication-layout-pairing/pause-metadata-review.json"
+  },
+  "authenticationAccessibility": {
+    "status": "USER_PAUSE_MECHANISM_RESTORED_SOURCE_REVIEWED_RUNTIME_ACCEPTANCE_PENDING",
+    "issue": "One bottom-right native Pause/Play mechanism with manually persistent local browser preference. Reduced motion remains separate. Current rendered, keyboard, reload and denied-storage behavior still pending because automatic browser review is at capacity. No comprehensive WCAG conformance claim.",
+    "receipt": "docs/output/authentication-layout-pairing/pause-metadata-review.json",
+    "historicalRemovalReceipt": "docs/output/authentication-layout-pairing/control-removal-review.json",
+    "persistenceReceipt": "docs/output/authentication-layout-pairing/pause-persistence-review.json"
+  },
+  "authenticationRegistrationCopy": {
+    "catalogs": [
+      "authentication/registration/en.json",
+      "authentication/registration/sw.json"
+    ],
+    "namespace": "Authentication.Registration.Metadata",
+    "scope": "Owner-written title and description, moved unchanged into page-specific files and loaded server-side.",
+    "status": "Matching nonempty keys and exact owner-text preservation pass. Native Swahili review pending. Loaded data does not activate metadata without a real registration route and generateMetadata hook.",
+    "receipt": "docs/output/authentication-layout-pairing/pause-metadata-review.json"
+  }
+}

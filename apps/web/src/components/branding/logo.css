@@ -1,0 +1,20 @@
+/* Loaded once by globals.css; each page owns its contextual logo variants. */
+.brand { gap: 1.125rem; text-decoration: none; }
+.brand img { width: 2.375rem; height: 2.6875rem; object-fit: contain; }
+.brand span { font-size: 1.25rem; font-weight: 750; line-height: 1.2; letter-spacing: .01em; }
+
+@media (max-width: 900px) {
+  .brand { gap: .875rem; }
+  .brand span { font-size: 1.125rem; }
+}
+
+@media (max-width: 650px) {
+  .brand { gap: .75rem; }
+  .brand span { font-size: 1rem; max-width: 7.5rem; }
+  .brand img { width: 1.875rem; height: 2.125rem; }
+}
+
+@media (max-width: 355px) {
+  .brand { gap: .5625rem; }
+  .brand span { font-size: .9375rem; max-width: 5rem; }
+}
