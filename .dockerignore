@@ -1,0 +1,40 @@
+# Owner-selected local documentation/generated design material (D-048/D-050)
+docs
+# Legacy root placement guard; publishing copies now belong in docs/design/sites/
+sites
+output
+tmp
+
+# Version control and local tool/OS metadata
+.git
+.local
+# Private developer guidance is versioned, but is not application build input
+**/AGENTS.md
+**/AGENTS.override.md
+**/CLAUDE.md
+**/GEMINI.md
+**/.agents
+**/.codex
+**/.claude
+**/.gemini
+**/skills-lock.json
+**/.DS_Store
+**/__pycache__
+**/*.py[cod]
+
+# Dependencies, build caches and verification output
+**/node_modules
+**/.next
+**/.next-comparisons
+**/coverage
+**/playwright-report
+**/test-results
+**/*.tsbuildinfo
+
+# Environment files and private keys stay outside the build context
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
