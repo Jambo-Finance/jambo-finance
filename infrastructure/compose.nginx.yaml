@@ -1,0 +1,52 @@
+name: jambo-finance-nginx
+
+services:
+  nginx:
+    image: '${PROXY_IMAGE:?Set PROXY_IMAGE to the reviewed Nginx image}'
+    platform: linux/amd64
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    group_add:
+      - '${TLS_GID:?Set TLS_GID to the dedicated host TLS group GID}'
+
+    ports:
+      - '80:8080'
+      - '443:8443'
+
+    volumes:
+      - type: bind
+        source: /etc/jambo-finance/tls/origin.pem
+        target: /etc/nginx/tls/origin.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /etc/jambo-finance/tls/origin.key
+        target: /etc/nginx/tls/origin.key
+        read_only: true
+        bind:
+          create_host_path: false
+
+    logging:
+      driver: local
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+    networks:
+      - proxy
+
+networks:
+  proxy:
+    external: true
+    name: jambo-finance-proxy

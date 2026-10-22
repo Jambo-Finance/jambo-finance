@@ -43,4 +43,4 @@ services:
 networks:
   proxy:
     external: true
-    name: '${PROXY_NETWORK:?Set PROXY_NETWORK to the shared Docker network}'
+    name: jambo-finance-proxy
