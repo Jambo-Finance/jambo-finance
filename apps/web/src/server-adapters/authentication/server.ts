@@ -10,6 +10,7 @@ import * as authenticationSchema from '../../database/authentication';
 import { getDatabase } from '../database';
 import { sendVerificationEmail } from './email';
 import { authenticationOptions } from './options';
+import { recordSessionEvidence } from './session-evidence';
 
 function getSessionExpiryTime(expiresAt: unknown): number {
   if (!(expiresAt instanceof Date) || !Number.isFinite(expiresAt.getTime())) {
@@ -75,6 +76,7 @@ function createAuthentication() {
           },
         };
       }),
+      after: recordSessionEvidence,
     },
 
     databaseHooks: {
@@ -108,7 +110,13 @@ function createAuthentication() {
               });
             }
 
-            return { data: { expiresAt: new Date(expiresAt) } };
+            return {
+              data: {
+                expiresAt: new Date(expiresAt),
+                factorMethod: null,
+                factorVerifiedAt: null,
+              },
+            };
           },
         },
       },

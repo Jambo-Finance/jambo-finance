@@ -1,4 +1,4 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   pgTable,
   text,
@@ -7,23 +7,41 @@ import {
   boolean,
   integer,
   index,
+  check,
 } from 'drizzle-orm/pg-core';
 
-export const user = pgTable('user', {
-  id: text('id').primaryKey(),
-  name: text('name').notNull(),
-  email: text('email').notNull().unique(),
-  emailVerified: boolean('email_verified').default(false).notNull(),
-  image: text('image'),
-  createdAt: timestamp('created_at', { withTimezone: true })
-    .defaultNow()
-    .notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true })
-    .defaultNow()
-    .$onUpdate(() => /* @__PURE__ */ new Date())
-    .notNull(),
-  twoFactorEnabled: boolean('two_factor_enabled').default(false),
-});
+export const user = pgTable(
+  'user',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    email: text('email').notNull().unique(),
+    emailVerified: boolean('email_verified').default(false).notNull(),
+    image: text('image'),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .$onUpdate(() => /* @__PURE__ */ new Date())
+      .notNull(),
+    twoFactorEnabled: boolean('two_factor_enabled').default(false),
+
+    recoveryCodesVersion: text('recovery_codes_version'),
+    recoveryCodesAcknowledgedVersion: text(
+      'recovery_codes_acknowledged_version',
+    ),
+  },
+  (table) => [
+    check(
+      'user_recovery_codes_acknowledgement_check',
+      sql`${table.recoveryCodesAcknowledgedVersion} IS NULL OR (
+        ${table.recoveryCodesVersion} IS NOT NULL
+        AND ${table.recoveryCodesAcknowledgedVersion} = ${table.recoveryCodesVersion}
+      )`,
+    ),
+  ],
+);
 
 export const session = pgTable(
   'session',
@@ -42,8 +60,28 @@ export const session = pgTable(
     userId: text('user_id')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
+    factorMethod: text('factor_method', {
+      enum: ['totp', 'passkey', 'recovery-code'],
+    }),
+    factorVerifiedAt: timestamp('factor_verified_at', {
+      withTimezone: true,
+    }),
   },
-  (table) => [index('session_userId_idx').on(table.userId)],
+  (table) => [
+    index('session_userId_idx').on(table.userId),
+
+    check(
+      'session_factor_method_check',
+      sql`${table.factorMethod} IS NULL OR
+        ${table.factorMethod} IN ('totp', 'passkey', 'recovery-code')`,
+    ),
+
+    check(
+      'session_factor_evidence_check',
+      sql`(${table.factorMethod} IS NULL) =
+        (${table.factorVerifiedAt} IS NULL)`,
+    ),
+  ],
 );
 
 export const account = pgTable(

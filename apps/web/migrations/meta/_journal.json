@@ -8,6 +8,13 @@
       "when": 1792515253895,
       "tag": "0000_authentication",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1792620613887,
+      "tag": "0001_authentication_evidence",
+      "breakpoints": true
     }
   ]
 }

@@ -15,6 +15,21 @@ function requireVerifiedPasskey(userVerified: boolean | undefined): void {
 export const authenticationOptions = {
   appName: 'JamboFinance',
 
+  user: {
+    additionalFields: {
+      recoveryCodesVersion: {
+        type: 'string',
+        required: false,
+        input: false,
+      },
+      recoveryCodesAcknowledgedVersion: {
+        type: 'string',
+        required: false,
+        input: false,
+      },
+    },
+  },
+
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: true,
@@ -25,6 +40,19 @@ export const authenticationOptions = {
   },
 
   session: {
+    additionalFields: {
+      factorMethod: {
+        type: ['totp', 'passkey', 'recovery-code'],
+        required: false,
+        input: false,
+      },
+      factorVerifiedAt: {
+        type: 'date',
+        required: false,
+        input: false,
+      },
+    },
+
     expiresIn: 8 * 60 * 60,
     disableSessionRefresh: true,
     cookieCache: {
