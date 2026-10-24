@@ -1,10 +1,17 @@
-ARG NODE_IMAGE=node:24.21.0-bookworm-slim@sha256:d6aa754f16b3197301076f047b5def2f02ea1dbbc2ca920407d46d7ec7f87b20
+ARG NODE_IMAGE=node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205
 
 # Source of the project's pinned package manager.
-FROM ghcr.io/pnpm/pnpm:12.14.0@sha256:71202ae73719148f6b6e129ca1e9fa3ceabbc9a037dc34800715606f2b5290a1 AS pnpm
+FROM ghcr.io/pnpm/pnpm:12.15.0@sha256:d6148daf3ad2af8fa4ecd1aa06db73da32b2e37f63088987eea2fb375ee7f320 AS pnpm
+
+# Share current system certificates between build and production.
+FROM ${NODE_IMAGE} AS base
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
 
 # Install dependencies and compile the application.
-FROM ${NODE_IMAGE} AS build
+FROM base AS build
 
 WORKDIR /app
 
@@ -14,11 +21,8 @@ ENV NEXT_TELEMETRY_DISABLED=1
 
 COPY --from=pnpm /opt/pnpm /opt/pnpm
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libatomic1 \
-    && rm -rf /var/lib/apt/lists/* \
-    && test "$(node --version)" = "v24.21.0" \
-    && test "$(pnpm --version)" = "12.14.0"
+RUN test "$(node --version)" = "v24.22.1" \
+    && test "$(pnpm --version)" = "12.15.0"
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json ./apps/web/
@@ -30,7 +34,7 @@ COPY apps/web/ ./apps/web/
 RUN pnpm --filter @jambo-finance/web build
 
 # Run only the finished application.
-FROM ${NODE_IMAGE} AS runtime
+FROM base AS runtime
 
 WORKDIR /app
 
