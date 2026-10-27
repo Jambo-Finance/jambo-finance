@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate web and Nginx
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm from package.json
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          run_install: false
+
+      - name: Set up Node.js and cache the pnpm store
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Verify tool versions
+        run: |
+          node -e 'const p=require("./package.json"); if(process.versions.node!==p.devEngines.runtime.version) process.exit(1)'
+          test "pnpm@$(pnpm --version)" = "$(node -p 'require("./package.json").packageManager')"
+
+      - name: Install the locked dependencies
+        run: pnpm install --frozen-lockfile --no-runtime
+
+      - name: Lint web
+        run: pnpm --filter @jambo-finance/web lint
+
+      - name: Check web types
+        run: pnpm --filter @jambo-finance/web typecheck
+
+      - name: Validate the production Compose definitions
+        env:
+          WEB_IMAGE: jambo-finance-web:ci
+          PROXY_IMAGE: jambo-finance-nginx:ci
+          TLS_GID: '65534'
+        run: |
+          docker compose --file infrastructure/compose.web.yaml config --quiet
+          docker compose --file infrastructure/compose.nginx.yaml config --quiet
+
+      # The web Dockerfile runs the production build; do not compile it twice.
+      - name: Build the web runtime image
+        timeout-minutes: 15
+        run: docker build --platform linux/amd64 --tag jambo-finance-web:ci --file apps/web/Dockerfile .
+
+      - name: Build the Nginx runtime image
+        timeout-minutes: 10
+        run: docker build --platform linux/amd64 --tag jambo-finance-nginx:ci apps/nginx
+
+      - name: Verify the finished containers together
+        timeout-minutes: 3
+        run: bash scripts/ci/smoke-containers.sh jambo-finance-web:ci jambo-finance-nginx:ci
