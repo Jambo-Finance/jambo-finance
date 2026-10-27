@@ -1,0 +1,140 @@
+name: Publish images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish tested web and Nginx images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: 'true'
+      NEXT_TELEMETRY_DISABLED: '1'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up the project Node.js version
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      - name: Require passing CI and private destinations
+        id: verified
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {appendFileSync} from 'node:fs';
+
+          const {GITHUB_API_URL, GITHUB_REPOSITORY, GITHUB_REPOSITORY_OWNER, GITHUB_SHA, GH_TOKEN} = process.env;
+          const headers = {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${GH_TOKEN}`,
+            'X-GitHub-Api-Version': '2026-03-10'
+          };
+          const runsUrl = new URL(`${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs`);
+          runsUrl.search = new URLSearchParams({head_sha: GITHUB_SHA, branch: 'main', event: 'push', per_page: '100'});
+          const response = await fetch(runsUrl, {headers, signal: AbortSignal.timeout(15000)});
+          if (!response.ok) throw new Error(`Cannot read CI status: HTTP ${response.status}`);
+          const {workflow_runs} = await response.json();
+          const run = workflow_runs.find(candidate => candidate.head_sha === GITHUB_SHA && candidate.head_branch === 'main' && candidate.event === 'push');
+          if (run?.status !== 'completed' || run.conclusion !== 'success') {
+            throw new Error('This commit needs a successful CI push run on main. Wait for CI to pass, then run publication again.');
+          }
+          console.log(`Passing CI: ${run.html_url}`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `ci-url=${run.html_url}\n`);
+
+          // New packages default to private. Refuse to update an existing public package.
+          for (const name of ['web', 'nginx']) {
+            const url = `${GITHUB_API_URL}/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${name}`;
+            const existing = await fetch(url, {headers, signal: AbortSignal.timeout(15000)});
+            if (existing.status === 404) continue;
+            if (!existing.ok) throw new Error(`Cannot verify ${name} package privacy: HTTP ${existing.status}`);
+            const metadata = await existing.json();
+            if (metadata.visibility !== 'private') throw new Error(`The existing ${name} package must be private before publication.`);
+          }
+          NODE
+
+      - name: Set unique image references
+        run: |
+          namespace="${GITHUB_REPOSITORY_OWNER,,}"
+          tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'WEB_IMAGE=ghcr.io/%s/web:%s\n' "$namespace" "$tag" >> "$GITHUB_ENV"
+          printf 'PROXY_IMAGE=ghcr.io/%s/nginx:%s\n' "$namespace" "$tag" >> "$GITHUB_ENV"
+
+      # A fresh publication candidate is built once, tested, and pushed without rebuilding.
+      - name: Build the web runtime image
+        timeout-minutes: 15
+        run: |
+          docker build --platform linux/amd64 --tag "$WEB_IMAGE" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --file apps/web/Dockerfile .
+
+      - name: Build the Nginx runtime image
+        timeout-minutes: 10
+        run: |
+          docker build --platform linux/amd64 --tag "$PROXY_IMAGE" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            apps/nginx
+
+      - name: Verify the finished containers together
+        timeout-minutes: 3
+        run: bash scripts/ci/smoke-containers.sh "$WEB_IMAGE" "$PROXY_IMAGE"
+
+      - name: Log in to GHCR with the temporary workflow token
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Publish both images and record their registry digests
+        timeout-minutes: 5
+        env:
+          CI_RUN_URL: ${{ steps.verified.outputs.ci-url }}
+        run: |
+          docker push "$WEB_IMAGE"
+          docker push "$PROXY_IMAGE"
+
+          web_digest=$(docker buildx imagetools inspect "$WEB_IMAGE" --format '{{.Manifest.Digest}}')
+          proxy_digest=$(docker buildx imagetools inspect "$PROXY_IMAGE" --format '{{.Manifest.Digest}}')
+          if ! [[ $web_digest =~ ^sha256:[0-9a-f]{64}$ && $proxy_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'The registry did not return two valid SHA256 manifest digests.\n' >&2
+            exit 1
+          fi
+          web_reference="${WEB_IMAGE%:*}@${web_digest}"
+          proxy_reference="${PROXY_IMAGE%:*}@${proxy_digest}"
+
+          # Only a complete successful pair receives a release summary.
+          {
+            printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
+            printf '[Passing CI](%s)\n\n' "$CI_RUN_URL"
+            printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\n```\n\n' "$web_reference" "$proxy_reference"
+            printf 'Both tested images are published. No VPS deployment was performed.\n'
+            printf 'Confirm both package pages show Private before the paired deployment.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\n' "$web_reference" "$proxy_reference"
+
+      - name: Remove registry login from the runner
+        if: always()
+        run: docker logout ghcr.io
