@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+# Image-only production deployment. Run with sudo -H; never builds on this VPS.
+set -Eeuo pipefail
+umask 077
+
+usage() {
+  printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE SOURCE_COMMIT\n' "$0" >&2
+  printf 'Images: full ghcr.io/jambo-finance/...@sha256: digest or downloaded sha256: image ID.\n' >&2
+  exit 2
+}
+
+(( EUID == 0 )) || { printf 'Run with sudo -H.\n' >&2; exit 1; }
+clear_cache=false
+if [[ ${1:-} == --clear-build-cache ]]; then clear_cache=true; shift; fi
+(( $# == 3 )) || usage
+[[ $3 =~ ^[0-9a-f]{40}$ ]] || usage
+revision=$3
+source_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+state=/etc/jambo-finance/deployment
+web_container=jambo-finance-web-web-1
+proxy_container=jambo-finance-nginx-nginx-1
+
+# Explicit local daemon/credential location; inherited shell variables must not
+# silently override a saved release's Compose interpolation values.
+docker() { command docker --config /root/.docker --host unix:///var/run/docker.sock "$@"; }
+unset WEB_IMAGE PROXY_IMAGE TLS_GID COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES
+unset COMPOSE_ENV_FILES COMPOSE_DISABLE_ENV_FILE DOCKER_CONTEXT DOCKER_HOST
+install -d -o root -g root -m 0700 "$state" "$state/releases"
+exec 9>/run/lock/jambo-finance-deploy.lock
+flock -n 9 || { printf 'Another deployment is running.\n' >&2; exit 1; }
+
+value() { sed -n "s/^$2=//p" "$1/release.env"; }
+release_path() {
+  [[ $1 =~ ^[a-z0-9-]+$ ]] || return 1
+  [[ -d $state/releases/$1 && ! -L $state/releases/$1 ]] || return 1
+  printf '%s/releases/%s\n' "$state" "$1"
+}
+pointer() {
+  local target
+  [[ -L $state/$1 ]] || return 1
+  target=$(readlink "$state/$1") || return 1
+  [[ $target == releases/* && $target != */*/* ]] || return 1
+  release_path "${target#releases/}" >/dev/null || return 1
+  printf '%s\n' "${target#releases/}"
+}
+set_pointer() {
+  ln -s "releases/$2" "$state/.$1-$$" || return 1
+  mv -Tf "$state/.$1-$$" "$state/$1"
+}
+compose() {
+  docker compose --project-name "jambo-finance-$2" --env-file "$1/release.env" \
+    --file "$1/compose.$2.yaml" "${@:3}"
+}
+write_release() {
+  local directory=$1
+  mkdir -m 0700 "$directory"
+  printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\nTLS_GID=%s\nREVISION=%s\n' \
+    "$2" "$3" "$tls_gid" "$4" > "$directory/release.env"
+  cp -- "$5/compose.web.yaml" "$5/compose.nginx.yaml" "$directory/"
+}
+ensure_image() {
+  docker image inspect "$1" >/dev/null 2>&1 || docker pull "$1" || return 1
+}
+resolve_image() {
+  local selector=$1 repository=$2 references reference selected='' count=0
+  if [[ $selector =~ ^ghcr\.io/jambo-finance/(web|nginx)@sha256:[0-9a-f]{64}$ && $selector == "$repository@"* ]]; then
+    ensure_image "$selector" >&2 || return 1
+    printf '%s\n' "$selector"
+  elif [[ $selector =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    references=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$selector") || return 1
+    while IFS= read -r reference; do
+      if [[ $reference == "$repository@sha256:"* && ${reference#*@sha256:} =~ ^[0-9a-f]{64}$ ]]; then
+        selected=$reference; count=$((count + 1))
+      fi
+    done <<< "$references"
+    (( count == 1 )) || { printf 'Expected exactly one registry digest for %s.\n' "$repository" >&2; return 1; }
+    printf '%s\n' "$selected"
+  else
+    printf 'Invalid image selector for %s.\n' "$repository" >&2; return 1
+  fi
+}
+check_image() {
+  local actual
+  actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}}|{{.Config.User}}|{{index .Config.Labels "org.opencontainers.image.revision"}}|{{index .Config.Labels "org.opencontainers.image.source"}}' "$1") || return 1
+  [[ $actual == "linux/amd64|$2|$revision|https://github.com/Jambo-Finance/jambo-finance" ]] || {
+    printf 'Unexpected platform, user, revision or source for %s.\n' "$1" >&2; return 1;
+  }
+}
+check_release() {
+  local directory=$1 selected actual url status attempt
+  for selected in "$web_container" "$proxy_container"; do
+    actual=$(docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$selected") || return 1
+    if [[ $selected == "$web_container" ]]; then
+      [[ $actual == "true|$(value "$directory" WEB_IMAGE)" ]] || return 1
+      [[ $(docker inspect --format '{{.State.Health.Status}}' "$selected") == healthy ]] || return 1
+    else
+      [[ $actual == "true|$(value "$directory" PROXY_IMAGE)" ]] || return 1
+    fi
+  done
+  docker exec "$proxy_container" nginx -t || return 1
+  for url in https://jambofinance.com/healthz https://jambofinance.com/en https://jambofinance.com/sw; do
+    status=''
+    for attempt in 1 2 3 4 5 6; do
+      status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --connect-timeout 5 --max-time 10 "$url") || status=''
+      [[ $status == 200 ]] && break
+      sleep 2
+    done
+    [[ $status == 200 ]] || { printf 'Acceptance failed: %s (%s).\n' "$url" "$status" >&2; return 1; }
+  done
+}
+start_release() {
+  local directory=$1
+  ensure_image "$(value "$directory" WEB_IMAGE)" || return 1
+  ensure_image "$(value "$directory" PROXY_IMAGE)" || return 1
+  compose "$directory" web up --detach --no-deps --no-build --pull never --wait --wait-timeout 120 web || return 1
+  compose "$directory" nginx up --detach --no-deps --no-build --pull never --wait --wait-timeout 30 nginx || return 1
+  check_release "$directory"
+}
+
+# A journal is written before replacing either service. A crash before the
+# current pointer advances restores the baseline; after it advances, acceptance
+# already passed and the next invocation only finishes the bookkeeping.
+recover_pending() {
+  local baseline candidate prior current directory
+  [[ -f $state/pending ]] || return 0
+  read -r baseline candidate prior < "$state/pending" || return 1
+  [[ $candidate != "$baseline" && $candidate != "$prior" ]] || return 1
+  directory=$(release_path "$baseline") || return 1
+  release_path "$candidate" >/dev/null || return 1
+  current=$(pointer current) || return 1
+  if [[ $current == "$candidate" ]]; then
+    set_pointer previous "$baseline" || return 1
+  else
+    [[ $current == "$baseline" ]] || return 1
+    printf 'Restoring the last accepted release %s.\n' "$baseline"
+    start_release "$directory" || return 1
+    if [[ $prior != none ]]; then
+      release_path "$prior" >/dev/null || return 1
+      set_pointer previous "$prior" || return 1
+    else
+      rm -f -- "$state/previous" || return 1
+    fi
+    rm -rf -- "$state/releases/$candidate" || return 1
+  fi
+  rm -- "$state/pending"
+}
+failed() {
+  local status=${1:-$?}
+  trap - ERR INT TERM
+  printf 'Deployment stopped; cleanup will not run before recovery.\n' >&2
+  if ! recover_pending; then
+    printf 'Automatic recovery failed. Retained release files and images were preserved in %s.\n' "$state" >&2
+  fi
+  # A rejected preflight has never replaced a service and needs no release record.
+  if [[ ! -e $state/pending && -n ${candidate_directory:-} && -d $candidate_directory ]]; then
+    local accepted
+    accepted=$(pointer current) || accepted=''
+    if [[ $accepted != "${candidate:-}" ]]; then rm -rf -- "$candidate_directory"; fi
+  fi
+  exit "$status"
+}
+trap failed ERR
+trap 'failed 130' INT
+trap 'failed 143' TERM
+
+recover_pending
+tls_gid=$(getent group jambo-finance-tls | cut -d: -f3)
+[[ $tls_gid =~ ^[1-9][0-9]*$ ]]
+docker network inspect jambo-finance-proxy >/dev/null
+web_image=$(resolve_image "$1" ghcr.io/jambo-finance/web)
+proxy_image=$(resolve_image "$2" ghcr.io/jambo-finance/nginx)
+check_image "$web_image" node
+check_image "$proxy_image" nginx
+
+stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
+if [[ ! -e $state/current && ! -L $state/current ]]; then
+  # The initial manual images have no GHCR recovery guarantee. Bind unique local
+  # aliases to the actual running IDs so they survive this first transition.
+  [[ $(docker inspect --format '{{.State.Running}}|{{.State.Health.Status}}' "$web_container") == 'true|healthy' ]]
+  [[ $(docker inspect --format '{{.State.Running}}' "$proxy_container") == true ]]
+  old_web=$(docker inspect --format '{{.Image}}' "$web_container")
+  old_proxy=$(docker inspect --format '{{.Image}}' "$proxy_container")
+  for selected in "$web_container" "$proxy_container"; do
+    if [[ $selected == "$web_container" ]]; then service=web; else service=nginx; fi
+    live_config=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$selected")
+    cmp -- "$source_directory/compose.$service.yaml" "$live_config" || {
+      printf 'The running Compose configuration differs; preserve/review it before adoption.\n' >&2; exit 1;
+    }
+  done
+  docker image tag "$old_web" "jambo-finance-web:recovery-$stamp"
+  docker image tag "$old_proxy" "jambo-finance-nginx:recovery-$stamp"
+  write_release "$state/releases/bootstrap-$stamp" "jambo-finance-web:recovery-$stamp" \
+    "jambo-finance-nginx:recovery-$stamp" legacy "$source_directory"
+  set_pointer current "bootstrap-$stamp"
+fi
+
+baseline=$(pointer current)
+baseline_directory=$(release_path "$baseline")
+prior=none
+if [[ -e $state/previous || -L $state/previous ]]; then prior=$(pointer previous); fi
+# Refuse to discard an unrecorded manual deployment's rollback baseline.
+for selected in "$web_container" "$proxy_container"; do
+  if [[ $selected == "$web_container" ]]; then field=WEB_IMAGE; else field=PROXY_IMAGE; fi
+  ensure_image "$(value "$baseline_directory" "$field")"
+  expected=$(docker image inspect --format '{{.Id}}' "$(value "$baseline_directory" "$field")")
+  actual=$(docker inspect --format '{{.Image}}' "$selected") || actual=''
+  [[ -z $actual || $actual == "$expected" ]] || {
+    printf 'Running images differ from the retained baseline; review manual changes first.\n' >&2; exit 1;
+  }
+done
+candidate=release-$stamp
+candidate_directory=$state/releases/$candidate
+write_release "$candidate_directory" "$web_image" "$proxy_image" "$revision" "$source_directory"
+compose "$candidate_directory" web config --quiet
+compose "$candidate_directory" nginx config --quiet
+compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
+
+if cmp -s "$candidate_directory/release.env" "$baseline_directory/release.env" && \
+   cmp -s "$candidate_directory/compose.web.yaml" "$baseline_directory/compose.web.yaml" && \
+   cmp -s "$candidate_directory/compose.nginx.yaml" "$baseline_directory/compose.nginx.yaml"; then
+  # Repair stopped/missing services without rotating away the real previous release.
+  if ! check_release "$baseline_directory"; then start_release "$baseline_directory"; fi
+  rm -rf -- "$candidate_directory"
+  printf 'The requested release is already running.\n'
+else
+  printf '%s %s %s\n' "$baseline" "$candidate" "$prior" > "$state/.pending-$$"
+  mv -T "$state/.pending-$$" "$state/pending"
+  start_release "$candidate_directory"
+  set_pointer current "$candidate"
+  recover_pending
+  printf 'Accepted release %s.\n' "$candidate"
+fi
+
+# A cleanup problem must never undo an accepted, healthy deployment.
+trap - ERR INT TERM
+# Call only after release acceptance, while holding the deployment lock.
+# keep_images must contain every current and previous release image reference.
+# This function never removes volumes, build caches, or other projects' images.
+cleanup_project_resources() {
+  local reference image_id keep_ids=$'\n' image_ids used_by references
+  local project remaining removal_output incomplete=0 unrelated
+  local -a owned_refs
+
+  if ! declare -p keep_images >/dev/null 2>&1; then
+    printf 'Cleanup refused: retained image references are missing.\n' >&2
+    return 1
+  fi
+  if (( ${#keep_images[@]} == 0 )); then
+    printf 'Cleanup refused: retained image references are empty.\n' >&2
+    return 1
+  fi
+  for reference in "${keep_images[@]}"; do
+    if ! image_id=$(docker image inspect --format '{{.Id}}' "$reference"); then
+      printf 'Cleanup refused: cannot identify retained image %s.\n' "$reference" >&2
+      return 1
+    fi
+    if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      printf 'Cleanup refused: invalid retained image identity.\n' >&2
+      return 1
+    fi
+    keep_ids+="$image_id"$'\n'
+  done
+
+  for project in jambo-finance-web jambo-finance-nginx; do
+    if ! docker container prune --force --filter "label=com.docker.compose.project=$project"; then
+      printf 'Cleanup incomplete: could not remove stopped %s containers.\n' "$project" >&2
+      incomplete=1
+    fi
+  done
+
+  if ! image_ids=$(docker image ls --all --no-trunc --quiet | sort -u); then
+    printf 'Cleanup incomplete: cannot list local images.\n' >&2
+    return 1
+  fi
+  while IFS= read -r image_id; do
+    [[ -n $image_id ]] || continue
+    if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      printf 'Cleanup skipped an unrecognized local image identity.\n' >&2
+      incomplete=1
+      continue
+    fi
+    [[ $keep_ids == *$'\n'"$image_id"$'\n'* ]] && continue
+
+    if ! used_by=$(docker ps --all --quiet --filter "ancestor=$image_id"); then
+      printf 'Cleanup skipped %s: container usage could not be verified.\n' "$image_id" >&2
+      incomplete=1
+      continue
+    fi
+    [[ -z $used_by ]] || continue
+
+    if ! references=$(docker image inspect --format '{{range .RepoTags}}{{println .}}{{end}}{{range .RepoDigests}}{{println .}}{{end}}' "$image_id"); then
+      printf 'Cleanup skipped %s: references could not be inspected.\n' "$image_id" >&2
+      incomplete=1
+      continue
+    fi
+    owned_refs=()
+    unrelated=0
+    while IFS= read -r reference; do
+      [[ -n $reference ]] || continue
+      if [[ $reference =~ ^(ghcr\.io/jambo-finance/(web|nginx)|jambo-finance-(web|nginx))(:[A-Za-z0-9_][A-Za-z0-9_.-]*|@sha256:[0-9a-f]{64})$ ]]; then
+        owned_refs+=("$reference")
+      else
+        unrelated=1
+      fi
+    done <<< "$references"
+    # Unknown/dangling images and images with any unrelated alias are preserved.
+    (( ${#owned_refs[@]} > 0 && unrelated == 0 )) || continue
+
+    # No force: Docker also refuses deletion if a container starts using it.
+    # Removing one name can also remove its digest alias; verify the final state.
+    if removal_output=$(docker image rm --no-prune "${owned_refs[@]}" 2>&1); then
+      :
+    fi
+    if ! remaining=$(docker image ls --all --no-trunc --quiet); then
+      printf 'Cleanup incomplete: could not verify image removal.\n' >&2
+      return 1
+    fi
+    if [[ $'\n'"$remaining"$'\n' == *$'\n'"$image_id"$'\n'* ]]; then
+      printf 'Cleanup incomplete: retained unused image %s.\n%s\n' "$image_id" "$removal_output" >&2
+      incomplete=1
+    else
+      printf 'Removed older project image %s.\n' "$image_id"
+    fi
+  done <<< "$image_ids"
+  return "$incomplete"
+}
+
+keep_images=()
+current=$(pointer current)
+previous=none
+if [[ -L $state/previous ]]; then previous=$(pointer previous); fi
+for retained in "$current" "$previous"; do
+  [[ $retained != none ]] || continue
+  directory=$(release_path "$retained")
+  keep_images+=("$(value "$directory" WEB_IMAGE)" "$(value "$directory" PROXY_IMAGE)")
+done
+cleanup_status=0
+cleanup_project_resources || cleanup_status=1
+for directory in "$state/releases/"*; do
+  [[ -d $directory && ! -L $directory ]] || continue
+  retained=${directory##*/}
+  [[ $retained == "$current" || $retained == "$previous" ]] && continue
+  rm -rf -- "$directory" || cleanup_status=1
+done
+for temporary in "$state"/.current-* "$state"/.previous-* "$state"/.pending-*; do
+  [[ -L $temporary || -f $temporary ]] || continue
+  rm -f -- "$temporary" || cleanup_status=1
+done
+
+if [[ $clear_cache == true ]]; then
+  # Explicit opt-in for this dedicated VPS's old default-builder cache. Future
+  # image-only deployments create no local build cache. Volumes are never pruned.
+  docker buildx --builder default prune --all --force || cleanup_status=1
+  if docker image inspect hello-world:latest >/dev/null 2>&1; then
+    demo_id=$(docker image inspect --format '{{.Id}}' hello-world:latest)
+    demo_users=$(docker ps --all --quiet --filter "ancestor=$demo_id")
+    if [[ -z $demo_users ]]; then
+      docker image rm --no-prune hello-world:latest || cleanup_status=1
+    fi
+  fi
+fi
+docker system df || cleanup_status=1
+if (( cleanup_status != 0 )); then
+  printf 'Release is running; some cleanup needs attention. Re-run this command to retry.\n' >&2
+  exit 1
+fi
+printf 'Retention complete: current and previous release retained.\n'
