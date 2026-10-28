@@ -17,8 +17,6 @@ if [[ ${1:-} == --clear-build-cache ]]; then clear_cache=true; shift; fi
 revision=$3
 source_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 state=/etc/jambo-finance/deployment
-web_container=jambo-finance-web-web-1
-proxy_container=jambo-finance-nginx-nginx-1
 
 # Explicit local daemon/credential location; inherited shell variables must not
 # silently override a saved release's Compose interpolation values.
@@ -50,6 +48,28 @@ set_pointer() {
 compose() {
   docker compose --project-name "jambo-finance-$2" --env-file "$1/release.env" \
     --file "$1/compose.$2.yaml" "${@:3}"
+}
+# Project/service labels survive a container rename and remain compatible with
+# older saved Compose files. Exclude temporary `compose run` containers.
+service_container() {
+  local service=$1 allow_missing=${2:-false} ids id selected='' count=0
+  ids=$(docker ps --all --quiet --no-trunc \
+    --filter "label=com.docker.compose.project=jambo-finance-$service" \
+    --filter "label=com.docker.compose.service=$service" \
+    --filter label=com.docker.compose.oneoff=False) || return 1
+  while IFS= read -r id; do
+    [[ -n $id ]] || continue
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
+    selected=$id; count=$((count + 1))
+  done <<< "$ids"
+  if (( count == 1 )); then
+    printf '%s\n' "$selected"
+  elif (( count == 0 )) && [[ $allow_missing == true ]]; then
+    return 0
+  else
+    printf 'Expected one %s service container; found %s.\n' "$service" "$count" >&2
+    return 1
+  fi
 }
 write_release() {
   local directory=$1
@@ -87,17 +107,18 @@ check_image() {
   }
 }
 check_release() {
-  local directory=$1 selected actual url status attempt
-  for selected in "$web_container" "$proxy_container"; do
+  local directory=$1 service selected actual url status attempt
+  for service in web nginx; do
+    selected=$(service_container "$service") || return 1
     actual=$(docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$selected") || return 1
-    if [[ $selected == "$web_container" ]]; then
+    if [[ $service == web ]]; then
       [[ $actual == "true|$(value "$directory" WEB_IMAGE)" ]] || return 1
       [[ $(docker inspect --format '{{.State.Health.Status}}' "$selected") == healthy ]] || return 1
     else
       [[ $actual == "true|$(value "$directory" PROXY_IMAGE)" ]] || return 1
     fi
   done
-  docker exec "$proxy_container" nginx -t || return 1
+  docker exec "$selected" nginx -t || return 1
   for url in https://jambofinance.com/healthz https://jambofinance.com/en https://jambofinance.com/sw; do
     status=''
     for attempt in 1 2 3 4 5 6; do
@@ -177,6 +198,8 @@ stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
 if [[ ! -e $state/current && ! -L $state/current ]]; then
   # The initial manual images have no GHCR recovery guarantee. Bind unique local
   # aliases to the actual running IDs so they survive this first transition.
+  web_container=$(service_container web)
+  proxy_container=$(service_container nginx)
   [[ $(docker inspect --format '{{.State.Running}}|{{.State.Health.Status}}' "$web_container") == 'true|healthy' ]]
   [[ $(docker inspect --format '{{.State.Running}}' "$proxy_container") == true ]]
   old_web=$(docker inspect --format '{{.Image}}' "$web_container")
@@ -200,11 +223,13 @@ baseline_directory=$(release_path "$baseline")
 prior=none
 if [[ -e $state/previous || -L $state/previous ]]; then prior=$(pointer previous); fi
 # Refuse to discard an unrecorded manual deployment's rollback baseline.
-for selected in "$web_container" "$proxy_container"; do
-  if [[ $selected == "$web_container" ]]; then field=WEB_IMAGE; else field=PROXY_IMAGE; fi
+for service in web nginx; do
+  if [[ $service == web ]]; then field=WEB_IMAGE; else field=PROXY_IMAGE; fi
   ensure_image "$(value "$baseline_directory" "$field")"
   expected=$(docker image inspect --format '{{.Id}}' "$(value "$baseline_directory" "$field")")
-  actual=$(docker inspect --format '{{.Image}}' "$selected") || actual=''
+  selected=$(service_container "$service" true)
+  actual=''
+  if [[ -n $selected ]]; then actual=$(docker inspect --format '{{.Image}}' "$selected"); fi
   [[ -z $actual || $actual == "$expected" ]] || {
     printf 'Running images differ from the retained baseline; review manual changes first.\n' >&2; exit 1;
   }

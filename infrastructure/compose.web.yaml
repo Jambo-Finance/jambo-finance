@@ -2,6 +2,7 @@ name: jambo-finance-web
 
 services:
   web:
+    container_name: jambo-finance-web
     image: '${WEB_IMAGE:?Set WEB_IMAGE to the reviewed web image}'
     platform: linux/amd64
     init: true

@@ -2,6 +2,7 @@ name: jambo-finance-nginx
 
 services:
   nginx:
+    container_name: jambo-finance-nginx
     image: '${PROXY_IMAGE:?Set PROXY_IMAGE to the reviewed Nginx image}'
     platform: linux/amd64
     restart: unless-stopped
