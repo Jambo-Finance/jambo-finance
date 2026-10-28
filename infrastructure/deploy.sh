@@ -5,16 +5,26 @@ umask 077
 
 usage() {
   printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE SOURCE_COMMIT\n' "$0" >&2
+  printf '       sudo -H bash %s --rehearse-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf 'Images: full ghcr.io/jambo-finance/...@sha256: digest or downloaded sha256: image ID.\n' >&2
   exit 2
 }
 
 (( EUID == 0 )) || { printf 'Run with sudo -H.\n' >&2; exit 1; }
 clear_cache=false
-if [[ ${1:-} == --clear-build-cache ]]; then clear_cache=true; shift; fi
-(( $# == 3 )) || usage
-[[ $3 =~ ^[0-9a-f]{40}$ ]] || usage
-revision=$3
+mode=deploy
+if [[ ${1:-} == --rehearse-rollback ]]; then
+  mode=rehearse
+  shift
+  (( $# == 2 )) || usage
+  reviewed_current=$1
+  reviewed_previous=$2
+else
+  if [[ ${1:-} == --clear-build-cache ]]; then clear_cache=true; shift; fi
+  (( $# == 3 )) || usage
+  [[ $3 =~ ^[0-9a-f]{40}$ ]] || usage
+  revision=$3
+fi
 source_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 state=/etc/jambo-finance/deployment
 
@@ -186,6 +196,58 @@ trap 'failed 130' INT
 trap 'failed 143' TERM
 
 recover_pending
+if [[ $mode == rehearse ]]; then
+  baseline=$(pointer current)
+  prior=$(pointer previous)
+  [[ $baseline == "$reviewed_current" && $prior == "$reviewed_previous" ]] || {
+    printf 'Saved releases changed since review; stop and review current/previous again.\n' >&2; exit 1;
+  }
+  baseline_directory=$(release_path "$baseline")
+  previous_directory=$(release_path "$prior")
+  [[ ! -e $state/pending ]] || { printf 'Recovery journal is still present.\n' >&2; false; }
+  cmp -s "$baseline_directory/release.env" "$previous_directory/release.env" || {
+    printf 'This naming rehearsal requires identical image/settings references.\n' >&2; exit 1;
+  }
+  check_release "$baseline_directory"
+  candidate=rehearsal-$(date -u +%Y%m%dt%H%M%Sz)-$$
+  candidate_directory=$state/releases/$candidate
+  mkdir -m 0700 "$candidate_directory"
+  for service in web nginx; do
+    current_file=$baseline_directory/compose.$service.yaml
+    previous_file=$previous_directory/compose.$service.yaml
+    [[ $(docker inspect --format '{{.Name}}' "$(service_container "$service")") == "/jambo-finance-$service" ]] || {
+      printf 'Current %s container does not have its expected fixed name.\n' "$service" >&2; false;
+    }
+    grep -Fxq "    container_name: jambo-finance-$service" "$current_file"
+    sed "/^    container_name: jambo-finance-$service$/d" "$current_file" > "$candidate_directory/compare.yaml"
+    cmp -s "$candidate_directory/compare.yaml" "$previous_file" || {
+      printf 'Rehearsal refused: %s configuration differs beyond the approved names.\n' "$service" >&2; false;
+    }
+    cp -- "$previous_file" "$candidate_directory/compose.$service.yaml"
+  done
+  rm -- "$candidate_directory/compare.yaml"
+  cp -- "$previous_directory/release.env" "$candidate_directory/release.env"
+  compose "$candidate_directory" web config --quiet
+  compose "$candidate_directory" nginx config --quiet
+  compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
+  printf '%s %s %s\n' "$baseline" "$candidate" "$prior" > "$state/.pending-$$"
+  mv -T "$state/.pending-$$" "$state/pending"
+  start_release "$candidate_directory"
+  printf 'Previous configuration restored and verified:\n'
+  for service in web nginx; do
+    docker inspect --format '{{.Name}}' "$(service_container "$service")"
+  done
+  recover_pending
+  [[ $(pointer current) == "$baseline" && $(pointer previous) == "$prior" ]] || {
+    printf 'Release pointers changed during rehearsal; review saved state.\n' >&2; false;
+  }
+  printf 'Current configuration restored and verified:\n'
+  for service in web nginx; do
+    docker inspect --format '{{.Name}}' "$(service_container "$service")"
+  done
+  printf 'Rollback rehearsal complete; current/previous history is unchanged.\n'
+  exit 0
+fi
 tls_gid=$(getent group jambo-finance-tls | cut -d: -f3)
 [[ $tls_gid =~ ^[1-9][0-9]*$ ]]
 docker network inspect jambo-finance-proxy >/dev/null
