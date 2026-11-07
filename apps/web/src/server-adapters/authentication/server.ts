@@ -8,8 +8,11 @@ import { nextCookies } from 'better-auth/next-js';
 import { after } from 'next/server';
 import * as authenticationSchema from '../../database/authentication';
 import { getDatabase } from '../database';
+import { serializeAuthenticatorOperations } from './authenticator';
 import { sendVerificationEmail } from './email';
+import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
+import { recoveryCodeTracking } from './recovery-codes';
 import { recordSessionEvidence } from './session-evidence';
 
 function getSessionExpiryTime(expiresAt: unknown): number {
@@ -32,10 +35,16 @@ function createAuthentication() {
     throw new Error('BETTER_AUTH_URL is required for authentication.');
   }
 
+  const {
+    authenticationDatabase,
+    guardAuthenticatorOperations,
+    bindSignInChallenge,
+  } = serializeAuthenticatorOperations(getDatabase());
+
   return betterAuth({
     ...authenticationOptions,
 
-    database: drizzleAdapter(getDatabase(), {
+    database: drizzleAdapter(authenticationDatabase, {
       provider: 'pg',
       schema: authenticationSchema,
       transaction: true,
@@ -80,6 +89,11 @@ function createAuthentication() {
     },
 
     databaseHooks: {
+      verification: {
+        create: {
+          before: bindSignInChallenge,
+        },
+      },
       session: {
         create: {
           async before(session, context) {
@@ -128,7 +142,14 @@ function createAuthentication() {
       },
     },
 
-    plugins: [...authenticationOptions.plugins, nextCookies()],
+    plugins: [
+      ...authenticationOptions.plugins.map((plugin) =>
+        plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin) : plugin,
+      ),
+      recoveryCodeTracking(),
+      confirmLogout(getDatabase()),
+      nextCookies(),
+    ],
   });
 }
 

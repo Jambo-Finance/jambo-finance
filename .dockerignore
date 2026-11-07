@@ -29,6 +29,7 @@ tmp
 **/coverage
 **/playwright-report
 **/test-results
+**/tests
 **/*.tsbuildinfo
 
 # Environment files and private keys stay outside the build context

@@ -27,6 +27,7 @@ export const user = pgTable(
       .notNull(),
     twoFactorEnabled: boolean('two_factor_enabled').default(false),
 
+    authenticatorVersion: text('authenticator_version'),
     recoveryCodesVersion: text('recovery_codes_version'),
     recoveryCodesAcknowledgedVersion: text(
       'recovery_codes_acknowledged_version',
@@ -120,6 +121,7 @@ export const verification = pgTable(
     id: text('id').primaryKey(),
     identifier: text('identifier').notNull(),
     value: text('value').notNull(),
+    authenticatorVersion: text('authenticator_version'),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()

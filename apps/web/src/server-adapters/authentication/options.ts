@@ -13,10 +13,16 @@ function requireVerifiedPasskey(userVerified: boolean | undefined): void {
 }
 
 export const authenticationOptions = {
-  appName: 'JamboFinance',
+  appName: 'Jambo Finance',
 
   user: {
     additionalFields: {
+      authenticatorVersion: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
       recoveryCodesVersion: {
         type: 'string',
         required: false,
@@ -66,6 +72,22 @@ export const authenticationOptions = {
   },
 
   plugins: [
+    {
+      id: 'authenticator-version-schema' as const,
+      schema: {
+        verification: {
+          fields: {
+            authenticatorVersion: {
+              type: 'string',
+              required: false,
+              input: false,
+              returned: false,
+            },
+          },
+        },
+      },
+    },
+
     twoFactor({
       issuer: 'JamboFinance',
     }),
