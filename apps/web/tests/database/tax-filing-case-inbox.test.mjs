@@ -331,20 +331,20 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     const filing = await newRequest();
     const view = await workspace(founder, filing);
     assert.equal(view.access.kind, 'manager');
-    assert.deepEqual(view.permissions, { manageSupport: true, staffReply: null, clientReply: null });
+    assert.deepEqual(view.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: false });
   });
   await t.test('self-pickup survives workspace refresh and revocation disables only staff reply', async () => {
     const filing = await newRequest();
     const grant = await assign(filing, founder);
     const pickedUp = await workspace(founder, filing);
     assert.equal(pickedUp.access.kind, 'manager');
-    assert.deepEqual(pickedUp.permissions, { manageSupport: true, staffReply: { grantId: grant.grantId }, clientReply: null });
+    assert.deepEqual(pickedUp.permissions, { manageSupport: true, staffReply: { grantId: grant.grantId }, clientReply: null, pickSupportStaff: false });
     await runtime.revokeSupport(founder.headers, { taxFilingCaseId: filing.taxFilingCase.id,
       grantId: grant.grantId, expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision,
       reason: 'Synthetic self-pickup revoke', requestId: randomUUID() });
     const revoked = await workspace(founder, filing);
     assert.equal(revoked.access.kind, 'manager');
-    assert.deepEqual(revoked.permissions, { manageSupport: true, staffReply: null, clientReply: null });
+    assert.deepEqual(revoked.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: false });
     assert.equal((await workspace(client, filing)).permissions.clientReply.membershipRevision, 1);
   });
   await t.test('workspace computes client and staff reply permission independently', async () => {
@@ -354,13 +354,13 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     const view = await workspace(person, own);
     assert.equal(view.access.kind, 'staff');
     assert.deepEqual(view.permissions, { manageSupport: false, staffReply: { grantId: grant.grantId },
-      clientReply: { membershipRevision: 1 } });
+      clientReply: { membershipRevision: 1 }, pickSupportStaff: false });
     const clientView = await workspace(client, await newRequest());
     assert.deepEqual(clientView.permissions, { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
     const manager = await newStaff({ manager: true });
     const managerOwn = await workspace(manager, await newRequest(manager));
     assert.equal(managerOwn.access.kind, 'manager');
-    assert.deepEqual(managerOwn.permissions, { manageSupport: true, staffReply: null, clientReply: { membershipRevision: 1 } });
+    assert.deepEqual(managerOwn.permissions, { manageSupport: true, staffReply: null, clientReply: { membershipRevision: 1 }, pickSupportStaff: false });
   });
   await t.test('suspended staff retain only independently granted client workspace permissions', async () => {
     const person = await newStaff();

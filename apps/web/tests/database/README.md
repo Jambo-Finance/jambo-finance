@@ -111,7 +111,7 @@ new chain suite supplies actual migration-history integration evidence below.
 pnpm exec node --test tests/database/tax-filing-case-client.test.mjs tests/database/migration-chain.test.mjs tests/database/tax-filing-case-schema.test.mjs tests/database/tax-filing-case-support.test.mjs tests/database/founder-provisioning.test.mjs
 ```
 
-The renamed seven suites pass198 Node tests (191 child checks and seven parents),
+The rename checkpoint passed198 Node tests (191 child checks and seven parents),
 with no failures or skips:134 service/schema/provisioning tests plus64 migration
 tests. Historical checkpoints passed150 and192; those do not verify0006. The
 chain suite retains49 child checks plus its parent; the two-stage upgrade suite
@@ -180,7 +180,49 @@ UUID ties and PostgreSQL microsecond cursors. Independent connections observe bo
 winner orders for membership/grant revocation, staff suspension and all four native
 session deletion handlers. Post-wait/final expiry denies stale responses. The
 restricted-role chain also verifies list and workspace permission projections.
-These are server-service checks, not implemented queue/workspace UI or roster names.
+Those checks established server data services, not rendered queue/workspace UI.
+The named roster has the separate coverage below.
+
+## Named support roster and founder-only staff picker
+
+```sh
+pnpm exec node --test tests/database/tax-filing-case-team.test.mjs
+```
+
+This suite adds28 child checks plus its parent (29 Node tests). It calls the real
+`readTaxFilingCaseSupportTeam`, `listAssignableSupportStaff` and workspace services
+through signed native sessions. Synthetic bootstrap rows model the provisioner's
+retained initial evidence; the earlier provisioning suite independently tests the
+controlled two-founder tool. No real founder or database is used.
+
+Checks cover worker-versus-assigner names, primary/additional support, founder
+participation, exact safe fields, absent/duplicate names, missing/altered founder
+evidence, revision changes and removed current capabilities. Client-only responses
+exclude internal fields; generic managers cannot enter the founder picker. A
+54-member fixture proves default25/max50 pages and full continuation without losing
+helpers. Suspending a selected candidate before assignment denies the actual write
+with no new grant/audit. Picker results never become credentials.
+
+The SQL regression observes both single-table and joined projections retaining
+the outer `"user"."id"` reference. Drizzle elides ordinary column qualifiers in a
+single-table selection, so a bare `id` inside the audit subquery would resolve to
+the wrong row. Actual founder/nonfounder database outcomes accompany that check.
+
+Independent connections establish both roster-read/grant-revoke and roster-read/
+actor-suspension orders using `pg_blocking_pids`. Native sign-out/single/all/other
+session deletion denies both reads; opposing native-deletion/read orders and
+post-wait/final session expiry are covered. These test elapsed expiry at the final
+server check, not delivery time. Other teammates' eligibility/name projections are
+statement-time display facts; no new late user/staff locks are taken.
+
+Whole-domain snapshots and observed statements prove no business writes. A
+restricted synthetic login has SELECT plus the narrow UPDATE columns PostgreSQL
+requires for row locks. It reads both services, cannot promote/insert audits/delete
+grants, and fails when its staff-row lock privilege is removed. This is fixture
+permission evidence, not production privileges or row-level database isolation.
+The runtime exposes only the two new public service functions, not their internal
+projection/permission helpers. No React picker, routes, Auth code, package or
+migration change is part of this increment.
 
 ## Populated semantic upgrades
 
@@ -193,8 +235,8 @@ The suite checks retained constraints, absent superseded names and exact journal
 repeats. Old SQL identifiers in this test are historical inputs, not current
 application definitions. No real database, founder or production role is used.
 
-Run all seven maintained suites from `apps/web`:
+Run all eight maintained suites from `apps/web`:
 
 ```sh
-pnpm exec node --test tests/database/tax-filing-case-schema.test.mjs tests/database/tax-filing-case-support.test.mjs tests/database/tax-filing-case-client.test.mjs tests/database/founder-provisioning.test.mjs tests/database/migration-chain.test.mjs tests/database/tax-filing-case-inbox.test.mjs tests/database/tax-filing-case-migrations.test.mjs
+pnpm exec node --test tests/database/tax-filing-case-schema.test.mjs tests/database/tax-filing-case-support.test.mjs tests/database/tax-filing-case-client.test.mjs tests/database/founder-provisioning.test.mjs tests/database/migration-chain.test.mjs tests/database/tax-filing-case-inbox.test.mjs tests/database/tax-filing-case-migrations.test.mjs tests/database/tax-filing-case-team.test.mjs
 ```

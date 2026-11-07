@@ -2,21 +2,11 @@ import 'server-only';
 
 import { and, asc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit';
-import { taxFilingCaseClientAccess, taxFilingCaseSupportGrant, taxFilingCase } from '../../database/tax-filing-cases';
+import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-filing-cases';
 import { taxFilingCaseMessage } from '../../database/conversations';
 import { accessDenied, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withTaxFilingCase } from './context';
 import type { TaxFilingCaseContext } from './context';
-
-async function currentGrant(context: TaxFilingCaseContext, grantId?: string) {
-  const staff = context.staff.get(context.actor.userId);
-  if (!handlesSupport(staff)) return undefined;
-  const [grant] = await context.transaction.select({ id: taxFilingCaseSupportGrant.id }).from(taxFilingCaseSupportGrant).where(and(
-    eq(taxFilingCaseSupportGrant.taxFilingCaseId, context.taxFilingCase.id), eq(taxFilingCaseSupportGrant.staffUserId, context.actor.userId),
-    eq(taxFilingCaseSupportGrant.staffRevision, staff.revision), isNull(taxFilingCaseSupportGrant.revokedAt),
-    grantId ? eq(taxFilingCaseSupportGrant.id, grantId) : undefined,
-  ));
-  return grant;
-}
+import { canPickSupportStaff, currentSupportGrant, supportTeamPage } from './team';
 
 function messageDto(message: typeof taxFilingCaseMessage.$inferSelect) {
   return { id: message.id, number: message.messageNumber.toString(), authorUserId: message.authorUserId,
@@ -31,7 +21,7 @@ export async function replyAsStaff(headers: Headers, value: unknown) {
   const body = boundedText(input.body, 32768);
 
   return withTaxFilingCase(headers, taxFilingCaseId, { write: true }, async (context) => {
-    if (!await currentGrant(context, grantId)) accessDenied();
+    if (!await currentSupportGrant(context, grantId)) accessDenied();
     // A revoked retry cannot retrieve its previous message, and a queued reply
     // cannot adopt a newly issued grant just because the person is still staff.
     return appendMessage(context, requestId, body);
@@ -94,7 +84,7 @@ export async function readTaxFilingCaseWorkspace(headers: Headers, value: unknow
   return withTaxFilingCase(headers, taxFilingCaseId, { write: false }, async (context) => {
     const staff = context.staff.get(context.actor.userId);
     const manageSupport = handlesSupport(staff) && staff.canManageSupport;
-    const grant = await currentGrant(context);
+    const grant = await currentSupportGrant(context);
     const [membership] = await context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
       .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCaseId),
         eq(taxFilingCaseClientAccess.userId, context.actor.userId), isNull(taxFilingCaseClientAccess.revokedAt)));
@@ -109,9 +99,12 @@ export async function readTaxFilingCaseWorkspace(headers: Headers, value: unknow
     const page = messages.slice(0, limit).map(messageDto);
     // Reading/management and each reply mode are independent. These are current
     // UI hints, not credentials; every subsequent mutation rechecks its own grant.
+    const internal = access.kind !== 'client';
     return { taxFilingCase: context.taxFilingCase, access,
       permissions: { manageSupport, staffReply: grant ? { grantId: grant.id } : null,
-        clientReply: membership ? { membershipRevision: membership.revision } : null }, messages: page,
+        clientReply: membership ? { membershipRevision: membership.revision } : null,
+        ...(internal ? { pickSupportStaff: await canPickSupportStaff(context) } : {}) },
+      ...(internal ? { supportTeam: await supportTeamPage(context, 25) } : {}), messages: page,
       nextAfter: messages.length > limit ? page[page.length - 1].number : null };
   });
 }

@@ -19,6 +19,8 @@ initialization. `support.ts` owns staff assignment and revocation.
 bounded client, assigned-staff and manager tax filing case lists. Each
 imports `server-only`, preventing accidental use in client bundles. Existing
 Auth and database modules are consumed without modification.
+`team.ts` owns the named support roster, the founder-only staff directory and the
+shared effective-support-grant lookup used by replies and workspace reads.
 
 `withTaxFilingCase` first calls Auth's `resolveCurrentSession` before opening a transaction.
 Auth keeps the session token privately; tax filing case code receives an opaque user/session
@@ -129,6 +131,68 @@ The refreshed workspace also returns independent `permissions.manageSupport`,
 management access does not imply reply access. After explicit self-assignment,
 refresh returns the founder's actual reply grant. These are UI hints: every write
 still checks current session, eligibility and exact grant/membership again.
+
+## Named support roster and founder-only picker data
+
+`readTaxFilingCaseSupportTeam(headers, { taxFilingCaseId, cursor?, limit? })` is
+internal to current support managers and staff with an effective grant for that
+case. Client membership alone does not allow it. Each member contains only
+`userId`, `fullName`, `role` (`founder` or `supportStaff`) and `supportRole`
+(`primary` or `additional`). UI labels should read **Primary support** and
+**Additional support**. Names come from the assigned worker's Auth `user.name`,
+never the assigning founder. A founder appears as a participant only with their
+own effective grant. Assigning someone does not join the founder to the team.
+
+The name is trimmed display data, not verified legal-name evidence. Empty names
+return null; the UI must explicitly show a missing-name state and founders must
+confirm useful staff names operationally. Never infer authority from a name or
+email domain, fall back to exposing email, or require an invented two-word rule.
+Render display names as escaped text. No preparation/reviewer/document roles are
+inferred from support eligibility or bootstrap evidence.
+
+Roster pages default to25, cap at50, and order primary first then stable user ID.
+`nextCursor` is null or `{ supportRole, userId }`; use it to load the remainder,
+not to silently hide additional contributors. Every page reauthorizes. Revoked
+grants, suspended/nonhandling staff and mismatched eligibility generations are
+omitted. Other members' names and eligibility are statement-time display facts,
+not locked snapshots or authority for later operations.
+
+Internal workspace reads include `supportTeam` (the first25 members and its
+continuation cursor) and `permissions.pickSupportStaff`. Client-only workspace
+reads keep their prior shape: neither field is returned, including for suspended
+staff using independent client membership. Inbox rows remain minimized metadata;
+load the roster after selecting a workspace instead of issuing an unbounded team
+query for every queue row. Named queue rows remain later UI/API composition work.
+
+`listAssignableSupportStaff(headers, { taxFilingCaseId, afterUserId?, limit? })`
+is the staff picker's server data function. It requires current active support
+handling/management capability **and** retained controlled-founder bootstrap
+evidence. The evidence must have the provisioner's initial typed facts and null
+actor/session/case/resource fields. Current revision need not remain1; suspension
+or removed capability still denies. Company email, Lark membership and generic
+management capability without that provenance do not open the directory. This
+depends on controlled provisioning and trusted append-only audit custody; it is
+not protection against a compromised database/operator.
+
+Picker rows contain only `userId`, `fullName` and `role`. Active support handlers
+are ordered/paged by stable user ID, default25/max50, with `nextAfterUserId` or
+null. Candidate eligibility matches assignment's handler predicate. A row does
+not prove a currently verified session, grant case access or authorize documents.
+The selected person's eligibility is rechecked under locks by `assignSupport`.
+Names/eligibility can change between pages; these are current pages, not a saved
+directory snapshot.
+
+Both functions reuse user → session → actor staff → case locks and the final
+session check. Workspace projections reuse its existing transaction, without a
+nested Auth call or new earlier-order locks. There are no new tables, packages,
+jobs, running services, routes or rendered React picker in this increment.
+
+**Existing mutation boundary:** `assignSupport`/`revokeSupport` still require
+current management capability; they do not independently check bootstrap history.
+Only controlled founder provisioning may grant that capability under the current
+policy. The new picker enforces the narrower founder test, but hiding it is not a
+replacement for mutation authorization. A future delegated-management policy or
+founder-proof mutation guard needs its own explicit policy/test change.
 
 ## Tax filing case lists
 

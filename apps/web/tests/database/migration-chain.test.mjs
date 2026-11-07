@@ -270,9 +270,9 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.equal((await runtime.listTaxFilingCases(founder.headers, { scope: 'manager' })).taxFilingCases.length, 2);
     await denied(() => runtime.listTaxFilingCases(customer.headers, { scope: 'manager' }));
     assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(founder.headers, { taxFilingCaseId: row.id })).permissions,
-      { manageSupport: true, staffReply: null, clientReply: null });
+      { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: true });
     assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(staff.headers, { taxFilingCaseId: row.id })).permissions,
-      { manageSupport: false, staffReply: { grantId: grant.grantId }, clientReply: null });
+      { manageSupport: false, staffReply: { grantId: grant.grantId }, clientReply: null, pickSupportStaff: false });
     assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: row.id })).permissions,
       { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
     assert.deepEqual(await state(row.id), before);
