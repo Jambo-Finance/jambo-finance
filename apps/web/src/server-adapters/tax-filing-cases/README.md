@@ -1,42 +1,45 @@
-# Filing request services
+# Tax filing case services
 
 This is server-only code, with no Route Handler, Server Action or public endpoint.
-It consumes the existing Auth session contract and six filing request tables. Additive
-migrations0004–0005 are generated for review and tested only in disposable
+It consumes the existing Auth session contract and six tax filing case tables. Additive
+migrations0004–0006 are generated for review and tested only in disposable
 databases; they have not been applied to an application database. The record is
-a filing request, its screen is a filing workspace, and preparation follows a
-filing workflow. A tax return is the prepared artifact. General technical support
-is separate. Historical0004 identities remain unchanged;0005 renames them in place.
+a tax filing case, its screen is a tax filing workspace, and preparation
+follows a tax filing workflow. A tax return is the prepared artifact. General technical support
+is separate. Historical migrations0000–0005 retain their identities and bytes.
+0005 is the prior filing_request rename;0006 renames those retained tables/columns/
+constraints/indexes and the creation audit label to tax_filing_case in place,
+preserving record IDs, messages, revisions and grant history.
 
 ## How the files connect
 
 `context.ts` owns the common transaction boundary. `creation.ts` owns draft
 initialization. `support.ts` owns staff assignment and revocation.
 `conversations.ts` owns staff/client replies and bounded reads. `inbox.ts` owns
-bounded client, assigned-staff and manager filing lists. Each
+bounded client, assigned-staff and manager tax filing case lists. Each
 imports `server-only`, preventing accidental use in client bundles. Existing
 Auth and database modules are consumed without modification.
 
-`withFilingRequest` first calls Auth's `resolveCurrentSession` before opening a transaction.
-Auth keeps the session token privately; filing request code receives an opaque user/session
+`withTaxFilingCase` first calls Auth's `resolveCurrentSession` before opening a transaction.
+Auth keeps the session token privately; tax filing case code receives an opaque user/session
 binding. Input cannot choose the author, audit actor or founder role.
 
 Inside READ COMMITTED, involved Auth users are locked in sorted ID order, then
 `recheckCurrentSession` locks/checks the actor session, then staff records are
-locked in the same sorted order, then the filing request. Writes take a filing request UPDATE lock;
+locked in the same sorted order, then the tax filing case. Writes take a tax filing case UPDATE lock;
 reads take SHARE. Staff eligibility updates conflict with the staff SHARE lock;
-filing request revocation conflicts with the filing request lock; session deletion conflicts with
+tax filing case revocation conflicts with the tax filing case lock; session deletion conflicts with
 the session SHARE lock. A five-second lock timeout bounds contention.
 
 Waiting does not stop time. Session expiry is checked after domain locks, before
 fresh writes and again before transaction completion. Late expiry rolls back
 earlier writes. This establishes validity at that check, not at eventual network
-delivery. The ordinary Auth session API never runs inside held filing request/session locks,
+delivery. The ordinary Auth session API never runs inside held tax filing case/session locks,
 where its expired-session cleanup could wait against our own transaction.
 
 ## Creating an own draft
 
-`createFilingRequest(headers, { taxYear, serviceCode, creationRequestId })` requires a
+`createTaxFilingCase(headers, { taxYear, serviceCode, creationRequestId })` requires a
 current verified-email session. Only `individual_return` is supported; years
 1900–9999 are structurally valid, not a claim of tax-year eligibility. Actor,
 creator, initial membership, DRAFT state and permissions are server-owned.
@@ -45,17 +48,17 @@ Callers cannot create on behalf of another account or choose workflow/staff powe
 Creation reuses `lockActor` for sorted account→session locking, timeouts and
 same-transaction expiry checks. It inserts with the existing unique
 `(created_by_user_id, creation_request_id)` key and `ON CONFLICT DO NOTHING`.
-A separate READ COMMITTED statement reads/locks the filing request after any conflicting
+A separate READ COMMITTED statement reads/locks the tax filing case after any conflicting
 insert commits. No new advisory lock, stronger account lock, table or migration
 is needed.
 
-For a new filing request, the transaction saves the creator's client membership plus
-`filing_request.created` and `client.granted` audits. Membership/audit failure or late expiry
+For a new tax filing case, the transaction saves the creator's client membership plus
+`tax_filing_case.created` and `client.granted` audits. Membership/audit failure or late expiry
 rolls back all writes. A retry requires current unrevoked membership before
-comparing payload or returning its filing request. Changed valid year conflicts; unsupported
+comparing payload or returning its tax filing case. Changed valid year conflicts; unsupported
 service is invalid. Missing/revoked membership is never repaired. The receipt
-contains current filing request metadata and membership revision, not a frozen initial
-screen. Different keys can create filing requests for the same year; no product duplicate-
+contains current tax filing case metadata and membership revision, not a frozen initial
+screen. Different keys can create tax filing cases for the same year; no product duplicate-
 return rule is invented here.
 
 This establishes conversation access only, not taxpayer/spouse representation,
@@ -63,9 +66,9 @@ identity approval, tax documents, preparation, signing or filing authority.
 
 ## Assignment and revocation
 
-`assignSupport(headers, input)` accepts only `filingRequestId`, `staffUserId`, `kind`
-(`primary` or `escalation`), `expectedFilingRequestRevision`, `reason` and `requestId`.
-`revokeSupport` accepts `filingRequestId`, `grantId`, `expectedFilingRequestRevision`, `reason` and
+`assignSupport(headers, input)` accepts only `taxFilingCaseId`, `staffUserId`, `kind`
+(`primary` or `escalation`), `expectedTaxFilingCaseRevision`, `reason` and `requestId`.
+`revokeSupport` accepts `taxFilingCaseId`, `grantId`, `expectedTaxFilingCaseRevision`, `reason` and
 `requestId`. UUIDs use v4, matching current generated IDs. Actor identity always
 comes from Auth.
 
@@ -75,14 +78,14 @@ public signup never grants it. Ordinary staff cannot assign themselves. A founde
 can explicitly assign themselves before replying. Targets must be active handlers.
 
 Assignment discovers existing grant owners before acquiring locks, then revalidates
-the snapshot under the filing request lock. A changed snapshot returns a refresh/retry
+the snapshot under the tax filing case lock. A changed snapshot returns a refresh/retry
 conflict instead of acquiring earlier-order locks late. Manager permission is
 checked before exposing that conflict. Replacement revokes primary/target slots
 before inserting a new grant UUID. Historical revocations are never cleared.
 Captured staff eligibility revisions prevent suspension/reactivation from
-silently restoring old filing request grants.
+silently restoring old tax filing case grants.
 
-Grant changes, filing request revision and typed audits commit together. A repeated request
+Grant changes, tax filing case revision and typed audits commit together. A repeated request
 UUID must match its saved target, kind, reason and expected revision, after current
 manager authorization. Concurrent management requests can conflict if their
 lock-target snapshot became stale; retry with the same UUID after refresh. Replies
@@ -90,18 +93,18 @@ advance a separate message counter, so they do not invalidate assignment revisio
 
 ## Replies and reads
 
-`replyAsStaff(headers, { filingRequestId, grantId, clientRequestId, body })` requires the exact
+`replyAsStaff(headers, { taxFilingCaseId, grantId, clientRequestId, body })` requires the exact
 unrevoked grant for the actor, matching their current staff eligibility revision.
 Founders also use explicit self-assignment.
 
-`replyAsClient(headers, { filingRequestId, membershipRevision, clientRequestId, body })`
+`replyAsClient(headers, { taxFilingCaseId, membershipRevision, clientRequestId, body })`
 requires the actor's active membership at that exact revision, obtained from
 creation or authorized history. Staff/manager permissions do not substitute. This
 check precedes saved-message lookup, so an old tab/retry cannot silently adopt a
 revoke/regrant's new generation.
 
 Both modes call one `appendMessage` after their separate authorization. Membership
-policy writers must lock the account then the same filing request before mutation and advance
+policy writers must lock the account then the same tax filing case before mutation and advance
 membership revision. Race tests use test-only writers following that protocol;
 this increment does not invent a founder/client-membership revoke API.
 
@@ -112,10 +115,10 @@ return the same reply; changed text conflicts. Counter, message and audit share
 one transaction. An audit failure rolls all three back. Message-number DTOs use
 decimal strings, preserving bigint accuracy and JSON compatibility.
 
-`readFilingWorkspace(headers, { filingRequestId, after?, limit? })` authorizes a current
+`readTaxFilingCaseWorkspace(headers, { taxFilingCaseId, after?, limit? })` authorizes a current
 manager, staff grant or explicit unrevoked client membership before reading.
 Suspended staff retain separately authorized own-client membership. Pages default
-to25 messages, capped at50, ordered by filing request-local number. DTOs contain filing request
+to25 messages, capped at50, ordered by tax filing case-local number. DTOs contain tax filing case
 ID/year/workflow/revision, access kind and message fields; no tax documents,
 document links, credentials or claimed checklist implementation. This layer adds
 no terminal-state rule, tax-filing permission or signature authority.
@@ -127,9 +130,9 @@ management access does not imply reply access. After explicit self-assignment,
 refresh returns the founder's actual reply grant. These are UI hints: every write
 still checks current session, eligibility and exact grant/membership again.
 
-## Filing lists
+## Tax filing case lists
 
-`listFilingRequests(headers, { scope?, cursor?, limit? })` defaults to the client's
+`listTaxFilingCases(headers, { scope?, cursor?, limit? })` defaults to the client's
 own active memberships. Explicit `staff` scope requires active eligibility and
 an unrevoked grant at the same eligibility revision; `manager` scope requires
 active management capability. Input never selects an account ID. Suspended staff
@@ -140,7 +143,7 @@ Pages contain only ID, tax year, workflow state, revision and creation time, wit
 PostgreSQL's six fractional digits; JavaScript Date alone would lose microseconds.
 After discovering at most51 authorized IDs, the service locks them in sorted ID
 order, rechecks current access and session validity, then returns a page. A changed
-permission while waiting returns `FILING_REQUEST_ACCESS_CHANGED` for refresh,
+permission while waiting returns `TAX_FILING_CASE_ACCESS_CHANGED` for refresh,
 without leaking a partial page or cursor. No messages, documents or email addresses
 are projected, and list reads do not update business records or audits.
 
@@ -155,7 +158,7 @@ lifecycle, enabled rate limiting and browser behavior remain outside these tests
 Independent PostgreSQL connections and observed lock waits determine race order.
 
 The real-chain suite additionally runs these services using restricted LOGIN
-credentials after actual Auth/filing request migrations and synthetic founder provisioning.
+credentials after actual Auth/tax filing case migrations and synthetic founder provisioning.
 It verifies allowed operations and denied capability/history/schema writes.
 
 Before exposure, finish applicable Auth MFA/idle/recovery/action policy, real

@@ -201,7 +201,7 @@ async function checkState(client, manifest) {
   // Check retained bootstrap history too: removed capabilities must not make a
   // second first-time bootstrap possible. Other actions cannot reuse this UUID.
   const { rows: events } = await client.query(`SELECT actor_kind, actor_user_id,
-    actor_session_id, subject_user_id, filing_request_id, resource_id, action, request_id,
+    actor_session_id, subject_user_id, tax_filing_case_id, resource_id, action, request_id,
     previous_revision, revision, staff_status, can_handle_support, can_manage_support,
     grant_kind, message_number FROM public.audit_event
     WHERE action = 'staff.bootstrap' OR request_id = $1 LIMIT 4`, [manifest.requestId]);
@@ -211,7 +211,7 @@ async function checkState(client, manifest) {
     event.actor_kind === 'bootstrap' && event.action === 'staff.bootstrap'
     && event.request_id === manifest.requestId && event.revision === 1
     && event.staff_status === 'active' && event.can_handle_support && event.can_manage_support
-    && ['actor_user_id', 'actor_session_id', 'filing_request_id', 'resource_id', 'previous_revision', 'grant_kind', 'message_number']
+    && ['actor_user_id', 'actor_session_id', 'tax_filing_case_id', 'resource_id', 'previous_revision', 'grant_kind', 'message_number']
       .every((key) => event[key] === null));
   if (exactEvents && exactPair(managers, 'user_id') && exactPair(selected, 'user_id')
     && selected.every((row) => row.status === 'active' && row.can_handle_support && row.can_manage_support && row.revision === 1)) {

@@ -15,13 +15,13 @@ const { drizzle } = appRequire('drizzle-orm/node-postgres');
 const { drizzleAdapter } = appRequire('better-auth/adapters/drizzle');
 const { betterAuth } = appRequire('better-auth/minimal');
 const { Headers } = globalThis;
-const origin = 'https://filing-request-fixture.example.test';
-const password = 'Synthetic-Filing-Request-Fixture-Password-92!';
+const origin = 'https://tax-filing-case-fixture.example.test';
+const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 
 // These are trusted repository sources, not user uploads. The two infrastructure
 // imports below are replaced only in this test loader; no source file is changed.
 const sourceNames = [
-  'database/authentication', 'database/staff', 'database/filing-requests',
+  'database/authentication', 'database/staff', 'database/tax-filing-cases',
   'database/conversations', 'database/audit',
   'server-adapters/authentication/options',
   'server-adapters/authentication/session-policy',
@@ -30,16 +30,16 @@ const sourceNames = [
   'database/session-references',
   'server-adapters/authentication/current-session',
   'server-adapters/authentication/logout',
-  'server-adapters/filing-requests/context', 'server-adapters/filing-requests/support',
-  'server-adapters/filing-requests/creation',
-  'server-adapters/filing-requests/conversations',
-  'server-adapters/filing-requests/inbox',
+  'server-adapters/tax-filing-cases/context', 'server-adapters/tax-filing-cases/support',
+  'server-adapters/tax-filing-cases/creation',
+  'server-adapters/tax-filing-cases/conversations',
+  'server-adapters/tax-filing-cases/inbox',
 ];
 
 export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
   // Reject an application pool before constructing Auth or creating any records.
-  assert.match(pool.options.host, /^\/tmp\/filing-request-schema-[A-Za-z0-9]+$/);
-  assert.equal(fixtureOwnerPool.options.user, 'filing_request_schema_fixture');
+  assert.match(pool.options.host, /^\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+$/);
+  assert.equal(fixtureOwnerPool.options.user, 'tax_filing_case_schema_fixture');
   assert.equal(pool.options.host, fixtureOwnerPool.options.host);
   assert.equal(pool.options.port, fixtureOwnerPool.options.port);
   assert.equal(fixtureOwnerPool.options.database, 'postgres');
@@ -47,7 +47,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
   const { rows: [identity] } = await fixtureOwnerPool.query(`SELECT current_user AS role,
     current_database() AS database, inet_server_addr() AS address,
     current_setting('data_directory') AS data`);
-  assert.equal(identity.role, 'filing_request_schema_fixture');
+  assert.equal(identity.role, 'tax_filing_case_schema_fixture');
   assert.equal(identity.database, 'postgres');
   assert.equal(identity.address, null);
   assert.equal(await realpath(identity.data), await realpath(path.join(pool.options.host, 'data')));
@@ -103,7 +103,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     httpRequest: http.request, httpGet: http.get,
     httpsRequest: https.request, httpsGet: https.get,
   };
-  function forbiddenNetwork() { throw new Error('External HTTP/network is forbidden in the filing request fixture'); }
+  function forbiddenNetwork() { throw new Error('External HTTP/network is forbidden in the tax filing case fixture'); }
   globalThis.fetch = forbiddenNetwork;
   http.request = forbiddenNetwork;
   http.get = forbiddenNetwork;
@@ -167,7 +167,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     auth = betterAuth({
       ...authenticationOptions,
       baseURL: origin,
-      secret: 'synthetic-filing-request-fixture-secret-for-isolated-tests-64-characters-12345',
+      secret: 'synthetic-tax-filing-case-fixture-secret-for-isolated-tests-64-characters-12345',
       database: references.wrapAdapter(drizzleAdapter(authenticationDatabase, { provider: 'pg', schema, transaction: true })),
       rateLimit: { ...authenticationOptions.rateLimit, enabled: false },
       logger: { disabled: true },
@@ -179,16 +179,16 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     });
     const context = await auth.$context;
     const currentSession = loadNamed('server-adapters/authentication/current-session');
-    const support = loadNamed('server-adapters/filing-requests/support');
-    const creation = loadNamed('server-adapters/filing-requests/creation');
-    const conversations = loadNamed('server-adapters/filing-requests/conversations');
-    const inbox = loadNamed('server-adapters/filing-requests/inbox');
+    const support = loadNamed('server-adapters/tax-filing-cases/support');
+    const creation = loadNamed('server-adapters/tax-filing-cases/creation');
+    const conversations = loadNamed('server-adapters/tax-filing-cases/conversations');
+    const inbox = loadNamed('server-adapters/tax-filing-cases/inbox');
     let passwordHash;
     const people = new WeakMap();
 
     async function signedInPerson(id, email) {
       const response = await auth.api.signInEmail({
-        headers: new Headers({ origin, 'user-agent': 'in-process-filing-request-fixture' }),
+        headers: new Headers({ origin, 'user-agent': 'in-process-tax-filing-case-fixture' }),
         body: { email, password }, asResponse: true,
       });
       assert.equal(response.status, 200, 'Native fixture sign-in must succeed');
@@ -199,7 +199,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       assert.ok(session, 'Native sign-in must persist the fixture session');
       const person = {
         userId: id,
-        headers: new Headers({ origin, cookie: cookies.join('; '), 'user-agent': 'in-process-filing-request-fixture' }),
+        headers: new Headers({ origin, cookie: cookies.join('; '), 'user-agent': 'in-process-tax-filing-case-fixture' }),
         sessionId: session.id,
         token: session.token, // Synthetic fixture metadata only; never an app DTO.
       };
@@ -222,16 +222,16 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
 
     async function seed({ id = randomUUID(), emailVerified = true } = {}) {
       passwordHash ??= await context.password.hash(password);
-      const email = `filing-request-${randomUUID()}@example.invalid`;
+      const email = `tax-filing-case-${randomUUID()}@example.invalid`;
       await database.insert(schema.user).values({
-        id, name: 'Synthetic Filing request Fixture', email, emailVerified: true,
+        id, name: 'Synthetic Tax filing case Fixture', email, emailVerified: true,
       });
       await context.internalAdapter.createAccount({
         userId: id, accountId: id, providerId: 'credential', password: passwordHash,
       });
       const person = await signedInPerson(id, email);
       // Create the independent same-user control session before any race gate.
-      // Native revocation must not try to sign in beneath a held filing request lock.
+      // Native revocation must not try to sign in beneath a held tax filing case lock.
       await prepareNative(person);
       if (!emailVerified) await pool.query('UPDATE "user" SET email_verified = false WHERE id = $1', [id]);
       return person;

@@ -2,14 +2,14 @@ import 'server-only';
 
 import { and, eq, isNull } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit';
-import { filingRequestClientAccess, filingRequest } from '../../database/filing-requests';
+import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-filing-cases';
 import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
-import { accessDenied, filingRequestOperationFailed, changed, inputObject, invalidInput, lockActor, uuid } from './context';
+import { accessDenied, taxFilingCaseOperationFailed, changed, inputObject, invalidInput, lockActor, uuid } from './context';
 
 // Draft initialization for the current account only. No represented taxpayer,
 // spouse, document, preparer or signing authority is inferred from creation.
-export async function createFilingRequest(headers: Headers, value: unknown) {
+export async function createTaxFilingCase(headers: Headers, value: unknown) {
   const input = inputObject(value, ['taxYear', 'serviceCode', 'creationRequestId']);
   const taxYear = input.taxYear;
   const serviceCode = 'individual_return';
@@ -21,51 +21,51 @@ export async function createFilingRequest(headers: Headers, value: unknown) {
     const binding = await resolveCurrentSession(headers);
     return await getDatabase().transaction(async (transaction) => {
       const { actor, assertLive } = await lockActor(transaction, binding);
-      const [created] = await transaction.insert(filingRequest).values({
+      const [created] = await transaction.insert(taxFilingCase).values({
         taxYear, serviceCode, createdByUserId: actor.userId, creationRequestId,
-      }).onConflictDoNothing({ target: [filingRequest.createdByUserId, filingRequest.creationRequestId] })
-        .returning({ id: filingRequest.id });
+      }).onConflictDoNothing({ target: [taxFilingCase.createdByUserId, taxFilingCase.creationRequestId] })
+        .returning({ id: taxFilingCase.id });
 
       // The unique key coordinates simultaneous retries. On a conflict this
       // statement gets a fresh READ COMMITTED snapshot after the insert wait.
       const [filing] = await transaction.select({
-        id: filingRequest.id, taxYear: filingRequest.taxYear, serviceCode: filingRequest.serviceCode,
-        workflowState: filingRequest.workflowState, revision: filingRequest.revision,
-      }).from(filingRequest).where(and(
-        eq(filingRequest.createdByUserId, actor.userId), eq(filingRequest.creationRequestId, creationRequestId),
+        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear, serviceCode: taxFilingCase.serviceCode,
+        workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
+      }).from(taxFilingCase).where(and(
+        eq(taxFilingCase.createdByUserId, actor.userId), eq(taxFilingCase.creationRequestId, creationRequestId),
       )).for('update');
       await assertLive();
       if (!filing) changed();
 
       let membershipRevision: number;
       if (created) {
-        const [membership] = await transaction.insert(filingRequestClientAccess).values({
-          filingRequestId: filing.id, userId: actor.userId, grantedByUserId: actor.userId,
-        }).returning({ revision: filingRequestClientAccess.revision });
+        const [membership] = await transaction.insert(taxFilingCaseClientAccess).values({
+          taxFilingCaseId: filing.id, userId: actor.userId, grantedByUserId: actor.userId,
+        }).returning({ revision: taxFilingCaseClientAccess.revision });
         membershipRevision = membership.revision;
         await transaction.insert(auditEvent).values([
           { actorKind: 'user', actorUserId: actor.userId, actorSessionId: actor.sessionId,
-            subjectUserId: actor.userId, filingRequestId: filing.id, resourceId: filing.id,
-            action: 'filing_request.created', requestId: creationRequestId, revision: filing.revision },
+            subjectUserId: actor.userId, taxFilingCaseId: filing.id, resourceId: filing.id,
+            action: 'tax_filing_case.created', requestId: creationRequestId, revision: filing.revision },
           { actorKind: 'user', actorUserId: actor.userId, actorSessionId: actor.sessionId,
-            subjectUserId: actor.userId, filingRequestId: filing.id, action: 'client.granted',
+            subjectUserId: actor.userId, taxFilingCaseId: filing.id, action: 'client.granted',
             requestId: creationRequestId, revision: membershipRevision },
         ]);
       } else {
-        const [membership] = await transaction.select({ revision: filingRequestClientAccess.revision })
-          .from(filingRequestClientAccess).where(and(eq(filingRequestClientAccess.filingRequestId, filing.id),
-            eq(filingRequestClientAccess.userId, actor.userId), isNull(filingRequestClientAccess.revokedAt)));
+        const [membership] = await transaction.select({ revision: taxFilingCaseClientAccess.revision })
+          .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, filing.id),
+            eq(taxFilingCaseClientAccess.userId, actor.userId), isNull(taxFilingCaseClientAccess.revokedAt)));
         // A retry is never a membership repair or reactivation operation.
         if (!membership) accessDenied();
         if (filing.taxYear !== taxYear || filing.serviceCode !== serviceCode) changed('REQUEST_KEY_REUSED');
         membershipRevision = membership.revision;
       }
       await assertLive();
-      return { filingRequest: { id: filing.id, taxYear: filing.taxYear,
+      return { taxFilingCase: { id: filing.id, taxYear: filing.taxYear,
         workflowState: filing.workflowState, revision: filing.revision },
       access: { kind: 'client' as const, membershipRevision } };
     }, { isolationLevel: 'read committed' });
   } catch (error) {
-    filingRequestOperationFailed(error);
+    taxFilingCaseOperationFailed(error);
   }
 }

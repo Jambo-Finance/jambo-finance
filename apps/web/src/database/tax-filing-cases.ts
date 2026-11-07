@@ -12,7 +12,7 @@ const instant = (name: string) =>
   timestamp(name, { withTimezone: true })
     .notNull().default(sql`clock_timestamp()`);
 
-export const filingRequest = pgTable('filing_request', {
+export const taxFilingCase = pgTable('tax_filing_case', {
   id: uuid('id').defaultRandom().primaryKey(),
   taxYear: integer('tax_year').notNull(),
   serviceCode: text('service_code').notNull().default('individual_return'),
@@ -25,24 +25,24 @@ export const filingRequest = pgTable('filing_request', {
   createdAt: instant('created_at'),
   updatedAt: instant('updated_at'),
 }, (t) => [
-  check('filing_request_tax_year_ck', sql`${t.taxYear} BETWEEN 1900 AND 9999`),
-  check('filing_request_service_ck', sql`${t.serviceCode} = 'individual_return'`),
-  check('filing_request_state_ck', sql`${t.workflowState} IN (
+  check('tax_filing_case_tax_year_ck', sql`${t.taxYear} BETWEEN 1900 AND 9999`),
+  check('tax_filing_case_service_ck', sql`${t.serviceCode} = 'individual_return'`),
+  check('tax_filing_case_state_ck', sql`${t.workflowState} IN (
     'DRAFT', 'COLLECTING_DOCUMENTS', 'READY_FOR_STAFF', 'STAFF_REVIEW',
     'CLIENT_ACTION_REQUIRED', 'READY_FOR_MANUAL_PREP', 'PREP_IN_PROGRESS',
     'QA_REVIEW', 'AWAITING_SIGNATURE', 'READY_FOR_ERO_RELEASE',
     'FILING_MONITORING', 'COMPLETED', 'CANCELLED', 'OUT_OF_SCOPE'
   )`),
-  check('filing_request_revision_ck', sql`${t.revision} > 0`),
-  check('filing_request_message_number_ck', sql`${t.lastMessageNumber} >= 0`),
-  uniqueIndex('filing_request_creation_request_uq')
+  check('tax_filing_case_revision_ck', sql`${t.revision} > 0`),
+  check('tax_filing_case_message_number_ck', sql`${t.lastMessageNumber} >= 0`),
+  uniqueIndex('tax_filing_case_creation_request_uq')
     .on(t.createdByUserId, t.creationRequestId),
-  index('filing_request_creator_year_ix').on(t.createdByUserId, t.taxYear),
-  index('filing_request_queue_ix').on(t.workflowState, t.createdAt, t.id),
+  index('tax_filing_case_creator_year_ix').on(t.createdByUserId, t.taxYear),
+  index('tax_filing_case_queue_ix').on(t.workflowState, t.createdAt, t.id),
 ]);
 
-export const filingRequestClientAccess = pgTable('filing_request_client_access', {
-  filingRequestId: uuid('filing_request_id').notNull(),
+export const taxFilingCaseClientAccess = pgTable('tax_filing_case_client_access', {
+  taxFilingCaseId: uuid('tax_filing_case_id').notNull(),
   userId: userRef('user_id').notNull(),
   revision: integer('revision').notNull().default(1),
   grantedByUserId: userRef('granted_by_user_id').notNull(),
@@ -51,11 +51,11 @@ export const filingRequestClientAccess = pgTable('filing_request_client_access',
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   revocationReason: text('revocation_reason'),
 }, (t) => [
-  foreignKey({ name: 'filing_request_client_access_request_fk',
-    columns: [t.filingRequestId], foreignColumns: [filingRequest.id] }).onDelete('restrict'),
-  primaryKey({ name: 'filing_request_client_pk', columns: [t.filingRequestId, t.userId] }),
-  check('filing_request_client_revision_ck', sql`${t.revision} > 0`),
-  check('filing_request_client_revocation_ck', sql`
+  foreignKey({ name: 'tax_filing_case_client_access_case_fk',
+    columns: [t.taxFilingCaseId], foreignColumns: [taxFilingCase.id] }).onDelete('restrict'),
+  primaryKey({ name: 'tax_filing_case_client_pk', columns: [t.taxFilingCaseId, t.userId] }),
+  check('tax_filing_case_client_revision_ck', sql`${t.revision} > 0`),
+  check('tax_filing_case_client_revocation_ck', sql`
     (${t.revokedAt} IS NULL AND ${t.revokedByUserId} IS NULL
       AND ${t.revocationReason} IS NULL)
     OR
@@ -65,13 +65,13 @@ export const filingRequestClientAccess = pgTable('filing_request_client_access',
       AND ${t.revocationReason} ~ '[^[:space:]]'
       AND octet_length(${t.revocationReason}) <= 1024)
   `),
-  index('filing_request_client_inbox_ix').on(t.userId, t.filingRequestId)
+  index('tax_filing_case_client_inbox_ix').on(t.userId, t.taxFilingCaseId)
     .where(sql`${t.revokedAt} IS NULL`),
 ]);
 
-export const filingRequestSupportGrant = pgTable('filing_request_support_grant', {
+export const taxFilingCaseSupportGrant = pgTable('tax_filing_case_support_grant', {
   id: uuid('id').defaultRandom().primaryKey(),
-  filingRequestId: uuid('filing_request_id').notNull(),
+  taxFilingCaseId: uuid('tax_filing_case_id').notNull(),
   staffUserId: text('staff_user_id').notNull(),
   staffRevision: integer('staff_revision').notNull(),
   kind: text('kind', { enum: ['primary', 'escalation'] }).notNull(),
@@ -82,9 +82,9 @@ export const filingRequestSupportGrant = pgTable('filing_request_support_grant',
   revokedAt: timestamp('revoked_at', { withTimezone: true }),
   revocationReason: text('revocation_reason'),
 }, (t) => [
-  foreignKey({ name: 'filing_request_support_grant_request_fk',
-    columns: [t.filingRequestId], foreignColumns: [filingRequest.id] }).onDelete('restrict'),
-  foreignKey({ name: 'filing_request_support_grant_staff_fk',
+  foreignKey({ name: 'tax_filing_case_support_grant_case_fk',
+    columns: [t.taxFilingCaseId], foreignColumns: [taxFilingCase.id] }).onDelete('restrict'),
+  foreignKey({ name: 'tax_filing_case_support_grant_staff_fk',
     columns: [t.staffUserId], foreignColumns: [staffAccess.userId] }).onDelete('restrict'),
   check('support_kind_ck', sql`${t.kind} IN ('primary', 'escalation')`),
   check('support_staff_revision_ck', sql`${t.staffRevision} > 0`),
@@ -102,10 +102,10 @@ export const filingRequestSupportGrant = pgTable('filing_request_support_grant',
       AND ${t.revocationReason} ~ '[^[:space:]]'
       AND octet_length(${t.revocationReason}) <= 1024)
   `),
-  uniqueIndex('support_unrevoked_user_uq').on(t.filingRequestId, t.staffUserId)
+  uniqueIndex('support_unrevoked_user_uq').on(t.taxFilingCaseId, t.staffUserId)
     .where(sql`${t.revokedAt} IS NULL`),
-  uniqueIndex('support_unrevoked_primary_uq').on(t.filingRequestId)
+  uniqueIndex('support_unrevoked_primary_uq').on(t.taxFilingCaseId)
     .where(sql`${t.revokedAt} IS NULL AND ${t.kind} = 'primary'`),
-  index('support_staff_inbox_ix').on(t.staffUserId, t.filingRequestId)
+  index('support_staff_inbox_ix').on(t.staffUserId, t.taxFilingCaseId)
     .where(sql`${t.revokedAt} IS NULL`),
 ]);

@@ -1,11 +1,11 @@
 import 'server-only';
 
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
-import { filingRequest, filingRequestClientAccess, filingRequestSupportGrant } from '../../database/filing-requests';
+import { taxFilingCase, taxFilingCaseClientAccess, taxFilingCaseSupportGrant } from '../../database/tax-filing-cases';
 import { staffAccess } from '../../database/staff';
 import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
-import { accessDenied, changed, filingRequestOperationFailed, handlesSupport,
+import { accessDenied, changed, taxFilingCaseOperationFailed, handlesSupport,
   inputObject, invalidInput, lockActor, uuid } from './context';
 
 type Scope = 'client' | 'staff' | 'manager';
@@ -22,7 +22,7 @@ function cursorInput(value: unknown): Cursor | undefined {
   return { createdAt: input.createdAt, id: uuid(input.id) };
 }
 
-export async function listFilingRequests(headers: Headers, value: unknown = {}) {
+export async function listTaxFilingCases(headers: Headers, value: unknown = {}) {
   const input = inputObject(value, ['scope', 'cursor', 'limit']);
   const scope = input.scope ?? 'client';
   if (!['client', 'staff', 'manager'].includes(scope as string)) invalidInput();
@@ -44,49 +44,49 @@ export async function listFilingRequests(headers: Headers, value: unknown = {}) 
         staffRevision = eligibility.revision;
       }
       const permitted = selectedScope === 'client'
-        ? sql`EXISTS (SELECT 1 FROM ${filingRequestClientAccess}
-            WHERE ${filingRequestClientAccess.filingRequestId} = ${filingRequest.id}
-              AND ${filingRequestClientAccess.userId} = ${actor.userId}
-              AND ${filingRequestClientAccess.revokedAt} IS NULL)`
+        ? sql`EXISTS (SELECT 1 FROM ${taxFilingCaseClientAccess}
+            WHERE ${taxFilingCaseClientAccess.taxFilingCaseId} = ${taxFilingCase.id}
+              AND ${taxFilingCaseClientAccess.userId} = ${actor.userId}
+              AND ${taxFilingCaseClientAccess.revokedAt} IS NULL)`
         : selectedScope === 'staff'
-          ? sql`EXISTS (SELECT 1 FROM ${filingRequestSupportGrant}
-              WHERE ${filingRequestSupportGrant.filingRequestId} = ${filingRequest.id}
-                AND ${filingRequestSupportGrant.staffUserId} = ${actor.userId}
-                AND ${filingRequestSupportGrant.staffRevision} = ${staffRevision}
-                AND ${filingRequestSupportGrant.revokedAt} IS NULL)`
+          ? sql`EXISTS (SELECT 1 FROM ${taxFilingCaseSupportGrant}
+              WHERE ${taxFilingCaseSupportGrant.taxFilingCaseId} = ${taxFilingCase.id}
+                AND ${taxFilingCaseSupportGrant.staffUserId} = ${actor.userId}
+                AND ${taxFilingCaseSupportGrant.staffRevision} = ${staffRevision}
+                AND ${taxFilingCaseSupportGrant.revokedAt} IS NULL)`
           : undefined;
-      const after = cursor ? sql`(${filingRequest.createdAt}, ${filingRequest.id}) >
+      const after = cursor ? sql`(${taxFilingCase.createdAt}, ${taxFilingCase.id}) >
         (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)` : undefined;
       // Preserve PostgreSQL microseconds in cursors; JavaScript Date truncates
       // them and can skip/repeat requests that share one millisecond.
-      const createdAt = sql<string>`to_char(${filingRequest.createdAt} AT TIME ZONE 'UTC',
+      const createdAt = sql<string>`to_char(${taxFilingCase.createdAt} AT TIME ZONE 'UTC',
         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-      const candidates = await transaction.select({ id: filingRequest.id }).from(filingRequest)
-        .where(and(permitted, after)).orderBy(asc(filingRequest.createdAt), asc(filingRequest.id)).limit(limit + 1);
+      const candidates = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+        .where(and(permitted, after)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(limit + 1);
 
       // Discover only authorized bounded IDs, then lock in one stable order.
       // Never trust a permission predicate evaluated before a lock wait.
       for (const id of candidates.map((row) => row.id).sort()) {
-        const [locked] = await transaction.select({ id: filingRequest.id }).from(filingRequest)
-          .where(eq(filingRequest.id, id)).for('share');
-        if (!locked) changed('FILING_REQUEST_ACCESS_CHANGED');
+        const [locked] = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+          .where(eq(taxFilingCase.id, id)).for('share');
+        if (!locked) changed('TAX_FILING_CASE_ACCESS_CHANGED');
       }
       await assertLive();
       const rows = candidates.length ? await transaction.select({
-        id: filingRequest.id, taxYear: filingRequest.taxYear, workflowState: filingRequest.workflowState,
-        revision: filingRequest.revision, createdAt,
-      }).from(filingRequest).where(and(inArray(filingRequest.id, candidates.map((row) => row.id)), permitted))
-        .orderBy(asc(filingRequest.createdAt), asc(filingRequest.id)) : [];
+        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear, workflowState: taxFilingCase.workflowState,
+        revision: taxFilingCase.revision, createdAt,
+      }).from(taxFilingCase).where(and(inArray(taxFilingCase.id, candidates.map((row) => row.id)), permitted))
+        .orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)) : [];
       if (rows.length !== candidates.length || rows.some((row, index) => row.id !== candidates[index].id)) {
-        changed('FILING_REQUEST_ACCESS_CHANGED');
+        changed('TAX_FILING_CASE_ACCESS_CHANGED');
       }
       await assertLive();
-      const filingRequests = rows.slice(0, limit);
-      const last = filingRequests.at(-1);
-      return { filingRequests,
+      const taxFilingCases = rows.slice(0, limit);
+      const last = taxFilingCases.at(-1);
+      return { taxFilingCases,
         nextCursor: rows.length > limit && last ? { createdAt: last.createdAt, id: last.id } : null };
     }, { isolationLevel: 'read committed' });
   } catch (error) {
-    filingRequestOperationFailed(error);
+    taxFilingCaseOperationFailed(error);
   }
 }

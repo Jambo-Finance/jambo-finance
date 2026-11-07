@@ -7,8 +7,8 @@ preparer assignments or signing authority. It is not imported by a route, Server
 Action or application startup. It uses the existing `pg` dependency.
 
 Real provisioning and migration application were not performed while building
-this tool. Filing request tables must first exist through the separately reviewed release
-process. Keep Auth/filing request routes closed until their remaining exposure gates pass.
+this tool. Tax filing case tables must first exist through the separately reviewed release
+process. Keep Auth/tax filing case routes closed until their remaining exposure gates pass.
 
 ## Files and execution
 

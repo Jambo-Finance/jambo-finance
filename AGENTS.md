@@ -410,17 +410,18 @@ then; the October 14 official-branding selection supersedes the favicon deferral
 This does not approve scaffold creation, installation, publication, native translations
 or live intake. Keep the existing secure application scope and provider controls.
 
-**November 7 owner-selected filing-request terminology:** Use **filing request**
-for the preparation-request record, **filing workspace** for its screen and
-**filing workflow** for preparation stages. A **tax return** is the prepared
-artifact; general technical support is separate. Current schemas, DTOs, services,
-operator SQL and guides use `filing_request` / `filingRequestId` and the
-`filing-requests` module. Keep historical migration0004, receipt/commit identities,
-stable requirement IDs and legacy anchors unchanged. New0005 renames physical
-objects/data labels in place; it is tested only in disposable databases and has
-not been applied to an existing application database by this step. Lists and
-refreshed independent workspace permissions are server-only; routes remain closed.
-See the current handoff for exact evidence and remaining roster/UI/Auth gates.
+**November 7 owner-selected tax filing case terminology:** Use **tax filing case**
+for the tax-year/service record spanning intake, documents, participants,
+conversation, preparation, authorization, filing and follow-up. Its screen is a
+**tax filing workspace**; its process is a **tax filing workflow**; a **tax return**
+is the prepared artifact. This supersedes the earlier filing-request name.
+Current schemas, APIs, DTOs, services, operator SQL and guides use
+`tax_filing_case` / `taxFilingCaseId` and the `tax-filing-cases` module. Preserve
+historical migrations0000–0005, snapshots, journal prefixes, receipt/commit
+identities, stable requirement IDs and legacy anchors. New0006 renames objects
+and creation-audit labels in place, tested only in disposable databases here.
+Routes remain closed; no existing database, Auth or package changes are selected.
+See the current handoff for actual tests and remaining roster/UI/Auth gates.
 
 **Owner-selected naming rule (updated October 15):** Use concise semantic names for
 folders, files, components, variables, functions, types, schemas and records so their

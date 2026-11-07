@@ -3,36 +3,36 @@ import 'server-only';
 import { APIError, isAPIError } from 'better-auth/api';
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
-import { filingRequestSupportGrant, filingRequest } from '../../database/filing-requests';
+import { taxFilingCaseSupportGrant, taxFilingCase } from '../../database/tax-filing-cases';
 import { staffAccess } from '../../database/staff';
 import { recheckCurrentSession, resolveCurrentSession } from '../authentication/current-session';
 import type { CurrentSessionBinding } from '../authentication/current-session';
 import { getDatabase } from '../database';
 
 type Database = ReturnType<typeof getDatabase>;
-export type FilingRequestTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
+export type TaxFilingCaseTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 export type StaffAccess = typeof staffAccess.$inferSelect;
 export type ActorContext = {
-  transaction: FilingRequestTransaction;
+  transaction: TaxFilingCaseTransaction;
   actor: { userId: string; sessionId: string };
   assertLive: () => Promise<void>;
 };
-export type FilingRequestContext = ActorContext & {
+export type TaxFilingCaseContext = ActorContext & {
   staff: ReadonlyMap<string, StaffAccess>;
-  filing: Pick<typeof filingRequest.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
+  taxFilingCase: Pick<typeof taxFilingCase.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
 };
 
 export function invalidInput(): never {
-  throw new APIError('BAD_REQUEST', { code: 'INVALID_FILING_REQUEST_INPUT', message: 'Check the filing request and try again.' });
+  throw new APIError('BAD_REQUEST', { code: 'TAX_FILING_CASE_INVALID_INPUT', message: 'Check the tax filing case and try again.' });
 }
 
 export function accessDenied(): never {
-  // Do not distinguish a missing filing request from a filing request the person cannot access.
-  throw new APIError('FORBIDDEN', { code: 'FILING_REQUEST_ACCESS_DENIED', message: 'This filing request is not available to you.' });
+  // Do not distinguish a missing tax filing case from a tax filing case the person cannot access.
+  throw new APIError('FORBIDDEN', { code: 'TAX_FILING_CASE_ACCESS_DENIED', message: 'This tax filing case is not available to you.' });
 }
 
-export function changed(code = 'FILING_REQUEST_CHANGED'): never {
-  throw new APIError('CONFLICT', { code, message: 'The filing request changed. Refresh it before trying again.' });
+export function changed(code = 'TAX_FILING_CASE_CHANGED'): never {
+  throw new APIError('CONFLICT', { code, message: 'The tax filing case changed. Refresh it before trying again.' });
 }
 
 export function inputObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -70,15 +70,15 @@ export function handlesSupport(staff: StaffAccess | undefined): staff is StaffAc
   return staff?.status === 'active' && staff.canHandleSupport;
 }
 
-export function requireManager(context: FilingRequestContext): void {
+export function requireManager(context: TaxFilingCaseContext): void {
   const staff = context.staff.get(context.actor.userId);
   if (!handlesSupport(staff) || !staff.canManageSupport) accessDenied();
 }
 
-// Both creation and existing-filing request operations use the same user → session order.
+// Both creation and existing-tax filing case operations use the same user → session order.
 // Resolve the library session before the caller starts its transaction.
 export async function lockActor(
-  transaction: FilingRequestTransaction,
+  transaction: TaxFilingCaseTransaction,
   binding: CurrentSessionBinding,
   userIds: readonly string[] = [],
 ): Promise<ActorContext> {
@@ -97,13 +97,13 @@ export async function lockActor(
   return { transaction, actor: binding, assertLive };
 }
 
-export function filingRequestOperationFailed(error: unknown): never {
+export function taxFilingCaseOperationFailed(error: unknown): never {
   if (isAPIError(error)) throw error;
   const code = (error as { cause?: { code?: string }; code?: string })?.cause?.code
     ?? (error as { code?: string })?.code;
-  if (code && ['40001', '40P01', '55P03'].includes(code)) changed('FILING_REQUEST_BUSY');
+  if (code && ['40001', '40P01', '55P03'].includes(code)) changed('TAX_FILING_CASE_BUSY');
   throw new APIError('INTERNAL_SERVER_ERROR', {
-    code: 'FILING_REQUEST_OPERATION_UNAVAILABLE', message: 'The filing request operation could not be completed. Please try again.',
+    code: 'TAX_FILING_CASE_OPERATION_UNAVAILABLE', message: 'The tax filing case operation could not be completed. Please try again.',
   });
 }
 
@@ -115,24 +115,24 @@ type OperationOptions = {
 };
 
 // No request principal or credential can be supplied through operation input.
-export async function withFilingRequest<T>(
+export async function withTaxFilingCase<T>(
   headers: Headers,
-  filingRequestId: string,
+  taxFilingCaseId: string,
   options: OperationOptions,
-  operation: (context: FilingRequestContext) => Promise<T>,
+  operation: (context: TaxFilingCaseContext) => Promise<T>,
 ): Promise<T> {
   try {
     const binding = await resolveCurrentSession(headers);
     const database = getDatabase();
     // Discover lock targets before taking locks. Revalidate this snapshot after
-    // the filing request lock; never acquire an earlier-order user/staff lock late.
+    // the tax filing case lock; never acquire an earlier-order user/staff lock late.
     const planned = options.planAssignments ? await database.select({
-      id: filingRequestSupportGrant.id, staffUserId: filingRequestSupportGrant.staffUserId,
-    }).from(filingRequestSupportGrant).where(and(
-      eq(filingRequestSupportGrant.filingRequestId, filingRequestId),
+      id: taxFilingCaseSupportGrant.id, staffUserId: taxFilingCaseSupportGrant.staffUserId,
+    }).from(taxFilingCaseSupportGrant).where(and(
+      eq(taxFilingCaseSupportGrant.taxFilingCaseId, taxFilingCaseId),
       options.retainedGrantId
-        ? or(isNull(filingRequestSupportGrant.revokedAt), eq(filingRequestSupportGrant.id, options.retainedGrantId))
-        : isNull(filingRequestSupportGrant.revokedAt),
+        ? or(isNull(taxFilingCaseSupportGrant.revokedAt), eq(taxFilingCaseSupportGrant.id, options.retainedGrantId))
+        : isNull(taxFilingCaseSupportGrant.revokedAt),
     )) : [];
     const users = [...new Set([
       binding.userId, ...(options.targetUserId ? [options.targetUserId] : []),
@@ -153,31 +153,31 @@ export async function withFilingRequest<T>(
         if (!handlesSupport(manager) || !manager.canManageSupport) accessDenied();
       }
       const [filing] = await transaction.select({
-        id: filingRequest.id, taxYear: filingRequest.taxYear,
-        workflowState: filingRequest.workflowState, revision: filingRequest.revision,
-      }).from(filingRequest).where(eq(filingRequest.id, filingRequestId))
+        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
+        workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
+      }).from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId))
         .for(options.write ? 'update' : 'share');
       if (!filing) accessDenied();
       await assertLive(); // Expiry may have occurred while waiting for domain locks.
       if (options.planAssignments) {
         const current = await transaction.select({
-          id: filingRequestSupportGrant.id, staffUserId: filingRequestSupportGrant.staffUserId,
-        }).from(filingRequestSupportGrant).where(and(
-          eq(filingRequestSupportGrant.filingRequestId, filingRequestId),
+          id: taxFilingCaseSupportGrant.id, staffUserId: taxFilingCaseSupportGrant.staffUserId,
+        }).from(taxFilingCaseSupportGrant).where(and(
+          eq(taxFilingCaseSupportGrant.taxFilingCaseId, taxFilingCaseId),
           options.retainedGrantId
-            ? or(isNull(filingRequestSupportGrant.revokedAt), eq(filingRequestSupportGrant.id, options.retainedGrantId))
-            : isNull(filingRequestSupportGrant.revokedAt),
+            ? or(isNull(taxFilingCaseSupportGrant.revokedAt), eq(taxFilingCaseSupportGrant.id, options.retainedGrantId))
+            : isNull(taxFilingCaseSupportGrant.revokedAt),
         ));
         const signature = (rows: typeof current) => rows.map((row) => `${row.id}:${row.staffUserId}`).sort().join('|');
-        if (signature(planned) !== signature(current)) changed('FILING_REQUEST_ASSIGNMENTS_CHANGED');
+        if (signature(planned) !== signature(current)) changed('TAX_FILING_CASE_ASSIGNMENTS_CHANGED');
       }
-      const result = await operation({ ...actor, staff, filing });
+      const result = await operation({ ...actor, staff, taxFilingCase: filing });
       // Session SHARE prevents deletion, not elapsed time. Late expiry rolls
       // back all domain writes instead of returning a stale successful result.
       await assertLive();
       return result;
     }, { isolationLevel: 'read committed' });
   } catch (error) {
-    filingRequestOperationFailed(error);
+    taxFilingCaseOperationFailed(error);
   }
 }
