@@ -341,6 +341,35 @@ Do not skip security, translation review or meaningful checks to shorten a lesso
 
 ## Shared architecture and product references
 
+**Authentication and case permissions:** Reuse the supported Better Auth request
+resolver and caller-transaction session recheck. Account/session facts do not
+establish action assurance, staff eligibility, case access or signing authority.
+Application identity owns current staff approval/capabilities; case services own
+participation and founder-only support assignment/escalation/revocation.
+Conversation/status/checklist access is separate from preparation, tax documents
+and founder-original exports. Use stable account identity, never company email,
+Lark membership or browser-submitted role flags as authority.
+
+Protected writes must recheck current session, permissions and expected revisions
+on the caller's connection after relevant lock waits. Follow the
+[current-user/case contract](docs/architecture/ARCHITECTURE.md#current-user-guard-and-case-access-handoff)
+and [schema/race contract](docs/architecture/ARCHITECTURE.md#browser-case-schema-and-race-acceptance)
+for lock ordering, grant generations, idempotency and native revocation limits.
+Do not run default-connection getSession cleanup under a held session lock or
+infer server revocation from cookie clearing. Keep Auth routes closed until their
+exposure gates pass. The [current learning checkpoint](docs/architecture/DEVELOPMENT_HANDOFF.md#04-current-learning-checkpoint)
+owns implemented interfaces, migrations, test identities and remaining acceptance;
+do not copy changing test counts and build histories into these instructions.
+
+**Future taxpayer identity/signing:** Preserve the
+[proposed QA/G-06 acceptance backlog](docs/JAMBO_FINANCE_REQUIREMENTS.md#661-future-taxpayer-identity-and-signing-acceptance)
+separately from the browser-case foundation. Provider results record evidence,
+not account, case, document or signing permission. Method/provider approval and
+signer/version-bound evidence remain gates. A handoff selects no mandatory
+passkey, global freshness rule, standalone verification helper or signing code.
+Documentation upkeep alone authorizes no application, package, migration or
+provider change.
+
 The owner-confirmed basic client journey lives in
 [MVP Section 4.3](docs/JAMBO_MVP_LIVING_GUIDE.md#43-client-experience), with testable
 behavior in [requirements Sections 5–6](docs/JAMBO_FINANCE_REQUIREMENTS.md#5-user-journeys-and-information-architecture).
