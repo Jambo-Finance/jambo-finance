@@ -1,0 +1,568 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { chmod, readFile, symlink, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import process from 'node:process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, URL } from 'node:url';
+import { promisify } from 'node:util';
+import test from 'node:test';
+import {
+  inspectProvisioningTarget, parseArguments, provisionFounders,
+  readManifest, validateManifest,
+} from '../../scripts/provision-founders.mjs';
+import { createFixture } from './fixture.mjs';
+
+const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
+const appRequire = createRequire(path.join(appDirectory, 'package.json'));
+const { Client } = appRequire('pg');
+const execute = promisify(execFile);
+const script = path.join(appDirectory, 'scripts/provision-founders.mjs');
+const operatorRole = 'fixture_founder_operator';
+const previewRole = 'fixture_founder_preview';
+const runtimeRole = 'fixture_case_runtime';
+const ownerRole = 'fixture_founder_owner';
+const founderIds = ['opaque-founder-A', 'opaque-founder-B'];
+const otherIds = ['opaque-founder-C', 'opaque-founder-D'];
+const historyRows = [
+  { hash: 'a'.repeat(64), createdAt: '1000' },
+  { hash: 'b'.repeat(64), createdAt: '2000' },
+];
+
+test('controlled founder provisioning on synthetic accounts only', { timeout: 120000 }, async (t) => {
+  const fixture = await createFixture();
+  const clients = new Set();
+  t.after(async () => {
+    await Promise.allSettled([...clients].map((client) => client.end()));
+    await fixture.close();
+  });
+  const { pool } = fixture;
+  // This is a synthetic history stub for guard tests, not a migration-chain
+  // rehearsal. No migration file is read or applied by this suite.
+  await pool.query('CREATE SCHEMA drizzle');
+  await pool.query(`CREATE TABLE drizzle.__drizzle_migrations (
+    id integer PRIMARY KEY, hash text NOT NULL, created_at bigint NOT NULL)`);
+  await pool.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+  for (const role of [operatorRole, previewRole, runtimeRole, ownerRole]) {
+    await pool.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS`);
+    await pool.query(`GRANT USAGE ON SCHEMA public, drizzle TO ${role}`);
+    await pool.query(`GRANT SELECT (id, email_verified) ON public."user" TO ${role}`);
+    await pool.query(`GRANT SELECT ON public.staff_access, public.audit_event,
+      drizzle.__drizzle_migrations TO ${role}`);
+  }
+  await pool.query(`GRANT UPDATE (updated_at) ON public."user", public.staff_access TO ${operatorRole}`);
+  await pool.query(`GRANT INSERT (user_id, status, can_handle_support, can_manage_support, revision)
+    ON public.staff_access TO ${operatorRole}`);
+  await pool.query(`GRANT INSERT (actor_kind, subject_user_id, action, request_id,
+    revision, staff_status, can_handle_support, can_manage_support)
+    ON public.audit_event TO ${operatorRole}`);
+  // The web role deliberately cannot provision staff or rewrite retained audits.
+  await pool.query(`GRANT UPDATE (updated_at) ON public.staff_access TO ${runtimeRole}`);
+
+  async function connect(role = operatorRole) {
+    const client = new Client({
+      host: fixture.directory, port: 59438, database: 'postgres', user: role,
+      password: () => '', ssl: false, connectionTimeoutMillis: 5000,
+      query_timeout: 10000, application_name: `founder-test-${role}`,
+    });
+    clients.add(client);
+    await client.connect();
+    return client;
+  }
+  async function withClient(role, work) {
+    const client = await connect(role);
+    try { return await work(client); }
+    finally { await client.end(); clients.delete(client); }
+  }
+  async function reset() {
+    await pool.query('DELETE FROM public.audit_event');
+    await pool.query('DELETE FROM public.staff_access');
+    await pool.query('DELETE FROM public."user"');
+    await pool.query('DELETE FROM drizzle.__drizzle_migrations');
+    for (const [i, row] of historyRows.entries()) {
+      await pool.query('INSERT INTO drizzle.__drizzle_migrations (id, hash, created_at) VALUES ($1, $2, $3)', [i + 1, row.hash, row.createdAt]);
+    }
+    for (const id of [...founderIds, ...otherIds]) {
+      await pool.query(`INSERT INTO public."user" (id, name, email, email_verified)
+        VALUES ($1, 'Synthetic Founder Candidate', $2, true)`, [id, `${id.toLowerCase()}@example.invalid`]);
+    }
+  }
+  async function manifest(role = operatorRole, ids = founderIds, requestId = randomUUID()) {
+    const client = await pool.connect();
+    try {
+      const inspected = await inspectProvisioningTarget(client);
+      return { version: 1, requestId, founderUserIds: [...ids], target: {
+        host: fixture.directory, port: 59438, transport: 'unix', database: 'postgres', role,
+        ...inspected,
+      } };
+    } finally { client.release(); }
+  }
+  async function state() {
+    return {
+      staff: (await pool.query(`SELECT user_id, status, can_handle_support,
+        can_manage_support, revision FROM public.staff_access ORDER BY user_id`)).rows,
+      audits: (await pool.query(`SELECT actor_kind, actor_user_id, actor_session_id,
+        subject_user_id, action, request_id, revision, staff_status,
+        can_handle_support, can_manage_support FROM public.audit_event ORDER BY subject_user_id, id`)).rows,
+    };
+  }
+  async function rejected(work, code) {
+    await assert.rejects(work, (error) => {
+      assert.equal(error.code, code, error.message);
+      assert.equal(error.message.includes('postgresql://'), false);
+      return true;
+    });
+  }
+  async function check(name, work) {
+    await t.test(name, async () => { await reset(); await work(); });
+  }
+  async function blocked(client, blockerPid) {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const { rows: [row] } = await pool.query('SELECT $1 = ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, client.processID]);
+      if (row.blocked) return;
+      await delay(5); // Observe a real wait; never use elapsed sleep to choose its winner.
+    }
+    assert.fail('PostgreSQL did not report the expected bootstrap lock wait');
+  }
+  function outcome(promise) {
+    return promise.then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+  }
+  async function cli(args, environment = {}) {
+    try {
+      const result = await execute(process.execPath, [script, ...args], {
+        cwd: appDirectory, timeout: 10000,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', ...environment },
+      });
+      return { code: 0, ...result };
+    } catch (error) {
+      if (typeof error.code !== 'number') throw error;
+      return { code: error.code, stdout: error.stdout, stderr: error.stderr };
+    }
+  }
+
+  await check('argument parsing defaults to preview and never accepts ambiguous modes', async () => {
+    assert.deepEqual(parseArguments(['--manifest', 'private.json']), { manifestPath: 'private.json', mode: 'preview' });
+    assert.deepEqual(parseArguments(['--manifest', 'private.json', '--apply']), { manifestPath: 'private.json', mode: 'apply' });
+    assert.deepEqual(parseArguments(['--help']), { help: true });
+    for (const args of [[], ['--apply'], ['--manifest', '--apply'], ['--manifest', 'a', '--preview', '--apply'], ['--manifest', 'a', '--unknown']]) {
+      assert.throws(() => parseArguments(args), (error) => error.code === 'INVALID_ARGUMENTS');
+    }
+  });
+
+  await check('manifest is strict, sorted and immutable without assuming UUID account IDs', async () => {
+    const input = await manifest();
+    input.founderUserIds.reverse();
+    const validated = validateManifest(input);
+    assert.deepEqual(validated.founderUserIds, founderIds);
+    assert.equal(Object.isFrozen(validated), true);
+    assert.equal(Object.isFrozen(validated.target), true);
+    assert.equal(Object.isFrozen(validated.founderUserIds), true);
+    assert.equal(Object.isFrozen(validated.target.history), true);
+  });
+
+  await check('duplicate, missing, malformed and extra manifest fields reject before database use', async () => {
+    const base = await manifest();
+    for (const input of [null, {}, { ...base, version: 2 }, { ...base, requestId: 'not-a-uuid' },
+      { ...base, founderUserIds: [founderIds[0], founderIds[0]] },
+      { ...base, founderUserIds: [founderIds[0]] }, { ...base, founderUserIds: [founderIds[0], ' '] },
+      { ...base, founderUserIds: [founderIds[0], 'bad\u0000id'] },
+      { ...base, canManageSupport: true }, { ...base, target: { ...base.target, password: 'secret' } },
+      { ...base, target: { ...base.target, port: '59438' } },
+      { ...base, target: { ...base.target, history: [] } },
+      { ...base, target: { ...base.target, history: [historyRows[0], historyRows[0]] } },
+      { ...base, target: { ...base.target, history: [...historyRows].reverse() } },
+    ]) assert.throws(() => validateManifest(input), (error) => error.code === 'INVALID_MANIFEST');
+  });
+
+  await check('default preview succeeds with a SELECT-only role and writes nothing', async () => {
+    const input = await manifest(previewRole);
+    const before = await state();
+    await withClient(previewRole, async (client) => {
+      const sql = [];
+      const query = client.query.bind(client);
+      client.query = (...args) => { sql.push(typeof args[0] === 'string' ? args[0] : args[0].text); return query(...args); };
+      assert.deepEqual(await provisionFounders(client, input), { mode: 'preview', status: 'ready', founderCount: 2, requestId: input.requestId });
+      assert.match(sql[0], /READ ONLY/);
+      assert.equal(sql.some((statement) => /^(INSERT|UPDATE|DELETE|CREATE|ALTER|GRANT)\b/i.test(statement)), false);
+      assert.equal(sql.some((statement) => /FOR (SHARE|UPDATE)/i.test(statement)), false);
+    });
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('restricted synthetic apply creates exactly two support founders and attributable bootstrap audits', async () => {
+    const input = await manifest();
+    const result = await withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' }));
+    assert.equal(result.status, 'provisioned');
+    const saved = await state();
+    assert.deepEqual(saved.staff.map((row) => row.user_id), founderIds);
+    for (const row of saved.staff) assert.deepEqual(row, {
+      user_id: row.user_id, status: 'active', can_handle_support: true, can_manage_support: true, revision: 1,
+    });
+    assert.equal(saved.audits.length, 2);
+    for (const event of saved.audits) {
+      assert.equal(event.actor_kind, 'bootstrap');
+      assert.equal(event.actor_user_id, null);
+      assert.equal(event.actor_session_id, null);
+      assert.equal(event.action, 'staff.bootstrap');
+      assert.equal(event.request_id, input.requestId);
+      assert.equal(event.revision, 1);
+    }
+    assert.deepEqual(saved.audits.map((event) => event.subject_user_id), founderIds);
+  });
+
+  await check('an exact retry, including reversed input order, is a no-op', async () => {
+    const input = await manifest();
+    await withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' }));
+    const before = await state();
+    const result = await withClient(operatorRole, (client) => provisionFounders(client,
+      { ...input, founderUserIds: [...input.founderUserIds].reverse() }, { mode: 'apply' }));
+    assert.equal(result.status, 'already_provisioned');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('same request with a changed pair and a new request over an old pair both reject', async () => {
+    const input = await manifest();
+    await withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' }));
+    const before = await state();
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client,
+      { ...input, founderUserIds: otherIds }, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client,
+      { ...input, requestId: randomUUID() }, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('missing or unverified accounts cannot be provisioned', async () => {
+    const input = await manifest();
+    await pool.query('UPDATE public."user" SET email_verified = false WHERE id = $1', [founderIds[1]]);
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'ACCOUNTS_NOT_READY');
+    await pool.query('DELETE FROM public."user" WHERE id = $1', [founderIds[1]]);
+    await rejected(() => withClient(previewRole, (client) => provisionFounders(client,
+      { ...input, target: { ...input.target, role: previewRole } })), 'ACCOUNTS_NOT_READY');
+    assert.deepEqual(await state(), { staff: [], audits: [] });
+  });
+
+  await check('existing selected-user staff state is never silently promoted or reset', async () => {
+    const input = await manifest();
+    await pool.query("INSERT INTO public.staff_access (user_id, status, revision) VALUES ($1, 'suspended', 7)", [founderIds[0]]);
+    const before = await state();
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('a third manager blocks bootstrap even while suspended', async () => {
+    const input = await manifest();
+    await pool.query(`INSERT INTO public.staff_access (user_id, status, can_handle_support, can_manage_support)
+      VALUES ($1, 'suspended', true, true)`, [otherIds[0]]);
+    const before = await state();
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('removed capabilities or increased eligibility revision cannot make bootstrap reusable', async () => {
+    const input = await manifest();
+    await withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' }));
+    await pool.query("UPDATE public.staff_access SET status = 'suspended', can_manage_support = false, revision = 2");
+    const before = await state();
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    await pool.query('DELETE FROM public.staff_access');
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client,
+      { ...input, founderUserIds: otherIds, requestId: randomUUID() }, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.equal(before.audits.length, 2);
+    assert.equal((await state()).audits.length, 2);
+  });
+
+  await check('a request UUID already used by another audit action cannot bootstrap', async () => {
+    const input = await manifest();
+    await pool.query(`INSERT INTO public.audit_event
+      (actor_kind, actor_user_id, actor_session_id, action, request_id)
+      VALUES ('user', $1, 'synthetic-session-correlation', 'staff.approved', $2)`, [founderIds[0], input.requestId]);
+    const before = await state();
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('audit failure after the first founder rolls back both staff and audit writes', async () => {
+    await pool.query(`CREATE FUNCTION public.fail_founder_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.subject_user_id = '${founderIds[1]}' THEN RAISE EXCEPTION 'private synthetic SQL'; END IF; RETURN NEW; END $$`);
+    await pool.query('CREATE TRIGGER fail_founder_audit BEFORE INSERT ON public.audit_event FOR EACH ROW EXECUTE FUNCTION public.fail_founder_audit()');
+    const input = await manifest(); // Pin the deliberate test trigger so preflight passes.
+    try {
+      await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'PROVISIONING_NOT_CONFIRMED');
+      assert.deepEqual(await state(), { staff: [], audits: [] });
+    } finally {
+      await pool.query('DROP TRIGGER fail_founder_audit ON public.audit_event');
+      await pool.query('DROP FUNCTION public.fail_founder_audit()');
+    }
+    const cleanInput = await manifest(operatorRole, founderIds, input.requestId);
+    assert.equal((await withClient(operatorRole, (client) => provisionFounders(client, cleanInput, { mode: 'apply' }))).status, 'provisioned');
+  });
+
+  await check('wrong host, database, role, transport or schema fingerprint rejects', async () => {
+    const input = await manifest();
+    for (const target of [
+      { ...input.target, host: `${fixture.directory}-wrong` },
+      { ...input.target, database: 'wrong_database' },
+      { ...input.target, role: 'wrong_role' },
+      { ...input.target, host: 'localhost', transport: 'tls' },
+    ]) await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, { ...input, target })), 'WRONG_TARGET');
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client,
+      { ...input, target: { ...input.target, schemaFingerprint: '0'.repeat(64) } })), 'SCHEMA_CHANGED');
+    assert.deepEqual(await state(), { staff: [], audits: [] });
+  });
+
+  await check('changed, extra or missing migration-history rows reject without applying SQL', async () => {
+    const input = await manifest();
+    await pool.query("UPDATE drizzle.__drizzle_migrations SET hash = $1 WHERE id = 1", ['c'.repeat(64)]);
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input)), 'HISTORY_CHANGED');
+    await pool.query('UPDATE drizzle.__drizzle_migrations SET hash = $1 WHERE id = 1', [historyRows[0].hash]);
+    await pool.query('INSERT INTO drizzle.__drizzle_migrations VALUES (3, $1, 3000)', ['c'.repeat(64)]);
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input)), 'HISTORY_CHANGED');
+    await pool.query('DELETE FROM drizzle.__drizzle_migrations WHERE id IN (2, 3)');
+    await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input)), 'HISTORY_CHANGED');
+  });
+
+  await check('RLS changes fail closed rather than hiding existing privileged records', async () => {
+    const input = await manifest();
+    await pool.query('ALTER TABLE public.staff_access ENABLE ROW LEVEL SECURITY');
+    try {
+      await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input)), 'SCHEMA_NOT_READY');
+    } finally { await pool.query('ALTER TABLE public.staff_access DISABLE ROW LEVEL SECURITY'); }
+  });
+
+  await check('superuser and table-owner connections are not accepted provisioning identities', async () => {
+    const input = await manifest('case_schema_fixture');
+    await rejected(() => withClient('case_schema_fixture', (client) => provisionFounders(client, input)), 'UNSAFE_ROLE');
+    await pool.query(`ALTER TABLE public.staff_access OWNER TO ${ownerRole}`);
+    try {
+      const ownedInput = await manifest(ownerRole);
+      await rejected(() => withClient(ownerRole, (client) => provisionFounders(client, ownedInput)), 'UNSAFE_ROLE');
+    } finally { await pool.query('ALTER TABLE public.staff_access OWNER TO case_schema_fixture'); }
+  });
+
+  await check('the web role cannot invoke or emulate support-founder provisioning', async () => {
+    const input = await manifest(runtimeRole);
+    await rejected(() => withClient(runtimeRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'UNSAFE_PRIVILEGES');
+    await withClient(runtimeRole, async (client) => {
+      await assert.rejects(() => client.query(`INSERT INTO public.staff_access
+        (user_id, can_handle_support, can_manage_support) VALUES ($1, true, true)`, [founderIds[0]]), (error) => error.code === '42501');
+      await assert.rejects(() => client.query('UPDATE public.staff_access SET can_manage_support = true'), (error) => error.code === '42501');
+    });
+    assert.deepEqual(await state(), { staff: [], audits: [] });
+  });
+
+  await check('excess protected UPDATE or Auth INSERT privilege makes an operator unsafe', async () => {
+    const input = await manifest();
+    await pool.query(`GRANT UPDATE (can_manage_support) ON public.staff_access TO ${operatorRole}`);
+    try {
+      await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'UNSAFE_PRIVILEGES');
+    } finally { await pool.query(`REVOKE UPDATE (can_manage_support) ON public.staff_access FROM ${operatorRole}`); }
+    await pool.query(`GRANT INSERT ON public."user" TO ${operatorRole}`);
+    try {
+      await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'UNSAFE_PRIVILEGES');
+    } finally { await pool.query(`REVOKE INSERT ON public."user" FROM ${operatorRole}`); }
+  });
+
+  await check('a final history change rolls back otherwise valid founder writes', async () => {
+    await pool.query(`CREATE FUNCTION public.change_founder_history() RETURNS trigger
+      LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+      BEGIN UPDATE drizzle.__drizzle_migrations SET hash = repeat('f', 64) WHERE id = 1; RETURN NEW; END $$`);
+    await pool.query('CREATE TRIGGER change_founder_history AFTER INSERT ON public.audit_event FOR EACH ROW EXECUTE FUNCTION public.change_founder_history()');
+    const input = await manifest(); // This fixture-only trigger is explicitly pinned.
+    try {
+      await rejected(() => withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' })), 'HISTORY_CHANGED');
+      assert.deepEqual(await state(), { staff: [], audits: [] });
+      assert.equal((await pool.query('SELECT hash FROM drizzle.__drizzle_migrations WHERE id = 1')).rows[0].hash, historyRows[0].hash);
+    } finally {
+      await pool.query('DROP TRIGGER change_founder_history ON public.audit_event');
+      await pool.query('DROP FUNCTION public.change_founder_history()');
+    }
+  });
+
+  async function concurrentBootstrap(sameRequest) {
+    const first = await connect();
+    const second = await connect();
+    const gate = await pool.connect();
+    const input = await manifest();
+    let released = false;
+    async function release() {
+      if (released) return;
+      released = true;
+      await gate.query('COMMIT'); gate.release();
+    }
+    await gate.query('BEGIN');
+    await gate.query("SELECT pg_advisory_xact_lock(hashtextextended('jambo-finance.support-founder-bootstrap.v1', 0))");
+    let firstResult; let secondResult;
+    try {
+      firstResult = outcome(provisionFounders(first, input, { mode: 'apply' }));
+      await blocked(first, gate.processID);
+      secondResult = outcome(provisionFounders(second, sameRequest ? input
+        : { ...input, founderUserIds: otherIds, requestId: randomUUID() }, { mode: 'apply' }));
+      await blocked(second, first.processID);
+      await release();
+      const a = await firstResult; const b = await secondResult;
+      assert.equal(a.ok, true, a.error?.message);
+      assert.equal(a.value.status, 'provisioned');
+      if (sameRequest) {
+        assert.equal(b.ok, true, b.error?.message);
+        assert.equal(b.value.status, 'already_provisioned');
+      } else {
+        assert.equal(b.ok, false);
+        assert.equal(b.error.code, 'BOOTSTRAP_STATE_CHANGED');
+      }
+      assert.equal((await state()).staff.length, 2);
+      assert.equal((await state()).audits.length, 2);
+    } finally {
+      await release();
+      await Promise.allSettled([firstResult, secondResult]);
+      await first.end(); clients.delete(first);
+      await second.end(); clients.delete(second);
+    }
+  }
+
+  await check('concurrent identical requests serialize and create one pair', () => concurrentBootstrap(true));
+  await check('concurrent different founder pairs serialize and the losing pair rejects', () => concurrentBootstrap(false));
+
+  await check('owned private manifest reads safely; public, symlink, malformed and oversized files reject', async () => {
+    const input = await manifest();
+    const filename = path.join(fixture.directory, 'founders-private.json');
+    await writeFile(filename, JSON.stringify(input), { mode: 0o600 });
+    assert.deepEqual(await readManifest(filename), validateManifest(input));
+    await chmod(filename, 0o640);
+    await rejected(() => readManifest(filename), 'PRIVATE_MANIFEST_REQUIRED');
+    await chmod(filename, 0o600);
+    const linked = path.join(fixture.directory, 'founders-link.json');
+    await symlink(filename, linked);
+    await rejected(() => readManifest(linked), 'MANIFEST_UNAVAILABLE');
+    await writeFile(filename, '{"password":"private-test-value"');
+    await rejected(() => readManifest(filename), 'MANIFEST_UNAVAILABLE');
+    await writeFile(filename, new Uint8Array([0xc3, 0x28]));
+    await rejected(() => readManifest(filename), 'MANIFEST_UNAVAILABLE');
+    await writeFile(filename, ' '.repeat(32769));
+    await rejected(() => readManifest(filename), 'PRIVATE_MANIFEST_REQUIRED');
+  });
+
+  await check('the actual CLI defaults to read-only preview despite noisy application database variables', async () => {
+    const input = await manifest(previewRole);
+    const filename = path.join(fixture.directory, 'cli-private.json');
+    await writeFile(filename, JSON.stringify(input), { mode: 0o600 });
+    const before = await state();
+    const result = await cli(['--manifest', filename], {
+      DATABASE_URL: 'postgresql://nobody:DO_NOT_DISCLOSE@127.0.0.1:1/wrong',
+      PGHOST: '127.0.0.1', PGPORT: '1', PGUSER: 'wrong', PGDATABASE: 'wrong', PGPASSWORD: 'DO_NOT_DISCLOSE',
+    });
+    assert.equal(result.code, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), { mode: 'preview', status: 'ready', founderCount: 2, requestId: input.requestId });
+    assert.equal(result.stderr, '');
+    assert.equal(result.stdout.includes(founderIds[0]), false);
+    assert.equal(result.stdout.includes('DO_NOT_DISCLOSE'), false);
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('explicit CLI apply provisions only the synthetic pair and a repeat is a no-op', async () => {
+    const input = await manifest();
+    const filename = path.join(fixture.directory, 'cli-apply-private.json');
+    await writeFile(filename, JSON.stringify(input), { mode: 0o600 });
+    const first = await cli(['--manifest', filename, '--apply']);
+    assert.equal(first.code, 0, first.stderr);
+    assert.equal(JSON.parse(first.stdout).status, 'provisioned');
+    const before = await state();
+    const repeat = await cli(['--manifest', filename, '--apply']);
+    assert.equal(repeat.code, 0, repeat.stderr);
+    assert.equal(JSON.parse(repeat.stdout).status, 'already_provisioned');
+    assert.deepEqual(await state(), before);
+    assert.equal(before.staff.length, 2);
+    assert.equal(before.audits.length, 2);
+  });
+
+  await check('help and argument/manifest errors expose no credentials and never fall back to an application URL', async () => {
+    const environment = { DATABASE_URL: 'postgresql://nobody:PRIVATE_CONNECTION_SECRET@127.0.0.1:1/wrong' };
+    const help = await cli(['--help'], environment);
+    assert.equal(help.code, 0);
+    assert.match(help.stdout, /read-only default/);
+    const invalid = await cli([], environment);
+    assert.equal(invalid.code, 1);
+    assert.equal(JSON.parse(invalid.stderr).code, 'INVALID_ARGUMENTS');
+    const filename = path.join(fixture.directory, 'cli-malformed.json');
+    await writeFile(filename, '{"password":"PRIVATE_CONNECTION_SECRET"', { mode: 0o600 });
+    const malformed = await cli(['--manifest', filename], environment);
+    assert.equal(malformed.code, 1);
+    assert.equal(JSON.parse(malformed.stderr).code, 'MANIFEST_UNAVAILABLE');
+    for (const result of [help, invalid, malformed]) {
+      assert.equal((result.stdout + result.stderr).includes('PRIVATE_CONNECTION_SECRET'), false);
+      assert.equal((result.stdout + result.stderr).includes(founderIds[0]), false);
+    }
+    assert.deepEqual(await state(), { staff: [], audits: [] });
+  });
+
+  await check('CLI credentials never fall back to PGPASSWORD or a password file', async () => {
+    const password = 'Synthetic-Fixture-Password-Only-84!';
+    const input = await manifest(previewRole);
+    const filename = path.join(fixture.directory, 'cli-scram-manifest.json');
+    const passfile = path.join(fixture.directory, 'synthetic-pgpass');
+    const hba = path.join(fixture.directory, 'data/pg_hba.conf');
+    const original = await readFile(hba, 'utf8');
+    await writeFile(filename, JSON.stringify(input), { mode: 0o600 });
+    await writeFile(passfile, `*:59438:postgres:${previewRole}:${password}\n`, { mode: 0o600 });
+    const roleConnection = await pool.connect();
+    try {
+      await roleConnection.query('BEGIN');
+      await roleConnection.query("SET LOCAL password_encryption = 'scram-sha-256'");
+      await roleConnection.query(`ALTER ROLE ${previewRole} PASSWORD '${password}'`);
+      await roleConnection.query('COMMIT');
+    } finally { roleConnection.release(); }
+    try {
+      // Only this private synthetic role changes authentication inside the fresh
+      // cluster; other roles and all existing PostgreSQL installations are untouched.
+      await writeFile(hba, `local postgres ${previewRole} scram-sha-256\n${original}`);
+      assert.equal((await pool.query('SELECT pg_reload_conf() AS reloaded')).rows[0].reloaded, true);
+      const deadline = Date.now() + 4000;
+      let scramActive = false;
+      while (Date.now() < deadline && !scramActive) {
+        const probe = new Client({ host: fixture.directory, port: 59438, database: 'postgres',
+          user: previewRole, password: () => 'deliberately-wrong', ssl: false, connectionTimeoutMillis: 1000 });
+        try { await probe.connect(); }
+        catch (error) { if (error.code === '28P01') scramActive = true; else throw error; }
+        finally { await probe.end(); }
+        if (!scramActive) await delay(5);
+      }
+      assert.equal(scramActive, true, 'Synthetic SCRAM rule must be active before testing fallback');
+      const environment = { PGPASSWORD: password, PGPASSFILE: passfile,
+        DATABASE_URL: `postgresql://unused:${password}@127.0.0.1:1/wrong` };
+      const fallback = await cli(['--manifest', filename], environment);
+      assert.equal(fallback.code, 1, 'Unrelated PG password sources must not authenticate the CLI');
+      assert.equal(JSON.parse(fallback.stderr).code, 'PROVISIONING_NOT_CONFIRMED');
+      const passfileOnly = await cli(['--manifest', filename], { PGPASSFILE: passfile });
+      assert.equal(passfileOnly.code, 1, 'A password file alone must not authenticate the CLI');
+      assert.equal(JSON.parse(passfileOnly.stderr).code, 'PROVISIONING_NOT_CONFIRMED');
+      const dedicated = await cli(['--manifest', filename], { ...environment, FOUNDER_PROVISION_PASSWORD: password });
+      assert.equal(dedicated.code, 0, dedicated.stderr);
+      assert.equal(JSON.parse(dedicated.stdout).mode, 'preview');
+      for (const result of [fallback, passfileOnly, dedicated]) {
+        assert.equal((result.stdout + result.stderr).includes(password), false);
+        assert.equal((result.stdout + result.stderr).includes(founderIds[0]), false);
+      }
+      assert.deepEqual(await state(), { staff: [], audits: [] });
+    } finally {
+      await writeFile(hba, original);
+      await pool.query('SELECT pg_reload_conf()');
+    }
+  });
+
+  await check('provisioning leaves Auth rows, credential stores and synthetic history unchanged', async () => {
+    const input = await manifest();
+    const users = () => pool.query('SELECT * FROM public."user" ORDER BY id');
+    const before = (await users()).rows;
+    await withClient(operatorRole, (client) => provisionFounders(client, input, { mode: 'apply' }));
+    assert.deepEqual((await users()).rows, before);
+    for (const table of ['account', 'session', 'two_factor', 'passkey', 'verification']) {
+      assert.equal((await pool.query(`SELECT count(*)::int AS count FROM public.${table}`)).rows[0].count, 0);
+    }
+    const actualHistory = (await pool.query('SELECT hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    assert.deepEqual(actualHistory, historyRows);
+  });
+
+  t.diagnostic(`Private synthetic provisioning fixture: ${fixture.directory}; no migration SQL applied or real founder permissions granted`);
+});

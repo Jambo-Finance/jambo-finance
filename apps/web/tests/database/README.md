@@ -63,3 +63,25 @@ Staff suspension/client membership changes use explicit fixture writers, not
 implemented administration/policy services. The combined suites pass45 checks plus
 two parent tests (47 total). Routes, packages and migration configuration remain
 closed/unchanged by this step.
+
+## Controlled founder provisioning
+
+```sh
+pnpm exec node --test tests/database/founder-provisioning.test.mjs
+```
+
+The [operator runbook](../../scripts/provision-founders.md) explains the tool and
+private manifest. This suite has28 checks (29 Node tests including its parent).
+It uses SELECT-only preview and narrowly privileged provisioning LOGIN roles,
+synthetic opaque Auth IDs and deliberately fake migration-history rows inside a
+fresh private cluster. No migration file or existing database is used.
+
+Checks include no-write default preview, explicit CLI apply/retry against synthetic
+accounts only, target/schema/history and unsafe-role rejection, retained bootstrap
+history, no silent promotion/reactivation/revision reset, rollback of both founders,
+and competing same/different-pair attempts with observed advisory-lock waits.
+Fixture-only SCRAM authentication proves PGPASSWORD and password-file fallback
+cannot replace the dedicated credential source. The private HBA/password changes,
+roles, grants and all records disappear with the fixture. Real TLS/provider access,
+reviewed target manifests, actual migration-chain and full Auth exposure acceptance
+remain separate.
