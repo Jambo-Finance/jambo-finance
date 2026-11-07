@@ -28,8 +28,10 @@ examples exercise SQL behavior, not an implemented application service. Runtime
 append-only privileges remain a deployment task; the restricted test role proves
 only the proposed privilege pattern inside the disposable fixture.
 
-The four schema files deliberately are not added to `drizzle.config.ts` yet.
-Deployment migrations, routes, UI, email and attachments remain subsequent steps.
+The four case schema files are now registered in `drizzle.config.ts` after both
+Auth inputs. `0004_case_foundation` is generated for review and rehearsed only in
+the separate disposable chain test below. Real application of migrations, routes,
+UI, email and attachments remain subsequent steps.
 The case services below are now separately implemented/tested. Auth source remains owned
 by the Auth track.
 
@@ -44,7 +46,8 @@ Read the [service walkthrough](../../src/server-adapters/cases/README.md).
 services through `runtime.mjs`. The runtime compiles trusted TypeScript in memory
 and replaces production database/server entry imports only inside its test loader.
 It creates signed-cookie sessions through installed Better Auth, uses native
-session handlers plus the current logout-confirmation plugin, and blocks external
+session handlers plus the current session-reference adapter/transaction wrappers,
+tracking and logout-confirmation plugins, and blocks external
 HTTP/email. No application environment or database URL is read.
 
 Fixture Auth uses current authenticationOptions, schema and Drizzle adapter. It
@@ -55,14 +58,22 @@ Runtime cleanup restores instrumentation/network functions before PostgreSQL cle
 Races verify pg_blocking_pids before releasing known lock holders. Polling observes
 the database; it never chooses the winner.
 
+The current logout constructor is
+`confirmLogout(authenticationDatabase, runAuthenticationTransaction)`. The fixture
+passes the same transaction-bound facade/runner used by reference creation. This
+keeps native group deletion and confirmation on its transaction before success is
+returned. A plain database-only call no longer matches Auth's contract. These case
+tests verify subsequent denial and both reply/logout lock orders; they do not
+replace Auth's broader rotation, factor-replacement or cutover acceptance.
+
 Coverage includes manager-only assignment/self-pickup, eligibility/grant generations,
 revoked retries, bounded pagination/DTOs, concurrent idempotency, grant/staff revocation
 winner orders, native single/all/other-session revocation in both orders, expiry
 during waits/final completion, and rollback through fixture-only audit failures.
 Staff suspension/client membership changes use explicit fixture writers, not
 implemented administration/policy services. The combined suites pass45 checks plus
-two parent tests (47 total). Routes, packages and migration configuration remain
-closed/unchanged by this step.
+two parent tests (47 total). These have been rerun against the latest eight-table
+Auth schema and reference writer. Auth and case routes remain closed.
 
 ## Controlled founder provisioning
 
@@ -83,5 +94,45 @@ and competing same/different-pair attempts with observed advisory-lock waits.
 Fixture-only SCRAM authentication proves PGPASSWORD and password-file fallback
 cannot replace the dedicated credential source. The private HBA/password changes,
 roles, grants and all records disappear with the fixture. Real TLS/provider access,
-reviewed target manifests, actual migration-chain and full Auth exposure acceptance
-remain separate.
+reviewed target manifests and full Auth exposure acceptance remain separate. The
+new chain suite supplies actual migration-history integration evidence below.
+
+## Real migration chain and restricted runtime
+
+```sh
+pnpm exec node --test tests/database/migration-chain.test.mjs tests/database/browser-case-schema.test.mjs tests/database/case-services.test.mjs tests/database/founder-provisioning.test.mjs
+```
+
+All123 Node tests pass (119 child checks and four parents); none skipped. The new
+chain suite has46 child checks plus its parent. It starts an empty verified fixture,
+applies actual0000–0003 using Drizzle's installed migrator as a non-superuser
+migration owner, captures Auth's physical schema, then applies0004. It checks
+unchanged Auth columns/defaults/constraints/indexes,14 tables, exact SQL hashes/
+timestamps in the real journal, migration rerun, and zero source/snapshot drift.
+
+Separate restricted LOGIN roles run default founder preview, synthetic apply and
+retry, then native sign-in → founder assignment → staff reply → client read →
+revocation. The runtime cannot promote staff, edit membership/case identity/workflow,
+rewrite retained grant fields/messages/audits, alter schema/history or switch to
+the operator/owner. PostgreSQL errors must be42501, not an unrelated constraint
+failure. Missing audit INSERT rolls back the reply/counter. Native presented-session
+revocations deny subsequent reads/replies; reference-insert failure leaves no new
+native session. Broader rotation-group logout, MFA/idle/browser policy and replacement
+inheritance are not established by this suite.
+
+The fixture grants Auth lifecycle CRUD only on its eight Auth tables so the actual
+library can create/revoke synthetic sessions. This is test setup, not approval of
+production Auth grants. Case privileges are separately bounded: SELECT on all six;
+UPDATE(updated_at) on staff_access for row locks; limited case-counter/revision and
+grant-revocation updates; INSERT on grant/message/audit. Installed Drizzle emits all
+insertable columns (including DEFAULT), so those three INSERT grants cover the
+whole table. The operator tool uses explicit columns and keeps its narrower grants.
+Timestamp UPDATE is a documented small write permission, not literally read-only.
+
+These are trusted-server permissions, not database row-level case isolation. The
+services still check the signed session and each actor's current case access.
+Fixture owner validates data_directory; runtime verifies its own login/database/
+private socket without global settings privileges. Auxiliary cleanup is bounded;
+PostgreSQL shutdown runs even if a connection fails to drain. No app environment,
+existing database, real founder, email or external HTTP is used. See the
+[migration review](../../migrations/README.md) before any separately authorized rollout.

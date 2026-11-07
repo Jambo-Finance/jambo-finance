@@ -1,8 +1,9 @@
 # Browser-case services
 
-This is server-only code, with no Route Handler, Server Action, migration or
-public endpoint. It consumes the existing Auth session contract and six case
-tables. The case tables are not registered for release migrations yet.
+This is server-only code, with no Route Handler, Server Action or public endpoint.
+It consumes the existing Auth session contract and six case tables. Additive
+migration0004 is generated for review and tested only in disposable databases;
+it has not been applied to an application database.
 
 ## How the files connect
 
@@ -80,13 +81,18 @@ no terminal-state rule, tax-filing permission or signature authority.
 
 See [test instructions](../../../tests/database/README.md). The fixture calls actual
 services, Auth session helpers, installed native session handlers/options and the
-current logout-confirmation plugin with synthetic users. Only infrastructure entry
+current session-reference/transaction wrappers and logout-confirmation plugin with
+synthetic users. Only infrastructure entry
 imports are replaced in the test loader. Other server.ts hooks, the Next request
 lifecycle, enabled rate limiting and browser behavior remain outside these tests.
 Independent PostgreSQL connections and observed lock waits determine race order.
 
-Before exposure, finish applicable Auth MFA/idle/recovery/action policy, controlled
-founder bootstrap, migrations/runtime grants, route Origin/CSRF controls,
+The real-chain suite additionally runs these services using restricted LOGIN
+credentials after actual Auth/case migrations and synthetic founder provisioning.
+It verifies allowed operations and denied capability/history/schema writes.
+
+Before exposure, finish applicable Auth MFA/idle/recovery/action policy, real
+founder/bootstrap and migration/runtime-grant rollout, route Origin/CSRF controls,
 localization and UI/browser checks. Staff-administration and client-membership
 writers are not implemented here. Email, attachments, document custody, signing,
 client replies and case creation remain separate. No package, fork, Redis or extra

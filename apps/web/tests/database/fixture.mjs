@@ -43,8 +43,8 @@ async function postgresBinaries() {
 
 // Compile only these trusted repository modules, in memory. No app startup,
 // environment files, generated migrations or authentication services are loaded.
-async function schemaSql() {
-  const names = ['authentication', 'staff', 'cases', 'conversations', 'audit'];
+export async function currentSchemaSnapshot() {
+  const names = ['authentication', 'session-references', 'staff', 'cases', 'conversations', 'audit'];
   const compiled = new Map();
   for (const name of names) {
     const source = await readFile(path.join(appDirectory, 'src/database', `${name}.ts`), 'utf8');
@@ -72,8 +72,13 @@ async function schemaSql() {
   const exports = Object.assign({}, ...names.map((name) => loadSchema(`./${name}`)));
   const snapshot = generateDrizzleJson(exports);
   const actualTables = Object.keys(snapshot.tables).map((name) => name.replace(/^public\./, ''));
-  assert.equal(actualTables.length, 13); // Seven current Auth tables plus six case tables.
+  assert.equal(actualTables.length, 14); // Eight current Auth tables plus six case tables.
   for (const table of caseTables) assert.ok(actualTables.includes(table));
+  return snapshot;
+}
+
+async function schemaSql() {
+  const snapshot = await currentSchemaSnapshot();
   // This API renders new-fixture DDL in memory; it does not create migration files.
   const statements = await generateMigration(generateDrizzleJson({}), snapshot);
   assert.ok(statements.length > 0);
@@ -84,9 +89,10 @@ async function schemaSql() {
   return statements;
 }
 
-export async function createFixture() {
+export async function createFixture({ schema = 'current' } = {}) {
+  assert.ok(['current', 'empty'].includes(schema), 'Choose an explicit fixture schema mode');
   const binaries = await postgresBinaries();
-  const statements = await schemaSql();
+  const statements = schema === 'current' ? await schemaSql() : [];
   // Keep Unix socket paths short on macOS; mkdtemp creates this private (0700).
   const directory = await mkdtemp('/tmp/case-schema-');
   const data = path.join(directory, 'data');

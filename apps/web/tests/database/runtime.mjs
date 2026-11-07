@@ -24,24 +24,37 @@ const sourceNames = [
   'database/authentication', 'database/staff', 'database/cases',
   'database/conversations', 'database/audit',
   'server-adapters/authentication/options',
+  'server-adapters/authentication/session-policy',
+  'server-adapters/authentication/session-references',
+  'server-adapters/authentication/transactions',
+  'database/session-references',
   'server-adapters/authentication/current-session',
   'server-adapters/authentication/logout',
   'server-adapters/cases/context', 'server-adapters/cases/support',
   'server-adapters/cases/conversations',
 ];
 
-export async function createRuntime(pool) {
+export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
   // Reject an application pool before constructing Auth or creating any records.
   assert.match(pool.options.host, /^\/tmp\/case-schema-[A-Za-z0-9]+$/);
-  assert.equal(pool.options.user, 'case_schema_fixture');
+  assert.equal(fixtureOwnerPool.options.user, 'case_schema_fixture');
+  assert.equal(pool.options.host, fixtureOwnerPool.options.host);
+  assert.equal(pool.options.port, fixtureOwnerPool.options.port);
+  assert.equal(fixtureOwnerPool.options.database, 'postgres');
   assert.equal(pool.options.database, 'postgres');
-  const { rows: [identity] } = await pool.query(`SELECT current_user AS role,
+  const { rows: [identity] } = await fixtureOwnerPool.query(`SELECT current_user AS role,
     current_database() AS database, inet_server_addr() AS address,
     current_setting('data_directory') AS data`);
   assert.equal(identity.role, 'case_schema_fixture');
   assert.equal(identity.database, 'postgres');
   assert.equal(identity.address, null);
   assert.equal(await realpath(identity.data), await realpath(path.join(pool.options.host, 'data')));
+  const { rows: [runtimeIdentity] } = await pool.query(`SELECT current_user AS role,
+    session_user AS login, current_database() AS database, inet_server_addr() AS address`);
+  assert.equal(runtimeIdentity.role, pool.options.user);
+  assert.equal(runtimeIdentity.login, pool.options.user);
+  assert.equal(runtimeIdentity.database, 'postgres');
+  assert.equal(runtimeIdentity.address, null);
 
   const database = drizzle({ client: pool });
   const requests = new AsyncLocalStorage();
@@ -145,14 +158,18 @@ export async function createRuntime(pool) {
     const schema = loadNamed('database/authentication');
     const { authenticationOptions } = loadNamed('server-adapters/authentication/options');
     const { confirmLogout } = loadNamed('server-adapters/authentication/logout');
+    const { createAuthenticationTransactions } = loadNamed('server-adapters/authentication/transactions');
+    const { createSessionReferences } = loadNamed('server-adapters/authentication/session-references');
+    const { authenticationDatabase, runAuthenticationTransaction } = createAuthenticationTransactions(database);
+    const references = createSessionReferences(runAuthenticationTransaction);
     auth = betterAuth({
       ...authenticationOptions,
       baseURL: origin,
       secret: 'synthetic-case-fixture-secret-for-isolated-tests-64-characters-12345',
-      database: drizzleAdapter(database, { provider: 'pg', schema, transaction: true }),
+      database: references.wrapAdapter(drizzleAdapter(authenticationDatabase, { provider: 'pg', schema, transaction: true })),
       rateLimit: { ...authenticationOptions.rateLimit, enabled: false },
       logger: { disabled: true },
-      plugins: [...authenticationOptions.plugins, confirmLogout(database)],
+      plugins: [references.sessionReferenceTracking(), ...authenticationOptions.plugins, confirmLogout(authenticationDatabase, runAuthenticationTransaction)],
       emailVerification: {
         ...authenticationOptions.emailVerification,
         sendVerificationEmail: async () => { throw new Error('Fixture email is forbidden'); },

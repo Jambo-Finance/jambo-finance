@@ -5,6 +5,10 @@ export default defineConfig({
   schema: [
     './src/database/authentication.ts',
     './src/database/session-references.ts',
+    './src/database/staff.ts',
+    './src/database/cases.ts',
+    './src/database/conversations.ts',
+    './src/database/audit.ts',
   ],
   out: './migrations',
 });

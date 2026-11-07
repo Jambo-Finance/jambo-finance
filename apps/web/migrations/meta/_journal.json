@@ -29,6 +29,13 @@
       "when": 1794064252307,
       "tag": "0003_session_references",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1794068213937,
+      "tag": "0004_case_foundation",
+      "breakpoints": true
     }
   ]
 }
