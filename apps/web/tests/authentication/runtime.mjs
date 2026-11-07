@@ -13,6 +13,8 @@ import { checkPendingChallenges } from './pending-challenge-cases.mjs';
 import { checkAuthenticatorVersions } from './authenticator-version-cases.mjs';
 import { checkCurrentSessions } from './current-session-cases.mjs';
 import { checkLogoutConfirmation } from './logout-cases.mjs';
+import { checkLogoutRotations } from './logout-rotation-cases.mjs';
+import { checkLogoutFailures } from './logout-failure-cases.mjs';
 
 const { Headers, Request, queueMicrotask } = globalThis;
 
@@ -241,6 +243,7 @@ try {
   await client.query('SELECT 1');
   const target = (await client.query('SELECT current_database() AS database_name,current_user AS role_name')).rows[0];
   const cluster = (await client.query("SELECT current_setting('data_directory') AS data_directory, inet_server_addr() AS ip_address")).rows[0];
+  const privilege = (await client.query('SELECT rolsuper AS is_superuser FROM pg_roles WHERE rolname=current_user')).rows[0];
   assert.equal(await fs.realpath(cluster.data_directory), await fs.realpath(raceDirectory));
   assert.equal(cluster.ip_address, null, 'The authentication fixture must use a Unix socket');
   assert.equal(target.database_name, 'postgres');
@@ -249,8 +252,7 @@ try {
   const migrationNames = (await fs.readdir(path.join(app, 'migrations'))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort();
   for (const name of migrationNames) {
     const migration = await fs.readFile(path.join(app, 'migrations', name), 'utf8');
-    const sql = migration;
-    for (const statement of sql.split('--> statement-breakpoint').map((value) => value.trim()).filter(Boolean)) await client.query(statement);
+    for (const statement of migration.split('--> statement-breakpoint').map((value) => value.trim()).filter(Boolean)) await client.query(statement);
   }
   for (const name of tableNames) {
     const result = await client.query("SELECT c.relnamespace='public'::regnamespace AS shared FROM pg_class c WHERE c.oid=to_regclass($1)", [`"${name}"`]);
@@ -326,7 +328,10 @@ try {
 
   if (logoutConfirmation) {
     const acknowledgeExact = (person, version, extra = {}) => runtime.acknowledgeRecoveryCodes(headersFor(person?.jar ?? new CookieJar(), extra), version);
-    await checkLogoutConfirmation({ check, client, context, raceRequest, request, seed, enable, snapshot, CookieJar, password, acknowledgeExact, runtime, headersFor });
+    const logoutChecks = { check, client, context, raceRequest, request, seed, enable, snapshot, CookieJar, password, acknowledgeExact, runtime, headersFor, createOTP, symmetricDecrypt, verifyEnrollment };
+    await checkLogoutConfirmation(logoutChecks);
+    await checkLogoutRotations(logoutChecks);
+    await checkLogoutFailures(logoutChecks);
   } else if (currentSession) {
     const acknowledgeExact = (person, version, extra = {}) => runtime.acknowledgeRecoveryCodes(headersFor(person?.jar ?? new CookieJar(), extra), version);
     await checkCurrentSessions({ check, client, context, raceRequest, request, seed, enable, snapshot, CookieJar, password, acknowledgeExact, runtime, headersFor, database: state.database });
@@ -701,27 +706,35 @@ try {
   assert.deepEqual(await testHashes(), beforeTestHashes, 'Authentication test source changed during execution');
   await client.query(`DROP TABLE ${tableNames.map((name) => `${fixtureSchema}."${name}"`).join(',')} CASCADE`);
   for (const name of tableNames) assert.equal((await client.query('SELECT to_regclass($1) AS fixture', [`${fixtureSchema}."${name}"`])).rows[0].fixture, null);
+  const remainingPublicTables = (await client.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.map((row) => row.tablename);
   const receipt = {
     status: 'PASS', checkedAt: new Date().toISOString(), node: process.version, betterAuth: packageVersion,
     suite: mode.slice(2), target, count: cases.length, cases, hashes: beforeHashes, testHashes: beforeTestHashes,
     metadataWrites: state.metadataWrites, ciphertextWrites: state.ciphertextWrites,
     emailAttempts: state.emailAttempts, externalNetworkAttempts: state.networkAttempts, fixtureTablesRemoved: true,
+    removedAuthTables: tableNames,
+    remainingPublicTablesBeforeClusterShutdown: remainingPublicTables,
+    fixture: { dataDirectory: cluster.data_directory, socketDirectory: raceSocket, tcpAddress: cluster.ip_address, roleIsSuperuser: privilege.is_superuser },
+    appliedFixtureMigrations: migrationNames,
     poolConnections: concurrentFixture ? 5 : 1,
     observedIndependentLockWaitCases: cases.filter((test) => test.postgresConfirmedIndependentLockWait === true).length,
-    method: 'Installed Better Auth handlers, saved application adapters/hooks and real PostgreSQL on a guarded disposable Unix-socket cluster. Failure injection occurs at the database client boundary; application transactions perform actual commit and rollback.',
+    method: 'Installed Better Auth handlers, saved application adapters/hooks and real PostgreSQL on a guarded disposable Unix-socket cluster. Individual cases identify client-boundary injected failures or real PostgreSQL trigger errors; application transactions perform actual commit and rollback.',
     limitations: [
       'Synthetic accounts and fixture data only; no existing development, Neon or production database is accessed.',
       'Next request lifecycle is isolated, and HTTP dispatch runs in process.',
       'Rate limiting is disabled for deterministic endpoint checks; this is not browser/device, enabled-rate-limit, load or deployment acceptance.',
       'The exact-batch suite uses one connection. Independent lock waits are reported only by race cases that observe pg_blocking_pids.',
       'No real email, public Auth route, external provider or network request is used.',
+      'Fixture SQL is applied directly, not through the Drizzle migration journal; this does not replace migration-chain acceptance.',
+      'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
+      'Only the eight named Auth tables are explicitly dropped here. The runner separately confirms PostgreSQL shutdown before removing the entire private cluster.',
     ],
   };
   if (authenticatorDisable) receipt.limitations.push('Only consistently pending unverified setup cancellation is allowed. Active removal is denied. Replacement/recovery step-up and explicit cancellation-target binding remain separate gates.');
   if (pendingChallenge) receipt.limitations.push('Challenges complete against denied active-removal requests. This suite does not authorize a complete replacement/recovery workflow or solve every established-session assurance policy.');
   if (authenticatorVersion) receipt.limitations.push('Some invalidation cases explicitly use fixture-only database transitions because ordinary active removal is forbidden. Migrations apply only to this disposable fixture.');
   if (currentSession) receipt.limitations.push('The current-session boundary protects enrollment acknowledgement. It grants no action step-up, current-factor, idle/recovery, business or signing authority.');
-  if (logoutConfirmation) receipt.limitations.push('Confirmation covers the presented PostgreSQL session only. It does not solve rotation lineage, all-device logout, provider logout guarantees or real browser lost-response/retry behavior.');
+  if (logoutConfirmation) receipt.limitations.push('Group/rotation results cover only the tested enrollment and pending-cancellation interleavings. The five trigger-error cases use in-process HTTP; the race matrix covers HTTP and direct API. In-process late-response and lost-response controls are not browser/network acceptance; all-device logout and provider guarantees remain outside scope.');
   if (reportDirectory) await fs.writeFile(path.join(reportDirectory, `${fixtureName}.json`), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify({ status: receipt.status, suite: receipt.suite, count: receipt.count, fixtureTablesRemoved: true }));
 } catch (error) {

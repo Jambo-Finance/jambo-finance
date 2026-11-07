@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { constants, accessSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { constants, accessSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import console from 'node:console';
@@ -71,6 +71,7 @@ for (const [name, mode] of selected) {
     postgres('pg_ctl', ['-D', dataDirectory, '-l', path.join(directory, 'postgres.log'), '-o', `-c listen_addresses='' -c unix_socket_directories=${directory} -p 59437`, '-w', 'start']);
     const result = spawnSync(process.execPath, [runtime, mode], {
       stdio: 'inherit',
+      timeout: 120_000,
       env: {
         ...environment,
         AUTH_RACE_DATA_DIRECTORY: dataDirectory,
@@ -93,6 +94,15 @@ for (const [name, mode] of selected) {
       }
     }
     if (!shutdownFailure) rmSync(directory, { recursive: true, force: true });
+    writeFileSync(path.join(reports, `${name}-fixture-cleanup.json`), JSON.stringify({
+      suite: name,
+      checkedAt: new Date().toISOString(),
+      fixtureDirectory: directory,
+      serverStartAttempted: startAttempted,
+      serverShutdownConfirmed: startAttempted && !shutdownFailure,
+      fixtureDirectoryRemoved: !existsSync(directory),
+      testSucceeded: !runFailure && !shutdownFailure,
+    }, null, 2) + '\n');
   }
   if (shutdownFailure) throw shutdownFailure;
   if (runFailure) throw runFailure;

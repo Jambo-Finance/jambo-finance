@@ -79,7 +79,7 @@ function fixture(source = loadedSource) {
   const state = {
     tables: { user: [{ id: 'account-fixture' }, { id: 'other-account' }], session: [], session_reference: [] },
     queries: [], clients: new Map(), nextClient: 0, nativeCalls: 0, deleteCalls: [], logs: [],
-    checkedAt: new Date(clock), queryFault: null, beforeLock: null,
+    queryFault: null, beforeLock: null,
     commitFailure: null, nativeResponse: null, providerUrl: null, beforeCommit: null,
     skipAdditionalDeletion: false,
   };
@@ -154,7 +154,6 @@ function fixture(source = loadedSource) {
       }
     }
     const tables = selectedTables(client);
-    if (/^select .*clock_timestamp\(\)/i.test(sql)) return result([[state.checkedAt.toISOString()]]);
     if (/^select /i.test(sql)) {
       if (/for no key update/i.test(sql)) await state.beforeLock?.();
       const { table, rows } = rowsFor(sql, tables);
@@ -238,7 +237,7 @@ function fixture(source = loadedSource) {
     context.returned = undefined;
     return endpoint({ context, headers: new Headers(), body: {}, asResponse: false, returnHeaders: true, returnStatus: true, ...options });
   }
-  return { state, context, plugin, signOut, presented, descendant, independent, other, database, nativeHelpers, runAuthenticationTransaction };
+  return { state, context, plugin, signOut, presented, descendant, independent, other, nativeHelpers, runAuthenticationTransaction };
 }
 
 async function check(name, work) {
