@@ -31,6 +31,7 @@ const sourceNames = [
   'server-adapters/authentication/current-session',
   'server-adapters/authentication/logout',
   'server-adapters/cases/context', 'server-adapters/cases/support',
+  'server-adapters/cases/creation',
   'server-adapters/cases/conversations',
 ];
 
@@ -178,6 +179,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     const context = await auth.$context;
     const currentSession = loadNamed('server-adapters/authentication/current-session');
     const support = loadNamed('server-adapters/cases/support');
+    const creation = loadNamed('server-adapters/cases/creation');
     const conversations = loadNamed('server-adapters/cases/conversations');
     let passwordHash;
     const people = new WeakMap();
@@ -260,7 +262,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
         .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
       return { done, pids: observation.pids, queries: observation.queries };
     }
-    return { ...support, ...conversations, ...currentSession, auth, database,
+    return { ...creation, ...support, ...conversations, ...currentSession, auth, database,
       seed, signIn, prepareNative, native, observe, close };
   } catch (error) {
     close();

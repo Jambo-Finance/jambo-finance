@@ -6,17 +6,20 @@ import { user } from '../../database/authentication';
 import { caseSupportGrant, filingCase } from '../../database/cases';
 import { staffAccess } from '../../database/staff';
 import { recheckCurrentSession, resolveCurrentSession } from '../authentication/current-session';
+import type { CurrentSessionBinding } from '../authentication/current-session';
 import { getDatabase } from '../database';
 
 type Database = ReturnType<typeof getDatabase>;
 export type CaseTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 export type StaffAccess = typeof staffAccess.$inferSelect;
-export type CaseContext = {
+export type ActorContext = {
   transaction: CaseTransaction;
   actor: { userId: string; sessionId: string };
+  assertLive: () => Promise<void>;
+};
+export type CaseContext = ActorContext & {
   staff: ReadonlyMap<string, StaffAccess>;
   filing: Pick<typeof filingCase.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
-  assertLive: () => Promise<void>;
 };
 
 export function invalidInput(): never {
@@ -72,6 +75,38 @@ export function requireManager(context: CaseContext): void {
   if (!handlesSupport(staff) || !staff.canManageSupport) accessDenied();
 }
 
+// Both creation and existing-case operations use the same user → session order.
+// Resolve the library session before the caller starts its transaction.
+export async function lockActor(
+  transaction: CaseTransaction,
+  binding: CurrentSessionBinding,
+  userIds: readonly string[] = [],
+): Promise<ActorContext> {
+  await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
+  await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+  for (const id of [...new Set([binding.userId, ...userIds])].sort()) {
+    const [account] = await transaction.select({ id: user.id }).from(user)
+      .where(eq(user.id, id)).for('share');
+    if (!account) accessDenied();
+  }
+  const assertLive = async () => {
+    const current = await recheckCurrentSession(transaction, binding);
+    if (!current.emailVerified) accessDenied();
+  };
+  await assertLive();
+  return { transaction, actor: binding, assertLive };
+}
+
+export function caseOperationFailed(error: unknown): never {
+  if (isAPIError(error)) throw error;
+  const code = (error as { cause?: { code?: string }; code?: string })?.cause?.code
+    ?? (error as { code?: string })?.code;
+  if (code && ['40001', '40P01', '55P03'].includes(code)) changed('CASE_BUSY');
+  throw new APIError('INTERNAL_SERVER_ERROR', {
+    code: 'CASE_OPERATION_UNAVAILABLE', message: 'The case operation could not be completed. Please try again.',
+  });
+}
+
 type OperationOptions = {
   write: boolean;
   targetUserId?: string;
@@ -105,19 +140,8 @@ export async function withCase<T>(
     ])].sort();
 
     return await database.transaction(async (transaction) => {
-      await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-      await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
-      for (const id of users) {
-        const [account] = await transaction.select({ id: user.id }).from(user)
-          .where(eq(user.id, id)).for('share');
-        if (!account) accessDenied();
-      }
-      const assertLive = async () => {
-        const current = await recheckCurrentSession(transaction, binding);
-        if (!current.emailVerified) accessDenied();
-      };
-      // Auth takes the actor session SHARE lock, then checks actual wall time.
-      await assertLive();
+      const actor = await lockActor(transaction, binding, users);
+      const { assertLive } = actor;
       const staff = new Map<string, StaffAccess>();
       for (const id of users) {
         const [record] = await transaction.select().from(staffAccess)
@@ -147,19 +171,13 @@ export async function withCase<T>(
         const signature = (rows: typeof current) => rows.map((row) => `${row.id}:${row.staffUserId}`).sort().join('|');
         if (signature(planned) !== signature(current)) changed('CASE_ASSIGNMENTS_CHANGED');
       }
-      const result = await operation({ transaction, actor: binding, staff, filing, assertLive });
+      const result = await operation({ ...actor, staff, filing });
       // Session SHARE prevents deletion, not elapsed time. Late expiry rolls
       // back all domain writes instead of returning a stale successful result.
       await assertLive();
       return result;
     }, { isolationLevel: 'read committed' });
   } catch (error) {
-    if (isAPIError(error)) throw error;
-    const code = (error as { cause?: { code?: string }; code?: string })?.cause?.code
-      ?? (error as { code?: string })?.code;
-    if (code && ['40001', '40P01', '55P03'].includes(code)) changed('CASE_BUSY');
-    throw new APIError('INTERNAL_SERVER_ERROR', {
-      code: 'CASE_OPERATION_UNAVAILABLE', message: 'The case operation could not be completed. Please try again.',
-    });
+    caseOperationFailed(error);
   }
 }

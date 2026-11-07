@@ -151,7 +151,8 @@ test('real migration chain and restricted-role case flow', { timeout: 120000 }, 
   await owner.query(`GRANT UPDATE (revision, last_message_number, updated_at) ON public.filing_case TO ${roles.runtime}`);
   await owner.query(`GRANT UPDATE (revoked_at, revoked_by_user_id, revocation_reason) ON public.case_support_grant TO ${roles.runtime}`);
   // Drizzle emits all insertable columns, including DEFAULT for omitted fields.
-  await owner.query(`GRANT INSERT ON public.case_support_grant, public.case_message, public.audit_event TO ${roles.runtime}`);
+  await owner.query(`GRANT INSERT ON public.filing_case, public.case_client_access,
+    public.case_support_grant, public.case_message, public.audit_event TO ${roles.runtime}`);
   for (const role of [roles.operator, roles.preview]) {
     await owner.query(`GRANT USAGE ON SCHEMA drizzle TO ${role}`);
     await owner.query(`GRANT SELECT (id, email_verified) ON public."user" TO ${role}`);
@@ -192,10 +193,10 @@ test('real migration chain and restricted-role case flow', { timeout: 120000 }, 
 
   await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support) VALUES ($1,'active',true)`, [staff.userId]);
   async function newCase() {
-    const row = (await owner.query(`INSERT INTO filing_case(tax_year,created_by_user_id,creation_request_id)
-      VALUES(2026,$1,$2) RETURNING *`, [customer.userId, randomUUID()])).rows[0];
-    await owner.query(`INSERT INTO case_client_access(case_id,user_id,granted_by_user_id) VALUES($1,$2,$2)`, [row.id, customer.userId]);
-    return row;
+    const created = await runtime.createCase(customer.headers, {
+      taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+    });
+    return created.case;
   }
   function assignment(row, person = staff) {
     return { caseId: row.id, staffUserId: person.userId, kind: 'primary', expectedCaseRevision: row.revision,
@@ -218,7 +219,7 @@ test('real migration chain and restricted-role case flow', { timeout: 120000 }, 
   let command;
   await t.test('SELECT-only staff eligibility cannot lock; UPDATE(updated_at) enables the actual service', async () => {
     await denied(() => runtime.assignSupport(founder.headers, assignment(row)), 500);
-    assert.deepEqual(await state(row.id), { revision: 1, last_message_number: '0', messages: 0, audits: 0 });
+    assert.deepEqual(await state(row.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
     await owner.query(`GRANT UPDATE(updated_at) ON staff_access TO ${roles.runtime}`);
     grant = await runtime.assignSupport(founder.headers, assignment(row));
     assert.equal(grant.caseRevision, 2);
@@ -231,7 +232,34 @@ test('real migration chain and restricted-role case flow', { timeout: 120000 }, 
     const history = await runtime.readCaseConversation(customer.headers, { caseId: row.id });
     assert.equal(history.messages.length, 1);
     assert.equal(history.messages[0].body, command.body);
-    assert.deepEqual(await state(row.id), { revision: 2, last_message_number: '1', messages: 1, audits: 2 });
+    assert.deepEqual(await state(row.id), { revision: 2, last_message_number: '1', messages: 1, audits: 4 });
+  });
+  await t.test('restricted role creates only an own draft and supports client reply retries', async () => {
+    const input = { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID() };
+    const created = await runtime.createCase(customer.headers, input);
+    assert.equal(created.case.workflowState, 'DRAFT');
+    assert.deepEqual(created.access, { kind: 'client', membershipRevision: 1 });
+    assert.deepEqual(await runtime.createCase(customer.headers, input), created);
+    const command = { caseId: created.case.id, membershipRevision: 1,
+      clientRequestId: randomUUID(), body: 'Synthetic client question' };
+    const sent = await runtime.replyAsClient(customer.headers, command);
+    assert.equal(sent.authorUserId, customer.userId);
+    assert.deepEqual(await runtime.replyAsClient(customer.headers, command), sent);
+    await denied(() => runtime.replyAsClient(stranger.headers, command));
+    await denied(() => runtime.replyAsClient(founder.headers, command));
+    assert.deepEqual(await state(created.case.id), { revision: 1, last_message_number: '1', messages: 1, audits: 3 });
+  });
+  await t.test('missing membership INSERT privilege rolls back creation with no partial case or audit', async () => {
+    const creationRequestId = randomUUID();
+    const before = (await owner.query('SELECT count(*)::int AS n FROM audit_event')).rows[0].n;
+    await owner.query(`REVOKE INSERT ON case_client_access FROM ${roles.runtime}`);
+    try {
+      await denied(() => runtime.createCase(customer.headers, {
+        taxYear: 2026, serviceCode: 'individual_return', creationRequestId,
+      }), 500);
+    } finally { await owner.query(`GRANT INSERT ON case_client_access TO ${roles.runtime}`); }
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM filing_case WHERE creation_request_id=$1', [creationRequestId])).rows[0].n, 0);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM audit_event')).rows[0].n, before);
   });
   await t.test('native session alone grants no case authority or assignment rights', async () => {
     await denied(() => runtime.readCaseConversation(stranger.headers, { caseId: row.id }));
@@ -248,11 +276,11 @@ test('real migration chain and restricted-role case flow', { timeout: 120000 }, 
     ['delete eligibility', 'DELETE FROM staff_access'],
     ['truncate eligibility', 'TRUNCATE staff_access'],
     ['edit client membership', 'UPDATE case_client_access SET revision=revision+1'],
-    ['insert client membership', `INSERT INTO case_client_access(case_id,user_id,granted_by_user_id) VALUES('${row.id}','synthetic-outsider','synthetic-founder-A')`],
+    ['truncate client membership', 'TRUNCATE case_client_access'],
     ['delete client membership', 'DELETE FROM case_client_access'],
     ['change filing identity', 'UPDATE filing_case SET tax_year=2025'],
     ['change filing workflow', "UPDATE filing_case SET workflow_state='COMPLETED'"],
-    ['insert a case', `INSERT INTO filing_case(tax_year,created_by_user_id,creation_request_id) VALUES(2026,'synthetic-client','${randomUUID()}')`],
+    ['change case creator', "UPDATE filing_case SET created_by_user_id='synthetic-outsider'"],
     ['delete a case', 'DELETE FROM filing_case'],
     ['rewrite grant identity', "UPDATE case_support_grant SET staff_user_id='synthetic-outsider'"],
     ['rewrite grant generation', 'UPDATE case_support_grant SET staff_revision=99'],

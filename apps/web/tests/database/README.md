@@ -100,19 +100,20 @@ new chain suite supplies actual migration-history integration evidence below.
 ## Real migration chain and restricted runtime
 
 ```sh
-pnpm exec node --test tests/database/migration-chain.test.mjs tests/database/browser-case-schema.test.mjs tests/database/case-services.test.mjs tests/database/founder-provisioning.test.mjs
+pnpm exec node --test tests/database/client-cases.test.mjs tests/database/migration-chain.test.mjs tests/database/browser-case-schema.test.mjs tests/database/case-services.test.mjs tests/database/founder-provisioning.test.mjs
 ```
 
-All123 Node tests pass (119 child checks and four parents); none skipped. The new
-chain suite has46 child checks plus its parent. It starts an empty verified fixture,
+All150 Node tests pass (145 child checks and five parents); none skipped. The
+chain suite has48 child checks plus its parent. It starts an empty verified fixture,
 applies actual0000–0003 using Drizzle's installed migrator as a non-superuser
 migration owner, captures Auth's physical schema, then applies0004. It checks
 unchanged Auth columns/defaults/constraints/indexes,14 tables, exact SQL hashes/
 timestamps in the real journal, migration rerun, and zero source/snapshot drift.
 
 Separate restricted LOGIN roles run default founder preview, synthetic apply and
-retry, then native sign-in → founder assignment → staff reply → client read →
-revocation. The runtime cannot promote staff, edit membership/case identity/workflow,
+retry, then native sign-in → own draft → founder assignment → staff/client reply →
+client read → revocation. The runtime cannot promote staff, update/delete/truncate
+membership or case identity/workflow,
 rewrite retained grant fields/messages/audits, alter schema/history or switch to
 the operator/owner. PostgreSQL errors must be42501, not an unrelated constraint
 failure. Missing audit INSERT rolls back the reply/counter. Native presented-session
@@ -124,9 +125,11 @@ The fixture grants Auth lifecycle CRUD only on its eight Auth tables so the actu
 library can create/revoke synthetic sessions. This is test setup, not approval of
 production Auth grants. Case privileges are separately bounded: SELECT on all six;
 UPDATE(updated_at) on staff_access for row locks; limited case-counter/revision and
-grant-revocation updates; INSERT on grant/message/audit. Installed Drizzle emits all
-insertable columns (including DEFAULT), so those three INSERT grants cover the
-whole table. The operator tool uses explicit columns and keeps its narrower grants.
+grant-revocation updates; INSERT on case/membership/grant/message/audit. Installed
+Drizzle emits all insertable columns (including DEFAULT), so those five INSERT
+grants cover the whole table. The earlier migration-review README's privilege table
+describes the prior assignment/reply milestone; this is the current creation profile.
+The operator tool uses explicit columns and keeps its narrower grants.
 Timestamp UPDATE is a documented small write permission, not literally read-only.
 
 These are trusted-server permissions, not database row-level case isolation. The
@@ -136,3 +139,21 @@ private socket without global settings privileges. Auxiliary cleanup is bounded;
 PostgreSQL shutdown runs even if a connection fails to drain. No app environment,
 existing database, real founder, email or external HTTP is used. See the
 [migration review](../../migrations/README.md) before any separately authorized rollout.
+
+## Client creation and replies
+
+`client-cases.test.mjs` adds24 checks plus its parent. It calls actual creation and
+client-reply services through signed native sessions. Coverage includes self-only
+DRAFT creation, actor-scoped UUID retries, changed-year conflict, concurrent retries,
+atomic case/membership/two-audit rollback, exact client generations, canonical text,
+duplicate sends, shared staff/client sequence, expired/revoked sessions and both
+client-revoke/reply winner orders. One observed case-lock wait covers revoke AND
+regrant before an old saved-message retry resumes; active membership alone cannot
+let that request pass. The final-write expiry check proves counter/message/audit
+rollback. Suspended staff retain separately granted own-client access.
+
+Membership administration remains test-only: writers lock user then case and
+increment revision on revoke/regrant. Support managers gain no membership-revocation
+authority. The expanded chain uses actual createCase instead of owner SQL for case
+setup and proves missing membership INSERT permission rolls creation back. No Auth,
+schema, package, migration-file or existing-database changes are required.

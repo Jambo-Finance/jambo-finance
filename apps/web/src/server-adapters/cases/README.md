@@ -7,8 +7,9 @@ it has not been applied to an application database.
 
 ## How the files connect
 
-`context.ts` owns the common transaction boundary. `support.ts` owns assignment
-and revocation. `conversations.ts` owns staff replies and bounded reads. Each
+`context.ts` owns the common transaction boundary. `creation.ts` owns draft
+initialization. `support.ts` owns staff assignment and revocation.
+`conversations.ts` owns staff/client replies and bounded reads. Each
 imports `server-only`, preventing accidental use in client bundles. Existing
 Auth and database modules are consumed without modification.
 
@@ -28,6 +29,33 @@ fresh writes and again before transaction completion. Late expiry rolls back
 earlier writes. This establishes validity at that check, not at eventual network
 delivery. The ordinary Auth session API never runs inside held case/session locks,
 where its expired-session cleanup could wait against our own transaction.
+
+## Creating an own draft
+
+`createCase(headers, { taxYear, serviceCode, creationRequestId })` requires a
+current verified-email session. Only `individual_return` is supported; years
+1900–9999 are structurally valid, not a claim of tax-year eligibility. Actor,
+creator, initial membership, DRAFT state and permissions are server-owned.
+Callers cannot create on behalf of another account or choose workflow/staff powers.
+
+Creation reuses `lockActor` for sorted account→session locking, timeouts and
+same-transaction expiry checks. It inserts with the existing unique
+`(created_by_user_id, creation_request_id)` key and `ON CONFLICT DO NOTHING`.
+A separate READ COMMITTED statement reads/locks the case after any conflicting
+insert commits. No new advisory lock, stronger account lock, table or migration
+is needed.
+
+For a new case, the transaction saves the creator's client membership plus
+`case.created` and `client.granted` audits. Membership/audit failure or late expiry
+rolls back all writes. A retry requires current unrevoked membership before
+comparing payload or returning its case. Changed valid year conflicts; unsupported
+service is invalid. Missing/revoked membership is never repaired. The receipt
+contains current case metadata and membership revision, not a frozen initial
+screen. Different keys can create cases for the same year; no product duplicate-
+return rule is invented here.
+
+This establishes conversation access only, not taxpayer/spouse representation,
+identity approval, tax documents, preparation, signing or filing authority.
 
 ## Assignment and revocation
 
@@ -60,7 +88,18 @@ advance a separate message counter, so they do not invalidate assignment revisio
 
 `replyToCase(headers, { caseId, grantId, clientRequestId, body })` requires the exact
 unrevoked grant for the actor, matching their current staff eligibility revision.
-Founders also use explicit self-assignment. This increment has no client-reply writer.
+Founders also use explicit self-assignment.
+
+`replyAsClient(headers, { caseId, membershipRevision, clientRequestId, body })`
+requires the actor's active membership at that exact revision, obtained from
+creation or authorized history. Staff/manager permissions do not substitute. This
+check precedes saved-message lookup, so an old tab/retry cannot silently adopt a
+revoke/regrant's new generation.
+
+Both modes call one `appendMessage` after their separate authorization. Membership
+policy writers must lock the account then the same case before mutation and advance
+membership revision. Race tests use test-only writers following that protocol;
+this increment does not invent a founder/client-membership revoke API.
 
 Permission is checked before a saved-message lookup: a revoked retry cannot return
 its earlier message. Text is normalized to LF, trimmed, bounded to 32768 UTF-8
@@ -94,6 +133,7 @@ It verifies allowed operations and denied capability/history/schema writes.
 Before exposure, finish applicable Auth MFA/idle/recovery/action policy, real
 founder/bootstrap and migration/runtime-grant rollout, route Origin/CSRF controls,
 localization and UI/browser checks. Staff-administration and client-membership
-writers are not implemented here. Email, attachments, document custody, signing,
-client replies and case creation remain separate. No package, fork, Redis or extra
+administration/regrant writers are not implemented here. Initial self-membership
+is created only with a new draft. Email, attachments, document custody, signing,
+workflow transitions and routes remain separate. No package, fork, Redis or extra
 process was introduced. Whole-host memory remains unmeasured.

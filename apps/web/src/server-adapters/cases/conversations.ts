@@ -4,7 +4,7 @@ import { and, asc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit';
 import { caseClientAccess, caseSupportGrant, filingCase } from '../../database/cases';
 import { caseMessage } from '../../database/conversations';
-import { accessDenied, boundedText, changed, handlesSupport, inputObject, invalidInput, uuid, withCase } from './context';
+import { accessDenied, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withCase } from './context';
 import type { CaseContext } from './context';
 
 async function currentGrant(context: CaseContext, grantId?: string) {
@@ -34,28 +34,52 @@ export async function replyToCase(headers: Headers, value: unknown) {
     if (!await currentGrant(context, grantId)) accessDenied();
     // A revoked retry cannot retrieve its previous message, and a queued reply
     // cannot adopt a newly issued grant just because the person is still staff.
-    const [previous] = await context.transaction.select().from(caseMessage).where(and(
-      eq(caseMessage.caseId, caseId), eq(caseMessage.authorUserId, context.actor.userId),
-      eq(caseMessage.clientRequestId, requestId),
-    ));
-    if (previous) {
-      if (previous.body !== body) changed('REQUEST_KEY_REUSED');
-      return messageDto(previous);
-    }
-    await context.assertLive();
-    const [counter] = await context.transaction.update(filingCase).set({
-      lastMessageNumber: sql`${filingCase.lastMessageNumber} + 1`, updatedAt: sql`clock_timestamp()`,
-    }).where(eq(filingCase.id, caseId)).returning({ number: filingCase.lastMessageNumber });
-    const [message] = await context.transaction.insert(caseMessage).values({
-      caseId, messageNumber: counter.number, authorUserId: context.actor.userId,
-      clientRequestId: requestId, body,
-    }).returning();
-    await context.transaction.insert(auditEvent).values({
-      actorKind: 'user', actorUserId: context.actor.userId, actorSessionId: context.actor.sessionId,
-      caseId, resourceId: message.id, action: 'message.created', requestId, messageNumber: counter.number,
-    });
-    return messageDto(message);
+    return appendMessage(context, requestId, body);
   });
+}
+
+export async function replyAsClient(headers: Headers, value: unknown) {
+  const input = inputObject(value, ['caseId', 'membershipRevision', 'clientRequestId', 'body']);
+  const caseId = uuid(input.caseId);
+  const membershipRevision = revision(input.membershipRevision);
+  const requestId = uuid(input.clientRequestId);
+  const body = boundedText(input.body, 32768);
+
+  return withCase(headers, caseId, { write: true }, async (context) => {
+    const [membership] = await context.transaction.select({ revision: caseClientAccess.revision })
+      .from(caseClientAccess).where(and(eq(caseClientAccess.caseId, caseId),
+        eq(caseClientAccess.userId, context.actor.userId),
+        eq(caseClientAccess.revision, membershipRevision), isNull(caseClientAccess.revokedAt)));
+    if (!membership) accessDenied();
+    // Check the exact generation before any retry lookup. Staff powers cannot
+    // replace client membership, nor can a regrant adopt an old queued send.
+    return appendMessage(context, requestId, body);
+  });
+}
+
+async function appendMessage(context: CaseContext, requestId: string, body: string) {
+  const caseId = context.filing.id;
+  const [previous] = await context.transaction.select().from(caseMessage).where(and(
+    eq(caseMessage.caseId, caseId), eq(caseMessage.authorUserId, context.actor.userId),
+    eq(caseMessage.clientRequestId, requestId),
+  ));
+  if (previous) {
+    if (previous.body !== body) changed('REQUEST_KEY_REUSED');
+    return messageDto(previous);
+  }
+  await context.assertLive();
+  const [counter] = await context.transaction.update(filingCase).set({
+    lastMessageNumber: sql`${filingCase.lastMessageNumber} + 1`, updatedAt: sql`clock_timestamp()`,
+  }).where(eq(filingCase.id, caseId)).returning({ number: filingCase.lastMessageNumber });
+  const [message] = await context.transaction.insert(caseMessage).values({
+    caseId, messageNumber: counter.number, authorUserId: context.actor.userId,
+    clientRequestId: requestId, body,
+  }).returning();
+  await context.transaction.insert(auditEvent).values({
+    actorKind: 'user', actorUserId: context.actor.userId, actorSessionId: context.actor.sessionId,
+    caseId, resourceId: message.id, action: 'message.created', requestId, messageNumber: counter.number,
+  });
+  return messageDto(message);
 }
 
 export async function readCaseConversation(headers: Headers, value: unknown) {
