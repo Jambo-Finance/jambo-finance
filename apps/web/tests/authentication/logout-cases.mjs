@@ -110,7 +110,7 @@ export async function checkLogoutConfirmation({ check, client, context, raceRequ
       assert.equal(await sessionExists(fixture), false);
     });
 
-    await check(entry + ': committed deletion with unavailable confirmation returns503; the same retained cookie can confirm on retry', async () => {
+    await check(entry + ': unavailable confirmation rolls back deletion and retains the same cookie for retry', async () => {
       const fixture = await setup();
       const signingOut = copyJar(fixture.person.jar);
       const cookiesBefore = signingOut.header();
@@ -127,7 +127,7 @@ export async function checkLogoutConfirmation({ check, client, context, raceRequ
       }).attempt;
       assert(deleted && injected);
       assertUnconfirmed(failed, signingOut, cookiesBefore, fixture);
-      assert.equal(await sessionExists(fixture), false, 'Deletion already committed even though the confirmation response failed');
+      assert.equal(await sessionExists(fixture), true, 'Deletion must roll back when its confirmation cannot complete');
       const retry = await signOut(signingOut, direct);
       assertConfirmed(retry, signingOut);
       assert.equal(await sessionExists(fixture), false);
@@ -251,7 +251,7 @@ export async function checkLogoutConfirmation({ check, client, context, raceRequ
     assert.equal(await sessionExists(fixture), false);
   });
 
-  await check('logout: confirmation covers only the initiating credential and preserves other established sessions', async () => {
+  await check('logout: confirmation covers the initiating sign-in group and preserves other established sign-in groups', async () => {
     const fixture = await setup({ control: true });
     const otherSession = (await client.query('SELECT id FROM public.session WHERE user_id=$1 AND id<>$2', [fixture.person.user.id, fixture.session.id])).rows[0];
     assert(otherSession);
@@ -275,13 +275,16 @@ export async function checkLogoutConfirmation({ check, client, context, raceRequ
     assert.equal(await sessionExists(fixture), false);
   });
 
-  await check('logout: actual native concurrent revocation can confirm absence after the initiating DELETE failed', async () => {
+  await check('logout: native concurrent revocation waits for failed logout to roll back; the retained alias confirms on retry', async () => {
     const fixture = await setup({ control: true });
     const signingOut = copyJar(fixture.person.jar);
+    const cookiesBefore = signingOut.header();
     const reached = Promise.withResolvers();
     const resume = Promise.withResolvers();
+    const controller = new AbortController();
     let failedDelete = false;
     let paused = false;
+    let revocation;
     const signingOutAttempt = runAttempt(() => signOut(signingOut), async (details, run) => {
       if (!failedDelete && deletesSession(details.sql)) {
         failedDelete = true;
@@ -289,22 +292,44 @@ export async function checkLogoutConfirmation({ check, client, context, raceRequ
       }
       if (failedDelete && !paused && confirmsAbsence(details.sql)) {
         paused = true;
-        reached.resolve();
+        reached.resolve(details.processId);
         await resume.promise;
       }
       return run();
     });
     try {
-      await deadline(Promise.race([reached.promise, signingOutAttempt.attempt.then(() => assert.fail('Logout completed before its post-delete confirmation pause'))]), 'Logout did not reach confirmation after the failed native deletion');
-      const revoked = await request('/revoke-session', { token: fixture.session.token }, fixture.controlling.jar);
-      assert.equal(revoked.status, 200);
-      assert.equal(await sessionExists(fixture), false);
+      const signingOutPid = await deadline(Promise.race([reached.promise, signingOutAttempt.attempt.then(() => assert.fail('Logout completed before its post-delete confirmation pause'))]), 'Logout did not reach confirmation after the failed native deletion');
+      revocation = runAttempt(() => request('/revoke-session', { token: fixture.session.token }, fixture.controlling.jar));
+      // The logout transaction still owns the native row's FOR UPDATE lock.
+      // Observe the real PostgreSQL wait before releasing confirmation; awaiting
+      // revocation here would deadlock the fixture against its own pause.
+      await deadline(Promise.race([
+        (async () => {
+          while (!controller.signal.aborted) {
+            for (const revokingPid of new Set(revocation.queries.map(({ processId }) => processId))) {
+              if (revokingPid === signingOutPid) continue;
+              const observed = await client.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [signingOutPid, revokingPid]);
+              if (observed.rows[0].blocked) return;
+            }
+            await delay(10, undefined, { signal: controller.signal }).catch(() => {});
+          }
+        })(),
+        revocation.attempt.then(() => assert.fail('Native revocation completed before PostgreSQL reported its row-lock wait')),
+      ]), 'PostgreSQL did not report native revocation waiting for the failed logout transaction');
     } finally {
+      controller.abort();
       resume.resolve();
+      await deadline(Promise.allSettled([signingOutAttempt.attempt, revocation?.attempt]), 'Logout or native revocation did not finish after the confirmation pause was released');
     }
     assert(failedDelete && paused);
-    assertConfirmed(await signingOutAttempt.attempt, signingOut);
-    return { actualNativeConcurrentRevoker: true, method: 'Explicit confirmation barrier; no claim of a database row-lock wait' };
+    assertUnconfirmed(await signingOutAttempt.attempt, signingOut, cookiesBefore, fixture);
+    assert(signingOutAttempt.queries.some(({ sql }) => /^rollback\b/i.test(sql)), 'Failed logout must release its locks by rolling back');
+    assert.equal((await revocation.attempt).status, 200);
+    assert.equal(await sessionExists(fixture), false);
+    assert.equal((await client.query('SELECT native_session_id FROM public.session_reference WHERE native_session_id=$1', [fixture.session.id])).rows.length, 1, 'The retired credential alias must remain available after native revocation');
+    assertConfirmed(await signOut(signingOut), signingOut);
+    assert.equal(await sessionExists(fixture), false);
+    return { actualNativeConcurrentRevoker: true, postgresConfirmedIndependentLockWait: true, failedLogoutRolledBackBeforeNativeRevocation: true, retainedAliasRetryConfirmed: true };
   });
 
   await check('logout: preserved native endpoint metadata rejects an invalid body before account changes', async () => {

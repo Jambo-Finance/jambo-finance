@@ -1,13 +1,11 @@
 import 'server-only';
 
-import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { setRequestCookie } from 'better-auth/cookies/utils';
 import type { twoFactor } from 'better-auth/plugins/two-factor';
 import { eq } from 'drizzle-orm';
 import { twoFactor as authenticator, user } from '../../database/authentication';
-import type { getDatabase } from '../database';
 import {
   createChallengeIssuanceGuard,
   type AuthenticatorAccount,
@@ -22,9 +20,11 @@ import {
   readSignInChallenge,
   requireCurrentSignInChallenge,
 } from './sign-in-challenge';
+import type {
+  AuthenticationTransaction as Transaction,
+  RunAuthenticationTransaction,
+} from './transactions';
 
-type Database = ReturnType<typeof getDatabase>;
-type Transaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 type AuthContext = Awaited<Auth['$context']>;
 type AccountSession = NonNullable<AuthContext['session']>;
 type TwoFactorPlugin = ReturnType<typeof twoFactor>;
@@ -82,19 +82,13 @@ function sessionRequired(): APIError {
   });
 }
 
-export function serializeAuthenticatorOperations(database: Database) {
-  const accountTransaction = new AsyncLocalStorage<Transaction>();
-
-  // Both Better Auth's public adapter and its internal session adapter must use
-  // the same connection. Scope only the database handle passed to Better Auth.
-  const authenticationDatabase = new Proxy(database, {
-    get(target, property) {
-      const connection = accountTransaction.getStore() ?? target;
-      const member = Reflect.get(connection, property);
-      return typeof member === 'function' ? member.bind(connection) : member;
-    },
-  });
-
+export function serializeAuthenticatorOperations(
+  runAuthenticationTransaction: RunAuthenticationTransaction,
+  withPendingSignIn: <Result>(
+    accountId: string,
+    work: () => Promise<Result>,
+  ) => Promise<Result>,
+) {
   async function withAccountLock<Result>(
     accountId: string,
     work: (
@@ -102,26 +96,21 @@ export function serializeAuthenticatorOperations(database: Database) {
       account: AuthenticatorAccount | undefined,
     ) => Promise<Result>,
   ): Promise<Result> {
-    return database.transaction(
-      async (transaction) => {
-        // Generation's version update also locks this user row before its
-        // guarded factor write. Verification and removal use the same lock.
-        const [account] = await transaction
-          .select({
-            id: user.id,
-            twoFactorEnabled: user.twoFactorEnabled,
-            authenticatorVersion: user.authenticatorVersion,
-          })
-          .from(user)
-          .where(eq(user.id, accountId))
-          .for('no key update');
+    return runAuthenticationTransaction(async (transaction) => {
+      // Generation's version update also locks this user row before its
+      // guarded factor write. Verification and removal use the same lock.
+      const [account] = await transaction
+        .select({
+          id: user.id,
+          twoFactorEnabled: user.twoFactorEnabled,
+          authenticatorVersion: user.authenticatorVersion,
+        })
+        .from(user)
+        .where(eq(user.id, accountId))
+        .for('no key update');
 
-        return accountTransaction.run(transaction, () =>
-          work(transaction, account),
-        );
-      },
-      { isolationLevel: 'read committed' },
-    );
+      return work(transaction, account);
+    });
   }
 
   const { bindSignInChallenge, guardChallengeIssuance } =
@@ -205,13 +194,15 @@ export function serializeAuthenticatorOperations(database: Database) {
 
           let result: VerificationResult;
           try {
-            result = await verify({
-              ...input,
-              headers,
-              asResponse: false,
-              returnHeaders: true,
-              returnStatus: true,
-            });
+            result = await withPendingSignIn(challenge.accountId, () =>
+              verify({
+                ...input,
+                headers,
+                asResponse: false,
+                returnHeaders: true,
+                returnStatus: true,
+              }),
+            );
           } catch (error) {
             if (!context.newSession && isExpectedChallengeRejection(error)) {
               // Return instead of throwing so native defensive counter writes
@@ -475,7 +466,6 @@ export function serializeAuthenticatorOperations(database: Database) {
   }
 
   return {
-    authenticationDatabase,
     guardAuthenticatorOperations,
     bindSignInChallenge,
   };

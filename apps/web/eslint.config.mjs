@@ -21,7 +21,10 @@ export default defineConfig([
     },
   },
   {
-    files: ["src/database/authentication.ts"],
+    files: [
+      "src/database/authentication.ts",
+      "src/database/session-references.ts",
+    ],
     rules: {
       "no-restricted-syntax": [
         "error",

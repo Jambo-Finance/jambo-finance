@@ -14,17 +14,8 @@ import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
 import { recoveryCodeTracking } from './recovery-codes';
 import { recordSessionEvidence } from './session-evidence';
-
-function getSessionExpiryTime(expiresAt: unknown): number {
-  if (!(expiresAt instanceof Date) || !Number.isFinite(expiresAt.getTime())) {
-    throw new APIError('INTERNAL_SERVER_ERROR', {
-      code: 'INVALID_SESSION_EXPIRY',
-      message: 'A valid session expiry is required.',
-    });
-  }
-
-  return expiresAt.getTime();
-}
+import { createSessionReferences } from './session-references';
+import { createAuthenticationTransactions } from './transactions';
 
 function createAuthentication() {
   if (!process.env.BETTER_AUTH_SECRET?.trim()) {
@@ -35,20 +26,25 @@ function createAuthentication() {
     throw new Error('BETTER_AUTH_URL is required for authentication.');
   }
 
-  const {
-    authenticationDatabase,
-    guardAuthenticatorOperations,
-    bindSignInChallenge,
-  } = serializeAuthenticatorOperations(getDatabase());
+  const { authenticationDatabase, runAuthenticationTransaction } =
+    createAuthenticationTransactions(getDatabase());
+  const references = createSessionReferences(runAuthenticationTransaction);
+  const { guardAuthenticatorOperations, bindSignInChallenge } =
+    serializeAuthenticatorOperations(
+      runAuthenticationTransaction,
+      references.withPendingSignIn,
+    );
 
   return betterAuth({
     ...authenticationOptions,
 
-    database: drizzleAdapter(authenticationDatabase, {
-      provider: 'pg',
-      schema: authenticationSchema,
-      transaction: true,
-    }),
+    database: references.wrapAdapter(
+      drizzleAdapter(authenticationDatabase, {
+        provider: 'pg',
+        schema: authenticationSchema,
+        transaction: true,
+      }),
+    ),
 
     emailVerification: {
       ...authenticationOptions.emailVerification,
@@ -94,46 +90,6 @@ function createAuthentication() {
           before: bindSignInChallenge,
         },
       },
-      session: {
-        create: {
-          async before(session, context) {
-            const now = Date.now();
-            const maximumExpiry =
-              now + authenticationOptions.session.expiresIn * 1_000;
-            let expiresAt = Math.min(
-              getSessionExpiryTime(session.expiresAt),
-              maximumExpiry,
-            );
-            const currentSession = context?.context.session?.session;
-            const isFreshSignIn =
-              context?.path === '/sign-in/email' ||
-              context?.path === '/passkey/verify-authentication';
-
-            // Factor-management replacements must not restart the login window.
-            if (!isFreshSignIn && currentSession?.userId === session.userId) {
-              expiresAt = Math.min(
-                expiresAt,
-                getSessionExpiryTime(currentSession.expiresAt),
-              );
-            }
-
-            if (expiresAt <= now) {
-              throw new APIError('UNAUTHORIZED', {
-                code: 'SESSION_EXPIRED',
-                message: 'Your session has expired. Please sign in again.',
-              });
-            }
-
-            return {
-              data: {
-                expiresAt: new Date(expiresAt),
-                factorMethod: null,
-                factorVerifiedAt: null,
-              },
-            };
-          },
-        },
-      },
     },
 
     advanced: {
@@ -143,11 +99,12 @@ function createAuthentication() {
     },
 
     plugins: [
+      references.sessionReferenceTracking(),
       ...authenticationOptions.plugins.map((plugin) =>
         plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin) : plugin,
       ),
       recoveryCodeTracking(),
-      confirmLogout(getDatabase()),
+      confirmLogout(authenticationDatabase, runAuthenticationTransaction),
       nextCookies(),
     ],
   });

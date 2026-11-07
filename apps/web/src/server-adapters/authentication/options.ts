@@ -2,6 +2,7 @@ import { passkey } from '@better-auth/passkey';
 import type { BetterAuthOptions } from 'better-auth';
 import { APIError } from 'better-auth/api';
 import { twoFactor } from 'better-auth/plugins/two-factor';
+import { sessionLifetimeSeconds } from './session-policy';
 
 function requireVerifiedPasskey(userVerified: boolean | undefined): void {
   if (userVerified !== true) {
@@ -59,7 +60,7 @@ export const authenticationOptions = {
       },
     },
 
-    expiresIn: 8 * 60 * 60,
+    expiresIn: sessionLifetimeSeconds,
     disableSessionRefresh: true,
     cookieCache: {
       enabled: false,

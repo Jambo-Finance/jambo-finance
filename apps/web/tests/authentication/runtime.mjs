@@ -69,6 +69,7 @@ if (process.env.AUTH_TEST_REPORT_DIRECTORY) {
 const sourceFiles = [
   ...(await fs.readdir(path.join(app, 'src/server-adapters/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server-adapters/authentication/${name}`),
   'apps/web/src/database/authentication.ts',
+  'apps/web/src/database/session-references.ts',
   ...(await fs.readdir(path.join(app, 'migrations'))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort().map((name) => `apps/web/migrations/${name}`),
 ];
 const hashes = async () => Object.fromEntries(await Promise.all(sourceFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
@@ -132,7 +133,7 @@ process.env.BETTER_AUTH_URL = origin;
 const runtimePath = path.join(raceSocket, 'authentication-runtime.mjs');
 const cases = [];
 let activeCase = 'temporary fixture and runtime initialization';
-const tableNames = ['account', 'passkey', 'rate_limit', 'session', 'two_factor', 'user', 'verification'];
+const tableNames = ['account', 'passkey', 'rate_limit', 'session', 'session_reference', 'two_factor', 'user', 'verification'];
 let auth;
 let context;
 let counter = 0;

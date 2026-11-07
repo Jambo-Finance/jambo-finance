@@ -22,6 +22,13 @@
       "when": 1794035387401,
       "tag": "0002_authenticator_version",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1794064252307,
+      "tag": "0003_session_references",
+      "breakpoints": true
     }
   ]
 }

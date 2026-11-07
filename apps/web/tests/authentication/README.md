@@ -1,5 +1,25 @@
 # Authentication database checks
 
+Session-reference creation and group logout have offline contract checks:
+
+```sh
+pnpm --filter @jambo-finance/web exec node tests/authentication/session-reference-offline.mjs
+pnpm --filter @jambo-finance/web exec node tests/authentication/group-logout-offline.mjs
+```
+
+These build the actual Auth modules and Drizzle SQL with the existing tooling,
+using a recording client to simulate transactions/savepoints and failures. They
+do not open a database, apply migrations, load private settings or prove actual
+PostgreSQL rollback, contention or browser-cookie behavior. The pending0003
+migration remains unapplied. Run the database suites below only under an explicitly
+selected database-testing sub-step: their fixture setup applies pending SQL.
+
+The group suite checks exact sign-in-group revocation, retained-reference retry,
+unchanged independent groups/accounts, final-commit ownership, simulated rollback
+and commit uncertainty. Its real Better Auth HTTP/direct API case checks signed
+cookies, native validation, withheld headers after failure and retry/provider
+redirect behavior using synthetic in-memory data. All network access is blocked.
+
 Run from the repository root with the existing dependencies:
 
 ```sh
@@ -34,7 +54,8 @@ failure retains and reports the directory for investigation.
 
 These checks preserve incomplete-enrollment acknowledgement, exact recovery-code
 batches, factor/version concurrency, pending-only setup cancellation, current
-session/revocation ordering and confirmed presented-session logout. Explicit
+session/revocation ordering and group logout. The maintained database logout cases
+were updated for atomic rollback but have not yet been rerun on this source. Explicit
 fixture-only factor invalidation is not a product recovery workflow. A synthetic
 provider callback tests native logout redirect handling without configuring a
 provider or making a network request.
