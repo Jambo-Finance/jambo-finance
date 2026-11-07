@@ -7,7 +7,7 @@ import { createRuntime } from './runtime.mjs';
 
 const { Headers } = globalThis;
 
-test('case services: permissions, atomic writes and revocation races', { timeout: 120000 }, async (t) => {
+test('filing request services: permissions, atomic writes and revocation races', { timeout: 120000 }, async (t) => {
   const fixture = await createFixture();
   let runtime;
   t.after(async () => {
@@ -16,7 +16,7 @@ test('case services: permissions, atomic writes and revocation races', { timeout
   });
   const { pool } = fixture;
   runtime = await createRuntime(pool);
-  const { assignSupport, revokeSupport, replyToCase, readCaseConversation } = runtime;
+  const { assignSupport, revokeSupport, replyAsStaff, readFilingWorkspace } = runtime;
   const founder = await runtime.seed();
   const staff = await runtime.seed();
   const secondStaff = await runtime.seed();
@@ -28,29 +28,29 @@ test('case services: permissions, atomic writes and revocation races', { timeout
       VALUES ($1, 'active', true, $2)`, [person.userId, person === founder]);
   }
 
-  async function newCase(person = customer) {
-    const { rows: [row] } = await pool.query(`INSERT INTO filing_case
+  async function newFilingRequest(person = customer) {
+    const { rows: [row] } = await pool.query(`INSERT INTO filing_request
       (tax_year, created_by_user_id, creation_request_id) VALUES (2026, $1, $2) RETURNING *`, [person.userId, randomUUID()]);
-    await pool.query(`INSERT INTO case_client_access (case_id, user_id, granted_by_user_id)
+    await pool.query(`INSERT INTO filing_request_client_access (filing_request_id, user_id, granted_by_user_id)
       VALUES ($1, $2, $2)`, [row.id, person.userId]);
     return row;
   }
   function assignment(row, person = staff, fields = {}) {
-    return { caseId: row.id, staffUserId: person.userId, kind: 'primary', expectedCaseRevision: 1,
+    return { filingRequestId: row.id, staffUserId: person.userId, kind: 'primary', expectedFilingRequestRevision: 1,
       reason: 'Synthetic founder assignment', requestId: randomUUID(), ...fields };
   }
-  async function assignedCase(person = staff) {
-    const row = await newCase();
+  async function assignedFilingRequest(person = staff) {
+    const row = await newFilingRequest();
     const grant = await assignSupport(founder.headers, assignment(row, person));
     return { row, grant };
   }
   function reply(filing, fields = {}) {
-    return { caseId: filing.row.id, grantId: filing.grant.grantId,
+    return { filingRequestId: filing.row.id, grantId: filing.grant.grantId,
       clientRequestId: randomUUID(), body: 'Synthetic staff reply', ...fields };
   }
   function revoke(filing, fields = {}) {
-    return { caseId: filing.row.id, grantId: filing.grant.grantId,
-      expectedCaseRevision: filing.grant.caseRevision,
+    return { filingRequestId: filing.row.id, grantId: filing.grant.grantId,
+      expectedFilingRequestRevision: filing.grant.filingRequestRevision,
       requestId: randomUUID(), reason: 'Synthetic founder revocation', ...fields };
   }
   async function denied(work, status, code) {
@@ -60,12 +60,12 @@ test('case services: permissions, atomic writes and revocation races', { timeout
       return true;
     });
   }
-  async function counts(caseId) {
+  async function counts(filingRequestId) {
     const { rows: [row] } = await pool.query(`SELECT c.revision, c.last_message_number,
-      (SELECT count(*)::int FROM case_message m WHERE m.case_id = c.id) AS messages,
-      (SELECT count(*)::int FROM audit_event a WHERE a.case_id = c.id) AS audits,
-      (SELECT count(*)::int FROM case_support_grant g WHERE g.case_id = c.id) AS grants
-      FROM filing_case c WHERE c.id = $1`, [caseId]);
+      (SELECT count(*)::int FROM filing_request_message m WHERE m.filing_request_id = c.id) AS messages,
+      (SELECT count(*)::int FROM audit_event a WHERE a.filing_request_id = c.id) AS audits,
+      (SELECT count(*)::int FROM filing_request_support_grant g WHERE g.filing_request_id = c.id) AS grants
+      FROM filing_request c WHERE c.id = $1`, [filingRequestId]);
     return row;
   }
   async function blocked(operation, blockerPid) {
@@ -81,10 +81,10 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     }
     assert.fail('Expected an observed PostgreSQL lock wait');
   }
-  async function caseGate(caseId) {
+  async function filingRequestGate(filingRequestId) {
     const connection = await pool.connect();
     await connection.query('BEGIN');
-    await connection.query('SELECT id FROM filing_case WHERE id = $1 FOR UPDATE', [caseId]);
+    await connection.query('SELECT id FROM filing_request WHERE id = $1 FOR UPDATE', [filingRequestId]);
     let released = false;
     return { pid: connection.processID, async release() {
       if (released) return;
@@ -100,15 +100,15 @@ test('case services: permissions, atomic writes and revocation races', { timeout
   }
 
   await t.test('founder assignment captures eligibility and audits server-owned identity', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     const command = assignment(row);
     const result = await assignSupport(founder.headers, command);
-    const { rows: [grant] } = await pool.query('SELECT * FROM case_support_grant WHERE id = $1', [result.grantId]);
+    const { rows: [grant] } = await pool.query('SELECT * FROM filing_request_support_grant WHERE id = $1', [result.grantId]);
     assert.equal(grant.staff_user_id, staff.userId);
     assert.equal(grant.granted_by_user_id, founder.userId);
     assert.equal(grant.staff_revision, 1);
-    assert.equal(result.caseRevision, 2);
-    const { rows: [audit] } = await pool.query("SELECT * FROM audit_event WHERE case_id = $1 AND action = 'support.granted'", [row.id]);
+    assert.equal(result.filingRequestRevision, 2);
+    const { rows: [audit] } = await pool.query("SELECT * FROM audit_event WHERE filing_request_id = $1 AND action = 'support.granted'", [row.id]);
     assert.equal(audit.actor_user_id, founder.userId);
     assert.equal(audit.actor_session_id, founder.sessionId);
     assert.equal(audit.resource_id, result.grantId);
@@ -117,125 +117,125 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     await denied(() => assignSupport(founder.headers, { ...command, reason: 'Changed payload' }), 409, 'REQUEST_KEY_REUSED');
   });
 
-  await t.test('ordinary staff cannot assign; founders can explicitly pick up their own case', async () => {
-    const row = await newCase();
+  await t.test('ordinary staff cannot assign; founders can explicitly pick up their own filing request', async () => {
+    const row = await newFilingRequest();
     await denied(() => assignSupport(staff.headers, assignment(row)), 403);
     await denied(() => assignSupport(customer.headers, assignment(row)), 403);
     await denied(() => assignSupport(stranger.headers, assignment(row)), 403);
     const grant = await assignSupport(founder.headers, assignment(row, founder));
-    const result = await replyToCase(founder.headers, reply({ row, grant }));
+    const result = await replyAsStaff(founder.headers, reply({ row, grant }));
     assert.equal(result.authorUserId, founder.userId);
   });
 
   await t.test('missing/unverified sessions, inactive targets and forged actor fields fail closed', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     await denied(() => assignSupport(new Headers(), assignment(row)), 401);
-    await denied(() => readCaseConversation(unverified.headers, { caseId: row.id }), 403);
+    await denied(() => readFilingWorkspace(unverified.headers, { filingRequestId: row.id }), 403);
     await denied(() => assignSupport(founder.headers, assignment(row, stranger)), 403);
     await denied(() => assignSupport(founder.headers, { ...assignment(row), actorUserId: founder.userId }), 400);
-    await denied(() => assignSupport(founder.headers, { ...assignment(row), expectedCaseRevision: '1' }), 400);
+    await denied(() => assignSupport(founder.headers, { ...assignment(row), expectedFilingRequestRevision: '1' }), 400);
     assert.equal((await counts(row.id)).grants, 0);
   });
 
   await t.test('reassignment retains the old grant, escalation coexists, and stale revisions fail', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     await denied(() => assignSupport(founder.headers, assignment(filing.row, secondStaff)), 409);
-    const replacement = await assignSupport(founder.headers, assignment(filing.row, secondStaff, { expectedCaseRevision: 2 }));
-    const escalation = await assignSupport(founder.headers, assignment(filing.row, staff, { kind: 'escalation', expectedCaseRevision: 3 }));
+    const replacement = await assignSupport(founder.headers, assignment(filing.row, secondStaff, { expectedFilingRequestRevision: 2 }));
+    const escalation = await assignSupport(founder.headers, assignment(filing.row, staff, { kind: 'escalation', expectedFilingRequestRevision: 3 }));
     assert.notEqual(replacement.grantId, filing.grant.grantId);
     assert.notEqual(escalation.grantId, filing.grant.grantId);
-    const history = await pool.query('SELECT id, revoked_at FROM case_support_grant WHERE case_id = $1', [filing.row.id]);
+    const history = await pool.query('SELECT id, revoked_at FROM filing_request_support_grant WHERE filing_request_id = $1', [filing.row.id]);
     assert.equal(history.rowCount, 3);
     assert.equal(history.rows.filter((row) => row.revoked_at === null).length, 2);
-    await denied(() => replyToCase(staff.headers, reply(filing)), 403);
-    await replyToCase(staff.headers, reply({ row: filing.row, grant: escalation }));
-    await replyToCase(secondStaff.headers, reply({ row: filing.row, grant: replacement }));
+    await denied(() => replyAsStaff(staff.headers, reply(filing)), 403);
+    await replyAsStaff(staff.headers, reply({ row: filing.row, grant: escalation }));
+    await replyAsStaff(secondStaff.headers, reply({ row: filing.row, grant: replacement }));
   });
 
   await t.test('founder revocation is idempotent and never restores its historical grant', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     const command = revoke(filing);
     await denied(() => revokeSupport(staff.headers, command), 403);
     const result = await revokeSupport(founder.headers, command);
     assert.deepEqual(await revokeSupport(founder.headers, command), result);
     await denied(() => revokeSupport(founder.headers, { ...command, reason: 'Changed reason' }), 409);
-    await denied(() => replyToCase(staff.headers, reply(filing)), 403);
+    await denied(() => replyAsStaff(staff.headers, reply(filing)), 403);
     assert.equal((await counts(filing.row.id)).grants, 1);
   });
 
   await t.test('staff replies deduplicate canonical text and commit one counter/message/audit', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     const command = reply(filing, { body: ' First line\r\nSecond line ' });
-    const first = await replyToCase(staff.headers, command);
-    const repeated = await replyToCase(staff.headers, { ...command, body: 'First line\nSecond line' });
+    const first = await replyAsStaff(staff.headers, command);
+    const repeated = await replyAsStaff(staff.headers, { ...command, body: 'First line\nSecond line' });
     assert.deepEqual(repeated, first);
     assert.equal(first.number, '1');
     assert.equal(first.body, 'First line\nSecond line');
-    await denied(() => replyToCase(staff.headers, { ...command, body: 'A different reply' }), 409, 'REQUEST_KEY_REUSED');
+    await denied(() => replyAsStaff(staff.headers, { ...command, body: 'A different reply' }), 409, 'REQUEST_KEY_REUSED');
     assert.deepEqual(await counts(filing.row.id), { revision: 2, last_message_number: '1', messages: 1, audits: 2, grants: 1 });
     assert.doesNotThrow(() => JSON.stringify(first));
   });
 
-  await t.test('wrong case, wrong assignee, forged author and unsupported attachments are denied', async () => {
-    const filing = await assignedCase();
-    const other = await newCase();
-    await denied(() => replyToCase(secondStaff.headers, reply(filing)), 403);
-    await denied(() => replyToCase(staff.headers, reply(filing, { caseId: other.id })), 403);
-    await denied(() => replyToCase(customer.headers, reply(filing)), 403);
-    await denied(() => replyToCase(staff.headers, { ...reply(filing), authorUserId: founder.userId }), 400);
-    await denied(() => replyToCase(staff.headers, { ...reply(filing), attachments: ['private.pdf'] }), 400);
+  await t.test('wrong filing request, wrong assignee, forged author and unsupported attachments are denied', async () => {
+    const filing = await assignedFilingRequest();
+    const other = await newFilingRequest();
+    await denied(() => replyAsStaff(secondStaff.headers, reply(filing)), 403);
+    await denied(() => replyAsStaff(staff.headers, reply(filing, { filingRequestId: other.id })), 403);
+    await denied(() => replyAsStaff(customer.headers, reply(filing)), 403);
+    await denied(() => replyAsStaff(staff.headers, { ...reply(filing), authorUserId: founder.userId }), 400);
+    await denied(() => replyAsStaff(staff.headers, { ...reply(filing), attachments: ['private.pdf'] }), 400);
     for (const body of [' \t\n', 'é'.repeat(16385), '\u0000', '\ud800']) {
-      await denied(() => replyToCase(staff.headers, reply(filing, { body })), 400);
+      await denied(() => replyAsStaff(staff.headers, reply(filing, { body })), 400);
     }
     assert.equal((await counts(filing.row.id)).messages, 0);
   });
 
   await t.test('conversation access is bounded, paginated and independent of document custody', async () => {
-    const filing = await assignedCase();
-    for (let i = 0; i < 3; i++) await replyToCase(staff.headers, reply(filing, { body: `Reply ${i + 1}` }));
-    const first = await readCaseConversation(customer.headers, { caseId: filing.row.id, limit: 2 });
+    const filing = await assignedFilingRequest();
+    for (let i = 0; i < 3; i++) await replyAsStaff(staff.headers, reply(filing, { body: `Reply ${i + 1}` }));
+    const first = await readFilingWorkspace(customer.headers, { filingRequestId: filing.row.id, limit: 2 });
     assert.equal(first.access.kind, 'client');
     assert.deepEqual(first.messages.map((message) => message.number), ['1', '2']);
     assert.equal(first.nextAfter, '2');
-    const second = await readCaseConversation(staff.headers, { caseId: filing.row.id, after: first.nextAfter, limit: 2 });
+    const second = await readFilingWorkspace(staff.headers, { filingRequestId: filing.row.id, after: first.nextAfter, limit: 2 });
     assert.equal(second.access.kind, 'staff');
     assert.deepEqual(second.messages.map((message) => message.number), ['3']);
     assert.equal(second.nextAfter, null);
-    assert.equal((await readCaseConversation(founder.headers, { caseId: filing.row.id })).access.kind, 'manager');
-    assert.deepEqual(Object.keys(first.case).sort(), ['id', 'revision', 'taxYear', 'workflowState']);
+    assert.equal((await readFilingWorkspace(founder.headers, { filingRequestId: filing.row.id })).access.kind, 'manager');
+    assert.deepEqual(Object.keys(first.filingRequest).sort(), ['id', 'revision', 'taxYear', 'workflowState']);
     assert.equal('documents' in first, false);
     assert.equal('token' in first, false);
-    await denied(() => readCaseConversation(stranger.headers, { caseId: filing.row.id }), 403, 'CASE_ACCESS_DENIED');
-    await denied(() => readCaseConversation(stranger.headers, { caseId: randomUUID() }), 403, 'CASE_ACCESS_DENIED');
-    await denied(() => readCaseConversation(customer.headers, { caseId: filing.row.id, limit: 51 }), 400);
-    await denied(() => readCaseConversation(customer.headers, { caseId: filing.row.id, after: '90071992547409930000' }), 400);
+    await denied(() => readFilingWorkspace(stranger.headers, { filingRequestId: filing.row.id }), 403, 'FILING_REQUEST_ACCESS_DENIED');
+    await denied(() => readFilingWorkspace(stranger.headers, { filingRequestId: randomUUID() }), 403, 'FILING_REQUEST_ACCESS_DENIED');
+    await denied(() => readFilingWorkspace(customer.headers, { filingRequestId: filing.row.id, limit: 51 }), 400);
+    await denied(() => readFilingWorkspace(customer.headers, { filingRequestId: filing.row.id, after: '90071992547409930000' }), 400);
   });
 
   await t.test('authorization precedes retrieving a saved reply after grant revocation', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     const command = reply(filing);
-    await replyToCase(staff.headers, command);
+    await replyAsStaff(staff.headers, command);
     await revokeSupport(founder.headers, revoke(filing));
-    await denied(() => replyToCase(staff.headers, command), 403);
-    await denied(() => readCaseConversation(staff.headers, { caseId: filing.row.id }), 403);
+    await denied(() => replyAsStaff(staff.headers, command), 403);
+    await denied(() => readFilingWorkspace(staff.headers, { filingRequestId: filing.row.id }), 403);
     assert.equal((await counts(filing.row.id)).messages, 1);
   });
 
   await t.test('concurrent duplicate replies produce one number, message and audit', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     const command = reply(filing);
-    const results = await Promise.all([replyToCase(staff.headers, command), replyToCase(staff.headers, command)]);
+    const results = await Promise.all([replyAsStaff(staff.headers, command), replyAsStaff(staff.headers, command)]);
     assert.deepEqual(results[0], results[1]);
     assert.deepEqual(await counts(filing.row.id), { revision: 2, last_message_number: '1', messages: 1, audits: 2, grants: 1 });
   });
 
-  await t.test('revocation winning the case lock denies a queued reply', async () => {
-    const filing = await assignedCase();
-    const gate = await caseGate(filing.row.id);
+  await t.test('revocation winning the filing request lock denies a queued reply', async () => {
+    const filing = await assignedFilingRequest();
+    const gate = await filingRequestGate(filing.row.id);
     try {
       const revocation = runtime.observe(() => revokeSupport(founder.headers, revoke(filing)));
       const revokerPid = await blocked(revocation, gate.pid);
-      const response = runtime.observe(() => replyToCase(staff.headers, reply(filing)));
+      const response = runtime.observe(() => replyAsStaff(staff.headers, reply(filing)));
       await blocked(response, revokerPid);
       await gate.release();
       await expectOutcome(revocation, true);
@@ -244,12 +244,12 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     assert.equal((await counts(filing.row.id)).messages, 0);
   });
 
-  await t.test('reply winning the case lock commits before revocation, then retries are denied', async () => {
-    const filing = await assignedCase();
+  await t.test('reply winning the filing request lock commits before revocation, then retries are denied', async () => {
+    const filing = await assignedFilingRequest();
     const command = reply(filing);
-    const gate = await caseGate(filing.row.id);
+    const gate = await filingRequestGate(filing.row.id);
     try {
-      const response = runtime.observe(() => replyToCase(staff.headers, command));
+      const response = runtime.observe(() => replyAsStaff(staff.headers, command));
       const replierPid = await blocked(response, gate.pid);
       const revocation = runtime.observe(() => revokeSupport(founder.headers, revoke(filing)));
       await blocked(revocation, replierPid);
@@ -257,34 +257,34 @@ test('case services: permissions, atomic writes and revocation races', { timeout
       await expectOutcome(response, true);
       await expectOutcome(revocation, true);
     } finally { await gate.release(); }
-    await denied(() => replyToCase(staff.headers, command), 403);
+    await denied(() => replyAsStaff(staff.headers, command), 403);
     assert.equal((await counts(filing.row.id)).messages, 1);
   });
 
   await t.test('a fixture audit failure rolls back reply counter and message', async () => {
-    const filing = await assignedCase();
+    const filing = await assignedFilingRequest();
     const command = reply(filing);
-    await pool.query(`CREATE FUNCTION fail_case_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+    await pool.query(`CREATE FUNCTION fail_filing_request_audit() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN IF NEW.request_id = '${command.clientRequestId}'::uuid THEN RAISE EXCEPTION 'synthetic private SQL'; END IF; RETURN NEW; END $$`);
-    await pool.query('CREATE TRIGGER fail_case_audit BEFORE INSERT ON audit_event FOR EACH ROW EXECUTE FUNCTION fail_case_audit()');
+    await pool.query('CREATE TRIGGER fail_filing_request_audit BEFORE INSERT ON audit_event FOR EACH ROW EXECUTE FUNCTION fail_filing_request_audit()');
     try {
-      await assert.rejects(() => replyToCase(staff.headers, command), (error) => {
+      await assert.rejects(() => replyAsStaff(staff.headers, command), (error) => {
         assert.equal(error.statusCode, 500);
-        assert.equal(error.body.code, 'CASE_OPERATION_UNAVAILABLE');
+        assert.equal(error.body.code, 'FILING_REQUEST_OPERATION_UNAVAILABLE');
         assert.equal(error.message.includes('synthetic private SQL'), false);
         return true;
       });
       assert.deepEqual(await counts(filing.row.id), { revision: 2, last_message_number: '0', messages: 0, audits: 1, grants: 1 });
     } finally {
-      await pool.query('DROP TRIGGER fail_case_audit ON audit_event');
-      await pool.query('DROP FUNCTION fail_case_audit()');
+      await pool.query('DROP TRIGGER fail_filing_request_audit ON audit_event');
+      await pool.query('DROP FUNCTION fail_filing_request_audit()');
     }
-    await replyToCase(staff.headers, command);
+    await replyAsStaff(staff.headers, command);
   });
 
-  await t.test('assignment audit failure rolls back replacement, history and case revision', async () => {
-    const filing = await assignedCase();
-    const command = assignment(filing.row, secondStaff, { expectedCaseRevision: 2 });
+  await t.test('assignment audit failure rolls back replacement, history and filing request revision', async () => {
+    const filing = await assignedFilingRequest();
+    const command = assignment(filing.row, secondStaff, { expectedFilingRequestRevision: 2 });
     await pool.query(`CREATE FUNCTION fail_assignment_audit() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN IF NEW.request_id = '${command.requestId}'::uuid AND NEW.action = 'support.granted' THEN RAISE EXCEPTION 'synthetic failure'; END IF; RETURN NEW; END $$`);
     await pool.query('CREATE TRIGGER fail_assignment_audit BEFORE INSERT ON audit_event FOR EACH ROW EXECUTE FUNCTION fail_assignment_audit()');
@@ -292,7 +292,7 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     try {
       await denied(() => assignSupport(founder.headers, command), 500);
       assert.deepEqual(await counts(filing.row.id), before);
-      const { rows: [grant] } = await pool.query('SELECT revoked_at FROM case_support_grant WHERE id = $1', [filing.grant.grantId]);
+      const { rows: [grant] } = await pool.query('SELECT revoked_at FROM filing_request_support_grant WHERE id = $1', [filing.grant.grantId]);
       assert.equal(grant.revoked_at, null);
     } finally {
       await pool.query('DROP TRIGGER fail_assignment_audit ON audit_event');
@@ -304,13 +304,13 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
       const person = await runtime.seed();
       await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-      const filing = await assignedCase(person);
+      const filing = await assignedFilingRequest(person);
       const command = reply(filing);
-      await replyToCase(person.headers, command);
+      await replyAsStaff(person.headers, command);
       const response = await runtime.native(method, person);
       assert.equal(response.status, 200);
-      await denied(() => replyToCase(person.headers, command), 401);
-      await denied(() => readCaseConversation(person.headers, { caseId: filing.row.id }), 401);
+      await denied(() => replyAsStaff(person.headers, command), 401);
+      await denied(() => readFilingWorkspace(person.headers, { filingRequestId: filing.row.id }), 401);
       assert.equal((await counts(filing.row.id)).messages, 1);
     }
   });
@@ -319,11 +319,11 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
       const person = await runtime.seed();
       await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-      const filing = await assignedCase(person);
+      const filing = await assignedFilingRequest(person);
       const command = reply(filing);
-      const gate = await caseGate(filing.row.id);
+      const gate = await filingRequestGate(filing.row.id);
       try {
-        const response = runtime.observe(() => replyToCase(person.headers, command));
+        const response = runtime.observe(() => replyAsStaff(person.headers, command));
         const replierPid = await blocked(response, gate.pid);
         const logout = runtime.observe(() => runtime.native(method, person));
         await blocked(logout, replierPid);
@@ -331,7 +331,7 @@ test('case services: permissions, atomic writes and revocation races', { timeout
         await expectOutcome(response, true);
         assert.equal((await expectOutcome(logout, true)).status, 200);
       } finally { await gate.release(); }
-      await denied(() => replyToCase(person.headers, command), 401);
+      await denied(() => replyAsStaff(person.headers, command), 401);
     }
   });
 
@@ -339,7 +339,7 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
       const person = await runtime.seed();
       await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-      const filing = await assignedCase(person);
+      const filing = await assignedFilingRequest(person);
       const connection = await pool.connect();
       await connection.query('BEGIN');
       await connection.query('SELECT id FROM session WHERE id = $1 FOR UPDATE', [person.sessionId]);
@@ -348,7 +348,7 @@ test('case services: permissions, atomic writes and revocation races', { timeout
       try {
         revocation = runtime.observe(() => runtime.native(method, person));
         const revokerPid = await blocked(revocation, connection.processID);
-        response = runtime.observe(() => replyToCase(person.headers, reply(filing)));
+        response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
         await blocked(response, revokerPid);
         await connection.query('COMMIT');
       } finally {
@@ -360,14 +360,14 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     }
   });
 
-  await t.test('expiry while waiting for the case lock rejects without a partial reply', async () => {
+  await t.test('expiry while waiting for the filing request lock rejects without a partial reply', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-    const filing = await assignedCase(person);
+    const filing = await assignedFilingRequest(person);
     await pool.query("UPDATE session SET expires_at = clock_timestamp() + interval '1 second' WHERE id = $1", [person.sessionId]);
-    const gate = await caseGate(filing.row.id);
+    const gate = await filingRequestGate(filing.row.id);
     try {
-      const response = runtime.observe(() => replyToCase(person.headers, reply(filing)));
+      const response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
       await blocked(response, gate.pid);
       for (;;) {
         const { rows: [time] } = await pool.query('SELECT expires_at <= clock_timestamp() AS expired FROM session WHERE id = $1', [person.sessionId]);
@@ -383,14 +383,14 @@ test('case services: permissions, atomic writes and revocation races', { timeout
   await t.test('global staff suspension winning first denies a queued reply', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-    const filing = await assignedCase(person);
+    const filing = await assignedFilingRequest(person);
     const connection = await pool.connect();
     await connection.query('BEGIN');
     await connection.query('SELECT id FROM "user" WHERE id = $1 FOR SHARE', [person.userId]);
     await connection.query('SELECT user_id FROM staff_access WHERE user_id = $1 FOR UPDATE', [person.userId]);
     let response;
     try {
-      response = runtime.observe(() => replyToCase(person.headers, reply(filing)));
+      response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
       await blocked(response, connection.processID);
       await connection.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [person.userId]);
       await connection.query('COMMIT');
@@ -401,19 +401,19 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     assert.equal((await counts(filing.row.id)).messages, 0);
     // Reactivation is a new eligibility generation, never a resurrection.
     await pool.query("UPDATE staff_access SET status = 'active', revision = revision + 1 WHERE user_id = $1", [person.userId]);
-    await denied(() => replyToCase(person.headers, reply(filing)), 403);
-    const replacement = await assignSupport(founder.headers, assignment(filing.row, person, { expectedCaseRevision: 2 }));
-    await replyToCase(person.headers, reply({ row: filing.row, grant: replacement }));
+    await denied(() => replyAsStaff(person.headers, reply(filing)), 403);
+    const replacement = await assignSupport(founder.headers, assignment(filing.row, person, { expectedFilingRequestRevision: 2 }));
+    await replyAsStaff(person.headers, reply({ row: filing.row, grant: replacement }));
   });
 
   await t.test('reply winning first makes suspension wait, then later access is denied', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-    const filing = await assignedCase(person);
+    const filing = await assignedFilingRequest(person);
     const command = reply(filing);
-    const gate = await caseGate(filing.row.id);
+    const gate = await filingRequestGate(filing.row.id);
     try {
-      const response = runtime.observe(() => replyToCase(person.headers, command));
+      const response = runtime.observe(() => replyAsStaff(person.headers, command));
       const replierPid = await blocked(response, gate.pid);
       // This fixture-only eligibility writer tests the row-lock boundary; a
       // production staff-administration service is not implemented here.
@@ -423,26 +423,26 @@ test('case services: permissions, atomic writes and revocation races', { timeout
       await expectOutcome(response, true);
       await expectOutcome(suspension, true);
     } finally { await gate.release(); }
-    await denied(() => replyToCase(person.headers, command), 403);
-    await denied(() => readCaseConversation(person.headers, { caseId: filing.row.id }), 403);
+    await denied(() => replyAsStaff(person.headers, command), 403);
+    await denied(() => readFilingWorkspace(person.headers, { filingRequestId: filing.row.id }), 403);
     assert.equal((await counts(filing.row.id)).messages, 1);
   });
 
   await t.test('staff suspension preserves separately granted own-client access', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'suspended', true)", [person.userId]);
-    const row = await newCase(person);
-    const result = await readCaseConversation(person.headers, { caseId: row.id });
+    const row = await newFilingRequest(person);
+    const result = await readFilingWorkspace(person.headers, { filingRequestId: row.id });
     assert.equal(result.access.kind, 'client');
-    await pool.query(`UPDATE case_client_access SET revision = revision + 1, revoked_at = clock_timestamp(),
-      revoked_by_user_id = $1, revocation_reason = 'Fixture membership policy' WHERE case_id = $2`, [founder.userId, row.id]);
-    await denied(() => readCaseConversation(person.headers, { caseId: row.id }), 403);
+    await pool.query(`UPDATE filing_request_client_access SET revision = revision + 1, revoked_at = clock_timestamp(),
+      revoked_by_user_id = $1, revocation_reason = 'Fixture membership policy' WHERE filing_request_id = $2`, [founder.userId, row.id]);
+    await denied(() => readFilingWorkspace(person.headers, { filingRequestId: row.id }), 403);
   });
 
   await t.test('removing founder capability also denies assignment retries', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support, can_manage_support) VALUES ($1, 'active', true, true)", [person.userId]);
-    const row = await newCase();
+    const row = await newFilingRequest();
     const command = assignment(row);
     await assignSupport(person.headers, command);
     await pool.query('UPDATE staff_access SET can_manage_support = false, revision = revision + 1 WHERE user_id = $1', [person.userId]);
@@ -468,14 +468,14 @@ test('case services: permissions, atomic writes and revocation races', { timeout
   await t.test('expiry at the final write rolls back even after earlier checks passed', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'active', true)", [person.userId]);
-    const filing = await assignedCase(person);
+    const filing = await assignedFilingRequest(person);
     await pool.query("UPDATE session SET expires_at = clock_timestamp() + interval '1 second' WHERE id = $1", [person.sessionId]);
     const connection = await pool.connect();
     await connection.query('BEGIN');
     await connection.query('LOCK TABLE audit_event IN SHARE MODE');
     let response;
     try {
-      response = runtime.observe(() => replyToCase(person.headers, reply(filing)));
+      response = runtime.observe(() => replyAsStaff(person.headers, reply(filing)));
       await blocked(response, connection.processID);
       for (;;) {
         const { rows: [time] } = await pool.query('SELECT expires_at <= clock_timestamp() AS expired FROM session WHERE id = $1', [person.sessionId]);
@@ -491,11 +491,11 @@ test('case services: permissions, atomic writes and revocation races', { timeout
   });
 
   await t.test('ordinary staff get uniform denial even when an assignment snapshot changes', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     let changedSnapshot = false;
     const operation = runtime.observe(() => assignSupport(staff.headers, assignment(row)), async (details, run) => {
       const result = await run();
-      if (!changedSnapshot && /from "case_support_grant"/.test(details.sql)) {
+      if (!changedSnapshot && /from "filing_request_support_grant"/.test(details.sql)) {
         changedSnapshot = true;
         await assignSupport(founder.headers, assignment(row));
       }
@@ -505,19 +505,19 @@ test('case services: permissions, atomic writes and revocation races', { timeout
     assert.equal(changedSnapshot, true);
   });
 
-  await t.test('case writes use ordered locks and one connection without session cleanup inside', async () => {
-    const filing = await assignedCase();
-    const operation = runtime.observe(() => replyToCase(staff.headers, reply(filing)));
+  await t.test('filing request writes use ordered locks and one connection without session cleanup inside', async () => {
+    const filing = await assignedFilingRequest();
+    const operation = runtime.observe(() => replyAsStaff(staff.headers, reply(filing)));
     await expectOutcome(operation, true);
     const queries = operation.queries;
     const userLock = queries.findIndex(({ sql }) => /from "user"/.test(sql) && /for share/.test(sql));
     const sessionLock = queries.findIndex(({ sql }) => /from "session"/.test(sql) && /for share/.test(sql));
     const staffLock = queries.findIndex(({ sql }) => /from "staff_access"/.test(sql) && /for share/.test(sql));
-    const caseLock = queries.findIndex(({ sql }) => /from "filing_case"/.test(sql) && /for update/.test(sql));
-    assert.ok(userLock >= 0 && sessionLock > userLock && staffLock > sessionLock && caseLock > staffLock);
+    const filingRequestLock = queries.findIndex(({ sql }) => /from "filing_request"/.test(sql) && /for update/.test(sql));
+    assert.ok(userLock >= 0 && sessionLock > userLock && staffLock > sessionLock && filingRequestLock > staffLock);
     const begin = queries.findIndex(({ sql }) => /^begin\b/i.test(sql));
     const commit = queries.findIndex(({ sql }) => /^commit\b/i.test(sql));
-    assert.ok(begin < userLock && commit > caseLock);
+    assert.ok(begin < userLock && commit > filingRequestLock);
     const transactionQueries = queries.slice(begin, commit + 1);
     assert.equal(new Set(transactionQueries.map(({ processId }) => processId)).size, 1);
     assert.equal(transactionQueries.some(({ sql }) => /^delete\b/i.test(sql)), false);

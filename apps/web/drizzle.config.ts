@@ -6,7 +6,7 @@ export default defineConfig({
     './src/database/authentication.ts',
     './src/database/session-references.ts',
     './src/database/staff.ts',
-    './src/database/cases.ts',
+    './src/database/filing-requests.ts',
     './src/database/conversations.ts',
     './src/database/audit.ts',
   ],

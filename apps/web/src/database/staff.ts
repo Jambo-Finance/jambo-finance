@@ -2,7 +2,7 @@ import { sql } from 'drizzle-orm';
 import { pgTable, text, integer, boolean, timestamp, check } from 'drizzle-orm/pg-core';
 import { user } from './authentication';
 
-// Eligibility is independent of case grants and document access.
+// Eligibility is independent of filing request grants and document access.
 const userRef = (name: string) =>
   text(name).references(() => user.id, { onDelete: 'restrict' });
 const instant = (name: string) =>

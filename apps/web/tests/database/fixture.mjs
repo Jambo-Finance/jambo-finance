@@ -14,15 +14,15 @@ const { Pool } = appRequire('pg');
 const typescript = appRequire('typescript');
 const { generateDrizzleJson, generateMigration } = appRequire('drizzle-kit/api');
 
-export const caseTables = [
-  'staff_access', 'filing_case', 'case_client_access',
-  'case_support_grant', 'case_message', 'audit_event',
+export const filingRequestTables = [
+  'staff_access', 'filing_request', 'filing_request_client_access',
+  'filing_request_support_grant', 'filing_request_message', 'audit_event',
 ];
 
 async function postgresBinaries() {
   const candidates = [];
-  if (process.env.CASE_SCHEMA_POSTGRES_BIN) {
-    candidates.push(process.env.CASE_SCHEMA_POSTGRES_BIN);
+  if (process.env.FILING_REQUEST_SCHEMA_POSTGRES_BIN) {
+    candidates.push(process.env.FILING_REQUEST_SCHEMA_POSTGRES_BIN);
   } else {
     try {
       candidates.push(execFileSync('pg_config', ['--bindir'], {
@@ -38,13 +38,13 @@ async function postgresBinaries() {
       return candidate;
     } catch { /* Missing tools are never installed by this fixture. */ }
   }
-  throw new Error('PostgreSQL server tools are required. Set CASE_SCHEMA_POSTGRES_BIN to their existing directory; nothing was installed.');
+  throw new Error('PostgreSQL server tools are required. Set FILING_REQUEST_SCHEMA_POSTGRES_BIN to their existing directory; nothing was installed.');
 }
 
 // Compile only these trusted repository modules, in memory. No app startup,
 // environment files, generated migrations or authentication services are loaded.
 export async function currentSchemaSnapshot() {
-  const names = ['authentication', 'session-references', 'staff', 'cases', 'conversations', 'audit'];
+  const names = ['authentication', 'session-references', 'staff', 'filing-requests', 'conversations', 'audit'];
   const compiled = new Map();
   for (const name of names) {
     const source = await readFile(path.join(appDirectory, 'src/database', `${name}.ts`), 'utf8');
@@ -72,8 +72,8 @@ export async function currentSchemaSnapshot() {
   const exports = Object.assign({}, ...names.map((name) => loadSchema(`./${name}`)));
   const snapshot = generateDrizzleJson(exports);
   const actualTables = Object.keys(snapshot.tables).map((name) => name.replace(/^public\./, ''));
-  assert.equal(actualTables.length, 14); // Eight current Auth tables plus six case tables.
-  for (const table of caseTables) assert.ok(actualTables.includes(table));
+  assert.equal(actualTables.length, 14); // Eight current Auth tables plus six filing request tables.
+  for (const table of filingRequestTables) assert.ok(actualTables.includes(table));
   return snapshot;
 }
 
@@ -94,9 +94,9 @@ export async function createFixture({ schema = 'current' } = {}) {
   const binaries = await postgresBinaries();
   const statements = schema === 'current' ? await schemaSql() : [];
   // Keep Unix socket paths short on macOS; mkdtemp creates this private (0700).
-  const directory = await mkdtemp('/tmp/case-schema-');
+  const directory = await mkdtemp('/tmp/filing-request-schema-');
   const data = path.join(directory, 'data');
-  const role = 'case_schema_fixture';
+  const role = 'filing_request_schema_fixture';
   const port = 59438;
   const environment = { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C', TMPDIR: directory };
   let startAttempted = false;
@@ -154,7 +154,7 @@ export async function createFixture({ schema = 'current' } = {}) {
     pool = new Pool({
       host: directory, port, user: role, database: 'postgres', password: '', ssl: false,
       max: 4, connectionTimeoutMillis: 5000, statement_timeout: 5000, query_timeout: 10000,
-      options: '-c search_path=public', application_name: 'browser_case_schema_fixture',
+      options: '-c search_path=public', application_name: 'browser_filing_request_schema_fixture',
     });
     const { rows: [identity] } = await pool.query(`
       SELECT current_user AS role, current_database() AS database,

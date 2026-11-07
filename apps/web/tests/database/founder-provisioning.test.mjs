@@ -22,7 +22,7 @@ const execute = promisify(execFile);
 const script = path.join(appDirectory, 'scripts/provision-founders.mjs');
 const operatorRole = 'fixture_founder_operator';
 const previewRole = 'fixture_founder_preview';
-const runtimeRole = 'fixture_case_runtime';
+const runtimeRole = 'fixture_filing_request_runtime';
 const ownerRole = 'fixture_founder_owner';
 const founderIds = ['opaque-founder-A', 'opaque-founder-B'];
 const otherIds = ['opaque-founder-C', 'opaque-founder-D'];
@@ -333,13 +333,13 @@ test('controlled founder provisioning on synthetic accounts only', { timeout: 12
   });
 
   await check('superuser and table-owner connections are not accepted provisioning identities', async () => {
-    const input = await manifest('case_schema_fixture');
-    await rejected(() => withClient('case_schema_fixture', (client) => provisionFounders(client, input)), 'UNSAFE_ROLE');
+    const input = await manifest('filing_request_schema_fixture');
+    await rejected(() => withClient('filing_request_schema_fixture', (client) => provisionFounders(client, input)), 'UNSAFE_ROLE');
     await pool.query(`ALTER TABLE public.staff_access OWNER TO ${ownerRole}`);
     try {
       const ownedInput = await manifest(ownerRole);
       await rejected(() => withClient(ownerRole, (client) => provisionFounders(client, ownedInput)), 'UNSAFE_ROLE');
-    } finally { await pool.query('ALTER TABLE public.staff_access OWNER TO case_schema_fixture'); }
+    } finally { await pool.query('ALTER TABLE public.staff_access OWNER TO filing_request_schema_fixture'); }
   });
 
   await check('the web role cannot invoke or emulate support-founder provisioning', async () => {

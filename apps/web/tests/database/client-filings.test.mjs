@@ -7,7 +7,7 @@ import { createRuntime } from './runtime.mjs';
 
 const { Headers } = globalThis;
 
-test('client cases: creation, replies, retries and revocation', { timeout: 120000 }, async (t) => {
+test('client filing requests: creation, replies, retries and revocation', { timeout: 120000 }, async (t) => {
   const fixture = await createFixture();
   let runtime;
   t.after(async () => {
@@ -30,11 +30,11 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
   function creation(fields = {}) {
     return { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(), ...fields };
   }
-  async function newCase(person = client, fields = {}) {
-    return runtime.createCase(person.headers, creation(fields));
+  async function newFilingRequest(person = client, fields = {}) {
+    return runtime.createFilingRequest(person.headers, creation(fields));
   }
   function reply(filing, fields = {}) {
-    return { caseId: filing.case.id, membershipRevision: filing.access.membershipRevision,
+    return { filingRequestId: filing.filingRequest.id, membershipRevision: filing.access.membershipRevision,
       clientRequestId: randomUUID(), body: 'Synthetic client reply', ...fields };
   }
   async function denied(work, status = 403, code) {
@@ -44,16 +44,16 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
       return true;
     });
   }
-  async function caseState(caseId) {
+  async function filingRequestState(filingRequestId) {
     return (await pool.query(`SELECT revision,last_message_number,
-      (SELECT count(*)::int FROM case_message WHERE case_id=$1) AS messages,
-      (SELECT count(*)::int FROM audit_event WHERE case_id=$1) AS audits
-      FROM filing_case WHERE id=$1`, [caseId])).rows[0];
+      (SELECT count(*)::int FROM filing_request_message WHERE filing_request_id=$1) AS messages,
+      (SELECT count(*)::int FROM audit_event WHERE filing_request_id=$1) AS audits
+      FROM filing_request WHERE id=$1`, [filingRequestId])).rows[0];
   }
   async function creationState(person, requestId) {
     return (await pool.query(`SELECT
-      (SELECT count(*)::int FROM filing_case WHERE created_by_user_id=$1 AND creation_request_id=$2) AS cases,
-      (SELECT count(*)::int FROM case_client_access a JOIN filing_case c ON c.id=a.case_id
+      (SELECT count(*)::int FROM filing_request WHERE created_by_user_id=$1 AND creation_request_id=$2) AS "filingRequests",
+      (SELECT count(*)::int FROM filing_request_client_access a JOIN filing_request c ON c.id=a.filing_request_id
         WHERE c.created_by_user_id=$1 AND c.creation_request_id=$2) AS memberships,
       (SELECT count(*)::int FROM audit_event WHERE actor_user_id=$1 AND request_id=$2) AS audits`,
     [person.userId, requestId])).rows[0];
@@ -76,10 +76,10 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
     if (status) assert.equal(result.error?.statusCode, status);
     return result.value;
   }
-  async function caseGate(caseId) {
+  async function filingRequestGate(filingRequestId) {
     const connection = await pool.connect();
     await connection.query('BEGIN');
-    await connection.query('SELECT id FROM filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+    await connection.query('SELECT id FROM filing_request WHERE id=$1 FOR UPDATE', [filingRequestId]);
     let released = false;
     return { pid: connection.processID, async release() {
       if (released) return;
@@ -88,21 +88,21 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
       finally { connection.release(); }
     } };
   }
-  // Test-only policy writer. Every membership mutation follows account→case
+  // Test-only policy writer. Every membership mutation follows account→filing request
   // ordering and increments its generation. No product revoke/regrant API is added.
   async function membership(person, filing, active = false) {
     const connection = await pool.connect();
     try {
       await connection.query('BEGIN');
       await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [person.userId]);
-      await connection.query('SELECT id FROM filing_case WHERE id=$1 FOR UPDATE', [filing.case.id]);
+      await connection.query('SELECT id FROM filing_request WHERE id=$1 FOR UPDATE', [filing.filingRequest.id]);
       const row = active
-        ? (await connection.query(`UPDATE case_client_access SET revision=revision+1,
+        ? (await connection.query(`UPDATE filing_request_client_access SET revision=revision+1,
             revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
-            WHERE case_id=$1 AND user_id=$2 RETURNING revision`, [filing.case.id, person.userId])).rows[0]
-        : (await connection.query(`UPDATE case_client_access SET revision=revision+1,
+            WHERE filing_request_id=$1 AND user_id=$2 RETURNING revision`, [filing.filingRequest.id, person.userId])).rows[0]
+        : (await connection.query(`UPDATE filing_request_client_access SET revision=revision+1,
             revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic client revoke'
-            WHERE case_id=$1 AND user_id=$2 RETURNING revision`, [filing.case.id, person.userId, founder.userId])).rows[0];
+            WHERE filing_request_id=$1 AND user_id=$2 RETURNING revision`, [filing.filingRequest.id, person.userId, founder.userId])).rows[0];
       assert.ok(row);
       await connection.query('COMMIT');
       return row.revision;
@@ -133,106 +133,106 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
 
   await t.test('creation derives the creator and self membership, defaults to draft and audits both writes', async () => {
     const command = creation();
-    const saved = await runtime.createCase(client.headers, command);
-    assert.deepEqual(saved, { case: { id: saved.case.id, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
+    const saved = await runtime.createFilingRequest(client.headers, command);
+    assert.deepEqual(saved, { filingRequest: { id: saved.filingRequest.id, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
       access: { kind: 'client', membershipRevision: 1 } });
-    const row = (await pool.query('SELECT * FROM filing_case WHERE id=$1', [saved.case.id])).rows[0];
+    const row = (await pool.query('SELECT * FROM filing_request WHERE id=$1', [saved.filingRequest.id])).rows[0];
     assert.equal(row.created_by_user_id, client.userId);
     assert.equal(row.service_code, 'individual_return');
     assert.equal(row.last_message_number, '0');
-    const access = (await pool.query('SELECT * FROM case_client_access WHERE case_id=$1', [saved.case.id])).rows;
+    const access = (await pool.query('SELECT * FROM filing_request_client_access WHERE filing_request_id=$1', [saved.filingRequest.id])).rows;
     assert.equal(access.length, 1);
     assert.equal(access[0].user_id, client.userId);
     assert.equal(access[0].granted_by_user_id, client.userId);
     assert.equal(access[0].revoked_at, null);
-    const audits = (await pool.query('SELECT * FROM audit_event WHERE case_id=$1 ORDER BY action', [saved.case.id])).rows;
-    assert.deepEqual(audits.map((event) => event.action), ['case.created', 'client.granted']);
+    const audits = (await pool.query('SELECT * FROM audit_event WHERE filing_request_id=$1 ORDER BY action', [saved.filingRequest.id])).rows;
+    assert.deepEqual(audits.map((event) => event.action), ['client.granted', 'filing_request.created']);
     assert.ok(audits.every((event) => event.actor_kind === 'user' && event.actor_user_id === client.userId
       && event.actor_session_id === client.sessionId && event.request_id === command.creationRequestId));
     assert.doesNotThrow(() => JSON.stringify(saved));
   });
   await t.test('creation rejects absent/unverified sessions and forged or malformed input without writes', async () => {
     const command = creation();
-    await denied(() => runtime.createCase(new Headers(), command), 401);
-    await denied(() => runtime.createCase(unverified.headers, command));
+    await denied(() => runtime.createFilingRequest(new Headers(), command), 401);
+    await denied(() => runtime.createFilingRequest(unverified.headers, command));
     for (const fields of [{ taxYear: '2026' }, { taxYear: 1899 }, { taxYear: 10000 }, { taxYear: 2026.5 },
       { creationRequestId: 'invalid' }, { serviceCode: 'business_return' }, { createdByUserId: otherClient.userId },
       { workflowState: 'COMPLETED' }, { canManageSupport: true }, { userId: otherClient.userId }]) {
-      await denied(() => runtime.createCase(client.headers, { ...command, ...fields }), 400);
+      await denied(() => runtime.createFilingRequest(client.headers, { ...command, ...fields }), 400);
     }
-    assert.deepEqual(await creationState(client, command.creationRequestId), { cases: 0, memberships: 0, audits: 0 });
+    assert.deepEqual(await creationState(client, command.creationRequestId), { filingRequests: 0, memberships: 0, audits: 0 });
   });
   await t.test('creation retries return one receipt; changed year with the same key conflicts', async () => {
     const command = creation();
-    const first = await runtime.createCase(client.headers, command);
-    assert.deepEqual(await runtime.createCase(client.headers, command), first);
-    await denied(() => runtime.createCase(client.headers, { ...command, taxYear: 2025 }), 409, 'REQUEST_KEY_REUSED');
-    assert.deepEqual(await creationState(client, command.creationRequestId), { cases: 1, memberships: 1, audits: 2 });
+    const first = await runtime.createFilingRequest(client.headers, command);
+    assert.deepEqual(await runtime.createFilingRequest(client.headers, command), first);
+    await denied(() => runtime.createFilingRequest(client.headers, { ...command, taxYear: 2025 }), 409, 'REQUEST_KEY_REUSED');
+    assert.deepEqual(await creationState(client, command.creationRequestId), { filingRequests: 1, memberships: 1, audits: 2 });
   });
   await t.test('creation retry keys are scoped to the authenticated creator', async () => {
     const command = creation();
-    const first = await runtime.createCase(client.headers, command);
-    const second = await runtime.createCase(otherClient.headers, command);
-    assert.notEqual(first.case.id, second.case.id);
-    await denied(() => runtime.readCaseConversation(otherClient.headers, { caseId: first.case.id }));
-    await denied(() => runtime.readCaseConversation(client.headers, { caseId: second.case.id }));
+    const first = await runtime.createFilingRequest(client.headers, command);
+    const second = await runtime.createFilingRequest(otherClient.headers, command);
+    assert.notEqual(first.filingRequest.id, second.filingRequest.id);
+    await denied(() => runtime.readFilingWorkspace(otherClient.headers, { filingRequestId: first.filingRequest.id }));
+    await denied(() => runtime.readFilingWorkspace(client.headers, { filingRequestId: second.filingRequest.id }));
   });
-  await t.test('new request keys permit separate cases for the same creator and year', async () => {
-    const first = await newCase();
-    const second = await newCase();
-    assert.notEqual(first.case.id, second.case.id);
-    assert.equal(first.case.taxYear, second.case.taxYear);
+  await t.test('new request keys permit separate filing requests for the same creator and year', async () => {
+    const first = await newFilingRequest();
+    const second = await newFilingRequest();
+    assert.notEqual(first.filingRequest.id, second.filingRequest.id);
+    assert.equal(first.filingRequest.taxYear, second.filingRequest.taxYear);
   });
-  await t.test('simultaneous creation retries commit exactly one case, membership and audit pair', async () => {
+  await t.test('simultaneous creation retries commit exactly one filing request, membership and audit pair', async () => {
     const command = creation();
-    const results = await Promise.all([runtime.createCase(client.headers, command), runtime.createCase(client.headers, command)]);
+    const results = await Promise.all([runtime.createFilingRequest(client.headers, command), runtime.createFilingRequest(client.headers, command)]);
     assert.deepEqual(results[0], results[1]);
-    assert.deepEqual(await creationState(client, command.creationRequestId), { cases: 1, memberships: 1, audits: 2 });
+    assert.deepEqual(await creationState(client, command.creationRequestId), { filingRequests: 1, memberships: 1, audits: 2 });
   });
-  await t.test('a second creation-audit failure rolls back the case, membership and first audit', async () => {
+  await t.test('a second creation-audit failure rolls back the filing request, membership and first audit', async () => {
     const command = creation();
     await auditFailure(command.creationRequestId, 'client.granted', async () => {
-      await denied(() => runtime.createCase(client.headers, command), 500, 'CASE_OPERATION_UNAVAILABLE');
-      assert.deepEqual(await creationState(client, command.creationRequestId), { cases: 0, memberships: 0, audits: 0 });
+      await denied(() => runtime.createFilingRequest(client.headers, command), 500, 'FILING_REQUEST_OPERATION_UNAVAILABLE');
+      assert.deepEqual(await creationState(client, command.creationRequestId), { filingRequests: 0, memberships: 0, audits: 0 });
     });
-    await runtime.createCase(client.headers, command);
+    await runtime.createFilingRequest(client.headers, command);
   });
   await t.test('creation retries check current membership before payload comparison and never regrant revoked access', async () => {
     const command = creation();
-    const filing = await runtime.createCase(client.headers, command);
+    const filing = await runtime.createFilingRequest(client.headers, command);
     await membership(client, filing);
-    await denied(() => runtime.createCase(client.headers, command));
-    await denied(() => runtime.createCase(client.headers, { ...command, taxYear: 2025 }));
-    assert.deepEqual(await creationState(client, command.creationRequestId), { cases: 1, memberships: 1, audits: 2 });
-    assert.ok((await pool.query('SELECT revoked_at FROM case_client_access WHERE case_id=$1', [filing.case.id])).rows[0].revoked_at);
+    await denied(() => runtime.createFilingRequest(client.headers, command));
+    await denied(() => runtime.createFilingRequest(client.headers, { ...command, taxYear: 2025 }));
+    assert.deepEqual(await creationState(client, command.creationRequestId), { filingRequests: 1, memberships: 1, audits: 2 });
+    assert.ok((await pool.query('SELECT revoked_at FROM filing_request_client_access WHERE filing_request_id=$1', [filing.filingRequest.id])).rows[0].revoked_at);
   });
   await t.test('creation denies a revoked session but permits a new same-user sign-in', async () => {
     const person = await runtime.seed();
     const command = creation();
     assert.equal((await runtime.native('sign-out', person)).status, 200);
-    await denied(() => runtime.createCase(person.headers, command), 401);
-    assert.deepEqual(await creationState(person, command.creationRequestId), { cases: 0, memberships: 0, audits: 0 });
+    await denied(() => runtime.createFilingRequest(person.headers, command), 401);
+    assert.deepEqual(await creationState(person, command.creationRequestId), { filingRequests: 0, memberships: 0, audits: 0 });
     const live = await runtime.signIn(person);
-    const saved = await runtime.createCase(live.headers, command);
-    assert.equal((await pool.query('SELECT created_by_user_id FROM filing_case WHERE id=$1', [saved.case.id])).rows[0].created_by_user_id, person.userId);
+    const saved = await runtime.createFilingRequest(live.headers, command);
+    assert.equal((await pool.query('SELECT created_by_user_id FROM filing_request WHERE id=$1', [saved.filingRequest.id])).rows[0].created_by_user_id, person.userId);
   });
-  await t.test('creation retry expiry after a case-lock wait returns no stale receipt or writes', async () => {
+  await t.test('creation retry expiry after a filing request-lock wait returns no stale receipt or writes', async () => {
     const person = await runtime.seed();
     const command = creation();
-    const filing = await runtime.createCase(person.headers, command);
+    const filing = await runtime.createFilingRequest(person.headers, command);
     await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
-    const gate = await caseGate(filing.case.id);
+    const gate = await filingRequestGate(filing.filingRequest.id);
     try {
-      const request = runtime.observe(() => runtime.createCase(person.headers, command));
+      const request = runtime.observe(() => runtime.createFilingRequest(person.headers, command));
       await blocked(request, gate.pid);
       await awaitExpiry(person);
       await gate.release();
       await outcome(request, false, 401);
     } finally { await gate.release(); }
-    assert.deepEqual(await creationState(person, command.creationRequestId), { cases: 1, memberships: 1, audits: 2 });
+    assert.deepEqual(await creationState(person, command.creationRequestId), { filingRequests: 1, memberships: 1, audits: 2 });
   });
   await t.test('client reply uses current membership, canonical text, server actor and a JSON-safe receipt', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     const command = reply(filing, { body: ' First line\r\nSecond line ' });
     const saved = await runtime.replyAsClient(client.headers, command);
     assert.equal(saved.authorUserId, client.userId);
@@ -241,98 +241,98 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
     assert.deepEqual(Object.keys(saved).sort(), ['authorUserId', 'body', 'createdAt', 'id', 'number']);
     assert.deepEqual(await runtime.replyAsClient(client.headers, { ...command, body: 'First line\nSecond line' }), saved);
     await denied(() => runtime.replyAsClient(client.headers, { ...command, body: 'Changed body' }), 409, 'REQUEST_KEY_REUSED');
-    const audit = (await pool.query("SELECT * FROM audit_event WHERE case_id=$1 AND action='message.created'", [filing.case.id])).rows[0];
+    const audit = (await pool.query("SELECT * FROM audit_event WHERE filing_request_id=$1 AND action='message.created'", [filing.filingRequest.id])).rows[0];
     assert.equal(audit.actor_user_id, client.userId);
     assert.equal(audit.actor_session_id, client.sessionId);
     assert.equal(audit.resource_id, saved.id);
-    assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '1', messages: 1, audits: 3 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '1', messages: 1, audits: 3 });
     assert.doesNotThrow(() => JSON.stringify(saved));
   });
   await t.test('client reply rejects forged identity, wrong types and unsafe text before writing', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     for (const fields of [{ authorUserId: founder.userId }, { actorUserId: founder.userId }, { grantId: randomUUID() },
       { attachments: [] }, { membershipRevision: '1' }, { membershipRevision: 0 }, { membershipRevision: 1.5 },
       { clientRequestId: 'invalid' }, { body: '' }, { body: ' '.repeat(8) }, { body: 'x'.repeat(32769) },
       { body: '\u0000' }, { body: '\ud800' }]) {
       await denied(() => runtime.replyAsClient(client.headers, reply(filing, fields)), 400);
     }
-    assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
   });
   await t.test('staff or founder access cannot substitute for exact client membership', async () => {
-    const filing = await newCase();
-    const unrelated = await newCase(otherClient);
-    await runtime.assignSupport(founder.headers, { caseId: filing.case.id, staffUserId: staff.userId,
-      kind: 'primary', expectedCaseRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
+    const filing = await newFilingRequest();
+    const unrelated = await newFilingRequest(otherClient);
+    await runtime.assignSupport(founder.headers, { filingRequestId: filing.filingRequest.id, staffUserId: staff.userId,
+      kind: 'primary', expectedFilingRequestRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
     for (const person of [founder, staff, otherClient]) await denied(() => runtime.replyAsClient(person.headers, reply(filing)));
     await denied(() => runtime.replyAsClient(client.headers, reply(unrelated)));
     await denied(() => runtime.replyAsClient(client.headers, reply(filing, { membershipRevision: 2 })));
     await denied(() => runtime.replyAsClient(new Headers(), reply(filing)), 401);
     await denied(() => runtime.replyAsClient(unverified.headers, reply(filing)));
-    assert.equal((await caseState(filing.case.id)).messages, 0);
+    assert.equal((await filingRequestState(filing.filingRequest.id)).messages, 0);
   });
   await t.test('simultaneous duplicate client replies allocate one number, message and audit', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     const command = reply(filing);
     const results = await Promise.all([runtime.replyAsClient(client.headers, command), runtime.replyAsClient(client.headers, command)]);
     assert.deepEqual(results[0], results[1]);
-    assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '1', messages: 1, audits: 3 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '1', messages: 1, audits: 3 });
   });
-  await t.test('simultaneous staff and client messages share one ordered case counter', async () => {
-    const filing = await newCase();
-    const grant = await runtime.assignSupport(founder.headers, { caseId: filing.case.id, staffUserId: staff.userId,
-      kind: 'primary', expectedCaseRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
+  await t.test('simultaneous staff and client messages share one ordered filing request counter', async () => {
+    const filing = await newFilingRequest();
+    const grant = await runtime.assignSupport(founder.headers, { filingRequestId: filing.filingRequest.id, staffUserId: staff.userId,
+      kind: 'primary', expectedFilingRequestRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
     const results = await Promise.all([
       runtime.replyAsClient(client.headers, reply(filing)),
-      runtime.replyToCase(staff.headers, { caseId: filing.case.id, grantId: grant.grantId,
+      runtime.replyAsStaff(staff.headers, { filingRequestId: filing.filingRequest.id, grantId: grant.grantId,
         clientRequestId: randomUUID(), body: 'Synthetic staff reply' }),
     ]);
     assert.deepEqual(results.map((message) => message.number).sort(), ['1', '2']);
-    const history = await runtime.readCaseConversation(client.headers, { caseId: filing.case.id });
+    const history = await runtime.readFilingWorkspace(client.headers, { filingRequestId: filing.filingRequest.id });
     assert.deepEqual(history.messages.map((message) => message.number), ['1', '2']);
-    assert.deepEqual(await caseState(filing.case.id), { revision: 2, last_message_number: '2', messages: 2, audits: 5 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 2, last_message_number: '2', messages: 2, audits: 5 });
   });
   await t.test('revoked client retries are denied before returning or comparing saved messages', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     const command = reply(filing);
     await runtime.replyAsClient(client.headers, command);
     await membership(client, filing);
-    const before = await caseState(filing.case.id);
+    const before = await filingRequestState(filing.filingRequest.id);
     await denied(() => runtime.replyAsClient(client.headers, command));
     await denied(() => runtime.replyAsClient(client.headers, { ...command, body: 'Changed revoked retry' }));
-    await denied(() => runtime.readCaseConversation(client.headers, { caseId: filing.case.id }));
-    assert.deepEqual(await caseState(filing.case.id), before);
+    await denied(() => runtime.readFilingWorkspace(client.headers, { filingRequestId: filing.filingRequest.id }));
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), before);
   });
   await t.test('regrant advances membership generation and cannot revive an old queued request', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     const oldRequest = reply(filing);
     await runtime.replyAsClient(client.headers, oldRequest);
     const connection = await pool.connect();
     try {
       await connection.query('BEGIN');
       await connection.query('SELECT id FROM "user" WHERE id=$1 FOR SHARE', [client.userId]);
-      await connection.query('SELECT id FROM filing_case WHERE id=$1 FOR UPDATE', [filing.case.id]);
+      await connection.query('SELECT id FROM filing_request WHERE id=$1 FOR UPDATE', [filing.filingRequest.id]);
       const queued = runtime.observe(() => runtime.replyAsClient(client.headers, oldRequest));
       await blocked(queued, connection.processID);
       // Test-only revoke/regrant under the same ordered policy lock. By the time
       // the old send resumes, membership is active again but its generation differs.
-      await connection.query(`UPDATE case_client_access SET revision=revision+1,
+      await connection.query(`UPDATE filing_request_client_access SET revision=revision+1,
         revoked_at=clock_timestamp(),revoked_by_user_id=$3,revocation_reason='Synthetic revoke'
-        WHERE case_id=$1 AND user_id=$2`, [filing.case.id, client.userId, founder.userId]);
-      await connection.query(`UPDATE case_client_access SET revision=revision+1,
+        WHERE filing_request_id=$1 AND user_id=$2`, [filing.filingRequest.id, client.userId, founder.userId]);
+      await connection.query(`UPDATE filing_request_client_access SET revision=revision+1,
         revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL
-        WHERE case_id=$1 AND user_id=$2`, [filing.case.id, client.userId]);
+        WHERE filing_request_id=$1 AND user_id=$2`, [filing.filingRequest.id, client.userId]);
       await connection.query('COMMIT');
       await outcome(queued, false, 403);
     } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
-    assert.equal((await caseState(filing.case.id)).messages, 1);
+    assert.equal((await filingRequestState(filing.filingRequest.id)).messages, 1);
     await denied(() => runtime.replyAsClient(client.headers, oldRequest));
     const saved = await runtime.replyAsClient(client.headers, reply(filing, { membershipRevision: 3 }));
     assert.equal(saved.number, '2');
-    assert.equal((await runtime.readCaseConversation(client.headers, { caseId: filing.case.id })).access.membershipRevision, 3);
+    assert.equal((await runtime.readFilingWorkspace(client.headers, { filingRequestId: filing.filingRequest.id })).access.membershipRevision, 3);
   });
-  await t.test('client revocation winning the case lock denies a queued reply', async () => {
-    const filing = await newCase();
-    const gate = await caseGate(filing.case.id);
+  await t.test('client revocation winning the filing request lock denies a queued reply', async () => {
+    const filing = await newFilingRequest();
+    const gate = await filingRequestGate(filing.filingRequest.id);
     try {
       const revocation = runtime.observe(() => membership(client, filing));
       const revokerPid = await blocked(revocation, gate.pid);
@@ -342,12 +342,12 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
       await outcome(revocation, true);
       await outcome(response, false, 403);
     } finally { await gate.release(); }
-    assert.equal((await caseState(filing.case.id)).messages, 0);
+    assert.equal((await filingRequestState(filing.filingRequest.id)).messages, 0);
   });
-  await t.test('client reply winning the case lock commits before revocation and later retries fail', async () => {
-    const filing = await newCase();
+  await t.test('client reply winning the filing request lock commits before revocation and later retries fail', async () => {
+    const filing = await newFilingRequest();
     const command = reply(filing);
-    const gate = await caseGate(filing.case.id);
+    const gate = await filingRequestGate(filing.filingRequest.id);
     try {
       const response = runtime.observe(() => runtime.replyAsClient(client.headers, command));
       const replierPid = await blocked(response, gate.pid);
@@ -358,36 +358,36 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
       await outcome(revocation, true);
     } finally { await gate.release(); }
     await denied(() => runtime.replyAsClient(client.headers, command));
-    assert.equal((await caseState(filing.case.id)).messages, 1);
+    assert.equal((await filingRequestState(filing.filingRequest.id)).messages, 1);
   });
   await t.test('client audit failure rolls back its allocated number and message', async () => {
-    const filing = await newCase();
+    const filing = await newFilingRequest();
     const command = reply(filing);
     await auditFailure(command.clientRequestId, 'message.created', async () => {
-      await denied(() => runtime.replyAsClient(client.headers, command), 500, 'CASE_OPERATION_UNAVAILABLE');
-      assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
+      await denied(() => runtime.replyAsClient(client.headers, command), 500, 'FILING_REQUEST_OPERATION_UNAVAILABLE');
+      assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
     });
     assert.equal((await runtime.replyAsClient(client.headers, command)).number, '1');
   });
   await t.test('native single/all/other-session revocation denies client reads, replies and retries', async () => {
     for (const method of ['sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
       const person = await runtime.seed();
-      const filing = await newCase(person);
+      const filing = await newFilingRequest(person);
       const command = reply(filing);
       await runtime.replyAsClient(person.headers, command);
-      const before = await caseState(filing.case.id);
+      const before = await filingRequestState(filing.filingRequest.id);
       assert.equal((await runtime.native(method, person)).status, 200);
       await denied(() => runtime.replyAsClient(person.headers, command), 401);
-      await denied(() => runtime.readCaseConversation(person.headers, { caseId: filing.case.id }), 401);
-      await denied(() => runtime.createCase(person.headers, creation()), 401);
-      assert.deepEqual(await caseState(filing.case.id), before);
+      await denied(() => runtime.readFilingWorkspace(person.headers, { filingRequestId: filing.filingRequest.id }), 401);
+      await denied(() => runtime.createFilingRequest(person.headers, creation()), 401);
+      assert.deepEqual(await filingRequestState(filing.filingRequest.id), before);
     }
   });
-  await t.test('client session expiry after a case-lock wait denies the queued write', async () => {
+  await t.test('client session expiry after a filing request-lock wait denies the queued write', async () => {
     const person = await runtime.seed();
-    const filing = await newCase(person);
+    const filing = await newFilingRequest(person);
     await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
-    const gate = await caseGate(filing.case.id);
+    const gate = await filingRequestGate(filing.filingRequest.id);
     try {
       const response = runtime.observe(() => runtime.replyAsClient(person.headers, reply(filing)));
       await blocked(response, gate.pid);
@@ -395,11 +395,11 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
       await gate.release();
       await outcome(response, false, 401);
     } finally { await gate.release(); }
-    assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
   });
   await t.test('expiry at the final client write rolls back previously inserted message and audit', async () => {
     const person = await runtime.seed();
-    const filing = await newCase(person);
+    const filing = await newFilingRequest(person);
     await pool.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.sessionId]);
     let observed = false;
     const response = runtime.observe(() => runtime.replyAsClient(person.headers, reply(filing)), async (details, run) => {
@@ -411,16 +411,16 @@ test('client cases: creation, replies, retries and revocation', { timeout: 12000
     });
     await outcome(response, false, 401);
     assert.equal(observed, true);
-    assert.deepEqual(await caseState(filing.case.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
+    assert.deepEqual(await filingRequestState(filing.filingRequest.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
   });
   await t.test('staff suspension preserves independently granted own-client reply access', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access(user_id,status,can_handle_support) VALUES($1,'active',true)", [person.userId]);
-    const filing = await newCase(person);
-    const grant = await runtime.assignSupport(founder.headers, { caseId: filing.case.id, staffUserId: person.userId,
-      kind: 'primary', expectedCaseRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
+    const filing = await newFilingRequest(person);
+    const grant = await runtime.assignSupport(founder.headers, { filingRequestId: filing.filingRequest.id, staffUserId: person.userId,
+      kind: 'primary', expectedFilingRequestRevision: 1, reason: 'Synthetic assignment', requestId: randomUUID() });
     await pool.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [person.userId]);
-    await denied(() => runtime.replyToCase(person.headers, { caseId: filing.case.id, grantId: grant.grantId,
+    await denied(() => runtime.replyAsStaff(person.headers, { filingRequestId: filing.filingRequest.id, grantId: grant.grantId,
       clientRequestId: randomUUID(), body: 'Old staff grant' }));
     assert.equal((await runtime.replyAsClient(person.headers, reply(filing))).authorUserId, person.userId);
   });

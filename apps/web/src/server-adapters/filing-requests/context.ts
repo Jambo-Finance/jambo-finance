@@ -3,36 +3,36 @@ import 'server-only';
 import { APIError, isAPIError } from 'better-auth/api';
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
-import { caseSupportGrant, filingCase } from '../../database/cases';
+import { filingRequestSupportGrant, filingRequest } from '../../database/filing-requests';
 import { staffAccess } from '../../database/staff';
 import { recheckCurrentSession, resolveCurrentSession } from '../authentication/current-session';
 import type { CurrentSessionBinding } from '../authentication/current-session';
 import { getDatabase } from '../database';
 
 type Database = ReturnType<typeof getDatabase>;
-export type CaseTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
+export type FilingRequestTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
 export type StaffAccess = typeof staffAccess.$inferSelect;
 export type ActorContext = {
-  transaction: CaseTransaction;
+  transaction: FilingRequestTransaction;
   actor: { userId: string; sessionId: string };
   assertLive: () => Promise<void>;
 };
-export type CaseContext = ActorContext & {
+export type FilingRequestContext = ActorContext & {
   staff: ReadonlyMap<string, StaffAccess>;
-  filing: Pick<typeof filingCase.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
+  filing: Pick<typeof filingRequest.$inferSelect, 'id' | 'taxYear' | 'workflowState' | 'revision'>;
 };
 
 export function invalidInput(): never {
-  throw new APIError('BAD_REQUEST', { code: 'INVALID_CASE_INPUT', message: 'Check the case request and try again.' });
+  throw new APIError('BAD_REQUEST', { code: 'INVALID_FILING_REQUEST_INPUT', message: 'Check the filing request and try again.' });
 }
 
 export function accessDenied(): never {
-  // Do not distinguish a missing case from a case the person cannot access.
-  throw new APIError('FORBIDDEN', { code: 'CASE_ACCESS_DENIED', message: 'This case is not available to you.' });
+  // Do not distinguish a missing filing request from a filing request the person cannot access.
+  throw new APIError('FORBIDDEN', { code: 'FILING_REQUEST_ACCESS_DENIED', message: 'This filing request is not available to you.' });
 }
 
-export function changed(code = 'CASE_CHANGED'): never {
-  throw new APIError('CONFLICT', { code, message: 'The case changed. Refresh it before trying again.' });
+export function changed(code = 'FILING_REQUEST_CHANGED'): never {
+  throw new APIError('CONFLICT', { code, message: 'The filing request changed. Refresh it before trying again.' });
 }
 
 export function inputObject(value: unknown, keys: readonly string[]): Record<string, unknown> {
@@ -70,15 +70,15 @@ export function handlesSupport(staff: StaffAccess | undefined): staff is StaffAc
   return staff?.status === 'active' && staff.canHandleSupport;
 }
 
-export function requireManager(context: CaseContext): void {
+export function requireManager(context: FilingRequestContext): void {
   const staff = context.staff.get(context.actor.userId);
   if (!handlesSupport(staff) || !staff.canManageSupport) accessDenied();
 }
 
-// Both creation and existing-case operations use the same user → session order.
+// Both creation and existing-filing request operations use the same user → session order.
 // Resolve the library session before the caller starts its transaction.
 export async function lockActor(
-  transaction: CaseTransaction,
+  transaction: FilingRequestTransaction,
   binding: CurrentSessionBinding,
   userIds: readonly string[] = [],
 ): Promise<ActorContext> {
@@ -97,13 +97,13 @@ export async function lockActor(
   return { transaction, actor: binding, assertLive };
 }
 
-export function caseOperationFailed(error: unknown): never {
+export function filingRequestOperationFailed(error: unknown): never {
   if (isAPIError(error)) throw error;
   const code = (error as { cause?: { code?: string }; code?: string })?.cause?.code
     ?? (error as { code?: string })?.code;
-  if (code && ['40001', '40P01', '55P03'].includes(code)) changed('CASE_BUSY');
+  if (code && ['40001', '40P01', '55P03'].includes(code)) changed('FILING_REQUEST_BUSY');
   throw new APIError('INTERNAL_SERVER_ERROR', {
-    code: 'CASE_OPERATION_UNAVAILABLE', message: 'The case operation could not be completed. Please try again.',
+    code: 'FILING_REQUEST_OPERATION_UNAVAILABLE', message: 'The filing request operation could not be completed. Please try again.',
   });
 }
 
@@ -115,24 +115,24 @@ type OperationOptions = {
 };
 
 // No request principal or credential can be supplied through operation input.
-export async function withCase<T>(
+export async function withFilingRequest<T>(
   headers: Headers,
-  caseId: string,
+  filingRequestId: string,
   options: OperationOptions,
-  operation: (context: CaseContext) => Promise<T>,
+  operation: (context: FilingRequestContext) => Promise<T>,
 ): Promise<T> {
   try {
     const binding = await resolveCurrentSession(headers);
     const database = getDatabase();
     // Discover lock targets before taking locks. Revalidate this snapshot after
-    // the case lock; never acquire an earlier-order user/staff lock late.
+    // the filing request lock; never acquire an earlier-order user/staff lock late.
     const planned = options.planAssignments ? await database.select({
-      id: caseSupportGrant.id, staffUserId: caseSupportGrant.staffUserId,
-    }).from(caseSupportGrant).where(and(
-      eq(caseSupportGrant.caseId, caseId),
+      id: filingRequestSupportGrant.id, staffUserId: filingRequestSupportGrant.staffUserId,
+    }).from(filingRequestSupportGrant).where(and(
+      eq(filingRequestSupportGrant.filingRequestId, filingRequestId),
       options.retainedGrantId
-        ? or(isNull(caseSupportGrant.revokedAt), eq(caseSupportGrant.id, options.retainedGrantId))
-        : isNull(caseSupportGrant.revokedAt),
+        ? or(isNull(filingRequestSupportGrant.revokedAt), eq(filingRequestSupportGrant.id, options.retainedGrantId))
+        : isNull(filingRequestSupportGrant.revokedAt),
     )) : [];
     const users = [...new Set([
       binding.userId, ...(options.targetUserId ? [options.targetUserId] : []),
@@ -153,23 +153,23 @@ export async function withCase<T>(
         if (!handlesSupport(manager) || !manager.canManageSupport) accessDenied();
       }
       const [filing] = await transaction.select({
-        id: filingCase.id, taxYear: filingCase.taxYear,
-        workflowState: filingCase.workflowState, revision: filingCase.revision,
-      }).from(filingCase).where(eq(filingCase.id, caseId))
+        id: filingRequest.id, taxYear: filingRequest.taxYear,
+        workflowState: filingRequest.workflowState, revision: filingRequest.revision,
+      }).from(filingRequest).where(eq(filingRequest.id, filingRequestId))
         .for(options.write ? 'update' : 'share');
       if (!filing) accessDenied();
       await assertLive(); // Expiry may have occurred while waiting for domain locks.
       if (options.planAssignments) {
         const current = await transaction.select({
-          id: caseSupportGrant.id, staffUserId: caseSupportGrant.staffUserId,
-        }).from(caseSupportGrant).where(and(
-          eq(caseSupportGrant.caseId, caseId),
+          id: filingRequestSupportGrant.id, staffUserId: filingRequestSupportGrant.staffUserId,
+        }).from(filingRequestSupportGrant).where(and(
+          eq(filingRequestSupportGrant.filingRequestId, filingRequestId),
           options.retainedGrantId
-            ? or(isNull(caseSupportGrant.revokedAt), eq(caseSupportGrant.id, options.retainedGrantId))
-            : isNull(caseSupportGrant.revokedAt),
+            ? or(isNull(filingRequestSupportGrant.revokedAt), eq(filingRequestSupportGrant.id, options.retainedGrantId))
+            : isNull(filingRequestSupportGrant.revokedAt),
         ));
         const signature = (rows: typeof current) => rows.map((row) => `${row.id}:${row.staffUserId}`).sort().join('|');
-        if (signature(planned) !== signature(current)) changed('CASE_ASSIGNMENTS_CHANGED');
+        if (signature(planned) !== signature(current)) changed('FILING_REQUEST_ASSIGNMENTS_CHANGED');
       }
       const result = await operation({ ...actor, staff, filing });
       // Session SHARE prevents deletion, not elapsed time. Late expiry rolls
@@ -178,6 +178,6 @@ export async function withCase<T>(
       return result;
     }, { isolationLevel: 'read committed' });
   } catch (error) {
-    caseOperationFailed(error);
+    filingRequestOperationFailed(error);
   }
 }

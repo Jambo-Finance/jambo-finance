@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { caseTables, createFixture } from './fixture.mjs';
+import { filingRequestTables, createFixture } from './fixture.mjs';
 
-test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000 }, async (t) => {
+test('browser-filing request schema in a disposable PostgreSQL cluster', { timeout: 120000 }, async (t) => {
   const fixture = await createFixture();
   t.after(() => fixture.close());
   const { pool } = fixture;
@@ -31,27 +31,27 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     );
     return result.rows[0];
   }
-  function newCase(fields = {}) {
-    return insert('filing_case', {
+  function newFilingRequest(fields = {}) {
+    return insert('filing_request', {
       tax_year: 2026, created_by_user_id: client,
       creation_request_id: randomUUID(), ...fields,
     });
   }
-  function membership(caseId, fields = {}) {
-    return insert('case_client_access', {
-      case_id: caseId, user_id: client, granted_by_user_id: founder, ...fields,
+  function membership(filingRequestId, fields = {}) {
+    return insert('filing_request_client_access', {
+      filing_request_id: filingRequestId, user_id: client, granted_by_user_id: founder, ...fields,
     });
   }
-  function grant(caseId, fields = {}) {
-    return insert('case_support_grant', {
-      case_id: caseId, staff_user_id: agent, staff_revision: 1,
+  function grant(filingRequestId, fields = {}) {
+    return insert('filing_request_support_grant', {
+      filing_request_id: filingRequestId, staff_user_id: agent, staff_revision: 1,
       kind: 'primary', granted_by_user_id: founder,
       grant_reason: 'Synthetic assignment', ...fields,
     });
   }
-  function message(caseId, fields = {}) {
-    return insert('case_message', {
-      case_id: caseId, message_number: 1, author_user_id: agent,
+  function message(filingRequestId, fields = {}) {
+    return insert('filing_request_message', {
+      filing_request_id: filingRequestId, message_number: 1, author_user_id: agent,
       client_request_id: randomUUID(), body: 'Synthetic reply', ...fields,
     });
   }
@@ -59,7 +59,7 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     return insert('audit_event', {
       actor_kind: 'user', actor_user_id: founder,
       actor_session_id: 'fixture-session-correlation',
-      action: 'case.created', request_id: randomUUID(), ...fields,
+      action: 'filing_request.created', request_id: randomUUID(), ...fields,
     });
   }
   async function rejected(operation, code, constraint) {
@@ -69,14 +69,14 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
       return true;
     });
   }
-  async function effectiveGrant(caseId, userId) {
+  async function effectiveGrant(filingRequestId, userId) {
     const result = await pool.query(`
-      SELECT g.id FROM case_support_grant g
+      SELECT g.id FROM filing_request_support_grant g
       JOIN staff_access s ON s.user_id = g.staff_user_id
-      WHERE g.case_id = $1 AND g.staff_user_id = $2 AND g.revoked_at IS NULL
+      WHERE g.filing_request_id = $1 AND g.staff_user_id = $2 AND g.revoked_at IS NULL
         AND s.status = 'active' AND s.can_handle_support
         AND g.staff_revision = s.revision
-    `, [caseId, userId]);
+    `, [filingRequestId, userId]);
     return result.rows;
   }
 
@@ -108,44 +108,44 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     }
   });
 
-  await t.test('case creation retries are unique without restricting a client to one case', async () => {
-    const row = await newCase();
+  await t.test('filing request creation retries are unique without restricting a client to one filing request', async () => {
+    const row = await newFilingRequest();
     assert.equal(row.workflow_state, 'DRAFT');
     assert.equal(row.last_message_number, '0');
-    await rejected(() => newCase({ creation_request_id: row.creation_request_id }), '23505', 'case_creation_request_uq');
-    const additional = await newCase();
+    await rejected(() => newFilingRequest({ creation_request_id: row.creation_request_id }), '23505', 'filing_request_creation_request_uq');
+    const additional = await newFilingRequest();
     assert.notEqual(row.id, additional.id);
-    await newCase({ created_by_user_id: otherClient, creation_request_id: row.creation_request_id });
+    await newFilingRequest({ created_by_user_id: otherClient, creation_request_id: row.creation_request_id });
   });
 
-  await t.test('case year, service, workflow, revision and counter checks run in PostgreSQL', async () => {
+  await t.test('filing request year, service, workflow, revision and counter checks run in PostgreSQL', async () => {
     for (const [fields, constraint] of [
-      [{ tax_year: 1899 }, 'case_tax_year_ck'],
-      [{ tax_year: 10000 }, 'case_tax_year_ck'],
-      [{ service_code: 'business_return' }, 'case_service_ck'],
-      [{ workflow_state: 'FILED' }, 'case_state_ck'],
-      [{ revision: 0 }, 'case_revision_ck'],
-      [{ last_message_number: -1 }, 'case_message_number_ck'],
-    ]) await rejected(() => newCase(fields), '23514', constraint);
-    await rejected(() => newCase({ created_by_user_id: 'missing-user' }), '23503');
-    await rejected(() => newCase({ creation_request_id: null }), '23502');
+      [{ tax_year: 1899 }, 'filing_request_tax_year_ck'],
+      [{ tax_year: 10000 }, 'filing_request_tax_year_ck'],
+      [{ service_code: 'business_return' }, 'filing_request_service_ck'],
+      [{ workflow_state: 'FILED' }, 'filing_request_state_ck'],
+      [{ revision: 0 }, 'filing_request_revision_ck'],
+      [{ last_message_number: -1 }, 'filing_request_message_number_ck'],
+    ]) await rejected(() => newFilingRequest(fields), '23514', constraint);
+    await rejected(() => newFilingRequest({ created_by_user_id: 'missing-user' }), '23503');
+    await rejected(() => newFilingRequest({ creation_request_id: null }), '23502');
     // Every proposed workflow state is accepted by the actual SQL CHECK.
     for (const state of [
       'DRAFT', 'COLLECTING_DOCUMENTS', 'READY_FOR_STAFF', 'STAFF_REVIEW',
       'CLIENT_ACTION_REQUIRED', 'READY_FOR_MANUAL_PREP', 'PREP_IN_PROGRESS',
       'QA_REVIEW', 'AWAITING_SIGNATURE', 'READY_FOR_ERO_RELEASE',
       'FILING_MONITORING', 'COMPLETED', 'CANCELLED', 'OUT_OF_SCOPE',
-    ]) await newCase({ workflow_state: state });
+    ]) await newFilingRequest({ workflow_state: state });
   });
 
-  await t.test('client membership is unique per case and user, with valid references', async () => {
-    const row = await newCase();
+  await t.test('client membership is unique per filing request and user, with valid references', async () => {
+    const row = await newFilingRequest();
     await membership(row.id);
-    await rejected(() => membership(row.id), '23505', 'case_client_pk');
+    await rejected(() => membership(row.id), '23505', 'filing_request_client_pk');
     await membership(row.id, { user_id: otherClient });
     await rejected(() => membership(randomUUID()), '23503');
     await rejected(() => membership(row.id, { user_id: 'missing-user' }), '23503');
-    await rejected(() => membership(row.id, { user_id: agent, revision: 0 }), '23514', 'case_client_revision_ck');
+    await rejected(() => membership(row.id, { user_id: agent, revision: 0 }), '23514', 'filing_request_client_revision_ck');
   });
 
   await t.test('client revocation requires actor, time and a bounded reason together', async () => {
@@ -157,20 +157,20 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
       { revoked_at: '2027-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: ' \t\n' },
       { revoked_at: '2027-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1025) },
     ]) {
-      const row = await newCase();
-      await rejected(() => membership(row.id, { granted_at: '2026-06-01T00:00:00Z', ...fields }), '23514', 'case_client_revocation_ck');
+      const row = await newFilingRequest();
+      await rejected(() => membership(row.id, { granted_at: '2026-06-01T00:00:00Z', ...fields }), '23514', 'filing_request_client_revocation_ck');
     }
-    const row = await newCase();
+    const row = await newFilingRequest();
     await membership(row.id, {
       granted_at: '2026-06-01T00:00:00Z', revoked_at: '2026-06-02T00:00:00Z',
       revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1024), revision: 2,
     });
-    const result = await pool.query('SELECT * FROM case_client_access WHERE case_id = $1 AND revoked_at IS NULL', [row.id]);
+    const result = await pool.query('SELECT * FROM filing_request_client_access WHERE filing_request_id = $1 AND revoked_at IS NULL', [row.id]);
     assert.equal(result.rowCount, 0);
   });
 
   await t.test('support assignment requires a staff record and bounded grant metadata', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     await rejected(() => grant(row.id, { staff_user_id: client }), '23503');
     for (const [fields, constraint] of [
       [{ kind: 'observer' }, 'support_kind_ck'],
@@ -181,16 +181,16 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     await grant(row.id, { grant_reason: 'x'.repeat(1024) });
   });
 
-  await t.test('one unrevoked assignee row per user and one unrevoked primary per case', async () => {
-    const row = await newCase();
+  await t.test('one unrevoked assignee row per user and one unrevoked primary per filing request', async () => {
+    const row = await newFilingRequest();
     await grant(row.id);
     await rejected(() => grant(row.id, { kind: 'escalation' }), '23505', 'support_unrevoked_user_uq');
     await rejected(() => grant(row.id, { staff_user_id: secondAgent }), '23505', 'support_unrevoked_primary_uq');
     await grant(row.id, { staff_user_id: secondAgent, kind: 'escalation' });
   });
 
-  await t.test('simultaneous primary inserts cannot both claim the case', async () => {
-    const row = await newCase();
+  await t.test('simultaneous primary inserts cannot both claim the filing request', async () => {
+    const row = await newFilingRequest();
     const outcomes = await Promise.allSettled([
       grant(row.id), grant(row.id, { staff_user_id: secondAgent }),
     ]);
@@ -201,7 +201,7 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
   });
 
   await t.test('support revocation preserves history and frees the assignment slot', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     const original = await grant(row.id);
     for (const fields of [
       { revoked_at: new Date() },
@@ -212,20 +212,20 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
       { revoked_at: new Date(), revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1025) },
     ]) {
       const entries = Object.entries(fields);
-      await rejected(() => pool.query(`UPDATE case_support_grant SET ${entries.map(([key], i) => `${identifier(key)} = $${i + 1}`).join(', ')} WHERE id = $${entries.length + 1}`,
+      await rejected(() => pool.query(`UPDATE filing_request_support_grant SET ${entries.map(([key], i) => `${identifier(key)} = $${i + 1}`).join(', ')} WHERE id = $${entries.length + 1}`,
         [...entries.map(([, value]) => value), original.id]), '23514', 'support_revocation_ck');
     }
-    await pool.query(`UPDATE case_support_grant SET revoked_at = clock_timestamp(),
+    await pool.query(`UPDATE filing_request_support_grant SET revoked_at = clock_timestamp(),
       revoked_by_user_id = $1, revocation_reason = 'Reassigned' WHERE id = $2`, [founder, original.id]);
     const replacement = await grant(row.id);
     assert.notEqual(replacement.id, original.id);
-    const history = await pool.query('SELECT * FROM case_support_grant WHERE case_id = $1', [row.id]);
+    const history = await pool.query('SELECT * FROM filing_request_support_grant WHERE filing_request_id = $1', [row.id]);
     assert.equal(history.rowCount, 2);
     assert.equal(history.rows.filter((item) => item.revoked_at === null).length, 1);
   });
 
   await t.test('suspension and reactivation do not revive an older eligibility generation', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     const original = await grant(row.id, { staff_user_id: versionedAgent });
     assert.equal((await effectiveGrant(row.id, versionedAgent)).length, 1);
     await pool.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [versionedAgent]);
@@ -234,19 +234,19 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     assert.equal((await effectiveGrant(row.id, versionedAgent)).length, 0);
     // A stale grant still occupies the unrevoked primary slot until explicitly revoked.
     await rejected(() => grant(row.id, { staff_user_id: secondAgent }), '23505', 'support_unrevoked_primary_uq');
-    await pool.query(`UPDATE case_support_grant SET revoked_at = clock_timestamp(),
+    await pool.query(`UPDATE filing_request_support_grant SET revoked_at = clock_timestamp(),
       revoked_by_user_id = $1, revocation_reason = 'Fresh approval required' WHERE id = $2`, [founder, original.id]);
     const current = await grant(row.id, { staff_user_id: versionedAgent, staff_revision: 3 });
     assert.deepEqual(await effectiveGrant(row.id, versionedAgent), [{ id: current.id }]);
   });
 
   await t.test('message ordering and client retry keys have independent uniqueness', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     const original = await message(row.id);
-    await rejected(() => message(row.id), '23505', 'message_case_number_uq');
+    await rejected(() => message(row.id), '23505', 'message_filing_request_number_uq');
     await rejected(() => message(row.id, { message_number: 2, client_request_id: original.client_request_id }), '23505', 'message_request_uq');
     await message(row.id, { message_number: 2, author_user_id: client, client_request_id: original.client_request_id });
-    await message((await newCase()).id, { client_request_id: original.client_request_id });
+    await message((await newFilingRequest()).id, { client_request_id: original.client_request_id });
     await rejected(() => message(row.id, { message_number: 0 }), '23514', 'message_number_ck');
     await rejected(() => message(randomUUID()), '23503');
     await rejected(() => message(row.id, { message_number: 3, author_user_id: 'missing-user' }), '23503');
@@ -256,7 +256,7 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     for (const body of ['', ' \t\n', 'x'.repeat(32769), 'é'.repeat(16385)]) {
       await rejected(() => messageForBody(body), '23514', 'message_body_ck');
     }
-    async function messageForBody(body) { return message((await newCase()).id, { body }); }
+    async function messageForBody(body) { return message((await newFilingRequest()).id, { body }); }
     const ascii = await messageForBody('x'.repeat(32768));
     const unicode = await messageForBody('é'.repeat(16384));
     assert.equal(Buffer.byteLength(ascii.body), 32768);
@@ -265,7 +265,7 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
 
   await t.test('bigint counters remain exact beyond JavaScript safe integers', async () => {
     const sequence = '9007199254740993';
-    const row = await newCase({ last_message_number: sequence });
+    const row = await newFilingRequest({ last_message_number: sequence });
     const reply = await message(row.id, { message_number: sequence });
     assert.equal(row.last_message_number, sequence);
     assert.equal(reply.message_number, sequence);
@@ -310,19 +310,19 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
     // This checks retention, not session revocation authorization or race handling.
   });
 
-  await t.test('case foreign keys restrict deletion and inbox indexes remain partial', async () => {
+  await t.test('filing request foreign keys restrict deletion and inbox indexes remain partial', async () => {
     const constraints = await pool.query(`SELECT c.confdeltype FROM pg_constraint c
       JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
-      WHERE n.nspname = 'public' AND c.contype = 'f' AND r.relname = ANY($1::text[])`, [caseTables]);
+      WHERE n.nspname = 'public' AND c.contype = 'f' AND r.relname = ANY($1::text[])`, [filingRequestTables]);
     assert.ok(constraints.rowCount > 0);
     assert.ok(constraints.rows.every((row) => row.confdeltype === 'r'));
     await rejected(() => pool.query('DELETE FROM "user" WHERE id = $1', [client]), '23503');
-    const row = await newCase();
+    const row = await newFilingRequest();
     await message(row.id);
-    await rejected(() => pool.query('DELETE FROM filing_case WHERE id = $1', [row.id]), '23503');
+    await rejected(() => pool.query('DELETE FROM filing_request WHERE id = $1', [row.id]), '23503');
     const indexes = await pool.query(`SELECT indexname, indexdef FROM pg_indexes
       WHERE schemaname = 'public' AND indexname = ANY($1::text[])`, [[
-      'case_client_inbox_ix', 'support_staff_inbox_ix',
+      'filing_request_client_inbox_ix', 'support_staff_inbox_ix',
       'support_unrevoked_user_uq', 'support_unrevoked_primary_uq',
     ]]);
     assert.equal(indexes.rowCount, 4);
@@ -330,12 +330,12 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
   });
 
   await t.test('a failed audit rolls back both the reply and its allocated number', async () => {
-    const row = await newCase();
+    const row = await newFilingRequest();
     const connection = await pool.connect();
     try {
       await connection.query('BEGIN');
-      const counter = await connection.query('UPDATE filing_case SET last_message_number = last_message_number + 1 WHERE id = $1 RETURNING last_message_number', [row.id]);
-      await connection.query(`INSERT INTO case_message (case_id, message_number, author_user_id, client_request_id, body)
+      const counter = await connection.query('UPDATE filing_request SET last_message_number = last_message_number + 1 WHERE id = $1 RETURNING last_message_number', [row.id]);
+      await connection.query(`INSERT INTO filing_request_message (filing_request_id, message_number, author_user_id, client_request_id, body)
         VALUES ($1, $2, $3, $4, 'Synthetic rollback reply')`, [row.id, counter.rows[0].last_message_number, agent, randomUUID()]);
       await rejected(() => connection.query(`INSERT INTO audit_event (actor_kind, action, request_id)
         VALUES ('user', 'message.created', $1)`, [randomUUID()]), '23514', 'audit_actor_ck');
@@ -343,32 +343,32 @@ test('browser-case schema in a disposable PostgreSQL cluster', { timeout: 120000
       await connection.query('ROLLBACK');
       connection.release();
     }
-    const counter = await pool.query('SELECT last_message_number FROM filing_case WHERE id = $1', [row.id]);
+    const counter = await pool.query('SELECT last_message_number FROM filing_request WHERE id = $1', [row.id]);
     assert.equal(counter.rows[0].last_message_number, '0');
-    assert.equal((await pool.query('SELECT id FROM case_message WHERE case_id = $1', [row.id])).rowCount, 0);
+    assert.equal((await pool.query('SELECT id FROM filing_request_message WHERE filing_request_id = $1', [row.id])).rowCount, 0);
   });
 
   await t.test('a fixture-only runtime role can append messages/audits but cannot rewrite them', async () => {
-    const row = await newCase();
-    await pool.query('CREATE ROLE case_append_fixture NOLOGIN');
-    await pool.query('GRANT USAGE ON SCHEMA public TO case_append_fixture');
-    await pool.query('GRANT SELECT, INSERT ON case_message, audit_event TO case_append_fixture');
+    const row = await newFilingRequest();
+    await pool.query('CREATE ROLE filing_request_append_fixture NOLOGIN');
+    await pool.query('GRANT USAGE ON SCHEMA public TO filing_request_append_fixture');
+    await pool.query('GRANT SELECT, INSERT ON filing_request_message, audit_event TO filing_request_append_fixture');
     const connection = await pool.connect();
     async function asRuntime(operation) {
       await connection.query('BEGIN');
       try {
-        await connection.query('SET LOCAL ROLE case_append_fixture');
+        await connection.query('SET LOCAL ROLE filing_request_append_fixture');
         await operation();
       } finally { await connection.query('ROLLBACK'); }
     }
     try {
-      await asRuntime(() => connection.query(`INSERT INTO case_message
-        (case_id, message_number, author_user_id, client_request_id, body)
+      await asRuntime(() => connection.query(`INSERT INTO filing_request_message
+        (filing_request_id, message_number, author_user_id, client_request_id, body)
         VALUES ($1, 1, $2, $3, 'Synthetic role test')`, [row.id, agent, randomUUID()]));
       await asRuntime(() => connection.query(`INSERT INTO audit_event
         (actor_kind, actor_user_id, actor_session_id, action, request_id)
         VALUES ('user', $1, 'fixture-session', 'message.created', $2)`, [agent, randomUUID()]));
-      for (const table of ['case_message', 'audit_event']) {
+      for (const table of ['filing_request_message', 'audit_event']) {
         for (const statement of [
           `UPDATE ${identifier(table)} SET id = id WHERE false`,
           `DELETE FROM ${identifier(table)} WHERE false`,
