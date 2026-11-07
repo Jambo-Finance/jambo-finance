@@ -58,6 +58,11 @@ Runtime cleanup restores instrumentation/network functions before PostgreSQL cle
 Races verify pg_blocking_pids before releasing known lock holders. Polling observes
 the database; it never chooses the winner.
 
+The fixture keeps its Auth instance and control-session preparation private.
+`native(method, person)` targets that seeded person's session; an independent
+same-user control session is prepared during seeding, before race locks are held.
+Only helpers used by the maintained suites are returned by the runtime.
+
 The current logout constructor is
 `confirmLogout(authenticationDatabase, runAuthenticationTransaction)`. The fixture
 passes the same transaction-bound facade/runner used by reference creation. This

@@ -235,7 +235,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       return person;
     }
 
-    async function native(method, person, targetPerson = person) {
+    async function native(method, person) {
       const methods = {
         'sign-out': 'signOut',
         'revoke-session': 'revokeSession',
@@ -243,14 +243,13 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
         'revoke-other-sessions': 'revokeOtherSessions',
       };
       assert.ok(Object.hasOwn(methods, method), 'Unknown native fixture handler');
-      assert.ok(people.has(person), 'Native operation requires a fixture-seeded person');
-      const caller = method === 'sign-out' ? person : people.get(person).control;
+      const saved = people.get(person);
+      assert.ok(saved, 'Native operation requires a fixture-seeded person');
+      const caller = method === 'sign-out' ? person : saved.control;
       assert.ok(caller, 'Prepare the native control session before starting a race');
-      const target = people.get(targetPerson);
-      assert.ok(target, 'Native operation target must be fixture-seeded');
       const response = await auth.api[methods[method]]({
         headers: caller.headers,
-        ...(method === 'revoke-session' ? { body: { token: target.token } } : {}),
+        ...(method === 'revoke-session' ? { body: { token: saved.token } } : {}),
         asResponse: true,
       });
       return { status: response.status, data: await response.json(), headers: response.headers };
@@ -262,8 +261,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
         .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
       return { done, pids: observation.pids, queries: observation.queries };
     }
-    return { ...creation, ...support, ...conversations, ...currentSession, auth, database,
-      seed, signIn, prepareNative, native, observe, close };
+    return { ...creation, ...support, ...conversations, ...currentSession, database,
+      seed, signIn, native, observe, close };
   } catch (error) {
     close();
     throw error;
