@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { readFile, realpath } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+
+const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
+const appRequire = createRequire(path.join(appDirectory, 'package.json'));
+const typescript = appRequire('typescript');
+const { drizzle } = appRequire('drizzle-orm/node-postgres');
+const { drizzleAdapter } = appRequire('better-auth/adapters/drizzle');
+const { betterAuth } = appRequire('better-auth/minimal');
+const { Headers } = globalThis;
+const origin = 'https://case-fixture.example.test';
+const password = 'Synthetic-Case-Fixture-Password-92!';
+
+// These are trusted repository sources, not user uploads. The two infrastructure
+// imports below are replaced only in this test loader; no source file is changed.
+const sourceNames = [
+  'database/authentication', 'database/staff', 'database/cases',
+  'database/conversations', 'database/audit',
+  'server-adapters/authentication/options',
+  'server-adapters/authentication/current-session',
+  'server-adapters/authentication/logout',
+  'server-adapters/cases/context', 'server-adapters/cases/support',
+  'server-adapters/cases/conversations',
+];
+
+export async function createRuntime(pool) {
+  // Reject an application pool before constructing Auth or creating any records.
+  assert.match(pool.options.host, /^\/tmp\/case-schema-[A-Za-z0-9]+$/);
+  assert.equal(pool.options.user, 'case_schema_fixture');
+  assert.equal(pool.options.database, 'postgres');
+  const { rows: [identity] } = await pool.query(`SELECT current_user AS role,
+    current_database() AS database, inet_server_addr() AS address,
+    current_setting('data_directory') AS data`);
+  assert.equal(identity.role, 'case_schema_fixture');
+  assert.equal(identity.database, 'postgres');
+  assert.equal(identity.address, null);
+  assert.equal(await realpath(identity.data), await realpath(path.join(pool.options.host, 'data')));
+
+  const database = drizzle({ client: pool });
+  const requests = new AsyncLocalStorage();
+  const originals = new Map();
+  function instrument(client) {
+    if (originals.has(client)) return;
+    const realQuery = client.query;
+    originals.set(client, realQuery);
+    client.query = function (query, ...args) {
+      const observation = requests.getStore();
+      if (!observation) return realQuery.call(client, query, ...args);
+      const details = {
+        sql: typeof query === 'string' ? query : query?.text ?? '',
+        processId: client.processID,
+      };
+      observation.pids.add(details.processId);
+      observation.queries.push(details); // Never retain bound values or tokens.
+      const callback = args.at(-1);
+      const run = () => requests.exit(() => {
+        if (typeof callback !== 'function') return realQuery.call(client, query, ...args);
+        return new Promise((resolve, reject) => {
+          realQuery.call(client, query, ...args.slice(0, -1), (error, result) =>
+            error ? reject(error) : resolve(result));
+        });
+      });
+      // Hook queries used to inspect a lock wait must not recursively observe
+      // themselves. Application continuations keep their own request context.
+      const result = requests.exit(() => Promise.resolve().then(() =>
+        observation.query ? observation.query(details, run) : run()));
+      if (typeof callback === 'function') {
+        result.then((value) => callback(null, value), callback);
+        return;
+      }
+      return result;
+    };
+  }
+  pool.on('connect', instrument);
+  const first = await pool.connect();
+  instrument(first);
+  first.release();
+
+  const savedNetwork = {
+    fetch: globalThis.fetch,
+    httpRequest: http.request, httpGet: http.get,
+    httpsRequest: https.request, httpsGet: https.get,
+  };
+  function forbiddenNetwork() { throw new Error('External HTTP/network is forbidden in the case fixture'); }
+  globalThis.fetch = forbiddenNetwork;
+  http.request = forbiddenNetwork;
+  http.get = forbiddenNetwork;
+  https.request = forbiddenNetwork;
+  https.get = forbiddenNetwork;
+  let closed = false;
+  function close() {
+    if (closed) return;
+    pool.off('connect', instrument);
+    for (const [client, realQuery] of originals) client.query = realQuery;
+    originals.clear();
+    globalThis.fetch = savedNetwork.fetch;
+    http.request = savedNetwork.httpRequest;
+    http.get = savedNetwork.httpGet;
+    https.request = savedNetwork.httpsRequest;
+    https.get = savedNetwork.httpsGet;
+    closed = true;
+  }
+
+  try {
+    const compiled = new Map();
+    for (const name of sourceNames) {
+      const filename = path.join(appDirectory, 'src', `${name}.ts`);
+      compiled.set(filename, typescript.transpileModule(await readFile(filename, 'utf8'), {
+        compilerOptions: {
+          module: typescript.ModuleKind.CommonJS,
+          target: typescript.ScriptTarget.ES2022,
+          esModuleInterop: true,
+        },
+        fileName: filename,
+      }).outputText);
+    }
+    const loaded = new Map();
+    const databasePath = path.join(appDirectory, 'src/server-adapters/database.ts');
+    const serverPath = path.join(appDirectory, 'src/server-adapters/authentication/server.ts');
+    let auth;
+    function load(filename) {
+      if (filename === databasePath) return { getDatabase: () => database };
+      if (filename === serverPath) return { getAuthentication: () => auth };
+      if (loaded.has(filename)) return loaded.get(filename).exports;
+      assert.ok(compiled.has(filename), `Unexpected fixture source import: ${filename}`);
+      const entry = { exports: {} };
+      loaded.set(filename, entry);
+      function requireSource(specifier) {
+        if (specifier === 'server-only') return {};
+        if (!specifier.startsWith('.')) return appRequire(specifier);
+        return load(path.resolve(path.dirname(filename), `${specifier}.ts`));
+      }
+      const execute = new Function('require', 'module', 'exports', compiled.get(filename));
+      execute(requireSource, entry, entry.exports);
+      return entry.exports;
+    }
+    const loadNamed = (name) => load(path.join(appDirectory, 'src', `${name}.ts`));
+    const schema = loadNamed('database/authentication');
+    const { authenticationOptions } = loadNamed('server-adapters/authentication/options');
+    const { confirmLogout } = loadNamed('server-adapters/authentication/logout');
+    auth = betterAuth({
+      ...authenticationOptions,
+      baseURL: origin,
+      secret: 'synthetic-case-fixture-secret-for-isolated-tests-64-characters-12345',
+      database: drizzleAdapter(database, { provider: 'pg', schema, transaction: true }),
+      rateLimit: { ...authenticationOptions.rateLimit, enabled: false },
+      logger: { disabled: true },
+      plugins: [...authenticationOptions.plugins, confirmLogout(database)],
+      emailVerification: {
+        ...authenticationOptions.emailVerification,
+        sendVerificationEmail: async () => { throw new Error('Fixture email is forbidden'); },
+      },
+    });
+    const context = await auth.$context;
+    const currentSession = loadNamed('server-adapters/authentication/current-session');
+    const support = loadNamed('server-adapters/cases/support');
+    const conversations = loadNamed('server-adapters/cases/conversations');
+    let passwordHash;
+    const people = new WeakMap();
+
+    async function signedInPerson(id, email) {
+      const response = await auth.api.signInEmail({
+        headers: new Headers({ origin, 'user-agent': 'in-process-case-fixture' }),
+        body: { email, password }, asResponse: true,
+      });
+      assert.equal(response.status, 200, 'Native fixture sign-in must succeed');
+      const cookies = response.headers.getSetCookie().map((cookie) => cookie.split(';', 1)[0]);
+      assert.ok(cookies.length > 0, 'Native sign-in must provide a signed session cookie');
+      const body = await response.json();
+      const { rows: [session] } = await pool.query('SELECT id, token FROM session WHERE user_id = $1 AND token = $2', [id, body.token]);
+      assert.ok(session, 'Native sign-in must persist the fixture session');
+      const person = {
+        userId: id,
+        headers: new Headers({ origin, cookie: cookies.join('; '), 'user-agent': 'in-process-case-fixture' }),
+        sessionId: session.id,
+        token: session.token, // Synthetic fixture metadata only; never an app DTO.
+      };
+      people.set(person, { email, token: session.token });
+      return person;
+    }
+
+    async function signIn(person) {
+      const saved = people.get(person);
+      assert.ok(saved, 'Only a fixture-seeded person can create another session');
+      return signedInPerson(person.userId, saved.email);
+    }
+
+    async function prepareNative(person) {
+      const saved = people.get(person);
+      assert.ok(saved, 'Native control session requires a fixture-seeded person');
+      saved.control ??= await signIn(person);
+      return saved.control;
+    }
+
+    async function seed({ id = randomUUID(), emailVerified = true } = {}) {
+      passwordHash ??= await context.password.hash(password);
+      const email = `case-${randomUUID()}@example.invalid`;
+      await database.insert(schema.user).values({
+        id, name: 'Synthetic Case Fixture', email, emailVerified: true,
+      });
+      await context.internalAdapter.createAccount({
+        userId: id, accountId: id, providerId: 'credential', password: passwordHash,
+      });
+      const person = await signedInPerson(id, email);
+      // Create the independent same-user control session before any race gate.
+      // Native revocation must not try to sign in beneath a held case lock.
+      await prepareNative(person);
+      if (!emailVerified) await pool.query('UPDATE "user" SET email_verified = false WHERE id = $1', [id]);
+      return person;
+    }
+
+    async function native(method, person, targetPerson = person) {
+      const methods = {
+        'sign-out': 'signOut',
+        'revoke-session': 'revokeSession',
+        'revoke-sessions': 'revokeSessions',
+        'revoke-other-sessions': 'revokeOtherSessions',
+      };
+      assert.ok(Object.hasOwn(methods, method), 'Unknown native fixture handler');
+      assert.ok(people.has(person), 'Native operation requires a fixture-seeded person');
+      const caller = method === 'sign-out' ? person : people.get(person).control;
+      assert.ok(caller, 'Prepare the native control session before starting a race');
+      const target = people.get(targetPerson);
+      assert.ok(target, 'Native operation target must be fixture-seeded');
+      const response = await auth.api[methods[method]]({
+        headers: caller.headers,
+        ...(method === 'revoke-session' ? { body: { token: target.token } } : {}),
+        asResponse: true,
+      });
+      return { status: response.status, data: await response.json(), headers: response.headers };
+    }
+
+    function observe(work, query) {
+      const observation = { pids: new Set(), queries: [], query };
+      const done = requests.run(observation, () => Promise.resolve().then(work))
+        .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
+      return { done, pids: observation.pids, queries: observation.queries };
+    }
+    return { ...support, ...conversations, ...currentSession, auth, database,
+      seed, signIn, prepareNative, native, observe, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
