@@ -3,5 +3,35 @@
   "Slideshow": {
     "pause": "Sitisha picha zinazobadilika",
     "play": "Endelea kubadilisha picha"
+  },
+  "Onboarding": {
+    "previewTitle": "Mtiririko wa majaribio",
+    "previewDescription": "Taarifa za majaribio tu. Hakuna akaunti inayofunguliwa, barua pepe inayotumwa au passkey inayoongezwa kwenye kifaa chako.",
+    "contentLabel": "Kuandaa akaunti",
+    "step": "Hatua ya {current} kati ya {total}",
+    "restart": "Anza majaribio upya",
+    "reviewControls": "Vidhibiti vya majaribio",
+    "reviewStep": "Fungua hatua ya majaribio",
+    "reviewScenario": "Jibu la majaribio",
+    "normal": "Ombi limefanikiwa",
+    "request-error": "Ombi limeshindwa",
+    "email-unconfirmed": "Barua pepe bado haijathibitishwa",
+    "email-expired": "Muda wa kiungo cha barua pepe umeisha",
+    "email-consumed": "Kiungo cha barua pepe kimetumika",
+    "code-expired": "Muda wa msimbo wa programu ya uthibitishaji umeisha",
+    "batch-changed": "Seti ya misimbo ya kurejesha imebadilika",
+    "passkey-cancelled": "Ombi la passkey limeghairiwa",
+    "passkey-unavailable": "Passkey haipatikani",
+    "passkey-duplicate": "Passkey imesajiliwa tayari",
+    "resetNotice": "Anza majaribio tena, au tumia vidhibiti kufungua hatua ya mfano.",
+    "start": "Anza kuandaa akaunti",
+    "cancel": "Ghairi",
+    "sampleQr": "Huu ni msimbo wa QR wa mfano tu. Hauwezi kuunganisha programu ya uthibitishaji.",
+    "testCodeHint": "Kwa majaribio haya, tumia msimbo huu wa mfano wa programu ya uthibitishaji: 123456.",
+    "previewComplete": "Majaribio yamekamilika. Ufikiaji wa akaunti halisi na huduma za kodi bado haujafunguliwa.",
+    "signInNext": "Kuingia kwenye akaunti hakujajumuishwa katika majaribio haya ya kufungua akaunti.",
+    "backHome": "Rudi ukurasa wa mwanzo",
+    "existing-account": "Jibu la akaunti iliyopo",
+    "email-invalid": "Kiungo batili cha barua pepe"
   }
 }

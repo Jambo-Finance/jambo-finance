@@ -5,10 +5,11 @@ import './layout.css';
 type AuthenticationLayoutProps = {
   header: ReactNode;
   children: ReactNode;
-  introductionHeading: string;
-  introductionDescription: string;
+  introductionHeading: ReactNode;
+  introductionDescription: ReactNode;
   skipToContentLabel: string;
   contentLabel: string;
+  footer?: ReactNode;
 };
 
 export function AuthenticationLayout({
@@ -18,6 +19,7 @@ export function AuthenticationLayout({
   introductionDescription,
   skipToContentLabel,
   contentLabel,
+  footer,
 }: AuthenticationLayoutProps) {
   return (
     <div className='authentication-layout'>
@@ -44,6 +46,8 @@ export function AuthenticationLayout({
           {children}
         </section>
       </main>
+
+      {footer}
 
       <AuthenticationBackground />
     </div>

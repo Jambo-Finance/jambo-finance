@@ -1,0 +1,32 @@
+{
+  "Metadata": {
+    "title": "Save your recovery codes | Jambo Finance",
+    "description": "Save your recovery codes before completing your Jambo Finance account setup.",
+    "imageAlt": "Jambo Finance: a recovery-code sheet in a paper sleeve with a violet ribbon."
+  },
+  "introduction": {
+    "heading": "A familiar welcome.\nA clear next step.",
+    "description": "Your documents, questions and next steps—with human care along the way."
+  },
+  "heading": "Save your recovery codes",
+  "description": "Each code is single use. Keep this set somewhere safe in case you lose access to your authenticator.",
+  "codesLabel": "Your recovery codes",
+  "storageHint": "Store the codes somewhere only you can access. Copying or downloading them does not confirm safe storage.",
+  "copy": "Copy codes",
+  "download": "Download codes",
+  "copied": "Recovery codes copied. Confirm that you saved this set safely.",
+  "copyError": "We couldn’t copy the codes. Select them and copy them manually.",
+  "downloaded": "We prepared the recovery-code file. Check that you saved this set safely.",
+  "downloadError": "We couldn’t prepare the download. Copy and save the codes instead.",
+  "acknowledge": "I saved these recovery codes somewhere safe",
+  "acknowledgementRequired": "Confirm that you saved the codes before continuing.",
+  "continue": "Continue",
+  "pending": "Confirming the saved recovery-code set…",
+  "batchChanged": "Your recovery-code set changed. Save the current set and confirm it again.",
+  "requestError": "We could not confirm that this set was saved. Please try again.",
+  "regenerate": "Create a new set",
+  "regenerateConfirm": "A successful replacement invalidates every code in your current set.",
+  "regenerating": "Preparing replacement recovery codes…",
+  "regenerated": "Your replacement set is ready. Save it and confirm again. The prior set is no longer valid.",
+  "regenerateError": "We could not confirm the replacement. Check the current recovery-code set before continuing."
+}

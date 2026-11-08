@@ -1,0 +1,126 @@
+/* Shared field anatomy; feature compositions can override these semantic tokens. */
+.form-field {
+  display: grid;
+  gap: .5rem;
+  min-inline-size: 0;
+}
+
+.form-field-label {
+  color: var(--form-field-ink, var(--foreground));
+  font-size: .9375rem;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.form-field-control {
+  display: flex;
+  align-items: stretch;
+  min-inline-size: 0;
+  border: 1px solid var(--form-field-border, var(--input));
+  border-radius: .625rem;
+  background: var(--form-field-surface, var(--background));
+}
+
+.form-field-input {
+  display: block;
+  flex: 1 1 0;
+  inline-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 3.25rem;
+  border: 0;
+  border-radius: inherit;
+  padding: .8125rem .875rem;
+  background: transparent;
+  color: var(--form-field-ink, var(--foreground));
+  font: inherit;
+  font-size: 1.0625rem;
+  line-height: 1.5;
+  outline-offset: 2px;
+}
+
+.form-field-input::placeholder {
+  color: var(--form-field-secondary, var(--muted-foreground));
+  opacity: .9;
+}
+
+.form-field-input:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.form-field-control[data-invalid="true"] {
+  border-color: var(--form-field-error, var(--destructive));
+}
+
+.form-field-input:disabled {
+  cursor: not-allowed;
+  color: var(--muted-foreground);
+}
+
+.form-field-control:has(.form-field-input:disabled) {
+  background: var(--jambo-finance-button-disabled-background, var(--muted));
+}
+
+.form-field-trailing {
+  display: flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  max-inline-size: 48%;
+  margin: .25rem .3125rem .25rem 0;
+}
+
+.form-field-trailing button {
+  min-inline-size: 2.75rem;
+  min-block-size: 2.75rem;
+  border: 0;
+  border-radius: .4375rem;
+  padding: .375rem .5rem;
+  background: transparent;
+  color: var(--primary);
+  font-family: inherit;
+  font-size: .875rem;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+
+.form-field-trailing button:disabled {
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: not-allowed;
+}
+
+.form-field-hint,
+.form-field-error {
+  margin: 0;
+  font-size: .875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.form-field-hint { color: var(--form-field-secondary, var(--muted-foreground)); }
+.form-field-error { color: var(--form-field-error, var(--destructive)); }
+
+.form-field-verification-code {
+  font-size: 1.25rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .2em;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .form-field-trailing button:enabled:hover { background: var(--muted); }
+}
+
+@media (forced-colors: active) {
+  .form-field-control { border-color: CanvasText; background: Canvas; }
+  .form-field-input,
+  .form-field-label,
+  .form-field-hint,
+  .form-field-error,
+  .form-field-trailing button { color: CanvasText; }
+  .form-field-control[data-invalid="true"] { border-color: Mark; }
+  .form-field-input:focus-visible { outline-color: Highlight; }
+}

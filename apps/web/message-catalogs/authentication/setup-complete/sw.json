@@ -1,0 +1,20 @@
+{
+  "Metadata": {
+    "title": "Maandalizi ya akaunti yamekamilika | Jambo Finance",
+    "description": "Maandalizi ya akaunti yako ya Jambo Finance yamekamilika.",
+    "imageAlt": "Jambo Finance: mwongozo uliofunguliwa na hatua tatu pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Maandalizi ya akaunti yamekamilika",
+  "description": "Barua pepe yako na programu yako ya uthibitishaji zimethibitishwa. Pia umethibitisha kuwa umehifadhi misimbo yako ya kurejesha.",
+  "emailVerified": "Barua pepe imethibitishwa",
+  "authenticatorConfirmed": "Programu ya uthibitishaji imethibitishwa",
+  "recoveryCodesSaved": "Misimbo ya kurejesha imehifadhiwa",
+  "passkeyAdded": "Passkey imeongezwa",
+  "passkeySkipped": "Passkey haijaongezwa",
+  "continue": "Endelea",
+  "readyNotice": "Hatua hizi za kuandaa akaunti zimekamilika. Endelea kukamilisha majaribio haya."
+}

@@ -1,0 +1,20 @@
+{
+  "Metadata": {
+    "title": "Account setup complete | Jambo Finance",
+    "description": "Your Jambo Finance account setup is complete.",
+    "imageAlt": "Jambo Finance: an open guide and three steps with a violet ribbon."
+  },
+  "introduction": {
+    "heading": "A familiar welcome.\nA clear next step.",
+    "description": "Your documents, questions and next steps—with human care along the way."
+  },
+  "heading": "Account setup complete",
+  "description": "Your email is verified and your authenticator is confirmed. You’ve also confirmed saving your recovery codes.",
+  "emailVerified": "Email verified",
+  "authenticatorConfirmed": "Authenticator confirmed",
+  "recoveryCodesSaved": "Recovery codes saved",
+  "passkeyAdded": "Passkey added",
+  "passkeySkipped": "Passkey not added",
+  "continue": "Continue",
+  "readyNotice": "These account setup steps are complete. Continue to finish this test flow."
+}

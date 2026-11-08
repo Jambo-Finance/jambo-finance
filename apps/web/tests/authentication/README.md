@@ -238,3 +238,23 @@ cause sanitization. Neither these nor PostgreSQL successes establish physical
 PIN/biometrics, discoverability, real sync, browser/proxy or deployment acceptance.
 The earlier native500 malformed-registration error contract and preferred
 discoverability are not changed by this correction.
+
+## Separate onboarding frontend-state checks
+
+```sh
+pnpm --filter @jambo-finance/web exec node --test tests/authentication/onboarding-state.test.mjs
+```
+
+These 20 checks compile the saved pure frontend progression module in memory and
+cover step ordering, optional passkey choice, exact opaque recovery-batch IDs,
+regeneration/reset behavior and registration validation. They load no private
+settings and perform no account, database or network operation. They are separate
+from `test:auth` and the owner-local native smoke.
+
+The six onboarding pages are development-only synthetic views. Their browser-memory
+test provider creates no account, sends no email and adds no device passkey. Passing
+frontend-state checks does not connect that provider to Better Auth, establish
+server authorization or prove browser/device behavior. Real verified-email session
+continuation, authenticator initialization/password reauthentication and
+server-authoritative resume/access remain integration work. Public Auth routes
+remain closed.

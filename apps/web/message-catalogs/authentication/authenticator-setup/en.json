@@ -1,0 +1,28 @@
+{
+  "Metadata": {
+    "title": "Set up your authenticator | Jambo Finance",
+    "description": "Add an authenticator app to protect your Jambo Finance account.",
+    "imageAlt": "Jambo Finance: a phone and account card with a violet ribbon."
+  },
+  "introduction": {
+    "heading": "A familiar welcome.\nA clear next step.",
+    "description": "Your documents, questions and next steps—with human care along the way."
+  },
+  "heading": "Set up your authenticator",
+  "description": "Add Jambo Finance to your authenticator app, then confirm with the current six-digit code.",
+  "scanInstruction": "Scan this QR code with your authenticator app, or enter the setup key manually.",
+  "qrLabel": "Authenticator setup QR code",
+  "showManual": "Enter setup key instead",
+  "showQr": "Show QR code",
+  "setupKeyLabel": "Setup key",
+  "copyKey": "Copy key",
+  "keyCopied": "Setup key copied.",
+  "copyError": "We couldn’t copy the setup key. Select it and use your device’s copy command.",
+  "codeLabel": "Authenticator code",
+  "codeHint": "Enter the current six-digit code from your authenticator app.",
+  "codeInvalid": "That code was not accepted. Check the current code and try again.",
+  "codeExpired": "That code expired. Enter the current code from your app.",
+  "verify": "Confirm authenticator",
+  "verifying": "Checking the first code…",
+  "requestError": "We could not confirm your authenticator. Please try again."
+}

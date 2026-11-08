@@ -1,0 +1,25 @@
+{
+  "Metadata": {
+    "title": "Ongeza passkey | Jambo Finance",
+    "description": "Ukipenda, ongeza passkey inayothibitishwa na kifaa kwenye akaunti yako ya Jambo Finance.",
+    "imageAlt": "Jambo Finance: ufunguo juu ya skrini ya kifaa pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Ungependa kuongeza passkey?",
+  "description": "Si lazima: unaweza kutumia PIN au biometriki ya kifaa chako unapoingia tena. Unaweza kuendelea bila passkey.",
+  "deviceHint": "Kifaa chako hudhibiti dirisha la passkey. Passkey iliyothibitishwa hukuingiza moja kwa moja; programu yako ya uthibitishaji inaendelea kupatikana.",
+  "nameLabel": "Jina la passkey",
+  "nameHint": "Chagua jina litakalokusaidia kuitambua passkey hii.",
+  "add": "Ongeza passkey",
+  "adding": "Tunasubiri kifaa chako…",
+  "added": "Kifaa chako kimethibitisha passkey.",
+  "cancelled": "Ombi la kuongeza passkey limeghairiwa. Unaweza kuendelea bila hiyo.",
+  "unavailable": "Passkey haipatikani hapa. Unaweza kuendelea bila hiyo.",
+  "requestError": "Passkey haikuongezwa. Jaribu tena au endelea bila hiyo.",
+  "alreadyRegistered": "Passkey hii tayari imesajiliwa. Chagua nyingine au endelea.",
+  "skip": "Si sasa",
+  "continue": "Endelea"
+}

@@ -1,0 +1,28 @@
+{
+  "Metadata": {
+    "title": "Unganisha programu ya uthibitishaji | Jambo Finance",
+    "description": "Ongeza programu ya uthibitishaji ili kulinda akaunti yako ya Jambo Finance.",
+    "imageAlt": "Jambo Finance: simu na kadi ya akaunti pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Unganisha programu ya uthibitishaji",
+  "description": "Ongeza Jambo Finance kwenye programu yako ya uthibitishaji, kisha thibitisha kwa msimbo wa sasa wa tarakimu sita.",
+  "scanInstruction": "Changanua msimbo huu wa QR kwa programu yako ya uthibitishaji, au weka ufunguo mwenyewe.",
+  "qrLabel": "Msimbo wa QR wa kuunganisha programu ya uthibitishaji",
+  "showManual": "Weka ufunguo mwenyewe",
+  "showQr": "Onyesha msimbo wa QR",
+  "setupKeyLabel": "Ufunguo wa kuunganisha akaunti",
+  "copyKey": "Nakili ufunguo",
+  "keyCopied": "Ufunguo umenakiliwa.",
+  "copyError": "Hatukuweza kunakili ufunguo. Uchague na utumie amri ya kunakili kwenye kifaa chako.",
+  "codeLabel": "Msimbo wa programu ya uthibitishaji",
+  "codeHint": "Weka msimbo wa sasa wa tarakimu sita kutoka kwenye programu yako ya uthibitishaji.",
+  "codeInvalid": "Msimbo haukukubaliwa. Angalia msimbo wa sasa na ujaribu tena.",
+  "codeExpired": "Muda wa kutumia msimbo huu umeisha. Weka msimbo wa sasa kutoka kwenye programu yako.",
+  "verify": "Thibitisha programu",
+  "verifying": "Tunathibitisha msimbo wa kwanza…",
+  "requestError": "Hatukuweza kuthibitisha programu yako. Tafadhali jaribu tena."
+}

@@ -1,0 +1,17 @@
+Jambo Finance authentication social-preview artwork
+
+These six static images are exports of the owner-selected warm-ivory Guiding
+thread artwork. They retain the original Jambo Finance logo, typography,
+illustrations and ribbon compositions. They contain no actual account records,
+verification tokens, passkeys or recovery codes.
+
+Outfit appears as rendered typography. Its existing font notice is retained in
+outfit-OFL.txt in this directory.
+
+The small plus, link and copy glyphs use Lucide artwork. The existing Lucide ISC
+and applicable Feather MIT notices are retained in
+jambo-finance-landing-lucide-license.txt in this directory.
+
+Editable source, lossless masters, export provenance and checks are retained in
+the project's local design records. Only the selected static delivery images
+are application assets; no interactive artwork runtime is shipped with them.

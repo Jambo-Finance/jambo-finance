@@ -3,5 +3,35 @@
   "Slideshow": {
     "pause": "Pause landscape slideshow",
     "play": "Play landscape slideshow"
+  },
+  "Onboarding": {
+    "previewTitle": "Development test flow",
+    "previewDescription": "Test data only. No account is created, no email is sent and no passkey is added to your device.",
+    "contentLabel": "Account setup",
+    "step": "Step {current} of {total}",
+    "restart": "Restart test flow",
+    "reviewControls": "Test controls",
+    "reviewStep": "Open a test step",
+    "reviewScenario": "Test response",
+    "normal": "Successful response",
+    "request-error": "Request failure",
+    "email-unconfirmed": "Email not verified yet",
+    "email-expired": "Expired email link",
+    "email-consumed": "Previously used email link",
+    "code-expired": "Expired authenticator code",
+    "batch-changed": "Recovery-code batch changed",
+    "passkey-cancelled": "Passkey prompt cancelled",
+    "passkey-unavailable": "Passkeys unavailable",
+    "passkey-duplicate": "Passkey already registered",
+    "resetNotice": "Start this test flow again, or use the test controls to open a sample step.",
+    "start": "Start account setup",
+    "cancel": "Cancel",
+    "sampleQr": "Sample QR only. It cannot configure an authenticator.",
+    "testCodeHint": "For this test flow, use the sample authenticator code 123456.",
+    "previewComplete": "Test flow complete. Live account access and tax intake remain closed.",
+    "signInNext": "Sign-in is outside this onboarding test flow.",
+    "backHome": "Back to homepage",
+    "existing-account": "Existing account response",
+    "email-invalid": "Invalid email link"
   }
 }

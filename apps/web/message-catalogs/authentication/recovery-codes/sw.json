@@ -1,0 +1,32 @@
+{
+  "Metadata": {
+    "title": "Hifadhi misimbo ya kurejesha | Jambo Finance",
+    "description": "Hifadhi misimbo yako ya kurejesha kabla ya kukamilisha maandalizi ya akaunti yako ya Jambo Finance.",
+    "imageAlt": "Jambo Finance: karatasi ya misimbo ya kurejesha ufikiaji wa akaunti ndani ya kifuko cha karatasi pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Hifadhi misimbo ya kurejesha",
+  "description": "Kila msimbo hutumika mara moja. Hifadhi seti hii mahali salama iwapo utapoteza ufikiaji wa programu yako ya uthibitishaji.",
+  "codesLabel": "Misimbo yako ya kurejesha",
+  "storageHint": "Hifadhi misimbo mahali ambapo wewe pekee unaweza kufikia. Kunakili au kupakua hakuthibitishi kuwa umeihifadhi salama.",
+  "copy": "Nakili misimbo",
+  "download": "Pakua misimbo",
+  "copied": "Misimbo imenakiliwa. Thibitisha kuwa umeihifadhi seti hii salama.",
+  "copyError": "Hatukuweza kunakili misimbo. Ichague na uinakili mwenyewe.",
+  "downloaded": "Tumeandaa faili ya misimbo ya kurejesha. Hakikisha umehifadhi seti hii mahali salama.",
+  "downloadError": "Hatukuweza kuandaa faili ya kupakua. Badala yake, nakili na uhifadhi misimbo.",
+  "acknowledge": "Nimehifadhi misimbo hii mahali salama",
+  "acknowledgementRequired": "Thibitisha kuwa umehifadhi misimbo kabla ya kuendelea.",
+  "continue": "Endelea",
+  "pending": "Tunathibitisha seti ya misimbo iliyohifadhiwa…",
+  "batchChanged": "Seti ya misimbo yako imebadilika. Hifadhi seti ya sasa na uithibitishe tena.",
+  "requestError": "Hatukuweza kuthibitisha kuwa seti hii imehifadhiwa. Tafadhali jaribu tena.",
+  "regenerate": "Tengeneza seti mpya",
+  "regenerateConfirm": "Seti mpya ikitengenezwa, misimbo yote ya seti yako ya sasa haitafanya kazi tena.",
+  "regenerating": "Tunaandaa misimbo mbadala ya kurejesha…",
+  "regenerated": "Seti mbadala iko tayari. Ihifadhi na uthibitishe tena. Seti ya awali si halali tena.",
+  "regenerateError": "Hatukuweza kuthibitisha kama seti mpya imetengenezwa. Kagua misimbo ya sasa ya kurejesha kabla ya kuendelea."
+}

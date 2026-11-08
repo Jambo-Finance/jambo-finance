@@ -2,7 +2,7 @@
 .authentication-layout {
   --authentication-ground: light-dark(#f8f5fc, #050409);
   --authentication-ink: light-dark(#2e1a47, #f8f5fc);
-  --authentication-panel: light-dark(rgb(248 245 252 / .72), rgb(23 20 28 / .78));
+  --authentication-panel: light-dark(rgb(248 245 252 / .88), rgb(23 20 28 / .9));
   --authentication-panel-border: light-dark(rgb(46 26 71 / .22), rgb(205 184 255 / .28));
   --authentication-panel-highlight: light-dark(rgb(255 255 255 / .8), rgb(248 245 252 / .07));
   --authentication-structural-glass: light-dark(rgb(248 245 252 / .84), rgb(23 20 28 / .86));
@@ -11,13 +11,14 @@
   --authentication-control: light-dark(rgb(248 245 252 / .94), rgb(5 4 9 / .9));
   --authentication-solid-surface: light-dark(#f8f5fc, #17141c);
   --authentication-field: light-dark(#fff, #17141c);
-  --authentication-photo-tint: light-dark(rgb(248 245 252 / .035), rgb(46 26 71 / .1));
+  --authentication-photo-tint: light-dark(rgb(248 245 252 / .18), rgb(5 4 9 / .22));
+  --authentication-photo-shade: light-dark(rgb(5 4 9 / .1), transparent);
   --authentication-photo-edge: light-dark(rgb(46 26 71 / .09), rgb(5 4 9 / .28));
   --foreground: var(--authentication-ink);
   position: relative;
   isolation: isolate;
   display: grid;
-  grid-template-rows: auto 1fr;
+  grid-template-rows: auto 1fr auto;
   min-block-size: 100svh;
   color: var(--authentication-ink);
   background: var(--authentication-ground);
@@ -88,6 +89,7 @@
   inset: 0;
   background:
     linear-gradient(180deg, var(--authentication-control), transparent 27%, transparent 82%, var(--authentication-photo-edge)),
+    linear-gradient(var(--authentication-photo-shade), var(--authentication-photo-shade)),
     var(--authentication-photo-tint);
 }
 
@@ -162,26 +164,27 @@
 
 .authentication-main {
   display: grid;
-  grid-template-columns: minmax(0, 22.8125rem) 30rem;
+  grid-template-columns: minmax(18rem, 26rem) minmax(0, 42rem);
   align-items: center;
   justify-content: center;
-  gap: clamp(1.75rem, calc(12.5cqw - 6rem), 4rem);
+  gap: clamp(2rem, 5cqw, 6rem);
   inline-size: 100%;
-  max-inline-size: 65rem;
-  min-block-size: 46.75rem;
+  max-inline-size: 90rem;
+  min-block-size: 0;
   margin-inline: auto;
-  padding: .75rem 2.25rem 5rem;
+  padding: .75rem clamp(1.375rem, 3cqw, 3rem) clamp(1.5rem, 4svh, 3rem);
 }
 
 .authentication-introduction {
   min-inline-size: 0;
-  max-inline-size: 22.8125rem;
+  max-inline-size: 26rem;
 }
 
 .authentication-welcome {
-  display: inline-block;
+  display: block;
+  inline-size: 100%;
   border-radius: .875rem;
-  padding: 1rem 1.125rem;
+  padding: clamp(1rem, 1.8cqw, 1.5rem);
 }
 
 /* The canvas shares this glass treatment across the supporting surfaces. */
@@ -218,10 +221,13 @@
 }
 
 .authentication-panel {
+  container: authentication-panel / inline-size;
+  inline-size: 100%;
+  max-inline-size: 42rem;
   min-inline-size: 0;
   border: 1px solid var(--authentication-panel-border);
   border-radius: .875rem;
-  padding: 1.6875rem 1.75rem;
+  padding: clamp(1.6875rem, 2cqw, 2.25rem);
   background: var(--authentication-panel);
   box-shadow:
     inset 0 1px 0 var(--authentication-panel-highlight),
@@ -269,9 +275,9 @@
 @container authentication (max-width: 53.75rem) {
   .authentication-header { padding: 1.375rem; }
   .authentication-main {
-    grid-template-columns: minmax(0, 30rem);
-    min-block-size: 44.375rem;
-    padding: 1.5rem 1.375rem 7.5rem;
+    grid-template-columns: minmax(0, 38rem);
+    min-block-size: 0;
+    padding: 1rem 1.375rem 1.5rem;
   }
   .authentication-introduction { display: none; }
   .authentication-panel { padding: 1.6875rem 1.5625rem; }
@@ -283,6 +289,7 @@
   .authentication-background::after {
     background:
       linear-gradient(180deg, var(--authentication-control), transparent 24%, transparent 86%, light-dark(rgb(46 26 71 / .1), rgb(5 4 9 / .35))),
+      linear-gradient(var(--authentication-photo-shade), var(--authentication-photo-shade)),
       light-dark(transparent, rgb(46 26 71 / .1));
   }
   .authentication-header .brand { gap: .5rem; }

@@ -1,6 +1,37 @@
 {
   "Metadata": {
     "title": "Create your account | Jambo Finance",
-    "description": "Create your Jambo Finance account to begin your tax preparation."
-  }
+    "description": "Create your Jambo Finance account to begin your tax preparation.",
+    "imageAlt": "Jambo Finance: an account card and folder with a violet ribbon."
+  },
+  "introduction": {
+    "heading": "A familiar welcome.\nA clear next step.",
+    "description": "Your documents, questions and next steps—with human care along the way."
+  },
+  "heading": "Create your account",
+  "description": "Start with an email and password. You will verify the email and set up an authenticator before seeing protected information.",
+  "nameLabel": "Your name",
+  "emailLabel": "Email address",
+  "emailHint": "Use an email you can access.",
+  "passwordLabel": "Password",
+  "passwordHint": "Use between 8 and 128 characters.",
+  "confirmPasswordLabel": "Confirm password",
+  "showPassword": "Show password",
+  "hidePassword": "Hide password",
+  "showPasswordText": "Show",
+  "hidePasswordText": "Hide",
+  "showConfirmationPassword": "Show repeated password",
+  "hideConfirmationPassword": "Hide repeated password",
+  "submit": "Create account",
+  "pending": "Creating your account…",
+  "nameRequired": "Enter your name.",
+  "emailInvalid": "Enter a valid email address.",
+  "passwordTooShort": "Use at least 8 characters.",
+  "passwordTooLong": "Use no more than 128 characters.",
+  "passwordMismatch": "The passwords do not match. Enter the same password in both fields.",
+  "validationError": "Check the fields with errors. Your entries are still here.",
+  "requestError": "We could not create the account. Check your connection and try again.",
+  "existingAccount": "If you already have an account, sign in or reset your password. These options aren’t available in this test flow.",
+  "signInPrompt": "Already have an account?",
+  "signInLink": "Sign in"
 }

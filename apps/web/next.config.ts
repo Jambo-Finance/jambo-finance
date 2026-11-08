@@ -8,6 +8,7 @@ const config: NextConfig = {
   output: 'standalone',
   outputFileTracingRoot: path.join(__dirname, '../..'),
   allowedDevOrigins: [
+    '127.0.0.1',
     '192.168.1.94',
     'nondistortive-aleah-unsafely.ngrok-free.dev',
   ],

@@ -1,0 +1,27 @@
+{
+  "Metadata": {
+    "title": "Verify your email | Jambo Finance",
+    "description": "Verify your email address and continue setting up your Jambo Finance account.",
+    "imageAlt": "Jambo Finance: a letter emerging from an open envelope with a violet ribbon."
+  },
+  "introduction": {
+    "heading": "A familiar welcome.\nA clear next step.",
+    "description": "Your documents, questions and next steps—with human care along the way."
+  },
+  "heading": "Check your email",
+  "description": "Open the verification link we sent, then return here to continue.",
+  "sentTo": "Verification link sent to {email}.",
+  "checkStatus": "I have verified my email",
+  "checking": "Checking your verification status…",
+  "unconfirmed": "Your email is not verified yet. Open the newest message, then check again.",
+  "resend": "Resend email",
+  "resent": "A new verification link was requested. Check your inbox.",
+  "cooldown": "You can request another link in {seconds, plural, one {# second} other {# seconds}}.",
+  "sendError": "We could not complete your request. Try again.",
+  "invalidLink": "This verification link is not valid. Request another link.",
+  "expiredLink": "This verification link has expired. Request another link.",
+  "consumedLink": "This link was already used. Check your verification status to continue.",
+  "verified": "Email verified. Authenticator setup is still required.",
+  "continue": "Set up authenticator",
+  "changeEmail": "Change email address"
+}

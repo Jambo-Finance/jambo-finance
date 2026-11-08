@@ -1,0 +1,27 @@
+{
+  "Metadata": {
+    "title": "Thibitisha barua pepe yako | Jambo Finance",
+    "description": "Thibitisha anwani yako ya barua pepe, kisha uendelee kuandaa akaunti yako ya Jambo Finance.",
+    "imageAlt": "Jambo Finance: barua inayotoka kwenye bahasha iliyo wazi pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Angalia barua pepe yako",
+  "description": "Fungua kiungo cha uthibitishaji tulichotuma, kisha urudi hapa kuendelea.",
+  "sentTo": "Kiungo cha uthibitishaji kimetumwa kwa {email}.",
+  "checkStatus": "Nimethibitisha barua pepe yangu",
+  "checking": "Tunakagua hali ya uthibitishaji…",
+  "unconfirmed": "Barua pepe bado haijathibitishwa. Fungua ujumbe mpya zaidi, kisha ukague tena.",
+  "resend": "Tuma barua pepe tena",
+  "resent": "Kiungo kipya kimeombwa. Angalia barua pepe yako.",
+  "cooldown": "Unaweza kuomba kiungo kingine baada ya sekunde {seconds}.",
+  "sendError": "Hatukuweza kukamilisha ombi lako. Jaribu tena.",
+  "invalidLink": "Kiungo hiki si halali. Omba kingine.",
+  "expiredLink": "Muda wa kutumia kiungo hiki umeisha. Omba kingine.",
+  "consumedLink": "Kiungo hiki tayari kimetumika. Kagua hali ya uthibitishaji ili kuendelea.",
+  "verified": "Barua pepe imethibitishwa. Bado unahitaji kuunganisha programu ya uthibitishaji.",
+  "continue": "Unganisha programu ya uthibitishaji",
+  "changeEmail": "Badili anwani ya barua pepe"
+}

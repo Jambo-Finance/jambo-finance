@@ -1,6 +1,37 @@
 {
   "Metadata": {
     "title": "Fungua akaunti yako | Jambo Finance",
-    "description": "Fungua akaunti yako ya Jambo Finance ili kuanza maandalizi ya kodi."
-  }
+    "description": "Fungua akaunti yako ya Jambo Finance ili kuanza maandalizi ya kodi.",
+    "imageAlt": "Jambo Finance: kadi ya akaunti na jalada pamoja na utepe wa zambarau."
+  },
+  "introduction": {
+    "heading": "Karibu.\nTuendelee pamoja.",
+    "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
+  },
+  "heading": "Fungua akaunti yako",
+  "description": "Anza kwa barua pepe na nenosiri. Utathibitisha barua pepe na kuunganisha programu ya uthibitishaji kabla ya kuona taarifa zilizolindwa.",
+  "nameLabel": "Jina lako",
+  "emailLabel": "Anwani ya barua pepe",
+  "emailHint": "Tumia barua pepe unayoweza kufungua.",
+  "passwordLabel": "Nenosiri",
+  "passwordHint": "Tumia herufi, namba au alama 8 hadi 128 kwa jumla.",
+  "confirmPasswordLabel": "Thibitisha nenosiri",
+  "showPassword": "Onyesha nenosiri",
+  "hidePassword": "Ficha nenosiri",
+  "showPasswordText": "Onyesha",
+  "hidePasswordText": "Ficha",
+  "showConfirmationPassword": "Onyesha nenosiri ulilorudia",
+  "hideConfirmationPassword": "Ficha nenosiri ulilorudia",
+  "submit": "Fungua akaunti",
+  "pending": "Tunafungua akaunti yako…",
+  "nameRequired": "Weka jina lako.",
+  "emailInvalid": "Weka anwani halali ya barua pepe.",
+  "passwordTooShort": "Nenosiri ni fupi sana. Tumia angalau herufi, namba au alama 8 kwa jumla.",
+  "passwordTooLong": "Nenosiri ni refu sana. Tumia herufi, namba au alama zisizozidi 128 kwa jumla.",
+  "passwordMismatch": "Manenosiri hayafanani. Weka nenosiri lilelile katika sehemu zote mbili.",
+  "validationError": "Angalia sehemu zenye makosa. Taarifa ulizoandika bado zipo.",
+  "requestError": "Hatukuweza kufungua akaunti. Angalia muunganisho kisha ujaribu tena.",
+  "existingAccount": "Ikiwa tayari una akaunti, ingia au weka nenosiri upya. Chaguo hizi hazipatikani katika majaribio haya.",
+  "signInPrompt": "Tayari una akaunti?",
+  "signInLink": "Ingia"
 }
