@@ -33,8 +33,11 @@ Auth inputs. Immutable `0004_case_foundation` creates the historical foundation;
 `0005_filing_request_names` is the preserved earlier rename. New
 `0006_tax_filing_case_names` renames those tables, columns, constraints, indexes
 and stored creation-audit label in place. All are rehearsed only in disposable
-databases. Real application of migrations, routes,
-UI, email and attachments remain subsequent steps.
+databases at that checkpoint. The later separately owned Auth cutover records
+local application through0007 with case-table web grants withheld; see the
+[migration review](../../migrations/README.md) and current handoff. This test/UI
+increment does not connect to that database. Routed UI, email and attachments
+remain subsequent steps; the unrouted React review has its own feature walkthrough.
 The tax filing case services below are now separately implemented/tested. Auth source remains owned
 by the Auth track.
 

@@ -1,0 +1,285 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import { createWorkspaceController } from '@/features/tax-filing-cases/controller';
+import { workspaceLabels } from '@/features/tax-filing-cases/copy';
+import { TaxFilingWorkspace } from '@/features/tax-filing-cases/workspace';
+import type { AssignmentInput, AssignmentReceipt, ConversationMessage, ReplyInput, StaffMember,
+  SupportMember, TeamCursor, WorkspaceEnvelope, WorkspacePort } from '@/features/tax-filing-cases/contracts';
+
+type Viewer = 'founder' | 'staff' | 'client';
+type Failure = 'transport' | 'expired' | 'forbidden' | 'changed' | null;
+type Grant = { id: string; member: SupportMember };
+type SyntheticCase = { id: string; taxYear: number; revision: number;
+  grants: Grant[]; messages: ConversationMessage[] };
+
+const caseIds = ['b44d0020-78c1-4040-9701-000000000001', 'b44d0020-78c1-4040-9701-000000000002'];
+const viewerIds = { founder: 'founder-maya', staff: 'support-amina', client: 'client-salma' };
+const names = ['Amina Wanjiku', 'Mariam Suleiman', 'Josephine Nyerere', 'Peter Okello',
+  'Fatima Hassan', 'Daniel Mwangi', 'Zawadi Mushi', 'Hassan Ali'];
+
+function failure(statusCode: number, code: string) {
+  return Object.assign(new Error('Synthetic fixture response'), { statusCode, body: { code } });
+}
+
+function clone<T>(value: T): T { return structuredClone(value); }
+
+function createSyntheticEngine() {
+  const directory: StaffMember[] = [
+    { userId: 'founder-maya', fullName: 'Maya Mbeki', role: 'founder' as const },
+    { userId: 'founder-neema', fullName: 'Neema Charles', role: 'founder' as const },
+    { userId: 'support-amina', fullName: 'Amina Wanjiku', role: 'supportStaff' as const },
+    ...Array.from({ length: 54 }, (_, index): StaffMember => ({
+      userId: `support-${String(index).padStart(3, '0')}`,
+      fullName: index === 3 ? null : names[index % names.length], role: 'supportStaff',
+    })),
+  ].sort((a, b) => a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0);
+  const firstCase: SyntheticCase = {
+    id: caseIds[0], taxYear: 2026, revision: 1,
+    grants: directory.filter((person) => person.userId !== 'founder-maya').map((person): Grant => ({
+      id: crypto.randomUUID(), member: { ...person,
+        supportRole: person.userId === 'support-amina' ? 'primary' : 'additional' },
+    })),
+    messages: Array.from({ length: 31 }, (_, index): ConversationMessage => ({
+      id: crypto.randomUUID(), number: String(index + 1),
+      authorUserId: index % 2 ? 'support-amina' : 'client-salma',
+      body: index === 0
+        ? 'I have a question about the next step in my tax filing case.'
+        : index % 2 ? 'Thank you. We have received your message and will follow up here.'
+          : 'Thank you for the update. I will check this conversation for the next step.',
+      createdAt: new Date(Date.UTC(2026, 10, 6, 10, index)).toISOString(),
+    })),
+  };
+  const cases = new Map<string, SyntheticCase>([
+    [firstCase.id, firstCase],
+    [caseIds[1], { id: caseIds[1], taxYear: 2025, revision: 1, grants: [], messages: [] }],
+  ]);
+  const assignmentRetries = new Map<string, { input: AssignmentInput; receipt: AssignmentReceipt }>();
+  const replyRetries = new Map<string, { input: ReplyInput; receipt: ConversationMessage }>();
+  const engine = {
+    viewer: 'founder' as Viewer, delayMs: 180, nextFailure: null as Failure,
+    revoked: false, sessionExpired: false, loseReplyReceipt: false, loseAssignmentReceipt: false,
+    failAssignmentRefresh: false, pendingReadFailure: false,
+  };
+
+  async function before(signal: AbortSignal, isRead = false) {
+    signal.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => { clearTimeout(timer); reject(signal.reason ?? new DOMException('Aborted', 'AbortError')); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, engine.delayMs);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    signal.throwIfAborted();
+    if (engine.sessionExpired) throw failure(401, 'UNAUTHORIZED');
+    if (engine.revoked) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    if (isRead && engine.pendingReadFailure) {
+      engine.pendingReadFailure = false;
+      throw new TypeError('Synthetic refresh interruption');
+    }
+    const selectedFailure = engine.nextFailure;
+    engine.nextFailure = null;
+    if (selectedFailure === 'transport') throw new TypeError('Synthetic transport interruption');
+    if (selectedFailure === 'expired') throw failure(401, 'UNAUTHORIZED');
+    if (selectedFailure === 'forbidden') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    if (selectedFailure === 'changed') throw failure(409, 'TAX_FILING_CASE_CHANGED');
+  }
+
+  function getCase(id: string) {
+    const record = cases.get(id);
+    if (!record) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    return record;
+  }
+  function currentGrant(record: SyntheticCase) {
+    return record.grants.find((grant) => grant.member.userId === viewerIds[engine.viewer]);
+  }
+  function authorizeInternal(record: SyntheticCase) {
+    if (engine.viewer !== 'founder' && (engine.viewer !== 'staff' || !currentGrant(record))) {
+      throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    }
+  }
+  function orderedTeam(record: SyntheticCase) {
+    return record.grants.map((grant) => grant.member).sort((a, b) =>
+      (a.supportRole === 'primary' ? 0 : 1) - (b.supportRole === 'primary' ? 0 : 1)
+      || (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
+  }
+  function teamPage(record: SyntheticCase, cursor?: TeamCursor) {
+    const rows = orderedTeam(record).filter((member) => !cursor
+      || (member.supportRole === 'additional' && cursor.supportRole === 'primary')
+      || (member.supportRole === cursor.supportRole && member.userId > cursor.userId));
+    const members = rows.slice(0, 25);
+    const last = members.at(-1);
+    return { members: clone(members), nextCursor: rows.length > 25 && last
+      ? { supportRole: last.supportRole, userId: last.userId } : null };
+  }
+
+  const port: WorkspacePort = {
+    async read(input, signal): Promise<WorkspaceEnvelope> {
+      await before(signal, true);
+      const record = getCase(input.taxFilingCaseId);
+      const client = engine.viewer === 'client';
+      if (!client) authorizeInternal(record);
+      const grant = currentGrant(record);
+      const rows = record.messages.filter((message) => BigInt(message.number) > BigInt(input.after ?? '0'));
+      const messages = rows.slice(0, 25);
+      return clone({ viewerUserId: viewerIds[engine.viewer], workspace: {
+        taxFilingCase: { id: record.id, taxYear: record.taxYear, workflowState: 'DRAFT', revision: record.revision },
+        access: engine.viewer === 'founder' ? { kind: 'manager' }
+          : client ? { kind: 'client', membershipRevision: 1 } : { kind: 'staff', grantId: grant!.id },
+        permissions: { manageSupport: engine.viewer === 'founder',
+          staffReply: !client && grant ? { grantId: grant.id } : null,
+          clientReply: client ? { membershipRevision: 1 } : null,
+          ...(!client ? { pickSupportStaff: engine.viewer === 'founder' } : {}),
+        },
+        ...(!client ? { supportTeam: teamPage(record) } : {}), messages,
+        nextAfter: rows.length > 25 ? messages.at(-1)!.number : null,
+      } });
+    },
+    async team(input, signal) {
+      await before(signal);
+      const record = getCase(input.taxFilingCaseId);
+      authorizeInternal(record);
+      return teamPage(record, input.cursor);
+    },
+    async staff(input, signal) {
+      await before(signal);
+      getCase(input.taxFilingCaseId);
+      if (engine.viewer !== 'founder') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      const rows = directory.filter((person) => !input.afterUserId || person.userId > input.afterUserId);
+      const staff = rows.slice(0, 25);
+      return { staff: clone(staff), nextAfterUserId: rows.length > 25 ? staff.at(-1)!.userId : null };
+    },
+    async reply(input, signal) {
+      await before(signal);
+      const record = getCase(input.taxFilingCaseId);
+      authorizeInternal(record);
+      if (currentGrant(record)?.id !== input.grantId) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      const key = `${viewerIds[engine.viewer]}:${record.id}:${input.clientRequestId}`;
+      const previous = replyRetries.get(key);
+      if (previous) {
+        if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
+        return clone(previous.receipt);
+      }
+      const message = { id: crypto.randomUUID(), number: String(record.messages.length + 1),
+        authorUserId: viewerIds[engine.viewer], body: input.body, createdAt: new Date().toISOString() };
+      record.messages.push(message);
+      replyRetries.set(key, { input: clone(input), receipt: clone(message) });
+      if (engine.loseReplyReceipt) {
+        engine.loseReplyReceipt = false;
+        throw new TypeError('Synthetic response lost after saving');
+      }
+      return clone(message);
+    },
+    async assign(input, signal) {
+      await before(signal);
+      if (engine.viewer !== 'founder') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      const record = getCase(input.taxFilingCaseId);
+      const selected = directory.find((person) => person.userId === input.staffUserId);
+      if (!selected) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      const key = `${viewerIds[engine.viewer]}:${record.id}:${input.requestId}`;
+      const previous = assignmentRetries.get(key);
+      if (previous) {
+        if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
+        return clone(previous.receipt);
+      }
+      if (record.revision !== input.expectedTaxFilingCaseRevision) throw failure(409, 'TAX_FILING_CASE_CHANGED');
+      record.grants = record.grants.filter((grant) => grant.member.userId !== selected.userId
+        && !(input.kind === 'primary' && grant.member.supportRole === 'primary'));
+      const grantId = crypto.randomUUID();
+      record.grants.push({ id: grantId, member: { ...selected,
+        supportRole: input.kind === 'primary' ? 'primary' : 'additional' } });
+      const receipt = { grantId, taxFilingCaseRevision: ++record.revision };
+      assignmentRetries.set(key, { input: clone(input), receipt });
+      if (engine.failAssignmentRefresh) {
+        engine.failAssignmentRefresh = false;
+        engine.pendingReadFailure = true;
+      }
+      if (engine.loseAssignmentReceipt) {
+        engine.loseAssignmentReceipt = false;
+        throw new TypeError('Synthetic assignment response lost after saving');
+      }
+      return clone(receipt);
+    },
+  };
+  return { controls: { configure(patch: Partial<typeof engine>) { Object.assign(engine, patch); } }, port };
+}
+
+const reviewStyle = {
+  margin: '0 auto', padding: '18px 24px', maxWidth: '1440px', borderBottom: '1px solid var(--border)',
+} as const;
+
+export default function TaxFilingWorkspaceFixture() {
+  const engine = useMemo(() => createSyntheticEngine(), []);
+  const [viewer, setViewer] = useState<Viewer>('founder');
+  const [caseId, setCaseId] = useState(caseIds[0]);
+  const [locale, setLocale] = useState<'en' | 'sw'>('en');
+  const [theme, setTheme] = useState<'light' | 'dark'>('light');
+  const [slow, setSlow] = useState(false);
+  const [reviewNotice, setReviewNotice] = useState('Synthetic data only. No messages leave this browser.');
+  const controller = useMemo(() => createWorkspaceController(engine.port), [engine]);
+
+  useEffect(() => {
+    engine.controls.configure({ viewer, revoked: false, sessionExpired: false });
+    void controller.open(caseId);
+    // Conceal aborts pending work and permits Strict Mode's setup/cleanup replay.
+    // No permanent dispose is used for that development-only lifecycle replay.
+    return () => controller.conceal();
+  }, [caseId, controller, engine, viewer]);
+  useEffect(() => { document.documentElement.lang = locale === 'sw' ? 'sw-TZ' : 'en'; }, [locale]);
+  useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
+  useEffect(() => { engine.controls.configure({ delayMs: slow ? 1800 : 180 }); }, [engine, slow]);
+
+  function nextFailure(value: Failure, message: string) {
+    engine.controls.configure({ nextFailure: value });
+    setReviewNotice(message);
+  }
+
+  return <>
+    <style>{`
+      [data-workspace-review-controls] label { min-inline-size: 0; max-inline-size: 100%; }
+      [data-workspace-review-controls] label:has(select) { display: grid; gap: 4px; }
+      [data-workspace-review-controls] select { min-inline-size: 0; max-inline-size: 100%; inline-size: 100%; box-sizing: border-box; }
+    `}</style>
+    <aside data-workspace-review-controls aria-label='Synthetic browser review controls' style={reviewStyle}>
+      <p style={{ margin: '0 0 12px', fontWeight: 700 }}>Jambo Finance · browser review · synthetic data</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px 20px' }}>
+        <label>Review actor <select value={viewer} onChange={(event) => setViewer(event.target.value as Viewer)}>
+          <option value='founder'>Founder — Maya Mbeki</option>
+          <option value='staff'>Assigned staff — Amina Wanjiku</option>
+          <option value='client'>Client-only access — rejected by staff UI</option>
+        </select></label>
+        <label>Tax filing case <select value={caseId} onChange={(event) => setCaseId(event.target.value)}>
+          <option value={caseIds[0]}>2026 · populated synthetic case</option>
+          <option value={caseIds[1]}>2025 · empty, unassigned synthetic case</option>
+        </select></label>
+        <label>Language <select value={locale} onChange={(event) => setLocale(event.target.value as 'en' | 'sw')}>
+          <option value='en'>English</option><option value='sw'>Kiswahili · draft copy</option>
+        </select></label>
+        <label>Theme <select value={theme} onChange={(event) => setTheme(event.target.value as 'light' | 'dark')}>
+          <option value='light'>Light</option><option value='dark'>Dark</option>
+        </select></label>
+        <label><input type='checkbox' checked={slow} onChange={(event) => setSlow(event.target.checked)} /> Slow responses</label>
+      </div>
+      <details style={{ marginTop: 12 }}>
+        <summary>Review failure, retry and access-loss states</summary>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 12 }}>
+          <button type='button' onClick={() => nextFailure('transport', 'The next operation will fail before saving.')}>Fail next operation</button>
+          <button type='button' onClick={() => nextFailure('changed', 'The next operation will return a revision conflict.')}>Conflict next operation</button>
+          <button type='button' onClick={() => { engine.controls.configure({ loseReplyReceipt: true });
+            setReviewNotice('The next reply will save, but its first response will be lost. Retry must not duplicate it.'); }}>Lose next reply receipt</button>
+          <button type='button' onClick={() => { engine.controls.configure({ loseAssignmentReceipt: true });
+            setReviewNotice('The next assignment will save, but its first response will be lost. Retry must reuse the same request.'); }}>Lose next assignment receipt</button>
+          <button type='button' onClick={() => { engine.controls.configure({ failAssignmentRefresh: true });
+            setReviewNotice('The next assignment will succeed, then its read-after refresh will fail.'); }}>Fail assignment refresh</button>
+          <button type='button' onClick={() => { engine.controls.configure({ revoked: true }); controller.invalidate();
+            setReviewNotice('Current synthetic case access is revoked.'); }}>Revoke current access</button>
+          <button type='button' onClick={() => { engine.controls.configure({ sessionExpired: true });
+            void controller.refresh(); setReviewNotice('The next read is denied as an expired synthetic session.'); }}>Expire session</button>
+          <button type='button' onClick={() => { engine.controls.configure({ revoked: false, sessionExpired: false, nextFailure: null });
+            void controller.open(caseId); setReviewNotice('Synthetic current access restored.'); }}>Restore review access</button>
+        </div>
+      </details>
+      <p role='status' style={{ margin: '12px 0 0', fontSize: 14 }}>{reviewNotice}</p>
+    </aside>
+    <TaxFilingWorkspace controller={controller} labels={workspaceLabels[locale]} locale={locale} />
+  </>;
+}

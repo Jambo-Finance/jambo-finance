@@ -1,0 +1,284 @@
+import type { AssignmentInput, Notice, PickerState, ReplyInput, WorkspaceEnvelope,
+  WorkspacePort, WorkspaceState } from './contracts';
+
+const emptyPicker = (): PickerState => ({ open: false, loading: false, submitting: false, uncertain: false,
+  staff: [], nextAfterUserId: null, selectedUserId: null, kind: 'escalation', reason: '', error: null });
+const initial = (): WorkspaceState => ({ phase: 'idle', taxFilingCaseId: null, viewerUserId: null,
+  workspace: null, draft: '', sending: false, replyUncertain: false, loadingMessages: false,
+  loadingTeam: false, notice: null, picker: emptyPicker() });
+type Channel = 'read' | 'messages' | 'team' | 'staff' | 'reply' | 'assignment';
+type Ticket = { epoch: number; abort: AbortController };
+
+function statusOf(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return;
+  const value = error as { statusCode?: number; status?: number };
+  return value.statusCode ?? value.status;
+}
+function canonical(value: string, maximum: number): string | undefined {
+  const text = value.replace(/\r\n?/g, '\n').trim();
+  if (!text || text.includes('\u0000') || text !== text.toWellFormed()
+    || new TextEncoder().encode(text).length > maximum) return;
+  return text;
+}
+function internal(envelope: WorkspaceEnvelope, caseId: string): boolean {
+  return !!envelope.viewerUserId && envelope.workspace.taxFilingCase.id === caseId
+    && envelope.workspace.access.kind !== 'client' && !!envelope.workspace.supportTeam;
+}
+function unique<T>(rows: T[], key: (row: T) => string): T[] {
+  return [...new Map(rows.map((row) => [key(row), row])).values()];
+}
+
+/** Presentation state only. All real permissions remain in server services. */
+export function createWorkspaceController(port: WorkspacePort, options: { newId?: () => string } = {}) {
+  const newId = options.newId ?? (() => crypto.randomUUID());
+  let state = initial();
+  const listeners = new Set<() => void>();
+  const requests = new Map<Channel, Ticket>();
+  let epoch = 0;
+  let retainedDraft = '';
+  let retainedViewer: string | null = null;
+  let pendingReply: ReplyInput | null = null;
+  let pendingAssignment: AssignmentInput | null = null;
+  let retainedPicker = emptyPicker();
+
+  function update(patch: Partial<WorkspaceState>) {
+    state = { ...state, ...patch };
+    for (const listener of listeners) listener();
+  }
+  function cancelAll() {
+    epoch += 1;
+    for (const ticket of requests.values()) ticket.abort.abort();
+    requests.clear();
+  }
+  function start(channel: Channel): Ticket {
+    requests.get(channel)?.abort.abort();
+    const ticket = { epoch, abort: new AbortController() };
+    requests.set(channel, ticket);
+    return ticket;
+  }
+  const active = (channel: Channel, ticket: Ticket) =>
+    ticket.epoch === epoch && requests.get(channel) === ticket && !ticket.abort.signal.aborted;
+  function forget() {
+    retainedDraft = ''; retainedViewer = null; pendingReply = null;
+    pendingAssignment = null; retainedPicker = emptyPicker();
+  }
+  function invalidate(reason: 'accessLost' | 'sessionExpired' = 'accessLost') {
+    cancelAll(); forget();
+    update({ ...initial(), taxFilingCaseId: state.taxFilingCaseId, phase: 'unavailable', notice: reason });
+  }
+  function failure(error: unknown, notice: Notice): boolean {
+    const status = statusOf(error);
+    if (status === 401 || status === 403) { invalidate(status === 401 ? 'sessionExpired' : 'accessLost'); return true; }
+    update({ notice: status === 409 ? 'changed' : notice });
+    return false;
+  }
+  function accept(envelope: WorkspaceEnvelope, caseId: string): boolean {
+    if (!internal(envelope, caseId)) { invalidate(); return false; }
+    if (retainedViewer && retainedViewer !== envelope.viewerUserId) forget();
+    retainedViewer = envelope.viewerUserId;
+    // A refresh cannot silently move an uncertain old send onto a new grant.
+    if (pendingReply && pendingReply.grantId !== envelope.workspace.permissions.staffReply?.grantId) {
+      pendingReply = null; retainedDraft = ''; update({ notice: 'changed' });
+    }
+    if (!envelope.workspace.permissions.pickSupportStaff) {
+      pendingAssignment = null; retainedPicker = emptyPicker();
+    }
+    return true;
+  }
+  async function load(caseId: string, preserve: boolean) {
+    if (!preserve) forget();
+    else if (state.phase === 'ready') {
+      retainedDraft = state.draft; retainedViewer = state.viewerUserId;
+      retainedPicker = state.picker;
+    }
+    cancelAll();
+    update({ ...initial(), phase: 'loading', taxFilingCaseId: caseId });
+    const ticket = start('read');
+    try {
+      const envelope = await port.read({ taxFilingCaseId: caseId }, ticket.abort.signal);
+      if (!active('read', ticket) || !accept(envelope, caseId)) return;
+      const picker = pendingAssignment ? { ...retainedPicker, open: true, loading: false,
+        submitting: false, uncertain: true, error: 'assignmentFailed' as const } : emptyPicker();
+      update({ phase: 'ready', viewerUserId: envelope.viewerUserId, workspace: envelope.workspace,
+        draft: retainedDraft, replyUncertain: !!pendingReply, picker });
+    } catch (error) {
+      if (!active('read', ticket)) return;
+      if (!failure(error, 'loadFailed')) update({ phase: 'error', workspace: null });
+    }
+  }
+  async function open(taxFilingCaseId: string) { await load(taxFilingCaseId, false); }
+  async function refresh() {
+    if (state.taxFilingCaseId && !state.sending && !state.picker.submitting) await load(state.taxFilingCaseId, true);
+  }
+  function conceal() {
+    if (!state.taxFilingCaseId || state.phase === 'unavailable') return;
+    if (state.phase === 'ready') {
+      retainedDraft = state.draft; retainedViewer = state.viewerUserId; retainedPicker = state.picker;
+    }
+    cancelAll();
+    update({ ...initial(), taxFilingCaseId: state.taxFilingCaseId, phase: 'concealed' });
+  }
+  async function loadMoreMessages() {
+    const view = state.workspace;
+    if (state.phase !== 'ready' || !view?.nextAfter || state.loadingMessages || state.sending || state.picker.submitting) return;
+    const ticket = start('messages');
+    update({ loadingMessages: true, notice: null });
+    try {
+      const envelope = await port.read({ taxFilingCaseId: view.taxFilingCase.id, after: view.nextAfter }, ticket.abort.signal);
+      if (!active('messages', ticket)) return;
+      if (envelope.viewerUserId !== state.viewerUserId) { invalidate(); return; }
+      if (!accept(envelope, view.taxFilingCase.id)) return;
+      const messages = unique([...(state.workspace?.messages ?? []), ...envelope.workspace.messages], (row) => row.id)
+        .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
+      // Conversation pagination refreshes permission hints, but does not replace
+      // a separately paged team with the workspace endpoint's first25 members.
+      // Team rows remain display facts from their last read; explicit workspace
+      // refresh replaces them. They are never used to authorize a mutation.
+      update({ workspace: { ...envelope.workspace, messages,
+        supportTeam: state.workspace?.supportTeam ?? envelope.workspace.supportTeam }, loadingMessages: false,
+        draft: retainedDraft, replyUncertain: !!pendingReply,
+        ...(!envelope.workspace.permissions.pickSupportStaff ? { picker: emptyPicker() } : {}) });
+    } catch (error) {
+      if (!active('messages', ticket)) return;
+      if (!failure(error, 'loadFailed')) update({ loadingMessages: false });
+    }
+  }
+  async function loadMoreTeam() {
+    const view = state.workspace;
+    if (state.phase !== 'ready' || !view?.supportTeam?.nextCursor || state.loadingTeam) return;
+    const ticket = start('team');
+    update({ loadingTeam: true, notice: null });
+    try {
+      const page = await port.team({ taxFilingCaseId: view.taxFilingCase.id, cursor: view.supportTeam.nextCursor }, ticket.abort.signal);
+      if (!active('team', ticket) || state.phase !== 'ready' || !state.workspace?.supportTeam) return;
+      update({ workspace: { ...state.workspace, supportTeam: { ...page,
+        members: unique([...state.workspace.supportTeam.members, ...page.members], (row) => row.userId) } }, loadingTeam: false });
+    } catch (error) {
+      if (!active('team', ticket)) return;
+      if (!failure(error, 'teamFailed')) update({ loadingTeam: false });
+    }
+  }
+  async function staffPage(more: boolean) {
+    const view = state.workspace;
+    if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || state.picker.loading
+      || state.picker.submitting || state.picker.uncertain || (more && !state.picker.nextAfterUserId)) return;
+    const ticket = start('staff');
+    update({ picker: { ...state.picker, open: true, loading: true, error: null } });
+    try {
+      const page = await port.staff({ taxFilingCaseId: view.taxFilingCase.id,
+        ...(more ? { afterUserId: state.picker.nextAfterUserId! } : {}) }, ticket.abort.signal);
+      if (!active('staff', ticket) || !state.workspace?.permissions.pickSupportStaff || !state.picker.open) return;
+      update({ picker: { ...state.picker, loading: false, staff: more
+        ? unique([...state.picker.staff, ...page.staff], (row) => row.userId) : page.staff,
+      nextAfterUserId: page.nextAfterUserId } });
+    } catch (error) {
+      if (!active('staff', ticket)) return;
+      if (!failure(error, 'staffFailed')) update({ picker: { ...state.picker, loading: false, error: 'staffFailed' } });
+    }
+  }
+  function closePicker() {
+    if (state.picker.submitting || state.picker.uncertain) return;
+    requests.get('staff')?.abort.abort(); requests.delete('staff');
+    update({ picker: emptyPicker() });
+  }
+  const editablePicker = () => state.picker.open && !state.picker.submitting && !state.picker.uncertain;
+  function selectStaff(userId: string) {
+    if (editablePicker() && state.picker.staff.some((row) => row.userId === userId)) {
+      update({ picker: { ...state.picker, selectedUserId: userId } });
+    }
+  }
+  function setAssignmentKind(kind: 'primary' | 'escalation') {
+    if (editablePicker() && (kind === 'primary' || kind === 'escalation')) update({ picker: { ...state.picker, kind } });
+  }
+  function setAssignmentReason(reason: string) {
+    if (editablePicker()) update({ picker: { ...state.picker, reason } });
+  }
+  function setDraft(draft: string) {
+    if (state.phase !== 'ready' || state.sending || pendingReply) return;
+    retainedDraft = draft; update({ draft });
+  }
+  async function performReply(input: ReplyInput) {
+    const ticket = start('reply');
+    update({ sending: true, replyUncertain: false, notice: null });
+    try {
+      const receipt = await port.reply(input, ticket.abort.signal);
+      if (!active('reply', ticket) || state.phase !== 'ready' || !state.workspace) return;
+      pendingReply = null; retainedDraft = '';
+      update({ draft: '', sending: false, replyUncertain: false, notice: 'sent',
+        workspace: { ...state.workspace, messages: unique([...state.workspace.messages, receipt], (row) => row.id) } });
+    } catch (error) {
+      if (!active('reply', ticket)) return;
+      if (failure(error, 'sendFailed')) return;
+      if (statusOf(error) === 409 || statusOf(error) === 400) pendingReply = null;
+      update({ sending: false, replyUncertain: !!pendingReply });
+    }
+  }
+  async function sendReply() {
+    const view = state.workspace;
+    if (state.phase !== 'ready' || !view?.permissions.staffReply || state.sending || state.loadingMessages
+      || state.picker.submitting || pendingReply) return;
+    const body = canonical(state.draft, 32768);
+    if (!body) return;
+    pendingReply = { taxFilingCaseId: view.taxFilingCase.id, grantId: view.permissions.staffReply.grantId,
+      clientRequestId: newId(), body };
+    await performReply(pendingReply);
+  }
+  async function retryReply() {
+    if (state.phase !== 'ready' || state.sending || state.loadingMessages || state.picker.submitting || !pendingReply) return;
+    if (pendingReply.grantId !== state.workspace?.permissions.staffReply?.grantId) {
+      pendingReply = null; retainedDraft = ''; update({ draft: '', replyUncertain: false, notice: 'changed' }); return;
+    }
+    await performReply(pendingReply);
+  }
+  async function performAssignment(input: AssignmentInput) {
+    const ticket = start('assignment');
+    update({ picker: { ...state.picker, submitting: true, uncertain: false, error: null }, notice: null });
+    try {
+      await port.assign(input, ticket.abort.signal);
+      if (!active('assignment', ticket)) return;
+      pendingAssignment = null; retainedPicker = emptyPicker();
+      update({ picker: emptyPicker(), notice: null });
+      // A known saved assignment must not be submitted again if refresh fails.
+      const refreshEpoch = epoch + 1;
+      await load(input.taxFilingCaseId, true);
+      if (epoch !== refreshEpoch || state.taxFilingCaseId !== input.taxFilingCaseId) return;
+      if (state.phase === 'error') update({ notice: 'assignmentSavedRefreshFailed' });
+      else if (state.phase === 'ready') update({ notice: 'assigned' });
+    } catch (error) {
+      if (!active('assignment', ticket)) return;
+      if (failure(error, 'assignmentFailed')) return;
+      if (statusOf(error) === 409 || statusOf(error) === 400) pendingAssignment = null;
+      update({ picker: { ...state.picker, submitting: false, uncertain: !!pendingAssignment,
+        error: statusOf(error) === 409 ? 'changed' : 'assignmentFailed' } });
+    }
+  }
+  async function assignStaff() {
+    const view = state.workspace;
+    const picker = state.picker;
+    if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || !editablePicker()
+      || state.sending || state.loadingMessages || pendingAssignment) return;
+    const reason = canonical(picker.reason, 1024);
+    if (!reason || !picker.selectedUserId || !picker.staff.some((row) => row.userId === picker.selectedUserId)) return;
+    // Adding help cannot accidentally demote the primary through a target-slot
+    // replacement. Explicit primary replacement remains a separate visible choice.
+    if (picker.kind === 'escalation' && view.supportTeam?.members.some((row) =>
+      row.userId === picker.selectedUserId && row.supportRole === 'primary')) return;
+    pendingAssignment = { taxFilingCaseId: view.taxFilingCase.id, staffUserId: picker.selectedUserId,
+      kind: picker.kind, expectedTaxFilingCaseRevision: view.taxFilingCase.revision, reason, requestId: newId() };
+    retainedPicker = picker;
+    await performAssignment(pendingAssignment);
+  }
+  async function retryAssignment() {
+    if (state.phase !== 'ready' || state.picker.submitting || state.sending || state.loadingMessages || !pendingAssignment) return;
+    if (!state.workspace?.permissions.pickSupportStaff) { invalidate(); return; }
+    await performAssignment(pendingAssignment);
+  }
+  return { getSnapshot: () => state, subscribe: (listener: () => void) => {
+    listeners.add(listener); return () => { listeners.delete(listener); };
+  }, open, refresh, conceal, invalidate, loadMoreMessages, loadMoreTeam,
+  openPicker: () => staffPage(false), loadMoreStaff: () => staffPage(true), selectStaff,
+  setAssignmentKind, setAssignmentReason, closePicker, assignStaff, retryAssignment,
+  setDraft, sendReply, retryReply, dispose: () => { cancelAll(); forget(); update(initial()); listeners.clear(); } };
+}
+
+export type WorkspaceController = ReturnType<typeof createWorkspaceController>;

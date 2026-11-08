@@ -2,8 +2,10 @@
 
 This is server-only code, with no Route Handler, Server Action or public endpoint.
 It consumes the existing Auth session contract and six tax filing case tables. Additive
-migrations0004–0006 are generated for review and tested only in disposable
-databases; they have not been applied to an application database. The record is
+migrations0004–0006 retain their disposable rehearsal evidence. The separately
+owned Auth cutover now records local application through0007, while case-table
+web grants and real founder provisioning remain withheld. This service/UI
+increment does not connect to that database. The record is
 a tax filing case, its screen is a tax filing workspace, and preparation
 follows a tax filing workflow. A tax return is the prepared artifact. General technical support
 is separate. Historical migrations0000–0005 retain their identities and bytes.
