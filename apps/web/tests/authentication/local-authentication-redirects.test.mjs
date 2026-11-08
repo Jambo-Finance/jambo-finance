@@ -35,6 +35,7 @@ function loadConfig(overrides = {}) {
   const boundary = evaluate(compiled[0], env, name => { assert.equal(name, 'node:net'); return { isIP }; });
   return evaluate(compiled[1], env, name => {
     if (name === 'node:path') return path;
+    if (name === 'node:net') return { isIP };
     if (name === './src/configuration/local-authentication') return boundary;
     assert.equal(name, 'next-intl/plugin');
     // Only the unrelated next-intl config wrapper is replaced. Matching,
@@ -58,6 +59,7 @@ test('saved Next config emits no Auth redirects in production even with local op
   for (const overrides of [
     { NODE_ENV: 'production' }, { NODE_ENV: 'test' }, { JAMBO_LOCAL_AUTH_ENABLED: 'false' },
     { BETTER_AUTH_URL: 'https://example.ngrok-free.dev' }, { BETTER_AUTH_URL: undefined },
+    { NODE_ENV: 'production', BETTER_AUTH_URL: 'https://example.ngrok-free.dev', JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: origin },
   ]) assert.deepEqual(loadConfig(overrides).redirects(), []);
 });
 
@@ -95,5 +97,36 @@ test('config destination stays absolute where NextURL normalization would make a
     assert.equal(received.origin, canonical.origin, 'Pinned Next normalizes both loopback aliases.');
     assert.equal(getRelativeURL(canonical, received), '/en/register', 'The Proxy adapter would retain the browser alias.');
     assert.equal(destination(route, '/en/register', host), origin + '/en/register');
+  }
+});
+
+test('HTTPS mode redirects reachable localhost, loopback aliases and listed LAN IPs using the upstream port', () => {
+  for (const upstream of [origin, 'http://localhost:4217']) {
+    const canonical = 'https://example.ngrok-free.dev';
+    const config = loadConfig({ BETTER_AUTH_URL: canonical, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: upstream });
+    const [route] = config.redirects();
+    assert.equal(route.permanent, false);
+    const port = new URL(upstream).port;
+    for (const locale of ['en', 'sw']) for (const page of pages) {
+      for (const host of [`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`, `192.168.1.94:${port}`]) {
+        assert.equal(destination(route, `/${locale}/${page}`, host, { onboarding: 'sign-in', error: 'TOKEN_EXPIRED' }),
+          `${canonical}/${locale}/${page}?onboarding=sign-in&error=TOKEN_EXPIRED`);
+      }
+    }
+  }
+});
+
+test('HTTPS redirects exclude the canonical host, wrong ports, unlisted/public hosts and every API', () => {
+  const canonical = 'https://example.ngrok-free.dev';
+  const [route] = loadConfig({ BETTER_AUTH_URL: canonical, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: origin }).redirects();
+  for (const host of ['example.ngrok-free.dev', 'example.ngrok-free.dev:443', 'localhost', 'localhost:3001',
+    '127.0.0.1:3001', '[::1]:3001', '192.168.1.94:3001', '192.168.1.95:3000',
+    '203.0.113.10:3000', 'another.ngrok-free.dev', '192.168.1.94:3000,evil.test']) {
+    assert.equal(destination(route, '/en/register', host), undefined, host);
+  }
+  for (const pathname of ['/en', '/sw', '/register', '/fr/register', '/en/register/extra',
+    '/api/auth/sign-up/email', '/api/auth/verify-email', '/api/onboarding/status',
+    '/api/onboarding/acknowledge-recovery-codes']) {
+    assert.equal(destination(route, pathname, '192.168.1.94:3000'), undefined, pathname);
   }
 });

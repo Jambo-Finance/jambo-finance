@@ -11,6 +11,9 @@ const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const typescript = requireApp('typescript');
 const origin = 'http://localhost:3000';
+const ngrokOrigin = 'https://nondistortive-aleah-unsafely.ngrok-free.dev';
+const ngrokHost = new URL(ngrokOrigin).host;
+const ngrokSettings = { BETTER_AUTH_URL: ngrokOrigin, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: origin };
 const sources = await Promise.all([
   'src/configuration/local-authentication.ts',
   'src/app/api/auth/[...all]/route.ts',
@@ -64,6 +67,13 @@ function loadRoute(kind, overrides = {}) {
 function request(pathname, method = 'GET', headers = {}) {
   return new Request(origin + pathname, { method, headers: {
     host: 'localhost:3000', ...(method === 'POST' ? { origin } : {}), ...headers,
+  } });
+}
+function ngrokRequest(pathname, method = 'GET', headers = {}, body) {
+  return new Request('https://localhost:3000' + pathname, { method, body, headers: {
+    host: ngrokHost, 'x-forwarded-host': ngrokHost, 'x-forwarded-proto': 'https',
+    'x-forwarded-port': '3000', 'x-forwarded-for': '2001:db8::8',
+    ...(method === 'POST' ? { origin: ngrokOrigin } : {}), ...headers,
   } });
 }
 
@@ -138,4 +148,57 @@ test('onboarding allows only its exact path-method pairs before runtime import',
   }
   assert.equal(state.runtimeImports, 2);
   assert.equal(state.factories, 0);
+});
+
+test('production remains closed for the configured ngrok mode without importing either runtime', async () => {
+  for (const kind of ['native', 'onboarding']) {
+    const { routes, state } = loadRoute(kind, { ...ngrokSettings, NODE_ENV: 'production' });
+    const pathname = kind === 'native' ? '/api/auth/sign-up/email' : '/api/onboarding/acknowledge-recovery-codes';
+    const input = ngrokRequest(pathname, 'POST', {}, 'synthetic-input');
+    assert.equal((await routes.POST(input)).status, 404);
+    assert.equal(input.bodyUsed, false);
+    assert.equal(state.runtimeImports, 0);
+    assert.equal(state.factories, 0);
+  }
+});
+
+test('ngrok route dispatch restores the canonical URL only after admission and preserves bodies and cookies', async () => {
+  for (const kind of ['native', 'onboarding']) {
+    const { routes, state } = loadRoute(kind, ngrokSettings);
+    const pathname = kind === 'native' ? '/api/auth/sign-up/email' : '/api/onboarding/acknowledge-recovery-codes';
+    const payload = kind === 'native' ? '{"name":"Synthetic"}' : '{"recoveryCodesVersion":"synthetic-batch"}';
+    const input = ngrokRequest(pathname, 'POST', {
+      'content-type': 'application/json', cookie: 'native-session=opaque; challenge=opaque', 'sec-fetch-site': 'same-origin',
+    }, payload);
+    const response = await routes.POST(input);
+    const delivered = kind === 'native' ? state.nativeRequests[0] : state.onboardingRequests[0].request;
+    assert.equal(delivered.url, ngrokOrigin + pathname);
+    assert.equal(delivered.method, 'POST');
+    assert.equal(delivered.headers.get('cookie'), 'native-session=opaque; challenge=opaque');
+    assert.equal(delivered.headers.get('host'), ngrokHost);
+    assert.equal(await delivered.text(), payload);
+    assert.equal(input.url, 'https://localhost:3000' + pathname);
+    assert.equal(state.runtimeImports, 1);
+    if (kind === 'native') {
+      assert.equal(response.headers.get('set-cookie'), 'synthetic=opaque; HttpOnly; SameSite=Lax');
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    } else assert.deepEqual(state.onboardingRequests[0].options, { origin: ngrokOrigin });
+  }
+});
+
+test('ngrok route rejection never imports server code or consumes caller input', async () => {
+  for (const kind of ['native', 'onboarding']) {
+    const { routes, state } = loadRoute(kind, ngrokSettings);
+    const pathname = kind === 'native' ? '/api/auth/sign-up/email' : '/api/onboarding/acknowledge-recovery-codes';
+    for (const headers of [
+      { origin: 'https://other.ngrok-free.dev' }, { host: 'localhost:3000' },
+      { 'x-forwarded-proto': 'http' }, { 'x-forwarded-for': '127.0.0.1,2001:db8::8' },
+    ]) {
+      const input = ngrokRequest(pathname, 'POST', headers, 'synthetic-input');
+      assert.equal((await routes.POST(input)).status, 404);
+      assert.equal(input.bodyUsed, false);
+    }
+    assert.equal(state.runtimeImports, 0);
+    assert.equal(state.factories, 0);
+  }
 });

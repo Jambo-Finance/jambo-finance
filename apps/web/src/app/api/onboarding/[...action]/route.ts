@@ -1,4 +1,4 @@
-import { getLocalAuthenticationOrigin, isLocalAuthenticationRequest } from '@/configuration/local-authentication';
+import { admitLocalAuthenticationRequest, getLocalAuthenticationOrigin } from '@/configuration/local-authentication';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -8,14 +8,12 @@ function closed(): Response {
 }
 
 async function handleOnboarding(request: Request): Promise<Response> {
-  if (!isLocalAuthenticationRequest(request)) return closed();
-  const pathname = new URL(request.url).pathname;
-  if (!(request.method === 'GET' && pathname === '/api/onboarding/status')
-    && !(request.method === 'POST' && pathname === '/api/onboarding/acknowledge-recovery-codes')) return closed();
+  const admittedRequest = admitLocalAuthenticationRequest(request, 'onboarding');
+  if (!admittedRequest) return closed();
   const origin = getLocalAuthenticationOrigin();
   if (!origin) return closed();
   const { handleOnboardingRequest } = await import('@/server-adapters/authentication/onboarding-http');
-  return handleOnboardingRequest(request, { origin });
+  return handleOnboardingRequest(admittedRequest, { origin });
 }
 
 export { handleOnboarding as GET, handleOnboarding as POST };

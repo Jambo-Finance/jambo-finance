@@ -12,34 +12,53 @@ the local-only Auth/setup HTTP handlers, even when the development flag is set.
 ## Run the real local flow
 
 From the repository root, `pnpm --filter @jambo-finance/web dev` runs Next's normal
-development command with `--hostname localhost`. Open `http://localhost:3000/en`
-or `/sw`, then use Get started. On this Mac localhost resolves to IPv6 loopback;
-the checked listener is `::1`, not a LAN address or a guarantee that 127.0.0.1 also
-listens. Keep one canonical hostname so cookies and the passkey relying-party ID
-agree. The CLI still accepts ordinary Next options, such as `--port 3001` with a
-matching private Auth URL.
+`next dev` command. Its ordinary network binding makes the public homepage
+available through the dev server's LAN address as well as localhost. Pass
+`--hostname localhost` when a loopback-only listener is wanted. The CLI also
+accepts ordinary Next options such as `--port 3001`; the Auth/upstream settings
+and existing tunnel must use the matching port.
 
-The private development settings must contain `JAMBO_LOCAL_AUTH_ENABLED=true`
-and an exact `BETTER_AUTH_URL=http://localhost:3000`, alongside the existing
-database/Auth/SES settings. Do not commit that file. A different port requires
-the same explicit port in the URL. Restart the dev server after changing these
-settings so a previously created Auth singleton cannot retain the old origin.
-The default dev command's loopback binding is part of this local testing boundary;
-forwarded headers alone cannot prove a network peer's identity.
+Private development settings require `JAMBO_LOCAL_AUTH_ENABLED=true` and one
+exact canonical `BETTER_AUTH_URL`, alongside the existing database/Auth/SES
+settings. HTTP-only testing uses `http://localhost:3000`. Cross-device testing
+uses the owner's selected exact `https://<assigned-host>.ngrok-free.dev` origin
+and additionally requires `JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN=http://localhost:3000`.
+That upstream describes the existing ngrok forwarding target; it is not another
+public sign-in origin. Do not commit the private settings. Restart the dev server
+after an origin change so the Auth singleton, cookie configuration, redirect
+rules and passkey relying-party scope all agree.
 
 `configuration/local-authentication.ts` admits only explicitly enabled development,
-canonical localhost requests and selected native endpoint/method pairs. The API
-route handlers check it before dynamically importing the server runtime. Their
-explicit unsupported-method exports return404 rather than Next's automatic
-HEAD/OPTIONS responses. `proxy.ts` applies the same admission to localized Auth
-HTML before ordinary next-intl routing. No credential/factor implementation moves
-into those transport files.
+the configured full origin and selected native endpoint/method pairs. HTTPS mode
+validates the observed ngrok forwarding shape before restoring the public URL for
+native Auth; it does not accept every hostname in the ngrok domain family. The
+API handlers check admission before importing the server runtime. Unsupported
+methods return404 rather than Next's automatic HEAD/OPTIONS responses. `proxy.ts`
+applies the same admission to Auth HTML before ordinary next-intl routing.
+Forwarded headers alone do not authenticate a network peer, and local plain-HTTP
+Auth requests are not admitted as a second origin while HTTPS mode is selected.
 
-The standard `next.config.ts` host-matched redirects canonicalize reachable
-127.0.0.1/[::1] Auth HTML aliases before Proxy while preserving locale and query.
-This is deliberate: the pinned Next Proxy adapter normalizes loopback hostnames
-and can turn a same-path absolute redirect into a relative redirect loop. The
-config emits no such rules in production; API requests are never alias-redirected.
+In HTTP mode the standard `next.config.ts` host-matched redirects canonicalize
+reachable 127.0.0.1/[::1] Auth HTML aliases to localhost. In HTTPS mode the same
+eight EN/SW paths redirect from localhost, those loopback aliases and the private
+LAN IPv4 addresses already listed in `allowedDevOrigins` to the selected HTTPS
+origin. Host matching uses the upstream port; locale, path and query survive.
+The public homepage remains reachable at the LAN address. The pinned Next Proxy
+adapter normalizes loopback hostnames and can turn an absolute Proxy redirect
+into a relative loop, so the standard config owns these redirects. Production
+emits no rules, the canonical HTTPS host never redirects to itself, and API
+mutations are never redirected across origins.
+
+Keep the complete flow on the selected canonical origin. HTTPS supplies the
+secure origin needed by native Secure cookies and WebAuthn; physical device
+support still needs acceptance. Localhost
+cookies do not transfer to that hostname, and existing localhost passkeys are
+scoped to their original relying-party ID; the ngrok hostname needs its own
+native passkey registration. Password plus authenticator/recovery sign-in remains available.
+The frontend still keeps QR/recovery plaintext only in its mounted provider,
+never in persistent browser storage. A document reload, origin change or locale
+remount resumes server facts and may require explicit replacement when the
+plaintext batch has been lost.
 
 The existing SES sender now optionally reads `SES_FEEDBACK_ADDRESS` for delivery
 failure/complaint forwarding. It remains separate from `SES_FROM_ADDRESS` and

@@ -283,15 +283,20 @@ Client tests cover maintained dispatch, device-trust refusal, safe errors and
 per-operation Retry-After observation. These layers complement native endpoint
 suites and actual browser checks; neither replaces the other's evidence.
 
-The selection also includes 26 local-admission, route-loading, redirect and email
+The selection also includes local-admission, route-loading, redirect and email
 sender checks. They execute saved configuration and route modules with explicit
 environments, proving production rejection even when local opt-in is true and
 checking that denied requests never load the Auth runtime. Redirect checks use
-the installed Next matcher and URL classes to preserve absolute localhost
-destinations for the two loopback aliases without the Proxy normalization loop.
+the installed Next matcher and URL classes to preserve absolute destinations
+without the Proxy normalization loop. HTTP mode retains the two loopback aliases;
+HTTPS mode redirects all eight EN/SW Auth paths from localhost, loopback aliases
+and already-listed private LAN IPv4 hosts using the upstream port. They preserve
+queries and exclude the canonical host, wrong ports, other public/private hosts
+and every API. These matcher tests do not start a listener or tunnel and do not
+establish tablet, Secure-cookie or physical passkey acceptance.
 The sender's SDK double checks separate From/Reply-To/feedback destinations,
 disabled engagement tracking and confirmed delivery requests/retries. None of
-these 26 checks loads private settings, contacts AWS or sends email.
+these checks loads private settings, contacts AWS or sends email.
 
 The application's eight Auth routes now mount the native provider only under
 explicit local-development admission. Local handlers dispatch the selected native

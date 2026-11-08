@@ -1,5 +1,5 @@
 import { toNextJsHandler } from 'better-auth/next-js';
-import { isAllowedLocalAuthenticationEndpoint } from '@/configuration/local-authentication';
+import { admitLocalAuthenticationRequest } from '@/configuration/local-authentication';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -10,10 +10,11 @@ function closed(): Response {
 
 async function handleAuthentication(request: Request): Promise<Response> {
   // Check admission before loading the runtime, opening a pool or reading secrets.
-  if (!isAllowedLocalAuthenticationEndpoint(request)) return closed();
+  const admittedRequest = admitLocalAuthenticationRequest(request, 'native');
+  if (!admittedRequest) return closed();
   const { getAuthentication } = await import('@/server-adapters/authentication/server');
   const handlers = toNextJsHandler(getAuthentication());
-  const response = await (request.method === 'GET' ? handlers.GET(request) : handlers.POST(request));
+  const response = await (admittedRequest.method === 'GET' ? handlers.GET(admittedRequest) : handlers.POST(admittedRequest));
   response.headers.set('Cache-Control', 'private, no-store');
   return response;
 }

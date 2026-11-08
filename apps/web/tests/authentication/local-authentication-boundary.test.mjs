@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 
-const { Request } = globalThis;
+const { AbortController, Request } = globalThis;
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const typescript = requireApp('typescript');
@@ -15,6 +15,9 @@ const compiled = typescript.transpileModule(source, { compilerOptions: {
   module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022,
 } }).outputText;
 const origin = 'http://localhost:3000';
+const ngrokOrigin = 'https://nondistortive-aleah-unsafely.ngrok-free.dev';
+const ngrokHost = new URL(ngrokOrigin).host;
+const ngrokSettings = { BETTER_AUTH_URL: ngrokOrigin, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: origin };
 function load(overrides = {}) {
   const exports = {};
   const env = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: origin, ...overrides };
@@ -26,6 +29,15 @@ function load(overrides = {}) {
 function request(pathname = '/api/auth/get-session', { urlOrigin = origin, method = 'GET', headers = {} } = {}) {
   return new Request(urlOrigin + pathname, { method, headers: {
     host: new URL(urlOrigin).host, ...(method === 'POST' ? { origin } : {}), ...headers,
+  } });
+}
+function ngrokRequest(pathname = '/api/auth/get-session', {
+  urlOrigin = 'https://localhost:3000', method = 'GET', headers = {}, body, signal,
+} = {}) {
+  return new Request(urlOrigin + pathname, { method, body, signal, headers: {
+    host: ngrokHost, 'x-forwarded-host': ngrokHost, 'x-forwarded-proto': 'https',
+    'x-forwarded-port': '3000', 'x-forwarded-for': '2001:db8::8',
+    ...(method === 'POST' ? { origin: ngrokOrigin } : {}), ...headers,
   } });
 }
 
@@ -155,4 +167,116 @@ test('HTML path recognition is exact and does not expose adjacent preview or app
     '/en/register?x=1', '/en/registering', '/api/auth/sign-up/email']) {
     assert.equal(config.isLocalAuthenticationPagePath(pathname), false, pathname);
   }
+});
+
+test('ngrok HTTPS requires explicit canonical public origin and a canonical loopback upstream', () => {
+  const config = load(ngrokSettings);
+  assert.equal(config.getLocalAuthenticationOrigin(), ngrokOrigin);
+  for (const BETTER_AUTH_URL of ['http://' + ngrokHost, ngrokOrigin + '/', ngrokOrigin + ':443',
+    ngrokOrigin + '?x=1', 'https://sub.' + ngrokHost, 'https://example.ngrok-free.dev.evil.test',
+    'https://example.ngrok-free.app', 'https://-example.ngrok-free.dev']) {
+    assert.equal(load({ ...ngrokSettings, BETTER_AUTH_URL }).getLocalAuthenticationOrigin(), undefined, BETTER_AUTH_URL);
+  }
+  for (const JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN of [undefined, '', origin + '/', 'http://localhost',
+    'https://localhost:3000', 'http://127.0.0.1:3000', 'http://192.168.1.94:3000', 'http://localhost:0']) {
+    assert.equal(load({ ...ngrokSettings, JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN }).getLocalAuthenticationOrigin(), undefined);
+  }
+  for (const NODE_ENV of ['production', 'test']) {
+    const closed = load({ ...ngrokSettings, NODE_ENV });
+    assert.equal(closed.getLocalAuthenticationOrigin(), undefined);
+    assert.equal(closed.admitLocalAuthenticationRequest(ngrokRequest(), 'native'), undefined);
+  }
+});
+
+test('the observed ngrok and Next transport shape admits only the fully selected public host', () => {
+  const config = load(ngrokSettings);
+  assert.equal(config.isLocalAuthenticationRequest(ngrokRequest()), true);
+  assert.equal(config.isLocalAuthenticationRequest(ngrokRequest(undefined, { urlOrigin: ngrokOrigin })), true);
+  assert.equal(config.isLocalAuthenticationRequest(ngrokRequest(undefined, { headers: { 'x-forwarded-for': '203.0.113.8' } })), true);
+  assert.equal(config.isLocalAuthenticationRequest(ngrokRequest(undefined, { headers: { 'x-real-ip': '2001:db8::8' } })), true);
+  for (const urlOrigin of ['http://localhost:3000', 'https://localhost:3001', 'https://127.0.0.1:3000',
+    'https://192.168.1.94:3000', 'https://other.ngrok-free.dev']) {
+    assert.equal(config.isLocalAuthenticationRequest(ngrokRequest(undefined, { urlOrigin })), false, urlOrigin);
+  }
+  for (const host of ['localhost:3000', '127.0.0.1:3000', 'other.ngrok-free.dev', ngrokHost + ':443', ngrokHost + ',evil.test']) {
+    assert.equal(config.isLocalAuthenticationRequest(ngrokRequest(undefined, { headers: { host } })), false, host);
+  }
+  // Another origin in the provider family can be selected explicitly, but that
+  // never trusts requests to all other hosts in that family.
+  assert.equal(load({ ...ngrokSettings, BETTER_AUTH_URL: 'https://other.ngrok-free.dev' })
+    .isLocalAuthenticationRequest(ngrokRequest()), false);
+});
+
+test('ngrok rejects missing or injected forwarding values before the native handler can trust them', () => {
+  const config = load(ngrokSettings);
+  for (const name of ['x-forwarded-host', 'x-forwarded-proto', 'x-forwarded-port', 'x-forwarded-for']) {
+    const input = ngrokRequest(); input.headers.delete(name);
+    assert.equal(config.isLocalAuthenticationRequest(input), false, name);
+  }
+  for (const headers of [
+    { 'x-forwarded-host': 'other.ngrok-free.dev' }, { 'x-forwarded-host': ngrokHost + ',evil.test' },
+    { 'x-forwarded-proto': 'http' }, { 'x-forwarded-proto': 'http, https' }, { 'x-forwarded-proto': 'https,https' },
+    { 'x-forwarded-port': '443' }, { 'x-forwarded-port': '3001' }, { 'x-forwarded-port': '3000,443' },
+    { 'x-forwarded-for': '127.0.0.1,203.0.113.8' }, { 'x-forwarded-for': '203.0.113.8,' },
+    { 'x-forwarded-for': 'unknown' }, { 'x-forwarded-for': '::1%lo0' }, { 'x-forwarded-for': '203.0.113.8:443' },
+    { 'x-real-ip': '203.0.113.9' }, { forwarded: 'host=' + ngrokHost + ';proto=https' },
+  ]) assert.equal(config.admitLocalAuthenticationRequest(ngrokRequest(undefined, { headers }), 'native'), undefined);
+});
+
+test('ngrok mutations retain exact Origin and Fetch Metadata checks while email-link navigation works', () => {
+  const config = load(ngrokSettings);
+  assert.ok(config.admitLocalAuthenticationRequest(ngrokRequest('/api/auth/sign-up/email', { method: 'POST' }), 'native'));
+  const missing = ngrokRequest('/api/auth/sign-up/email', { method: 'POST' }); missing.headers.delete('origin');
+  assert.equal(config.admitLocalAuthenticationRequest(missing, 'native'), undefined);
+  for (const origin of ['', 'null', 'http://localhost:3000', 'https://other.ngrok-free.dev']) {
+    assert.equal(config.admitLocalAuthenticationRequest(ngrokRequest('/api/auth/sign-up/email', {
+      method: 'POST', headers: { origin },
+    }), 'native'), undefined);
+  }
+  for (const value of ['cross-site', 'same-site', 'none']) {
+    assert.equal(config.admitLocalAuthenticationRequest(ngrokRequest('/api/auth/sign-up/email', {
+      method: 'POST', headers: { 'sec-fetch-site': value },
+    }), 'native'), undefined);
+  }
+  const emailReturn = config.admitLocalAuthenticationRequest(ngrokRequest('/api/auth/verify-email?token=synthetic&callbackURL=%2Fsw%2Fverify-email', {
+    headers: { 'sec-fetch-site': 'cross-site' },
+  }), 'native');
+  assert.equal(emailReturn.url, ngrokOrigin + '/api/auth/verify-email?token=synthetic&callbackURL=%2Fsw%2Fverify-email');
+});
+
+test('admission normalizes only selected endpoints and preserves native request body, cookies and cancellation', async () => {
+  const config = load(ngrokSettings);
+  const controller = new AbortController();
+  const payload = '{"recoveryCodesVersion":"synthetic-batch"}';
+  const input = ngrokRequest('/api/onboarding/acknowledge-recovery-codes', {
+    method: 'POST', body: payload, signal: controller.signal,
+    headers: { cookie: 'native-session=opaque; challenge=opaque', 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+  });
+  const admitted = config.admitLocalAuthenticationRequest(input, 'onboarding');
+  assert.ok(admitted instanceof Request);
+  assert.notEqual(admitted, input);
+  assert.equal(admitted.url, ngrokOrigin + '/api/onboarding/acknowledge-recovery-codes');
+  assert.equal(admitted.method, 'POST');
+  assert.equal(admitted.headers.get('cookie'), input.headers.get('cookie'));
+  assert.equal(admitted.headers.get('content-type'), 'application/json');
+  assert.equal(admitted.headers.get('host'), ngrokHost);
+  assert.equal(admitted.signal.aborted, false);
+  controller.abort();
+  assert.equal(admitted.signal.aborted, true);
+  assert.equal(await admitted.text(), payload);
+  assert.equal(input.url, 'https://localhost:3000/api/onboarding/acknowledge-recovery-codes');
+  const canonical = ngrokRequest(undefined, { urlOrigin: ngrokOrigin });
+  assert.equal(config.admitLocalAuthenticationRequest(canonical, 'native'), canonical);
+  const direct = request();
+  assert.equal(load().admitLocalAuthenticationRequest(direct, 'native'), direct);
+
+  for (const [pathname, method, surface] of [
+    ['/api/auth/two-factor/disable', 'POST', 'native'], ['/api/auth/sign-up/email', 'GET', 'native'],
+    ['/api/onboarding/status', 'POST', 'onboarding'], ['/api/onboarding/unknown', 'POST', 'onboarding'],
+    ['/api/auth/get-session', 'GET', 'onboarding'], ['/api/onboarding/status', 'GET', 'native'],
+  ]) assert.equal(config.admitLocalAuthenticationRequest(ngrokRequest(pathname, { method }), surface), undefined);
+  const rejected = ngrokRequest('/api/auth/sign-up/email', { method: 'POST', body: payload, headers: { origin: 'https://evil.test' } });
+  assert.equal(config.admitLocalAuthenticationRequest(rejected, 'native'), undefined);
+  assert.equal(rejected.bodyUsed, false);
+  assert.equal(await rejected.text(), payload);
 });
