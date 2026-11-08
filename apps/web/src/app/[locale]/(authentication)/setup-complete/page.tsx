@@ -13,5 +13,5 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default function SetupCompletePage({ params }: PageProps) {
-  return renderOnboardingPage("setup-complete", params);
+  return renderOnboardingPage(params);
 }

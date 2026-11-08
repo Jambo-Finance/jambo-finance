@@ -1,10 +1,18 @@
 import createMiddleware from 'next-intl/middleware';
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { getLocalAuthenticationOrigin,
+  isLocalAuthenticationPagePath, isLocalAuthenticationRequest } from './configuration/local-authentication';
 import { routing } from './localization/routing';
 
 const handleLocaleRouting = createMiddleware(routing);
 
 export default function proxy(request: NextRequest) {
+  if (getLocalAuthenticationOrigin() && isLocalAuthenticationPagePath(request.nextUrl.pathname)) {
+    if (!isLocalAuthenticationRequest(request)) {
+      return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
+    }
+  }
+
   // Preserve next-intl's URL/cookie handling without automatic browser-language selection.
   const headers = new Headers(request.headers);
   headers.set('accept-language', routing.defaultLocale);

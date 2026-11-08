@@ -116,6 +116,10 @@ if (selection === 'all' || selection === 'onboarding') {
     'tests/authentication/onboarding-client.test.mjs',
     'tests/authentication/onboarding-store.test.mjs',
     'tests/authentication/onboarding-server.test.mjs',
+    'tests/authentication/local-authentication-boundary.test.mjs',
+    'tests/authentication/local-authentication-routes.test.mjs',
+    'tests/authentication/local-authentication-redirects.test.mjs',
+    'tests/authentication/email-sender.test.mjs',
   ], {
     cwd: app, stdio: 'inherit', timeout: 120_000,
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',

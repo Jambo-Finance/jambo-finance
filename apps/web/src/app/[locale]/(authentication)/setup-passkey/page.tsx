@@ -13,5 +13,5 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default function PasskeySetupPage({ params }: PageProps) {
-  return renderOnboardingPage("passkey-setup", params);
+  return renderOnboardingPage(params);
 }

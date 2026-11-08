@@ -42,7 +42,7 @@ function NativeSessionControls() {
   </div>;
 }
 
-function NativeOnboardingContent({ locale, messages }: { locale: Locale; messages: NativeOnboardingMessages }) {
+export function NativeOnboardingContent({ locale, messages }: { locale: Locale; messages: NativeOnboardingMessages }) {
   const common = useTranslations('Common');
   const native = useOnboarding().native;
   const [logoutError, setLogoutError] = useState('');

@@ -1,11 +1,54 @@
 # Onboarding UI: code walkthrough and debugging guide
 
 This feature includes the November 7, 2026 owner-selected connected native
-onboarding batch and the earlier six-screen UI fixture. The normal development
-routes `/en/register` and `/sw/register` still use explicitly labeled synthetic
-data. The real-operation `NativeOnboardingExperience` is mounted by the isolated
-browser runner. Production returns404 for the fixture routes, and no public
-Better Auth handler has been added. The connected-code walkthrough follows below.
+onboarding batch and the earlier six-screen UI fixture. The normal application
+routes `/en/register` and `/sw/register` now use real Better Auth operations when
+the explicit local-development configuration is enabled. They contain no fixture
+notice, sample-code controls or captured-email controls. The local application
+uses the configured SES sender; the isolated browser runner retains captured mail
+for its synthetic accounts. Production returns404 for all eight Auth pages and
+the local-only Auth/setup HTTP handlers, even when the development flag is set.
+
+## Run the real local flow
+
+From the repository root, `pnpm --filter @jambo-finance/web dev` runs Next's normal
+development command with `--hostname localhost`. Open `http://localhost:3000/en`
+or `/sw`, then use Get started. On this Mac localhost resolves to IPv6 loopback;
+the checked listener is `::1`, not a LAN address or a guarantee that 127.0.0.1 also
+listens. Keep one canonical hostname so cookies and the passkey relying-party ID
+agree. The CLI still accepts ordinary Next options, such as `--port 3001` with a
+matching private Auth URL.
+
+The private development settings must contain `JAMBO_LOCAL_AUTH_ENABLED=true`
+and an exact `BETTER_AUTH_URL=http://localhost:3000`, alongside the existing
+database/Auth/SES settings. Do not commit that file. A different port requires
+the same explicit port in the URL. Restart the dev server after changing these
+settings so a previously created Auth singleton cannot retain the old origin.
+The default dev command's loopback binding is part of this local testing boundary;
+forwarded headers alone cannot prove a network peer's identity.
+
+`configuration/local-authentication.ts` admits only explicitly enabled development,
+canonical localhost requests and selected native endpoint/method pairs. The API
+route handlers check it before dynamically importing the server runtime. Their
+explicit unsupported-method exports return404 rather than Next's automatic
+HEAD/OPTIONS responses. `proxy.ts` applies the same admission to localized Auth
+HTML before ordinary next-intl routing. No credential/factor implementation moves
+into those transport files.
+
+The standard `next.config.ts` host-matched redirects canonicalize reachable
+127.0.0.1/[::1] Auth HTML aliases before Proxy while preserving locale and query.
+This is deliberate: the pinned Next Proxy adapter normalizes loopback hostnames
+and can turn a same-path absolute redirect into a relative redirect loop. The
+config emits no such rules in production; API requests are never alias-redirected.
+
+The existing SES sender now optionally reads `SES_FEEDBACK_ADDRESS` for delivery
+failure/complaint forwarding. It remains separate from `SES_FROM_ADDRESS` and
+ordinary `SES_REPLY_TO_ADDRESS`. Verifying a test inbox in SES changes neither
+its mailbox provider nor domain MX records. Sandbox delivery still requires a
+verified recipient. A successful SDK submission alone is not inbox-delivery proof.
+The November7 local run used owner-confirmed simulator feedback before its live
+verification email. New email visual templates remain a separately owned design
+deliverable; the current verification callback still supplies its localized text.
 
 ## Start with the separate test boundaries
 
@@ -22,33 +65,46 @@ browser runner exercises real forms, native cookies, verification, TOTP and batc
 acknowledgement with test-owned accounts and captured email. See
 `tests/authentication/README.md` for the different test boundaries.
 
-## Follow one preview request through the files
+## Follow one application request through the files
 
 1. Next.js opens `app/[locale]/(authentication)/register/page.tsx`. Its route group
    is a folder for sharing a layout; `(authentication)` never appears in the URL.
-   The other five pages follow the same small pattern. They select a semantic
-   screen name, request metadata and ask the common renderer for their content.
-2. The route-group `layout.tsx` checks development mode and the locale, then
+   The other seven pages follow the same small pattern. They select their own
+   metadata and ask the common renderer for the native content.
+2. The route-group `layout.tsx` checks the explicit local configuration and locale, then
    renders the existing header, slideshow and `AuthenticationLayout` once around
-   the changing page. The test notice and controls sit in the footer, outside the
-   form. This layout owns the preview provider; the global locale layout is unchanged.
-3. `onboarding-page.tsx` gets the selected page's JSON and shared labels. It sends
-   only `Page` and `Common` messages to that screen's client provider. Its metadata
-   helper reads the same page's `Metadata` keys and marks the fixture non-indexable.
-   Both the route layout and renderer reject non-development requests.
-4. `onboarding-screen.tsx` selects the panel component. Each panel asks
+   the changing page. Its single `NativeOnboardingRouteProvider` survives same-locale
+   page transitions, keeping the QR/recovery-code/version tuple in private memory.
+   The global locale layout and shared frame remain unchanged.
+3. `onboarding-page.tsx` loads the selected locale's existing eight page catalogs
+   and common labels. The native content supplies the active screen's `Page`
+   messages; metadata reads the current URL's page JSON and remains non-indexable.
+   Both the route layout and renderer reject disabled or production requests.
+4. `onboarding-native-route.tsx` connects the native screen to the normal
+   next-intl router. After status is settled, it replaces the URL with the screen
+   selected from current server facts. Opening a setup URL is not permission to
+   skip registration, verification or current-batch acknowledgement.
+5. `onboarding-screen.tsx` selects the panel component. Each panel asks
    `useOnboarding()` for progress and operations. It does not import the database,
    an Auth server, SES or a native Auth client.
-5. `onboarding-preview-provider.tsx` answers those preview operations with
-   synthetic success/failure. `onboarding-context.tsx` describes their input/output
-   shape. The separate native provider implements that shared UI contract with
-   real operations; it is not selected by these fixture routes.
+6. `onboarding-native-provider.tsx` supplies the existing maintained native client
+   and setup facade. `onboarding-context.tsx` is the shared UI contract. The old
+   `onboarding-preview-provider.tsx` remains a fixture owner and is not mounted by
+   application Auth routes.
+
+`onboarding-native-routes.ts` lists registration, email verification, sign-in,
+challenge, authenticator setup, recovery codes, optional passkey and completion.
+Anonymous email/challenge URLs choose an entry form only: the native verifier
+still requires its signed challenge cookie. The verification return goes to the
+localized `/verify-email?onboarding=sign-in`; native errors reuse the existing
+expired/invalid-link messages. The return hint proves no verification. The final
+completion button returns to the localized homepage, not a protected case resource.
 
 `onboarding-introduction.tsx` uses the standard localized pathname to choose the
 supporting card's heading and description. Header language/theme controls, logo,
 slideshow and the existing shared Button remain their existing owners.
 
-## How preview progress works
+## How the retained preview model works
 
 `onboarding-state.ts` is a plain TypeScript model: it has no React, network or
 database dependencies. `initialOnboardingProgress()` creates the empty starting
@@ -67,7 +123,7 @@ These rules prevent misleading screen progression. They are not authorization:
 real protected resources must read the current server session, factor evidence
 and application access policy even if the browser shows a completed checklist.
 
-## What each preview panel implements
+## What the earlier preview exercise implements
 
 - **Registration:** reads the native form values on submit; validates name, email,
   password length and confirmation; associates errors with fields; focuses the
@@ -173,8 +229,9 @@ canvas's older fixed 480px form. The canvas itself was not changed.
 Each screen has `en.json` and `sw.json` below
 `message-catalogs/authentication/<semantic-page-name>/`. Change the page's visible
 copy or metadata there. Repeated test/footer labels live in `shared`, and the
-standard request loader merges namespaces. The client receives the active page's
-messages rather than all six page catalogs. The earlier UI-batch checks covered
+standard request loader merges namespaces. Native route content receives the eight
+page catalogs for the selected locale and gives each active panel its own messages;
+the original preview renderer supplied only one page at a time. The earlier UI-batch checks covered
 320 paired text entries; this historical count is not a current catalog total or
 native Tanzanian Swahili language review. Later language and metadata receipts
 are recorded separately in the current learning checkpoint.
@@ -190,10 +247,10 @@ are recorded separately in the current learning checkpoint.
 | Wrong inline validation/focus | `RegistrationForm`, `validateRegistration`, then TextField IDs |
 | Button stays pending or late navigation occurs | `useOnboardingAction`, provider revision and component lifetime |
 | Old recovery checkbox continues after replacement | Current batch ID, checked version and acknowledgement callback |
-| Locale switch loses sample progress | Stable preview-store snapshot/subscription; never put passwords in it |
-| Restart leaves typed values | `viewRevision` Fragment remount and reset handler |
-| Test controls cover an action | Their close/focus handler; they close after a selection or restart |
-| Production shows a fixture screen | Both development guards and production HTTP checks; treat as a blocker |
+| Step transition loses newly generated codes | Layout-owned native provider, active account/session/version and unexpected-rotation reconciliation |
+| Full reload or locale remount loses codes | Expected private-memory boundary; server resume requires explicit replacement when plaintext is gone |
+| URL shows the previous step | Native route synchronizer and current status/loading/write state |
+| Production shows an Auth screen or handler | Explicit local configuration, route admission and production HTTP checks; treat as a blocker |
 
 ## Checks and practical limits
 
@@ -215,14 +272,16 @@ were observed; they are recorded without claiming a verified cause or zero warni
 ## Page metadata and existing social-preview artwork
 
 `getOnboardingMetadata()` in `onboarding-page.tsx` reads each page's JSON
-`Metadata.title`, `Metadata.description` and `Metadata.imageAlt`. The title and
+`Metadata.title`, `Metadata.description` and the six setup pages' `Metadata.imageAlt`. The title and
 description are reused in the normal page metadata, Open Graph and Twitter card.
 One `socialPreviewImage` object holds the page's static PNG path,1200×630
 dimensions, `image/png` type and localized alt text; both card formats reference
 that same object. This avoids different filenames or descriptions drifting apart.
 
 The screen name selects a PNG under `/images/authentication/social-previews/`.
-`onboardingRoutes[screen]` supplies the clean page path. The locale layout's
+`nativeOnboardingRoutes[screen]` supplies the clean page path. Sign-in and challenge
+reuse their existing title/description and have no new social-preview image.
+The locale layout's
 existing `metadataBase` turns these relative paths into absolute
 `https://jambofinance.com/...` metadata URLs. No submitted account data, query
 string, token or recovery code participates in either URL or image generation.
@@ -246,9 +305,9 @@ deployment result. A social scraper can request the image directly when the
 associated page is eventually available; the form does not need to download it.
 
 The artwork is generic and publicly served; the page's access policy is separate.
-The existing `noindex, nofollow`, route-layout development guard and page-renderer
-guard are retained. The final standalone check returned404 for all twelve Auth
-fixture URLs and checked Auth endpoints while all six PNGs returned200 with
+The existing `noindex, nofollow`, route-layout guard and page-renderer guard are
+retained under the explicit local configuration. The earlier export's standalone
+check returned404 for all twelve Auth fixture URLs and checked Auth endpoints while all six PNGs returned200 with
 correct MIME and exact hashes. Adding an image does not open an Auth route.
 
 The bounded export/integration receipt is
@@ -258,17 +317,18 @@ preview/crawler acceptance remain pending.
 
 ## Connected native onboarding
 
-`NativeOnboardingExperience` is the separately mountable real-operation experience.
-It reuses these forms inside the existing Auth frame. The normal application route
-group continues to use `OnboardingPreviewProvider` in development and return404 in
-production. No public Auth catch-all is installed by the native experience.
+`NativeOnboardingExperience` remains the separately mountable real-operation
+experience used by the isolated host. The application route group now shares its
+`NativeOnboardingContent` and native provider through the layout-owned route bridge.
+Its routes and HTTP handlers are explicitly local-development-only and return404
+in production. Importing the reusable experience alone opens no handler.
 
 An isolated Next host loads `getNativeOnboardingMessages(locale)`, passes its exact
 public loopback `origin`, and renders `NativeOnboardingExperience`. The loader reads
 the eight selected-locale page catalogs plus common labels. It never imports local
 design/docs artifacts. The experience supplies the active page's translator and
-owns internal screen navigation, so it needs no real signup/signin application
-route. The host separately supplies native Auth and setup facade transport.
+owns internal screen navigation. This isolated host does not depend on the normal
+application routes and separately supplies native Auth and setup facade transport.
 
 ### The request path and actual ownership
 
@@ -283,8 +343,10 @@ safe error codes select known catalog keys instead of displaying raw API text.
 state. `onboarding-native-provider.tsx` connects it to React with
 `useSyncExternalStore`. A provider instance owns one store, with no module-global
 account/secret registry. SSR creates only empty initial state and makes no request.
-The same mounted origin survives locale-prop changes; an origin change remounts it.
-A full reload loses its private memory and resumes through the server.
+The isolated host can preserve a mounted provider through locale-prop changes.
+Application same-locale step navigation also preserves it. A full document reload
+or locale-segment remount loses private memory and resumes through the server;
+there is deliberately no persistent or module-global secret registry.
 
 `server-adapters/authentication/onboarding.ts` reads the current account setup facts.
 It resolves the supported native session before its transaction, locks user then
@@ -295,7 +357,8 @@ Contradictory or unavailable state fails closed. `setupComplete` means verified
 email, confirmed authenticator and acknowledgement of the current recovery batch.
 It never grants staff, case, document, export or signing authority.
 
-`onboarding-http.ts` exposes this only as an unrouted request function:
+`onboarding-http.ts` supplies the existing request function mounted by the
+development-only application handlers or isolated host:
 
 ```text
 GET  /api/onboarding/status
@@ -306,8 +369,10 @@ POST /api/onboarding/acknowledge-recovery-codes
 The host supplies the trusted origin. The facade enforces exact URL/Host/Origin
 and same-origin Fetch Metadata, bounded JSON input and private/no-store responses.
 Acknowledgement invokes the existing caller-transaction/exact-batch helper; it
-does not implement a second recovery system. The host must mount these functions
-explicitly in its isolated transport; importing them opens no application route.
+does not implement a second recovery system. Application handlers additionally
+require the canonical local origin and explicit development admission before
+importing the server. The isolated host mounts the same functions in its separate
+transport; importing the facade opens no route.
 
 ### Follow one real account
 

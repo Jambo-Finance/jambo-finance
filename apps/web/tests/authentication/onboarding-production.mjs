@@ -18,19 +18,21 @@ const buildId = (await readFile(path.join(app, '.next/BUILD_ID'), 'utf8')).trim(
 await cp(path.join(app, 'public'), path.join(standalone, 'public'), { recursive: true, force: true });
 await cp(path.join(app, '.next/static'), path.join(standalone, '.next/static'), { recursive: true, force: true });
 const listener = net.createServer();
-await new Promise((resolve, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', resolve); });
+await new Promise((resolve, reject) => { listener.once('error', reject); listener.listen(0, 'localhost', resolve); });
 const port = listener.address().port;
 await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
-const origin = `http://127.0.0.1:${port}`;
-// No application environment, DB URL, Auth secret, AWS profile or live service
-// configuration reaches this route-closure check.
+const origin = `http://localhost:${port}`;
+// Exercise an accidentally enabled public local flag in production. No DB URL,
+// Auth secret, AWS profile or live-service credential reaches this check.
 const child = spawn(process.execPath, [path.join(standalone, 'server.js')], {
-  cwd: standalone, env: { PATH: process.env.PATH, NODE_ENV: 'production', HOSTNAME: '127.0.0.1', PORT: String(port) },
+  cwd: standalone, env: { PATH: process.env.PATH, NODE_ENV: 'production', HOSTNAME: 'localhost', PORT: String(port),
+    JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: origin },
   stdio: 'ignore',
 });
 let exited = false;
 const exit = new Promise(resolve => child.once('exit', () => { exited = true; resolve(); }));
-const report = { checkedAt: new Date().toISOString(), buildId, status: 'PENDING', routes: [], images: [], serverStopped: false };
+const report = { checkedAt: new Date().toISOString(), buildId, status: 'PENDING', localOptInEnabled: true,
+  routes: [], homepages: [], images: [], serverStopped: false };
 try {
   let ready = false;
   for (let attempt = 0; attempt < 100 && !exited; attempt++) {
@@ -45,15 +47,27 @@ try {
   }
   checks.push(['/api/auth/ok', 'GET', 404], ['/api/auth/sign-up/email', 'POST', 404],
     ['/api/auth/sign-in/email', 'POST', 404], ['/api/auth/sign-out', 'POST', 404],
+    ['/api/auth/get-session', 'GET', 404], ['/api/auth/get-session', 'HEAD', 404],
+    ['/api/auth/get-session', 'OPTIONS', 404], ['/api/auth/verify-email', 'GET', 404],
+    ['/api/auth/passkey/generate-register-options', 'GET', 404],
+    ['/api/auth/passkey/generate-authenticate-options', 'GET', 404],
+    ['/api/auth/passkey/verify-registration', 'POST', 404], ['/api/auth/passkey/verify-authentication', 'POST', 404],
     ['/api/onboarding/status', 'GET', 404], ['/api/onboarding/acknowledge-recovery-codes', 'POST', 404],
     ['/api/session-policy/status', 'GET', 404], ['/api/session-policy/activity', 'POST', 404],
     ['/api/session-policy/lock', 'POST', 404],
     ['/en', 'GET', 200], ['/sw', 'GET', 200], ['/healthz', 'GET', 200], ['/en/preview/slideshow', 'GET', 404]);
   for (const [pathname, method, expected] of checks) {
-    const response = await fetch(origin + pathname, { method, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+    const response = await fetch(origin + pathname, { method, redirect: 'manual', signal: AbortSignal.timeout(5000),
+      headers: { Origin: origin, 'Sec-Fetch-Site': 'same-origin' } });
     report.routes.push({ path: pathname, method, status: response.status, expected });
-    await response.body?.cancel();
     assert.equal(response.status, expected, pathname);
+    if (pathname === '/en' || pathname === '/sw') {
+      const html = await response.text();
+      const pendingButtons = html.match(/<button\b(?=[^>]*aria-disabled="true")(?=[^>]*data-jambo-finance-pending-destination="registration")[^>]*>/g) ?? [];
+      assert(pendingButtons.length >= 2, `${pathname}: homepage registration actions must remain disabled in production.`);
+      assert(!/<a\b[^>]*href="\/(?:en|sw)\/register(?:[?"#])/i.test(html), `${pathname}: production homepage must not link to local registration.`);
+      report.homepages.push({ path: pathname, disabledRegistrationActions: pendingButtons.length, registrationLinks: 0 });
+    } else await response.body?.cancel();
   }
   for (const screen of ['registration', 'email-verification', 'authenticator-setup', 'recovery-codes', 'passkey-setup', 'setup-complete']) {
     const pathname = `/images/authentication/social-previews/${screen}.png`;

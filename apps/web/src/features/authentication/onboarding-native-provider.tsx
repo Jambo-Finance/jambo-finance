@@ -30,10 +30,12 @@ async function readResponse(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-export function NativeOnboardingProvider({ origin, children, reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
+export function NativeOnboardingProvider({ origin, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
+  initialScreen?: 'registration' | 'sign-in' | 'email-verification' | 'challenge';
+  verificationReturnPath?: string;
   reauthenticationKey?: string | number;
   onComplete?: (status: OnboardingStatus) => void;
   onSignOut?: () => void;
@@ -47,7 +49,8 @@ export function NativeOnboardingProvider({ origin, children, reauthenticationKey
     const client = createNativeAuthenticationClient(origin);
     return createNativeOnboardingStore({
       client,
-      callbackURL: `${origin}/?onboarding=sign-in`,
+      initialScreen,
+      callbackURL: verificationReturnPath === '/' ? `${origin}/?onboarding=sign-in` : `${origin}${verificationReturnPath}`,
       async readStatus() {
         const response = await fetch(`${origin}/api/onboarding/status`, {
           credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15_000),
@@ -104,7 +107,8 @@ export function NativeOnboardingProvider({ origin, children, reauthenticationKey
     mounted.current = true;
     publishedStatus.current = undefined;
     callbacks.current.onSessionChange?.(null);
-    if (new URL(window.location.href).searchParams.get('onboarding') === 'sign-in') store.navigate('sign-in');
+    const returnParameters = new URL(window.location.href).searchParams;
+    if (returnParameters.get('onboarding') === 'sign-in' && !returnParameters.has('error')) store.navigate('sign-in');
     void store.refresh();
     const restore = () => { if (document.visibilityState === 'visible') void store.refresh(); };
     window.addEventListener('focus', restore);

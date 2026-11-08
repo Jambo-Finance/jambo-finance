@@ -6,11 +6,17 @@ import type { NativeOnboardingScreen } from './onboarding-native-contract';
 
 export type NativeOnboardingMessages = {
   common: AbstractIntlMessages;
-  pages: Record<NativeOnboardingScreen, AbstractIntlMessages>;
+  pages: Record<NativeOnboardingScreen, AbstractIntlMessages & {
+    Metadata: {
+      title: string;
+      description: string;
+      imageAlt?: string;
+    };
+  }>;
 };
 
-// The temporary native host receives only its selected locale. Application code
-// reads these owned catalogs directly; no design/docs artifact is a dependency.
+// Both the application routes and isolated host receive only their selected
+// locale from owned catalogs; no design/docs artifact is a dependency.
 export async function getNativeOnboardingMessages(locale: Locale): Promise<NativeOnboardingMessages> {
   const [shared, registration, verification, authenticator, recovery, passkey, complete, signIn, challenge] = await Promise.all([
     import(`../../../message-catalogs/authentication/shared/${locale}.json`),

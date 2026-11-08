@@ -14,6 +14,7 @@ function createEmailSender() {
   const fromAddress = process.env.SES_FROM_ADDRESS?.trim();
   const configurationSetName = process.env.SES_CONFIGURATION_SET?.trim();
   const replyToAddress = process.env.SES_REPLY_TO_ADDRESS?.trim();
+  const feedbackAddress = process.env.SES_FEEDBACK_ADDRESS?.trim();
 
   if (!region) {
     throw new Error('AWS_REGION is required for email sending.');
@@ -32,6 +33,7 @@ function createEmailSender() {
     fromAddress,
     configurationSetName,
     replyToAddress,
+    feedbackAddress,
   };
 }
 
@@ -50,6 +52,9 @@ export async function sendEmail({
   const response = await emailSender.client.send(
     new SendEmailCommand({
       FromEmailAddress: emailSender.fromAddress,
+      // Delivery failures/complaints have their own monitored destination;
+      // Reply-To continues to own ordinary human replies.
+      FeedbackForwardingEmailAddress: emailSender.feedbackAddress,
       Destination: { ToAddresses: [to] },
       ReplyToAddresses: emailSender.replyToAddress
         ? [emailSender.replyToAddress]

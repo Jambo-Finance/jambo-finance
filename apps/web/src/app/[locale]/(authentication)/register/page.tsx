@@ -13,5 +13,5 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default function RegistrationPage({ params }: PageProps) {
-  return renderOnboardingPage("registration", params);
+  return renderOnboardingPage(params);
 }

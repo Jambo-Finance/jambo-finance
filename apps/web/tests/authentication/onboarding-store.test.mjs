@@ -38,7 +38,7 @@ function account(overrides = {}) {
     session: { id: 'session-one', factorMethod: null }, authenticator: 'absent',
     recoveryCodesVersion: null, recoveryCodesAcknowledgedVersion: null, hasPasskey: false, setupComplete: false, ...overrides };
 }
-function fixture(initial = account()) {
+function fixture(initial = account(), initialScreen) {
   const state = { status: initial, calls: [], lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
   const call = name => { state.calls.push(name); };
   const client = {
@@ -75,7 +75,7 @@ function fixture(initial = account()) {
       call('acknowledge'); assert.equal(version, state.status.recoveryCodesVersion);
       state.status = { ...state.status, recoveryCodesAcknowledgedVersion: version, setupComplete: state.status.authenticator === 'verified' };
       return state.lostAck ? { error: { code: 'REQUEST_UNCONFIRMED' } } : { data: { ok: true } };
-    }, callbackURL: 'http://localhost:3009/?onboarding=sign-in' });
+    }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen });
   return { state, client, store };
 }
 async function enrolled() {
@@ -106,6 +106,33 @@ test('credential success requiring a challenge never pretends to be a signed-in 
   await store.signIn('fixture@example.invalid', 'synthetic-password');
   assert.equal(store.getSnapshot().screen, 'challenge');
   assert.equal(store.getSnapshot().status.state, 'signed-out');
+});
+
+test('unverified email sign-in restores an explicit resend path without sending mail or claiming a session', async () => {
+  const { store, client, state } = fixture({ state: 'signed-out' }, 'sign-in');
+  await store.refresh();
+  client.signIn = async () => { state.calls.push('signIn'); return { error: { code: 'EMAIL_NOT_VERIFIED', status: 403 } }; };
+  assert.deepEqual(await store.signIn('  fixture@example.invalid  ', 'synthetic-password'), { ok: false, message: 'native.emailUnverified' });
+  assert.equal(store.getSnapshot().screen, 'email-verification');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+  assert.equal(store.progress().email, 'fixture@example.invalid');
+  assert.equal(store.getSnapshot().totpURI, '');
+  assert.equal(store.getSnapshot().batch, null);
+  assert.deepEqual(state.calls, ['signIn']);
+  assert.deepEqual(await store.resendEmail(), { ok: true });
+  assert.deepEqual(state.calls, ['signIn', 'resend']);
+});
+
+test('unverified email rejection cannot move explicit reauthentication to another account setup', async () => {
+  const { store, client } = fixture();
+  await store.refresh();
+  const previousSession = store.getSnapshot().status.session.id;
+  store.startReauthentication();
+  client.signIn = async () => ({ error: { code: 'EMAIL_NOT_VERIFIED', status: 403 } });
+  assert.equal((await store.signIn('another@example.invalid', 'synthetic-password')).ok, false);
+  assert.equal(store.getSnapshot().screen, 'sign-in');
+  assert.equal(store.getSnapshot().reauthenticating, true);
+  assert.equal(store.getSnapshot().status.session.id, previousSession);
 });
 
 test('first codes remain bound to their original UUID through real-style session rotation', async () => {
@@ -385,6 +412,27 @@ test('a success-shaped sign-in receipt cannot finish reauthentication using the 
   client.signIn = async () => ({ data: {} });
   assert.equal((await store.signIn('fixture@example.invalid', 'synthetic')).ok, false);
   assert.equal(store.getSnapshot().reauthenticating, true); assert.equal(store.getSnapshot().screen, 'sign-in');
+});
+
+test('anonymous email-return and challenge URLs select forms without claiming authentication', async () => {
+  for (const screen of ['email-verification', 'challenge']) {
+    const { store, state } = fixture({ state: 'signed-out' }, screen);
+    await store.refresh();
+    assert.equal(store.getSnapshot().screen, screen);
+    assert.equal(store.getSnapshot().status.state, 'signed-out');
+    assert.deepEqual(state.calls, []);
+  }
+});
+
+test('effect cleanup preserves only the safe anonymous entry intent while clearing old material', async () => {
+  for (const screen of ['email-verification', 'challenge']) {
+    const { store } = fixture({ state: 'signed-out' }, screen);
+    store.invalidate(); await store.refresh();
+    assert.equal(store.getSnapshot().screen, screen);
+    assert.equal(store.getSnapshot().status.state, 'signed-out');
+    assert.equal(store.getSnapshot().totpURI, ''); assert.equal(store.getSnapshot().batch, null);
+    assert.equal(store.getSnapshot().challengePending, screen === 'challenge');
+  }
 });
 
 test('ended or unavailable sign-in challenges display restart guidance until the existing Back action', async () => {

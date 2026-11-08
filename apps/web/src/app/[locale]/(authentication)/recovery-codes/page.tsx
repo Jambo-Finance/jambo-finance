@@ -13,5 +13,5 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default function RecoveryCodesPage({ params }: PageProps) {
-  return renderOnboardingPage("recovery-codes", params);
+  return renderOnboardingPage(params);
 }

@@ -13,5 +13,5 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default function AuthenticatorSetupPage({ params }: PageProps) {
-  return renderOnboardingPage("authenticator-setup", params);
+  return renderOnboardingPage(params);
 }

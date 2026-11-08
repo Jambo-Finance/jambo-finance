@@ -87,9 +87,12 @@ export function createNativeOnboardingStore(options: {
   readStatus(): Promise<unknown>;
   acknowledge(version: string): Promise<NativeAuthenticationResult>;
   callbackURL: string;
-  initialScreen?: 'registration' | 'sign-in';
+  initialScreen?: 'registration' | 'sign-in' | 'email-verification' | 'challenge';
 }) {
-  let snapshot: NativeOnboardingSnapshot = { ...nativeServerSnapshot, screen: options.initialScreen ?? 'registration' };
+  // Anonymous URLs choose only an entry form. Native challenge verification is
+  // still responsible for the signed cookie and current challenge generation.
+  let snapshot: NativeOnboardingSnapshot = { ...nativeServerSnapshot,
+    screen: options.initialScreen ?? 'registration', challengePending: options.initialScreen === 'challenge' };
   const listeners = new Set<() => void>();
   let revision = 0;
   let readRevision = 0;
@@ -184,7 +187,8 @@ export function createNativeOnboardingStore(options: {
     invalidate() {
       revision++; readRevision++;
       reauthenticationSessionId = null;
-      update({ ...nativeServerSnapshot, screen: snapshot.screen === 'registration' ? 'registration' : 'sign-in' });
+      const screen = snapshot.screen === 'registration' ? 'registration' : options.initialScreen ?? 'sign-in';
+      update({ ...nativeServerSnapshot, screen, challengePending: screen === 'challenge' });
     },
     startReauthentication() {
       if (snapshot.logoutUnconfirmed) return;
@@ -243,7 +247,15 @@ export function createNativeOnboardingStore(options: {
       return exclusively(async epoch => {
         clearSecrets(); update({ emailHint: email.trim(), challengePending: false });
         const result = await awaitCurrent(epoch, options.client.signIn({ email: email.trim(), password }));
-        if (result.error) return nativeFailure(result, 'credentials');
+        if (result.error) {
+          // A fresh visit may have lost the email hint from registration. A
+          // native unverified-email rejection restores only the explicit resend
+          // screen; it neither sends mail nor establishes a session. An existing
+          // account's reauthentication must remain on its sign-in boundary.
+          if (result.error.code === 'EMAIL_NOT_VERIFIED' && snapshot.status.state === 'signed-out'
+            && !snapshot.reauthenticating) update({ screen: 'email-verification' });
+          return nativeFailure(result, 'credentials');
+        }
         if (record(result.data) && result.data.twoFactorRedirect === true) {
           update({ status: { state: 'signed-out' }, loading: false, challengePending: true, screen: 'challenge' });
           return success;

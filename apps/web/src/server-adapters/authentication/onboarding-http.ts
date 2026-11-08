@@ -56,7 +56,7 @@ async function readAcknowledgement(request: Request): Promise<unknown> {
   }
 }
 
-/** Unrouted facade. A separately scoped host supplies an exact trusted origin. */
+/** Same-origin facade. Its host must independently enforce environment admission. */
 export async function handleOnboardingRequest(request: Request, options: {
   origin: string;
 }): Promise<Response> {

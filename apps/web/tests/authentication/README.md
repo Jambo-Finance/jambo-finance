@@ -252,13 +252,12 @@ regeneration/reset behavior and registration validation. They load no private
 settings and perform no account, database or network operation. They are separate
 from the owner-local native smoke and also run in `test:auth onboarding`.
 
-The six onboarding pages are development-only synthetic views. Their browser-memory
-test provider creates no account, sends no email and adds no device passkey. Passing
-frontend-state checks does not connect that provider to Better Auth, establish
-server authorization or prove browser/device behavior. The separately consumed
-NativeOnboardingExperience connects maintained client operations and server-owned
-setup facts in the isolated local host. Public Auth routes remain closed;
-protected-resource, staff idle/recovery and real-device acceptance stay separate.
+The retained progression model and synthetic preview provider create no account,
+send no email and add no device passkey. Normal application Auth routes now use
+the native provider when explicitly enabled for local development. Passing these
+pure-model checks does not establish that HTTP integration, server authorization
+or browser/device behavior. Production Auth remains closed; protected-resource,
+staff idle/recovery and real-device acceptance have separate checks.
 
 ## Connected onboarding checks
 
@@ -273,18 +272,34 @@ coherent snapshots, revocation after initial resolution, expiry during/after rea
 exact-batch acknowledgement, bounded HTTP input and safe DTOs. Their status-only
 factor/passkey rows do not establish TOTP/WebAuthn ceremonies or browser transport.
 
-The store cases cover code/version pairing through expected enrollment rotation,
+The 44 store cases cover code/version pairing through expected enrollment rotation,
 unexpected session/account changes, pending QR replacement, reload and lost
 responses, stale/out-of-order reads, cancelled passkey outcomes and logout retries.
+They also check that anonymous verification/challenge entry URLs and mount-cleanup
+replay retain only form intent, with no session or secret supplied by the URL.
+An unverified-email sign-in restores the existing explicit resend form without
+automatic mail or a fabricated session, while reauthentication stays concealed.
 Client tests cover maintained dispatch, device-trust refusal, safe errors and
 per-operation Retry-After observation. These layers complement native endpoint
 suites and actual browser checks; neither replaces the other's evidence.
 
-The application's route group still installs the synthetic provider only in
-development. Neither the native experience nor these tests adds a public Auth
-catch-all. The isolated local case host owns real browser transport, captured
-mail and its synthetic account lifecycle/cleanup. Its verification controls are
-test-only and do not establish ownership of a real mailbox.
+The selection also includes 26 local-admission, route-loading, redirect and email
+sender checks. They execute saved configuration and route modules with explicit
+environments, proving production rejection even when local opt-in is true and
+checking that denied requests never load the Auth runtime. Redirect checks use
+the installed Next matcher and URL classes to preserve absolute localhost
+destinations for the two loopback aliases without the Proxy normalization loop.
+The sender's SDK double checks separate From/Reply-To/feedback destinations,
+disabled engagement tracking and confirmed delivery requests/retries. None of
+these 26 checks loads private settings, contacts AWS or sends email.
+
+The application's eight Auth routes now mount the native provider only under
+explicit local-development admission. Local handlers dispatch the selected native
+Auth/setup operations; production still returns404. The normal local application
+uses its configured SES sender and contains no fixture or email-capture controls.
+The isolated case host retains separate browser transport, captured mail and its
+synthetic account lifecycle/cleanup. Its verification controls are test-only and
+do not establish ownership of a real mailbox.
 
 After the standard production build, verify the closed application boundary:
 
@@ -292,9 +307,11 @@ After the standard production build, verify the closed application boundary:
 pnpm --filter @jambo-finance/web exec node tests/authentication/onboarding-production.mjs
 ```
 
-This launches the ordinary standalone build briefly on a loopback port with no
-application credentials. It checks26 page/API/health routes and six exact static
-PNG deliveries, records the build ID, then confirms server shutdown. It does not
+This launches the ordinary standalone build briefly on localhost with the public
+local opt-in flag deliberately true, but no database/Auth/AWS credentials. It
+checks37 page/API/health route/method pairs, both locales' disabled homepage
+registration actions and six exact static PNG deliveries, records the build ID,
+then confirms server shutdown. It does not
 send real signup input, access a database or replace native browser acceptance.
 
 ## Current resource session policy
