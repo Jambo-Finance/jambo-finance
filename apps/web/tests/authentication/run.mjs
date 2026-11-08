@@ -14,6 +14,7 @@ const suites = {
   session: '--current-session',
   'recovery-codes': '--exact-batch-disposable',
   logout: '--logout-confirmation',
+  passkeys: '--passkey-policy',
 };
 const [selection = 'all', ...extra] = process.argv.slice(2);
 assert(extra.length === 0 && (selection === 'all' || Object.hasOwn(suites, selection)),

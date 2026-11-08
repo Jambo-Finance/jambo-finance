@@ -15,6 +15,7 @@ import { checkCurrentSessions } from './current-session-cases.mjs';
 import { checkLogoutConfirmation } from './logout-cases.mjs';
 import { checkLogoutRotations } from './logout-rotation-cases.mjs';
 import { checkLogoutFailures } from './logout-failure-cases.mjs';
+import { checkPasskeyPolicy } from './passkey-policy-cases.mjs';
 
 const { Headers, Request, queueMicrotask } = globalThis;
 
@@ -35,7 +36,7 @@ const { symmetricDecrypt } = await import(pathToFileURL(appRequire.resolve('bett
 const { createOTP } = authRequire('@better-auth/utils/otp');
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(appRequire.resolve('better-auth')), '../package.json'), 'utf8')).version;
 assert.equal(packageVersion, '1.7.11');
-const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable'];
+const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy'];
 const [mode, ...extraArguments] = process.argv.slice(2);
 assert(modes.includes(mode) && extraArguments.length === 0, 'Choose one supported suite through the authentication test runner');
 const authenticatorRace = mode === '--authenticator-race';
@@ -44,6 +45,7 @@ const pendingChallenge = mode === '--pending-challenge';
 const authenticatorVersion = mode === '--authenticator-version';
 const currentSession = mode === '--current-session';
 const logoutConfirmation = mode === '--logout-confirmation';
+const passkeyPolicy = mode === '--passkey-policy';
 const concurrentFixture = mode !== '--exact-batch-disposable';
 const raceDirectory = process.env.AUTH_RACE_DATA_DIRECTORY;
 const raceSocket = process.env.AUTH_RACE_SOCKET_DIRECTORY;
@@ -79,7 +81,7 @@ const beforeHashes = await hashes();
 const testFiles = (await fs.readdir(testDirectory)).filter((name) => name.endsWith('.mjs')).sort().map((name) => path.relative(root, path.join(testDirectory, name)).split(path.sep).join('/'));
 const testHashes = async () => Object.fromEntries(await Promise.all(testFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
 const beforeTestHashes = await testHashes();
-const fixtureName = logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
+const fixtureName = passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
 const key = '__jamboAuthenticationTest';
 const state = globalThis[key] = { captured: null, auth: null, emailAttempts: 0, networkAttempts: 0, failMetadata: false, failCiphertext: false, failAcknowledgement: false, metadataWrites: 0, ciphertextWrites: 0, generationBarrier: null, acknowledgementBarrier: null };
 // The exact-batch suite intentionally uses one connection. Race suites use
@@ -90,7 +92,7 @@ const client = new Pool({
   max: concurrentFixture ? 5 : 1,
 });
 const raceRequest = new AsyncLocalStorage();
-client.on('connect', (physicalClient) => {
+function instrumentConnection(physicalClient) {
   const realQuery = physicalClient.query.bind(physicalClient);
   physicalClient.query = function (query, ...args) {
     const sql = typeof query === 'string' ? query : query?.text ?? '';
@@ -127,8 +129,11 @@ client.on('connect', (physicalClient) => {
     }
     return request.query(details, () => realQuery(query, ...args));
   };
-});
+}
+client.on('connect', instrumentConnection);
 state.database = drizzle({ client });
+let passkeyRuntimePool;
+let nativeRuntimeIdentity;
 const origin = 'https://recovery-fixture.example.test';
 process.env.BETTER_AUTH_SECRET = 'synthetic-recovery-generation-fixture-secret-64-characters-only-12345';
 process.env.BETTER_AUTH_URL = origin;
@@ -258,6 +263,33 @@ try {
     const result = await client.query("SELECT c.relnamespace='public'::regnamespace AS shared FROM pg_class c WHERE c.oid=to_regclass($1)", [`"${name}"`]);
     assert.equal(result.rows[0]?.shared, true, `${name} must resolve to the disposable public schema before auth initialization`);
   }
+  if (passkeyPolicy) {
+    // Setup/inspection uses the owner; native handlers get only runtime grants.
+    await client.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    await client.query('CREATE ROLE auth_runtime_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS');
+    await client.query('GRANT CONNECT ON DATABASE postgres TO auth_runtime_fixture');
+    await client.query('GRANT USAGE ON SCHEMA public TO auth_runtime_fixture');
+    for (const table of tableNames.filter((name) => name !== 'session_reference')) {
+      await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public."${table}" TO auth_runtime_fixture`);
+    }
+    await client.query('GRANT SELECT, INSERT ON public.session_reference TO auth_runtime_fixture');
+    passkeyRuntimePool = new Pool({ host: raceSocket, port: Number(racePort), user: 'auth_runtime_fixture',
+      database: 'postgres', max: 5, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
+    passkeyRuntimePool.on('connect', instrumentConnection);
+    nativeRuntimeIdentity = (await passkeyRuntimePool.query(`SELECT current_user AS role_name, session_user AS login,
+      rolsuper AS is_superuser, rolcreatedb AS can_create_databases, rolcreaterole AS can_manage_roles,
+      rolreplication AS can_replicate, rolbypassrls AS can_bypass_rls,
+      has_schema_privilege(current_user,'public','CREATE') AS can_create_objects,
+      has_table_privilege(current_user,'public.session_reference','UPDATE') AS can_update_references,
+      has_table_privilege(current_user,'public.session_reference','DELETE') AS can_delete_references
+      FROM pg_roles WHERE rolname=current_user`)).rows[0];
+    assert.equal(nativeRuntimeIdentity.role_name, 'auth_runtime_fixture');
+    assert.equal(nativeRuntimeIdentity.login, 'auth_runtime_fixture');
+    for (const [name, value] of Object.entries(nativeRuntimeIdentity)) {
+      if (!['role_name', 'login'].includes(name)) assert.equal(value, false, name);
+    }
+    state.database = drizzle({ client: passkeyRuntimePool });
+  }
   globalThis.fetch = async () => { state.networkAttempts++; throw new Error('External network forbidden'); };
   for (const moduleName of ['node:http', 'node:https']) {
     const httpModule = createRequire(import.meta.url)(moduleName);
@@ -326,7 +358,10 @@ try {
   state.auth = auth;
   context = await auth.$context;
 
-  if (logoutConfirmation) {
+  if (passkeyPolicy) {
+    await checkPasskeyPolicy({ check, client, context, raceRequest, request, seed, CookieJar, auth, runtime,
+      headersFor, origin, enable, verifyEnrollment, nativeRuntimeIdentity });
+  } else if (logoutConfirmation) {
     const acknowledgeExact = (person, version, extra = {}) => runtime.acknowledgeRecoveryCodes(headersFor(person?.jar ?? new CookieJar(), extra), version);
     const logoutChecks = { check, client, context, raceRequest, request, seed, enable, snapshot, CookieJar, password, acknowledgeExact, runtime, headersFor, createOTP, symmetricDecrypt, verifyEnrollment };
     await checkLogoutConfirmation(logoutChecks);
@@ -716,6 +751,7 @@ try {
     remainingPublicTablesBeforeClusterShutdown: remainingPublicTables,
     fixture: { dataDirectory: cluster.data_directory, socketDirectory: raceSocket, tcpAddress: cluster.ip_address, roleIsSuperuser: privilege.is_superuser },
     appliedFixtureMigrations: migrationNames,
+    nativeRuntimeIdentity,
     poolConnections: concurrentFixture ? 5 : 1,
     observedIndependentLockWaitCases: cases.filter((test) => test.postgresConfirmedIndependentLockWait === true).length,
     method: 'Installed Better Auth handlers, saved application adapters/hooks and real PostgreSQL on a guarded disposable Unix-socket cluster. Individual cases identify client-boundary injected failures or real PostgreSQL trigger errors; application transactions perform actual commit and rollback.',
@@ -726,7 +762,7 @@ try {
       'The exact-batch suite uses one connection. Independent lock waits are reported only by race cases that observe pg_blocking_pids.',
       'No real email, public Auth route, external provider or network request is used.',
       'Fixture SQL is applied directly, not through the Drizzle migration journal; this does not replace migration-chain acceptance.',
-      'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
+      passkeyPolicy ? 'Native passkey handlers run as the restricted fixture runtime login; the owner only sets up/inspects fixtures and race triggers. No existing database grants are installed.' : 'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
       'Only the eight named Auth tables are explicitly dropped here. The runner separately confirms PostgreSQL shutdown before removing the entire private cluster.',
     ],
   };
@@ -741,6 +777,7 @@ try {
   console.error(JSON.stringify({ status: 'FAIL', activeCase, passedCases: cases.length, error: error.name === 'AssertionError' ? error.message.split('\n')[0].slice(0, 200) : 'Probe failed; private details suppressed.', code: typeof error.code === 'string' ? error.code : error.name }));
   process.exitCode = 1;
 } finally {
+  await passkeyRuntimePool?.end().catch(() => {});
   await client.end().catch(() => {});
   await fs.rm(runtimePath, { force: true }).catch(() => {});
 }

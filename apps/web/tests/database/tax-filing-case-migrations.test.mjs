@@ -107,8 +107,12 @@ test('0004→0005→0006 preserve populated tax filing cases, atomicity and priv
   t.diagnostic(`Disposable fixture: ${fixture.directory}; Unix socket only; no application credentials`);
   const database = drizzle({ client: owner });
   const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
-  assert.equal(journal.entries.length, 7);
-  assert.equal(journal.entries.at(-1).tag, stages.at(-1).tag);
+  assert.deepEqual(journal.entries.map((entry) => entry.tag), [
+    '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
+    '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
+    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
+  ]);
+  assert.equal(journal.entries[6].tag, stages.at(-1).tag);
   async function prefix(count) {
     const folder = path.join(fixture.directory, `prefix-${count}`);
     await mkdir(path.join(folder, 'meta'), { recursive: true });
@@ -200,7 +204,9 @@ test('0004→0005→0006 preserve populated tax filing cases, atomicity and priv
   });
 
   for (const stage of stages) {
-    const stageFolder = stage.count === journal.entries.length ? migrationsFolder : await prefix(stage.count);
+    // This populated rehearsal owns0005/0006 only; later Auth migrations must
+    // not run as a side effect of the final historical rename stage.
+    const stageFolder = await prefix(stage.count);
     const stageId = stage.tag.slice(0, 4);
     // Capture the populated prior stage, including microseconds and column grants.
     beforeRows = await allRows(names);

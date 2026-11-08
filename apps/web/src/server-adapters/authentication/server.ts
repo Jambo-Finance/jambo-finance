@@ -12,6 +12,8 @@ import { serializeAuthenticatorOperations } from './authenticator';
 import { sendVerificationEmail } from './email';
 import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
+import { guardPasskeyCredentialWrites } from './passkey-credentials';
+import { requirePasskeyUserVerificationOptions } from './passkey-options';
 import { recoveryCodeTracking } from './recovery-codes';
 import { recordSessionEvidence } from './session-evidence';
 import { createSessionReferences } from './session-references';
@@ -39,11 +41,13 @@ function createAuthentication() {
     ...authenticationOptions,
 
     database: references.wrapAdapter(
-      drizzleAdapter(authenticationDatabase, {
-        provider: 'pg',
-        schema: authenticationSchema,
-        transaction: true,
-      }),
+      guardPasskeyCredentialWrites(
+        drizzleAdapter(authenticationDatabase, {
+          provider: 'pg',
+          schema: authenticationSchema,
+          transaction: true,
+        }),
+      ),
     ),
 
     emailVerification: {
@@ -105,6 +109,7 @@ function createAuthentication() {
       ),
       recoveryCodeTracking(),
       confirmLogout(authenticationDatabase, runAuthenticationTransaction),
+      requirePasskeyUserVerificationOptions(),
       nextCookies(),
     ],
   });

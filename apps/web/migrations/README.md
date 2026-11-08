@@ -1,5 +1,17 @@
 # Tax filing case migrations: generated for review
 
+**November7 local application:** the owner's existing development database now has
+0004–0007 applied through the guarded Auth cutover, with a private backup/restore
+rehearsal and unchanged Auth grants/data.0007 adds passkey credential uniqueness;
+the earlier0006 review below describes Auth preservation before that intended
+change. The six case tables were ungranted at that cutover. The later local case
+milestone installed the narrow runtime profile below; its preparation, browser
+verification and cleanup are owned separately. See the
+[local case preparation guide](../scripts/prepare-local-tax-filing-cases.md) and
+[Auth test guide](../tests/authentication/README.md#separate-owner-local-runtime-smoke)
+for the current prerequisites and historical smoke-runner boundary. Other
+databases are unaffected.
+
 The owner selected **tax filing case** for the tax-year/service record spanning
 intake, documents, conversation, preparation, signatures, filing and follow-up.
 The tax filing workspace is its screen; a tax return is the prepared artifact.

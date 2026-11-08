@@ -162,7 +162,10 @@ export const passkey = pgTable(
     userId: text('user_id')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
-    credentialID: text('credential_id').notNull(),
+    // Authentication resolves a credential globally, not by account + ID.
+    credentialID: text('credential_id')
+      .notNull()
+      .unique('passkey_credential_id_unique'),
     counter: integer('counter').notNull(),
     deviceType: text('device_type').notNull(),
     backedUp: boolean('backed_up').notNull(),
@@ -172,7 +175,6 @@ export const passkey = pgTable(
   },
   (table) => [
     index('passkey_userId_idx').on(table.userId),
-    index('passkey_credentialID_idx').on(table.credentialID),
   ],
 );
 

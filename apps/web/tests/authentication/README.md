@@ -1,18 +1,23 @@
 # Authentication database checks
 
-Session-reference creation and group logout have offline contract checks:
+Session-reference creation, group logout and passkey policy have offline contract checks:
 
 ```sh
 pnpm --filter @jambo-finance/web exec node tests/authentication/session-reference-offline.mjs
 pnpm --filter @jambo-finance/web exec node tests/authentication/group-logout-offline.mjs
+pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-options-offline.mjs
+pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-credentials-offline.mjs
 ```
 
-These build the actual Auth modules and Drizzle SQL with the existing tooling,
-using a recording client to simulate transactions/savepoints and failures. They
-do not open a database, apply migrations, load private settings or prove actual
-PostgreSQL rollback, contention or browser-cookie behavior. Migration0003 remains
-unapplied to the existing development database. The database suites below apply
-the saved SQL only inside their new disposable clusters.
+These build the actual Auth modules with the existing tooling. Session-reference
+checks use a recording client for Drizzle SQL/transactions; passkey options use
+the installed HTTP/direct dispatcher with synthetic in-memory data, and credential
+checks use recording adapters. They do not open a database, apply migrations, load
+private settings or prove actual
+PostgreSQL rollback, contention or browser-cookie behavior. Migration0003 was
+separately applied and verified in the owner's local development database on
+November7; that does not change these tests' isolation. The database suites below
+apply saved SQL only inside their new disposable clusters.
 
 The group suite checks exact sign-in-group revocation, retained-reference retry,
 unchanged independent groups/accounts, final-commit ownership, simulated rollback
@@ -27,8 +32,8 @@ pnpm --filter @jambo-finance/web test:auth
 pnpm --filter @jambo-finance/web test:auth logout
 ```
 
-The default runs all seven suites. Select one with `verification`, `cancellation`,
-`challenges`, `versions`, `session`, `recovery-codes` or `logout`.
+The default runs all eight suites. Select one with `verification`, `cancellation`,
+`challenges`, `versions`, `session`, `recovery-codes`, `logout` or `passkeys`.
 
 Requires existing PostgreSQL server tools. The runner checks `pg_config`, then
 conventional PostgreSQL 17 locations. `AUTH_TEST_POSTGRES_BIN` can point to another
@@ -37,8 +42,8 @@ installed tools directory. Nothing is installed by these tests.
 Each suite gets a fresh private PostgreSQL cluster with a Unix socket and no TCP
 listener. Application database URLs, private environment files and cloud
 credentials are never loaded. The runtime verifies the actual cluster directory,
-socket, role and database before applying the current saved migrations there
-(currently0000–0004, including the case foundation).
+socket, role and database before applying the saved migrations present at execution
+time, including later application migrations. Each report lists the exact files.
 No existing database is queried or migrated.
 
 The current application Auth modules are compiled into that temporary directory
@@ -70,7 +75,7 @@ session/revocation ordering and group logout. The logout selection adds focused
   session deletion, followed by actual rollback, withheld cookies and successful retry.
 - Native/helper/confirmation statements and transaction completion on one backend.
 
-The November7 run passes172 cases across all seven suites, including40 logout
+The current November7 run passes188 cases across all eight suites, including40 logout
 cases with10 independently observed lock waits and5 real SQL-error cases. Passing
 denial/failure cases can print expected native `SERVER_ERROR` messages; the assertions
 check the required rejection and unchanged/rolled-back state.
@@ -81,10 +86,155 @@ provider or making a network request.
 
 They do not establish browser/device acceptance, enabled rate limiting, live mail,
 idle/recovery resource restrictions, current-factor action assurance, complete
-authenticator replacement, untested rotation paths or all-device logout. The Auth
-fixture runs as its cluster owner and applies SQL directly; it does not certify
+authenticator replacement, untested rotation paths or all-device logout. Seven
+selections run as their cluster owner; the passkey selection runs native handlers
+as a separate restricted runtime login. Fixtures apply SQL directly; they do not certify
 production runtime grants or the Drizzle migration journal. The separate case-chain
 rehearsal owns those tested role/journal contracts. Delayed cookie delivery is an
 in-process response-order test, not an actual browser or transport-failure test. Auth
 routes remain closed. Case-service/schema tests are owned separately in
 `tests/database/`.
+
+## Separate owner-local runtime smoke
+
+The November7 local smoke runs the saved Auth server and database module through
+the actual `jambo_web_local` login, with database rate limiting enabled. Its guarded
+owner-local runner and source-hashed receipts are excluded from Git and Docker;
+they are not distributed by this checkout or invoked by `test:auth`.
+
+The captured owner-selected rerun followed the November 7 local 0004–0007 cutover.
+Its preflight requires the reviewed 0007 receipt, all eight journal entries and the
+exact 14-table catalog, owners and grants. It hashes 48 migration, schema, Auth,
+configuration, package and email-catalog inputs before/after execution, checking
+the cutover hashes where recorded. The earlier 0003 smoke and the cutover's 13
+rollback-only SQL probes remain separate dated evidence.
+
+The smoke requires the exact local target, eight empty Auth tables, six empty
+case tables, reviewed reference privileges and no other database consumers. It uses
+synthetic accounts with an ephemeral Auth secret/origin. Native signup, email
+verification, TOTP enrollment/challenges, exact-batch acknowledgement/regeneration,
+recovery-code sign-in/reuse rejection, pending cancellation, group logout/retry and
+an intentional429 execute through the installed handlers. The bilingual email
+callback runs; only its underlying SES transport is captured. The server-only
+marker and Next background scheduler are isolated for Node execution.
+
+Handlers commit normally. A separate read-only inspector records the six case
+tables' counts/digests; at that captured run the runtime login had no case SELECT
+privileges. The later separately authorized local case milestone installed its
+reviewed narrow grants. The old smoke preflight must be reviewed against that new
+permission profile before another local run; never weaken or bypass its checks.
+Cleanup locks the exact fixture users, rechecks those case digests and checks all
+ten case-to-user foreign-key columns. Any case change or reference to a fixture
+user aborts cleanup before user deletion. It never deletes case rows or grants
+case access. Exact recorded users are then deleted with their cascading Auth
+records; only tracked verification row IDs and fixture rate-limit keys are
+separately removed. Cleanup confirms all 14 tables empty again, unchanged
+schema/grants/history and unchanged application/helper sources. A failed cleanup
+retains its private manifest for investigation. No migration, grant change, real
+email or public route is part of this smoke.
+
+The captured foundation run passed 16/16 checks. The combined passkey run passed
+42/42 checks, including the same 16 foundation checks: these are 42 distinct checks,
+not 58. Foundation cleanup removes two synthetic users, two owned verification rows
+and 28 rate-limit rows; combined cleanup removes two users, seven verification rows
+and 89 rate-limit rows. Both receipts confirm zero remaining Auth/case rows and
+preserved schema, grants and migration history. The current owner-local checkpoint
+is `docs/output/authentication-email-readiness/onboarding-ui/native-qa-checkpoint.json`;
+its archived source and exact cleanup receipts remain owner-local evidence.
+
+This is actual runtime-role/database acceptance for the tested paths, not a
+browser, Next request-lifecycle, passkey-device, live-mail, proxy-header, concurrency
+or load result. The earlier172-case disposable run remains separate dated evidence.
+
+### Owner-local software passkey checks
+
+The same guarded runner has a passkey mode that reuses the 16-flow foundation and
+adds 26 native passkey checks. A test-only P-256 authenticator builds COSE/CBOR
+registration packets and signs assertions; the installed library performs actual
+verification. No passkey rows are seeded directly in SQL. Opaque passkey challenge
+cookies are verified in memory, and their exact database row IDs are tracked for
+cleanup, including anonymous sign-in challenges. Private keys and cookie values
+are not written into reports.
+
+The earlier pre-correction November 7 run completed 41 checks: 39 passed and two were
+acceptance gaps. Native registration accepted one credential ID under two
+synthetic accounts; sign-in options requested preferred user verification while
+application hooks required it. That historical receipt reports
+COMPLETE_WITH_FINDINGS / BLOCKED and exits nonzero; it remains evidence of the
+pre-correction behavior, not current acceptance. Missing-UV responses were rejected.
+
+The current 0007 run instead requires user verification in native sign-in options
+and 409 PASSKEY_ALREADY_REGISTERED for duplicate credential IDs, for both the same
+account and a different account, with unchanged ownership/state. All 42 assertions
+pass and zero blocker/gap checks remain. Its receipt still reports
+COMPLETE_WITH_FINDINGS / OPEN because preferred discoverability and the malformed
+registration error contract below remain unresolved; 42 passing checks do not
+establish complete passkey/device acceptance.
+
+Wrong registration challenge/origin/RP-ID packets are rejected with the pinned
+plugin's500 FAILED_TO_VERIFY_REGISTRATION and unchanged Auth state. This is recorded
+as an error-contract finding. Registration also prefers, rather than requires,
+discoverable credentials; actual signed-out discovery remains a device check.
+
+Valid registration/sign-in, ownership checks, negative signatures/challenges/origins,
+replay/counter checks, retained TOTP behavior, session evidence and logout pass,
+including a backed-up zero-counter credential and UV-false registration rejection.
+Exact runtime-role cleanup leaves all 14 Auth/case tables empty and preserves
+schema/grants/history. The original 16-flow mode also passes again after the shared
+runner changes. No application, schema, package or provider correction is part of
+this tests-only rerun. Actual PIN/biometric prompts, discovery/sync, security keys,
+older-device fallback and HTTPS browser/device
+acceptance remain untested.
+
+## Passkey corrections and migration0007
+
+The saved application now normalizes native authentication options to required
+user verification while preserving native fields/cookies and server-side UV
+enforcement. Passkey creates translate only23505 for the named credential constraint
+to409 PASSKEY_ALREADY_REGISTERED before native driver logging. Other create failures
+are sanitized; this wrapper does not claim to sanitize every passkey operation.
+
+Migration0007_passkey_credential_uniqueness adds global uniqueness on credential_id
+and removes its redundant ordinary index. The later November7 guarded local cutover
+applied0004–0007 in order after a successful private-backup restore rehearsal.
+The named constraint is now installed in the existing local development database.
+Never bypass migration history or delete/merge
+existing duplicate credentials automatically. Current local runtime passkey tests
+stop before writes if the constraint is absent; their history/table/source guards
+now require the reviewed 0007 cutover receipt and 14-table target described above.
+Existing seven-table Auth CRUD and reference SELECT/INSERT-only grants were
+unchanged at cutover. The six case tables had no web-role privileges and no
+founder/staff provisioning occurred in that cutover; the later local case milestone
+owns its separately authorized grants and synthetic provisioning/cleanup evidence.
+Future Better Auth schema regeneration must preserve the project's named unique
+constraint alongside the existing timezone-aware timestamp choices; the pinned
+upstream generator still emits the old non-unique credential index. Generate the
+SQL migration from the reviewed Drizzle schema rather than replacing that schema
+with an unreviewed upstream regeneration.
+
+```sh
+pnpm --filter @jambo-finance/web test:auth passkeys
+pnpm --filter @jambo-finance/web exec node --test tests/authentication/passkey-migration.test.mjs
+```
+
+The16 native passkey cases use a new private cluster and restricted runtime login:
+required options over HTTP/direct APIs, UV-false registration/authentication denial,
+valid native ceremonies/proof, sequential duplicates and four observed independent
+backend waits for HTTP/direct same-account/cross-account registration races. The
+first caller wins these races; both winner orders/all concurrency are not claimed.
+No public route, live email or existing database is used. Rate limiting is disabled
+for deterministic regression cases, so earlier enabled-limit local smoke evidence
+and the current 0007 enabled-limit rerun remain separate.
+
+The migration test uses the real Drizzle journal: duplicate fixtures make0007 fail
+with23505, restoring the dropped index and preserving both owners/keys/history.
+Only an explicit fixture duplicate is then removed, and application/no-op rerun
+and global constraint enforcement are verified. The related migration-chain tests
+retain separate0004–0006 historical preservation checks before0007's intended change.
+
+The18 options-dispatch and14 adapter-boundary offline checks cover header/error
+contracts, malformed success rejection, ordinary/transactional creates and bounded
+cause sanitization. Neither these nor PostgreSQL successes establish physical
+PIN/biometrics, discoverability, real sync, browser/proxy or deployment acceptance.
+The earlier native500 malformed-registration error contract and preferred
+discoverability are not changed by this correction.

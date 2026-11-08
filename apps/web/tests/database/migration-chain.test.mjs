@@ -53,11 +53,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   assert.deepEqual(journal.entries.map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
-    '0006_tax_filing_case_names',
+    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
   ]);
   const reviewedSql = await readFile(path.join(migrationsFolder, '0004_case_foundation.sql'), 'utf8');
   const statements = reviewedSql.split('--> statement-breakpoint').map((sql) => sql.trim()).filter(Boolean);
-  await t.test('historical foundation and semantic rename snapshots preserve Auth and match current source', async () => {
+  await t.test('historical snapshots preserve Auth;0007 changes only passkey uniqueness and matches current source', async () => {
     // These names deliberately describe immutable0004, before0005 renames them.
     const historicalTables = ['staff_access', 'filing_case', 'case_client_access',
       'case_support_grant', 'case_message', 'audit_event'];
@@ -79,9 +79,21 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     const renamed = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0005_snapshot.json'), 'utf8'));
     assert.equal(renamed.prevId, next.id);
     for (const table of authTables) assert.deepEqual(renamed.tables[`public.${table}`], next.tables[`public.${table}`]);
-    const current = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0006_snapshot.json'), 'utf8'));
-    assert.equal(current.prevId, renamed.id);
-    for (const table of authTables) assert.deepEqual(current.tables[`public.${table}`], renamed.tables[`public.${table}`]);
+    const semantic = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0006_snapshot.json'), 'utf8'));
+    assert.equal(semantic.prevId, renamed.id);
+    for (const table of authTables) assert.deepEqual(semantic.tables[`public.${table}`], renamed.tables[`public.${table}`]);
+    const current = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0007_snapshot.json'), 'utf8'));
+    assert.equal(current.prevId, semantic.id);
+    assert.deepEqual(Object.keys(current.tables).sort(), Object.keys(semantic.tables).sort());
+    for (const [name, table] of Object.entries(semantic.tables)) {
+      if (name !== 'public.passkey') assert.deepEqual(current.tables[name], table);
+    }
+    const expectedPasskey = globalThis.structuredClone(semantic.tables['public.passkey']);
+    delete expectedPasskey.indexes.passkey_credentialID_idx;
+    expectedPasskey.uniqueConstraints.passkey_credential_id_unique = {
+      name: 'passkey_credential_id_unique', nullsNotDistinct: false, columns: ['credential_id'],
+    };
+    assert.deepEqual(current.tables['public.passkey'], expectedPasskey);
     assert.deepEqual(await generateMigration(current, await currentSchemaSnapshot()), [], 'Saved migration snapshot must match current trusted source');
   });
 
@@ -114,12 +126,17 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   }
   const migrationPool = poolFor(roles.migration);
   const migrationDatabase = drizzle({ client: migrationPool });
-  const authFolder = path.join(fixture.directory, 'auth-migrations');
-  await mkdir(path.join(authFolder, 'meta'), { recursive: true });
-  await writeFile(path.join(authFolder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 4) }));
-  for (const entry of journal.entries.slice(0, 4)) {
-    await writeFile(path.join(authFolder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+  async function migrationPrefix(count) {
+    const folder = path.join(fixture.directory, `migration-prefix-${count}`);
+    await mkdir(path.join(folder, 'meta'), { recursive: true });
+    await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }));
+    for (const entry of journal.entries.slice(0, count)) {
+      await writeFile(path.join(folder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+    }
+    return folder;
   }
+  const authFolder = await migrationPrefix(4);
+  const semanticFolder = await migrationPrefix(7);
   async function authShape() {
     return (await owner.query(`SELECT c.relname,
       (SELECT json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid,a.atttypmod),
@@ -134,6 +151,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname`, [authTables])).rows;
   }
   let beforeAuth;
+  let currentAuth;
   await t.test('0000–0003 apply as a distinct non-superuser migration owner', async () => {
     await migrate(migrationDatabase, { migrationsFolder: authFolder });
     beforeAuth = await authShape();
@@ -141,9 +159,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM drizzle.__drizzle_migrations')).rows[0].n, 4);
   });
   await t.test('0004–0006 preserve Auth; semantic schema and real journal match; rerun is a no-op', async () => {
-    await migrate(migrationDatabase, { migrationsFolder });
+    // Deliberately stop before0007 so its authorized Auth change cannot hide
+    // a regression in the historical tax filing case migration boundary.
+    await migrate(migrationDatabase, { migrationsFolder: semanticFolder });
     assert.deepEqual(await authShape(), beforeAuth);
-    const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+    const expected = readMigrationFiles({ migrationsFolder: semanticFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     const actual = (await owner.query('SELECT hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
     assert.deepEqual(actual, expected);
     const tables = (await owner.query("SELECT tablename, tableowner FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows;
@@ -151,8 +171,38 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.ok(tables.every((table) => table.tableowner === roles.migration));
     const renamedSql = await readFile(path.join(migrationsFolder, '0006_tax_filing_case_names.sql'), 'utf8');
     assert.equal(expected.at(-1).hash, createHash('sha256').update(renamedSql).digest('hex'));
-    await migrate(migrationDatabase, { migrationsFolder });
+    await migrate(migrationDatabase, { migrationsFolder: semanticFolder });
     assert.deepEqual((await owner.query('SELECT hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, actual);
+  });
+  await t.test('0007 installs only passkey credential uniqueness under the migration owner', async () => {
+    await migrate(migrationDatabase, { migrationsFolder });
+    currentAuth = await authShape();
+    assert.deepEqual(currentAuth.filter((table) => table.relname !== 'passkey'), beforeAuth.filter((table) => table.relname !== 'passkey'));
+    const priorPasskey = beforeAuth.find((table) => table.relname === 'passkey');
+    const currentPasskey = currentAuth.find((table) => table.relname === 'passkey');
+    const oldIndex = 'CREATE INDEX "passkey_credentialID_idx" ON public.passkey USING btree (credential_id)';
+    assert.ok(priorPasskey.indexes.includes(oldIndex));
+    assert.deepEqual({
+      ...currentPasskey, constraints: [...currentPasskey.constraints].sort(), indexes: [...currentPasskey.indexes].sort(),
+    }, {
+      ...priorPasskey, constraints: [...priorPasskey.constraints, 'UNIQUE (credential_id)'].sort(),
+      indexes: [...priorPasskey.indexes.filter((index) => index !== oldIndex),
+        'CREATE UNIQUE INDEX passkey_credential_id_unique ON public.passkey USING btree (credential_id)'].sort(),
+    });
+    const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+    const actual = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    assert.deepEqual(actual, expected);
+    assert.equal(actual.length, 8);
+    const reviewedPasskeySql = await readFile(path.join(migrationsFolder, '0007_passkey_credential_uniqueness.sql'), 'utf8');
+    const passkeyStatements = reviewedPasskeySql.split('--> statement-breakpoint').map((statement) => statement.trim()).filter(Boolean);
+    assert.deepEqual([...passkeyStatements].sort(), [
+      'DROP INDEX "passkey_credentialID_idx";',
+      'ALTER TABLE "passkey" ADD CONSTRAINT "passkey_credential_id_unique" UNIQUE("credential_id");',
+    ].sort());
+    assert.equal(expected.at(-1).hash, createHash('sha256').update(reviewedPasskeySql).digest('hex'));
+    await migrate(migrationDatabase, { migrationsFolder });
+    assert.deepEqual(await authShape(), currentAuth);
+    assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, actual);
   });
 
   // Fixture-only grants. Auth lifecycle CRUD is distinct from the narrow tax filing case
@@ -390,9 +440,9 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     finally { await owner.query('DROP TRIGGER fixture_fail_reference ON session_reference'); await owner.query('DROP FUNCTION fixture_fail_reference()'); }
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM session')).rows[0].n, before);
   });
-  await t.test('all seven migration hashes still match after the complete service chain', async () => {
+  await t.test('all eight migration hashes and the0007 Auth shape survive the complete service chain', async () => {
     const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, expected);
-    assert.deepEqual(await authShape(), beforeAuth);
+    assert.deepEqual(await authShape(), currentAuth);
   });
 });

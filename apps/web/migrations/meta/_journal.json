@@ -50,6 +50,13 @@
       "when": 1794086958492,
       "tag": "0006_tax_filing_case_names",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1794088604261,
+      "tag": "0007_passkey_credential_uniqueness",
+      "breakpoints": true
     }
   ]
 }
