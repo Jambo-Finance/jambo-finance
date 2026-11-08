@@ -365,6 +365,43 @@ Do not skip security, translation review or meaningful checks to shorten a lesso
 
 ## Shared architecture and product references
 
+**October 27 reference availability and portable exports:** The later owner-authorized
+reference repair preserves missing historical paths as explicitly unavailable
+evidence, rather than broken download links. Changed current-source counterparts
+are labelled separately and do not recover old snapshots. The exact missing
+pre-replacement restoration ZIP remains unavailable. Read the
+[reference repair record](docs/output/reference-repair-2026-10-27/review.json)
+for dispositions and bounded search scope. A passing link check is not proof of
+historical results. The refreshed documentation manifest owns source/hash and
+layout-review status; owner-local helper scripts are excluded from the portable
+pack, and linked study/source evidence is displayed inertly. No package or app
+change is selected by this documentation work.
+
+**November 6 support/mail direction (D-063):** Lark Starter is restored for
+employee custom-domain mail, shared/founder mailboxes and internal staff DMs/groups.
+This supersedes D-060's Lark withdrawal, preserving its founder-only escalation and
+separate case/document permissions. Jambo Finance owns Better Auth, current access
+checks and mandatory browser-based case history. Clients can reply in the portal
+or by ordinary email; full reply-body copies include a portal CTA. Case replies
+use the Jambo Finance staff UI. Native apps and a custom staff-chat UI are not
+launch requirements. Lark sending does not transparently use SES or update case
+history. SES application outbound and a separate SES reply subdomain are selected;
+receiving S3/SNS/SQS/Node wiring is proposed, unconfigured and untested. D-055 keeps
+PostgreSQL application jobs; only an email-ingress SQS exception is proposed, with
+no Lambda selection. See the current handoff for Region, DNS, credentials and
+actual setup evidence rather than treating this summary as configuration.
+
+**November 6 mail sequencing (D-064):** controlled Lark/SES connection and Reply-To
+testing precedes browser-case foundations in the selected sequence. Defer the
+custom feedback consumer/admin dashboard until those foundations; keep tested,
+founder-owned bounce/complaint handling and suppression as a gate before the first
+live authentication/customer/support email. A tested interim route may satisfy
+that gate; a proposed queue left unread does not. The preferred SNS/SQS/Node
+feedback path remains proposed/unconfigured, with no Lambda selection. The
+[mail milestone table](docs/architecture/ARCHITECTURE.md#mail-setup-now-and-feedback-ui-later)
+and current handoff own setup evidence and phase-specific chat contracts. No
+package, application, cloud or DNS change follows from this documentation decision.
+
 **Authentication and case permissions:** Reuse the supported Better Auth request
 resolver and caller-transaction session recheck. Account/session facts do not
 establish action assurance, staff eligibility, case access or signing authority.
@@ -393,6 +430,22 @@ signer/version-bound evidence remain gates. A handoff selects no mandatory
 passkey, global freshness rule, standalone verification helper or signing code.
 Documentation upkeep alone authorizes no application, package, migration or
 provider change.
+
+**Implementation contract and unresolved gates:** Auth, case policy, conversations,
+mail workers, storage, client/staff/founder UI and operations must consume the
+[architecture ownership and acceptance tables](docs/architecture/ARCHITECTURE.md#61-support-and-attachment-direction),
+[research Section 12](docs/architecture/RESEARCH_PACK.md#12-support-and-attachment-integration-reconciliation)
+and [latest handoff checkpoint](docs/architecture/DEVELOPMENT_HANDOFF.md#04-current-learning-checkpoint).
+D-061's Chatpack case-UI/job/scanner/preview candidates remain uninstalled and
+unproved together; do not infer adoption, malware equivalence or measured capacity.
+Private S3/KMS tax custody remains baseline; support-file custody/backup and fresh
+root-support-mail intake remain OPEN. Complete mailbox inventory and successful feedback delivery,
+SES production access, sender/triage controls, resource/recovery checks and the
+separately owned Form 8879 workflow are not finalized. Target about 2 GiB normal
+total use on the 8 GB VPS with bounded bursts; the supplied snapshot had no swap.
+Thirty days for one developer covers the whole platform as an owner constraint,
+not a verified readiness estimate. This reconciliation authorizes documentation
+and export updates only, with no package, application or provider changes.
 
 The owner-confirmed basic client journey lives in
 [MVP Section 4.3](docs/JAMBO_MVP_LIVING_GUIDE.md#43-client-experience), with testable
@@ -658,13 +711,14 @@ The handoff covers repo structure, pnpm commands, frontend/backend boundaries an
 Vitest/Playwright learning slices.
 
 The owner-adopted baseline is Next.js App Router/TypeScript/Node.js for frontend and
-HTTP backend; OVH VPS application with Neon PostgreSQL and self-hosted Better Auth
+HTTP backend; owner-provisioned Vefixy Miami VPS with Neon PostgreSQL and self-hosted Better Auth
 inside Next.js (D-057), private S3 with customer-managed KMS keys and supervised VPS TypeScript
 workers with durable PostgreSQL job/outbox intent (D-055); Drizzle + pg, Zod,
 TanStack Query where needed, selected shadcn components, React Hook Form and
 next-intl for English/Tanzanian Swahili, Docker Compose and immutable CI-built
 images. pnpm/Vitest/Playwright are the recommended working development baseline.
-SQS and Lambda are excluded from the current selected topology. The PostgreSQL
+SQS and Lambda are excluded from general application jobs. D-063 proposes only
+an SES-ingress SQS buffer, without Lambda. The PostgreSQL
 job library and worker wakeup/polling policy remain OPEN; pg-boss is the first
 research candidate, Graphile Worker an alternative, with no package selected or
 installed. Preserve atomic domain/audit/job intent, idempotency, retries, crash
@@ -673,7 +727,10 @@ Neon awake; 8 GB and user counts do not establish measured capacity or HA.
 Native/qualified translation review still gates language readiness. The full
 application repository is private. Supersede only the conflicting Python backend
 and mandatory ECS application topology. Preserve supporting services and security
-requirements. GuardDuty is an evaluation; realtime chat remains deferred.
+requirements. D-061 attachment-processing and Chatpack candidates remain
+uninstalled and unproved together; current case-service and browser progress
+belongs in the handoff. GuardDuty remains an unselected alternative;
+instant SSE/WebSocket delivery, presence and audio/video remain deferred.
 
 Owner instructions take precedence. Record new selections in the registry and align
 affected MVP/requirement rows in the same change; preserve stable requirement IDs.
