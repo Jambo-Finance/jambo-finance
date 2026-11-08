@@ -40,11 +40,11 @@ real taxpayer access. The current design/canvas review boundary remains intact.
 
 This is the connected browser milestone against the existing
 `jambo_finance_development` database at127.0.0.1:5433, not the in-memory preview.
-It requires the separately reviewed Auth0007 working-tree inputs and the pinned
-owner-local cutover receipt. Those inputs are not yet a committed Auth release;
-a fresh checkout alone does not contain the full local-run prerequisite. This
-owner-local runner is not imported by runtime/CI. Keep its strict checks rather
-than weakening them to use an older migration chain.
+It requires the Auth0007 code committed in `cb043e3` and the pinned owner-local
+cutover receipt. The code prerequisite is now available from Git; this particular
+local runner still requires the separately supplied private environment and
+reviewed local receipt. It is not imported by runtime/CI. Keep its strict checks
+rather than weakening them to use an older migration chain.
 From `apps/web` with existing packages:
 
 ```sh
