@@ -1,5 +1,22 @@
 # Jambo Finance OpenDesign mode
 
+**November 7 shared UI language workflow:** Use the project-local
+`jambo-language-review` skill in `.agents/skills/jambo-language-review/SKILL.md`
+before drafting or changing English/Tanzanian Swahili UI text, and for language
+audits. Start with its compact pre-think brief, scoped approved vocabulary,
+actual product behavior and relevant references; continue already-authorized UI
+implementation without a new dialogue for every label. Review-only requests
+produce compact evidence/proposals, not application edits or glossary approval.
+Include page/OG/Twitter metadata, accessible image descriptions, visible words in
+social artwork and product copy generated or appended by other chats/review tools.
+Inspect actual artwork; translated alt text does not translate its pixels. Preserve
+the selected page-family assets and standard Next metadata/next-intl ownership.
+Review-driven replacements use exact proposal/authorization/source checks.
+Optional offline AfriCOMET scores, model ratings and mechanical checks never
+establish native/legal approval or an 80% result. Keep existing `en`/`sw` catalog
+ownership and stage-appropriate qualified review. The local canonical source is
+`docs/skills/jambo-language-review/`; reports stay in `docs/output/language-review/`.
+
 **Current phase - October 18, 2026:** the owner-selected A/Sage Quiet bilingual
 public homepage is implemented locally with Outfit UI/CTAs and original Finger
 Paint for the bronze greeting. October18 measured reference: `JsBBn6RRjdNilb7KyDeSF`;

@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Bounded approved wording, not approval of existing catalogs or a complete tax glossary.",
+  "approved": [
+    {
+      "id": "primary-get-started",
+      "concept": "Public primary onboarding CTA",
+      "sourceLocale": "en",
+      "targetLocale": "sw-TZ",
+      "source": "Get started",
+      "target": "Tufanye kazi pamoja",
+      "scope": {
+        "base": "apps/web/message-catalogs",
+        "keys": [
+          "/Landing/Hero/getStarted"
+        ],
+        "use": "Shared public hero/closing action where the existing application uses this key"
+      },
+      "evidence": [
+        {
+          "path": "AGENTS.md",
+          "anchorText": "Historical October 8 primary CTA and navigation selection"
+        },
+        {
+          "path": "docs/JAMBO_MVP_LIVING_GUIDE.md",
+          "anchorText": "Swahili uses **Tufanye kazi pamoja**; English **Get started** is unchanged"
+        }
+      ],
+      "notes": "Intentional owner-selected equivalent actions, not literal word-for-word translations. Do not replace with Anza or infer approval for other CTAs. Typography/history in the evidence is independently superseded by the current design selection.",
+      "reviewStatus": {
+        "ownerSelection": "approved_within_evidence_scope",
+        "nativeReadiness": "not_inferred",
+        "wholeCatalogApproval": "not_inferred"
+      },
+      "currentCatalogCheck": {
+        "checkedOn": "2026-11-07",
+        "pointer": "/Landing/Hero/getStarted",
+        "en": {
+          "path": "apps/web/message-catalogs/en.json",
+          "value": "Get started"
+        },
+        "sw": {
+          "path": "apps/web/message-catalogs/sw.json",
+          "value": "Tufanye kazi pamoja"
+        },
+        "meaning": "Existing selected CTA pair verified; no new translation approval"
+      }
+    },
+    {
+      "id": "retained-tax",
+      "concept": "Intentional English tax term retained in selected public Swahili copy",
+      "sourceLocale": "en",
+      "targetLocale": "sw-TZ",
+      "source": "tax",
+      "target": "Tax",
+      "scope": {
+        "base": "apps/web/message-catalogs",
+        "keys": [
+          "/Landing/Hero/heading"
+        ],
+        "use": "Preserve the established intentional Tax in the public hero; do not bulk normalize existing public instances solely as mixed language"
+      },
+      "evidence": [
+        {
+          "path": "docs/architecture/DEVELOPMENT_HANDOFF.md",
+          "anchorText": "reviewer's hero wording and intentional **Tax**"
+        },
+        {
+          "path": "docs/output/public-copy-review/implementation-review.json",
+          "role": "Historical bounded copy-review receipt; read before extending its scope"
+        }
+      ],
+      "notes": "This is a retained-token decision, not a universal tax-to-Tax translation rule. It does not approve the surrounding current sentence, every occurrence, new domains or all English loanwords. Native/legal readiness remains separate.",
+      "reviewStatus": {
+        "ownerSelection": "approved_within_evidence_scope",
+        "nativeReadiness": "not_inferred",
+        "wholeCatalogApproval": "not_inferred"
+      },
+      "currentCatalogCheck": {
+        "checkedOn": "2026-11-07",
+        "pointer": "/Landing/Hero/heading",
+        "path": "apps/web/message-catalogs/sw.json",
+        "retainedToken": "Tax",
+        "meaning": "Token presence verified; surrounding current sentence is not approved by this check"
+      }
+    }
+  ],
+  "draft": [],
+  "promotionPolicy": "A review or model suggestion never promotes an entry. Record exact scope and actual owner/native/qualified review provenance in a separately authorized glossary update.",
+  "protectedConcepts": [
+    "account user is distinct from taxpayer and case participant",
+    "tax filing case is distinct from the prepared tax return",
+    "uploader is distinct from document subject and authorized signer",
+    "support participation is distinct from preparation, document access and original export",
+    "contributing founder does not automatically replace primary responsibility",
+    "account verification does not establish taxpayer identity or signing authority",
+    "prepared refund estimate, filing, acceptance and refund payment are distinct"
+  ]
+}

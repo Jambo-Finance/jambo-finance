@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "created": "2026-11-07",
+  "method": "Original concise project adaptation; no bulk upstream skill vendoring or runtime dependency. Public GitHub API resolved HEAD to exact commits; raw files at those commits were read and SHA-256 hashed. Required MIT notices retained in upstream-licenses.txt.",
+  "sources": [
+    {
+      "id": "reviewing-translations",
+      "repository": "https://github.com/BrunoMiguens/translating-products-skill",
+      "commit": "b1810d5d5b5626673b0fe0d7cb39a65911adeae9",
+      "files": [
+        {"path": "skills/reviewing-translations/SKILL.md", "sha256": "91a19b6b363e483c2155b8340f8759efca2f71cd4df5a90bab791de1dc1c11ee", "bytes": 14078},
+        {"path": "skills/translating-core/SKILL.md", "sha256": "d955637ccfa2a4db55f0776b7057ef179a4e4c0d9cc65573b1c615dda375f2a6", "bytes": 7061},
+        {"path": "skills/localizing-software/SKILL.md", "sha256": "04bbef9140130430505f375e8120b7cfc3ad34d9997814781a19e1d35ce5901c", "bytes": 7654}
+      ],
+      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "3b1ba8abdc17edf1da6305d5914e62bc0efe18738b4a13e0f2a9cb466ba2d6bc", "copyright": "2026 Human Translation Skills contributors"},
+      "application": "Context-first review, target-only naturalness, source/target meaning and actor relationships, semantic groups, terminology/structure checks, blinded challenge and separate human-review provenance.",
+      "exclusions": "No upstream orchestrator/config/bootstrap installation. No Swahili or legal specialist is supplied by the pinned suite; no native-quality or measured-coverage claim."
+    },
+    {
+      "id": "ux-writing",
+      "repository": "https://github.com/content-designer/ux-writing-skill",
+      "commit": "98cacde4ba2dd10ed28df43a8d53eef1e321c539",
+      "files": [
+        {"path": "SKILL.md", "sha256": "67dda2a5ba7e26f69860e1018a37068ca201735ff8ae98199c143138d91b4550", "bytes": 15341},
+        {"path": "references/content-usability-checklist.md", "sha256": "29a7437f542b6ea3215f8cb1ec5295b93955385fc90811d1fbd7bf2e2c96dad3", "bytes": 4888}
+      ],
+      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "6f3b004f129a7de55824bef23ca8fdde66adda81c5055bb6f357a4b769186a3b", "copyright": "2026 Christopher Greer"},
+      "application": "Task-focused English UX review, conversational clarity, action labels, context-sensitive tone and useful error recovery.",
+      "exclusions": "No automatic English grade/word-count/article rules for Swahili. No unsupported comprehension percentages, universal CTA lengths, visual changes or inferred legal approval."
+    },
+    {
+      "id": "humanizer",
+      "repository": "https://github.com/blader/humanizer",
+      "commit": "0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0",
+      "files": [
+        {"path": "SKILL.md", "sha256": "0612f1dfb1672b0ea9b97e139bf1f06cabe98d8b27424fe8ff01e1fb4cc99cad", "bytes": 32348}
+      ],
+      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "4ac4810254ab36d45419141aeb8e69bf50652cfafe5b2dab947d06d44e5cbf96", "copyright": "2025 Siqi Chen"},
+      "application": "Judgment-based detection of formulaic AI phrasing, overstatement, boilerplate and repetitive structure in interface copy.",
+      "exclusions": "No AI-authorship detector, evasion claim, compulsory personal voice, fabricated opinion/example, blanket banned-word replacement or presumed Swahili expertise."
+    }
+  ],
+  "localPolicy": [
+    {"path": "docs/skills/taste/PROJECT.md", "read": true, "application": "Plain specific copy and truthful claims; current product/accessibility decisions take precedence.", "exclusions": "No layout/type/motion authoring, public-page quotas, canvas mutation, dependency installation or pinned bundle edit."},
+    {"path": "docs/skills/taste/skills/taste-skill/references/copy.md", "read": true, "application": "Task/action wording, no invented proof and avoidance of generic generated slogans.", "exclusions": "Arbitrary headline/word/line limits do not govern operational English/Swahili text."},
+    {"path": "docs/JAMBO_FINANCE_REQUIREMENTS.md", "sections": ["UX-006", "UX-007"], "application": "English/Tanzanian Swahili, existing next-intl and stage-appropriate native/qualified review."},
+    {"path": "docs/architecture/DEVELOPMENT_HANDOFF.md", "application": "Current implementation evidence and bounded approved historical Tax/CTA wording; no whole-catalog approval inferred."}
+  ],
+  "preservation": "Update pins only in a separately selected maintenance change after reviewing actual upstream differences. Routine review does not download or follow upstream main.",
+  "validationLimit": "File hashes and license records establish retrieved source identity. They do not establish translation quality, legal correctness, model independence or 80% review coverage."
+}

@@ -1,0 +1,230 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "name": "Jambo Finance",
+    "sourceLanguage": "en",
+    "targetLanguage": "sw-TZ",
+    "targetCatalogCode": "sw",
+    "serviceJurisdiction": "Current U.S. tax preparation scope; verify the actual federal/state/year question before a legal finding",
+    "defaultOutcome": "Review artifacts only; no catalog, glossary or approval-status mutation",
+    "authorityOrder": [
+      "Current owner instructions and approved product/security decisions",
+      "Applicable legal obligations established from current official sources; flag any conflict with product copy",
+      "Scoped reviewed glossary and documented language decisions",
+      "Verified existing product copy and translation memory within their actual review scope",
+      "General writing/translation guidance and optional model metrics"
+    ]
+  },
+  "references": [
+    {
+      "id": "agents",
+      "kind": "project",
+      "path": "AGENTS.md",
+      "authority": "Owner-selected project working rules",
+      "appliesTo": [
+        "all"
+      ],
+      "usage": "Read current language, authoring, security, product and Taste boundaries. A docs-only reference does not authorize deployment or other application work."
+    },
+    {
+      "id": "requirements",
+      "kind": "project",
+      "path": "docs/JAMBO_FINANCE_REQUIREMENTS.md",
+      "authority": "Canonical product requirements",
+      "appliesTo": [
+        "product_truth",
+        "roles",
+        "language",
+        "legal_review"
+      ],
+      "usage": "UX-006/007 govern English/Tanzanian Swahili and review status. Check the applicable client, joint-filer, collaboration, custody and signing requirements before changing meaning."
+    },
+    {
+      "id": "mvp",
+      "kind": "project",
+      "path": "docs/JAMBO_MVP_LIVING_GUIDE.md",
+      "authority": "Owner-selected client journey and decisions",
+      "appliesTo": [
+        "public",
+        "client",
+        "onboarding"
+      ],
+      "usage": "Read Section 4.3 for the client experience and the exact relevant decision. Registration, verification, household questions, documents, review, signature and filing follow-up are distinct steps."
+    },
+    {
+      "id": "architecture",
+      "kind": "project",
+      "path": "docs/architecture/ARCHITECTURE.md",
+      "authority": "Current ownership and permission contracts",
+      "appliesTo": [
+        "authentication",
+        "support",
+        "staff",
+        "case",
+        "documents",
+        "mail"
+      ],
+      "usage": "Verify actual access/retry/session/mail behavior. Account facts, current grants, preparation, document custody and signing assurance are separate."
+    },
+    {
+      "id": "handoff",
+      "kind": "project",
+      "path": "docs/architecture/DEVELOPMENT_HANDOFF.md",
+      "authority": "Actual implementation and acceptance evidence",
+      "appliesTo": [
+        "all"
+      ],
+      "usage": "Read the current learning checkpoint and relevant bounded receipt; do not turn a proposed feature or historical check into a current product promise. Catalog/runtime checks are not native linguistic review."
+    },
+    {
+      "id": "taste-integration",
+      "kind": "project",
+      "path": "docs/skills/taste/PROJECT.md",
+      "authority": "Pinned project design integration",
+      "appliesTo": [
+        "visual_authoring",
+        "copy"
+      ],
+      "usage": "Apply plain, specific copy/truthful claims. Preserve product, accessibility and current design choices. Exclude public marketing layout, imagery/motion quotas and English word budgets from operational language review."
+    },
+    {
+      "id": "taste-copy",
+      "kind": "project",
+      "path": "docs/skills/taste/skills/taste-skill/references/copy.md",
+      "authority": "Pinned companion writing reference, subordinate to project decisions",
+      "appliesTo": [
+        "public_copy"
+      ],
+      "usage": "Plain claims, meaningful action labels and no invented proof. Do not import its numerical headline/line/CTA limits into every language or operational screen."
+    },
+    {
+      "id": "glossary",
+      "kind": "skill",
+      "path": "references/glossary.json",
+      "authority": "Only the explicit bounded approved entries",
+      "appliesTo": [
+        "terminology"
+      ],
+      "usage": "Resolve relative to this skill, not repository root. Draft entries are never equivalent to approved entries."
+    },
+    {
+      "id": "irs-filing-status",
+      "kind": "official_lookup",
+      "url": "https://www.irs.gov/filing/filing-status",
+      "authority": "IRS federal filing-status explanation",
+      "appliesTo": [
+        "filing_status",
+        "joint_returns"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "usage": "Read current relevant guidance and tax-year detail. Questions in an intake UI do not establish eligibility. No translated legal term is pre-approved by this link."
+    },
+    {
+      "id": "irs-dependents",
+      "kind": "official_lookup",
+      "url": "https://www.irs.gov/credits-deductions/individuals/dependents",
+      "authority": "IRS dependent overview",
+      "appliesTo": [
+        "household",
+        "dependents"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "usage": "Follow the applicable current/year-specific details for a precise claim. Preserve conditional questions rather than asserting a result."
+    },
+    {
+      "id": "irs-form-8879",
+      "kind": "official_lookup",
+      "url": "https://www.irs.gov/forms-pubs/about-form-8879",
+      "authority": "IRS Form 8879 source page and linked instructions",
+      "appliesTo": [
+        "signatures",
+        "authorization",
+        "filing"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "usage": "Check actual form/version, role and instructions if relevant. Do not infer implemented signing controls or approval of Jambo's separately owned Form 8879 workflow."
+    },
+    {
+      "id": "irs-refunds",
+      "kind": "official_lookup",
+      "url": "https://www.irs.gov/refunds",
+      "authority": "IRS refund information",
+      "appliesTo": [
+        "refunds",
+        "filing_status_messages"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "usage": "Distinguish prepared amounts, processing/status and refund payment. Do not invent a guaranteed amount or arrival date."
+    },
+    {
+      "id": "irs-publication-17",
+      "kind": "official_lookup",
+      "url": "https://www.irs.gov/publications/p17",
+      "authority": "IRS federal individual-tax publication",
+      "appliesTo": [
+        "tax_concepts"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "observedEdition": "2025",
+      "usage": "The observed page was the 2025 edition. Select the applicable tax-year edition and exact relevant provision for each claim; do not assume latest URL means the correct year or state law."
+    },
+    {
+      "id": "cldr-plurals",
+      "kind": "official_lookup",
+      "url": "https://cldr.unicode.org/index/cldr-spec/plural-rules",
+      "authority": "Unicode CLDR plural-rule specification",
+      "appliesTo": [
+        "icu",
+        "pluralization",
+        "locale_formatting"
+      ],
+      "availabilityChecked": "2026-11-07",
+      "usage": "Verify installed runtime behavior and actual language rules. CLDR categories do not establish conversational naturalness or translation approval."
+    },
+    {
+      "id": "oag-istilahi-listing",
+      "kind": "official_lookup",
+      "url": "https://www.oag.go.tz/documents/guidelines",
+      "authority": "Tanzania Office of the Attorney General official publication listing",
+      "appliesTo": [
+        "sw_TZ_legal_terminology"
+      ],
+      "fetchedOn": "2026-11-07",
+      "usage": "The listing exposes the Istilahi legal-terminology PDF. Use as Tanzanian Swahili terminology evidence only; it neither governs U.S. tax law nor approves Jambo translations. Read the specific entry and verify its conceptual match before proposing a term."
+    },
+    {
+      "id": "oag-istilahi-pdf",
+      "kind": "official_lookup",
+      "url": "https://www.oag.go.tz/uploads/documents/en-1766043992-en-1721124896-THE%20OAG%20-%20Istilahi.pdf",
+      "authority": "Istilahi PDF linked by the official Tanzania OAG guidelines page",
+      "appliesTo": [
+        "sw_TZ_legal_terminology"
+      ],
+      "fetchedOn": "2026-11-07",
+      "contentStatus": "Official listing/link verified; direct web PDF retrieval timed out during this pack update",
+      "usage": "Retrieve and read the actual relevant entry before relying on its contents. The URL/link check is not a read receipt, term approval or statement of U.S. legal meaning. Preserve qualified review and jurisdiction boundaries."
+    }
+  ],
+  "legalCoverage": {
+    "status": "Lookup starters only; not an exhaustive legal pack or legal opinion",
+    "rule": "For privacy/consent, state law, professional duties, legal notices or other regulated claims, add/read the exact applicable current official authority in the run before a conclusion; do not invent coverage from these federal-tax starter links. Record unresolved or qualified_review_required when appropriate."
+  },
+  "optionalEvaluators": [
+    {
+      "id": "africomet-qe",
+      "status": "configured_local_offline",
+      "purpose": "Selected optional offline translation-quality diagnostic; run on request or in a full review covering selected tools",
+      "limits": "No automatic downloads or application imports. Actual English-to-Swahili research coverage does not establish Jambo sw-TZ UI/legal performance or 80% review coverage. Scores cannot replace context, native or qualified legal review.",
+      "model": "masakhane/africomet-qe-stl",
+      "revision": "4744afa8079845e8479fa1ca2a230817b7e9bed2",
+      "license": "Apache-2.0",
+      "checkpointSha256": "144f1e44ec6f002a5cc15d61600684d719dbc7cb8856c19fb5ed7a140f4e9518",
+      "manifestPath": ".local/language-review/africomet/africomet-manifest.json",
+      "runtimePath": ".local/language-review/africomet/.venv/bin/python",
+      "guide": "references/africomet.md",
+      "invocation": "node <skill-directory>/scripts/review.mjs africomet --run <run-directory>",
+      "setupCheckedOn": "2026-11-07",
+      "executionEvidence": "Per-run completed/executed receipts establish actual inference; setup alone is not inference. See actual run receipt, never infer a success status from this pack."
+    }
+  ]
+}
