@@ -49,7 +49,7 @@
       "journeyHeading": "Hatua za kuanza",
       "Household": {
           "question": "Kwa nini tunauliza kuhusu kaya yako?",
-          "answer": "Majibu yako husaidia kuamua maswali ya kufuatilia na nyaraka zinazohitajika. Kuchagua hali ya uwasilishaji wa kodi ni jibu la kupitiwa, badala ya uamuzi wa moja kwa moja kuhusu kustahili."
+          "answer": "Majibu yako husaidia kuamua maswali yanayofuata na nyaraka zinazohitajika. Chaguo lako la kundi katika taarifa ya kodi (filing status) hupitiwa; kulichagua pekee hakuthibitishi kuwa unastahili."
         },
         "Steps": {
           "register": {
@@ -62,7 +62,7 @@
           },
           "situation": {
             "heading": "Eleza hali yako",
-            "copy": "Chagua hali ya uwasilishaji wa Tax na ujibu maswali kuhusu kaya yako. Majibu yako yanaongoza maswali yanayofuata na nyaraka zinazoombwa."
+            "copy": "Chagua kundi linalokuhusu katika taarifa yako ya Tax (filing status), kisha ujibu maswali kuhusu kaya yako. Majibu yako husaidia kuamua maswali yanayofuata na nyaraka za kuomba."
           },
           "documents": {
             "heading": "Nyaraka ulizoombwa",
