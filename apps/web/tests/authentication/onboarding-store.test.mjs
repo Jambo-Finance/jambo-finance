@@ -1,0 +1,328 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, URL } from 'node:url';
+
+const { structuredClone } = globalThis;
+
+const app = fileURLToPath(new URL('../../', import.meta.url));
+const requireApp = createRequire(path.join(app, 'package.json'));
+const ts = requireApp('typescript');
+const modules = new Map();
+for (const name of ['onboarding-native-store', 'onboarding-authentication-client', 'onboarding-state']) {
+  const source = await readFile(path.join(app, `src/features/authentication/${name}.ts`), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  modules.set(`./${name}`, { source: compiled });
+}
+function load(name) {
+  if (name === '@better-auth/passkey/client') return { passkeyClient: () => ({}) };
+  if (name === 'better-auth/client/plugins') return { twoFactorClient: () => ({}) };
+  if (name === 'better-auth/react') return { createAuthClient() { throw new Error('No native transport in store unit tests.'); } };
+  const loadedModule = modules.get(name);
+  assert(loadedModule, `Unexpected test dependency: ${name}`);
+  if (!loadedModule.exports) {
+    loadedModule.exports = {};
+    new Function('require', 'exports', 'module', loadedModule.source)(load, loadedModule.exports, loadedModule);
+  }
+  return loadedModule.exports;
+}
+const { createNativeOnboardingStore, parseOnboardingStatus, nativeServerSnapshot } = load('./onboarding-native-store');
+const firstVersion = '11111111-1111-4111-8111-111111111111';
+const nextVersion = '22222222-2222-4222-8222-222222222222';
+const uri = 'otpauth://totp/Jambo:fixture?secret=JBSWY3DPEHPK3PXP&issuer=Jambo';
+const codes = ['fixture-code-one', 'fixture-code-two'];
+function account(overrides = {}) {
+  return { state: 'authenticated', account: { id: 'account-one', email: 'fixture@example.invalid', emailVerified: true },
+    session: { id: 'session-one', factorMethod: null }, authenticator: 'absent',
+    recoveryCodesVersion: null, recoveryCodesAcknowledgedVersion: null, hasPasskey: false, setupComplete: false, ...overrides };
+}
+function fixture(initial = account()) {
+  const state = { status: initial, calls: [], lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
+  const call = name => { state.calls.push(name); };
+  const client = {
+    async signUp() { call('signUp'); return { data: { token: 'NEVER-RETAIN-TOKEN' } }; },
+    async resendVerification() { call('resend'); return { data: { status: true } }; },
+    async signIn() { call('signIn'); state.status = account(); return { data: { token: 'NEVER-RETAIN-TOKEN' } }; },
+    async verifyTotp() {
+      call('verifyTotp'); state.status = { ...state.status, authenticator: 'verified', session: { id: 'rotated-session', factorMethod: 'totp' } };
+      return { data: { token: 'NEVER-RETAIN-TOKEN' } };
+    },
+    async verifyRecoveryCode() { call('verifyRecovery'); state.status = { ...state.status, session: { id: 'recovery-session', factorMethod: 'recovery-code' } }; return { data: {} }; },
+    async enableAuthenticator() {
+      call('enable'); state.status = { ...state.status, authenticator: 'pending', recoveryCodesVersion: firstVersion };
+      if (state.lostGeneration) return { error: { code: 'REQUEST_UNCONFIRMED' } };
+      return { data: { totpURI: uri, backupCodes: codes, recoveryCodesVersion: firstVersion } };
+    },
+    async restoreAuthenticator() { call('restore'); return { data: { totpURI: uri } }; },
+    async regenerateRecoveryCodes() {
+      call('regenerate'); state.status = { ...state.status, recoveryCodesVersion: nextVersion, recoveryCodesAcknowledgedVersion: null, setupComplete: false };
+      if (state.lostGeneration) return { error: { code: 'REQUEST_UNCONFIRMED' } };
+      return { data: { backupCodes: ['replacement-code'], recoveryCodesVersion: nextVersion } };
+    },
+    async addPasskey() { call('addPasskey'); state.status = { ...state.status, hasPasskey: true }; return { data: { id: 'fixture-passkey', userId: state.status.account.id } }; },
+    async signInWithPasskey() { call('signInWithPasskey'); state.status = account({ session: { id: 'passkey-session', factorMethod: 'passkey' } }); return { data: {} }; },
+    async signOut() { call('signOut'); if (state.logoutFails) return { error: { code: 'LOGOUT_NOT_CONFIRMED', status: 503 } }; state.status = { state: 'signed-out' }; return { data: { success: true } }; },
+  };
+  const store = createNativeOnboardingStore({ client,
+    async readStatus() {
+      if (state.readFailure) throw new Error('Synthetic transport outage.');
+      if (state.nextRead) { const pending = state.nextRead; state.nextRead = null; return pending; }
+      return structuredClone(state.status);
+    },
+    async acknowledge(version) {
+      call('acknowledge'); assert.equal(version, state.status.recoveryCodesVersion);
+      state.status = { ...state.status, recoveryCodesAcknowledgedVersion: version, setupComplete: state.status.authenticator === 'verified' };
+      return state.lostAck ? { error: { code: 'REQUEST_UNCONFIRMED' } } : { data: { ok: true } };
+    }, callbackURL: 'http://localhost:3009/?onboarding=sign-in' });
+  return { state, client, store };
+}
+async function enrolled() {
+  const value = fixture(); await value.store.refresh();
+  assert.deepEqual(await value.store.initializeAuthenticator('synthetic-password'), { ok: true });
+  assert.deepEqual(await value.store.verifyAuthenticator('123456'), { ok: true });
+  return value;
+}
+
+test('native status parsing discards credentials and rejects contradictory completion', () => {
+  const value = account(); value.token = 'SECRET'; value.session.token = 'SECRET';
+  assert(!JSON.stringify(parseOnboardingStatus(value)).includes('SECRET'));
+  assert.throws(() => parseOnboardingStatus({ ...value, setupComplete: true }));
+  assert(!JSON.stringify(nativeServerSnapshot).includes('fixture-code'));
+});
+
+test('registration has no authenticated completion or retained password/token', async () => {
+  const { store } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Local fixture', email: 'fixture@example.invalid', password: 'NEVER-RETAIN-PASSWORD', confirmPassword: 'NEVER-RETAIN-PASSWORD' });
+  assert.equal(store.getSnapshot().screen, 'email-verification');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+  assert(!JSON.stringify(store.getSnapshot()).includes('NEVER-RETAIN'));
+});
+
+test('credential success requiring a challenge never pretends to be a signed-in session', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+  await store.signIn('fixture@example.invalid', 'synthetic-password');
+  assert.equal(store.getSnapshot().screen, 'challenge');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+});
+
+test('first codes remain bound to their original UUID through real-style session rotation', async () => {
+  const { store } = await enrolled();
+  assert.equal(store.getSnapshot().status.session.id, 'rotated-session');
+  assert.equal(store.getSnapshot().batch.version, firstVersion);
+  assert.deepEqual(store.getSnapshot().batch.codes, codes);
+  assert.equal(store.getSnapshot().totpURI, '');
+});
+
+test('resume of a pending factor restores its existing QR without another enable', async () => {
+  const { store, state } = fixture(account({ authenticator: 'pending', recoveryCodesVersion: firstVersion }));
+  await store.refresh(); assert(!state.calls.includes('enable'));
+  await store.initializeAuthenticator('synthetic-password');
+  assert.deepEqual(state.calls, ['restore']); assert.equal(store.getSnapshot().totpURI, uri);
+  assert.equal(store.getSnapshot().batch, null);
+});
+
+test('an uncertain enable is reconciled; explicit retry restores rather than replaces enrollment', async () => {
+  const { store, state } = fixture(); await store.refresh(); state.lostGeneration = true;
+  assert.equal((await store.initializeAuthenticator('synthetic-password')).ok, false);
+  assert.equal(store.getSnapshot().status.authenticator, 'pending');
+  state.lostGeneration = false; await store.initializeAuthenticator('synthetic-password');
+  assert.deepEqual(state.calls, ['enable', 'restore']); assert.equal(store.getSnapshot().batch, null);
+});
+
+test('reload with lost plaintext requires explicit password-confirmed replacement', async () => {
+  const { store, state } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion, session: { id: 'verified', factorMethod: 'totp' } }));
+  await store.refresh(); assert.equal(store.getSnapshot().batch, null);
+  assert.equal((await store.regenerateRecoveryCodes()).ok, false); assert.deepEqual(state.calls, []);
+  await store.regenerateRecoveryCodes('synthetic-password');
+  assert.equal(store.getSnapshot().batch.version, nextVersion);
+  assert.equal(store.getSnapshot().status.recoveryCodesAcknowledgedVersion, null);
+});
+
+test('another tab replacing a batch clears old visible codes and rejects their acknowledgement', async () => {
+  const { store, state } = await enrolled();
+  state.status = { ...state.status, recoveryCodesVersion: nextVersion }; await store.refresh();
+  assert.equal(store.getSnapshot().batch, null);
+  assert.equal((await store.acknowledgeRecoveryCodes(firstVersion)).ok, false);
+  assert(!state.calls.includes('acknowledge'));
+});
+
+test('lost acknowledgement receipt is confirmed by rereading the exact saved batch', async () => {
+  const { store, state } = await enrolled(); state.lostAck = true;
+  assert.deepEqual(await store.acknowledgeRecoveryCodes(firstVersion), { ok: true });
+  assert.equal(store.getSnapshot().status.setupComplete, true);
+  assert.equal(store.getSnapshot().batch, null);
+});
+
+test('lost regeneration receipt does not relabel old codes with the latest server UUID', async () => {
+  const { store, state } = await enrolled(); state.lostGeneration = true;
+  assert.equal((await store.regenerateRecoveryCodes('synthetic-password')).message, 'native.requestUnconfirmed');
+  assert.equal(store.getSnapshot().status.recoveryCodesVersion, nextVersion);
+  assert.equal(store.getSnapshot().batch, null);
+});
+
+test('revocation and status outages conceal transient secrets without fabricating logout success', async () => {
+  const { store, state } = await enrolled(); state.readFailure = true;
+  await store.refresh(); assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().unavailable, true);
+  state.readFailure = false; state.status = { state: 'signed-out' }; await store.refresh();
+  assert.equal(store.getSnapshot().status.state, 'signed-out'); assert.equal(store.getSnapshot().screen, 'sign-in');
+});
+
+test('unconfirmed logout blocks other navigation and retries native revocation', async () => {
+  const { store, state } = await enrolled(); state.logoutFails = true;
+  assert.equal((await store.logout()).message, 'native.logoutUnconfirmed');
+  assert.equal(store.getSnapshot().logoutUnconfirmed, true); assert.equal(store.getSnapshot().batch, null);
+  const before = store.getSnapshot().screen; store.navigate('registration'); assert.equal(store.getSnapshot().screen, before);
+  state.logoutFails = false; assert.deepEqual(await store.logout(), { ok: true });
+  assert.equal(store.getSnapshot().logoutUnconfirmed, false); assert.equal(store.getSnapshot().status.state, 'signed-out');
+});
+
+test('verified passkey sign-in proceeds directly without issuing a TOTP call', async () => {
+  const { store, state } = fixture({ state: 'signed-out' });
+  await store.signInWithPasskey();
+  assert.equal(store.getSnapshot().status.session.factorMethod, 'passkey');
+  assert.deepEqual(state.calls, ['signInWithPasskey']);
+});
+
+test('a recovery sign-in remains explicitly distinguishable from TOTP assurance', async () => {
+  const { store } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion, recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+  await store.verifyChallenge('synthetic-recovery-code', 'recovery-code');
+  assert.equal(store.getSnapshot().status.session.factorMethod, 'recovery-code');
+  assert.equal(store.getSnapshot().status.setupComplete, true);
+});
+
+test('overlapping duplicate operations issue only one native write', async () => {
+  const { store, client } = fixture({ state: 'signed-out' }); let release;
+  client.signUp = () => new Promise(resolve => { release = resolve; });
+  const input = { name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' };
+  const first = store.register(input); assert.equal((await store.register(input)).ok, false);
+  release({ data: {} }); assert.equal((await first).ok, true);
+});
+
+test('another tab replacing pending enrollment clears both the old QR and its codes', async () => {
+  const { store, state } = fixture(); await store.refresh();
+  await store.initializeAuthenticator('synthetic-password'); assert.equal(store.getSnapshot().totpURI, uri);
+  state.status = { ...state.status, recoveryCodesVersion: nextVersion }; await store.refresh();
+  assert.equal(store.getSnapshot().totpURI, ''); assert.equal(store.getSnapshot().batch, null);
+});
+
+test('unexpected same-account session replacement cannot inherit transient recovery codes', async () => {
+  const { store, state } = await enrolled();
+  state.status = { ...state.status, session: { id: 'another-sign-in', factorMethod: 'totp' } }; await store.refresh();
+  assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+});
+
+test('a failed logout rejects direct mutation and refresh calls until revocation retry succeeds', async () => {
+  const { store, state } = await enrolled(); state.logoutFails = true; await store.logout();
+  const count = state.calls.length;
+  assert.equal((await store.regenerateRecoveryCodes('synthetic-password')).message, 'native.logoutUnconfirmed');
+  assert.equal((await store.refresh()).message, 'native.logoutUnconfirmed');
+  assert.equal(state.calls.length, count); assert.equal(store.getSnapshot().batch, null);
+});
+
+test('lost successful TOTP receipt resumes only after current rotated TOTP state is confirmed', async () => {
+  const { store, client } = fixture(); await store.refresh(); await store.initializeAuthenticator('synthetic-password');
+  const original = client.verifyTotp;
+  client.verifyTotp = async () => { await original(); return { error: { code: 'REQUEST_UNCONFIRMED' } }; };
+  assert.equal((await store.verifyAuthenticator('123456')).ok, true);
+  assert.equal(store.getSnapshot().screen, 'recovery-codes');
+  assert.equal(store.getSnapshot().batch.version, firstVersion); assert.equal(store.getSnapshot().totpURI, '');
+});
+
+test('another tab adding a passkey does not turn this cancelled ceremony into success', async () => {
+  const { store, client, state } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+  await store.refresh();
+  client.addPasskey = async () => { state.status = { ...state.status, hasPasskey: true }; return { error: { code: 'AUTH_CANCELLED' } }; };
+  assert.equal((await store.addPasskey('Fixture')).message, 'native.passkeyCancelled');
+  assert.equal(store.getSnapshot().status.hasPasskey, true);
+});
+
+test('a status read started before a newer sign-in cannot restore the previous account', async () => {
+  const { store, client, state } = fixture(); let release;
+  state.nextRead = new Promise(resolve => { release = resolve; });
+  const stale = store.refresh();
+  client.signIn = async () => { state.status = account({ account: { id: 'account-two', email: 'other@example.invalid', emailVerified: true } }); return { data: {} }; };
+  await store.signIn('other@example.invalid', 'synthetic-password'); release(account()); await stale;
+  assert.equal(store.getSnapshot().status.account.id, 'account-two'); assert.equal(store.getSnapshot().unavailable, false);
+});
+
+test('out-of-order refresh responses retain the newest server snapshot', async () => {
+  const { store, state } = fixture(); let release;
+  state.nextRead = new Promise(resolve => { release = resolve; }); const first = store.refresh();
+  state.status = account({ account: { id: 'account-two', email: 'other@example.invalid', emailVerified: true } });
+  await store.refresh(); release(account()); await first;
+  assert.equal(store.getSnapshot().status.account.id, 'account-two');
+});
+
+test('account switches discard secret material even when a fixture repeats a version UUID', async () => {
+  const { store, state } = await enrolled();
+  state.status = { ...state.status, account: { id: 'account-two', email: 'other@example.invalid', emailVerified: true } };
+  await store.refresh(); assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+});
+
+test('discarding a mounted flow clears secrets and invalidates an outstanding old read', async () => {
+  const { store, state } = await enrolled(); let release;
+  state.nextRead = new Promise(resolve => { release = resolve; });
+  const oldRead = store.refresh(); store.invalidate(); release(state.status); await oldRead;
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+  assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+});
+
+test('passkey success requires the native saved credential response for this account', async () => {
+  const { store, state, client } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+  await store.refresh();
+  client.addPasskey = async () => { state.status = { ...state.status, hasPasskey: true }; return { data: {} }; };
+  assert.equal((await store.addPasskey('Fixture')).message, 'native.requestUnconfirmed');
+});
+
+test('a discarded registration response cannot restore an old account hint', async () => {
+  const { store, client } = fixture({ state: 'signed-out' }); let release;
+  client.signUp = () => new Promise(resolve => { release = resolve; });
+  const pending = store.register({ name: 'Fixture', email: 'old@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  store.invalidate(); const current = store.getSnapshot();
+  release({ data: {} }); assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot(), current); assert.equal(current.emailHint, '');
+});
+
+test('a discarded challenge response cannot restore a pending challenge or retry deadline', async () => {
+  const { store, client } = fixture({ state: 'signed-out' }); let release;
+  client.signIn = () => new Promise(resolve => { release = resolve; });
+  const pending = store.signIn('old@example.invalid', 'synthetic');
+  store.invalidate(); const current = store.getSnapshot();
+  release({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 120 });
+  assert.equal((await pending).ok, false); assert.equal(store.getSnapshot(), current);
+  assert.equal(current.challengePending, false);
+});
+
+test('a discarded resend response cannot change a fresh flow countdown', async () => {
+  const { store, client } = fixture({ state: 'signed-out' }); let release;
+  await store.register({ name: 'Fixture', email: 'old@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  client.resendVerification = () => new Promise(resolve => { release = resolve; });
+  const pending = store.resendEmail(); store.invalidate(); const current = store.getSnapshot();
+  release({ data: {} }); assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot(), current);
+});
+
+test('a late discarded logout cannot overwrite refreshed identity or leave it busy', async () => {
+  const { store, client } = fixture(); await store.refresh(); let release;
+  client.signOut = () => new Promise(resolve => { release = resolve; });
+  const pending = store.logout(); store.invalidate(); await store.refresh();
+  const current = store.getSnapshot();
+  release({ data: { success: true } }); assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot(), current);
+  assert.equal(current.status.state, 'authenticated'); assert.equal(current.busy, false);
+});
+
+test('a discarded rejected write cannot erase a newer flow authenticator material', async () => {
+  const { store, client } = fixture(); let rejectRegistration;
+  client.signUp = () => new Promise((resolve, reject) => { rejectRegistration = reject; });
+  const pending = store.register({ name: 'Fixture', email: 'old@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  store.invalidate(); await store.refresh(); await store.initializeAuthenticator('synthetic');
+  const current = store.getSnapshot(); assert.equal(current.totpURI, uri); assert(current.batch);
+  rejectRegistration(new Error('Delayed synthetic transport failure.'));
+  assert.equal((await pending).ok, false); assert.equal(store.getSnapshot(), current);
+});

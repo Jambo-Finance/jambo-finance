@@ -32,8 +32,9 @@ pnpm --filter @jambo-finance/web test:auth
 pnpm --filter @jambo-finance/web test:auth logout
 ```
 
-The default runs all eight suites. Select one with `verification`, `cancellation`,
-`challenges`, `versions`, `session`, `recovery-codes`, `logout` or `passkeys`.
+The default runs all eight native database suites plus the connected-onboarding
+checks. Select one with `verification`, `cancellation`, `challenges`, `versions`,
+`session`, `recovery-codes`, `logout`, `passkeys` or `onboarding`.
 
 Requires existing PostgreSQL server tools. The runner checks `pg_config`, then
 conventional PostgreSQL 17 locations. `AUTH_TEST_POSTGRES_BIN` can point to another
@@ -249,12 +250,50 @@ These 20 checks compile the saved pure frontend progression module in memory and
 cover step ordering, optional passkey choice, exact opaque recovery-batch IDs,
 regeneration/reset behavior and registration validation. They load no private
 settings and perform no account, database or network operation. They are separate
-from `test:auth` and the owner-local native smoke.
+from the owner-local native smoke and also run in `test:auth onboarding`.
 
 The six onboarding pages are development-only synthetic views. Their browser-memory
 test provider creates no account, sends no email and adds no device passkey. Passing
 frontend-state checks does not connect that provider to Better Auth, establish
-server authorization or prove browser/device behavior. Real verified-email session
-continuation, authenticator initialization/password reauthentication and
-server-authoritative resume/access remain integration work. Public Auth routes
-remain closed.
+server authorization or prove browser/device behavior. The separately consumed
+NativeOnboardingExperience connects maintained client operations and server-owned
+setup facts in the isolated local host. Public Auth routes remain closed;
+protected-resource, staff idle/recovery and real-device acceptance stay separate.
+
+## Connected onboarding checks
+
+```sh
+pnpm --filter @jambo-finance/web test:auth onboarding
+```
+
+This selection runs20 pure progression cases,12 maintained-client seam cases,
+30 transient-store cases and18 server-boundary cases (Node counts19 including the
+parent). The server tests use a disposable restricted-role PostgreSQL fixture,
+native signed session cookies and four observed independent lock waits. They cover
+coherent snapshots, revocation after initial resolution, expiry during/after reads,
+exact-batch acknowledgement, bounded HTTP input and safe DTOs. Their status-only
+factor/passkey rows do not establish TOTP/WebAuthn ceremonies or browser transport.
+
+The store cases cover code/version pairing through expected enrollment rotation,
+unexpected session/account changes, pending QR replacement, reload and lost
+responses, stale/out-of-order reads, cancelled passkey outcomes and logout retries.
+Client tests cover maintained dispatch, device-trust refusal, safe errors and
+per-operation Retry-After observation. These layers complement native endpoint
+suites and actual browser checks; neither replaces the other's evidence.
+
+The application's route group still installs the synthetic provider only in
+development. Neither the native experience nor these tests adds a public Auth
+catch-all. The isolated local case host owns real browser transport, captured
+mail and its synthetic account lifecycle/cleanup. Its verification controls are
+test-only and do not establish ownership of a real mailbox.
+
+After the standard production build, verify the closed application boundary:
+
+```sh
+pnpm --filter @jambo-finance/web exec node tests/authentication/onboarding-production.mjs
+```
+
+This launches the ordinary standalone build briefly on a loopback port with no
+application credentials. It checks26 page/API/health routes and six exact static
+PNG deliveries, records the build ID, then confirms server shutdown. It does not
+send real signup input, access a database or replace native browser acceptance.

@@ -1,0 +1,17 @@
+{
+  "Metadata": {
+    "title": "Verify sign-in | Jambo Finance",
+    "description": "Complete your Jambo Finance sign-in with an authenticator or recovery code."
+  },
+  "heading": "Verify your sign-in",
+  "description": "Complete this sign-in attempt with your authenticator or one unused recovery code.",
+  "codeLabel": "Authenticator code",
+  "codeHint": "Enter the current six-digit code from your authenticator app.",
+  "recoveryLabel": "Recovery code",
+  "recoveryHint": "Enter one saved, unused recovery code. It can be used once.",
+  "submit": "Verify and continue",
+  "pending": "Checking your code…",
+  "useRecovery": "Use a recovery code",
+  "useAuthenticator": "Use an authenticator code",
+  "backToSignIn": "Back to sign in"
+}

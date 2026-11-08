@@ -1,13 +1,15 @@
 # Onboarding UI: code walkthrough and debugging guide
 
-This is the November 7, 2026 owner-selected agent implementation of the six-screen
-onboarding UI batch. Open `/en/register` or `/sw/register` on the development
-server. These screens use explicitly labeled synthetic data. Production returns
-404 for them, and no public Better Auth handler has been added.
+This feature includes the November 7, 2026 owner-selected connected native
+onboarding batch and the earlier six-screen UI fixture. The normal development
+routes `/en/register` and `/sw/register` still use explicitly labeled synthetic
+data. The real-operation `NativeOnboardingExperience` is mounted by the isolated
+browser runner. Production returns404 for the fixture routes, and no public
+Better Auth handler has been added. The connected-code walkthrough follows below.
 
-## Start with the two different things being tested
+## Start with the separate test boundaries
 
-The browser exercise tests the React screens, translations, layout, focus, pending
+The original preview exercise tests the React screens, translations, layout, focus, pending
 states and recovery-batch interactions. It does not create a user, send an email,
 scan a real authenticator QR code or add a device passkey. Only `123456` succeeds
 as the sample authenticator code. Sample recovery codes start with `DEMO`.
@@ -15,10 +17,12 @@ as the sample authenticator code. Sample recovery codes start with `DEMO`.
 The separate owner-local native smoke actually calls the installed Better Auth
 handlers using `jambo_web_local` against the local development database. It captures
 the SES transport and removes its exact synthetic records afterward. Its successful
-42-check combined result is not evidence that this browser UI is connected to it.
-See `tests/authentication/README.md` for the different test boundaries.
+42-check combined result is a historical native-only receipt. The new connected
+browser runner exercises real forms, native cookies, verification, TOTP and batch
+acknowledgement with test-owned accounts and captured email. See
+`tests/authentication/README.md` for the different test boundaries.
 
-## Follow one request through the files
+## Follow one preview request through the files
 
 1. Next.js opens `app/[locale]/(authentication)/register/page.tsx`. Its route group
    is a folder for sharing a layout; `(authentication)` never appears in the URL.
@@ -35,15 +39,16 @@ See `tests/authentication/README.md` for the different test boundaries.
 4. `onboarding-screen.tsx` selects the panel component. Each panel asks
    `useOnboarding()` for progress and operations. It does not import the database,
    an Auth server, SES or a native Auth client.
-5. `onboarding-preview-provider.tsx` currently answers those operations with
+5. `onboarding-preview-provider.tsx` answers those preview operations with
    synthetic success/failure. `onboarding-context.tsx` describes their input/output
-   shape. This is a UI contract, not a finished live-auth adapter.
+   shape. The separate native provider implements that shared UI contract with
+   real operations; it is not selected by these fixture routes.
 
 `onboarding-introduction.tsx` uses the standard localized pathname to choose the
 supporting card's heading and description. Header language/theme controls, logo,
 slideshow and the existing shared Button remain their existing owners.
 
-## How progress works
+## How preview progress works
 
 `onboarding-state.ts` is a plain TypeScript model: it has no React, network or
 database dependencies. `initialOnboardingProgress()` creates the empty starting
@@ -62,7 +67,7 @@ These rules prevent misleading screen progression. They are not authorization:
 real protected resources must read the current server session, factor evidence
 and application access policy even if the browser shows a completed checklist.
 
-## What each panel actually implements
+## What each preview panel implements
 
 - **Registration:** reads the native form values on submit; validates name, email,
   password length and confirmation; associates errors with fields; focuses the
@@ -85,8 +90,8 @@ and application access policy even if the browser shows a completed checklist.
   whether the optional passkey was added or skipped. Its final button explains the
   test boundary; no live tax intake or case destination is activated.
 
-The registration Sign in control is deliberately disabled with an explanatory
-title because sign-in pages were outside this six-screen batch.
+The preview registration Sign in control is deliberately disabled with an
+explanatory title. Native mode provides working sign-in and challenge panels.
 
 ## Why the request helper has refs and state
 
@@ -251,19 +256,134 @@ The bounded export/integration receipt is
 local documentation pack. Native Swahili review and actual social-platform
 preview/crawler acceptance remain pending.
 
-## Before connecting real browser Auth
+## Connected native onboarding
 
-Do not simply replace the provider and assume this contract is sufficient. The
-current backend does not auto-sign-in after email verification, while the canvas
-continues directly into setup. Native TOTP initialization and recovery regeneration
-also require password/re-authentication inputs that this sample controller does
-not yet model. The next integration design must explicitly settle the server-owned
-continuation/re-authentication experience, current-session resume/denial responses,
-password-sensitive setup operations and native error mapping.
+`NativeOnboardingExperience` is the separately mountable real-operation experience.
+It reuses these forms inside the existing Auth frame. The normal application route
+group continues to use `OnboardingPreviewProvider` in development and return404 in
+production. No public Auth catch-all is installed by the native experience.
 
-Then connect maintained Better Auth operations and the existing exact-batch
-acknowledgement/current-session boundary, prove browser cookies/CSRF/lock/revocation
-behavior and exercise actual HTTPS devices. SES feedback/suppression and live-mail
-readiness remain separate gates. Passkey sync/discovery, older devices and PIN or
-biometric prompts require real-device evidence. This batch changes no Auth policy,
-schema, grants, packages, provider, live-email transport or canvas.
+An isolated Next host loads `getNativeOnboardingMessages(locale)`, passes its exact
+public loopback `origin`, and renders `NativeOnboardingExperience`. The loader reads
+the eight selected-locale page catalogs plus common labels. It never imports local
+design/docs artifacts. The experience supplies the active page's translator and
+owns internal screen navigation, so it needs no real signup/signin application
+route. The host separately supplies native Auth and setup facade transport.
+
+### The request path and actual ownership
+
+`onboarding-authentication-client.ts` calls the installed Better Auth client/plugins:
+signup, verification resend, password/passkey signin, TOTP/recovery verification,
+enrollment/restoration, code generation, passkey enrollment and signout. Native
+cookies remain browser-owned. No returned session token becomes browser state.
+Each operation observes its own `Retry-After`, including a passkey options GET;
+safe error codes select known catalog keys instead of displaying raw API text.
+
+`onboarding-native-store.ts` turns those outcomes into a coherent temporary screen
+state. `onboarding-native-provider.tsx` connects it to React with
+`useSyncExternalStore`. A provider instance owns one store, with no module-global
+account/secret registry. SSR creates only empty initial state and makes no request.
+The same mounted origin survives locale-prop changes; an origin change remounts it.
+A full reload loses its private memory and resumes through the server.
+
+`server-adapters/authentication/onboarding.ts` reads the current account setup facts.
+It resolves the supported native session before its transaction, locks user then
+session, reads explicit safe columns in one statement and rechecks wall-clock
+expiry after its reads. It returns email/factor/batch/passkey facts and session ID;
+it selects no password, cookie token, authenticator secret or recovery plaintext.
+Contradictory or unavailable state fails closed. `setupComplete` means verified
+email, confirmed authenticator and acknowledgement of the current recovery batch.
+It never grants staff, case, document, export or signing authority.
+
+`onboarding-http.ts` exposes this only as an unrouted request function:
+
+```text
+GET  /api/onboarding/status
+POST /api/onboarding/acknowledge-recovery-codes
+     {"recoveryCodesVersion":"the-version-paired-with-visible-codes"}
+```
+
+The host supplies the trusted origin. The facade enforces exact URL/Host/Origin
+and same-origin Fetch Metadata, bounded JSON input and private/no-store responses.
+Acknowledgement invokes the existing caller-transaction/exact-batch helper; it
+does not implement a second recovery system. The host must mount these functions
+explicitly in its isolated transport; importing them opens no application route.
+
+### Follow one real account
+
+Signup initiates verification; its successful response is not a signed-in session.
+The verification link changes the native email-verification fact. The return hint
+`?onboarding=sign-in` chooses a panel only; it is not proof that an email was verified.
+Password signin is still required, and an already enrolled account may return a
+native pending TOTP challenge instead of a session. The challenge panel supports
+an authenticator or unused recovery code. Verified passkey signin proceeds directly.
+
+Starting authenticator setup requires the current password. Native `enable`
+returns the TOTP URI and recovery codes immediately, with our committed batch UUID.
+The store keeps that tuple in memory. `qrcode.react` renders the private URI as an
+inline SVG locally; it never sends it to an external QR or image service. Manual
+entry uses the same native URI's key. Reopening pending setup calls native
+`getTotpUri` after password confirmation, instead of replacing the scanned secret.
+
+The first valid TOTP rotates the native session and stores proof. The controller
+preserves the original recovery codes only for this expected enrollment rotation
+and matching account/version. It then shows those codes. Copy/download do not
+acknowledge them; the unchecked checkbox and Continue submit their exact UUID.
+An unexpected account/session/batch change clears old code/QR material.
+
+If plaintext was lost on reload, the server still knows which batch exists and
+whether it was acknowledged. The UI offers explicit password-confirmed generation
+of a replacement and explains that old codes stop working. It does not add a new
+HTTP endpoint around native server-only `viewBackupCodes`. After a lost generation
+response it reconciles before offering another explicit action; after a lost
+acknowledgement response it can confirm the exact saved UUID without generating
+another batch. Passkey enrollment remains optional and native ceremony failure
+does not become success merely because some key is now present on the account.
+
+### Why the lifecycle guards exist
+
+One busy guard prevents overlapping writes from this controller. A revision changes
+when a write begins; read tickets distinguish overlapping status requests. An old
+response therefore cannot restore the previous account after a newer signin or
+replace a newer snapshot. Forms are keyed by screen/account/session to reset typed
+drafts and stale action results when identity changes. Passwords stay within their
+individual form submission; codes and URI never enter persistent browser storage,
+URLs, serialized server props, logs or server-rendered page HTML.
+
+`awaitCurrent(epoch, operation)` also checks every returning native write before
+its branch changes state. A component cleanup increments the revision and clears
+the store. Late signup, resend, challenge or logout responses then return an
+unconfirmed result without overwriting a fresh flow. A rejected old request cannot
+clear the new flow's QR/codes either. This guards UI lifetime, not server rollback:
+an already issued HTTP write may have committed and must be reconciled on resume.
+
+Logout clears transient secrets first, then calls the confirmed server wrapper.
+Failure keeps a blocking retry view and rejects other controller writes. Native
+success confirms revocation before the UI publishes signed-out state.
+
+The host callbacks are coordination signals, not authorization:
+
+- `onSessionChange(null)` conceals the previous view before identity/factor/batch
+  work; subsequent safe setup facts still require a fresh protected server request.
+- `onComplete(status)` follows the user's completion button and a fresh setup read.
+- `onSignOut()` fires only after confirmed native logout.
+
+Keep the provider mounted to receive its focus/visibility rechecks. A callback
+cannot observe changes after the component is unmounted. Domain services must
+recheck the current session, applicable policy and permissions after lock waits;
+no browser callback or setup flag supplies that authority.
+
+### Verification and remaining gates
+
+`pnpm --filter @jambo-finance/web test:auth onboarding` runs the progression,
+maintained-client, transient-state and disposable server-boundary checks. The
+broader `test:auth` command includes them after existing native race suites.
+The isolated case host owns browser form/cookie verification, captured email and
+test-owned record cleanup. Its flow is real Auth/PostgreSQL with synthetic accounts,
+not ownership verification of a real mailbox. Source-hashed evidence belongs in
+the current local learning checkpoint.
+
+Public exposure, staff idle/recovery/resource policy, generation-bound established
+session assurance, live SES feedback/suppression, Neon and actual-device passkey
+sync/PIN/biometric acceptance remain separate gates. Native Swahili acceptance is
+also pending. No canvas replacement or production factor policy is selected here.

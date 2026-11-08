@@ -1,0 +1,17 @@
+{
+  "Metadata": {
+    "title": "Thibitisha kuingia | Jambo Finance",
+    "description": "Kamilisha kuingia kwenye akaunti yako ya Jambo Finance kwa msimbo wa programu ya uthibitishaji au msimbo wa kurejesha."
+  },
+  "heading": "Thibitisha kuingia kwenye akaunti",
+  "description": "Kamilisha jaribio hili la kuingia kwa kutumia programu yako ya uthibitishaji au msimbo mmoja wa kurejesha ambao haujatumika.",
+  "codeLabel": "Msimbo wa programu ya uthibitishaji",
+  "codeHint": "Weka msimbo wa sasa wa tarakimu sita kutoka kwenye programu yako ya uthibitishaji.",
+  "recoveryLabel": "Msimbo wa kurejesha",
+  "recoveryHint": "Weka msimbo mmoja wa kurejesha uliohifadhi ambao haujatumika. Kila msimbo unaweza kutumika mara moja tu.",
+  "submit": "Thibitisha na uendelee",
+  "pending": "Tunaangalia msimbo wako…",
+  "useRecovery": "Tumia msimbo wa kurejesha",
+  "useAuthenticator": "Tumia msimbo wa programu ya uthibitishaji",
+  "backToSignIn": "Rudi kuingia kwenye akaunti"
+}

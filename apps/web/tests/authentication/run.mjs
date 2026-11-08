@@ -17,8 +17,8 @@ const suites = {
   passkeys: '--passkey-policy',
 };
 const [selection = 'all', ...extra] = process.argv.slice(2);
-assert(extra.length === 0 && (selection === 'all' || Object.hasOwn(suites, selection)),
-  `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}]`);
+assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || Object.hasOwn(suites, selection)),
+  `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}|onboarding]`);
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = fileURLToPath(new URL('./runtime.mjs', import.meta.url));
@@ -50,7 +50,7 @@ function postgresBinaries() {
 }
 
 const binaries = postgresBinaries();
-const selected = selection === 'all' ? Object.entries(suites) : [[selection, suites[selection]]];
+const selected = selection === 'all' ? Object.entries(suites) : selection === 'onboarding' ? [] : [[selection, suites[selection]]];
 for (const [name, mode] of selected) {
   // Validate selection before making temporary data. A private Unix socket is
   // the only listener; no DATABASE_URL or application environment is inherited.
@@ -107,4 +107,20 @@ for (const [name, mode] of selected) {
   }
   if (shutdownFailure) throw shutdownFailure;
   if (runFailure) throw runFailure;
+}
+
+if (selection === 'all' || selection === 'onboarding') {
+  console.log('Checking Auth: onboarding');
+  const result = spawnSync(process.execPath, ['--test',
+    'tests/authentication/onboarding-state.test.mjs',
+    'tests/authentication/onboarding-client.test.mjs',
+    'tests/authentication/onboarding-store.test.mjs',
+    'tests/authentication/onboarding-server.test.mjs',
+  ], {
+    cwd: app, stdio: 'inherit', timeout: 120_000,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
+      TAX_FILING_CASE_SCHEMA_POSTGRES_BIN: binaries },
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, 'Onboarding suite failed');
 }

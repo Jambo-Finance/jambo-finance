@@ -1,0 +1,145 @@
+'use client';
+
+import { passkeyClient } from '@better-auth/passkey/client';
+import { twoFactorClient } from 'better-auth/client/plugins';
+import { createAuthClient } from 'better-auth/react';
+import type { NativeOnboardingMessage } from './onboarding-native-contract';
+
+export interface NativeAuthenticationResult {
+  data?: unknown;
+  error?: { code: string; status?: number };
+  retryAfterSeconds?: number;
+}
+
+export interface NativeAuthenticationClient {
+  signUp(input: { name: string; email: string; password: string; callbackURL: string }): Promise<NativeAuthenticationResult>;
+  resendVerification(input: { email: string; callbackURL: string }): Promise<NativeAuthenticationResult>;
+  signIn(input: { email: string; password: string }): Promise<NativeAuthenticationResult>;
+  verifyTotp(code: string): Promise<NativeAuthenticationResult>;
+  verifyRecoveryCode(code: string): Promise<NativeAuthenticationResult>;
+  enableAuthenticator(password: string): Promise<NativeAuthenticationResult>;
+  restoreAuthenticator(password: string): Promise<NativeAuthenticationResult>;
+  regenerateRecoveryCodes(password: string): Promise<NativeAuthenticationResult>;
+  addPasskey(name: string): Promise<NativeAuthenticationResult>;
+  signInWithPasskey(): Promise<NativeAuthenticationResult>;
+  signOut(): Promise<NativeAuthenticationResult>;
+}
+
+/** HTTP delta-seconds or the modern HTTP-date form; malformed values are ignored. */
+export function parseAuthenticationRetryAfter(value: string | null, now = Date.now()): number | undefined {
+  if (value === null) return undefined;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) {
+    const seconds = Number(text);
+    return Number.isSafeInteger(seconds) ? seconds : undefined;
+  }
+  if (!/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text)) return undefined;
+  const deadline = Date.parse(text);
+  return Number.isFinite(deadline) ? Math.max(0, Math.ceil((deadline - now) / 1000)) : undefined;
+}
+
+function requireAuthenticationOrigin(value: string): string {
+  let origin: URL;
+  try { origin = new URL(value); } catch { throw new Error('INVALID_AUTHENTICATION_ORIGIN'); }
+  const allowedProtocol = origin.protocol === 'https:'
+    || (origin.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(origin.hostname));
+  if (!allowedProtocol || value !== origin.origin || origin.username || origin.password) {
+    throw new Error('INVALID_AUTHENTICATION_ORIGIN');
+  }
+  return origin.origin;
+}
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function safeAuthenticationError(value: unknown, responseStatus?: number): { code: string; status?: number } {
+  const error = object(value);
+  const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/.test(error.code)
+    ? error.code
+    : ['AbortError', 'NotAllowedError'].includes(String(error?.name)) ? 'AUTH_CANCELLED'
+    : error?.name === 'NotSupportedError' ? 'PASSKEY_UNAVAILABLE' : 'REQUEST_UNCONFIRMED';
+  const status = typeof error?.status === 'number' ? error.status : responseStatus;
+  return { code, ...(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}) };
+}
+
+function createMaintainedClient(origin: string, observeResponse: (response: Response) => void) {
+  return createAuthClient({
+    baseURL: origin,
+    plugins: [twoFactorClient(), passkeyClient()],
+    fetchOptions: {
+      credentials: 'include',
+      cache: 'no-store',
+      throw: false,
+      onResponse: ({ response }) => { observeResponse(response); },
+    },
+  });
+}
+
+export function createNativeAuthenticationClient(origin: string): NativeAuthenticationClient {
+  const trustedOrigin = requireAuthenticationOrigin(origin);
+
+  async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>): Promise<NativeAuthenticationResult> {
+    let retryAfterSeconds: number | undefined;
+    let responseStatus: number | undefined;
+    // The maintained passkey plugin makes an options GET and a verification POST.
+    // Its options GET omits call-level hooks, so each operation gets its own
+    // client-level observer. Concurrent operations cannot share a retry counter.
+    const client = createMaintainedClient(trustedOrigin, (response) => {
+      responseStatus = response.status;
+      const retryAfter = parseAuthenticationRetryAfter(response.headers.get('retry-after'));
+      if (retryAfter !== undefined) retryAfterSeconds = retryAfter;
+    });
+    try {
+      const result = object(await action(client));
+      const retry = retryAfterSeconds === undefined ? {} : { retryAfterSeconds };
+      if (!result) return { error: { code: 'REQUEST_UNCONFIRMED' }, ...retry };
+      if (result.error !== undefined && result.error !== null) {
+        return { error: safeAuthenticationError(result.error, responseStatus), ...retry };
+      }
+      // Native data is transient. The controller selects setup facts and clears
+      // passwords, TOTP material and recovery codes rather than persisting it.
+      return { data: result.data, ...retry };
+    } catch (error: unknown) {
+      return { error: safeAuthenticationError(error, responseStatus),
+        ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
+    }
+  }
+
+  return {
+    signUp: (input) => execute((client) => client.signUp.email(input)),
+    resendVerification: (input) => execute((client) => client.sendVerificationEmail(input)),
+    signIn: (input) => execute((client) => client.signIn.email(input)),
+    verifyTotp: (code) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false })),
+    verifyRecoveryCode: (code) => execute((client) => client.twoFactor.verifyBackupCode({ code, trustDevice: false })),
+    enableAuthenticator: (password) => execute((client) => client.twoFactor.enable({ password })),
+    restoreAuthenticator: (password) => execute((client) => client.twoFactor.getTotpUri({ password })),
+    regenerateRecoveryCodes: (password) => execute((client) => client.twoFactor.generateBackupCodes({ password })),
+    addPasskey: (name) => execute((client) => client.passkey.addPasskey({ name })),
+    signInWithPasskey: () => execute((client) => client.signIn.passkey()),
+    signOut: () => execute((client) => client.signOut()),
+  };
+}
+
+export function mapNativeAuthenticationError(
+  result: NativeAuthenticationResult,
+  operation?: 'credentials' | 'password' | 'code' | 'passkey' | 'logout',
+): NativeOnboardingMessage {
+  if (operation === 'logout') return 'native.logoutUnconfirmed';
+  const code = result.error?.code;
+  if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
+  if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
+  if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
+  if (code === 'INVALID_PASSWORD') return operation === 'credentials' ? 'native.invalidCredentials' : 'native.passwordRequired';
+  if (['INVALID_CODE', 'INVALID_BACKUP_CODE'].includes(code ?? '')) return 'native.codeInvalid';
+  if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) return 'native.codeExpired';
+  if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
+  if (['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
+  if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';
+  if (['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT', 'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG'].includes(code ?? '')) return 'native.passkeyUnavailable';
+  if (['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'].includes(code ?? '')) return 'native.passkeyDuplicate';
+  if (code === 'UNAVAILABLE') return 'native.unavailable';
+  if (['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'].includes(code ?? '')) return 'native.requestUnconfirmed';
+  return 'native.requestError';
+}

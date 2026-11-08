@@ -1,0 +1,13 @@
+{
+  "Metadata": {
+    "title": "Sign in | Jambo Finance",
+    "description": "Sign in to continue with your Jambo Finance account."
+  },
+  "heading": "Sign in",
+  "description": "Sign in after verifying your email, or return to your existing account. A password sign-in may need an authenticator or recovery code.",
+  "emailLabel": "Email address",
+  "submit": "Sign in",
+  "pending": "Signing you in…",
+  "passkey": "Sign in with a passkey",
+  "createAccount": "Create an account"
+}

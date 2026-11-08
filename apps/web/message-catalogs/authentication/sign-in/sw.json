@@ -1,0 +1,13 @@
+{
+  "Metadata": {
+    "title": "Ingia kwenye akaunti | Jambo Finance",
+    "description": "Ingia ili kuendelea kutumia akaunti yako ya Jambo Finance."
+  },
+  "heading": "Ingia kwenye akaunti",
+  "description": "Ingia baada ya kuthibitisha barua pepe yako, au urudi kwenye akaunti yako iliyopo. Ukiingia kwa nenosiri, unaweza kuhitaji msimbo wa programu ya uthibitishaji au msimbo wa kurejesha.",
+  "emailLabel": "Anwani ya barua pepe",
+  "submit": "Ingia",
+  "pending": "Tunakuingiza kwenye akaunti…",
+  "passkey": "Ingia kwa passkey",
+  "createAccount": "Fungua akaunti"
+}
