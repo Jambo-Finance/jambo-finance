@@ -10,6 +10,10 @@ on:
         description: Build, test, and publish private images (main only)
         type: boolean
         default: false
+      deploy:
+        description: Build, test, publish, and deploy to the VPS (main only)
+        type: boolean
+        default: false
       ssh_check:
         description: Test SSH only; skip validation and publication (main only)
         type: boolean
@@ -97,7 +101,7 @@ jobs:
   publish:
     name: Publish tested web and Nginx images
     needs: validate
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.ssh_check && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && (inputs.publish || inputs.deploy) && !inputs.ssh_check && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -106,6 +110,10 @@ jobs:
     concurrency:
       group: publish-images
       cancel-in-progress: false
+    outputs:
+      web_image: ${{ steps.release.outputs.web_image }}
+      proxy_image: ${{ steps.release.outputs.proxy_image }}
+      source_revision: ${{ steps.release.outputs.source_revision }}
 
     steps:
       - name: Check out source
@@ -174,6 +182,7 @@ jobs:
         run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
       - name: Publish both images and record their registry digests
+        id: release
         timeout-minutes: 5
         run: |
           docker push "$WEB_IMAGE"
@@ -193,31 +202,57 @@ jobs:
             printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
             printf '[Validation and publication run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
             printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\n```\n\n' "$web_reference" "$proxy_reference"
-            printf 'Both tested images are published. No VPS deployment was performed.\n'
-            printf 'Confirm both package pages show Private before the paired deployment.\n'
+            printf 'Both tested images are published. When selected, VPS deployment follows in the next job.\n'
           } >> "$GITHUB_STEP_SUMMARY"
           printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\n' "$web_reference" "$proxy_reference"
+          {
+            printf 'web_image=%s\n' "$web_reference"
+            printf 'proxy_image=%s\n' "$proxy_reference"
+            printf 'source_revision=%s\n' "$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Remove registry login from the runner
         if: always()
         run: docker logout ghcr.io
 
-  ssh_check:
-    name: Check restricted VPS connection
-    if: github.event_name == 'workflow_dispatch' && inputs.ssh_check && github.ref == 'refs/heads/main'
+  vps:
+    name: ${{ inputs.ssh_check && 'Check restricted VPS connection' || 'Deploy published images to VPS' }}
+    needs: publish
+    # The connection-only test may run when publication is skipped; deployment requires success.
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      (inputs.ssh_check || (inputs.deploy && needs.publish.result == 'success'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 15
     permissions: {}
     steps:
-      - name: Verify the pinned host and restricted SSH entrypoint
+      - name: Send the validated request through restricted SSH
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          SSH_CHECK_ONLY: ${{ inputs.ssh_check }}
+          DEPLOY_REQUESTED: ${{ inputs.deploy }}
+          WEB_IMAGE: ${{ needs.publish.outputs.web_image }}
+          PROXY_IMAGE: ${{ needs.publish.outputs.proxy_image }}
+          SOURCE_REVISION: ${{ needs.publish.outputs.source_revision }}
         run: |
           set -euo pipefail
           umask 077
+
+          if [[ $SSH_CHECK_ONLY == true ]]; then
+            request=check
+          else
+            if ! [[ $DEPLOY_REQUESTED == true &&
+              $WEB_IMAGE =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
+              $PROXY_IMAGE =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ &&
+              $SOURCE_REVISION =~ ^[0-9a-f]{40}$ && $SOURCE_REVISION == "$GITHUB_SHA" ]]; then
+              printf 'Deployment requires both published digests and the current source commit.\n' >&2
+              exit 1
+            fi
+            request="deploy $WEB_IMAGE $PROXY_IMAGE $SOURCE_REVISION"
+          fi
 
           for name in VPS_HOST VPS_USER VPS_SSH_PRIVATE_KEY VPS_KNOWN_HOSTS; do
             if [[ -z ${!name:-} ]]; then
@@ -251,6 +286,10 @@ jobs:
             -o ConnectTimeout=10 \
             -o ServerAliveInterval=10 \
             -o ServerAliveCountMax=2 \
-            -T "$VPS_USER@$VPS_HOST" check
+            -T "$VPS_USER@$VPS_HOST" "$request"
 
-          printf 'Restricted SSH check passed. No images were built, published or deployed.\n' >> "$GITHUB_STEP_SUMMARY"
+          if [[ $SSH_CHECK_ONLY == true ]]; then
+            printf 'Restricted SSH check passed. No images were built, published or deployed.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'VPS helper completed deployment, health checks and retention for `%s`.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+          fi
