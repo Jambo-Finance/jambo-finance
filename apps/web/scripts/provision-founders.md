@@ -71,7 +71,12 @@ system, and the database does not store every byte of the approval document.
 Connection host, port, database and role come only from this manifest. A TLS target
 requires certificate verification and a nonempty `FOUNDER_PROVISION_PASSWORD`
 supplied through the operator's secret mechanism. A Unix target requires an
-absolute socket directory and does not enable TCP. The tool reads no application
+absolute socket directory and does not enable TCP. The explicit `loopback`
+transport permits unencrypted TCP only for `127.0.0.1:5433` and database
+`jambo_finance_development`, with a nonempty dedicated operator password. It is
+for the separately authorized local synthetic browser fixture; remote hosts,
+`localhost`, alternate ports and database names are rejected. Unix peer policy
+and remote TLS requirements stay unchanged. The tool reads no application
 environment file or DATABASE_URL. A password-provider function prevents pg from
 falling back to PGPASSWORD, PGPASSFILE or the default password file. Never put a
 password in the manifest, command arguments, source, receipts or this chat.

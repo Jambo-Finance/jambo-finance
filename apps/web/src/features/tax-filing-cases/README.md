@@ -1,10 +1,12 @@
 # Tax filing workspace UI
 
 This is reusable React application code, currently **unrouted**. There is no
-application page, Route Handler, Server Action or live transport for this feature.
-The separate loopback review runs these exact components with synthetic in-memory
-operations. Its messages/assignments are not persisted to Jambo Finance or sent as
-email. This is a review candidate, not a visual selection or live-intake release.
+production application page, Route Handler or Server Action for this feature.
+The original loopback review uses synthetic in-memory operations. The separate
+explicit local-database runner connects these same components through `http.ts`
+and the server workspace adapter to the intended local PostgreSQL database.
+Neither runner sends email. This remains a review candidate, not a visual
+selection or live-intake release.
 
 ## How the code connects
 
@@ -97,12 +99,19 @@ does not replace them with browser permissions or synthetic storage.
 | `assign` | `assignSupport` with expected revision and original request key |
 | `reply` | `replyAsStaff` with exact grant and original request key |
 
-A future **client-side host** creates the controller and its browser transport.
+A **client-side host** creates the controller and its browser transport.
 Do not pass this function-bearing controller/port from a Server Component as
 serialized props, or pass database service functions into the browser. The future
 trusted transport must resolve current request identity, enforce applicable Auth
 resource policy, validate Origin/CSRF and use private/no-store responses. No such
-transport is exposed here. Existing assignment/revocation remain capability based
+production transport is exposed here. `http.ts` supplies the reusable browser
+transport; `server-adapters/tax-filing-cases/workspace.ts` delegates to the real
+services without opening an outer transaction. `workspace-http.ts` supplies an
+unrouted POST handler requiring an explicit trusted origin and resource-policy
+callback. It bounds request size/time, sanitizes errors and prevents caching.
+The local runner supplies current-session checks solely for synthetic development
+accounts. Production staff MFA/idle/recovery enforcement is still an Auth gate.
+Existing assignment/revocation remain capability based
 under controlled founder provisioning; the directory adds the narrower bootstrap
 provenance check. UI visibility does not strengthen mutation guards.
 
@@ -135,6 +144,16 @@ behind portal authorization rather than passing through SES attachments. The
 current feature renders no file links and grants no document/signing authority.
 
 ## Actual verification
+
+For the intended local-database browser flow, see
+[`tests/browser/README.md`](../../../tests/browser/README.md#local-postgresql-integration).
+The runner reuses existing Auth signup, captured verification, sign-in and native
+cookies. Its synthetic founder accounts use the existing provisioning tool; an
+ordinary synthetic staff member receives audited, support-only eligibility.
+Database runtime permissions are deliberately narrower than the operator's rights.
+The browser never receives database credentials or permission-setting powers.
+Stopping the runner removes its owned synthetic records while retaining reviewed
+runtime grants. Public application/Auth routes remain closed.
 
 From `apps/web` with existing dependencies:
 

@@ -286,7 +286,7 @@ test('workspace UI controller: privacy, ordering and retry contracts', async (t)
   });
 });
 
-test('browser feature boundary contains no transport, Auth or database runtime imports', async () => {
+test('workspace controller keeps transport, Auth and database dependencies outside its runtime', async () => {
   assert.doesNotMatch(compiled, /require\(|fetch\(|localStorage|sessionStorage|process\.env/);
   const labels = ['en', 'sw'];
   const values = await Promise.all(labels.map(async (locale) => JSON.parse(await readFile(

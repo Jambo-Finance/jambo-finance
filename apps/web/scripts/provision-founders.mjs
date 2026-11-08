@@ -45,8 +45,10 @@ export function validateManifest(value) {
   const target = object(input.target, ['host', 'port', 'transport', 'database', 'role', 'schemaFingerprint', 'history']);
   const host = text(target.host, 1024);
   if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535
-    || !['unix', 'tls'].includes(target.transport)) invalid();
+    || !['unix', 'tls', 'loopback'].includes(target.transport)) invalid();
   if (target.transport === 'unix' ? !path.isAbsolute(host) : /[\s/?#@]/.test(host)) invalid();
+  if (target.transport === 'loopback' && (host !== '127.0.0.1' || target.port !== 5433
+    || target.database !== 'jambo_finance_development')) invalid();
   if (typeof target.schemaFingerprint !== 'string' || !hashPattern.test(target.schemaFingerprint)
     || !Array.isArray(target.history) || !target.history.length || target.history.length > 128) invalid();
   const history = target.history.map((entry) => {
@@ -135,7 +137,7 @@ async function checkTarget(client, manifest, mode) {
   const expected = manifest.target;
   if (client.host !== expected.host || Number(client.port) !== expected.port
     || client.database !== expected.database || client.user !== expected.role
-    || (expected.transport === 'unix' ? client.ssl !== false
+    || (expected.transport !== 'tls' ? client.ssl !== false
       : !client.ssl || client.ssl.rejectUnauthorized !== true)) {
     fail('WRONG_TARGET', 'The connection does not match the reviewed target.');
   }
@@ -310,7 +312,7 @@ export async function main(args = process.argv.slice(2), environment = process.e
     const target = manifest.target;
     const password = environment.FOUNDER_PROVISION_PASSWORD;
     if (password !== undefined && typeof password !== 'string') fail('OPERATOR_PASSWORD_REQUIRED', 'Use only the dedicated operator password source.');
-    if (target.transport === 'tls' && !password) fail('OPERATOR_PASSWORD_REQUIRED', 'The TLS operator connection requires its dedicated password.');
+    if (target.transport !== 'unix' && !password) fail('OPERATOR_PASSWORD_REQUIRED', 'The operator connection requires its dedicated password.');
     // No DATABASE_URL, PGPASSWORD or application environment-file fallback.
     client = new Client({ host: target.host, port: target.port, database: target.database, user: target.role,
       // pg treats a plain empty string as absent. A provider function prevents

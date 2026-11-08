@@ -35,3 +35,52 @@ Review controls sit outside the product UI and select synthetic actor/access,
 locale and theme states. Keep draft Swahili review distinct from layout checks.
 No screenshot or test result should be described as visual approval or proof of
 real taxpayer access. The current design/canvas review boundary remains intact.
+
+## Local PostgreSQL integration
+
+This is the connected browser milestone against the existing
+`jambo_finance_development` database at127.0.0.1:5433, not the in-memory preview.
+It requires the separately reviewed Auth0007 working-tree inputs and the pinned
+owner-local cutover receipt. Those inputs are not yet a committed Auth release;
+a fresh checkout alone does not contain the full local-run prerequisite. This
+owner-local runner is not imported by runtime/CI. Keep its strict checks rather
+than weakening them to use an older migration chain.
+From `apps/web` with existing packages:
+
+```sh
+pnpm exec node tests/browser/tax-filing-case-local.mjs
+pnpm exec node tests/browser/tax-filing-case-local.mjs --apply
+```
+
+The default performs a read-only permission preview and exits. `--apply` is an
+explicit local write: it prepares reviewed case runtime permissions, creates four
+unique synthetic accounts through native Better Auth, captures verification email
+locally, provisions two support founders and approves one support-only staff
+fixture with an audit. It then creates the client's tax filing case through the
+real case service and prints the loopback review URL. The operator tool's
+[walkthrough](../../scripts/prepare-local-tax-filing-cases.md) explains its target,
+schema/history and least-privilege checks. No package or migration is installed.
+
+Select a founder and open the workspace. Assign the ordinary development staff
+member through the founder picker. Switch to that staff account and send a reply.
+Refresh the page and reopen the workspace: conversation history comes from
+PostgreSQL. The retry control withholds one successful reply receipt so the
+original request can be retried and checked for exactly one saved message.
+Native sign-out revokes the selected session; refreshing then denies access.
+The client fixture must never display the internal staff panel.
+
+Account-selection and failure controls are developer-fixture operations, confined
+to the temporary loopback host. Real case authority comes from native session
+cookies and server services. Exact Host/Origin, private no-store responses, bounded
+bodies and a private server-to-server capability protect the temporary connection.
+The Next child receives neither DB credentials nor the Auth secret. No production
+case/Auth route or real taxpayer account is created; the public Auth/idle/MFA
+release gates are unchanged. The same reusable adapter/transport can be mounted
+after those gates without rebuilding the case services or React UI.
+
+Stop with Ctrl-C or TERM to the launcher PID. Cleanup removes only exact owned
+synthetic case/account records and the temporary app/runtime. A private IDs-only
+manifest under `.local/tax-filing-case-browser-*` supports investigation if the
+process is interrupted abnormally; it contains no passwords, cookies or tokens.
+The reviewed runtime database grants remain installed. Do not use broad TRUNCATE
+or reuse this fixture to provision real founders.
