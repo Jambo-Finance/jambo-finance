@@ -362,7 +362,9 @@ export function recoveryCodeTracking(): BetterAuthPlugin {
             ) {
               // The pinned dispatcher retains the original success status for
               // APIErrors from after hooks. An invariant failure must abort it.
-              throw new Error('The recovery-code batch could not be confirmed.');
+              throw new Error(
+                'The recovery-code batch could not be confirmed.',
+              );
             }
 
             context.setHeader('Cache-Control', 'no-store');

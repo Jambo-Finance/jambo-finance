@@ -4,7 +4,10 @@ import { APIError, isAPIError } from 'better-auth/api';
 import { and, eq, exists, gt, isNull, sql } from 'drizzle-orm';
 import { session, twoFactor, user } from '../../database/authentication';
 import { getDatabase } from '../database';
-import { recheckCurrentSession, resolveCurrentSession } from './current-session';
+import {
+  recheckCurrentSession,
+  resolveCurrentSession,
+} from './current-session';
 
 const recoveryCodesVersionPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -45,7 +48,10 @@ export async function acknowledgeRecoveryCodes(
           });
         }
 
-        const current = await recheckCurrentSession(transaction, requestSession);
+        const current = await recheckCurrentSession(
+          transaction,
+          requestSession,
+        );
         // Acknowledging enrollment codes requires a current session, not completed
         // MFA. This marker alone never grants protected application access.
         const currentBatch = and(
@@ -77,7 +83,9 @@ export async function acknowledgeRecoveryCodes(
         const [acknowledged] = await transaction
           .update(user)
           .set({ recoveryCodesAcknowledgedVersion: recoveryCodesVersion })
-          .where(and(currentBatch, isNull(user.recoveryCodesAcknowledgedVersion)))
+          .where(
+            and(currentBatch, isNull(user.recoveryCodesAcknowledgedVersion)),
+          )
           .returning({ id: user.id });
 
         if (acknowledged) {
