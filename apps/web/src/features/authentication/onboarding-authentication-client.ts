@@ -150,5 +150,8 @@ export function mapNativeAuthenticationError(
   if (['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'].includes(code ?? '')) return 'native.passkeyDuplicate';
   if (code === 'UNAVAILABLE') return 'native.unavailable';
   if (['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'].includes(code ?? '')) return 'native.requestUnconfirmed';
+  // An unrecognized server failure cannot establish whether the write completed.
+  const status = result.error?.status;
+  if (status !== undefined && Number.isInteger(status) && status >= 500 && status <= 599) return 'native.requestUnconfirmed';
   return 'native.requestError';
 }

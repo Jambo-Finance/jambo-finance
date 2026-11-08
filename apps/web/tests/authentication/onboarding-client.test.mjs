@@ -244,6 +244,73 @@ test('unsupported or missing passkeys keep the neutral passkey key and other nat
     'native.unavailable': ['UNAVAILABLE'],
   };
   for (const [message, codes] of Object.entries(unchanged)) {
-    for (const code of codes) assert.equal(map({ error: { code } }, 'challenge'), message, code);
+    for (const code of codes) {
+      for (const status of [undefined, 500, 503, 599]) {
+        assert.equal(map({ error: { code, status } }, 'challenge'), message, `${code}:${status}`);
+      }
+    }
+  }
+});
+
+test('otherwise unknown server5xx remain unconfirmed while unknown4xx and statusless behavior is preserved', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  for (const operation of [undefined, 'credentials', 'password', 'code', 'challenge', 'passkey', 'logout']) {
+    for (let status = 500; status <= 599; status++) {
+      assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status } }, operation),
+        operation === 'logout' ? 'native.logoutUnconfirmed' : 'native.requestUnconfirmed', `${operation}:${status}`);
+    }
+    for (const status of [undefined, 100, 200, 399, 501.5, 600]) {
+      assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status } }, operation),
+        operation === 'logout' ? 'native.logoutUnconfirmed' : 'native.requestError', `${operation}:${status}`);
+    }
+    for (let status = 400; status <= 499; status++) {
+      assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status } }, operation),
+        operation === 'logout' ? 'native.logoutUnconfirmed' : status === 429 ? 'native.rateLimited' : 'native.requestError');
+    }
+  }
+});
+
+test('known native causes take precedence over an overlapping server failure status', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  const cases = [
+    ['TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 'challenge', 'native.challengeEnded'],
+    ['TOO_MANY_REQUESTS', 'challenge', 'native.rateLimited'],
+    ['ACCOUNT_TEMPORARILY_LOCKED', 'challenge', 'native.rateLimited'],
+    ['EMAIL_NOT_VERIFIED', 'credentials', 'native.emailUnverified'],
+    ['INVALID_PASSWORD', 'credentials', 'native.invalidCredentials'],
+    ['INVALID_PASSWORD', 'password', 'native.passwordRequired'],
+    ['INVALID_TWO_FACTOR_COOKIE', 'challenge', 'native.signInAttemptUnavailable'],
+    ['TWO_FACTOR_COOKIE_NOT_FOUND', 'challenge', 'native.signInAttemptUnavailable'],
+    ['CHALLENGE_NOT_FOUND', 'passkey', 'native.passkeyRequestUnconfirmed'],
+    ['OTP_HAS_EXPIRED', 'challenge', 'native.codeExpired'],
+    ['PASSKEY_UNAVAILABLE', 'passkey', 'native.passkeyUnavailable'],
+    ['PASSKEY_NOT_FOUND', 'passkey', 'native.passkeyUnavailable'],
+  ];
+  for (const status of [500, 503, 599]) {
+    for (const [code, operation, message] of cases) {
+      assert.equal(map({ error: { code, status } }, operation), message, `${code}:${status}`);
+      assert.equal(map({ error: { code, status } }, 'logout'), 'native.logoutUnconfirmed');
+    }
+  }
+});
+
+test('named503 errors remain safely normalized and select uncertainty without exposing native detail', async () => {
+  const f = fixture();
+  const client = f.createNativeAuthenticationClient('https://example.invalid');
+  for (const hasOwnStatus of [false, true]) {
+    f.setHandler(async (_, __, configuration) => {
+      configuration.fetchOptions.onResponse({ response: new Response(null, { status: 503 }) });
+      return { data: { token: 'PRIVATE_SUCCESS_DATA' }, error: {
+        code: 'NEW_UNKNOWN_NATIVE_CODE', ...(hasOwnStatus ? { status: 503 } : {}),
+        message: 'PRIVATE_MESSAGE', cause: { secret: 'PRIVATE_CAUSE' },
+      } };
+    });
+    for (const run of [() => client.signUp({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', callbackURL: 'https://example.invalid' }),
+      () => client.signIn({ email: 'fixture@example.invalid', password: 'synthetic' })]) {
+      const result = await run();
+      assert.deepEqual(result, { error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status: 503 } });
+      assert.equal(f.mapNativeAuthenticationError(result, 'credentials'), 'native.requestUnconfirmed');
+      assert(!JSON.stringify(result).includes('PRIVATE_'));
+    }
   }
 });

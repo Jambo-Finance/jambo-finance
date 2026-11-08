@@ -512,3 +512,28 @@ test('authenticated enrollment does not receive sign-in expiry instructions for 
     assert.equal(store.getSnapshot().batch, before.batch);
   }
 });
+
+test('unknown server failures on registration and sign-in remain unconfirmed without fabricating success', async () => {
+  for (const status of [500, 503, 599]) {
+    for (const operation of ['register', 'signIn']) {
+      const { store, client, state } = fixture({ state: 'signed-out' });
+      store.navigate(operation === 'register' ? 'registration' : 'sign-in');
+      const initialScreen = store.getSnapshot().screen;
+      let nativeCalls = 0;
+      client[operation === 'register' ? 'signUp' : 'signIn'] = async () => {
+        nativeCalls++; return { error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status } };
+      };
+      const result = operation === 'register'
+        ? await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' })
+        : await store.signIn('fixture@example.invalid', 'synthetic');
+      assert.deepEqual(result, { ok: false, message: 'native.requestUnconfirmed' });
+      assert.equal(store.getSnapshot().screen, initialScreen);
+      assert.equal(store.getSnapshot().status.state, 'signed-out');
+      assert.equal(store.getSnapshot().challengePending, false);
+      assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+      assert.equal(store.getSnapshot().busy, false);
+      assert.equal(nativeCalls, 1);
+      assert.deepEqual(state.calls, []); // No follow-up native operation or automatic retry.
+    }
+  }
+});
