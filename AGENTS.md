@@ -161,6 +161,13 @@ and the [approved staff policy](docs/architecture/RESEARCH_PACK.md#24-balanced-s
 The earlier auth-design brief was sent to **UI Mockup & Prototyping**; its actual
 scope/receipt belongs in the handoff. Design dispatch is not implemented auth.
 
+**November 7 owner-selected case collaboration:** Founders work alongside assigned
+staff in support plus preparation/review, preserving primary responsibility unless
+explicitly reassigned. Full names and role labels must be clear in each queue row
+and case-team header/details. Follow the [canonical policy](docs/JAMBO_FINANCE_REQUIREMENTS.md#founder-collaboration-and-visible-responsibility);
+preparation/review rosters and contribution services remain proposed, self-review
+remains OPEN, and the updated visual requires review before the next canvas handoff.
+
 ## Local design skills
 
 **October 17 owner-selected asset licensing:** Use free commercial-use imagery
