@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import test from 'node:test';
-import { createDisposableCaseDatabase, getDisposableCaseDatabase, closeDisposableCaseDatabase,
+import { createDisposableCaseDatabase, createDisposableRestrictedCaseDatabase, getDisposableCaseDatabase, closeDisposableCaseDatabase,
   provisionDisposableCaseFounders, assertDisposableCaseDatabaseClosed }
   from '../browser/disposable-case-database.mjs';
 
@@ -17,7 +17,9 @@ test('disposable browser DB capabilities reject copied/fabricated handles and al
     await assert.rejects(provisionDisposableCaseFounders(handle, {}), { code: 'DISPOSABLE_CASE_HANDLE_REQUIRED' });
   }
   for (const options of [undefined, {}, { runtimeUrl: 'postgresql://remote.invalid/production' }]) {
-    await assert.rejects(createDisposableCaseDatabase(options), { code: 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED' });
+    for (const create of [createDisposableCaseDatabase, createDisposableRestrictedCaseDatabase]) {
+      await assert.rejects(create(options), { code: 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED' });
+    }
   }
 });
 

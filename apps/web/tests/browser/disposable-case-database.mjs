@@ -7,6 +7,7 @@ import path from 'node:path';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
 import { inspectProvisioningTarget, provisionFounders, validateManifest } from '../../scripts/provision-founders.mjs';
+import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import { createFixture, taxFilingCaseTables } from '../database/fixture.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -167,6 +168,16 @@ async function closeEntry(entry) {
 /** Creates only a private socket-only cluster. No URL or existing DB is accepted. */
 export async function createDisposableCaseDatabase(...args) {
   requireThat(args.length === 0, 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED');
+  return createDatabase('fixture-lifecycle');
+}
+
+/** Fresh role, exact proposed runtime grants. No existing target is accepted. */
+export async function createDisposableRestrictedCaseDatabase(...args) {
+  requireThat(args.length === 0, 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED');
+  return createDatabase('restricted');
+}
+
+async function createDatabase(runtimeProfile) {
   const composition = await reviewedComposition();
   await unchanged(composition);
   const fixture = await createFixture({ schema: 'empty' });
@@ -174,7 +185,8 @@ export async function createDisposableCaseDatabase(...args) {
   try {
     const { rows: [identity] } = await fixture.pool.query(`SELECT current_user AS role, session_user AS login,
       current_database() AS database, inet_server_addr() AS address,
-      current_setting('data_directory') AS directory, pg_postmaster_start_time()::text AS started`);
+      current_setting('data_directory') AS directory, pg_postmaster_start_time()::text AS started,
+      current_setting('server_version_num')::int AS "serverVersionNum"`);
     requireThat(identity?.role === 'tax_filing_case_schema_fixture' && identity.login === identity.role
       && identity.database === 'postgres' && identity.address === null
       && await realpath(identity.directory) === await realpath(path.join(fixture.directory, 'data')),
@@ -205,25 +217,34 @@ export async function createDisposableCaseDatabase(...args) {
     const history = (await owner.query(`SELECT hash,created_at::text AS "createdAt"
       FROM drizzle.__drizzle_migrations ORDER BY id`)).rows;
     assert.deepEqual(history, expected, 'Actual saved migration history must match every frozen input.');
+    await migrate(drizzle({ client: migrationPool }), { migrationsFolder: frozenFolder });
+    assert.deepEqual((await owner.query(`SELECT hash,created_at::text AS "createdAt"
+      FROM drizzle.__drizzle_migrations ORDER BY id`)).rows, history, 'Migration rerun must be a no-op.');
     const tables = (await owner.query(`SELECT tablename AS name,tableowner AS owner
       FROM pg_catalog.pg_tables WHERE schemaname='public' ORDER BY tablename`)).rows;
     assert.deepEqual(tables.map((table) => table.name), composition.tables);
     requireThat(tables.every((table) => table.owner === roles.migration), 'DISPOSABLE_CASE_MIGRATION_OWNERSHIP_REQUIRED');
     await migrationPool.end(); entry.connections.delete(migrationPool);
 
-    // Fixture-only native Auth/policy lifecycle permissions. These grants are
-    // neither installed in an owner DB nor a Neon/production release policy.
-    for (const table of composition.tables.filter((name) => !taxFilingCaseTables.includes(name))) {
-      const rights = table === 'session_reference' ? 'SELECT,INSERT' : 'SELECT,INSERT,UPDATE,DELETE';
-      await owner.query(`GRANT ${rights} ON public.${quote(table)} TO ${quote(roles.runtime)}`);
-    }
-    for (const table of taxFilingCaseTables) await owner.query(`GRANT SELECT ON public.${quote(table)} TO ${quote(roles.runtime)}`);
-    await owner.query(`GRANT UPDATE(updated_at) ON public.staff_access TO ${quote(roles.runtime)}`);
-    await owner.query(`GRANT UPDATE(revision,last_message_number,updated_at) ON public.tax_filing_case TO ${quote(roles.runtime)}`);
-    await owner.query(`GRANT UPDATE(revoked_at,revoked_by_user_id,revocation_reason)
-      ON public.tax_filing_case_support_grant TO ${quote(roles.runtime)}`);
-    for (const table of taxFilingCaseTables.filter((name) => name !== 'staff_access')) {
-      await owner.query(`GRANT INSERT ON public.${quote(table)} TO ${quote(roles.runtime)}`);
+    if (runtimeProfile !== 'fixture-lifecycle') {
+      // The role is fresh: no earlier broad fixture grants can conceal a missing
+      // permission. This branch never changes credentials or permissions in Neon.
+      for (const statement of buildNeonRuntimeGrantStatements(roles.runtime)) await owner.query(statement);
+    } else {
+      // Legacy fixture lifecycle permissions remain available for unrelated
+      // browser tests. They are not the release or restricted-acceptance profile.
+      for (const table of composition.tables.filter((name) => !taxFilingCaseTables.includes(name))) {
+        const rights = table === 'session_reference' ? 'SELECT,INSERT' : 'SELECT,INSERT,UPDATE,DELETE';
+        await owner.query(`GRANT ${rights} ON public.${quote(table)} TO ${quote(roles.runtime)}`);
+      }
+      for (const table of taxFilingCaseTables) await owner.query(`GRANT SELECT ON public.${quote(table)} TO ${quote(roles.runtime)}`);
+      await owner.query(`GRANT UPDATE(updated_at) ON public.staff_access TO ${quote(roles.runtime)}`);
+      await owner.query(`GRANT UPDATE(revision,last_message_number,updated_at) ON public.tax_filing_case TO ${quote(roles.runtime)}`);
+      await owner.query(`GRANT UPDATE(revoked_at,revoked_by_user_id,revocation_reason)
+        ON public.tax_filing_case_support_grant TO ${quote(roles.runtime)}`);
+      for (const table of taxFilingCaseTables.filter((name) => name !== 'staff_access')) {
+        await owner.query(`GRANT INSERT ON public.${quote(table)} TO ${quote(roles.runtime)}`);
+      }
     }
     await owner.query(`GRANT USAGE ON SCHEMA drizzle TO ${quote(roles.operator)}`);
     await owner.query(`GRANT SELECT(id,email_verified),UPDATE(updated_at) ON public."user" TO ${quote(roles.operator)}`);
@@ -256,7 +277,8 @@ export async function createDisposableCaseDatabase(...args) {
     const settings = Object.freeze({ host: fixture.directory, socketDirectory: fixture.directory,
       port: fixture.pool.options.port, database: 'postgres', runtimeRole: roles.runtime,
       migrationOwner: roles.migration, operatorRole: roles.operator });
-    const metadata = Object.freeze({ history: Object.freeze(history.map(Object.freeze)),
+    const metadata = Object.freeze({ runtimeProfile, serverVersionNum: identity.serverVersionNum,
+      history: Object.freeze(history.map(Object.freeze)),
       tables: Object.freeze(tables.map(Object.freeze)), runtimeRole: roles.runtime,
       migrationOwner: roles.migration, operatorRole: roles.operator });
     // Sensitive runtime settings/pools are deliberately non-enumerable so a

@@ -5,14 +5,14 @@ import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { URL } from 'node:url';
-import { createFixture, taxFilingCaseTables } from './fixture.mjs';
+import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
+import { createFixture } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
 
 const require = createRequire(new URL('../../package.json', import.meta.url));
 const { Pool } = require('pg');
 const { AbortController, AbortSignal, Headers } = globalThis;
 const role = 'fixture_workspace_runtime';
-const authTables = ['account', 'passkey', 'rate_limit', 'session', 'sign_in_policy', 'two_factor', 'user', 'verification'];
 const signal = () => new AbortController().signal;
 
 test('server workspace port delegates real case services under a restricted native session', { timeout: 120000 }, async (t) => {
@@ -31,15 +31,7 @@ test('server workspace port delegates real case services under a restricted nati
   t.diagnostic(`Private workspace fixture: ${fixture.directory}; no application database, routes, or mail`);
 
   await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`);
-  await owner.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
-  for (const table of authTables) await owner.query(`GRANT SELECT,INSERT,UPDATE,DELETE ON public."${table}" TO ${role}`);
-  await owner.query(`GRANT SELECT,INSERT ON public.session_reference TO ${role}`);
-  for (const table of taxFilingCaseTables) await owner.query(`GRANT SELECT ON public."${table}" TO ${role}`);
-  await owner.query(`GRANT UPDATE(updated_at) ON public.staff_access TO ${role}`);
-  await owner.query(`GRANT UPDATE(revision,last_message_number,updated_at) ON public.tax_filing_case TO ${role}`);
-  await owner.query(`GRANT UPDATE(revoked_at,revoked_by_user_id,revocation_reason) ON public.tax_filing_case_support_grant TO ${role}`);
-  await owner.query(`GRANT INSERT ON public.tax_filing_case,public.tax_filing_case_client_access,
-    public.tax_filing_case_support_grant,public.tax_filing_case_message,public.audit_event TO ${role}`);
+  for (const statement of buildNeonRuntimeGrantStatements(role)) await owner.query(statement);
   pool = new Pool({ ...owner.options, user: role, max: 3, application_name: 'workspace_port_fixture' });
   runtime = await createRuntime(pool, { fixtureOwnerPool: owner });
 
@@ -89,6 +81,10 @@ test('server workspace port delegates real case services under a restricted nati
     const flags = (await pool.query('SELECT rolsuper,rolcreatedb,rolcreaterole FROM pg_roles WHERE rolname=current_user')).rows[0];
     assert.deepEqual(flags, { rolsuper: false, rolcreatedb: false, rolcreaterole: false });
     for (const statement of [
+      'UPDATE session SET expires_at=expires_at WHERE false',
+      'UPDATE sign_in_policy SET absolute_expires_at=absolute_expires_at WHERE false',
+      'DELETE FROM session_reference WHERE false',
+      'DELETE FROM passkey WHERE false',
       "UPDATE staff_access SET can_manage_support=true WHERE user_id='workspace-worker'",
       'UPDATE audit_event SET revision=2',
       'DELETE FROM tax_filing_case_support_grant',

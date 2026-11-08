@@ -15,9 +15,11 @@ pnpm exec node scripts/preflight-neon-founders.mjs --plan /private/reviewed/neon
 No arguments show help. With a plan, the default validates files and release
 history **offline**. Only explicit `--connect` opens a connection and runs
 database-enforced read-only inspections. A read-only Neon connection can still
-wake compute and consume its allowance. As of the November7 checkpoint, no Neon
-project or real target has been selected. No Neon connection, migration or founder
-grant has been performed by this tool.
+wake compute and consume its allowance. The November7 read-only inventory has
+selected an existing development project with PostgreSQL18.6; its bootstrap role
+is not an application runtime. No migration or founder grant has been performed
+by this tool. Follow the [staged cutover plan](neon-cutover.md); remote changes
+and application cutover remain held.
 
 ## Reviewed inputs
 
@@ -45,7 +47,7 @@ not a valid approved plan:
     "runtime": "jambo_web",
     "migration": "jambo_migration_owner"
   },
-  "postgresMajor": 17,
+  "postgresMajor": 18,
   "schema": {
     "path": "/private/reviewed/portable-schema.json",
     "sha256": "replace-with-reviewed-file-SHA256",

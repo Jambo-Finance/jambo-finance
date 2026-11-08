@@ -6,8 +6,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
+import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 import { inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
-import { taxFilingCaseTables, createFixture, currentSchemaSnapshot } from './fixture.mjs';
+import { createFixture, currentSchemaSnapshot } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -266,15 +267,9 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     await migrationPool.query('DELETE FROM "user" WHERE id=$1', [legacyUserId]);
   });
 
-  // Fixture-only grants. Auth lifecycle CRUD is distinct from the narrow tax filing case
-  // profile; this is not a production Auth-role installation or approval.
-  for (const table of currentAuthTables) await owner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public."${table}" TO ${roles.runtime}`);
-  for (const table of taxFilingCaseTables) await owner.query(`GRANT SELECT ON public."${table}" TO ${roles.runtime}`);
-  await owner.query(`GRANT UPDATE (revision, last_message_number, updated_at) ON public.tax_filing_case TO ${roles.runtime}`);
-  await owner.query(`GRANT UPDATE (revoked_at, revoked_by_user_id, revocation_reason) ON public.tax_filing_case_support_grant TO ${roles.runtime}`);
-  // Drizzle emits all insertable columns, including DEFAULT for omitted fields.
-  await owner.query(`GRANT INSERT ON public.tax_filing_case, public.tax_filing_case_client_access,
-    public.tax_filing_case_support_grant, public.tax_filing_case_message, public.audit_event TO ${roles.runtime}`);
+  // Exercise the reviewed candidate on this fresh fixture role. Adding narrow
+  // column grants over broad CRUD would not establish the effective boundary.
+  for (const statement of buildNeonRuntimeGrantStatements(roles.runtime)) await owner.query(statement);
   for (const role of [roles.operator, roles.preview]) {
     await owner.query(`GRANT USAGE ON SCHEMA drizzle TO ${role}`);
     await owner.query(`GRANT SELECT (id, email_verified) ON public."user" TO ${role}`);
@@ -355,9 +350,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   let grant;
   let command;
   await t.test('SELECT-only staff eligibility cannot lock; UPDATE(updated_at) enables the actual service', async () => {
-    await denied(() => runtime.assignSupport(founder.headers, assignment(row)), 500);
-    assert.deepEqual(await state(row.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
-    await owner.query(`GRANT UPDATE(updated_at) ON staff_access TO ${roles.runtime}`);
+    await owner.query(`REVOKE UPDATE(updated_at) ON staff_access FROM ${roles.runtime}`);
+    try {
+      await denied(() => runtime.assignSupport(founder.headers, assignment(row)), 500);
+      assert.deepEqual(await state(row.id), { revision: 1, last_message_number: '0', messages: 0, audits: 2 });
+    } finally { await owner.query(`GRANT UPDATE(updated_at) ON staff_access TO ${roles.runtime}`); }
     grant = await runtime.assignSupport(founder.headers, assignment(row));
     assert.equal(grant.taxFilingCaseRevision, 2);
   });
@@ -423,6 +420,19 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   });
 
   const forbidden = [
+    ['delete an identity', 'DELETE FROM "user" WHERE false'],
+    ['delete a credential', 'DELETE FROM account WHERE false'],
+    ['rewrite a credential', 'UPDATE account SET password=password WHERE false'],
+    ['extend a native session', 'UPDATE session SET expires_at=expires_at WHERE false'],
+    ['remove a factor', 'DELETE FROM two_factor WHERE false'],
+    ['remove a passkey', 'DELETE FROM passkey WHERE false'],
+    ['rename a passkey', 'UPDATE passkey SET name=name WHERE false'],
+    ['rewrite a challenge', 'UPDATE verification SET value=value WHERE false'],
+    ['rewrite a retained session reference', 'UPDATE session_reference SET user_id=user_id WHERE false'],
+    ['delete a retained session reference', 'DELETE FROM session_reference WHERE false'],
+    ['reset a sign-in start', 'UPDATE sign_in_policy SET signed_in_at=signed_in_at WHERE false'],
+    ['extend a sign-in deadline', 'UPDATE sign_in_policy SET absolute_expires_at=absolute_expires_at WHERE false'],
+    ['delete a sign-in policy', 'DELETE FROM sign_in_policy WHERE false'],
     ['promote staff', 'UPDATE staff_access SET can_manage_support=true'],
     ['change eligibility', "UPDATE staff_access SET status='suspended'"],
     ['reset eligibility generation', 'UPDATE staff_access SET revision=revision+1'],
@@ -455,6 +465,20 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   for (const [name, sql] of forbidden) await t.test(`database denies runtime ability to ${name}`, async () => {
     // An independent statement keeps each expected permission error out of a transaction.
     await assert.rejects(web.query(sql), (error) => error.code === '42501');
+  });
+  await t.test('effective relation and column privileges match the shared candidate without table-level UPDATE', async () => {
+    for (const row of getNeonRuntimeProfile().tables) {
+      const relation = `${row.schema}.${row.table}`;
+      const actual = (await web.query(`SELECT has_table_privilege(current_user,$1,'SELECT') AS "select",
+        has_table_privilege(current_user,$1,'INSERT') AS "insert",
+        has_table_privilege(current_user,$1,'UPDATE') AS "update",
+        has_table_privilege(current_user,$1,'DELETE') AS "delete"`, [relation])).rows[0];
+      assert.deepEqual(actual, { select: true, insert: row.insert, update: false, delete: row.delete }, relation);
+      const columns = (await web.query(`SELECT a.attname FROM pg_attribute a
+        WHERE a.attrelid=to_regclass($1) AND a.attnum>0 AND NOT a.attisdropped
+        AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') ORDER BY a.attname`, [relation])).rows;
+      assert.deepEqual(columns.map(column => column.attname), [...row.update].sort(), relation);
+    }
   });
   await t.test('effective role has no ownership, membership, schema creation or broad default grants', async () => {
     const rights = (await web.query(`SELECT r.rolsuper,r.rolcreaterole,r.rolcreatedb,r.rolreplication,r.rolbypassrls,
