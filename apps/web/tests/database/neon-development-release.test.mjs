@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
-import { parseNeonFlowArguments } from './neon-development-flow.mjs';
+import { parseNeonFlowArguments, validateLocalAppDatabaseUrl } from './neon-development-flow.mjs';
 import {
   developmentClientConfig,
   operatorGrantStatements,
@@ -33,10 +33,29 @@ test('remote synthetic acceptance requires an explicit run and the ignored root 
   const args = ['--run-synthetic', '--plan', path.join(root, 'reviewed-plan.json'),
     '--secrets', path.join(root, '.env.neon-development-roles.json')];
   assert.deepEqual(parseNeonFlowArguments(args), { run: true, plan: args[2], secrets: args[4] });
+  assert.deepEqual(parseNeonFlowArguments([...args, '--use-local-app-database']),
+    { run: true, plan: args[2], secrets: args[4], useLocalAppDatabase: true });
   for (const invalid of [args.slice(1), [...args, '--run-synthetic'], [...args, '--apply'],
+    [...args, '--use-local-app-database', '--use-local-app-database'],
+    ['--use-local-app-database', '--plan', args[2], '--secrets', args[4]],
     ['--run-synthetic', '--plan', 'relative.json', '--secrets', args[4]],
     ['--run-synthetic', '--plan', args[2], '--secrets', '/tmp/unreviewed-credentials.json']]) {
     assert.throws(() => parseNeonFlowArguments(invalid), error => /^[A-Z_]+$/.test(error.message));
+  }
+});
+
+test('original application mode pins the active URL to the restricted pooler with verify-full', () => {
+  const valid = `postgresql://jambo_web:${fakePassword}@${poolerHost}/neondb?sslmode=verify-full&channel_binding=require`;
+  const expected = { host: poolerHost, database: 'neondb', user: 'jambo_web', sslmode: 'verify-full' };
+  assert.deepEqual(validateLocalAppDatabaseUrl(valid, fakePassword), expected);
+  assert.deepEqual(validateLocalAppDatabaseUrl(valid.replace('&channel_binding=require', ''), fakePassword), expected);
+  for (const invalid of [undefined, 'not-a-url', valid.replace('postgresql:', 'https:'),
+    valid.replace(poolerHost, target.host), valid.replace('jambo_web:', 'neondb_owner:'),
+    valid.replace(fakePassword, 'unreviewed-password'), valid.replace('/neondb?', '/anotherdb?'),
+    valid.replace(poolerHost, `${poolerHost}:6432`), valid.replace('verify-full', 'require'),
+    `${valid}&sslmode=require`, `${valid}&options=-c%20role=neondb_owner`, `${valid}&sslrootcert=/tmp/ca.pem`,
+    `${valid}&uselibpqcompat=true`, `${valid}#fragment`]) {
+    assert.throws(() => validateLocalAppDatabaseUrl(invalid, fakePassword), { message: 'REVIEWED_LOCAL_APP_DATABASE_URL_REQUIRED' });
   }
 });
 

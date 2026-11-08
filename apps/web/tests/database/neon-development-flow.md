@@ -14,6 +14,22 @@ pnpm exec node tests/database/neon-development-flow.mjs \
   --secrets /ABSOLUTE/REPOSITORY/.env.neon-development-roles.json
 ```
 
+To test the configured local application's actual database adapter after the
+separately authorized connection switch, append `--use-local-app-database`.
+This mode reads only `DATABASE_URL` from the fixed, private
+`apps/web/.env.development.local`. It requires the exact reviewed runtime
+pooler/database/login/password and `sslmode=verify-full`; duplicate/unknown URL
+options, administrator credentials, alternate hosts/databases or TLS overrides
+fail before any synthetic writes. The child process restores its prior
+DATABASE_URL afterward; it changes no env file.
+
+Application mode compiles the original `src/server-adapters/database.ts` and its
+development singleton. It supplies no substitute database or Client, and retains
+the application's max10 connections, five-second connect timeout and explicit
+channel-binding option. All later Auth/case services use that exact original
+Drizzle object. The report identifies `original_local_application_adapter`, the
+checked pool options and a hash of the private active env, never its values.
+
 Run from `apps/web` only after the owner-authorized release and root review of
 this driver. The private credentials must be the root's ignored, owner-only
 `0600` file. The imported development connector pins the project, endpoint,
@@ -29,11 +45,19 @@ effective privileges and TLS. An additional check requires exactly fifteen publi
 application tables plus the journal, no `neon_auth` relations, and zero application
 rows. Migrations, grants and real founder provisioning are outside this runner.
 
-The runtime pool connects through the pinned pooler with at most four clients.
+The default injected test pool connects through the pinned pooler with at most
+four clients; original-application mode uses the unchanged application limit10.
 Every physical client verifies its actual TLS socket and hostname. Three held
 read-only transactions prove independent backend assignments; an interactive
 Drizzle transaction proves one backend across a real savepoint rollback. This is
 actual pooled evidence, distinct from local PostgreSQL rehearsal.
+
+For the original adapter, pg8.23 represents URL `verify-full` as `ssl:{}`. This
+retains Node's strict TLS defaults; absence of a literal `rejectUnauthorized:true`
+is not a bypass. Its observer first pins the strict URL, rejects a false override
+or custom certificate checker, and checks the actual encrypted/authorized
+TLSSocket and `node:tls.checkServerIdentity` result. The existing stricter
+operator connector is unchanged. No runtime driver configuration is replaced.
 
 Five GUID-prefixed `.invalid` actors complete native signup, captured email
 verification, password sign-in, TOTP setup and exact recovery acknowledgement.
@@ -53,11 +77,24 @@ lock and deletes exactly one synthetic native session while a pooled reply waits
 The runner requires an observed `pg_blocking_pids` wait, then denial with unchanged
 message/counter/audit state. Unsupported runtime writes must fail with `42501`.
 
-The test loader replaces only the database entry with the caller-owned Drizzle
-object, captures the email transport and supplies Next background-task completion.
-It reads neither `DATABASE_URL` nor the application's cached database. Its
+By default the test loader replaces only the database entry with the caller-owned
+Drizzle object. Application mode instead retains the original entry and rejects
+any pre-existing cached database before constructing its own original singleton.
+Both modes capture email and supply Next background-task completion. Their
 temporary Auth origin/secret are restored when closed; no persistent application
 environment changes or HTTP server are created.
+
+Close stops new native-call admission, drains admitted calls/background tasks,
+then clears only its own original cache entry. This prevents a late continuation
+from creating an unowned second pool. The driver closes the successfully returned
+pool; if factory setup fails before ownership reaches the caller, the helper ends
+its newly created application pool itself. The race's cleanup awaits its native
+outcome even when gate rollback fails. These are test-lifecycle safeguards, not
+changes to product session/connection policy.
+
+This captures native verification mail and calls the saved handlers/services in
+a child process. It does not claim a live-mail or full browser signup result.
+Normal restarted Next.js HTTP/admission checks are recorded separately by Auth.
 
 Before requests, a private `.local/neon-synthetic-*` manifest records planned
 emails/IPs, operation UUIDs and rate-limit keys. A wrapper around the real native

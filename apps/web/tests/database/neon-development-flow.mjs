@@ -7,15 +7,16 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { TextDecoder } from 'node:util';
+import { checkServerIdentity, TLSSocket } from 'node:tls';
+import { parseEnv, TextDecoder } from 'node:util';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { sql } from 'drizzle-orm';
-import { connectDevelopmentRole, developmentClientConfig, readDevelopmentCredentials } from '../../scripts/apply-neon-development.mjs';
+import { connectDevelopmentRole, developmentClientConfig, readDevelopmentCredentials, readPrivateDevelopmentFile } from '../../scripts/apply-neon-development.mjs';
 import { inspectNeonFounderTarget, readNeonFounderPlan, reviewedMigrationHistory } from '../../scripts/preflight-neon-founders.mjs';
 import { assertVerifiedPostgresTls, inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
-import { createNeonSyntheticAuthRuntime } from '../browser/neon-auth-runtime.mjs';
+import { createNeonApplicationAuthRuntime, createNeonSyntheticAuthRuntime } from '../browser/neon-auth-runtime.mjs';
 import { createSoftwareAuthenticator } from '../authentication/passkey-authenticator.mjs';
 
 const { AbortController, Headers, Request } = globalThis;
@@ -33,7 +34,7 @@ const origin = 'https://jambo-neon-synthetic.example.invalid';
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const quote = value => `"${value.replaceAll('"', '""')}"`;
 const check = (condition, code) => { if (!condition) throw new Error(code); };
-const usage = 'Usage: node tests/database/neon-development-flow.mjs --run-synthetic --plan ABS_PATH --secrets ABS_PATH\nDefault: help only, no private input reads, connections or writes. Requires the reviewed empty development database; captures all email locally.\n';
+const usage = 'Usage: node tests/database/neon-development-flow.mjs --run-synthetic --plan ABS_PATH --secrets ABS_PATH [--use-local-app-database]\nDefault: help only, no private input reads, connections or writes. Requires the reviewed empty development database; captures all email locally.\n';
 
 export function parseNeonFlowArguments(args) {
   if (args.length === 0 || args.length === 1 && args[0] === '--help') return { help: true };
@@ -41,6 +42,9 @@ export function parseNeonFlowArguments(args) {
   for (let index = 0; index < args.length; index++) {
     const item = args[index];
     if (item === '--run-synthetic') { check(!result.run, 'INVALID_SYNTHETIC_ARGUMENTS'); result.run = true; }
+    else if (item === '--use-local-app-database') {
+      check(!result.useLocalAppDatabase, 'INVALID_SYNTHETIC_ARGUMENTS'); result.useLocalAppDatabase = true;
+    }
     else if (['--plan', '--secrets'].includes(item)) {
       const key = item.slice(2);
       check(!result[key] && args[index + 1] && path.isAbsolute(args[index + 1]), 'ABSOLUTE_SYNTHETIC_INPUTS_REQUIRED');
@@ -50,6 +54,21 @@ export function parseNeonFlowArguments(args) {
   check(result.run === true && result.plan && result.secrets, 'EXPLICIT_SYNTHETIC_RUN_REQUIRED');
   check(result.secrets === path.join(root, '.env.neon-development-roles.json'), 'IGNORED_DEVELOPMENT_CREDENTIAL_FILE_REQUIRED');
   return result;
+}
+
+export function validateLocalAppDatabaseUrl(value, password) {
+  let url;
+  try { url = new URL(value); } catch { throw new Error('REVIEWED_LOCAL_APP_DATABASE_URL_REQUIRED'); }
+  const expected = developmentClientConfig(roleNames.runtime, password, { pooled: true });
+  const keys = [...url.searchParams.keys()];
+  check(['postgres:', 'postgresql:'].includes(url.protocol) && url.hostname === expected.host
+    && (!url.port || url.port === '5432') && url.pathname === `/${expected.database}` && !url.hash
+    && decodeURIComponent(url.username) === expected.user && decodeURIComponent(url.password) === password
+    && new Set(keys).size === keys.length && keys.every(key => ['sslmode', 'channel_binding'].includes(key))
+    && url.searchParams.get('sslmode') === 'verify-full'
+    && (!url.searchParams.has('channel_binding') || url.searchParams.get('channel_binding') === 'require'),
+  'REVIEWED_LOCAL_APP_DATABASE_URL_REQUIRED');
+  return Object.freeze({ host: expected.host, database: expected.database, user: expected.user, sslmode: 'verify-full' });
 }
 
 class CookieJar {
@@ -82,6 +101,36 @@ function verifiedRuntimePool(password, tlsProofs) {
     }
   }
   return new pg.Pool({ ...config, Client: VerifiedClient, max: 4 });
+}
+
+// Observe the ORIGINAL application's Pool; never replace its Client/configuration.
+// pg8.23 parses verify-full as ssl:{}: undefined rejectUnauthorized retains Node's
+// strict default. Prove the actual socket/certificate rather than requiring an
+// explicit boolean that this ordinary URL configuration does not supply.
+function observeApplicationPool(pool, url, target, tlsProofs) {
+  check(pool instanceof pg.Pool && pool.options.connectionString === url
+    && pool.options.max === 10 && pool.options.connectionTimeoutMillis === 5_000
+    && pool.options.enableChannelBinding === true, 'ORIGINAL_APPLICATION_POOL_REQUIRED');
+  const verified = new WeakSet();
+  let failure;
+  function verify(client) {
+    check(client.host === target.host && client.user === target.user && client.database === target.database
+      && client.ssl && client.ssl.rejectUnauthorized !== false && client.ssl.checkServerIdentity === undefined,
+    'ORIGINAL_APPLICATION_TLS_CONFIG_REQUIRED');
+    const stream = client.connection?.stream;
+    check(stream instanceof TLSSocket && stream.encrypted && stream.authorized && !stream.authorizationError
+      && checkServerIdentity(target.host, stream.getPeerCertificate()) === undefined, 'ORIGINAL_APPLICATION_TLS_REQUIRED');
+    if (!verified.has(client)) {
+      verified.add(client);
+      tlsProofs.push({ hostname: target.host, certificateVerified: true, protocol: stream.getProtocol(),
+        source: 'original_application_pool' });
+    }
+  }
+  pool.on('connect', client => {
+    try { verify(client); }
+    catch (error) { failure = error; void client.end().catch(() => {}); }
+  });
+  return { verify, assert: () => { if (failure) throw failure; } };
 }
 
 async function compositionAndCounts(client) {
@@ -167,6 +216,7 @@ async function cleanSyntheticRows(client, ledger) {
 export async function main(args = process.argv.slice(2)) {
   let phase = 'ARGUMENTS', options, plan, schema, migrator, operator, pool, local, directory, leased = false;
   let wrote = false, failure, cleanupFailure, cleanupReport, beforePreflight, afterPreflight, lastNative;
+  let applicationPoolObserver, applicationAdapter, localAppEnvironmentSha256;
   const postgresEnvironment = new Map();
   const passed = [], tlsProofs = [], connections = new Set();
   const runId = randomUUID(), password = `Synthetic-${randomBytes(24).toString('base64url')}-9!`;
@@ -190,7 +240,9 @@ export async function main(args = process.argv.slice(2)) {
     });
     await save;
   }
-  async function checkStep(name, work) { phase = name; await persist(); await work(); passed.push(name); }
+  async function checkStep(name, work) {
+    phase = name; await persist(); await work(); applicationPoolObserver?.assert(); passed.push(name);
+  }
   const person = key => actors.find(actor => actor.key === key);
   try {
     options = parseNeonFlowArguments(args);
@@ -219,10 +271,29 @@ export async function main(args = process.argv.slice(2)) {
     await mkdir(path.join(root, '.local'), { recursive: true, mode: 0o700 });
     directory = await mkdtemp(path.join(root, '.local/neon-synthetic-'));
     await persist();
-    pool = verifiedRuntimePool(credentials.passwords[roleNames.runtime], tlsProofs);
+    let database;
+    if (options.useLocalAppDatabase) {
+      const text = await readPrivateDevelopmentFile(path.join(root, 'apps/web/.env.development.local'));
+      const url = parseEnv(text).DATABASE_URL;
+      const target = validateLocalAppDatabaseUrl(url, credentials.passwords[roleNames.runtime]);
+      localAppEnvironmentSha256 = createHash('sha256').update(text).digest('hex');
+      postgresEnvironment.set('DATABASE_URL', process.env.DATABASE_URL); process.env.DATABASE_URL = url;
+      local = await createNeonApplicationAuthRuntime({ origin, plannedEmails: actors.map(actor => actor.email) });
+      database = local.runtime.getDatabase(); pool = database.$client;
+      check(local.database === database && local.client === pool && globalThis.jamboFinanceDatabase === database
+        && local.runtime.getDatabase() === database, 'ORIGINAL_APPLICATION_SINGLETON_REQUIRED');
+      applicationPoolObserver = observeApplicationPool(pool, url, target, tlsProofs);
+      const client = await pool.connect();
+      try { applicationPoolObserver.verify(client); } finally { client.release(); }
+      applicationAdapter = { databaseSource: 'src/server-adapters/database.ts', databaseInjected: false,
+        poolMax: pool.options.max, connectionTimeoutMillis: pool.options.connectionTimeoutMillis,
+        enableChannelBinding: pool.options.enableChannelBinding, singletonIdentityVerified: true };
+    } else {
+      pool = verifiedRuntimePool(credentials.passwords[roleNames.runtime], tlsProofs);
+      database = drizzle({ client: pool });
+      local = await createNeonSyntheticAuthRuntime({ database, origin, plannedEmails: actors.map(actor => actor.email) });
+    }
     pool.on('error', () => {});
-    const database = drizzle({ client: pool });
-    local = await createNeonSyntheticAuthRuntime({ database, origin, plannedEmails: actors.map(actor => actor.email) });
     const { runtime, auth } = local, context = await auth.$context;
     const originalCreateVerification = context.internalAdapter.createVerificationValue;
     context.internalAdapter.createVerificationValue = async function (...parameters) {
@@ -283,6 +354,7 @@ export async function main(args = process.argv.slice(2)) {
       try {
         const attempts = await Promise.allSettled([0, 1, 2].map(async () => {
           const client = await pool.connect(); held.push(client); connections.add(client);
+          applicationPoolObserver?.verify(client);
           await client.query('BEGIN READ ONLY');
           const identity = (await client.query(`SELECT current_user AS role,session_user AS login,current_database() AS database,
             current_setting('server_version_num')::int AS version,pg_backend_pid() AS pid`)).rows[0];
@@ -488,8 +560,8 @@ export async function main(args = process.argv.slice(2)) {
         check(!result.ok && result.error.statusCode === 401, 'REVOKED_POOLED_REPLY_NOT_DENIED');
         assert.deepEqual(await domainState(filing.id), before);
       } finally {
-        if (gateOpen) await migrator.query('ROLLBACK');
-        if (outcome) await outcome;
+        try { if (gateOpen) await migrator.query('ROLLBACK'); }
+        finally { if (outcome) await outcome; }
       }
     });
     await checkStep('NATIVE_LOGOUT_INVALIDATES_A_RETAINED_FOUNDER_PORT', async () => {
@@ -558,6 +630,8 @@ export async function main(args = process.argv.slice(2)) {
     ...(failure ? { failure: safeError(failure), lastNative } : {}), ...(cleanupFailure ? { cleanupFailure: safeError(cleanupFailure), retainedManifest: directory } : {}),
     tls: { directOperatorAndMigratorVerified: Boolean(beforePreflight), pooledSockets: tlsProofs.length, pooled: tlsProofs },
     cleanup: cleanupReport ?? null, remoteNeon: Boolean(beforePreflight), realFounderAccountsGranted: false,
+    databaseMode: options?.useLocalAppDatabase ? 'original_local_application_adapter' : 'injected_test_pool',
+    ...(applicationAdapter ? { applicationAdapter, localAppEnvironmentSha256 } : {}),
     liveEmailsSent: false, appEnvironmentSwitched: false, productionRoutesOpened: false,
     limits: ['No browser or hardware authenticator acceptance', 'No memory or throughput measurement',
       'Unknown acknowledgement is simulated at the caller boundary', 'Synthetic test data only; no real founder provisioning'] };

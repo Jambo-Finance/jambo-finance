@@ -32,12 +32,13 @@ function validateOrigin(value) {
   requireThat(value === location.origin && !location.username && !location.password && (loopback || reserved),
     'SYNTHETIC_AUTH_ORIGIN_REQUIRED');
 }
-function validateOptions(options) {
+function validateOptions(options, mode) {
+  const keys = mode === 'application' ? ['origin', 'plannedEmails'] : ['database', 'origin', 'plannedEmails'];
   requireThat(options && Object.getPrototypeOf(options) === Object.prototype
-    && Object.keys(options).length === 3
-    && ['database', 'origin', 'plannedEmails'].every(key => Object.hasOwn(options, key)), 'SYNTHETIC_AUTH_OPTIONS_REQUIRED');
+    && Object.keys(options).length === keys.length
+    && keys.every(key => Object.hasOwn(options, key)), 'SYNTHETIC_AUTH_OPTIONS_REQUIRED');
   const { database, origin, plannedEmails } = options;
-  requireThat(database && typeof database.transaction === 'function'
+  if (mode === 'injected') requireThat(database && typeof database.transaction === 'function'
     && database.$client && typeof database.$client.query === 'function'
     && typeof database.$client.connect === 'function', 'CALLER_OWNED_DATABASE_REQUIRED');
   validateOrigin(origin);
@@ -49,17 +50,33 @@ function validateOptions(options) {
 
 /** Caller supplies an already-approved Drizzle instance. Its pool remains caller-owned. */
 export async function createNeonSyntheticAuthRuntime(options) {
-  validateOptions(options);
+  validateOptions(options, 'injected');
+  return createRuntime(options, 'injected');
+}
+
+/** Compile the ORIGINAL application database entry. Caller validates/sets its
+ * private child-process environment before calling and owns the returned pool.
+ * This helper neither reads an env file nor changes DATABASE_URL. */
+export async function createNeonApplicationAuthRuntime(options) {
+  validateOptions(options, 'application');
+  requireThat(globalThis.jamboFinanceDatabase === undefined, 'APPLICATION_DATABASE_CACHE_ALREADY_PRESENT');
+  return createRuntime(options, 'application');
+}
+
+async function createRuntime(options, mode) {
   requireThat(!activeRuntime, 'ONE_SYNTHETIC_AUTH_RUNTIME_PER_PROCESS');
-  const { database, origin, plannedEmails } = options;
+  const { origin, plannedEmails } = options;
+  let database = options.database, ownedApplicationDatabase;
+  const hadCacheProperty = Object.hasOwn(globalThis, 'jamboFinanceDatabase');
   const stateKey = `__jamboNeonSyntheticAuth${randomBytes(16).toString('hex')}`;
   activeRuntime = stateKey; // Reserve before the first await, including compilation.
   const state = { database, messages: [], pending: new Set(), failures: 0,
-    plannedEmails: new Set(plannedEmails), closed: false };
+    plannedEmails: new Set(plannedEmails), closed: false, closing: false };
   globalThis[stateKey] = state;
   const savedEnvironment = Object.fromEntries(environmentKeys.map(key => [key, process.env[key]]));
   const savedConsole = Object.fromEntries(consoleKeys.map(key => [key, console[key]]));
   let directory, nativeCalls = 0, nativeLogCount = 0, runtime;
+  const activeNative = new Set();
   let sourceHashes;
 
   async function assertSourceUnchanged() {
@@ -70,10 +87,16 @@ export async function createNeonSyntheticAuthRuntime(options) {
     }
   }
   async function native(work) {
-    requireThat(!state.closed && typeof work === 'function', 'SYNTHETIC_AUTH_RUNTIME_CLOSED');
+    requireThat(!state.closed && !state.closing && typeof work === 'function', 'SYNTHETIC_AUTH_RUNTIME_CLOSED');
+    let completed;
+    const completion = new Promise(resolve => { completed = resolve; });
+    activeNative.add(completion);
     if (nativeCalls++ === 0) for (const key of consoleKeys) console[key] = () => { nativeLogCount++; };
     try { return await work(); }
-    finally { if (--nativeCalls === 0) Object.assign(console, savedConsole); }
+    finally {
+      activeNative.delete(completion); completed();
+      if (--nativeCalls === 0) Object.assign(console, savedConsole);
+    }
   }
   async function settle() {
     while (state.pending.size) await Promise.all([...state.pending]);
@@ -82,13 +105,23 @@ export async function createNeonSyntheticAuthRuntime(options) {
   let closing;
   async function close() {
     if (closing) return closing;
+    state.closing = true;
     closing = (async () => {
-      state.closed = true;
       const failures = [];
+      // Keep the original singleton and background host alive until admitted
+      // work finishes; a late continuation must not create a second DB pool.
+      await Promise.all([...activeNative]);
       try { await settle(); } catch { failures.push(new NeonSyntheticRuntimeError('SYNTHETIC_AUTH_BACKGROUND_TASK_FAILED')); }
+      state.closed = true;
       state.messages.length = 0;
       delete globalThis[stateKey];
       Object.assign(console, savedConsole);
+      if (ownedApplicationDatabase) {
+        if (globalThis.jamboFinanceDatabase === ownedApplicationDatabase) {
+          if (hadCacheProperty) globalThis.jamboFinanceDatabase = undefined;
+          else delete globalThis.jamboFinanceDatabase;
+        } else failures.push(new NeonSyntheticRuntimeError('APPLICATION_DATABASE_CACHE_OWNERSHIP_CHANGED'));
+      }
       for (const key of environmentKeys) {
         if (savedEnvironment[key] === undefined) delete process.env[key];
         else process.env[key] = savedEnvironment[key];
@@ -111,10 +144,10 @@ export async function createNeonSyntheticAuthRuntime(options) {
       [name, createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')]))));
     directory = await mkdtemp(path.join(os.tmpdir(), 'jambo-neon-synthetic-auth-'));
     // Run only in the caller's dedicated test process. These three values are
-    // ephemeral, restored on close; DATABASE_URL and the app singleton are never read or set.
+    // ephemeral and restored on close; this loader never reads/sets DATABASE_URL.
     process.env.BETTER_AUTH_URL = origin;
     process.env.BETTER_AUTH_SECRET = randomBytes(48).toString('base64url');
-    process.env.NODE_ENV = 'test';
+    process.env.NODE_ENV = mode === 'application' ? 'development' : 'test';
     const output = path.join(directory, 'runtime.mjs');
     const databasePath = path.join(app, 'src/server-adapters/database.ts');
     await build({ stdin: { contents: `
@@ -139,6 +172,7 @@ export async function createNeonSyntheticAuthRuntime(options) {
     outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
     plugins: [{ name: 'neon-synthetic-runtime-boundaries', setup(builder) {
       builder.onResolve({ filter: /^(?:\.|\/)/ }, args => {
+        if (mode === 'application') return;
         const candidate = path.resolve(args.resolveDir, args.path);
         return candidate === databasePath || `${candidate}.ts` === databasePath
           ? { path: 'caller-database', namespace: 'neon-synthetic' } : undefined;
@@ -162,16 +196,34 @@ export async function createNeonSyntheticAuthRuntime(options) {
     } }] });
     runtime = await import(pathToFileURL(output));
     await assertSourceUnchanged();
-    assert.equal(runtime.getDatabase(), database, 'The exact caller-owned database must replace the app singleton.');
+    if (mode === 'application') {
+      // Recheck after asynchronous compilation; an intervening initializer must
+      // never cause this test to adopt an unreviewed existing application pool.
+      requireThat(globalThis.jamboFinanceDatabase === undefined, 'APPLICATION_DATABASE_CACHE_ALREADY_PRESENT');
+      database = runtime.getDatabase(); ownedApplicationDatabase = database;
+      requireThat(database && typeof database.transaction === 'function'
+        && database.$client && typeof database.$client.query === 'function'
+        && typeof database.$client.connect === 'function'
+        && runtime.getDatabase() === database && globalThis.jamboFinanceDatabase === database,
+      'ORIGINAL_APPLICATION_DATABASE_SINGLETON_REQUIRED');
+    } else assert.equal(runtime.getDatabase(), database, 'The exact caller-owned database must replace the app singleton.');
     const auth = runtime.getAuthentication();
     const context = await auth.$context;
     requireThat(context.rateLimit.enabled === true && context.options.rateLimit.storage === 'database',
       'NATIVE_DATABASE_LIMITER_REQUIRED');
-    return Object.freeze({ runtime, auth, directory, sourceHashes, native, settle, close,
+    return Object.freeze({ runtime, auth, database, client: database.$client, directory, sourceHashes, native, settle, close,
       assertSourceUnchanged, messages: state.messages, logsWithheld: () => nativeLogCount });
   } catch (error) {
+    const failures = [error];
     try { await close(); }
-    catch (cleanupError) { throw new AggregateError([error, cleanupError], 'Synthetic Auth setup and cleanup failed.', { cause: cleanupError }); }
+    catch (cleanupError) { failures.push(cleanupError); }
+    // Ownership never reached the caller when factory initialization failed.
+    // Successful factories still leave their returned pool caller-owned.
+    if (ownedApplicationDatabase) {
+      try { await ownedApplicationDatabase.$client.end(); }
+      catch { failures.push(new NeonSyntheticRuntimeError('APPLICATION_FACTORY_POOL_CLOSE_FAILED')); }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, 'Synthetic Auth setup and cleanup failed.', { cause: error });
     throw error;
   }
 }

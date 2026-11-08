@@ -12,6 +12,7 @@ function createDatabase() {
 
   const pool = new Pool({
     connectionString,
+    enableChannelBinding: true,
     max: 10,
     connectionTimeoutMillis: 5_000,
   });
