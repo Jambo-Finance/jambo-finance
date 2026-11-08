@@ -22,13 +22,15 @@
 .public-header .brand span { font-size: 1.4375rem; font-weight: 700; letter-spacing: -.02em; max-width: none; }
 .public-header :focus-visible { outline: 2px solid #fff8eb; outline-offset: 5px; }
 .public-menu { display: none; }
-.public-page-links { display: flex; align-items: center; gap: 1.4375rem; margin-left: auto; font-size: .9375rem; }
-.public-page-links > :is(a, button) { display: inline-flex; align-items: center; min-height: 44px; }
+.public-page-links { display: flex; align-items: center; gap: 1.4375rem; margin-left: auto; font-size: .9375rem; font-weight: 500; }
+.public-page-links > :is(a, button) { display: inline-flex; align-items: center; min-height: 44px; text-shadow: 0 1px 2px #160d21, 0 0 1px #160d21; }
 .public-page-links a { color: inherit; text-decoration: none; }
 .public-page-links a:hover { text-decoration: underline; text-underline-offset: .375rem; }
 .public-page-links button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
-.public-page-links button[aria-disabled="true"] { cursor: default; opacity: .75; }
+.public-page-links button[aria-disabled="true"] { cursor: default; }
 .public-navigation { display: flex; align-items: center; gap: .625rem; flex-shrink: 0; }
+/* The selector caret follows the overlaid header ink, not the page-surface ink. */
+.public-navigation > span { color: inherit; }
 .public-theme-control { display: flex; }
 .public-navigation .language-selector { width: auto; max-width: 7.125rem; min-height: 44px; padding: .625em 2em .625em .75em; background: transparent; color: #fff8eb; border-color: #fff8eb99; font-size: .9375rem; color-scheme: dark; }
 .public-navigation button,
