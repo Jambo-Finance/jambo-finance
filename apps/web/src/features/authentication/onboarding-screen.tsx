@@ -348,7 +348,7 @@ function SignInPanel() {
     </form>
     <Actions><Button variant='secondary' disabled={action.pending || native.busy}
       onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>
-    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
       onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
   </div>;
 }

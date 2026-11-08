@@ -70,9 +70,9 @@ const cases = [];
 
 function fixture(referenceFactory = createSessionReferences) {
   const state = {
-    tables: { users: [{ id: 'account-fixture' }], sessions: [], references: [] },
+    tables: { users: [{ id: 'account-fixture' }], sessions: [], references: [], policies: [] },
     current: null, savepoints: [], queries: [], nativeWrites: [],
-    clock: new Date(fixedTime), failReference: false, failNative: false,
+    clock: new Date(fixedTime), failReference: false, failPolicy: false, failNative: false,
     malformedNative: null, afterUserLock: null,
   };
   const tables = () => state.current ?? state.tables;
@@ -151,6 +151,17 @@ function fixture(referenceFactory = createSessionReferences) {
         tables().references.push(row);
         return response();
       }
+      if (/^select .* from "sign_in_policy"/i.test(sql)) {
+        assert.match(sql, /for update/i);
+        const row = tables().policies.find(row => values.includes(row.signInId) && values.includes(row.userId));
+        return response(row ? [[row.absoluteExpiresAt.toISOString()]] : []);
+      }
+      if (/^insert into "sign_in_policy"/i.test(sql)) {
+        if (state.failPolicy) throw new Error('Synthetic sign-in policy failure MUST-NOT-LEAK');
+        tables().policies.push({ signInId: values[0], userId: values[1], signedInAt: new Date(values[2]),
+          absoluteExpiresAt: new Date(values[3]), lastActivityAt: new Date(values[4]), lockedAt: values[5], revision: values[6] });
+        return response();
+      }
       throw new Error(`Unexpected offline query: ${sql}`);
     },
   };
@@ -216,6 +227,8 @@ function fixture(referenceFactory = createSessionReferences) {
       userId: parent.userId, signInId: priorGroup,
       retainUntil: new Date(parent.expiresAt.getTime() + retainedAfterExpiry),
     });
+    state.tables.policies.push({ signInId: priorGroup, userId: parent.userId,
+      absoluteExpiresAt: new Date(parent.expiresAt) });
     return parent;
   }
   return { state, adapter, request, seedParent, references, tables, runTransaction };
@@ -233,6 +246,28 @@ async function check(name, work) {
   await work();
   cases.push({ name, passed: true });
 }
+
+await check('missing parent policy never creates a new activity or absolute window', async () => {
+  const value = fixture(); const parent = value.seedParent(); value.state.tables.policies = [];
+  const before = structuredClone(value.state.tables);
+  await rejects(value.request({ path: '/two-factor/verify-totp', signedToken: parent.token, parent }));
+  assert.deepEqual(value.state.tables, before); assert.equal(value.state.nativeWrites.length, 0);
+});
+
+await check('expired parent policy denies rotation even while the native parent remains live', async () => {
+  const value = fixture(); const parent = value.seedParent();
+  value.state.tables.policies[0].absoluteExpiresAt = new Date(fixedTime);
+  const before = structuredClone(value.state.tables);
+  await rejects(value.request({ path: '/two-factor/verify-totp', signedToken: parent.token, parent }));
+  assert.deepEqual(value.state.tables, before); assert.equal(value.state.nativeWrites.length, 0);
+});
+
+await check('policy persistence failure rolls native session creation back before publishing a reference', async () => {
+  const value = fixture(); value.state.failPolicy = true;
+  const before = structuredClone(value.state.tables);
+  await rejects(value.request(), 500, 'SESSION_REFERENCE_NOT_SAVED');
+  assert.deepEqual(value.state.tables, before);
+});
 
 await check('fresh password and passkey creation assign distinct sign-in groups and bounded retention', async () => {
   const value = fixture();

@@ -13,6 +13,7 @@ import { sendVerificationEmail } from './email';
 import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
 import { guardPasskeyCredentialWrites } from './passkey-credentials';
+import { guardPasskeyOperations } from './passkey-authentication';
 import { requirePasskeyUserVerificationOptions } from './passkey-options';
 import { recoveryCodeTracking } from './recovery-codes';
 import { recordSessionEvidence } from './session-evidence';
@@ -105,7 +106,25 @@ function createAuthentication() {
     plugins: [
       references.sessionReferenceTracking(),
       ...authenticationOptions.plugins.map((plugin) =>
-        plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin) : plugin,
+        plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin)
+          : plugin.id === 'passkey' ? guardPasskeyOperations(
+            plugin, runAuthenticationTransaction, async (headers) => {
+              // Resolve outside the native transaction and avoid a module
+              // initialization cycle through current-session → this server.
+              const [{ resolveCurrentSession }, { recheckSessionAccess }, { selectApplicationSessionPolicy }] = await Promise.all([
+                import('./current-session'), import('./resource-session'),
+                import('../staff-session/profile'),
+              ]);
+              const binding = await resolveCurrentSession(headers);
+              return {
+                userId: binding.userId,
+                async recheck(transaction) {
+                  const policy = await selectApplicationSessionPolicy(transaction, binding.userId);
+                  await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
+                },
+              };
+            },
+          ) : plugin,
       ),
       recoveryCodeTracking(),
       confirmLogout(authenticationDatabase, runAuthenticationTransaction),

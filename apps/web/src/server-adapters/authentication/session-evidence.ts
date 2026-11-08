@@ -3,8 +3,8 @@ import 'server-only';
 import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { and, eq, gt, sql } from 'drizzle-orm';
-import { session } from '../../database/authentication';
-import { getDatabase } from '../database';
+import { session, twoFactor, user } from '../../database/authentication';
+import type { getDatabase } from '../database';
 
 export const factorVerificationMethods = {
   '/two-factor/verify-totp': 'totp',
@@ -16,7 +16,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object';
 }
 
-type EvidenceDatabase = Pick<ReturnType<typeof getDatabase>, 'update'>;
+type EvidenceDatabase = Pick<ReturnType<typeof getDatabase>, 'select' | 'update'>;
 type VerificationContext = Pick<Awaited<Auth['$context']>, 'session' | 'newSession'>;
 
 export type AuthenticatorVerificationPath =
@@ -25,7 +25,7 @@ export type AuthenticatorVerificationPath =
 
 const recordedAuthenticatorRequests = new WeakMap<
   VerificationContext,
-  AuthenticatorVerificationPath
+  string
 >();
 
 async function saveSessionEvidence(
@@ -33,7 +33,8 @@ async function saveSessionEvidence(
   body: unknown,
   result: unknown,
   context: VerificationContext,
-  database?: EvidenceDatabase,
+  database: EvidenceDatabase,
+  verifiedPasskeyId?: string,
 ): Promise<void> {
   if (!Object.hasOwn(factorVerificationMethods, path)) {
     return;
@@ -75,7 +76,15 @@ async function saveSessionEvidence(
   const verifiedSession =
     context.newSession?.session ??
     (verificationMethod !== 'passkey' ? previousSession : undefined);
-  const verifiedAt = new Date();
+  // The database is the policy clock, including when Node and Neon run on
+  // different machines. Read it after native verification and its lock waits.
+  const [clock] = await database.select({
+    checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
+  }).from(user).where(eq(user.id, result.user.id));
+  const verifiedAt = clock?.checkedAt;
+  if (!(verifiedAt instanceof Date) || !Number.isFinite(verifiedAt.getTime())) {
+    throw new APIError('UNAUTHORIZED', { code: 'FACTOR_SESSION_NOT_AVAILABLE' });
+  }
 
   if (
     !verifiedSession ||
@@ -105,13 +114,44 @@ async function saveSessionEvidence(
   // An overlapping request must not replace newer proof with an older pair.
   const verificationTimestamp = sql`${verifiedAt.toISOString()}::timestamptz`;
   const hasNewerEvidence = sql`${session.factorVerifiedAt} > ${verificationTimestamp}`;
-  const [evidence] = await (database ?? getDatabase())
+  const connection = database;
+  let authenticatorVersion: string | null = null;
+  let recoveryCodesVersion: string | null = null;
+  if (verificationMethod === 'passkey') {
+    // Only the native passkey transaction wrapper knows which exact locked
+    // credential produced this result. A response ID alone is not that proof.
+    if (!verifiedPasskeyId?.trim()) {
+      throw new APIError('INTERNAL_SERVER_ERROR', { code: 'FACTOR_EVIDENCE_NOT_SAVED' });
+    }
+  } else {
+    const [account] = await connection.select({
+      version: user.authenticatorVersion,
+      recoveryVersion: user.recoveryCodesVersion,
+      enabled: user.twoFactorEnabled,
+    }).from(user).where(eq(user.id, result.user.id));
+    const factors = await connection.select({ verified: twoFactor.verified })
+      .from(twoFactor).where(eq(twoFactor.userId, result.user.id)).limit(2);
+    if (!account?.version?.trim() || account.enabled !== true
+      || factors.length !== 1 || factors[0].verified !== true
+      || (verificationMethod === 'recovery-code' && !account.recoveryVersion?.trim())) {
+      throw new APIError('UNAUTHORIZED', { code: 'FACTOR_SESSION_NOT_AVAILABLE' });
+    }
+    authenticatorVersion = account.version;
+    recoveryCodesVersion = verificationMethod === 'recovery-code' ? account.recoveryVersion : null;
+  }
+  const [evidence] = await connection
     .update(session)
     .set({
       factorMethod: sql`CASE WHEN ${hasNewerEvidence}
         THEN ${session.factorMethod} ELSE ${verificationMethod} END`,
       factorVerifiedAt: sql`CASE WHEN ${hasNewerEvidence}
         THEN ${session.factorVerifiedAt} ELSE ${verificationTimestamp} END`,
+      factorAuthenticatorVersion: sql`CASE WHEN ${hasNewerEvidence}
+        THEN ${session.factorAuthenticatorVersion} ELSE ${authenticatorVersion} END`,
+      factorRecoveryCodesVersion: sql`CASE WHEN ${hasNewerEvidence}
+        THEN ${session.factorRecoveryCodesVersion} ELSE ${recoveryCodesVersion} END`,
+      factorPasskeyId: sql`CASE WHEN ${hasNewerEvidence}
+        THEN ${session.factorPasskeyId} ELSE ${verifiedPasskeyId ?? null} END`,
     })
     .where(
       and(
@@ -153,16 +193,28 @@ export async function saveAuthenticatorVerificationEvidence(
   recordedAuthenticatorRequests.set(context, path);
 }
 
+export async function savePasskeyVerificationEvidence(
+  database: EvidenceDatabase,
+  result: unknown,
+  context: VerificationContext,
+  verifiedPasskeyId: string,
+): Promise<void> {
+  const path = '/passkey/verify-authentication';
+  await saveSessionEvidence(path, undefined, result, context, database, verifiedPasskeyId);
+  recordedAuthenticatorRequests.set(context, path);
+}
+
 export const recordSessionEvidence = createAuthMiddleware(async (request) => {
   // Guarded authenticator verification already saved proof in its transaction.
   if (recordedAuthenticatorRequests.get(request.context) === request.path) {
     return;
   }
 
-  await saveSessionEvidence(
-    request.path,
-    request.body,
-    request.context.returned,
-    request.context,
-  );
+  if (!Object.hasOwn(factorVerificationMethods, request.path)
+    || isAPIError(request.context.returned)) return;
+  // A successful factor must have committed its proof before publishing a
+  // cookie. Never reconstruct its generation on another pooled connection.
+  // A plain error aborts the pinned dispatcher rather than retaining the
+  // original endpoint's successful status/headers after an after-hook error.
+  throw new Error('Authentication verification could not be confirmed.');
 });

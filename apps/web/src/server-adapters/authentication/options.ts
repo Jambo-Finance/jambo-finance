@@ -58,6 +58,24 @@ export const authenticationOptions = {
         required: false,
         input: false,
       },
+      factorAuthenticatorVersion: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
+      factorRecoveryCodesVersion: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
+      factorPasskeyId: {
+        type: 'string',
+        required: false,
+        input: false,
+        returned: false,
+      },
     },
 
     expiresIn: sessionLifetimeSeconds,

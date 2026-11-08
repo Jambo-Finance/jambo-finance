@@ -31,6 +31,7 @@ type TwoFactorPlugin = ReturnType<typeof twoFactor>;
 type VerifyTOTP = TwoFactorPlugin['endpoints']['verifyTOTP'];
 type VerifyBackupCode = TwoFactorPlugin['endpoints']['verifyBackupCode'];
 type DisableTwoFactor = TwoFactorPlugin['endpoints']['disableTwoFactor'];
+type GetTOTPURI = TwoFactorPlugin['endpoints']['getTOTPURI'];
 type VerificationInput = NonNullable<Parameters<VerifyBackupCode>[0]>;
 type VerificationResult = {
   headers: Headers;
@@ -155,6 +156,37 @@ export function serializeAuthenticatorOperations(
     const verifyTOTP = plugin.endpoints.verifyTOTP;
     const verifyBackupCode = plugin.endpoints.verifyBackupCode;
     const disableTwoFactor = plugin.endpoints.disableTwoFactor;
+    const getTOTPURI = plugin.endpoints.getTOTPURI;
+
+    async function restorePendingSetup(input?: Parameters<GetTOTPURI>[0]) {
+      if (!input?.context || input.asResponse !== false
+        || input.returnHeaders !== true || input.returnStatus !== true) {
+        throw verificationUnavailable();
+      }
+      const context = input.context as AuthContext;
+      const sessionRequest = { context, headers: input.headers, request: input.request };
+      const token = await readSessionToken(sessionRequest);
+      context.session = null;
+      if (!token) throw sessionRequired();
+      try {
+        const original = await context.internalAdapter.findSession(token);
+        if (!sessionIsLive(original)) throw sessionRequired();
+        return await withAccountSession(token, original, context, async (transaction, account) => {
+          const factors = await transaction.select({ verified: authenticator.verified })
+            .from(authenticator).where(eq(authenticator.userId, account.id)).limit(2);
+          if (!account.authenticatorVersion?.trim() || account.twoFactorEnabled !== false
+            || factors.length !== 1 || factors[0].verified !== false) {
+            // Password/recovery access must not reveal an active TOTP secret
+            // and turn a recovery session into fresh authenticator possession.
+            throw new APIError('FORBIDDEN', { code: 'AUTHENTICATOR_SECRET_NOT_AVAILABLE' });
+          }
+          return getTOTPURI({ ...input, asResponse: false, returnHeaders: true, returnStatus: true });
+        });
+      } catch (error) {
+        if (isAPIError(error)) throw new APIError(error.status, error.body);
+        throw verificationUnavailable();
+      }
+    }
 
     async function verifyPendingChallenge(
       input: VerificationInput,
@@ -273,7 +305,24 @@ export function serializeAuthenticatorOperations(
           sessionToken,
           originalSession,
           context,
-          async (transaction) => {
+          async (transaction, account) => {
+            const factors = await transaction.select({ verified: authenticator.verified })
+              .from(authenticator).where(eq(authenticator.userId, account.id)).limit(2);
+            if (factors.length === 0 && account.twoFactorEnabled === false
+              && account.authenticatorVersion === null) {
+              // Another valid session may have cancelled the pending setup
+              // while this request waited. Preserve its precise absence error.
+              throw new APIError('BAD_REQUEST', { code: path === '/two-factor/verify-totp'
+                ? 'TOTP_NOT_ENABLED' : 'BACKUP_CODES_NOT_ENABLED' });
+            }
+            if (path !== '/two-factor/verify-totp' || account.twoFactorEnabled !== false
+              || !account.authenticatorVersion?.trim()
+              || factors.length !== 1 || factors[0].verified !== false) {
+              // Established sessions must use full native sign-in, including
+              // its challenge failure budget, instead of refreshing assurance
+              // through the native authenticated-session verification branch.
+              throw new APIError('FORBIDDEN', { code: 'FRESH_SIGN_IN_REQUIRED' });
+            }
             const result = await verify({
               ...input,
               asResponse: false,
@@ -461,6 +510,9 @@ export function serializeAuthenticatorOperations(
           path: disableTwoFactor.path,
           options: disableTwoFactor.options,
         }) as DisableTwoFactor,
+        getTOTPURI: Object.assign(restorePendingSetup, {
+          path: getTOTPURI.path, options: getTOTPURI.options,
+        }) as GetTOTPURI,
       },
     });
   }

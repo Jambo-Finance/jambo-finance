@@ -14,6 +14,7 @@ export type NativeOnboardingExperienceProps = {
   locale: Locale;
   origin: string;
   messages: NativeOnboardingMessages;
+  reauthenticationKey?: string | number;
   onComplete?: (status: OnboardingStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: OnboardingStatus | null) => void;
@@ -81,9 +82,9 @@ function NativeOnboardingContent({ locale, messages }: { locale: Locale; message
 
 // This component owns the panels, not an application route. An isolated host can
 // mount it inside the selected Auth frame while public Auth routes stay closed.
-export function NativeOnboardingExperience({ locale, origin, messages, onComplete, onSignOut, onSessionChange }: NativeOnboardingExperienceProps) {
+export function NativeOnboardingExperience({ locale, origin, messages, reauthenticationKey, onComplete, onSignOut, onSessionChange }: NativeOnboardingExperienceProps) {
   return <NativeOnboardingProvider key={origin} origin={origin} locale={locale}
-    onComplete={onComplete} onSignOut={onSignOut} onSessionChange={onSessionChange}>
+    reauthenticationKey={reauthenticationKey} onComplete={onComplete} onSignOut={onSignOut} onSessionChange={onSessionChange}>
     <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{ Common: messages.common }}>
       <NativeOnboardingContent locale={locale} messages={messages} />
     </NextIntlClientProvider>

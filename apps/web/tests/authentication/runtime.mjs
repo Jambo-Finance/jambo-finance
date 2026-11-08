@@ -27,7 +27,7 @@ const root = path.resolve(app, '../..');
 const appRequire = createRequire(path.join(app, 'package.json'));
 const authRequire = createRequire(appRequire.resolve('better-auth'));
 const kitRequire = createRequire(await fs.realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
-const { build } = kitRequire('esbuild');
+const { build, transform } = kitRequire('esbuild');
 const { Pool } = appRequire('pg');
 const { drizzle } = appRequire('drizzle-orm/node-postgres');
 const { betterAuth } = await import(pathToFileURL(appRequire.resolve('better-auth/minimal')));
@@ -84,6 +84,17 @@ const beforeTestHashes = await testHashes();
 const fixtureName = passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
 const key = '__jamboAuthenticationTest';
 const state = globalThis[key] = { captured: null, auth: null, emailAttempts: 0, networkAttempts: 0, failMetadata: false, failCiphertext: false, failAcknowledgement: false, metadataWrites: 0, ciphertextWrites: 0, generationBarrier: null, acknowledgementBarrier: null };
+// Inject skew only into the compiled evidence module. Native challenge/OTP and
+// WebAuthn libraries retain their real clocks; the global Date is never changed.
+state.proofClockSkewMilliseconds = 0;
+state.proofDate = new Proxy(Date, {
+  construct(target, arguments_) {
+    return Reflect.construct(target, arguments_.length ? arguments_ : [Date.now() + state.proofClockSkewMilliseconds]);
+  },
+  get(target, property, receiver) {
+    return property === 'now' ? () => Date.now() + state.proofClockSkewMilliseconds : Reflect.get(target, property, receiver);
+  },
+});
 // The exact-batch suite intentionally uses one connection. Race suites use
 // independent pooled connections and verify blocking through PostgreSQL.
 const client = new Pool({
@@ -140,7 +151,7 @@ process.env.BETTER_AUTH_URL = origin;
 const runtimePath = path.join(raceSocket, 'authentication-runtime.mjs');
 const cases = [];
 let activeCase = 'temporary fixture and runtime initialization';
-const tableNames = ['account', 'passkey', 'rate_limit', 'session', 'session_reference', 'two_factor', 'user', 'verification'];
+const tableNames = ['account', 'passkey', 'rate_limit', 'session', 'session_reference', 'sign_in_policy', 'two_factor', 'user', 'verification'];
 let auth;
 let context;
 let counter = 0;
@@ -269,10 +280,12 @@ try {
     await client.query('CREATE ROLE auth_runtime_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS');
     await client.query('GRANT CONNECT ON DATABASE postgres TO auth_runtime_fixture');
     await client.query('GRANT USAGE ON SCHEMA public TO auth_runtime_fixture');
-    for (const table of tableNames.filter((name) => name !== 'session_reference')) {
+    for (const table of tableNames.filter((name) => !['session_reference', 'sign_in_policy'].includes(name))) {
       await client.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public."${table}" TO auth_runtime_fixture`);
     }
     await client.query('GRANT SELECT, INSERT ON public.session_reference TO auth_runtime_fixture');
+    await client.query('GRANT SELECT, INSERT, UPDATE ON public.sign_in_policy TO auth_runtime_fixture');
+    await client.query('GRANT SELECT ON public.staff_access TO auth_runtime_fixture');
     passkeyRuntimePool = new Pool({ host: raceSocket, port: Number(racePort), user: 'auth_runtime_fixture',
       database: 'postgres', max: 5, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
     passkeyRuntimePool.on('connect', instrumentConnection);
@@ -298,11 +311,17 @@ try {
   const authDirectory = path.join(app, 'src/server-adapters/authentication');
   await build({
     stdin: {
-      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session';",
+      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './resource-session';",
       resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
     }, outfile: runtimePath,
     bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
     plugins: [{ name: 'isolate-server-infrastructure', setup(builder) {
+      builder.onLoad({ filter: /[/\\]session-evidence\.ts$/ }, async ({ path: source }) => ({
+        contents: (await transform(await fs.readFile(source, 'utf8'), {
+          loader: 'ts', target: 'node24', define: { Date: `globalThis.${key}.proofDate` },
+        })).code,
+        loader: 'js', resolveDir: path.dirname(source),
+      }));
       builder.onResolve({ filter: /^server-only$/ }, () => ({ path: 'server-only', namespace: 'probe' }));
       builder.onResolve({ filter: /^better-auth\/minimal$/ }, () => ({ path: 'better-auth', namespace: 'probe' }));
       builder.onResolve({ filter: /^next\/server$/ }, () => ({ path: 'next-server', namespace: 'probe' }));
@@ -360,7 +379,8 @@ try {
 
   if (passkeyPolicy) {
     await checkPasskeyPolicy({ check, client, context, raceRequest, request, seed, CookieJar, auth, runtime,
-      headersFor, origin, enable, verifyEnrollment, nativeRuntimeIdentity });
+      headersFor, origin, enable, verifyEnrollment, nativeRuntimeIdentity, password, createOTP, symmetricDecrypt,
+      setEvidenceClockSkew: value => { state.proofClockSkewMilliseconds = value; } });
   } else if (logoutConfirmation) {
     const acknowledgeExact = (person, version, extra = {}) => runtime.acknowledgeRecoveryCodes(headersFor(person?.jar ?? new CookieJar(), extra), version);
     const logoutChecks = { check, client, context, raceRequest, request, seed, enable, snapshot, CookieJar, password, acknowledgeExact, runtime, headersFor, createOTP, symmetricDecrypt, verifyEnrollment };
@@ -418,7 +438,7 @@ try {
     await acknowledge(person.user.id);
     const before = await snapshot(person.user.id);
     const result = await request('/two-factor/generate-backup-codes', { password }, person.jar);
-    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.equal(result.status, 200, 'Valid recovery-code regeneration must succeed');
     const after = await snapshot(person.user.id);
     assert.notEqual(after.user.recovery_codes_version, before.user.recovery_codes_version);
     assert.equal(after.user.recovery_codes_acknowledged_version, null);
@@ -441,14 +461,21 @@ try {
     await verifyEnrollment(person);
     await acknowledge(person.user.id);
     const before = await snapshot(person.user.id);
-    const result = await request('/two-factor/verify-backup-code', { code: codes.data.backupCodes[0], disableSession: true }, person.jar);
-    assert.equal(result.status, 200, JSON.stringify(result.data));
+    const pending = await request('/sign-in/email', { email: person.user.email, password });
+    assert.equal(pending.data.twoFactorRedirect, true);
+    const result = await request('/two-factor/verify-backup-code', { code: codes.data.backupCodes[0], disableSession: true }, pending.jar);
+    assert.equal(result.status, 200, 'Native pending code-only verification must succeed');
     const after = await snapshot(person.user.id);
     assert.deepEqual(after.user, before.user);
     assert.equal((await decryptCodes(after.factors[0].backup_codes)).length, 9);
-    const replay = await request('/two-factor/verify-backup-code', { code: codes.data.backupCodes[0], disableSession: true }, person.jar);
-    assert.equal(replay.status, 401);
-    assert.equal(replay.data.code, 'INVALID_BACKUP_CODE');
+    // Code-only success consumes that challenge's attempt record. Obtain a
+    // separate real challenge so this assertion tests code replay, not a spent
+    // challenge cookie or the now-forbidden authenticated-session branch.
+    const retry = await request('/sign-in/email', { email: person.user.email, password });
+    assert.equal(retry.data.twoFactorRedirect, true);
+    const replay = await request('/two-factor/verify-backup-code', { code: codes.data.backupCodes[0], disableSession: true }, retry.jar);
+    assert.equal(replay.status, 401, 'Native pending code-only replay must be rejected');
+    assert.equal(replay.data.code, 'INVALID_BACKUP_CODE', 'Native replay must report the consumed code');
     assert.deepEqual((await snapshot(person.user.id)).user, before.user);
   });
   await check('metadata write failure prevents initial ciphertext insertion', async () => {

@@ -5,6 +5,7 @@ export default defineConfig({
   schema: [
     './src/database/authentication.ts',
     './src/database/session-references.ts',
+    './src/database/sign-in-policy.ts',
     './src/database/staff.ts',
     './src/database/tax-filing-cases.ts',
     './src/database/conversations.ts',

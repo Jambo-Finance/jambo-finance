@@ -248,7 +248,9 @@ test('onboarding status and acknowledgement use a restricted live session withou
   });
   await check('passkey presence and recorded recovery method remain separate safe facts', async () => {
     const person = await runtime.person(); await factor(person, true, true);
-    await owner.query(`UPDATE session SET factor_method='recovery-code',factor_verified_at=clock_timestamp() WHERE id=$1`, [person.session.id]);
+    await owner.query(`UPDATE session SET factor_method='recovery-code',factor_verified_at=clock_timestamp(),
+      factor_authenticator_version="user".authenticator_version,factor_recovery_codes_version="user".recovery_codes_version
+      FROM "user" WHERE session.id=$1 AND "user".id=session.user_id`, [person.session.id]);
     await owner.query(`INSERT INTO passkey(id,user_id,public_key,credential_id,counter,device_type,backed_up)
       VALUES($1,$2,'SYNTHETIC_PUBLIC_KEY', $3,0,'singleDevice',false)`, [randomUUID(), person.id, randomUUID()]);
     const result = await runtime.readOnboardingStatus(person.headers);

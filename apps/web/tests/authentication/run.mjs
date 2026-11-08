@@ -17,8 +17,8 @@ const suites = {
   passkeys: '--passkey-policy',
 };
 const [selection = 'all', ...extra] = process.argv.slice(2);
-assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || Object.hasOwn(suites, selection)),
-  `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}|onboarding]`);
+assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || selection === 'policy' || Object.hasOwn(suites, selection)),
+  `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}|onboarding|policy]`);
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = fileURLToPath(new URL('./runtime.mjs', import.meta.url));
@@ -50,7 +50,7 @@ function postgresBinaries() {
 }
 
 const binaries = postgresBinaries();
-const selected = selection === 'all' ? Object.entries(suites) : selection === 'onboarding' ? [] : [[selection, suites[selection]]];
+const selected = selection === 'all' ? Object.entries(suites) : Object.hasOwn(suites, selection) ? [[selection, suites[selection]]] : [];
 for (const [name, mode] of selected) {
   // Validate selection before making temporary data. A private Unix socket is
   // the only listener; no DATABASE_URL or application environment is inherited.
@@ -123,4 +123,15 @@ if (selection === 'all' || selection === 'onboarding') {
   });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, 'Onboarding suite failed');
+}
+
+if (selection === 'all' || selection === 'policy') {
+  console.log('Checking Auth: resource policy');
+  const result = spawnSync(process.execPath, ['--test', 'tests/authentication/resource-policy.test.mjs'], {
+    cwd: app, stdio: 'inherit', timeout: 120_000,
+    env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
+      TAX_FILING_CASE_SCHEMA_POSTGRES_BIN: binaries },
+  });
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, 'Resource policy suite failed');
 }

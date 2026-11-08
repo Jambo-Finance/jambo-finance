@@ -32,9 +32,9 @@ pnpm --filter @jambo-finance/web test:auth
 pnpm --filter @jambo-finance/web test:auth logout
 ```
 
-The default runs all eight native database suites plus the connected-onboarding
-checks. Select one with `verification`, `cancellation`, `challenges`, `versions`,
-`session`, `recovery-codes`, `logout`, `passkeys` or `onboarding`.
+The default runs the native database suites plus connected-onboarding and current
+resource-policy checks. Select one with `verification`, `cancellation`, `challenges`,
+`versions`, `session`, `recovery-codes`, `logout`, `passkeys`, `onboarding` or `policy`.
 
 Requires existing PostgreSQL server tools. The runner checks `pg_config`, then
 conventional PostgreSQL 17 locations. `AUTH_TEST_POSTGRES_BIN` can point to another
@@ -76,7 +76,7 @@ session/revocation ordering and group logout. The logout selection adds focused
   session deletion, followed by actual rollback, withheld cookies and successful retry.
 - Native/helper/confirmation statements and transaction completion on one backend.
 
-The current November7 run passes188 cases across all eight suites, including40 logout
+The earlier November7 endpoint baseline passed188 cases across eight suites, including40 logout
 cases with10 independently observed lock waits and5 real SQL-error cases. Passing
 denial/failure cases can print expected native `SERVER_ERROR` messages; the assertions
 check the required rejection and unchanged/rolled-back state.
@@ -85,8 +85,8 @@ Explicit fixture-only factor invalidation is not a product recovery workflow. A 
 provider callback tests native logout redirect handling without configuring a
 provider or making a network request.
 
-They do not establish browser/device acceptance, enabled rate limiting, live mail,
-idle/recovery resource restrictions, current-factor action assurance, complete
+That native endpoint set alone does not establish browser/device acceptance, enabled
+rate limiting, live mail, idle/recovery resource restrictions, current-factor action assurance, complete
 authenticator replacement, untested rotation paths or all-device logout. Seven
 selections run as their cluster owner; the passkey selection runs native handlers
 as a separate restricted runtime login. Fixtures apply SQL directly; they do not certify
@@ -266,9 +266,8 @@ protected-resource, staff idle/recovery and real-device acceptance stay separate
 pnpm --filter @jambo-finance/web test:auth onboarding
 ```
 
-This selection runs20 pure progression cases,12 maintained-client seam cases,
-30 transient-store cases and18 server-boundary cases (Node counts19 including the
-parent). The server tests use a disposable restricted-role PostgreSQL fixture,
+This selection runs progression, maintained-client seam, transient-store and
+18 server-boundary cases (Node counts19 including the parent). The server tests use a disposable restricted-role PostgreSQL fixture,
 native signed session cookies and four observed independent lock waits. They cover
 coherent snapshots, revocation after initial resolution, expiry during/after reads,
 exact-batch acknowledgement, bounded HTTP input and safe DTOs. Their status-only
@@ -297,3 +296,32 @@ This launches the ordinary standalone build briefly on a loopback port with no
 application credentials. It checks26 page/API/health routes and six exact static
 PNG deliveries, records the build ID, then confirms server shutdown. It does not
 send real signup input, access a database or replace native browser acceptance.
+
+## Current resource session policy
+
+```sh
+pnpm --filter @jambo-finance/web test:auth policy
+```
+
+This disposable PostgreSQL selection executes the saved current-session and
+resource-policy helpers with native signed cookies and a restricted runtime login.
+It seeds explicitly synthetic factor/generation/group tuples to isolate policy
+decisions; it does not claim that those seeded rows prove a real TOTP, passkey or
+unlock ceremony. Native endpoint suites cover successful-factor binding separately.
+
+The cases distinguish staff five-minute idle/four-minute warning from client
+fifteen-minute idle/fourteen-minute warning, fixed eight-hour sign-in lifetime,
+current authenticator or exact owned passkey proof, restricted recovery sessions,
+explicit Lock now and founder-original-export five-minute factor freshness.
+Ordinary resource access does not acquire that export-only freshness requirement.
+Status reads never count as activity; explicit activity requires the current
+group/revision and cannot revive a locked or expired group. A separately established
+strong group leaves the prior group locked; no in-place TOTP unlock is simulated.
+
+Race cases observe independent backend blocking through `pg_blocking_pids`, then
+check clocks and authorization after user/domain lock waits. Both lock-versus-write
+orders and native revocation are exercised. The fixture asserts caller-connection
+user→session ordering and no native cleanup beneath held locks. Its JSON receipt
+records source hashes, actual cases/waits and confirmed fixture shutdown/removal.
+No application settings, existing database, public route, Neon or mail transport
+is used. Staff transport/eligibility and connected browser UI have separate tests.

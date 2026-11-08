@@ -134,7 +134,7 @@ export function mapNativeAuthenticationError(
   if (code === 'INVALID_PASSWORD') return operation === 'credentials' ? 'native.invalidCredentials' : 'native.passwordRequired';
   if (['INVALID_CODE', 'INVALID_BACKUP_CODE'].includes(code ?? '')) return 'native.codeInvalid';
   if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) return 'native.codeExpired';
-  if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
+  if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
   if (['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
   if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';
   if (['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT', 'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG'].includes(code ?? '')) return 'native.passkeyUnavailable';

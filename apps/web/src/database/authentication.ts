@@ -67,6 +67,9 @@ export const session = pgTable(
     factorVerifiedAt: timestamp('factor_verified_at', {
       withTimezone: true,
     }),
+    factorAuthenticatorVersion: text('factor_authenticator_version'),
+    factorRecoveryCodesVersion: text('factor_recovery_codes_version'),
+    factorPasskeyId: text('factor_passkey_id'),
   },
   (table) => [
     index('session_userId_idx').on(table.userId),
@@ -81,6 +84,30 @@ export const session = pgTable(
       'session_factor_evidence_check',
       sql`(${table.factorMethod} IS NULL) =
         (${table.factorVerifiedAt} IS NULL)`,
+    ),
+    check(
+      'session_factor_binding_check',
+      sql`(
+        ${table.factorMethod} IS NULL
+        AND ${table.factorAuthenticatorVersion} IS NULL
+        AND ${table.factorRecoveryCodesVersion} IS NULL
+        AND ${table.factorPasskeyId} IS NULL
+      ) OR (
+        ${table.factorMethod} IS NOT NULL AND ${table.factorMethod} = 'totp'
+        AND ${table.factorAuthenticatorVersion} IS NOT NULL
+        AND ${table.factorRecoveryCodesVersion} IS NULL
+        AND ${table.factorPasskeyId} IS NULL
+      ) OR (
+        ${table.factorMethod} IS NOT NULL AND ${table.factorMethod} = 'recovery-code'
+        AND ${table.factorAuthenticatorVersion} IS NOT NULL
+        AND ${table.factorRecoveryCodesVersion} IS NOT NULL
+        AND ${table.factorPasskeyId} IS NULL
+      ) OR (
+        ${table.factorMethod} IS NOT NULL AND ${table.factorMethod} = 'passkey'
+        AND ${table.factorAuthenticatorVersion} IS NULL
+        AND ${table.factorRecoveryCodesVersion} IS NULL
+        AND ${table.factorPasskeyId} IS NOT NULL
+      )`,
     ),
   ],
 );

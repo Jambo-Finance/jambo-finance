@@ -12,6 +12,7 @@ export type NativeOnboardingActions = {
   unavailable: boolean;
   busy: boolean;
   logoutUnconfirmed: boolean;
+  reauthenticating: boolean;
   hasEnrollment: boolean;
   navigate(screen: NativeOnboardingScreen): void;
   initializeAuthenticator(password: string): Promise<OnboardingResult>;

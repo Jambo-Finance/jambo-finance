@@ -46,6 +46,8 @@ try {
   checks.push(['/api/auth/ok', 'GET', 404], ['/api/auth/sign-up/email', 'POST', 404],
     ['/api/auth/sign-in/email', 'POST', 404], ['/api/auth/sign-out', 'POST', 404],
     ['/api/onboarding/status', 'GET', 404], ['/api/onboarding/acknowledge-recovery-codes', 'POST', 404],
+    ['/api/session-policy/status', 'GET', 404], ['/api/session-policy/activity', 'POST', 404],
+    ['/api/session-policy/lock', 'POST', 404],
     ['/en', 'GET', 200], ['/sw', 'GET', 200], ['/healthz', 'GET', 200], ['/en/preview/slideshow', 'GET', 404]);
   for (const [pathname, method, expected] of checks) {
     const response = await fetch(origin + pathname, { method, redirect: 'manual', signal: AbortSignal.timeout(5000) });

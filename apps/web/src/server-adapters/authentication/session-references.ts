@@ -13,6 +13,7 @@ import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { and, eq, sql } from 'drizzle-orm';
 import { session, user } from '../../database/authentication';
 import { sessionReference } from '../../database/session-references';
+import { signInPolicy } from '../../database/sign-in-policy';
 import {
   sessionLifetimeSeconds,
   sessionReferenceRetryWindowSeconds,
@@ -165,6 +166,9 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
                 retainUntil: Date;
               }
             | undefined;
+          let parentPolicy:
+            | { absoluteExpiresAt: Date }
+            | undefined;
 
           if (intent.parent) {
             [parent] = await transaction
@@ -195,6 +199,17 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
             if (!parent) {
               throw sessionChanged();
             }
+            [parentPolicy] = await transaction.select({
+              absoluteExpiresAt: signInPolicy.absoluteExpiresAt,
+            }).from(signInPolicy).where(and(
+              eq(signInPolicy.signInId, parent.signInId),
+              eq(signInPolicy.userId, intent.userId),
+            )).for('update');
+            if (!parentPolicy) {
+              // Legacy or incomplete reference metadata cannot mint a new
+              // activity/absolute window by replacing its native session.
+              throw sessionChanged();
+            }
           }
 
           // Check wall time in a separate statement after every lock wait.
@@ -217,7 +232,8 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
             ) {
               throw sessionChanged();
             }
-            expiresAt = Math.min(expiresAt, parentExpiry);
+            expiresAt = Math.min(expiresAt, parentExpiry,
+              requireTimestamp(parentPolicy?.absoluteExpiresAt));
           }
           if (expiresAt <= checkedAt) {
             throw sessionChanged();
@@ -230,6 +246,9 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
               expiresAt: new Date(expiresAt),
               factorMethod: null,
               factorVerifiedAt: null,
+              factorAuthenticatorVersion: null,
+              factorRecoveryCodesVersion: null,
+              factorPasskeyId: null,
             },
           });
           if (
@@ -246,11 +265,25 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
           const retainUntil = parent?.retainUntil ??
             new Date(expiresAt + retentionAfterExpiryMilliseconds);
           requireTimestamp(retainUntil);
+          const signInId = parent?.signInId ?? randomUUID();
+          if (!parent) {
+            // Only a complete new native sign-in creates this window. Parent
+            // rotations reuse it without changing activity, lock or revision.
+            await transaction.insert(signInPolicy).values({
+              signInId,
+              userId: intent.userId,
+              signedInAt: new Date(checkedAt),
+              absoluteExpiresAt: new Date(expiresAt),
+              lastActivityAt: new Date(checkedAt),
+              lockedAt: null,
+              revision: randomUUID(),
+            });
+          }
           await transaction.insert(sessionReference).values({
             tokenFingerprint: fingerprintSessionToken(token),
             nativeSessionId: id,
             userId: intent.userId,
-            signInId: parent?.signInId ?? randomUUID(),
+            signInId,
             retainUntil,
           });
 

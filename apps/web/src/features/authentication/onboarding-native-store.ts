@@ -13,6 +13,7 @@ export type NativeOnboardingSnapshot = Readonly<{
   unavailable: boolean;
   busy: boolean;
   logoutUnconfirmed: boolean;
+  reauthenticating: boolean;
   challengePending: boolean;
   emailHint: string;
   totpURI: string;
@@ -22,7 +23,7 @@ export type NativeOnboardingSnapshot = Readonly<{
 
 export const nativeServerSnapshot: NativeOnboardingSnapshot = Object.freeze({
   status: { state: 'signed-out' } as const, screen: 'registration', loading: true,
-  unavailable: false, busy: false, logoutUnconfirmed: false,
+  unavailable: false, busy: false, logoutUnconfirmed: false, reauthenticating: false,
   challengePending: false, emailHint: '', totpURI: '', batch: null, resendAvailableAt: 0,
 });
 
@@ -92,6 +93,7 @@ export function createNativeOnboardingStore(options: {
   const listeners = new Set<() => void>();
   let revision = 0;
   let readRevision = 0;
+  let reauthenticationSessionId: string | null = null;
   function update(patch: Partial<NativeOnboardingSnapshot>) {
     snapshot = Object.freeze({ ...snapshot, ...patch });
     for (const listener of listeners) listener();
@@ -150,8 +152,9 @@ export function createNativeOnboardingStore(options: {
     if (epoch !== revision) throw new Error('Discarded onboarding operation.');
     return result;
   }
-  async function exclusively(work: (epoch: number) => Promise<OnboardingResult>, logoutRetry = false): Promise<OnboardingResult> {
-    if (snapshot.logoutUnconfirmed && !logoutRetry) return failed('native.logoutUnconfirmed');
+  async function exclusively(work: (epoch: number) => Promise<OnboardingResult>, operation: { logoutRetry?: boolean; reauthentication?: boolean } = {}): Promise<OnboardingResult> {
+    if (snapshot.logoutUnconfirmed && !operation.logoutRetry) return failed('native.logoutUnconfirmed');
+    if (snapshot.reauthenticating && !operation.reauthentication) return failed('native.signInRequired');
     if (snapshot.busy) return failed('native.requestError');
     const epoch = ++revision; readRevision++;
     update({ busy: true });
@@ -171,13 +174,26 @@ export function createNativeOnboardingStore(options: {
     if (result.error) return nativeFailure(result, factor ? 'code' : 'credentials');
     const status = await awaitCurrent(epoch, readCurrent(epoch));
     if (status?.state !== 'authenticated' || (factor && status.session.factorMethod !== factor)) return failed('native.requestUnconfirmed');
+    if (snapshot.reauthenticating && reauthenticationSessionId === status.session.id) return failed('native.requestUnconfirmed');
+    reauthenticationSessionId = null;
+    update({ reauthenticating: false });
     routeToCurrent(); return success;
   }
   const store = {
     getSnapshot: () => snapshot,
     invalidate() {
       revision++; readRevision++;
+      reauthenticationSessionId = null;
       update({ ...nativeServerSnapshot, screen: snapshot.screen === 'registration' ? 'registration' : 'sign-in' });
+    },
+    startReauthentication() {
+      if (snapshot.logoutUnconfirmed) return;
+      if (!snapshot.reauthenticating) reauthenticationSessionId = snapshot.status.state === 'authenticated' ? snapshot.status.session.id : null;
+      revision++; readRevision++;
+      // This is a screen intent, not logout or permission. The old cookie/group
+      // remains subject to server policy while a new native sign-in is completed.
+      update({ totpURI: '', batch: null, busy: false, loading: false, unavailable: false,
+        reauthenticating: true, challengePending: false, screen: 'sign-in' });
     },
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     async refresh(): Promise<OnboardingResult> {
@@ -188,7 +204,7 @@ export function createNativeOnboardingStore(options: {
       if (!status) return failed('native.unavailable');
       if (previous.state === 'authenticated' && status.state === 'signed-out') {
         update({ challengePending: false, emailHint: '', screen: 'sign-in' });
-      } else if (status.state === 'authenticated') {
+      } else if (status.state === 'authenticated' && !snapshot.reauthenticating) {
         const expected = nextScreen(status);
         if (!(status.setupComplete && ['passkey-setup', 'setup-complete'].includes(snapshot.screen))) update({ screen: expected });
       }
@@ -197,6 +213,10 @@ export function createNativeOnboardingStore(options: {
     navigate(screen: NativeOnboardingScreen) {
       if (snapshot.busy || snapshot.logoutUnconfirmed || snapshot.unavailable) return;
       const status = snapshot.status;
+      if (snapshot.reauthenticating) {
+        if (screen === 'sign-in' || (screen === 'challenge' && snapshot.challengePending)) update({ screen });
+        return;
+      }
       if (status.state === 'signed-out') {
         if (screen === 'registration' || screen === 'sign-in' || (screen === 'email-verification' && snapshot.emailHint)
           || (screen === 'challenge' && snapshot.challengePending)) update({ screen });
@@ -229,7 +249,7 @@ export function createNativeOnboardingStore(options: {
           return success;
         }
         return confirmedSignIn(epoch, result);
-      });
+      }, { reauthentication: true });
     },
     verifyChallenge(code: string, method: 'totp' | 'recovery-code') {
       return exclusively(async epoch => {
@@ -242,14 +262,14 @@ export function createNativeOnboardingStore(options: {
           return rejection;
         }
         return confirmedSignIn(epoch, result, method);
-      });
+      }, { reauthentication: true });
     },
     signInWithPasskey() {
       return exclusively(async epoch => {
         clearSecrets(); const result = await awaitCurrent(epoch, options.client.signInWithPasskey());
         if (result.error) return nativeFailure(result, 'passkey');
         return confirmedSignIn(epoch, result, 'passkey');
-      });
+      }, { reauthentication: true });
     },
     initializeAuthenticator(password: string) {
       return exclusively(async epoch => {
@@ -344,7 +364,7 @@ export function createNativeOnboardingStore(options: {
         if (result.error || !record(result.data) || result.data.success !== true) return failed('native.logoutUnconfirmed');
         update({ ...nativeServerSnapshot, loading: false, screen: 'sign-in', busy: true });
         return success;
-      }, true);
+      }, { logoutRetry: true, reauthentication: true });
     },
     progress(): OnboardingProgress {
       const status = snapshot.status;

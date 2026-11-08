@@ -30,10 +30,11 @@ async function readResponse(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-export function NativeOnboardingProvider({ origin, children, onComplete, onSignOut, onSessionChange }: {
+export function NativeOnboardingProvider({ origin, children, reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
+  reauthenticationKey?: string | number;
   onComplete?: (status: OnboardingStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: OnboardingStatus | null) => void;
@@ -80,7 +81,7 @@ export function NativeOnboardingProvider({ origin, children, onComplete, onSignO
   }
   function publishCurrent() {
     const current = store.getSnapshot();
-    publish(current.loading || current.unavailable || current.busy || current.logoutUnconfirmed ? null : current.status);
+    publish(current.loading || current.unavailable || current.busy || current.logoutUnconfirmed || current.reauthenticating ? null : current.status);
   }
   async function invalidating<Result>(work: () => Promise<Result>): Promise<Result> {
     // The host conceals the previous account's content before cookie/factor work.
@@ -91,7 +92,7 @@ export function NativeOnboardingProvider({ origin, children, onComplete, onSignO
   useEffect(() => {
     if (!mounted.current) return;
     const current = store.getSnapshot();
-    const status = current.loading || current.unavailable || current.busy || current.logoutUnconfirmed ? null : current.status;
+    const status = current.loading || current.unavailable || current.busy || current.logoutUnconfirmed || current.reauthenticating ? null : current.status;
     const signature = JSON.stringify(status);
     if (publishedStatus.current !== signature) {
       publishedStatus.current = signature;
@@ -116,6 +117,18 @@ export function NativeOnboardingProvider({ origin, children, onComplete, onSignO
     };
   }, [store]);
 
+  useEffect(() => {
+    if (reauthenticationKey !== undefined) {
+      store.startReauthentication();
+      if (mounted.current && publishedStatus.current !== 'null') {
+        publishedStatus.current = 'null';
+        callbacks.current.onSessionChange?.(null);
+      }
+    }
+    // The caller changes this intent key only for an explicit reauthentication
+    // request. Locale/callback renders must not restart an in-progress sign-in.
+  }, [reauthenticationKey, store]);
+
   const controller: OnboardingController = {
     progress: store.progress(),
     enrollment: {
@@ -136,6 +149,7 @@ export function NativeOnboardingProvider({ origin, children, onComplete, onSignO
       screen: snapshot.screen, status: snapshot.status, loading: snapshot.loading,
       unavailable: snapshot.unavailable, busy: snapshot.busy,
       logoutUnconfirmed: snapshot.logoutUnconfirmed, hasEnrollment: Boolean(snapshot.totpURI),
+      reauthenticating: snapshot.reauthenticating,
       navigate: store.navigate,
       initializeAuthenticator: password => invalidating(() => store.initializeAuthenticator(password)),
       signIn: (email, password) => invalidating(() => store.signIn(email, password)),
@@ -150,7 +164,7 @@ export function NativeOnboardingProvider({ origin, children, onComplete, onSignO
       finish() {
         void store.refresh().then(result => {
           const current = store.getSnapshot();
-          if (mounted.current && result.ok && !current.logoutUnconfirmed && current.status.state === 'authenticated' && current.status.setupComplete) {
+          if (mounted.current && result.ok && !current.logoutUnconfirmed && !current.reauthenticating && current.status.state === 'authenticated' && current.status.setupComplete) {
             callbacks.current.onComplete?.(current.status);
           }
         });

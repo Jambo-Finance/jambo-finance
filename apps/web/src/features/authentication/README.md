@@ -387,3 +387,31 @@ Public exposure, staff idle/recovery/resource policy, generation-bound establish
 session assurance, live SES feedback/suppression, Neon and actual-device passkey
 sync/PIN/biometric acceptance remain separate gates. Native Swahili acceptance is
 also pending. No canvas replacement or production factor policy is selected here.
+
+## Session policy and explicit reauthentication
+
+The later session-policy batch implements server-owned idle/lock/absolute and
+generation-bound resource assurance. Its actual backend walkthrough lives in
+`src/server-adapters/authentication/README.md`; target rollout and public exposure
+are still separate. The safe `session-policy-contract.ts` DTO reports state and
+server deadlines, not resource or staff permission. Application identity chooses
+staff/client policy; request bodies never choose it.
+
+`NativeOnboardingExperience` accepts an optional `reauthenticationKey`. The host
+changes this key for an explicit Sign in again action. The provider then clears
+temporary QR/codes, invalidates outstanding responses and keeps the sign-in or
+current challenge panel visible. Status polling cannot take the old completed
+account back to the completion screen. Alternate setup navigation and mutations
+are blocked while this intent is active.
+
+The store remembers the previous native session ID. A success-shaped response
+followed by that same session cannot finish reauthentication. A confirmed new
+native sign-in clears the intent; the host still checks current policy and actual
+case permissions before restoring protected content. This is not cookie clearing,
+server logout or an in-place unlock. The old locked sign-in group stays locked.
+
+The provider publishes `onSessionChange(null)` throughout reauthentication.
+`finish()` also refuses completion while the intent remains active. An unconfirmed
+logout retains its blocking retry view rather than allowing this new screen intent
+to bypass revocation. Full primary-factor sign-in is the supported unlock/step-up
+path; a recovery-code sign-in alone remains restricted by the server.

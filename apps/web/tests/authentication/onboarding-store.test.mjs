@@ -326,3 +326,63 @@ test('a discarded rejected write cannot erase a newer flow authenticator materia
   rejectRegistration(new Error('Delayed synthetic transport failure.'));
   assert.equal((await pending).ok, false); assert.equal(store.getSnapshot(), current);
 });
+
+test('explicit reauthentication clears secrets and status refresh cannot skip its sign-in panel', async () => {
+  const { store } = await enrolled();
+  const identity = store.getSnapshot().status;
+  store.startReauthentication();
+  assert.equal(store.getSnapshot().status, identity);
+  assert.equal(store.getSnapshot().reauthenticating, true);
+  assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+  await store.refresh(); assert.equal(store.getSnapshot().screen, 'sign-in');
+  assert.equal(store.getSnapshot().reauthenticating, true);
+});
+
+test('reauthentication remains concealed through a challenge until verified native sign-in', async () => {
+  const { store, client, state } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+  await store.refresh(); store.startReauthentication();
+  client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+  await store.signIn('fixture@example.invalid', 'synthetic');
+  assert.equal(store.getSnapshot().reauthenticating, true); assert.equal(store.getSnapshot().screen, 'challenge');
+  state.status = account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true });
+  assert.equal((await store.verifyChallenge('123456', 'totp')).ok, true);
+  assert.equal(store.getSnapshot().reauthenticating, false);
+});
+
+test('a reauthentication intent invalidates an outstanding older native write', async () => {
+  const { store, client } = fixture({ state: 'signed-out' }); let release;
+  client.signIn = () => new Promise(resolve => { release = resolve; });
+  const pending = store.signIn('fixture@example.invalid', 'synthetic');
+  store.startReauthentication(); const current = store.getSnapshot();
+  release({ data: { twoFactorRedirect: true } }); assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot(), current); assert.equal(current.screen, 'sign-in');
+});
+
+test('reauthentication cannot bypass an unconfirmed logout retry', async () => {
+  const { store, state } = await enrolled(); state.logoutFails = true;
+  await store.logout(); const current = store.getSnapshot(); store.startReauthentication();
+  assert.equal(store.getSnapshot(), current); assert.equal(current.logoutUnconfirmed, true);
+});
+
+test('reauthentication cannot navigate to setup or mutate factors using old setup facts', async () => {
+  const { store, state } = await enrolled(); store.startReauthentication();
+  const calls = state.calls.length;
+  for (const screen of ['setup-complete', 'passkey-setup', 'registration', 'authenticator-setup', 'recovery-codes']) {
+    store.navigate(screen); assert.equal(store.getSnapshot().screen, 'sign-in');
+  }
+  assert.equal((await store.regenerateRecoveryCodes('synthetic')).ok, false);
+  assert.equal((await store.addPasskey('Synthetic')).ok, false);
+  assert.equal((await store.initializeAuthenticator('synthetic')).ok, false);
+  assert.equal(state.calls.length, calls);
+});
+
+test('a success-shaped sign-in receipt cannot finish reauthentication using the old native session', async () => {
+  const { store, client } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+  await store.refresh(); store.startReauthentication();
+  client.signIn = async () => ({ data: {} });
+  assert.equal((await store.signIn('fixture@example.invalid', 'synthetic')).ok, false);
+  assert.equal(store.getSnapshot().reauthenticating, true); assert.equal(store.getSnapshot().screen, 'sign-in');
+});

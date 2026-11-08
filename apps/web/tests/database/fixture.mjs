@@ -44,7 +44,7 @@ async function postgresBinaries() {
 // Compile only these trusted repository modules, in memory. No app startup,
 // environment files, generated migrations or authentication services are loaded.
 export async function currentSchemaSnapshot() {
-  const names = ['authentication', 'session-references', 'staff', 'tax-filing-cases', 'conversations', 'audit'];
+  const names = ['authentication', 'session-references', 'sign-in-policy', 'staff', 'tax-filing-cases', 'conversations', 'audit'];
   const compiled = new Map();
   for (const name of names) {
     const source = await readFile(path.join(appDirectory, 'src/database', `${name}.ts`), 'utf8');
@@ -72,7 +72,7 @@ export async function currentSchemaSnapshot() {
   const exports = Object.assign({}, ...names.map((name) => loadSchema(`./${name}`)));
   const snapshot = generateDrizzleJson(exports);
   const actualTables = Object.keys(snapshot.tables).map((name) => name.replace(/^public\./, ''));
-  assert.equal(actualTables.length, 14); // Eight current Auth tables plus six tax filing case tables.
+  assert.equal(actualTables.length, 15); // Nine current Auth/policy tables plus six tax filing case tables.
   for (const table of taxFilingCaseTables) assert.ok(actualTables.includes(table));
   return snapshot;
 }
