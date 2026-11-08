@@ -109,8 +109,21 @@ transport; `server-adapters/tax-filing-cases/workspace.ts` delegates to the real
 services without opening an outer transaction. `workspace-http.ts` supplies an
 unrouted POST handler requiring an explicit trusted origin and resource-policy
 callback. It bounds request size/time, sanitizes errors and prevents caching.
-The local runner supplies current-session checks solely for synthetic development
-accounts. Production staff MFA/idle/recovery enforcement is still an Auth gate.
+The legacy local runner supplies current-session checks solely for synthetic
+development accounts. The connected native-Auth runner additionally supplies
+`recheckSetupForTaxFilingCase` on each case transaction. `lockActor.assertLive`
+runs it after native session revalidation at the existing post-wait, pre-write
+and final boundaries; no default-connection session lookup runs under those locks.
+The policy requires verified email, one verified authenticator with a current
+UUID generation, an acknowledged current recovery batch and native TOTP/passkey
+session evidence. Password-only and recovery-code sessions fail. It does not
+bind that session evidence to the current authenticator generation or implement
+staff idle/unlock/export/recovery admission. Those remain production Auth gates.
+The policy is a server-selected callback, never browser data; the facade snapshots
+it for read/team/directory/assignment/reply. Creation, client reply and revocation
+also accept it. Inbox lists have not adopted this stronger policy. No production
+transport is mounted, and these optional service arguments do not silently change
+existing callers' assurance policy.
 Existing assignment/revocation remain capability based
 under controlled founder provisioning; the directory adds the narrower bootstrap
 provenance check. UI visibility does not strengthen mutation guards.
@@ -147,6 +160,10 @@ current feature renders no file links and grants no document/signing authority.
 
 For the intended local-database browser flow, see
 [`tests/browser/README.md`](../../../tests/browser/README.md#local-postgresql-integration).
+The newer [connected native Auth runner](../../../tests/browser/connected-auth-case-local.md)
+uses actual browser forms for all four synthetic accounts, exact-batch recovery
+acknowledgement and native returning-session MFA. Account choice in its developer
+controls is a form/ledger hint; it cannot select a session or grant permission.
 The runner reuses existing Auth signup, captured verification, sign-in and native
 cookies. Its synthetic founder accounts use the existing provisioning tool; an
 ordinary synthetic staff member receives audited, support-only eligibility.

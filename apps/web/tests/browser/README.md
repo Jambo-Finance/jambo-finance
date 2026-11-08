@@ -1,5 +1,10 @@
 # Tax filing workspace browser review
 
+For real signup, explicit sign-in, authenticator setup and the connected case
+workflow, use the newer [native Auth/case guide](connected-auth-case-local.md).
+It reuses the same saved product components and local database, with no
+cookie-selection login shortcut. The modes below remain useful isolated reviews.
+
 From `apps/web`, using the installed packages:
 
 ```sh

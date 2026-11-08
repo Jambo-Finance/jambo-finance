@@ -6,21 +6,23 @@ import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-fil
 import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
 import { accessDenied, taxFilingCaseOperationFailed, changed, inputObject, invalidInput, lockActor, uuid } from './context';
+import type { TaxFilingCaseOperationPolicy } from './context';
 
 // Draft initialization for the current account only. No represented taxpayer,
 // spouse, document, preparer or signing authority is inferred from creation.
-export async function createTaxFilingCase(headers: Headers, value: unknown) {
+export async function createTaxFilingCase(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxYear', 'serviceCode', 'creationRequestId']);
   const taxYear = input.taxYear;
   const serviceCode = 'individual_return';
   if (typeof taxYear !== 'number' || !Number.isInteger(taxYear) || taxYear < 1900 || taxYear > 9999
     || input.serviceCode !== serviceCode) invalidInput();
   const creationRequestId = uuid(input.creationRequestId);
+  const requestPolicy = { recheckResourceAccess: policy.recheckResourceAccess };
 
   try {
     const binding = await resolveCurrentSession(headers);
     return await getDatabase().transaction(async (transaction) => {
-      const { actor, assertLive } = await lockActor(transaction, binding);
+      const { actor, assertLive } = await lockActor(transaction, binding, [], requestPolicy);
       const [created] = await transaction.insert(taxFilingCase).values({
         taxYear, serviceCode, createdByUserId: actor.userId, creationRequestId,
       }).onConflictDoNothing({ target: [taxFilingCase.createdByUserId, taxFilingCase.creationRequestId] })

@@ -11,6 +11,13 @@ import { getDatabase } from '../database';
 
 type Database = ReturnType<typeof getDatabase>;
 export type TaxFilingCaseTransaction = Parameters<Parameters<Database['transaction']>[0]>[0];
+export type TaxFilingCaseResourceAccess = (
+  transaction: TaxFilingCaseTransaction,
+  binding: CurrentSessionBinding,
+) => Promise<void>;
+export type TaxFilingCaseOperationPolicy = Readonly<{
+  recheckResourceAccess?: TaxFilingCaseResourceAccess;
+}>;
 export type StaffAccess = typeof staffAccess.$inferSelect;
 export type ActorContext = {
   transaction: TaxFilingCaseTransaction;
@@ -81,7 +88,9 @@ export async function lockActor(
   transaction: TaxFilingCaseTransaction,
   binding: CurrentSessionBinding,
   userIds: readonly string[] = [],
+  policy: TaxFilingCaseOperationPolicy = {},
 ): Promise<ActorContext> {
+  const recheckResourceAccess = policy.recheckResourceAccess;
   await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
   await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
   for (const id of [...new Set([binding.userId, ...userIds])].sort()) {
@@ -92,6 +101,10 @@ export async function lockActor(
   const assertLive = async () => {
     const current = await recheckCurrentSession(transaction, binding);
     if (!current.emailVerified) accessDenied();
+    // A host-selected assurance policy uses this connection and the locks we
+    // already hold. Recheck at every existing post-wait/pre-write/final boundary.
+    // Never call the native request session API beneath these row locks.
+    await recheckResourceAccess?.(transaction, binding);
   };
   await assertLive();
   return { transaction, actor: binding, assertLive };
@@ -107,7 +120,7 @@ export function taxFilingCaseOperationFailed(error: unknown): never {
   });
 }
 
-type OperationOptions = {
+type OperationOptions = TaxFilingCaseOperationPolicy & {
   write: boolean;
   targetUserId?: string;
   planAssignments?: boolean;
@@ -121,6 +134,7 @@ export async function withTaxFilingCase<T>(
   options: OperationOptions,
   operation: (context: TaxFilingCaseContext) => Promise<T>,
 ): Promise<T> {
+  const policy = { recheckResourceAccess: options.recheckResourceAccess };
   try {
     const binding = await resolveCurrentSession(headers);
     const database = getDatabase();
@@ -140,7 +154,7 @@ export async function withTaxFilingCase<T>(
     ])].sort();
 
     return await database.transaction(async (transaction) => {
-      const actor = await lockActor(transaction, binding, users);
+      const actor = await lockActor(transaction, binding, users, policy);
       const { assertLive } = actor;
       const staff = new Map<string, StaffAccess>();
       for (const id of users) {

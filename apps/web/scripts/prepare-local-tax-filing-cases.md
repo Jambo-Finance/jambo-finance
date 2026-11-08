@@ -108,6 +108,72 @@ the first browser flow does not enroll factors or create their challenges. A cra
 supports operator investigation; it is not accepted as automatic cleanup authority.
 Runtime permissions remain prepared after synthetic-record cleanup.
 
+## Accounts created through the real browser UI
+
+`beginSyntheticBrowserRun({origin,onProgress})` first inspects the same exact local
+database and requires all14 tables empty. Its opaque, process-owned run handle is
+not reconstructible from a JSON run ID. `origin` must be an exact HTTP origin for
+`localhost` or `127.0.0.1` with an explicit nondefault port; the database remains
+the fixed127.0.0.1:5433 target. `getSyntheticBrowserPlan(run)` exposes only four
+frozen test descriptors: `key`, unique `example.invalid` email, synthetic name and
+documentation IP. These descriptors help fill normal forms; they do not select
+an authenticated user or confer founder authority.
+
+The host calls `recordSyntheticBrowserRequest({run,key,path})` before dispatching
+each actual native request and overwrites the forwarded IP with the returned
+host-owned `ip`. The result also includes the canonical `path` and installed
+Better Auth `rateLimitKey`. Only the explicit signup, signin, verification,
+signout, session, TOTP and passkey endpoint allowlist is accepted, with either the
+native path or its exact `/api/auth` prefix. Unknown paths, query strings, extra
+fields and caller-provided IPs fail closed. The host must derive `key` from the
+private test plan/request identity, not use it as an account or permission flag.
+
+After actual UI onboarding, `registerSyntheticBrowserSession({run,auth,headers})`
+resolves the real verified native cookie and checks its user/session/token tuple
+against the inspected local database. Email must match the private plan. Stored
+TOTP/authenticator state, acknowledged current recovery batch and a native
+TOTP/passkey factor result must be present; recovery-code sessions are rejected.
+This is a controlled test admission check, not full production factor-generation,
+idle or recovery-resource policy. Native session resolution occurs before SQL
+inspection. The helper's own get-session lookup uses a separately tracked private
+documentation IP. It returns only `{key,userId,email}`; cookies remain in memory.
+
+Registration refreshes credentials for the same stable account ID after a real
+new signin; it does not require an earlier, signed-out session to remain live.
+`completeSyntheticBrowserRun({run})` requires all four distinct registered,
+verified planned accounts and returns a new frozen `ownedAccounts` capability for
+the existing founder provisioner and staff approval. After signing founder one
+back in, register that new session and call completion again before staff approval.
+Completion itself does not require the other three old browser sessions to remain
+live. There is no fixture account-selector or cookie-injection operation.
+
+Call `observeSyntheticBrowserVerification({run})` after every native handler,
+including the pending-TOTP signin response. It discovers only exact planned-email
+accounts, records TOTP identifiers whose values identify those accounts and the
+exact derived attempt/OTP identifiers, then remembers row IDs internally. It may
+also recognize registration challenges with an owned `userData.id`. It does not
+claim anonymous passkey-authentication challenges. Progress callbacks receive IDs,
+counts and request scope, never challenge values, tokens or cookies.
+
+`cleanupSyntheticBrowserRun({run,caseIds,rateLimitKeys})` works for partial and
+unverified signups without pretending all four accounts completed onboarding.
+The host must stop request admission and drain in-flight native work first. Cleanup
+closes the run to new dispatch/registration, rediscovers exact planned-email
+accounts and uses the same row-lock, case-creator, participant and audit-reference
+checks as legacy cleanup. Rate keys must have been recorded by this run; omitted
+keys default to that internal set. Verification rows are deleted only from the
+internally observed ID/identifier map; supplied verification IDs are rejected.
+Cleanup refuses ID substitution or foreign references and never truncates tables.
+The IDs-only progress callback must be persisted privately before continuing so
+partial failures have a recovery scope; a serialized manifest remains evidence,
+not automatic cleanup authority.
+
+Pure adoption/guard checks, without connecting to any database:
+
+```sh
+pnpm exec node --test tests/database/synthetic-browser-run.test.mjs
+```
+
 The pure guard tests do not connect to any database:
 
 ```sh

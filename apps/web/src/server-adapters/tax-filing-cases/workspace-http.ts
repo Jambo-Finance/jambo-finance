@@ -1,6 +1,7 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
+import type { TaxFilingCaseResourceAccess } from './context';
 import { createTaxFilingCaseWorkspacePort } from './workspace';
 
 // A valid 32 KiB reply can expand sixfold through JSON escaping; leave bounded
@@ -60,10 +61,15 @@ async function readBody(request: Request): Promise<unknown> {
 export function createTaxFilingWorkspaceRequestHandler(options: {
   origin: string;
   assertResourceAccess: (headers: Headers) => Promise<void>;
+  recheckResourceAccess?: TaxFilingCaseResourceAccess;
 }) {
   const origin = new URL(options.origin).origin;
   if (origin !== options.origin || !['http:', 'https:'].includes(new URL(origin).protocol)
     || typeof options.assertResourceAccess !== 'function') throw new Error('Explicit origin and resource policy required.');
+  const resourcePolicy = Object.freeze({ recheckResourceAccess: options.recheckResourceAccess });
+  if (resourcePolicy.recheckResourceAccess !== undefined && typeof resourcePolicy.recheckResourceAccess !== 'function') {
+    throw new Error('The transaction resource policy must be a function.');
+  }
 
   return async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -89,7 +95,7 @@ export function createTaxFilingWorkspaceRequestHandler(options: {
       // native session and case permissions on their own transaction connection.
       const headers = new Headers(request.headers);
       await options.assertResourceAccess(headers);
-      const port = createTaxFilingCaseWorkspacePort(headers);
+      const port = createTaxFilingCaseWorkspacePort(headers, resourcePolicy);
       // Input validation remains in the existing service; the operation envelope
       // contains no authority, grant inference or role selection.
       const run = port[fields.operation as Operation] as (input: unknown, signal: AbortSignal) => Promise<unknown>;

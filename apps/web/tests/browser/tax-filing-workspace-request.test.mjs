@@ -21,8 +21,8 @@ function fixture({ result = { saved: true }, policy, operation } = {}) {
   const dependencies = {
     'server-only': {},
     'better-auth/api': { isAPIError },
-    './workspace': { createTaxFilingCaseWorkspacePort(headers) {
-      calls.push({ type: 'port', cookie: headers.get('cookie') });
+    './workspace': { createTaxFilingCaseWorkspacePort(headers, requestPolicy) {
+      calls.push({ type: 'port', cookie: headers.get('cookie'), policy: requestPolicy });
       return Object.fromEntries(['read', 'team', 'staff', 'reply', 'assign'].map((name) => [name, async (input, signal) => {
         calls.push({ type: 'operation', name, input, signal });
         if (operation) return operation(name, input, signal);
@@ -87,6 +87,21 @@ test('all five methods use guarded headers and policy before constructing or cal
     assert.equal(f.calls[2].signal, req.signal);
     assertPrivate(result);
   }
+});
+
+test('the dispatcher snapshots and passes an explicit transaction policy to the service facade', async () => {
+  const f = fixture();
+  const recheck = async () => {};
+  const options = { origin, assertResourceAccess: async () => {}, recheckResourceAccess: recheck };
+  const handle = f.create(options);
+  options.recheckResourceAccess = async () => assert.fail('Later mutation cannot switch a configured policy');
+  const result = await handle(request());
+  assert.equal(result.status, 200);
+  assert.equal(f.calls[0].type, 'port');
+  assert.equal(f.calls[0].policy.recheckResourceAccess, recheck);
+  assert.equal(Object.isFrozen(f.calls[0].policy), true);
+  assert.throws(() => f.create({ origin, assertResourceAccess: async () => {}, recheckResourceAccess: null }),
+    /transaction resource policy/);
 });
 
 test('missing, null or foreign origins, a mismatched Host and cross-site fetch metadata deny before policy', async () => {

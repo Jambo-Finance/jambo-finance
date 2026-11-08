@@ -33,6 +33,7 @@ const updates = { staff_access: ['updated_at'],
   tax_filing_case_support_grant: ['revoked_at', 'revoked_by_user_id', 'revocation_reason'] };
 const inserted = caseTables.filter((name) => name !== 'staff_access');
 const ownedAccounts = new WeakSet();
+const browserRuns = new WeakMap();
 const quote = (value) => `"${value.replaceAll('"', '""')}"`;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const byUserId = (a, b) => a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0;
@@ -41,6 +42,200 @@ export class LocalCasePreparationError extends Error {
   constructor(code) { super(code); this.name = 'LocalCasePreparationError'; this.code = code; }
 }
 function requireThat(value, code) { if (!value) throw new LocalCasePreparationError(code); }
+
+const browserRoles = ['founder-1', 'founder-2', 'client', 'staff'];
+const browserNativePaths = new Set(['/sign-up/email', '/sign-in/email', '/send-verification-email',
+  '/verify-email', '/sign-out', '/get-session', '/two-factor/enable', '/two-factor/get-totp-uri',
+  '/two-factor/verify-totp', '/two-factor/generate-backup-codes', '/two-factor/verify-backup-code',
+  '/passkey/generate-register-options', '/passkey/verify-registration',
+  '/passkey/generate-authenticate-options', '/passkey/verify-authentication']);
+const syntheticIp = () => `2001:db8:${randomBytes(12).toString('hex').match(/.{4}/g).join(':')}`;
+
+export function validateSyntheticBrowserOrigin(origin) {
+  let location;
+  try { location = new URL(origin); } catch { throw new LocalCasePreparationError('LOOPBACK_BROWSER_ORIGIN_REQUIRED'); }
+  requireThat(location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname)
+    && location.port && !location.username && !location.password && origin === location.origin,
+  'LOOPBACK_BROWSER_ORIGIN_REQUIRED');
+  return origin;
+}
+
+// Pure validation for the host's request ledger. These keys choose test IPs;
+// they never select a signed-in account or confer application permissions.
+export function validateSyntheticBrowserNativeRequests(value) {
+  requireThat(Array.isArray(value) && value.length <= 512, 'KNOWN_NATIVE_BROWSER_REQUEST_REQUIRED');
+  return Object.freeze(Array.from(value, (entry) => {
+    requireThat(entry && typeof entry === 'object' && !Array.isArray(entry)
+      && Object.keys(entry).every((key) => ['key', 'path'].includes(key))
+      && browserRoles.includes(entry.key) && typeof entry.path === 'string', 'KNOWN_NATIVE_BROWSER_REQUEST_REQUIRED');
+    const endpoint = entry.path.startsWith('/api/auth/') ? entry.path.slice('/api/auth'.length) : entry.path;
+    requireThat(browserNativePaths.has(endpoint), 'KNOWN_NATIVE_BROWSER_REQUEST_REQUIRED');
+    return Object.freeze({ key: entry.key, path: endpoint });
+  }));
+}
+
+function browserRun(run) {
+  const state = browserRuns.get(run);
+  requireThat(state && !state.cleaned, 'CURRENT_SYNTHETIC_BROWSER_RUN_REQUIRED');
+  return state;
+}
+
+async function reportBrowserRun(state) {
+  await state.onProgress(Object.freeze({ runId: state.runId, origin: state.origin,
+    plannedEmails: Object.freeze(state.plan.map((person) => person.email)),
+    users: Object.freeze([...state.identities].map(([key, userId]) => Object.freeze({
+      key, userId, email: state.plan.find((person) => person.key === key).email }))),
+    nativeRequests: Object.freeze(state.requests.map((request) => Object.freeze({ ...request }))),
+    verificationRowIds: Object.freeze([...state.verification.keys()]),
+    rateLimitKeys: Object.freeze([...state.rateKeys]),
+  }));
+}
+
+async function recordBrowserRequest(state, key, ip, endpoint) {
+  requireThat(!state.cleaning && state.requests.length < 512, 'SYNTHETIC_BROWSER_RUN_NOT_ACCEPTING_REQUESTS');
+  const rateLimitKey = createRateLimitKey(normalizeIP(ip), endpoint);
+  state.requests.push({ key, ip, path: endpoint });
+  state.rateKeys.add(rateLimitKey);
+  await reportBrowserRun(state); // Persist ownership before invoking the handler.
+  return Object.freeze({ key, ip, path: endpoint, rateLimitKey });
+}
+
+export async function beginSyntheticBrowserRun({ origin, onProgress = async () => {} } = {}) {
+  validateSyntheticBrowserOrigin(origin);
+  requireThat(typeof onProgress === 'function', 'SYNTHETIC_PROGRESS_CALLBACK_REQUIRED');
+  await runtimeUrl();
+  const inspector = await administrator();
+  try {
+    await inspect(inspector);
+    for (const table of [...authTables, ...caseTables]) requireThat(
+      (await inspector.query(`SELECT NOT EXISTS(SELECT 1 FROM public.${quote(table)}) AS empty`)).rows[0].empty,
+      'EMPTY_LOCAL_SYNTHETIC_START_REQUIRED');
+  } finally { await inspector.end(); }
+  const runId = randomUUID();
+  const names = ['Synthetic Founder One (development)', 'Synthetic Founder Two (development)',
+    'Synthetic Client (development)', 'Synthetic Support Staff (development)'];
+  const plan = Object.freeze(browserRoles.map((key, index) => Object.freeze({ key, name: names[index],
+    email: `jambo-case-${runId}-${key}@example.invalid`, ip: syntheticIp() })));
+  const run = Object.freeze({ runId });
+  const state = { runId, origin, plan, onProgress, identities: new Map(), registered: new Map(),
+    requests: [], rateKeys: new Set(), verification: new Map(), identifiers: new Set(),
+    registrationIp: syntheticIp(), founderRequestId: randomUUID(), staffRequestId: randomUUID(),
+    cleaning: false, cleaned: false };
+  await reportBrowserRun(state);
+  browserRuns.set(run, state);
+  return run;
+}
+
+export function getSyntheticBrowserPlan(run) { return browserRun(run).plan; }
+
+export async function recordSyntheticBrowserRequest({ run, key, path: endpoint } = {}) {
+  const state = browserRun(run);
+  const [request] = validateSyntheticBrowserNativeRequests([{ key, path: endpoint }]);
+  const person = state.plan.find((entry) => entry.key === key);
+  return recordBrowserRequest(state, key, person.ip, request.path);
+}
+
+async function discoverBrowserUsers(client, state) {
+  const rows = (await client.query('SELECT id,email,name,email_verified FROM public."user" WHERE email=ANY($1::text[])',
+    [state.plan.map((person) => person.email)])).rows;
+  for (const row of rows) {
+    const planned = state.plan.find((person) => person.email === row.email);
+    requireThat(!state.identities.has(planned.key) || state.identities.get(planned.key) === row.id,
+      'SYNTHETIC_USER_IDENTITY_CHANGED');
+    state.identities.set(planned.key, row.id);
+  }
+  return rows;
+}
+
+export async function observeSyntheticBrowserVerification({ run } = {}) {
+  const state = browserRun(run);
+  const inspector = await administrator();
+  try {
+    await inspect(inspector);
+    const users = await discoverBrowserUsers(inspector, state);
+    const ids = users.map((person) => person.id);
+    const challenges = (await inspector.query(`SELECT identifier FROM public.verification
+      WHERE value=ANY($1::text[]) AND starts_with(identifier,'2fa-')`, [ids])).rows;
+    requireThat(challenges.length <= 100, 'SYNTHETIC_VERIFICATION_LIMIT');
+    for (const { identifier } of challenges) {
+      state.identifiers.add(identifier);
+      state.identifiers.add(`2fa-attempts-${identifier}`);
+      state.identifiers.add(`2fa-otp-${identifier}`);
+    }
+    const records = (await inspector.query('SELECT id,identifier,value FROM public.verification ORDER BY id LIMIT 513')).rows;
+    requireThat(records.length <= 512, 'SYNTHETIC_VERIFICATION_LIMIT');
+    for (const row of records) {
+      let registration;
+      try { registration = JSON.parse(row.value); } catch { /* TOTP values are plain account IDs/counters. */ }
+      const ownedRegistration = registration?.type === 'registration'
+        && typeof registration.expectedChallenge === 'string' && ids.includes(registration.userData?.id);
+      if (state.identifiers.has(row.identifier) || ownedRegistration) state.verification.set(row.id, row.identifier);
+    }
+    await reportBrowserRun(state);
+    return { observedVerificationCount: state.verification.size, observedUserCount: state.identities.size };
+  } finally { await inspector.end(); }
+}
+
+export async function registerSyntheticBrowserSession({ run, auth, headers } = {}) {
+  const state = browserRun(run);
+  requireThat(!state.cleaning && auth?.api?.getSession && headers instanceof Headers
+    && headers.get('origin') === state.origin && headers.get('cookie'), 'NATIVE_BROWSER_SESSION_REQUIRED');
+  const requestHeaders = new Headers(headers);
+  requestHeaders.set('x-forwarded-for', state.registrationIp);
+  await recordBrowserRequest(state, 'session-inspection', state.registrationIp, '/get-session');
+  // Native session resolution precedes all database locks/inspection.
+  let current;
+  try { current = await auth.api.getSession({ headers: requestHeaders,
+    query: { disableCookieCache: true, disableRefresh: true } }); }
+  catch { throw new LocalCasePreparationError('VERIFIED_SYNTHETIC_SESSION_REQUIRED'); }
+  const planned = state.plan.find((person) => person.email === current?.user?.email);
+  requireThat(planned && current.user.emailVerified === true && typeof current.user.id === 'string'
+    && typeof current.session?.id === 'string' && typeof current.session.token === 'string',
+  'VERIFIED_PLANNED_SYNTHETIC_SESSION_REQUIRED');
+  const inspector = await administrator();
+  try {
+    await inspect(inspector);
+    const rows = (await inspector.query(`SELECT u.id,u.email,u.name,u.email_verified,u.two_factor_enabled,
+      u.authenticator_version,u.recovery_codes_version,u.recovery_codes_acknowledged_version,
+      s.factor_method,s.factor_verified_at,s.expires_at > clock_timestamp() AS live,
+      s.factor_verified_at <= clock_timestamp() AS factor_time_valid
+      FROM public."user" u JOIN public.session s ON s.user_id=u.id
+      WHERE u.id=$1 AND u.email=$2 AND s.id=$3 AND s.token=$4`,
+    [current.user.id, planned.email, current.session.id, current.session.token])).rows;
+    const row = rows[0];
+    requireThat(rows.length === 1 && row.email_verified && row.live, 'LOCAL_NATIVE_SESSION_BINDING_REQUIRED');
+    requireThat(row.two_factor_enabled && row.authenticator_version && row.recovery_codes_version
+      && row.recovery_codes_acknowledged_version === row.recovery_codes_version
+      && ['totp', 'passkey'].includes(row.factor_method) && row.factor_verified_at && row.factor_time_valid,
+    'SYNTHETIC_BROWSER_ONBOARDING_NOT_READY');
+    requireThat(!state.identities.has(planned.key) || state.identities.get(planned.key) === row.id,
+      'SYNTHETIC_USER_IDENTITY_CHANGED');
+    state.identities.set(planned.key, row.id);
+    state.registered.set(planned.key, Object.freeze({ userId: row.id, email: row.email, name: row.name,
+      ip: planned.ip, cookie: headers.get('cookie'), setCookies: Object.freeze([]) }));
+    await reportBrowserRun(state);
+    return Object.freeze({ key: planned.key, userId: row.id, email: row.email });
+  } finally { await inspector.end(); }
+}
+
+export async function completeSyntheticBrowserRun({ run } = {}) {
+  const state = browserRun(run);
+  requireThat(!state.cleaning && browserRoles.every((key) => state.registered.has(key)), 'FOUR_REGISTERED_BROWSER_ACCOUNTS_REQUIRED');
+  const people = browserRoles.map((key) => state.registered.get(key));
+  requireThat(new Set(people.map((person) => person.userId)).size === 4, 'FOUR_REGISTERED_BROWSER_ACCOUNTS_REQUIRED');
+  const inspector = await administrator();
+  try {
+    await inspect(inspector);
+    const rows = await discoverBrowserUsers(inspector, state);
+    const count = (await inspector.query('SELECT count(*)::integer AS n FROM public."user"')).rows[0].n;
+    requireThat(count === 4 && rows.length === 4 && rows.every((row) => row.email_verified
+      && people.some((person) => person.userId === row.id && person.email === row.email)), 'EXACT_SYNTHETIC_ACCOUNT_SET_REQUIRED');
+    const accounts = Object.freeze({ runId: state.runId, founderRequestId: state.founderRequestId,
+      staffRequestId: state.staffRequestId, founders: Object.freeze(people.slice(0, 2)), client: people[2], staff: people[3] });
+    ownedAccounts.add(accounts);
+    return accounts;
+  } finally { await inspector.end(); }
+}
 
 export function validateLocalRuntimeUrl(value) {
   let url;
@@ -439,18 +634,45 @@ export async function approveSyntheticStaff({ accounts, auth, origin }) {
 
 export async function cleanupSyntheticAccounts({ accounts, caseIds, verificationIds = [], rateLimitKeys = [] }) {
   requireThat(ownedAccounts.has(accounts), 'CURRENT_IN_MEMORY_SYNTHETIC_ACCOUNTS_REQUIRED');
+  const people = [...accounts.founders, accounts.client, accounts.staff];
+  const allowedRateKeys = new Set(people.flatMap((person) => ['/sign-up/email', '/verify-email', '/sign-in/email', '/sign-out']
+    .map((endpoint) => createRateLimitKey(normalizeIP(person.ip), endpoint))));
+  validateCleanupScope(caseIds, verificationIds, rateLimitKeys);
+  requireThat(verificationIds.length === 0 && rateLimitKeys.every((key) => allowedRateKeys.has(key)), 'OBSERVED_AUTH_CLEANUP_REQUIRED');
+  return cleanupOwnedSyntheticScope({ runId: accounts.runId, people, clientUserId: accounts.client.userId,
+    caseIds, rateLimitKeys, verification: new Map() });
+}
+
+function validateCleanupScope(caseIds, verificationIds, rateLimitKeys) {
   requireThat(Array.isArray(caseIds) && caseIds.length <= 20
     && new Set(caseIds).size === caseIds.length
     && caseIds.every((id) => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id))
     && [verificationIds, rateLimitKeys].every((values) => Array.isArray(values) && values.length <= 100
       && values.every((value) => typeof value === 'string' && value.length <= 1024)), 'EXACT_SYNTHETIC_CLEANUP_IDS_REQUIRED');
-  const people = [...accounts.founders, accounts.client, accounts.staff];
-  // The seed required an empty rate-limit table and generated these private IPs
-  // itself. The runner records actual calls before dispatch; do not accept keys
-  // outside this run's native signup/verification/signin/signout scope.
-  const allowedRateKeys = new Set(people.flatMap((person) => ['/sign-up/email', '/verify-email', '/sign-in/email', '/sign-out']
-    .map((endpoint) => createRateLimitKey(normalizeIP(person.ip), endpoint))));
-  requireThat(verificationIds.length === 0 && rateLimitKeys.every((key) => allowedRateKeys.has(key)), 'OBSERVED_AUTH_CLEANUP_REQUIRED');
+}
+
+export async function cleanupSyntheticBrowserRun({ run, caseIds = [], verificationIds = [], rateLimitKeys } = {}) {
+  const state = browserRun(run);
+  const keys = rateLimitKeys ?? [...state.rateKeys];
+  validateCleanupScope(caseIds, verificationIds, keys);
+  requireThat(verificationIds.length === 0 && keys.every((key) => state.rateKeys.has(key)), 'OBSERVED_AUTH_CLEANUP_REQUIRED');
+  state.cleaning = true; // The host must also stop admission and drain native requests.
+  await observeSyntheticBrowserVerification({ run });
+  const people = [...state.identities].map(([key, userId]) => {
+    const planned = state.plan.find((person) => person.key === key);
+    return { userId, email: planned.email };
+  });
+  const result = await cleanupOwnedSyntheticScope({ runId: state.runId, people,
+    clientUserId: state.identities.get('client') ?? null, caseIds, rateLimitKeys: keys,
+    verification: state.verification });
+  state.cleaned = true;
+  state.registered.clear();
+  return result;
+}
+
+// Shared cleanup accepts an already proven scope, not a fabricated four-person
+// account object. Partial, unverified browser accounts use the same row/FK guards.
+async function cleanupOwnedSyntheticScope({ runId, people, clientUserId, caseIds, rateLimitKeys, verification }) {
   const userIds = people.map((person) => person.userId);
   const admin = await administrator(); let started = false;
   try {
@@ -462,7 +684,7 @@ export async function cleanupSyntheticAccounts({ accounts, caseIds, verification
     }
     const cases = (await admin.query(`SELECT id,created_by_user_id FROM public.tax_filing_case
       WHERE id=ANY($1::uuid[]) OR created_by_user_id=ANY($2::text[]) ORDER BY id FOR UPDATE`, [caseIds, userIds])).rows;
-    requireThat(cases.every((row) => caseIds.includes(row.id) && row.created_by_user_id === accounts.client.userId),
+    requireThat(cases.every((row) => caseIds.includes(row.id) && row.created_by_user_id === clientUserId),
       'UNTRACKED_SYNTHETIC_CASE_REFERENCE');
     const participants = (await admin.query(`SELECT user_id AS id FROM public.tax_filing_case_client_access
       WHERE tax_filing_case_id=ANY($1::uuid[])
@@ -478,6 +700,9 @@ export async function cleanupSyntheticAccounts({ accounts, caseIds, verification
     requireThat(audits.every((row) => (!row.actor_user_id || userIds.includes(row.actor_user_id))
       && (!row.subject_user_id || userIds.includes(row.subject_user_id))
       && (!row.tax_filing_case_id || caseIds.includes(row.tax_filing_case_id))), 'EXTERNAL_SYNTHETIC_AUDIT_REFERENCE');
+    const verificationRows = (await admin.query('SELECT id,identifier FROM public.verification WHERE id=ANY($1::text[]) FOR UPDATE',
+      [[...verification.keys()]])).rows;
+    requireThat(verificationRows.every((row) => verification.get(row.id) === row.identifier), 'OBSERVED_AUTH_CLEANUP_REQUIRED');
     const deleted = {};
     deleted.audit_event = (await admin.query(`DELETE FROM public.audit_event WHERE actor_user_id=ANY($1::text[])
       OR subject_user_id=ANY($1::text[]) OR tax_filing_case_id=ANY($2::uuid[])`, [userIds, caseIds])).rowCount;
@@ -488,9 +713,11 @@ export async function cleanupSyntheticAccounts({ accounts, caseIds, verification
     deleted.staff_access = (await admin.query('DELETE FROM public.staff_access WHERE user_id=ANY($1::text[])', [userIds])).rowCount;
     deleted.session_reference = (await admin.query('DELETE FROM public.session_reference WHERE user_id=ANY($1::text[])', [userIds])).rowCount;
     deleted.user = (await admin.query('DELETE FROM public."user" WHERE id=ANY($1::text[])', [userIds])).rowCount;
+    deleted.verification = (await admin.query('DELETE FROM public.verification WHERE id=ANY($1::text[])',
+      [[...verification.keys()]])).rowCount;
     deleted.rate_limit = (await admin.query('DELETE FROM public.rate_limit WHERE key=ANY($1::text[])', [rateLimitKeys])).rowCount;
     await admin.query('COMMIT'); started = false;
-    return { status: 'cleaned', runId: accounts.runId, deleted };
+    return { status: 'cleaned', runId, deleted };
   } finally { if (started) await admin.query('ROLLBACK'); await admin.end(); }
 }
 

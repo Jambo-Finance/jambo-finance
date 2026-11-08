@@ -31,6 +31,7 @@ const sourceNames = [
   'server-adapters/authentication/current-session',
   'server-adapters/authentication/logout',
   'server-adapters/tax-filing-cases/context', 'server-adapters/tax-filing-cases/support',
+  'server-adapters/tax-filing-cases/casepolicy',
   'server-adapters/tax-filing-cases/creation',
   'server-adapters/tax-filing-cases/conversations',
   'server-adapters/tax-filing-cases/inbox',
@@ -187,6 +188,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     const inbox = loadNamed('server-adapters/tax-filing-cases/inbox');
     const { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } = loadNamed('server-adapters/tax-filing-cases/team');
     const { createTaxFilingCaseWorkspacePort } = loadNamed('server-adapters/tax-filing-cases/workspace');
+    const { recheckSetupForTaxFilingCase } = loadNamed('server-adapters/tax-filing-cases/casepolicy');
     let passwordHash;
     const people = new WeakMap();
 
@@ -270,6 +272,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, database,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       createTaxFilingCaseWorkspacePort,
+      recheckSetupForTaxFilingCase,
       seed, signIn, native, observe, close };
   } catch (error) {
     close();

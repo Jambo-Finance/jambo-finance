@@ -7,7 +7,7 @@ import {
   accessDenied, accountId, boundedText, changed, handlesSupport,
   inputObject, invalidInput, requireManager, revision, uuid, withTaxFilingCase,
 } from './context';
-import type { TaxFilingCaseContext } from './context';
+import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './context';
 
 type AssignmentReceipt = { grantId: string; taxFilingCaseRevision: number };
 
@@ -26,7 +26,7 @@ async function advanceTaxFilingCase(context: TaxFilingCaseContext): Promise<numb
   return updated.revision;
 }
 
-export async function assignSupport(headers: Headers, value: unknown): Promise<AssignmentReceipt> {
+export async function assignSupport(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}): Promise<AssignmentReceipt> {
   const input = inputObject(value, ['taxFilingCaseId', 'staffUserId', 'kind', 'expectedTaxFilingCaseRevision', 'reason', 'requestId']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const staffUserId = accountId(input.staffUserId);
@@ -36,7 +36,7 @@ export async function assignSupport(headers: Headers, value: unknown): Promise<A
   if (input.kind !== 'primary' && input.kind !== 'escalation') invalidInput();
   const kind = input.kind;
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: true, targetUserId: staffUserId, planAssignments: true }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, targetUserId: staffUserId, planAssignments: true }, async (context) => {
     requireManager(context);
     const target = context.staff.get(staffUserId);
     if (!handlesSupport(target)) accessDenied();
@@ -84,7 +84,7 @@ export async function assignSupport(headers: Headers, value: unknown): Promise<A
   });
 }
 
-export async function revokeSupport(headers: Headers, value: unknown): Promise<AssignmentReceipt> {
+export async function revokeSupport(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}): Promise<AssignmentReceipt> {
   const input = inputObject(value, ['taxFilingCaseId', 'grantId', 'expectedTaxFilingCaseRevision', 'reason', 'requestId']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const grantId = uuid(input.grantId);
@@ -92,7 +92,7 @@ export async function revokeSupport(headers: Headers, value: unknown): Promise<A
   const expectedRevision = revision(input.expectedTaxFilingCaseRevision);
   const reason = boundedText(input.reason, 1024);
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: true, planAssignments: true, retainedGrantId: grantId }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, planAssignments: true, retainedGrantId: grantId }, async (context) => {
     requireManager(context);
     const [grant] = await context.transaction.select().from(taxFilingCaseSupportGrant).where(and(
       eq(taxFilingCaseSupportGrant.id, grantId), eq(taxFilingCaseSupportGrant.taxFilingCaseId, taxFilingCaseId),

@@ -5,7 +5,7 @@ import { auditEvent } from '../../database/audit';
 import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-filing-cases';
 import { taxFilingCaseMessage } from '../../database/conversations';
 import { accessDenied, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withTaxFilingCase } from './context';
-import type { TaxFilingCaseContext } from './context';
+import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './context';
 import { canPickSupportStaff, currentSupportGrant, supportTeamPage } from './team';
 
 function messageDto(message: typeof taxFilingCaseMessage.$inferSelect) {
@@ -13,14 +13,14 @@ function messageDto(message: typeof taxFilingCaseMessage.$inferSelect) {
     body: message.body, createdAt: message.createdAt.toISOString() };
 }
 
-export async function replyAsStaff(headers: Headers, value: unknown) {
+export async function replyAsStaff(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxFilingCaseId', 'grantId', 'clientRequestId', 'body']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const grantId = uuid(input.grantId);
   const requestId = uuid(input.clientRequestId);
   const body = boundedText(input.body, 32768);
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: true }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true }, async (context) => {
     if (!await currentSupportGrant(context, grantId)) accessDenied();
     // A revoked retry cannot retrieve its previous message, and a queued reply
     // cannot adopt a newly issued grant just because the person is still staff.
@@ -28,14 +28,14 @@ export async function replyAsStaff(headers: Headers, value: unknown) {
   });
 }
 
-export async function replyAsClient(headers: Headers, value: unknown) {
+export async function replyAsClient(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxFilingCaseId', 'membershipRevision', 'clientRequestId', 'body']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const membershipRevision = revision(input.membershipRevision);
   const requestId = uuid(input.clientRequestId);
   const body = boundedText(input.body, 32768);
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: true }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true }, async (context) => {
     const [membership] = await context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
       .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCaseId),
         eq(taxFilingCaseClientAccess.userId, context.actor.userId),
@@ -72,7 +72,7 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
   return messageDto(message);
 }
 
-export async function readTaxFilingCaseWorkspace(headers: Headers, value: unknown) {
+export async function readTaxFilingCaseWorkspace(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxFilingCaseId', 'after', 'limit']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const after = input.after ?? '0';
@@ -81,7 +81,7 @@ export async function readTaxFilingCaseWorkspace(headers: Headers, value: unknow
   const limit = input.limit ?? 25;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalidInput();
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: false }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false }, async (context) => {
     const staff = context.staff.get(context.actor.userId);
     const manageSupport = handlesSupport(staff) && staff.canManageSupport;
     const grant = await currentSupportGrant(context);

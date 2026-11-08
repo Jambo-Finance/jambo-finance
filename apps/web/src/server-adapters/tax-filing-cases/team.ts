@@ -7,7 +7,7 @@ import { taxFilingCaseSupportGrant } from '../../database/tax-filing-cases';
 import { staffAccess } from '../../database/staff';
 import { accessDenied, accountId, handlesSupport, inputObject, invalidInput,
   requireManager, uuid, withTaxFilingCase } from './context';
-import type { TaxFilingCaseContext } from './context';
+import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './context';
 
 type SupportRole = 'primary' | 'additional';
 type TeamCursor = { supportRole: SupportRole; userId: string };
@@ -91,24 +91,24 @@ export async function supportTeamPage(context: TaxFilingCaseContext, limit: numb
     ? { supportRole: last.supportRole, userId: last.userId } : null };
 }
 
-export async function readTaxFilingCaseSupportTeam(headers: Headers, value: unknown) {
+export async function readTaxFilingCaseSupportTeam(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxFilingCaseId', 'cursor', 'limit']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const cursor = teamCursor(input.cursor);
   const limit = pageLimit(input.limit);
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: false }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false }, async (context) => {
     const staff = context.staff.get(context.actor.userId);
     if (!(handlesSupport(staff) && staff.canManageSupport) && !await currentSupportGrant(context)) accessDenied();
     return supportTeamPage(context, limit, cursor);
   });
 }
 
-export async function listAssignableSupportStaff(headers: Headers, value: unknown) {
+export async function listAssignableSupportStaff(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
   const input = inputObject(value, ['taxFilingCaseId', 'afterUserId', 'limit']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const after = input.afterUserId === undefined ? undefined : accountId(input.afterUserId);
   const limit = pageLimit(input.limit);
-  return withTaxFilingCase(headers, taxFilingCaseId, { write: false }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false }, async (context) => {
     requireManager(context);
     if (!await canPickSupportStaff(context)) accessDenied();
     const rows = await context.transaction.select({ userId: user.id, name: user.name, founder: founderEvidence })

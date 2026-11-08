@@ -257,4 +257,213 @@ test('server workspace port delegates real case services under a restricted nati
       await denied(() => target.port.reply(reply(filing, grant), signal()), 401);
     }
   });
+
+  // These owner-written synthetic assurance facts isolate the caller-transaction
+  // policy. Native MFA issuance is tested by Auth and the connected browser flow;
+  // this suite does not claim that inserting fixture facts proves MFA issuance.
+  const setupPolicy = { recheckResourceAccess: runtime.recheckSetupForTaxFilingCase };
+  async function setupAssurance(target, method = 'totp') {
+    const version = randomUUID();
+    await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,
+      recovery_codes_version=$3,recovery_codes_acknowledged_version=$3 WHERE id=$1`,
+    [target.userId, randomUUID(), version]);
+    await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'synthetic-unused-secret','synthetic-unused-encrypted-codes',true)`, [randomUUID(), target.userId]);
+    await owner.query(`UPDATE session SET factor_method=$2,factor_verified_at=clock_timestamp() WHERE id=$1`,
+      [target.sessionId, method]);
+    return runtime.createTaxFilingCaseWorkspacePort(target.headers, setupPolicy);
+  }
+  async function waitBlocked(operation, blockerPid) {
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      for (const pid of operation.pids) {
+        if ((await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0].blocked) return;
+      }
+      await delay(5);
+    }
+    assert.fail('PostgreSQL must report the intended independent lock wait');
+  }
+
+  await t.test('the explicit setup policy denies password-only, recovery-code, future proof and malformed enrollment states', async () => {
+    const target = await person({ staff: true });
+    const filing = await newCase();
+    const grant = await founder.port.assign(await assignment(filing, target), signal());
+    const port = runtime.createTaxFilingCaseWorkspacePort(target.headers, setupPolicy);
+    const before = await counts(filing);
+    await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    await denied(() => port.reply(reply(filing, grant), signal()), 403);
+    await setupAssurance(target);
+    assert.equal((await port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
+    await owner.query("UPDATE session SET factor_method='recovery-code' WHERE id=$1", [target.sessionId]);
+    await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    await owner.query("UPDATE session SET factor_method='passkey' WHERE id=$1", [target.sessionId]);
+    assert.equal((await port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
+    await owner.query("UPDATE session SET factor_verified_at=clock_timestamp()+interval '1 hour' WHERE id=$1", [target.sessionId]);
+    await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    await owner.query("UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp() WHERE id=$1", [target.sessionId]);
+    await owner.query('UPDATE two_factor SET verified=false WHERE user_id=$1', [target.userId]);
+    await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    await owner.query('UPDATE two_factor SET verified=true WHERE user_id=$1', [target.userId]);
+    await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'synthetic-duplicate','synthetic-duplicate',true)`, [randomUUID(), target.userId]);
+    await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    assert.deepEqual(await counts(filing), before);
+  });
+
+  await t.test('all five facade operations propagate the same snapshotted server policy', async () => {
+    const manager = await person({ founder: true });
+    const filing = await newCase();
+    const grant = await manager.port.assign(await assignment(filing, manager), signal());
+    const base = runtime.recheckSetupForTaxFilingCase;
+    let checks = 0;
+    const options = { async recheckResourceAccess(transaction, binding) { checks++; await base(transaction, binding); } };
+    await setupAssurance(manager);
+    const port = runtime.createTaxFilingCaseWorkspacePort(manager.headers, options);
+    options.recheckResourceAccess = async () => assert.fail('A later caller mutation cannot replace the captured policy');
+    await port.read({ taxFilingCaseId: filing.id }, signal());
+    await port.team({ taxFilingCaseId: filing.id, cursor: { supportRole: 'primary', userId: manager.userId } }, signal());
+    await port.staff({ taxFilingCaseId: filing.id }, signal());
+    await port.reply(reply(filing, grant), signal());
+    const input = await assignment(filing, worker, 'escalation');
+    await port.assign(input, signal());
+    assert.ok(checks >= 16, 'Each operation checks after session locking, after case waiting and before returning');
+    const before = await counts(filing);
+    await owner.query('UPDATE "user" SET recovery_codes_acknowledged_version=NULL WHERE id=$1', [manager.userId]);
+    for (const run of [
+      () => port.read({ taxFilingCaseId: filing.id }, signal()),
+      () => port.team({ taxFilingCaseId: filing.id, cursor: { supportRole: 'primary', userId: manager.userId } }, signal()),
+      () => port.staff({ taxFilingCaseId: filing.id }, signal()),
+      () => port.reply(reply(filing, grant), signal()),
+      () => port.assign(input, signal()),
+    ]) await denied(run, 403);
+    assert.deepEqual(await counts(filing), before);
+  });
+
+  await t.test('a missing or malformed current authenticator generation denies otherwise complete setup', async () => {
+    const target = await person({ staff: true });
+    const port = await setupAssurance(target);
+    const filing = await newCase();
+    const grant = await founder.port.assign(await assignment(filing, target), signal());
+    const before = await counts(filing);
+    for (const version of [null, '', '   ', 'not-a-uuid']) {
+      await owner.query('UPDATE "user" SET authenticator_version=$2 WHERE id=$1', [target.userId, version]);
+      await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+      await denied(() => port.reply(reply(filing, grant), signal()), 403);
+      assert.deepEqual(await counts(filing), before);
+    }
+    await owner.query('UPDATE "user" SET authenticator_version=$2 WHERE id=$1', [target.userId, randomUUID()]);
+    assert.equal((await port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
+    assert.equal((await port.reply(reply(filing, grant), signal())).number, '1');
+  });
+
+  await t.test('client creation and replies apply explicit assurance before writing or retry lookup', async () => {
+    const target = await person();
+    const input = { taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID() };
+    await denied(() => runtime.createTaxFilingCase(target.headers, input, setupPolicy), 403);
+    assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case WHERE created_by_user_id=$1',
+      [target.userId])).rows[0].n, 0);
+    await setupAssurance(target);
+    const created = await runtime.createTaxFilingCase(target.headers, input, setupPolicy);
+    const command = { taxFilingCaseId: created.taxFilingCase.id, membershipRevision: created.access.membershipRevision,
+      clientRequestId: randomUUID(), body: 'Synthetic assured client message' };
+    await runtime.replyAsClient(target.headers, command, setupPolicy);
+    const before = await counts(created.taxFilingCase);
+    await owner.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
+      [target.userId, randomUUID()]);
+    await denied(() => runtime.createTaxFilingCase(target.headers, input, setupPolicy), 403);
+    await denied(() => runtime.replyAsClient(target.headers, command, setupPolicy), 403);
+    assert.deepEqual(await counts(created.taxFilingCase), before);
+  });
+
+  await t.test('recovery regeneration winning the user-lock wait defeats an already-started reply with no writes', async () => {
+    const target = await person({ staff: true });
+    const port = await setupAssurance(target);
+    const filing = await newCase();
+    const grant = await founder.port.assign(await assignment(filing, target), signal());
+    const before = await counts(filing);
+    const gate = await owner.connect();
+    let released = false;
+    async function release() {
+      if (released) return; released = true;
+      try { await gate.query('COMMIT'); } finally { gate.release(); }
+    }
+    try {
+      await gate.query('BEGIN');
+      await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
+      await gate.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
+        [target.userId, randomUUID()]);
+      const sending = runtime.observe(() => port.reply(reply(filing, grant), signal()));
+      await waitBlocked(sending, gate.processID);
+      await release();
+      const result = await sending.done;
+      assert.equal(result.ok, false); assert.equal(result.error.statusCode, 403);
+      assert.equal(result.error.body.code, 'TAX_FILING_CASE_SETUP_REQUIRED');
+      assert.deepEqual(await counts(filing), before);
+      assert.equal((await owner.query('SELECT revoked_at FROM tax_filing_case_support_grant WHERE id=$1',
+        [grant.grantId])).rows[0].revoked_at, null);
+    } finally { await release(); }
+  });
+
+  await t.test('a reply winning user SHARE commits once before the queued recovery regeneration', async () => {
+    const target = await person({ staff: true });
+    const port = await setupAssurance(target);
+    const filing = await newCase();
+    const grant = await founder.port.assign(await assignment(filing, target), signal());
+    const before = await counts(filing);
+    let releaseReply;
+    const replyGate = new Promise((resolve) => { releaseReply = resolve; });
+    let userLocked;
+    const locked = new Promise((resolve) => { userLocked = resolve; });
+    let held = false;
+    const sending = runtime.observe(() => port.reply(reply(filing, grant), signal()), async (query, run) => {
+      const result = await run();
+      if (!held && /^select\b[\s\S]*\bfrom "user"[\s\S]*\bfor share\b/i.test(query.sql)) {
+        held = true; userLocked(query.processId); await replyGate;
+      }
+      return result;
+    });
+    const changer = await owner.connect();
+    let change;
+    try {
+      const replyPid = await Promise.race([locked, delay(4000).then(() => assert.fail('The reply did not acquire its user lock'))]);
+      await changer.query('BEGIN');
+      change = changer.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=NULL WHERE id=$1',
+        [target.userId, randomUUID()]);
+      const deadline = Date.now() + 4000; let blocked = false;
+      while (!blocked && Date.now() < deadline) {
+        blocked = (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [replyPid, changer.processID])).rows[0].blocked;
+        if (!blocked) await delay(5);
+      }
+      assert.equal(blocked, true, 'The native batch writer must wait for the reply user SHARE lock');
+      releaseReply();
+      const result = await sending.done;
+      assert.equal(result.ok, true, result.error?.message);
+      await change; await changer.query('COMMIT');
+      assert.deepEqual(await counts(filing), { ...before, last_message_number: '1', messages: before.messages + 1, audits: before.audits + 1 });
+      await denied(() => port.reply(reply(filing, grant), signal()), 403);
+    } finally {
+      releaseReply(); await sending.done;
+      if (change) await change;
+      try { await changer.query('ROLLBACK'); } finally { changer.release(); }
+    }
+  });
+
+  await t.test('setup assurance never substitutes for current staff grants or native session revocation', async () => {
+    for (const revoke of ['grant', 'suspension', 'sign-out', 'revoke-session', 'revoke-sessions', 'revoke-other-sessions']) {
+      const target = await person({ staff: true });
+      const port = await setupAssurance(target);
+      const filing = await newCase();
+      const grant = await founder.port.assign(await assignment(filing, target), signal());
+      assert.equal((await port.read({ taxFilingCaseId: filing.id }, signal())).viewerUserId, target.userId);
+      if (revoke === 'grant') await runtime.revokeSupport(founder.headers, { taxFilingCaseId: filing.id,
+        grantId: grant.grantId, expectedTaxFilingCaseRevision: 2, reason: 'Synthetic policy revoke', requestId: randomUUID() });
+      else if (revoke === 'suspension') await owner.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [target.userId]);
+      else assert.equal((await runtime.native(revoke, target)).status, 200);
+      const before = await counts(filing);
+      const status = ['grant', 'suspension'].includes(revoke) ? 403 : 401;
+      await denied(() => port.read({ taxFilingCaseId: filing.id }, signal()), status);
+      await denied(() => port.reply(reply(filing, grant), signal()), status);
+      assert.deepEqual(await counts(filing), before);
+    }
+  });
 });

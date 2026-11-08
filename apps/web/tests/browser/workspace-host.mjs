@@ -28,8 +28,12 @@ async function availablePort() {
   return address.port;
 }
 
-export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, port: chosenPort = 0 }) {
+export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, port: chosenPort = 0,
+  hostname = '127.0.0.1', nativeAuth = false }) {
   const port = chosenPort || await availablePort();
+  assert.ok(['127.0.0.1', 'localhost'].includes(hostname), 'Only literal loopback review names are allowed.');
+  assert.ok(!nativeAuth || bridge, 'Native browser Auth requires the private local bridge.');
+  const publicOrigin = `http://${hostname}:${port}`;
   assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535, 'The review port must be 1024–65535.');
   if (bridge) {
     const location = new URL(bridge.origin);
@@ -105,18 +109,59 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     return <html lang="en" className={outfit.variable} data-theme="light"><body>{children}</body></html>;
   }
   `);
-    await writeFile(path.join(app, 'page.tsx'), `import Fixture from ${JSON.stringify(fixtureFile)};
+    await writeFile(path.join(app, 'page.tsx'), nativeAuth ? `import Fixture from ${JSON.stringify(fixtureFile)};
+  import { getNativeOnboardingMessages } from ${JSON.stringify(path.join(appDirectory, 'src/features/authentication/onboarding-native-messages'))};
+  export default async function Page() {
+    const messages = { en: await getNativeOnboardingMessages('en'), sw: await getNativeOnboardingMessages('sw') };
+    return <Fixture {...${JSON.stringify(pageProps)}} messages={messages} origin=${JSON.stringify(publicOrigin)} />;
+  }
+  ` : `import Fixture from ${JSON.stringify(fixtureFile)};
   export default function Page() { return <Fixture {...${JSON.stringify(pageProps)}} />; }
   `);
     await writeFile(path.join(app, 'review.css'), `@import ${JSON.stringify(path.join(appDirectory, 'src/app/globals.css'))};
   @source ${JSON.stringify(path.join(appDirectory, 'src/components'))};
   @source ${JSON.stringify(path.join(appDirectory, 'src/features/tax-filing-cases'))};
+  @source ${JSON.stringify(path.join(appDirectory, 'src/features/authentication'))};
   @source ${JSON.stringify(path.join(appDirectory, 'tests/browser'))};
   html { min-height: 100%; }
   body { margin: 0; min-width: 0; }
   `);
 
-    if (bridge) {
+    if (nativeAuth) {
+      await symlink(path.join(appDirectory, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
+      await mkdir(path.join(app, 'api', '[...segments]'), { recursive: true });
+      await writeFile(path.join(app, 'api', '[...segments]', 'route.ts'), `
+  export const dynamic = 'force-dynamic';
+  async function handle(request: Request) {
+    const url = new URL(request.url);
+    const origin = ${JSON.stringify(publicOrigin)};
+    const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
+    const suppliedOrigin = request.headers.get('origin');
+    if (request.headers.get('host') !== new URL(origin).host || (suppliedOrigin !== null && suppliedOrigin !== origin)
+      || (request.method === 'POST' && suppliedOrigin !== origin)
+      || (request.headers.get('sec-fetch-site') !== null && request.headers.get('sec-fetch-site') !== 'same-origin')) {
+      return new Response(null, { status: 403, headers: privateHeaders });
+    }
+    const headers = new Headers();
+    for (const name of ['content-type', 'content-encoding', 'cookie', 'origin', 'sec-fetch-site', 'accept', 'user-agent']) {
+      const value = request.headers.get(name); if (value !== null) headers.set(name, value);
+    }
+    headers.set('x-jambo-local-capability', ${JSON.stringify(bridge.capability)});
+    const upstream = await fetch(${JSON.stringify(bridge.origin)} + url.pathname + url.search, {
+      method: request.method, headers, ...(request.method === 'POST' ? { body: request.body, duplex: 'half' } : {}),
+      redirect: 'manual', cache: 'no-store',
+    } as RequestInit & { duplex?: string });
+    const responseHeaders = new Headers(privateHeaders);
+    for (const name of ['content-type', 'vary', 'retry-after']) {
+      const value = upstream.headers.get(name); if (value !== null) responseHeaders.set(name, value);
+    }
+    for (const cookie of upstream.headers.getSetCookie()) responseHeaders.append('set-cookie', cookie);
+    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+  }
+  export const GET = handle;
+  export const POST = handle;
+  `);
+    } else if (bridge) {
       await mkdir(path.join(app, 'api', '[operation]'), { recursive: true });
       await writeFile(path.join(app, 'api', '[operation]', 'route.ts'), `
   export const dynamic = 'force-dynamic';
@@ -164,7 +209,7 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     void exitPromise.catch(() => {});
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
-    console.log(`${bridge ? 'Local database review' : 'Synthetic review only'}: http://127.0.0.1:${port}`);
+    console.log(`${bridge ? 'Local database review' : 'Synthetic review only'}: ${publicOrigin}`);
     console.log(`Launcher PID: ${process.pid}`);
     console.log(`Temporary app: ${temporaryDirectory}`);
     console.log(`Repository: ${repositoryDirectory} (no product route or configuration changed)`);
