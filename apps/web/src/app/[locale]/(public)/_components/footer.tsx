@@ -6,10 +6,12 @@ export function LandingFooter({
   labels,
   currentLocale,
   homeLabel,
+  navigation,
 }: {
   labels: LandingContinuationLabels;
   currentLocale: Locale;
   homeLabel: string;
+  navigation: { home: string; contact: string; blog: string };
 }) {
   return (
     <footer className="landing-footer">
@@ -18,15 +20,15 @@ export function LandingFooter({
         <p>{labels.Footer.description}</p>
       </div>
       <nav aria-label={labels.Accessibility.footerNavigation}>
-        <a href="#welcome-begin">{labels.Footer.howItWorks}</a>
-        {(["about", "privacy", "terms"] as const).map((destination) => (
+        <a href="#jambo-finance-hero-purpose">{navigation.home}</a>
+        {(["about", "contact", "blog", "privacy", "terms"] as const).map((destination) => (
           <button
             key={destination}
             type="button"
             aria-disabled="true"
             data-jambo-finance-pending-destination={destination}
           >
-            {labels.Footer[destination]}
+            {destination === "contact" || destination === "blog" ? navigation[destination] : labels.Footer[destination]}
           </button>
         ))}
       </nav>

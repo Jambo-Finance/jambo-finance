@@ -1,11 +1,8 @@
-import type { ReactNode } from "react";
 import { GetStartedButton } from "../get-started-button";
-import { LandingChoices } from "./choices";
 import type {
   LandingChapterLabels,
   LandingContinuationLabels,
 } from "./continuation-labels";
-import { LandingSymbol } from "./symbol";
 import { Journey } from "../journey/journey";
 import { ClientAtHomeImage } from "./client-at-home";
 
@@ -14,20 +11,25 @@ export type LandingContinuationProps = {
   primaryActionLabel: string;
 };
 
+// Match the photo's .85 / 2 grid share, responsive gaps and 73.75rem content cap.
+const clientAtHomeSizes = [
+  "(max-width: 355px) calc(100vw - 2rem)",
+  "(max-width: 650px) calc(100vw - 2.5rem)",
+  "(max-width: 1000px) calc((100vw - 2 * clamp(1.25rem, 4vw, 2.75rem) - 2.375rem) * .425)",
+  "min(29.21875rem, calc((100vw - 2 * clamp(1.25rem, 4vw, 2.75rem) - 5rem) * .425))",
+].join(", ");
+
 function ChapterCopy({
   id,
   labels,
-  children,
 }: {
   id: string;
   labels: LandingChapterLabels;
-  children?: ReactNode;
 }) {
   return (
     <div className="chapter-copy">
       <h2 id={`welcome-${id}-heading`}>{labels.heading}</h2>
       <p className="chapter-description">{labels.copy}</p>
-      {children}
       <p className="chapter-note">{labels.note}</p>
     </div>
   );
@@ -48,85 +50,68 @@ export function LandingContinuation({
   return (
     <div className="landing-continuation">
       <section
-        id="welcome-protection"
-        className="landing-chapter protection-chapter"
-        aria-labelledby="welcome-protection-heading"
-      >
-        <ChapterCopy id="protection" labels={protection}>
-          <ul className="protection-flow">
-            <li>
-              <LandingSymbol name="user-round-check" />
-              {protection.Flow.protectedAccount}
-            </li>
-            <li>
-              <LandingSymbol name="folder-lock" />
-              {protection.Flow.privateCase}
-            </li>
-            <li>
-              <LandingSymbol name="hand-heart" />
-              {protection.Flow.humanCare}
-            </li>
-          </ul>
-        </ChapterCopy>
-        <LandingChoices
-          kind="protection"
-          groupLabel={labels.Accessibility.protectionChoices}
-          choices={Object.entries(protection.Choices).map(([id, choice]) => ({
-            id,
-            ...choice,
-          }))}
-        />
-      </section>
-      <section
         id="welcome-begin"
         className="begin-chapter"
         aria-labelledby="welcome-begin-heading"
       >
-        <div className="landing-chapter chapter-introduction">
-          <ChapterCopy id="begin" labels={begin} />
+        <div className="chapter-introduction">
+          <div className="landing-section-content begin-layout">
+            <h2 id="welcome-begin-heading">{begin.heading}</h2>
+            <div className="begin-explanation">
+              <p className="chapter-description">{begin.copy}</p>
+              <p className="chapter-note">{begin.note}</p>
+              <aside
+                className="household-explanation"
+                aria-labelledby="welcome-household-heading"
+              >
+                <h3 id="welcome-household-heading">{begin.Household.question}</h3>
+                <p>{begin.Household.answer}</p>
+              </aside>
+            </div>
+          </div>
         </div>
-        <aside
-          className="household-explanation"
-          aria-labelledby="welcome-household-heading"
-        >
-          <h3 id="welcome-household-heading">{begin.Household.question}</h3>
-          <p>{begin.Household.answer}</p>
-        </aside>
         <Journey heading={begin.journeyHeading} steps={begin.Steps} />
+      </section>
+      <section
+        id="welcome-protection"
+        className="landing-chapter protection-chapter"
+        aria-labelledby="welcome-protection-heading"
+      >
+        <div className="landing-section-content">
+          <div className="protection-introduction">
+            <h2 id="welcome-protection-heading">{protection.heading}</h2>
+            <p className="chapter-description">{protection.copy}</p>
+          </div>
+          <div className="protection-details">
+            {(["encryption", "access", "account"] as const).map((id) => (
+              <div key={id} className="protection-detail">
+                <h3>{protection.Choices[id].title}</h3>
+                <p>{protection.Choices[id].detail}</p>
+              </div>
+            ))}
+          </div>
+        </div>
       </section>
       <section
         id="welcome-people"
         className="landing-chapter people-chapter"
         aria-labelledby="welcome-people-heading"
       >
-        <ChapterCopy id="people" labels={people} />
-        <LandingChoices
-          kind="people"
-          groupLabel={labels.Accessibility.peopleChoices}
-          choices={Object.entries(people.Choices).map(([id, choice]) => ({
-            id,
-            ...choice,
-          }))}
-          rows={{
-            client: people.Scene.information,
-            team: people.Scene.preparation,
-            review: people.Scene.review,
-          }}
-        />
-      </section>
-      <section
-        id="welcome-support"
-        className="support-chapter"
-        aria-labelledby="welcome-support-heading"
-      >
-        <ClientAtHomeImage
-          alt={support.photoAlt}
-          sizes="(min-width: 1000px) 52vw, 100vw"
-        />
-        <div className="support-copy">
-          <ChapterCopy id="support" labels={support} />
-          <p className="case-note">{support.Scene.questionContext}</p>
-          <p className="case-note">{support.Scene.nextRequest}</p>
+        <div className="landing-section-content">
+          <div className="people-introduction">
+            <ClientAtHomeImage
+              alt={support.photoAlt}
+              sizes={clientAtHomeSizes}
+            />
+            <ChapterCopy id="people" labels={people} />
+          </div>
+          <div className="case-context">
+            <div>
+              <h3 id="welcome-support-heading">{support.heading}</h3>
+              <p>{support.copy}</p>
+            </div>
+            <p>{support.note}</p>
+          </div>
         </div>
       </section>
       <section
@@ -134,17 +119,20 @@ export function LandingContinuation({
         className="landing-chapter review-chapter"
         aria-labelledby="welcome-review-heading"
       >
-        <ChapterCopy id="review" labels={review} />
-        <div className="review-summary">
-          <LandingSymbol name="file-search" />
-          <h3>{review.Scene.heading}</h3>
-          <ul>
-            {[
-              review.Scene.readReturn,
-              review.Scene.signatures,
-              review.Scene.filingFollowUp,
-            ].map((line) => <li key={line}>{line}</li>)}
-          </ul>
+        <div className="landing-section-content review-layout">
+          <ChapterCopy id="review" labels={review} />
+          <aside className="review-summary" aria-labelledby="prepared-return-heading">
+            <h3 id="prepared-return-heading">{review.Scene.heading}</h3>
+            <ul>
+              {[review.Scene.readReturn, review.Scene.signatures].map((line) => (
+                <li key={line}>
+                  <span aria-hidden="true">✓</span>
+                  {line}
+                </li>
+              ))}
+            </ul>
+            <p className="chapter-note">{review.Scene.filingFollowUp}</p>
+          </aside>
         </div>
       </section>
       <section
@@ -152,14 +140,16 @@ export function LandingContinuation({
         className="landing-chapter faq-chapter"
         aria-labelledby="welcome-faq-heading"
       >
-        <h2 id="welcome-faq-heading">{labels.FAQ.heading}</h2>
-        <div className="faq-grid">
-          {Object.entries(labels.FAQ.Questions).map(([id, item]) => (
-            <article key={id} className="faq-card">
-              <h3>{item.question}</h3>
-              <p>{item.answer}</p>
-            </article>
-          ))}
+        <div className="landing-section-content">
+          <h2 id="welcome-faq-heading">{labels.FAQ.heading}</h2>
+          <div className="faq-grid">
+            {Object.entries(labels.FAQ.Questions).map(([id, item]) => (
+              <article key={id} className="faq-card">
+                <h3>{item.question}</h3>
+                <p>{item.answer}</p>
+              </article>
+            ))}
+          </div>
         </div>
       </section>
       <section
@@ -167,13 +157,15 @@ export function LandingContinuation({
         className="close-chapter"
         aria-labelledby="welcome-close-heading"
       >
-        <div>
-          <h2 id="welcome-close-heading">{labels.Close.heading}</h2>
-          <p>{labels.Close.copy}</p>
-        </div>
-        <div className="close-action">
-          <GetStartedButton label={primaryActionLabel} />
-          <p>{labels.Close.registrationHelper}</p>
+        <div className="landing-section-content">
+          <div className="close-copy">
+            <h2 id="welcome-close-heading">{labels.Close.heading}</h2>
+            <p>{labels.Close.copy}</p>
+          </div>
+          <div className="close-action">
+            <GetStartedButton label={primaryActionLabel} />
+            <p>{labels.Close.registrationHelper}</p>
+          </div>
         </div>
       </section>
     </div>

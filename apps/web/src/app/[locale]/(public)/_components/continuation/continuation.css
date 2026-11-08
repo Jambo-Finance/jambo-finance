@@ -1,419 +1,330 @@
 .landing-continuation {
   overflow-x: clip;
+  font-size: 1.125rem;
+  line-height: 1.55;
 }
 .landing-continuation h2 {
-  font-size: clamp(2.125rem, 4.8vw, 3.25rem);
+  margin: 0;
+  font-size: clamp(2.125rem, 4.1vw, 3.3125rem);
   font-weight: 500;
-  line-height: 1.08;
-  letter-spacing: -0.035em;
+  line-height: 1.1;
+  letter-spacing: -.035em;
   text-wrap: balance;
 }
-.landing-chapter {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: clamp(2.5rem, 6vw, 6rem);
-  padding: 6rem var(--landing-gutter) 5.5rem;
-  align-items: center;
+.landing-continuation p { margin: 0; }
+.landing-continuation .landing-section-content {
+  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max, 73.75rem));
+  margin-inline: auto;
 }
-.chapter-copy {
+.landing-continuation .landing-chapter,
+.landing-continuation .chapter-introduction,
+.landing-continuation .close-chapter {
+  padding-block: 4.625rem;
+}
+.landing-continuation .chapter-copy {
+  display: grid;
+  gap: 1.375rem;
+  align-content: center;
   min-width: 0;
 }
-.chapter-description {
-  margin-top: 1.625rem;
-  max-width: 49ch;
+.landing-continuation .chapter-description {
+  max-width: 62ch;
   font-size: 1.125rem;
-  line-height: 1.65;
+  line-height: 1.55;
   text-wrap: pretty;
 }
-.chapter-note {
-  margin-top: 1.5rem;
-  max-width: 56ch;
+.landing-continuation .chapter-note {
+  max-width: 62ch;
   color: var(--muted-foreground);
-  font-size: 0.9375rem;
-  line-height: 1.6;
-}
-.protection-flow {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1.125rem 1.5rem;
-  margin-top: 1.75rem;
-  list-style: none;
-}
-.protection-flow li {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-size: 0.9375rem;
-}
-.protection-flow svg {
-  width: 1.375rem;
-  height: 1.375rem;
-  flex: none;
-}
-.jambo-finance-continuation-interaction {
-  min-width: 0;
-}
-.choice-summary {
-  padding: 2rem;
-  background: var(--landing-field);
-  border-radius: 0.5rem;
-  min-height: 13rem;
-}
-.choice-summary > svg {
-  width: 2.25rem;
-  height: 2.25rem;
-  margin-bottom: 1.25rem;
-  color: var(--primary);
-}
-.choice-summary h3,
-.review-summary h3 {
-  font-size: 1.5rem;
-  font-weight: 550;
-  line-height: 1.25;
-}
-.choice-summary p {
-  margin-top: 1rem;
-  font-size: 1.125rem;
-  line-height: 1.5;
-  max-width: 30ch;
-}
-.choice-summary ul {
-  display: grid;
-  gap: 0.75rem;
-  margin-top: 1.25rem;
-  list-style: none;
-}
-.choice-summary li {
-  padding-left: 1rem;
-  border-left: 0.125rem solid var(--border);
-  color: var(--muted-foreground);
-}
-.choice-summary li[data-selected='true'] {
-  color: var(--foreground);
-  border-color: var(--primary);
-}
-.jambo-finance-continuation-choices {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  margin-top: 1rem;
-}
-.jambo-finance-continuation-choice {
-  padding: 0.625rem 0.875rem;
-  font-size: 0.9375rem;
-}
-.jambo-finance-continuation-choice[aria-pressed='true'] {
-  background: var(--primary);
-  color: var(--primary-foreground);
-  border-color: var(--primary);
-}
-.jambo-finance-continuation-choice-description {
-  min-height: 5.5rem;
-  margin-top: 1rem;
-  max-width: 54ch;
   font-size: 1rem;
   line-height: 1.6;
-  color: var(--muted-foreground);
 }
-.chapter-introduction {
-  display: block;
-  padding-bottom: 3rem;
+.landing-continuation .chapter-introduction,
+.landing-continuation .protection-chapter {
   background: var(--landing-field);
 }
-.chapter-introduction .chapter-copy {
+.landing-continuation .begin-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  column-gap: clamp(2.5rem, 6vw, 6rem);
-  row-gap: 1.5rem;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 2.125rem 5rem;
   align-items: start;
 }
-.chapter-introduction h2 {
-  grid-column: 1;
-  grid-row: 1 / 3;
+.landing-continuation .begin-layout h2 { max-width: 15ch; }
+.landing-continuation .begin-explanation {
+  display: grid;
+  gap: 1.5rem;
+  min-width: 0;
 }
-.chapter-introduction .chapter-description,
-.chapter-introduction .chapter-note {
-  grid-column: 2;
-  margin-top: 0;
+.landing-continuation .household-explanation {
+  display: grid;
+  gap: .625rem;
+  padding-top: .3125rem;
 }
-.household-explanation {
-  padding: 0 var(--landing-gutter) 3rem;
-  background: var(--landing-field);
-}
-.household-explanation h3 {
-  margin: 0 0 1rem;
-  max-width: 45ch;
-  font-size: 1.125rem;
-  font-weight: 650;
-  line-height: 1.4;
-}
-.household-explanation p {
+.landing-continuation .household-explanation h3 {
   margin: 0;
-  max-width: 65ch;
+  font-size: 1.25rem;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -.01em;
+}
+.landing-continuation .household-explanation p {
   color: var(--muted-foreground);
   font-size: 1rem;
   line-height: 1.6;
 }
-.people-chapter {
-  background: var(--landing-field);
-}
-.people-chapter .choice-summary {
-  background: var(--landing-surface);
-}
-.support-chapter {
+.landing-continuation .protection-introduction {
   display: grid;
-  grid-template-columns: 1.05fr 1fr;
-  background: var(--landing-field);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 4.375rem;
+  margin-bottom: 2.5rem;
 }
-.warm-home-photograph {
+.landing-continuation .protection-details {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2.25rem;
+}
+.landing-continuation .protection-detail {
+  display: grid;
+  gap: .75rem;
+  align-content: start;
+  min-width: 0;
+}
+.landing-continuation .protection-detail h3,
+.landing-continuation .case-context h3 {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.02em;
+  text-wrap: balance;
+}
+.landing-continuation .protection-detail p,
+.landing-continuation .case-context p {
+  color: var(--muted-foreground);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+.landing-continuation .people-chapter,
+.landing-continuation .faq-chapter {
+  background: var(--landing-subtle);
+}
+.landing-continuation .people-introduction {
+  display: grid;
+  grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr);
+  gap: 5rem;
+  align-items: center;
+}
+.landing-continuation .warm-home-photograph {
   position: relative;
   display: block;
-  min-height: 36.875rem;
+  min-width: 0;
+  height: 19.0625rem;
   overflow: hidden;
+  border-radius: 50% 50% .25rem .25rem;
   background: var(--landing-surface);
 }
-.warm-home-photograph img {
+.landing-continuation .warm-home-photograph img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: 52% 50%;
 }
-.support-copy {
-  align-self: center;
-  padding: 4.0625rem var(--landing-gutter) 4.0625rem 2.75rem;
+.landing-continuation .case-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  gap: 4.0625rem;
+  margin-top: 2.375rem;
 }
-.case-note {
-  max-width: 42ch;
-  margin-top: 1.75rem;
-  padding: 1.1875rem 1.375rem;
+.landing-continuation .case-context h3 { margin-bottom: .75rem; }
+.landing-continuation .review-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr);
+  gap: 5.625rem;
+  align-items: center;
+}
+.landing-continuation .review-summary {
+  display: grid;
+  gap: 1.5rem;
+  min-width: 0;
+  padding: 2.3125rem;
   background: var(--landing-surface);
-  border-radius: 0.5rem;
-  font-size: 1rem;
-  line-height: 1.5;
+  transform: rotate(1.2deg);
 }
-.case-note + .case-note {
-  margin: 0.75rem 0 0 1.75rem;
-  max-width: calc(100% - 1.75rem);
+.landing-continuation .review-summary h3 {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 500;
+  line-height: 1.2;
+  letter-spacing: -.02em;
 }
-.review-summary {
-  padding: 2.5rem;
-  background: var(--landing-field);
-  border-radius: 0.5rem;
+.landing-continuation .review-summary ul {
+  display: grid;
+  gap: .9375rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 1.0625rem;
 }
-.review-summary > svg {
-  width: 2.5rem;
-  height: 2.5rem;
-  margin-bottom: 1.25rem;
+.landing-continuation .review-summary li {
+  display: flex;
+  align-items: baseline;
+  gap: .6875rem;
+}
+.landing-continuation .review-summary li > span {
+  flex: none;
   color: var(--primary);
 }
-.review-summary ul {
-  margin-top: 1.5rem;
-  padding-left: 1.25rem;
+.landing-continuation .review-summary .chapter-note { padding-top: .75rem; }
+.landing-continuation .faq-grid {
   display: grid;
-  gap: 1rem;
-  font-size: 1.0625rem;
-  line-height: 1.5;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.375rem;
+  margin-top: 2.3125rem;
 }
-.faq-chapter {
-  grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-  gap: 2rem;
-  padding-top: 3rem;
-  background: var(--landing-field);
-}
-.faq-grid {
+.landing-continuation .faq-card {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 1rem;
-}
-.faq-card {
-  padding: clamp(1.5rem, 2.5vw, 1.75rem);
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  gap: .9375rem;
+  align-content: start;
+  min-width: 0;
+  padding: 1.75rem;
+  border-radius: .5625rem;
   background: var(--landing-surface);
 }
-.faq-card:last-child {
-  grid-column: 1 / -1;
-}
-.faq-card h3 {
-  font-size: 1.25rem;
-  font-weight: 600;
-  line-height: 1.35;
+.landing-continuation .faq-card h3 {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: -.02em;
   text-wrap: balance;
 }
-.faq-card p {
-  max-width: 65ch;
-  margin-top: 1rem;
-  font-size: 1rem;
-  line-height: 1.65;
+.landing-continuation .faq-card p {
+  max-width: 62ch;
   color: var(--muted-foreground);
+  font-size: 1.0625rem;
+  line-height: 1.55;
 }
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .faq-card {
-    transition: transform 180ms ease;
-  }
-  .faq-card:hover {
-    transform: translateY(-2px) rotate(0.35deg);
-  }
+  .landing-continuation .faq-card { transition: transform 180ms ease; }
+  .landing-continuation .faq-card:hover { transform: translateY(-3px); }
 }
-.close-chapter {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 3.875rem;
-  padding: 5.3125rem var(--landing-gutter);
+.landing-continuation .close-chapter {
   background: var(--landing-close);
-  color: #fff8f1;
+  text-align: center;
 }
-.close-chapter h2 {
-  max-width: 21ch;
+.landing-continuation .close-chapter > .landing-section-content {
+  display: grid;
+  justify-items: center;
+  gap: 1.4375rem;
 }
-.close-chapter > div > p {
-  max-width: 40ch;
-  margin-top: 1.5rem;
-  font-size: 1.1875rem;
-  line-height: 1.5;
+.landing-continuation .close-copy {
+  display: grid;
+  justify-items: center;
+  gap: 1.4375rem;
+  max-width: 45rem;
 }
-.close-action {
-  width: 23rem;
+.landing-continuation .close-action {
+  display: grid;
+  justify-items: center;
+  gap: .8125rem;
   max-width: 100%;
 }
-.close-action .jambo-finance-get-started-button {
-  background: #f4e8fc;
-  color: #361448;
+.landing-continuation .close-action .jambo-finance-get-started-control {
+  width: fit-content;
+  min-width: 13.75rem;
+  max-width: 100%;
+}
+.landing-continuation .close-action .jambo-finance-get-started-button {
+  background: var(--primary);
+  color: var(--primary-foreground);
   border-color: transparent;
 }
-.close-action > p {
-  margin-top: 0.6875rem !important;
-  font-size: 0.875rem !important;
-}
-.close-chapter :focus-visible {
-  outline-color: #fff8f1;
+.landing-continuation .close-action > p {
+  color: var(--muted-foreground);
+  font-size: .9375rem;
 }
 .landing-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  align-items: center;
-  gap: 2rem;
-  padding: 2.125rem var(--landing-gutter) 2.375rem;
+  align-items: start;
+  gap: 2.1875rem;
+  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max, 73.75rem));
+  margin-inline: auto;
+  padding-block: 2.25rem;
 }
-.landing-footer .brand span {
-  font-size: 1.125rem;
-}
-.landing-footer .brand img {
-  width: 1.875rem;
-  height: 2.125rem;
-}
+.landing-footer .brand span { font-size: 1.3125rem; }
+.landing-footer .brand img { width: 2.1875rem; height: 2.1875rem; }
 .landing-footer p {
-  margin-top: 0.8125rem;
-  font-size: 0.875rem;
+  margin-top: .75rem;
   color: var(--muted-foreground);
+  font-size: .9375rem;
 }
 .landing-footer nav {
   display: flex;
   flex-wrap: wrap;
-  gap: 1.5rem;
-  font-size: 0.875rem;
+  gap: 1.125rem 1.5625rem;
+  max-width: 26.875rem;
+  padding-top: .5rem;
+  font-size: .9375rem;
 }
-.landing-footer nav a {
-  text-decoration: underline;
-  text-underline-offset: 0.3125rem;
+.landing-footer nav a { text-underline-offset: .3125rem; }
+.landing-footer nav a:hover { text-decoration: underline; }
+.landing-footer nav button { color: var(--muted-foreground); }
+@media (max-width: 1000px) {
+  .landing-continuation .people-introduction { gap: 2.375rem; }
 }
-.landing-footer nav button {
-  color: var(--muted-foreground);
-}
-@media (max-width: 850px) {
-  .landing-chapter {
-    gap: 2rem;
+@media (max-width: 780px) {
+  .landing-continuation .begin-layout { gap: 1.75rem 2.1875rem; }
+  .landing-continuation .protection-introduction { gap: 2.1875rem; }
+  .landing-continuation .protection-details { gap: 1.625rem; }
+  .landing-continuation .review-layout {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2.1875rem;
   }
-  .chapter-introduction .chapter-copy {
-    column-gap: 2rem;
-  }
-  .support-chapter {
-    display: block;
-  }
-  .warm-home-photograph {
-    min-height: 0;
-    aspect-ratio: 3/2;
-  }
-  .support-copy {
-    padding: 2.875rem var(--landing-gutter);
-  }
-  .close-chapter {
-    grid-template-columns: minmax(0, 1fr) 16.25rem;
-    gap: 2rem;
-  }
-  .close-action {
-    width: 100%;
-  }
-  .close-action .jambo-finance-get-started-button {
-    font-size: 1.125rem;
-  }
+  .landing-continuation .review-summary { padding: 1.6875rem; }
 }
 @media (max-width: 650px) {
-  .landing-chapter {
-    grid-template-columns: minmax(0, 1fr);
-    padding-block: 4.0625rem;
-  }
-  .landing-continuation h2 {
-    font-size: 2.1875rem;
-    line-height: 1.12;
-    letter-spacing: -0.03em;
-  }
-  .chapter-description {
-    font-size: 1.0625rem;
-    line-height: 1.6;
-  }
-  .choice-summary,
-  .review-summary {
-    padding: 1.5rem;
-  }
-  .jambo-finance-continuation-choice-description {
-    min-height: 0;
-  }
-  .chapter-introduction {
-    padding-bottom: 2rem;
-  }
-  .chapter-introduction .chapter-copy {
-    display: block;
-  }
-  .chapter-introduction .chapter-description {
-    margin-top: 1.625rem;
-  }
-  .chapter-introduction .chapter-note {
-    margin-top: 1.5rem;
-  }
-  .support-copy {
-    padding: 2.625rem var(--landing-gutter) 3.625rem;
-  }
-  .warm-home-photograph {
-    aspect-ratio: 4/3;
-  }
-  .case-note {
-    padding: 1.1875rem 1.25rem;
-  }
-  .faq-chapter {
-    padding-top: 0;
-  }
-  .faq-grid {
+  .landing-continuation { font-size: 1.0625rem; }
+  .landing-continuation .landing-chapter,
+  .landing-continuation .chapter-introduction,
+  .landing-continuation .close-chapter { padding-block: 3rem; }
+  .landing-continuation h2 { font-size: 2.125rem; }
+  .landing-continuation .begin-layout,
+  .landing-continuation .protection-introduction,
+  .landing-continuation .protection-details,
+  .landing-continuation .people-introduction,
+  .landing-continuation .case-context,
+  .landing-continuation .review-layout,
+  .landing-continuation .faq-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-  .close-chapter {
-    display: block;
-    padding: 3.875rem var(--landing-gutter);
+  .landing-continuation .begin-layout { gap: 1.625rem; }
+  .landing-continuation .begin-layout h2 { max-width: 16ch; }
+  .landing-continuation .chapter-description { font-size: 1.0625rem; }
+  .landing-continuation .household-explanation { padding-top: .625rem; }
+  .landing-continuation .protection-introduction {
+    gap: 1.6875rem;
+    margin-bottom: 1.875rem;
   }
-  .close-action {
-    margin-top: 1.8125rem;
+  .landing-continuation .protection-details,
+  .landing-continuation .people-introduction { gap: 1.6875rem; }
+  .landing-continuation .warm-home-photograph { height: 16.25rem; }
+  .landing-continuation .case-context {
+    gap: 1.5625rem;
+    margin-top: 1.875rem;
   }
-  .landing-footer {
-    display: block;
+  .landing-continuation .review-layout { gap: 2.1875rem; }
+  .landing-continuation .review-summary {
+    padding: 1.75rem;
+    margin-right: .5625rem;
   }
-  .landing-footer p {
-    max-width: 31ch;
-  }
-  .landing-footer nav {
-    margin-top: 1.625rem;
-    gap: 1.375rem;
-  }
+  .landing-continuation .faq-grid { gap: 1.5625rem; margin-top: 1.6875rem; }
+  .landing-continuation .faq-card { padding: 1.5rem; }
+  .landing-continuation .close-copy h2 { font-size: 2.375rem; }
+  .landing-footer { gap: 1.5625rem; }
+  .landing-footer p { max-width: 31ch; }
+  .landing-footer nav { gap: 1.0625rem 1.5rem; }
 }

@@ -1,53 +1,42 @@
 {
   "Metadata": {
     "title": "Jambo Finance",
-    "description": "Maandalizi ya kodi, yakiongozwa na ushauri wa kibinafsi."
+    "description": "Maandalizi ya kodi kwa mwongozo binafsi.",
+    "socialImageAlt": "Jambo Finance. Msaada binafsi wa kodi, ukiwa na msaidizi anayekuongoza. Utepe wa zambarau umezunguka folda ya nyaraka kwenye mandhari ya rangi ya pembe za ndovu."
   },
   "Landing": {
     "Hero": {
       "getStarted": "Tufanye kazi pamoja",
       "registrationHelper": "Fungua akaunti yako ili kuanza",
       "howItWorks": "Jinsi inavyofanya kazi",
-      "heading": "Msaada wa Tax wa kibinafsi.",
-      "guide": "Msaidizi katika msaada wako"
+      "heading": "Msaada binafsi wa Tax.",
+      "guide": "Msaidizi binafsi anayekuongoza."
     },
     "Continuation": {
       "Protection": {
         "heading": "Ulinzi ni ahadi.",
         "copy": "Taarifa binafsi zinastahili kushughulikiwa kwa uangalifu. Usimbaji fiche huzilinda wakati wa kutumwa na kuhifadhiwa. Upatikanaji wa nyaraka hufuata majukumu katika jalada, ruhusa na kazi inayofanywa.",
-        "note": "Sehemu inayoeleweka ya kushiriki, kuelewa hatua inayofuata na kuwa na sauti katika mchakato.",
         "Choices": {
           "encryption": {
-            "label": "Usimbaji fiche",
             "title": "Taarifa zako",
-            "visualCopy": "Zinalindwa zinapotumwa. Zinalindwa zinapohifadhiwa.",
             "detail": "Usimbaji fiche hulinda taarifa kati ya kivinjari chako na huduma, na katika hifadhi ya faragha."
           },
           "access": {
-            "label": "Ufikiaji",
-            "title": "Ufikiaji wenye sababu",
-            "visualCopy": "Majukumu katika jalada. Ruhusa za sasa. Kazi inayofanywa.",
+            "title": "Ufikiaji kulingana na kazi",
             "detail": "Ufikiaji wa nyaraka hufuata majukumu katika jalada, ruhusa na mahitaji yaliyoidhinishwa ya maandalizi au mapitio."
           },
           "account": {
-            "label": "Akaunti",
             "title": "Akaunti iliyolindwa",
-            "visualCopy": "Thibitisha kuingia kwako. Ongeza hatua ya uthibitishaji.",
             "detail": "Uthibitishaji wa akaunti na uthibitishaji wa vipengele vingi husaidia kulinda ufikiaji wa taarifa za mlipakodi."
           }
-        },
-        "Flow": {
-          "protectedAccount": "Akaunti iliyolindwa",
-          "privateCase": "Jalada moja la faragha",
-          "humanCare": "Uangalifu wa watu"
         }
       },
       "Begin": {
         "heading": "Mwanzo ulio wazi. Hatua inayofuata yenye manufaa.",
         "copy": "Fungua na uthibitishe akaunti yako, kisha tueleze kuhusu hali yako ya uwasilishaji wa kodi na kaya yako. Orodha yako inaeleza nyaraka zinazohitajika kwa jalada lako.",
-        "note": "Hatua ya ziada ya uthibitishaji husaidia kulinda ufikiaji wa taarifa za mlipakodi. Nyaraka zinazopakiwa hukaguliwa kabla hazijapatikana kwa mapitio.",
-      "journeyHeading": "Hatua za kuanza",
-      "Household": {
+        "note": "Hatua ya ziada ya uthibitishaji husaidia kulinda ufikiaji wa taarifa za mlipakodi. Nyaraka zinazopakiwa hukaguliwa kabla ya kupatikana kwa mapitio.",
+        "journeyHeading": "Hatua za kuanza",
+        "Household": {
           "question": "Kwa nini tunauliza kuhusu kaya yako?",
           "answer": "Majibu yako husaidia kuamua maswali yanayofuata na nyaraka zinazohitajika. Chaguo lako la kundi katika taarifa ya kodi (filing status) hupitiwa; kulichagua pekee hakuthibitishi kuwa unastahili."
         },
@@ -58,7 +47,7 @@
           },
           "verify": {
             "heading": "Thibitisha",
-            "copy": "Thibitisha akaunti yako na uweke ulinzi wa ziada wa kuingia kabla ya kufungua taarifa za mlipakodi zinazolindwa."
+            "copy": "Thibitisha akaunti yako na uweke ulinzi wa kuingia unaohitajika kabla ya kufungua taarifa za mlipakodi zinazolindwa."
           },
           "situation": {
             "heading": "Eleza hali yako",
@@ -71,46 +60,20 @@
         }
       },
       "People": {
-        "heading": "Uangalifu unatoka kwa watu.",
-        "copy": "Mwandalizi hushughulikia jalada lako, na mpitiaji hukagua ritani ya kodi iliyoandaliwa. Maombi ya taarifa zaidi hubaki pamoja na nyaraka na hatua zinazofuata zinazohusiana nayo.",
-        "note": "Unatoa taarifa na kujibu maswali. Timu huandaa, hukagua na kueleza kinachohitaji kushughulikiwa.",
-        "Choices": {
-          "client": {
-            "label": "Wajibu wako",
-            "title": "Jalada moja. Uangalifu wa pamoja.",
-            "detail": "Toa taarifa zilizoombwa na ujibu maswali, ukiwa na sehemu inayoeleweka ya kusahihisha kinachohitaji kushughulikiwa."
-          },
-          "team": {
-            "label": "Wajibu wa timu",
-            "title": "Maandalizi yanayofanywa na watu",
-            "detail": "Timu huandaa ritani ya kodi, hukagua kazi na kueleza maombi ya taarifa zaidi."
-          },
-          "review": {
-            "label": "Mapitio yako",
-            "title": "Mapitio yako",
-            "detail": "Soma ritani yote ya kodi iliyoandaliwa na ukamilishe idhini na saini zinazohitajika kabla ya uwasilishaji."
-          }
-        },
-        "Scene": {
-          "information": "Taarifa zako",
-          "preparation": "Maandalizi yanayofanywa na watu",
-          "review": "Mapitio yako"
-        }
+        "heading": "Unahudumiwa na watu.",
+        "copy": "Mwandaaji hushughulikia jalada lako, na mhakiki hukagua ritani ya kodi iliyoandaliwa. Maombi ya taarifa zaidi hubaki pamoja na nyaraka na hatua zinazofuata zinazohusiana nayo.",
+        "note": "Unatoa taarifa na kujibu maswali. Timu huandaa, hukagua na kueleza kinachohitaji kushughulikiwa."
       },
       "Support": {
         "heading": "Muktadha unabaki. Mashaka yanapungua.",
         "copy": "Ona kinachohitaji kushughulikiwa, badilisha hati isiyo wazi na utume swali katika jalada hilo hilo. Rudi kwenye mazungumzo jibu la timu linapopatikana.",
-        "note": "Unaweza kusasisha majibu ya rasimu yanayoruhusiwa. Marekebisho ya baadaye hupitiwa pamoja na jalada, ili kujua nani amefanya mabadiliko muhimu.",
-        "Scene": {
-          "questionContext": "Swali lako hubaki pamoja na hati yake na jalada.",
-          "nextRequest": "Ombi linalofuata hubaki sehemu ile ile."
-        },
+        "note": "Unaweza kuhariri majibu ya rasimu yanayoruhusiwa kubadilishwa. Marekebisho ya baadaye hupitiwa katika jalada lako, na mabadiliko muhimu hurekodiwa pamoja na aliyefanya mabadiliko.",
         "photoAlt": "Mikono ikitumia kompyuta mpakato na daftari nyumbani."
       },
       "Review": {
-        "heading": "Elewa matokeo. Endelea kuwa na sauti.",
-        "copy": "Pitia ritani yako yote ya kodi iliyoandaliwa na kiasi kilichopitiwa cha fedha za kurejeshewa au kodi inayodaiwa. Kamilisha idhini na saini zinazohitajika kabla ya ukaguzi wa mwisho wa timu wa uwasilishaji.",
-        "note": "Kiasi cha fedha kilichoandaliwa hutokana na programu za kitaalamu za kodi. Hatua za uwasilishaji ni tofauti na kulipwa fedha za kurejeshewa; ufuatiliaji rasmi hubaki katika jalada lako.",
+        "heading": "Elewa matokeo. Toa maoni yako.",
+        "copy": "Pitia ritani yako yote ya kodi iliyoandaliwa, pamoja na kiasi kilichohakikiwa cha fedha za kurejeshewa au kodi inayodaiwa. Kamilisha idhini na saini zinazohitajika kabla timu haijafanya ukaguzi wa mwisho wa uwasilishaji.",
+        "note": "Hesabu za ritani iliyoandaliwa hutokana na programu za kitaalamu za kodi. Hatua za uwasilishaji ni tofauti na malipo ya fedha za kurejeshewa; ufuatiliaji rasmi hubaki katika jalada lako.",
         "Scene": {
           "heading": "Ritani yako ya kodi iliyoandaliwa",
           "readReturn": "Soma ritani yote ya kodi.",
@@ -127,11 +90,11 @@
           },
           "access": {
             "question": "Nani anaweza kuona nyaraka zangu?",
-            "answer": "Ufikiaji hufuata majukumu na ruhusa zilizoidhinishwa katika jalada, ikiwemo kazi iliyoidhinishwa ya maandalizi na mapitio na watoa huduma walioidhinishwa wanaohusika."
+            "answer": "Nyaraka zako zinaweza kuonekana tu na watu wenye ruhusa ya kuziona katika jalada lako, wakiwemo waandaaji, wahakiki na watoa huduma walioidhinishwa wanaohusika."
           },
           "checklist": {
             "question": "Nitahitaji nyaraka zipi?",
-            "answer": "Orodha yako inafuata majibu yako kuhusu uwasilishaji wa kodi na kaya yako, pamoja na mahitaji yaliyopitiwa kwa jalada lako."
+            "answer": "Orodha yako ya nyaraka hutegemea majibu yako kuhusu uwasilishaji wa kodi na kaya yako, pamoja na mahitaji yaliyopitiwa kwa jalada lako."
           },
           "replacement": {
             "question": "Je, ninaweza kubadilisha hati isiyo wazi?",
@@ -145,22 +108,26 @@
       },
       "Close": {
         "heading": "Sehemu thabiti ya kuanzia.",
-        "copy": "Nyaraka zako, maswali na hatua zinazofuata—pamoja na uangalifu wa watu unapoendelea.",
+        "copy": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na watu wa kukusaidia unapoendelea.",
         "registrationHelper": "Fungua akaunti yako ili kuanza."
       },
       "Footer": {
         "description": "Maandalizi ya kodi za Marekani, kwa mwongozo wa watu",
-        "howItWorks": "Jinsi inavyofanya kazi",
         "about": "Kuhusu sisi",
         "privacy": "Faragha",
         "terms": "Masharti"
       },
       "Accessibility": {
         "skipToContent": "Ruka hadi maudhui makuu",
-        "protectionChoices": "Chaguo za ulinzi wa taarifa",
-        "peopleChoices": "Majukumu katika jalada",
         "footerNavigation": "Urambazaji wa kijachini"
       }
+    },
+    "Navigation": {
+      "contact": "Wasiliana nasi",
+      "blog": "Makala",
+      "openMenu": "Fungua menyu",
+      "closeMenu": "Funga menyu",
+      "home": "Mwanzo"
     }
   },
   "LocaleNavigation": {

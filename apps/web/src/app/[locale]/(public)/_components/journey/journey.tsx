@@ -1,4 +1,5 @@
 import { getImageProps } from "next/image";
+import type { CSSProperties } from "react";
 import { JourneyArtwork } from "./artwork";
 import { JourneyMotion } from "./motion";
 import { journeyArtwork, type JourneyScene } from "./artwork-data";
@@ -31,21 +32,19 @@ function artworkSources(scene: JourneyScene, quality: number) {
   return { avif, webp };
 }
 
-// Match the gutters, split proportions and 40rem cap in journey.css.
-const phoneSizes = "(max-width: 355px) calc(100vw - 2rem), (max-width: 650px) calc(100vw - 2.75rem)";
-const splitSizes = (share: number) => [
-  phoneSizes,
-  `(max-width: 820px) calc((100vw - 5.625rem) * ${share})`,
-  `(max-width: 850px) calc((100vw - 6.125rem) * ${share})`,
-  `min(40rem, calc((100vw - clamp(2.75rem, 9vw, 7rem) - 2.125rem) * ${share}))`,
-].join(", ");
-
-const artworkSizes: Record<JourneyScene, string> = {
-  register: splitSizes(.57),
-  verify: splitSizes(.54),
-  situation: splitSizes(.57),
-  documents: splitSizes(.57),
-};
+function artworkSizes(scene: JourneyScene) {
+  const [width, height] = journeyArtwork[scene].size;
+  const ratio = width / height;
+  const gutter = "clamp(1.25rem, 4vw, 2.75rem)";
+  const desktopArtworkShare = .88 / (1 + .88);
+  // Match the container, panel padding, gaps and artwork height caps in journey.css.
+  return [
+    `(max-width: 355px) min(${13.75 * ratio}rem, calc(100vw - 2rem - 3.25rem))`,
+    `(max-width: 650px) min(${13.75 * ratio}rem, calc(100vw - 2.5rem - 3.25rem))`,
+    `(max-width: 1000px) min(${12.5 * ratio}rem, calc((100vw - 2 * ${gutter} - 1.125rem) * .5 - 3.375rem))`,
+    `min(${13.4375 * ratio}rem, calc((min(73.75rem, calc(100vw - 2 * ${gutter})) * .5 - 4.75rem) * ${desktopArtworkShare}))`,
+  ].join(", ");
+}
 
 export function Journey({ heading, steps }: { heading: string; steps: JourneySteps }) {
   return (
@@ -54,12 +53,17 @@ export function Journey({ heading, steps }: { heading: string; steps: JourneySte
       <JourneyMotion>
         <ol className="journey-track" role="list">
           {scenes.map(({ scene, quality }) => (
-            <li key={scene} className="journey-panel" data-journey-panel={scene}>
+            <li
+              key={scene}
+              className="journey-panel"
+              data-journey-panel={scene}
+              style={{ "--journey-artwork-ratio": journeyArtwork[scene].size[0] / journeyArtwork[scene].size[1] } as CSSProperties}
+            >
               <div className="journey-explanation">
                 <h4>{steps[scene].heading}</h4>
                 <p>{steps[scene].copy}</p>
               </div>
-              <JourneyArtwork scene={scene} sizes={artworkSizes[scene]} sources={artworkSources(scene, quality)} />
+              <JourneyArtwork scene={scene} sizes={artworkSizes(scene)} sources={artworkSources(scene, quality)} />
             </li>
           ))}
         </ol>

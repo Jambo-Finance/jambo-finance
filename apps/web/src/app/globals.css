@@ -11,14 +11,16 @@
 
 /* Adopted canvas foundation tokens and selected landing-page surfaces. */
 :root {
-  --landing-gutter: clamp(1.375rem, 4.5vw, 3.5rem);
-  --landing-field: #eae2f0;
-  --landing-surface: #fffafd;
-  --landing-close: #321144;
-  --journey-register-ground: #f2edf7;
-  --journey-verify-ground: #e8dfef;
-  --journey-situation-ground: #eee6f5;
-  --journey-documents-ground: #e1d5ec;
+  --landing-gutter: clamp(1.25rem, 4vw, 2.75rem);
+  --landing-content-max: 73.75rem;
+  --landing-field: #eee6f4;
+  --landing-subtle: #f2edf8;
+  --landing-surface: #ffffff;
+  --landing-close: #e7dced;
+  --journey-register-ground: #f2edf8;
+  --journey-verify-ground: #eee6f4;
+  --journey-situation-ground: #e7dced;
+  --journey-documents-ground: #eee6f4;
   --hero-fallback: #5e534f;
   color-scheme: light;
   --background: #f8f5fc;
@@ -44,13 +46,14 @@
 }
 
 :root[data-theme="dark"] {
-  --landing-field: #241b2f;
-  --landing-surface: #30243b;
-  --landing-close: #1d1029;
-  --journey-register-ground: #19131f;
-  --journey-verify-ground: #261d30;
-  --journey-situation-ground: #21172b;
-  --journey-documents-ground: #30213c;
+  --landing-field: #211929;
+  --landing-subtle: #18131e;
+  --landing-surface: #211b28;
+  --landing-close: #2c2036;
+  --journey-register-ground: #18131e;
+  --journey-verify-ground: #211929;
+  --journey-situation-ground: #2c2036;
+  --journey-documents-ground: #211929;
   --hero-fallback: #0d0910;
   color-scheme: dark;
   --background: #100d15;
@@ -72,8 +75,7 @@
   --destructive: #fda29b;
 }
 
-@media (max-width: 850px) { :root { --landing-gutter: 2rem; } }
-@media (max-width: 650px) { :root { --landing-gutter: 1.375rem; } }
+@media (max-width: 650px) { :root { --landing-gutter: 1.25rem; } }
 @media (max-width: 355px) { :root { --landing-gutter: 1rem; } }
 
 @theme inline {
@@ -138,7 +140,7 @@
 @media (prefers-reduced-transparency: reduce) {
   :is([data-jambo-finance-button-appearance="glass"], [data-jambo-finance-glass-surface]) {
     background: var(--background);
-    backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }

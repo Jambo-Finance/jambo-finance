@@ -8,18 +8,24 @@ export type HeroLabels = {
   guide: string;
   getStarted: string;
   registrationHelper: string;
+  scope: string;
 };
 
 export function LandingHero({ labels, header }: { labels: HeroLabels; header: ReactNode }) {
   return (
     <section aria-labelledby="jambo-finance-hero-purpose" data-jambo-finance-landing-hero="bronze-painted-greeting" className="landing-hero">
       <div className="hero-landscape" aria-hidden="true"><SavannaLandscape /></div>
-      {header}
-      <div className="hero-copy">
-        <h1 id="jambo-finance-hero-purpose" tabIndex={-1}>{labels.heading}</h1>
-        <p className="hero-guide">{labels.guide}</p>
-        <GetStartedButton label={labels.getStarted} />
-        <p className="hero-registration">{labels.registrationHelper}</p>
+      <div className="hero-content">
+        {header}
+        <div className="hero-copy">
+          <p className="hero-scope">{labels.scope}</p>
+          <h1 id="jambo-finance-hero-purpose" tabIndex={-1}>{labels.heading}</h1>
+          <p className="hero-guide">{labels.guide}</p>
+          <div className="hero-action">
+            <GetStartedButton label={labels.getStarted} />
+            <p className="hero-registration">{labels.registrationHelper}</p>
+          </div>
+        </div>
       </div>
       <div className="hero-art" aria-hidden="true"><BronzeGreeting /></div>
     </section>

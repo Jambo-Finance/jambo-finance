@@ -26,7 +26,7 @@ export async function generateMetadata({
     width: 1200,
     height: 630,
     type: "image/png",
-    alt: "Jambo Finance. Personal tax help. A personal guide by your side. A violet ribbon surrounds a personal document folder on warm ivory.",
+    alt: t("socialImageAlt"),
   };
 
   return {
@@ -85,17 +85,28 @@ export default async function PublicLandingPage({
             howItWorks: getHeroTranslation("howItWorks"),
             toNight: getThemeTranslation("toNight"),
             toDay: getThemeTranslation("toDay"),
+            about: continuationLabels.Footer.about,
+            contact: getLandingTranslation("Navigation.contact"),
+            blog: getLandingTranslation("Navigation.blog"),
+            openMenu: getLandingTranslation("Navigation.openMenu"),
+            closeMenu: getLandingTranslation("Navigation.closeMenu"),
           }} />}
           labels={{
             heading: getHeroTranslation("heading"),
             guide: getHeroTranslation("guide"),
             getStarted: getHeroTranslation("getStarted"),
             registrationHelper: getHeroTranslation("registrationHelper"),
+            scope: continuationLabels.Footer.description,
           }}
         />
         <LandingContinuation labels={continuationLabels} primaryActionLabel={getHeroTranslation("getStarted")} />
       </main>
-      <LandingFooter labels={continuationLabels} currentLocale={locale} homeLabel={getNavigationTranslation("home")} />
+      <LandingFooter
+        labels={continuationLabels}
+        currentLocale={locale}
+        homeLabel={getNavigationTranslation("home")}
+        navigation={{ home: getLandingTranslation("Navigation.home"), contact: getLandingTranslation("Navigation.contact"), blog: getLandingTranslation("Navigation.blog") }}
+      />
     </div>
   );
 }
