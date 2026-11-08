@@ -15,20 +15,24 @@ import { prepareLocalTaxFilingCases, beginSyntheticBrowserRun, getSyntheticBrows
   completeSyntheticBrowserRun, provisionSyntheticFounders, approveSyntheticStaff,
   cleanupSyntheticBrowserRun, validateSyntheticBrowserNativeRequests } from '../../scripts/prepare-local-tax-filing-cases.mjs';
 import { createLocalAuthRuntime } from './local-auth-runtime.mjs';
+import { createCapturedVerificationRelay } from './captured-verification.mjs';
+import { createClientConversationRequestHandler } from './client-conversation-request.mjs';
 import { readLocalBody } from './local-http.mjs';
 import { startWorkspaceHost } from './workspace-host.mjs';
 import { createDisposableCaseDatabase, getDisposableCaseDatabase, closeDisposableCaseDatabase,
   assertDisposableCaseDatabaseClosed } from './disposable-case-database.mjs';
 import { createDisposableBrowserFlow } from './disposable-browser-flow.mjs';
+import { createNeonBrowserFlow, parseNeonBrowserArguments } from './neon-browser-flow.mjs';
 
 const { Headers, Request, Response } = globalThis;
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const root = path.resolve(app, '../..');
 const args = process.argv.slice(2);
-assert.ok(args.length <= 1 && (!args.length || ['--preview', '--apply', '--disposable'].includes(args[0])),
-  'Use --preview (default), --apply or --disposable.');
+const neonOptions = args[0] === '--neon-development' ? parseNeonBrowserArguments(args) : null;
+assert.ok(neonOptions || args.length <= 1 && (!args.length || ['--preview', '--apply', '--disposable'].includes(args[0])),
+  'Use --preview (default), --apply, --disposable or explicit --neon-development with reviewed private inputs.');
 const disposableMode = args[0] === '--disposable';
-if (!disposableMode) {
+if (!disposableMode && !neonOptions) {
   const inspected = await prepareLocalTaxFilingCases({ mode: args[0] === '--apply' ? 'apply' : 'preview' });
   console.log(JSON.stringify({ status: inspected.status, target: inspected.target, schema: inspected.schemaSha256 }));
   if (args[0] !== '--apply') process.exit(0);
@@ -50,9 +54,9 @@ const registered = new Map();
 const lostReceipts = new Set();
 const lostLockReceipts = new Set();
 const caseRequestId = randomUUID();
-let run, local, bridge, failure, currentPlanKey = 'founder-1', prepared = false, preparing;
+let run, local, bridge, failure, verification, currentPlanKey = 'founder-1', prepared = false, preparing;
 let testInputsPath;
-let disposableDatabase, disposableFlow;
+let disposableDatabase, disposableFlow, neonFlow;
 const activeRequests = new Set();
 let stopping = false;
 const testInputs = { password: `Synthetic-${randomBytes(24).toString('base64url')}-9!`, totpUris: {} };
@@ -65,11 +69,15 @@ async function manifest() {
     runtimeSources: local?.sourceHashes }, null, 2) + '\n', { mode: 0o600 });
 }
 const safeState = (key) => ({ registered: registered.size, total: 4, prepared,
-  taxFilingCaseId: caseIds[0] ?? null, showWorkspace: prepared && key !== 'client', canPrepare: key === 'founder-1' && registered.size === 4 && caseIds.length === 1 });
+  taxFilingCaseId: caseIds[0] ?? null, client: key === 'client', showWorkspace: prepared || key === 'client', canPrepare: key === 'founder-1' && registered.size === 4 && caseIds.length === 1 });
 
 try {
   const onProgress = async (value) => { progress = value; await manifest(); };
-  if (disposableMode) {
+  if (neonOptions) {
+    neonFlow = await createNeonBrowserFlow({ origin, onProgress, caseRequestId, ...neonOptions });
+    disposableFlow = neonFlow;
+    console.log(JSON.stringify({ status: 'restricted-neon-browser-ready', target: 'development', liveEmailsSent: false }));
+  } else if (disposableMode) {
     disposableDatabase = await createDisposableCaseDatabase();
     disposableFlow = await createDisposableBrowserFlow(disposableDatabase, { origin, onProgress });
     console.log(JSON.stringify({ status: 'owned-disposable-ready', ...getDisposableCaseDatabase(disposableDatabase).metadata }));
@@ -77,19 +85,22 @@ try {
   const plan = disposableFlow ? disposableFlow.plan : getSyntheticBrowserPlan(run);
   const record = (key, path) => disposableFlow ? disposableFlow.record(key, path) : recordSyntheticBrowserRequest({ run, key, path });
   const observe = () => disposableFlow ? Promise.resolve() : observeSyntheticBrowserVerification({ run });
-  local = await createLocalAuthRuntime({ origin, disposableDatabase, acceptRecipient: (email) => plan.some((person) => person.email === email),
+  local = neonFlow?.local ?? await createLocalAuthRuntime({ origin, disposableDatabase, acceptRecipient: (email) => plan.some((person) => person.email === email),
     additionalExports: `
       export { handleOnboardingRequest } from './authentication/onboarding-http';
       export { readOnboardingStatus } from './authentication/onboarding';
+      export { readTaxFilingCaseWorkspace, replyAsClient } from './tax-filing-cases/conversations';
       export { recheckSetupForTaxFilingCase } from './tax-filing-cases/casepolicy';
       export { recheckSessionAccess } from './authentication/resource-session';
       export { createStaffSessionRequestHandler } from './staff-session/http';
       export { assertCurrentSupportStaff } from './staff-session/access';
     ` });
   const { runtime, auth } = local;
+  verification = neonFlow ? createCapturedVerificationRelay({ origin, plan, local, record }) : null;
   await manifest();
   const policy = { recheckResourceAccess: runtime.recheckSetupForTaxFilingCase };
   const staffSession = runtime.createStaffSessionRequestHandler({ origin, assertStaff: runtime.assertCurrentSupportStaff });
+  const clientWorkspace = createClientConversationRequestHandler({ origin, runtime, policy });
   testInputsPath = path.join(local.directory, 'browser-inputs.json');
   await writeFile(testInputsPath, JSON.stringify(testInputs), { mode: 0o600 });
   const workspace = runtime.createTaxFilingWorkspaceRequestHandler({ origin, ...policy,
@@ -127,6 +138,10 @@ try {
     const response = await local.native(() => auth.handler(new Request(request, { headers })));
     await local.settle();
     await observe();
+    if (verification && response.ok && ['/sign-up/email', '/send-verification-email'].includes(endpoint)) {
+      const person = plan.find(entry => entry.email === payload?.email);
+      if (person) verification.observe(person.key);
+    }
     // Software-authenticator material belongs only to this private temporary
     // test file. Never expose a recovery/secret endpoint, props or log output.
     if (response.ok && ['/two-factor/enable', '/two-factor/get-totp-uri'].includes(endpoint)) {
@@ -152,6 +167,7 @@ try {
         taxYear: 2026, serviceCode: 'individual_return', creationRequestId: caseRequestId,
       }, policy);
       caseIds.push(created.taxFilingCase.id);
+      if (neonFlow) await neonFlow.recordCase(created.taxFilingCase.id);
     }
     await manifest();
     return person;
@@ -168,6 +184,7 @@ try {
       currentPlanKey = input.key; return json({ selected: true }); // Request ledger only, never identity.
     }
     if (input.operation === 'verifyEmail') {
+      if (neonFlow) return json({}, 404); // Neon browser verification must exercise the one-use native redirect relay.
       const person = plan.find((entry) => entry.key === input.key);
       if (!person) return json({}, 400);
       const message = [...local.messages].reverse().find((item) => item.to === person.email);
@@ -204,10 +221,10 @@ try {
       const binding = await runtime.resolveCurrentSession(request.headers);
       lostReceipts.add(binding.sessionId); return json({ armed: true });
     }
-    if (disposableFlow && ['warnSession', 'expireSession', 'expireAbsolute'].includes(input.operation)) {
+    if (disposableMode && ['warnSession', 'expireSession', 'expireAbsolute'].includes(input.operation)) {
       await disposableFlow.agePolicy(runtime, request.headers, input.operation); return json({ transitioned: true });
     }
-    if (disposableFlow && input.operation === 'loseLockResponse') {
+    if (disposableMode && input.operation === 'loseLockResponse') {
       const binding = await runtime.resolveCurrentSession(request.headers);
       lostLockReceipts.add(binding.sessionId); return json({ armed: true });
     }
@@ -223,7 +240,7 @@ try {
       const url = new URL(incoming.url, origin);
       if (url.origin !== origin) { outgoing.writeHead(403, { 'Cache-Control': 'private, no-store' }); outgoing.end(); return; }
       const headers = new Headers({ host: new URL(origin).host });
-      for (const name of ['origin', 'content-type', 'content-encoding', 'cookie', 'sec-fetch-site', 'user-agent']) {
+      for (const name of ['origin', 'content-type', 'content-encoding', 'cookie', 'sec-fetch-site', 'user-agent', 'x-jambo-finance-locale']) {
         if (typeof incoming.headers[name] === 'string') headers.set(name, incoming.headers[name]);
       }
       if (incoming.method === 'POST' && headers.get('origin') !== origin) {
@@ -245,7 +262,9 @@ try {
           if (lostLockReceipts.delete(binding.sessionId)) result = json({ code: 'TEST_RESPONSE_WITHHELD' }, 503);
         }
       }
+      else if (url.pathname === '/api/fixture-verification') result = verification ? await verification.handle(request) : json({}, 404);
       else if (url.pathname === '/api/fixture') result = await local.native(() => fixture(request));
+      else if (url.pathname === '/api/client-workspace') result = await local.native(() => clientWorkspace(request));
       else if (url.pathname === '/api/workspace') {
         result = await local.native(() => workspace(request));
         if (result.ok && lostReceipts.size && JSON.parse(Buffer.from(body).toString('utf8')).operation === 'reply') {
@@ -274,7 +293,8 @@ try {
   console.log(`Private software-authenticator inputs: ${testInputsPath} (deleted on stop; values never logged)`);
   await startWorkspaceHost({ port, hostname: 'localhost', nativeAuth: true,
     fixtureFile: path.join(app, 'tests/browser/connected-auth-case-fixture.tsx'),
-    pageProps: { plan: plan.map(({ key, email, name }) => ({ key, email, name })), disposable: disposableMode },
+    pageProps: { plan: plan.map(({ key, email, name }) => ({ key, email, name })), disposable: disposableMode,
+      capturedLinkNavigation: Boolean(neonFlow), capturedVerificationTickets: verification?.tickets },
     bridge: { origin: `http://127.0.0.1:${bridge.address().port}`, capability } });
 } catch (error) { failure = error; }
 finally {
@@ -296,9 +316,16 @@ finally {
   });
   // Never race cleanup or pool shutdown with a still-running native write.
   // A drain failure retains the private manifest/runtime for investigation.
+  if (drained && verification) console.log(JSON.stringify({ status: 'captured-browser-mail', ...verification.report() }));
   if (drained) await step('CONNECTED_BACKEND_SOURCE_CHANGED', async () => { if (local) await local.assertSourceUnchanged(); });
   if (drained) await step('CONNECTED_NATIVE_RUNTIME_CLOSE_FAILED', async () => { if (local) await local.close(); });
   if (drained) await step('CONNECTED_OWNED_FIXTURE_CLEANUP_FAILED', async () => {
+    if (neonFlow) {
+      const result = await neonFlow.close();
+      await writeFile(path.join(runDirectory, 'cleanup.json'), JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
+      console.log(JSON.stringify(result));
+      return;
+    }
     if (disposableDatabase) {
       const owned = getDisposableCaseDatabase(disposableDatabase);
       let accounts = null, messages = null, countFailure;

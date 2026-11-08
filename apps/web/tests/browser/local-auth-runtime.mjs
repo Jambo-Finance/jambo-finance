@@ -73,7 +73,7 @@ export async function createLocalAuthRuntime({ origin, disposableDatabase, addit
       export { createTaxFilingWorkspaceRequestHandler } from './tax-filing-cases/workspace-http';
       ${additionalExports}
     `, resolveDir: path.join(app, 'src/server-adapters'), loader: 'ts', sourcefile: 'local-auth-runtime.ts' },
-    outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
+    outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', jsx: 'automatic', logLevel: 'silent',
     plugins: [{ name: 'local-auth-boundaries', setup(builder) {
       builder.onResolve({ filter: /^server-only$/ }, () => ({ path: 'server-only', namespace: 'fixture' }));
       builder.onResolve({ filter: /^next\/server$/ }, () => ({ path: 'after', namespace: 'fixture' }));

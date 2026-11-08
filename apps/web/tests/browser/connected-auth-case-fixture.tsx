@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ClientConversationFixture } from './client-conversation-fixture';
 import { NativeOnboardingExperience } from '@/features/authentication/onboarding-native-experience';
 import type { NativeOnboardingMessages } from '@/features/authentication/onboarding-native-messages';
 import type { OnboardingStatus } from '@/features/authentication/onboarding-native-contract';
@@ -34,13 +35,13 @@ const copy = {
     loseLock: 'Usirudishe majibu ya ombi linalofuata la kufunga' },
 };
 type FixtureState = { registered: number; total: number; prepared: boolean; taxFilingCaseId: string | null;
-  canPrepare: boolean; showWorkspace: boolean };
+  canPrepare: boolean; showWorkspace: boolean; client?: boolean };
 const empty: FixtureState = { registered: 0, total: 4, prepared: false, taxFilingCaseId: null, canPrepare: false, showWorkspace: false };
 
-export default function ConnectedAuthCaseFixture({ origin, messages, plan, disposable = false }: {
+export default function ConnectedAuthCaseFixture({ origin, messages, plan, disposable = false, capturedLinkNavigation = false, capturedVerificationTickets }: {
   origin: string; messages: Record<'en' | 'sw', NativeOnboardingMessages>;
   plan: { key: string; name: string; email: string }[];
-  disposable?: boolean;
+  disposable?: boolean; capturedLinkNavigation?: boolean; capturedVerificationTickets?: Record<string, string>;
 }) {
   const controller = useMemo(() => createWorkspaceController(createWorkspaceHttpPort('/api/workspace')), []);
   const staffSession = useMemo(() => createStaffSessionController(createStaffSessionHttpPort('/api/session-policy'), {
@@ -82,10 +83,10 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
   }, [clearWorkspace, staffSession]);
   useEffect(() => () => { controller.conceal(); staffSession.conceal(); }, [controller, staffSession]);
   useEffect(() => {
-    if (!state.showWorkspace || !state.taxFilingCaseId || !['ready', 'warning'].includes(staffState.phase)) return;
+    if (state.client || !state.showWorkspace || !state.taxFilingCaseId || !['ready', 'warning'].includes(staffState.phase)) return;
     if (controller.getSnapshot().taxFilingCaseId === state.taxFilingCaseId) void controller.refresh();
     else void controller.open(state.taxFilingCaseId);
-  }, [controller, state.showWorkspace, state.taxFilingCaseId, staffState.phase, staffState.status?.signInId]);
+  }, [controller, state.showWorkspace, state.taxFilingCaseId, state.client, staffState.phase, staffState.status?.signInId]);
   useEffect(() => {
     document.documentElement.lang = locale === 'sw' ? 'sw-TZ' : 'en';
     // The fixture reuses the configured preference; it creates no auth-locale authority.
@@ -107,7 +108,7 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
       if (started !== generation.current) return;
       if (operation === 'adopt' || operation === 'prepare') {
         setState(value);
-        if (value.showWorkspace) await staffSession.resume();
+        if (value.showWorkspace && !value.client) await staffSession.resume();
       }
       if (['warnSession', 'expireSession', 'expireAbsolute'].includes(operation)) await staffSession.refresh();
       setNotice(labels.done);
@@ -126,7 +127,11 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
         <label>English / Kiswahili <select value={locale} onChange={(event) => setLocale(event.target.value as 'en' | 'sw')}>
           <option value='en'>English</option><option value='sw'>Kiswahili</option>
         </select></label>
-        <button disabled={busy} onClick={() => void action('verifyEmail', selected)}>{labels.verify}</button>
+        {capturedLinkNavigation ? <form method='post' action='/api/fixture-verification'>
+          <input type='hidden' name='key' value={selected} />
+          <input type='hidden' name='ticket' value={capturedVerificationTickets?.[selected] ?? ''} />
+          <button disabled={busy} type='submit'>{labels.verify}</button>
+        </form> : <button disabled={busy} onClick={() => void action('verifyEmail', selected)}>{labels.verify}</button>}
         <button disabled={busy} onClick={() => void action('adopt')}>{labels.check}</button>
         <button disabled={busy || !state.canPrepare || state.prepared} onClick={() => void action('prepare')}>{labels.prepare}</button>
         <button disabled={busy || !state.showWorkspace} onClick={() => void action('loseReplyResponse')}>{labels.lose}</button>
@@ -147,12 +152,14 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
           onSessionChange={sessionChanged} onSignOut={clearWorkspace} onComplete={() => { void action('adopt'); }} />
       </section>
     </div>
-    {state.showWorkspace && <StaffSessionPanel controller={staffSession} labels={staffSessionLabels[locale]}
+    {state.showWorkspace && !state.client && <StaffSessionPanel controller={staffSession} labels={staffSessionLabels[locale]}
       onReauthenticate={() => {
         requireNewSession.current = lastKnownSession.current;
         clearWorkspace(); setReauthenticationKey(value => (value ?? 0) + 1);
       }} />}
-    {state.showWorkspace && ['ready', 'warning'].includes(staffState.phase)
+    {state.showWorkspace && state.client && state.taxFilingCaseId
+      && <ClientConversationFixture taxFilingCaseId={state.taxFilingCaseId} labels={workspaceLabels[locale]} locale={locale} />}
+    {state.showWorkspace && !state.client && ['ready', 'warning'].includes(staffState.phase)
       && <TaxFilingWorkspace controller={controller} labels={workspaceLabels[locale]} locale={locale} />}
   </>;
 }

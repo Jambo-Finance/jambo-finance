@@ -107,7 +107,7 @@ function verifiedRuntimePool(password, tlsProofs) {
 // pg8.23 parses verify-full as ssl:{}: undefined rejectUnauthorized retains Node's
 // strict default. Prove the actual socket/certificate rather than requiring an
 // explicit boolean that this ordinary URL configuration does not supply.
-function observeApplicationPool(pool, url, target, tlsProofs) {
+export function observeApplicationPool(pool, url, target, tlsProofs) {
   check(pool instanceof pg.Pool && pool.options.connectionString === url
     && pool.options.max === 10 && pool.options.connectionTimeoutMillis === 5_000
     && pool.options.enableChannelBinding === true, 'ORIGINAL_APPLICATION_POOL_REQUIRED');
@@ -133,7 +133,7 @@ function observeApplicationPool(pool, url, target, tlsProofs) {
   return { verify, assert: () => { if (failure) throw failure; } };
 }
 
-async function compositionAndCounts(client) {
+export async function compositionAndCounts(client) {
   const relations = (await client.query(`SELECT n.nspname AS schema,c.relname AS name,c.relkind AS kind
     FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE n.nspname IN ('public','drizzle','neon_auth') AND c.relkind IN ('r','p','v','m','f')
@@ -153,7 +153,7 @@ async function transaction(client, work) {
 
 // Ownership is a recorded native ID plus its exact planned email, never a
 // wildcard domain, row-count difference, name or role supplied by a browser.
-async function cleanSyntheticRows(client, ledger) {
+export async function cleanSyntheticRows(client, ledger) {
   const plannedEmails = ledger.actors.map(actor => actor.email);
   const discovered = (await client.query('SELECT id,email FROM public."user" WHERE email=ANY($1::text[])', [plannedEmails])).rows;
   for (const row of discovered) {

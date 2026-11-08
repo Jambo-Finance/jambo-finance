@@ -30,6 +30,62 @@ only the path of its private software-authenticator inputs. The temporary
 generated test password and captured TOTP URIs. Do not copy its values into reports,
 screenshots or commits.
 
+## Restricted Neon development browser flow
+
+After reviewing the pinned development plan, stopping other application writers
+and confirming that only synthetic actors will be created, run:
+
+```sh
+pnpm exec node tests/browser/connected-auth-case-local.mjs --neon-development \
+  --plan /ABSOLUTE/REPOSITORY/docs/output/neon-pg18-rehearsal-2026-11-07/proposed-neon-plan.json \
+  --secrets /ABSOLUTE/REPOSITORY/.env.neon-development-roles.json
+```
+
+This explicit mode reads the fixed private app env and original application
+pg/Drizzle adapter. It accepts only the reviewed development endpoint, database,
+restricted runtime role, password and strict TLS mode. A matching schema/history/
+role/ACL preflight, empty fifteen-table baseline and exclusive advisory lease
+precede any test writes. Production routes, app env and migrations are unchanged.
+
+Four planned invalid-domain actors complete saved browser signup/sign-in, native
+TOTP and exact recovery acknowledgement. The account selector supplies test inputs
+and limiter bookkeeping; the real browser cookie selects identity. Founder roles
+are provisioned only for those exact synthetic identities through the restricted
+operator after all four accounts are ready. There is no real founder promotion.
+
+The Neon-only verification form posts a one-use ten-minute actor-bound ticket in
+the body. The private relay validates exactly one captured native verification URL
+and callback, calls the original handler, and forwards its original302, validated
+Location and separate Set-Cookie headers to the browser. The browser returns to
+`/?onboarding=sign-in`; verification does not itself establish sign-in. Native JWTs
+and relay tickets never enter request URLs, logs or screenshots. The legacy
+internal verification operation is disabled in Neon mode. Branded footer URLs
+cannot replace the native action link, and ambiguous action links are rejected.
+
+All mail is captured in this child process; this is not mailbox/SES/Lark delivery
+acceptance. The normal app's configured sender remains separately gated by current
+SES identity/recipient access, monitored feedback and suppression readiness. An
+expired AWS session is not evidence that those gates passed. Never send live mail
+by testing normal signup while those checks are unverified.
+
+The saved workspace/controller is staff-only. The small `ClientConversationFixture`
+is a **test-only client adapter**, not the completed product portal. Its bounded
+same-origin dispatcher calls the existing read/client-reply services with current
+membership revision; staff/manager snapshots are denied and internal roster fields
+are projected out. It reuses workspace labels, conceals on hidden views and binds
+uncertain retry to the same principal, body, key and membership revision. Production
+client UI, uploads and mail workers remain separate implementation work.
+
+The private lifecycle drains admitted operations/native tasks and ends the original
+pool before exact ID-scoped cleanup. It rediscovers ambiguous synthetic signup/case
+receipts only by the recorded exact emails/creation UUID, checks both directions
+of foreign references and rejects any unowned row. Final fifteen-table emptiness
+and an unchanged full preflight precede lease/direct connection release. A cleanup
+failure retains the private manifest for review; no wildcard deletion or TRUNCATE
+is used. The child restores its process env and removes private inputs/temp app.
+Keep other writers stopped until this completes. Normal local startup belongs to
+Auth after explicit cleanup release; do not silently restart it during the test.
+
 ## Existing owner-local mode is held
 
 The default command and `--preview` still perform the separate read-only metadata
@@ -38,12 +94,12 @@ preview for the existing `127.0.0.1:5433/jambo_finance_development` target. That
 the earlier `0000`–`0007` history, fourteen-table schema and reviewed ACL receipt.
 Such a preview is not proof that current session-policy code can run there.
 
-Do not use `--apply` for the current flow against that owner database. It remains
-at `0007` and needs an explicitly authorized `0008` migration, runtime-role review
-and refreshed pinned evidence first. This milestone does not apply that migration
+Do not use `--apply` for the current flow against that owner database. Its historical validator pins `0007`; this guide makes no fresh claim about the
+retained local database version. A reviewed current migration/runtime-role
+receipt is required before using that mode. This milestone does not apply that migration
 or weaken the existing target checks. Use `--disposable` for current connected
-tests. No Neon project has been created for this rollout, and this runner neither
-creates one nor provisions real founders.
+tests. That older local mode creates no Neon project or real founders. The separate
+explicit Neon mode above uses the existing reviewed development project.
 
 ## Browser walkthrough
 
@@ -155,3 +211,17 @@ session-policy schema. Neither documentation path is a runtime dependency.
 Public Auth/case routes remain closed. Physical-device passkeys, native-language
 and full accessibility acceptance, live mail, tax documents, Form 8879 signing,
 whole-host RAM and real founder/Neon onboarding are not established by this run.
+
+## November 8 Neon browser acceptance
+
+The explicit Neon pass completed four saved-browser signup/MFA/recovery flows,
+four HTML/plain-text verification captures and native302 returns, a client-owned
+case/message, founder assignment with full staff names/roles, an assigned-staff
+reply and exact retry after a withheld committed response. A fresh client MFA
+session saw both messages once. The client UI was the test-only adapter above.
+Cleanup returned all15 app tables to empty with full preflight unchanged; all97
+tracked final source hashes and both env files matched. No live email or real
+founder access was granted. Auth restored normal local Next and nine anonymous
+HTTP checks passed; production admission stayed closed. Exact evidence and the
+remaining live-mail/navigation observations belong to the
+[current checkpoint](../../../../docs/output/neon-browser-flow-2026-11-08/checkpoint.md).

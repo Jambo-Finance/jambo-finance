@@ -169,7 +169,7 @@ async function createRuntime(options, mode) {
       export { createStaffSessionRequestHandler } from './staff-session/http';
       export { assertCurrentSupportStaff } from './staff-session/access';
     `, resolveDir: path.join(app, 'src/server-adapters'), loader: 'ts', sourcefile: 'neon-synthetic-runtime.ts' },
-    outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
+    outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', jsx: 'automatic', logLevel: 'silent',
     plugins: [{ name: 'neon-synthetic-runtime-boundaries', setup(builder) {
       builder.onResolve({ filter: /^(?:\.|\/)/ }, args => {
         if (mode === 'application') return;
