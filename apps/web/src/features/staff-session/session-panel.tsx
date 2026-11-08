@@ -1,0 +1,87 @@
+'use client';
+
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { Button } from '@/components/controls/button';
+import type { StaffSessionController } from './controller';
+import type { StaffSessionLabels } from './copy';
+import './session-panel.css';
+
+/** Mount in a client host; the host gates case reveal on current server access. */
+export function StaffSessionPanel({ controller, labels, onReauthenticate, enabled = true }: {
+  controller: StaffSessionController;
+  labels: StaffSessionLabels;
+  onReauthenticate: () => void;
+  enabled?: boolean;
+}) {
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const channel = useRef<BroadcastChannel | null>(null);
+  useEffect(() => {
+    if (!enabled) { controller.conceal(); return; }
+    const visible = () => document.visibilityState === 'visible';
+    const visibility = () => { if (visible()) void controller.resume(); else controller.conceal(); };
+    const focus = () => { if (visible()) void controller.resume(); };
+    const activity = (event: Event) => { if (visible() && event.isTrusted) void controller.activity(); };
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('focus', focus);
+    for (const name of ['keydown', 'pointerdown', 'submit']) document.addEventListener(name, activity, { capture: true });
+    let stopChanges = () => {};
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const activeChannel = new BroadcastChannel('jambo-finance.staff-session.changed');
+        channel.current = activeChannel;
+        activeChannel.onmessage = (event: MessageEvent<unknown>) => {
+          // A hint only. It carries no credentials or tax/case content and cannot
+          // grant access, extend activity or select a different session.
+          if (event.data === 'changed' && visible()) void controller.refresh();
+        };
+        // Publish synchronously, before an Auth change can unmount this panel.
+        stopChanges = controller.subscribeChanges(() => activeChannel.postMessage('changed'));
+      } catch { channel.current = null; }
+    }
+    if (visible()) void controller.resume(); else controller.conceal();
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('focus', focus);
+      for (const name of ['keydown', 'pointerdown', 'submit']) document.removeEventListener(name, activity, { capture: true });
+      stopChanges(); channel.current?.close(); channel.current = null; controller.conceal();
+    };
+  }, [controller, enabled]);
+  useEffect(() => {
+    const delay = controller.nextCheckDelay();
+    if (delay === null) return;
+    const timeout = window.setTimeout(() => { void controller.tick(); }, delay);
+    return () => window.clearTimeout(timeout);
+  }, [controller, state]);
+  useEffect(() => {
+    if (document.visibilityState === 'visible' && ['locked', 'reauthenticate', 'denied', 'lock-unconfirmed'].includes(state.phase)) heading.current?.focus();
+  }, [state.phase]);
+
+  if (!enabled) return null;
+  if (state.phase === 'ready') return <div className='staff-session-toolbar'>
+    <Button variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
+  </div>;
+  const warning = state.phase === 'warning';
+  const locking = state.phase === 'locking';
+  const unconfirmed = state.phase === 'lock-unconfirmed';
+  const reauthenticate = state.phase === 'locked' || state.phase === 'reauthenticate';
+  const title = warning ? labels.warningTitle : locking ? labels.locking : unconfirmed ? labels.lockUnconfirmedTitle
+    : reauthenticate ? labels.lockedTitle : state.phase === 'denied' || state.phase === 'unavailable' ? labels.deniedTitle
+      : state.phase === 'concealed' ? labels.hidden : labels.checking;
+  const body = warning ? labels.warningBody : unconfirmed ? labels.lockUnconfirmedBody
+    : reauthenticate ? labels.lockedBody : state.phase === 'denied' ? labels.deniedBody
+      : state.phase === 'unavailable' ? labels.unavailable : '';
+  return <section className='staff-session-panel' aria-busy={state.busy}>
+    <div role={warning ? 'status' : undefined}>
+      <h2 ref={heading} tabIndex={-1}>{title}</h2>
+      {body && <p>{body}</p>}
+    </div>
+    <div className='staff-session-actions'>
+      {warning && <><Button disabled={state.busy} onClick={() => void controller.keepWorking()}>{labels.keepWorking}</Button>
+        <Button variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button></>}
+      {reauthenticate && <Button onClick={onReauthenticate}>{labels.signIn}</Button>}
+      {unconfirmed && <Button disabled={state.busy} onClick={() => void controller.lockNow()}>{labels.retryLock}</Button>}
+      {!warning && !reauthenticate && !locking && !unconfirmed && <Button variant='secondary' onClick={() => void controller.resume()}>{labels.checkAgain}</Button>}
+    </div>
+  </section>;
+}

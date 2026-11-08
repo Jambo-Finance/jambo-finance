@@ -1,0 +1,19 @@
+{
+  "checking": "Checking your access…",
+  "warningTitle": "Your workspace will lock soon",
+  "warningBody": "Choose Keep working to continue using this workspace.",
+  "keepWorking": "Keep working",
+  "lockNow": "Lock now",
+  "lockedTitle": "Workspace locked",
+  "lockedBody": "Sign in again before returning to your work.",
+  "signIn": "Sign in again",
+  "checkAgain": "Check access again",
+  "unavailable": "We could not confirm your access. Try again.",
+  "locking": "Locking workspace…",
+  "lockUnconfirmedTitle": "Lock not confirmed",
+  "lockUnconfirmedBody": "We could not confirm the lock. Try again.",
+  "retryLock": "Retry lock",
+  "deniedTitle": "Workspace access is unavailable",
+  "deniedBody": "You do not currently have access to this workspace.",
+  "hidden": "Workspace hidden"
+}

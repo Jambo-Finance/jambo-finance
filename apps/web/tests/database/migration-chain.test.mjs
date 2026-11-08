@@ -22,6 +22,7 @@ const roles = {
   operator: 'fixture_founder_operator', preview: 'fixture_founder_preview',
 };
 const authTables = ['account', 'passkey', 'rate_limit', 'session', 'session_reference', 'two_factor', 'user', 'verification'];
+const currentAuthTables = [...authTables, 'sign_in_policy'];
 const migrationsFolder = path.join(app, 'migrations');
 
 test('real migration chain and restricted-role tax filing case flow', { timeout: 120000 }, async (t) => {
@@ -53,11 +54,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   assert.deepEqual(journal.entries.map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
-    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
+    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness', '0008_session_access_policy',
   ]);
   const reviewedSql = await readFile(path.join(migrationsFolder, '0004_case_foundation.sql'), 'utf8');
   const statements = reviewedSql.split('--> statement-breakpoint').map((sql) => sql.trim()).filter(Boolean);
-  await t.test('historical snapshots preserve Auth;0007 changes only passkey uniqueness and matches current source', async () => {
+  await t.test('historical snapshots preserve Auth;0007 isolates passkey uniqueness;0008 matches current source', async () => {
     // These names deliberately describe immutable0004, before0005 renames them.
     const historicalTables = ['staff_access', 'filing_case', 'case_client_access',
       'case_support_grant', 'case_message', 'audit_event'];
@@ -94,7 +95,18 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       name: 'passkey_credential_id_unique', nullsNotDistinct: false, columns: ['credential_id'],
     };
     assert.deepEqual(current.tables['public.passkey'], expectedPasskey);
-    assert.deepEqual(await generateMigration(current, await currentSchemaSnapshot()), [], 'Saved migration snapshot must match current trusted source');
+    const policy = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0008_snapshot.json'), 'utf8'));
+    assert.equal(policy.prevId, current.id);
+    assert.equal(Object.keys(policy.tables).length, 15);
+    for (const [name, table] of Object.entries(current.tables)) {
+      if (name !== 'public.session') assert.deepEqual(policy.tables[name], table);
+    }
+    const addedColumns = Object.keys(policy.tables['public.session'].columns)
+      .filter((name) => !Object.hasOwn(current.tables['public.session'].columns, name));
+    assert.deepEqual(addedColumns.sort(), ['factor_authenticator_version', 'factor_passkey_id', 'factor_recovery_codes_version']);
+    assert.ok(policy.tables['public.session'].checkConstraints.session_factor_binding_check);
+    assert.ok(policy.tables['public.sign_in_policy'].checkConstraints.sign_in_policy_time_check);
+    assert.deepEqual(await generateMigration(policy, await currentSchemaSnapshot()), [], 'Saved current migration snapshot must match current trusted source');
   });
 
   await owner.query('REVOKE ALL ON DATABASE postgres FROM PUBLIC');
@@ -137,7 +149,8 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   }
   const authFolder = await migrationPrefix(4);
   const semanticFolder = await migrationPrefix(7);
-  async function authShape() {
+  const passkeyFolder = await migrationPrefix(8);
+  async function authShape(tables = authTables) {
     return (await owner.query(`SELECT c.relname,
       (SELECT json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid,a.atttypmod),
         'required', a.attnotnull, 'default', pg_get_expr(d.adbin,d.adrelid)) ORDER BY a.attnum)
@@ -148,7 +161,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       (SELECT json_agg(pg_get_indexdef(i.indexrelid) ORDER BY i.indexrelid::regclass::text)
        FROM pg_index i WHERE i.indrelid=c.oid) AS indexes
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname`, [authTables])).rows;
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname`, [tables])).rows;
   }
   let beforeAuth;
   let currentAuth;
@@ -175,11 +188,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.deepEqual((await owner.query('SELECT hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, actual);
   });
   await t.test('0007 installs only passkey credential uniqueness under the migration owner', async () => {
-    await migrate(migrationDatabase, { migrationsFolder });
-    currentAuth = await authShape();
-    assert.deepEqual(currentAuth.filter((table) => table.relname !== 'passkey'), beforeAuth.filter((table) => table.relname !== 'passkey'));
+    await migrate(migrationDatabase, { migrationsFolder: passkeyFolder });
+    const passkeyAuth = await authShape();
+    assert.deepEqual(passkeyAuth.filter((table) => table.relname !== 'passkey'), beforeAuth.filter((table) => table.relname !== 'passkey'));
     const priorPasskey = beforeAuth.find((table) => table.relname === 'passkey');
-    const currentPasskey = currentAuth.find((table) => table.relname === 'passkey');
+    const currentPasskey = passkeyAuth.find((table) => table.relname === 'passkey');
     const oldIndex = 'CREATE INDEX "passkey_credentialID_idx" ON public.passkey USING btree (credential_id)';
     assert.ok(priorPasskey.indexes.includes(oldIndex));
     assert.deepEqual({
@@ -189,7 +202,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       indexes: [...priorPasskey.indexes.filter((index) => index !== oldIndex),
         'CREATE UNIQUE INDEX passkey_credential_id_unique ON public.passkey USING btree (credential_id)'].sort(),
     });
-    const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+    const expected = readMigrationFiles({ migrationsFolder: passkeyFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     const actual = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
     assert.deepEqual(actual, expected);
     assert.equal(actual.length, 8);
@@ -200,14 +213,62 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       'ALTER TABLE "passkey" ADD CONSTRAINT "passkey_credential_id_unique" UNIQUE("credential_id");',
     ].sort());
     assert.equal(expected.at(-1).hash, createHash('sha256').update(reviewedPasskeySql).digest('hex'));
-    await migrate(migrationDatabase, { migrationsFolder });
-    assert.deepEqual(await authShape(), currentAuth);
+    await migrate(migrationDatabase, { migrationsFolder: passkeyFolder });
+    assert.deepEqual(await authShape(), passkeyAuth);
     assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, actual);
+  });
+  await t.test('0008 clears every unbound legacy proof without inventing policy or changing session identity', async () => {
+    const legacyUserId = 'synthetic-pre-policy-user';
+    const legacyMethods = [null, 'totp', 'passkey', 'recovery-code'];
+    await migrationPool.query(`INSERT INTO "user"(id,name,email,email_verified)
+      VALUES($1,'Synthetic legacy session owner','migration-legacy@example.invalid',true)`, [legacyUserId]);
+    for (const [index, method] of legacyMethods.entries()) {
+      await migrationPool.query(`INSERT INTO session(id,user_id,token,expires_at,created_at,updated_at,factor_method,factor_verified_at)
+        VALUES($1,$2,$3,'2026-11-08T12:00:00.123456Z','2026-11-07T12:00:00.123456Z',
+          '2026-11-07T12:00:00.123456Z',$4,CASE WHEN $4::text IS NULL THEN NULL ELSE '2026-11-07T12:00:01.123456Z'::timestamptz END)`,
+      [`synthetic-legacy-session-${index}`, legacyUserId, `synthetic-legacy-token-${index}`, method]);
+    }
+    const before = (await migrationPool.query('SELECT to_jsonb(s) AS row FROM session s WHERE user_id=$1 ORDER BY id', [legacyUserId])).rows;
+    const priorShape = await authShape();
+    await migrate(migrationDatabase, { migrationsFolder });
+    currentAuth = await authShape(currentAuthTables);
+    assert.equal(currentAuth.length, 9);
+    assert.deepEqual(currentAuth.filter((table) => !['session', 'sign_in_policy'].includes(table.relname)),
+      priorShape.filter((table) => table.relname !== 'session'));
+    const after = (await migrationPool.query('SELECT to_jsonb(s) AS row FROM session s WHERE user_id=$1 ORDER BY id', [legacyUserId])).rows;
+    assert.deepEqual(after, before.map(({ row }) => ({ row: { ...row, factor_method: null, factor_verified_at: null,
+      factor_authenticator_version: null, factor_recovery_codes_version: null, factor_passkey_id: null } })));
+    assert.equal((await migrationPool.query('SELECT count(*)::int AS n FROM sign_in_policy')).rows[0].n, 0,
+      'Migration must not manufacture sign-in groups, activity timestamps or fresh factor provenance');
+    // The new constraint must reject both proof without provenance and a
+    // provenance-only record that would otherwise pass a CHECK as SQL UNKNOWN.
+    await assert.rejects(migrationPool.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp()
+      WHERE id=$1`, ['synthetic-legacy-session-0']), (error) => error.code === '23514');
+    await assert.rejects(migrationPool.query('UPDATE session SET factor_passkey_id=$1 WHERE id=$2',
+      ['synthetic-passkey', 'synthetic-legacy-session-0']), (error) => error.code === '23514');
+    await assert.rejects(migrationPool.query(`INSERT INTO sign_in_policy(sign_in_id,user_id,signed_in_at,
+      absolute_expires_at,last_activity_at,revision) VALUES($1,$2,'2026-11-07T12:00:00Z',
+        '2026-11-07T20:00:01Z','2026-11-07T12:00:00Z',$3)`, [randomUUID(), legacyUserId, randomUUID()]),
+    (error) => error.code === '23514');
+    const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+    const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    assert.equal(history.length, 9);
+    assert.deepEqual(history, expected);
+    const tables = (await owner.query("SELECT tablename,tableowner FROM pg_tables WHERE schemaname='public'")).rows;
+    assert.equal(tables.length, 15);
+    assert.ok(tables.every((table) => table.tableowner === roles.migration));
+    await migrate(migrationDatabase, { migrationsFolder });
+    assert.deepEqual((await migrationPool.query('SELECT to_jsonb(s) AS row FROM session s WHERE user_id=$1 ORDER BY id', [legacyUserId])).rows, after);
+    assert.deepEqual(await authShape(currentAuthTables), currentAuth);
+    assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
+    // Remove only this test's synthetic legacy owner before native sign-in
+    // counting; the FK deletes its four native rows, never a shared database.
+    await migrationPool.query('DELETE FROM "user" WHERE id=$1', [legacyUserId]);
   });
 
   // Fixture-only grants. Auth lifecycle CRUD is distinct from the narrow tax filing case
   // profile; this is not a production Auth-role installation or approval.
-  for (const table of authTables) await owner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public."${table}" TO ${roles.runtime}`);
+  for (const table of currentAuthTables) await owner.query(`GRANT SELECT, INSERT, UPDATE, DELETE ON public."${table}" TO ${roles.runtime}`);
   for (const table of taxFilingCaseTables) await owner.query(`GRANT SELECT ON public."${table}" TO ${roles.runtime}`);
   await owner.query(`GRANT UPDATE (revision, last_message_number, updated_at) ON public.tax_filing_case TO ${roles.runtime}`);
   await owner.query(`GRANT UPDATE (revoked_at, revoked_by_user_id, revocation_reason) ON public.tax_filing_case_support_grant TO ${roles.runtime}`);
@@ -231,12 +292,27 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   const customer = await runtime.seed({ id: 'synthetic-client' });
   const stranger = await runtime.seed({ id: 'synthetic-outsider' });
   let manifest;
-  await t.test('current native sign-in creates matching session references atomically', async () => {
+  await t.test('current native sign-in creates matching session references and policy groups atomically', async () => {
     const rows = (await owner.query(`SELECT s.id, r.native_session_id, r.user_id,
       encode(sha256(s.token::bytea), 'hex') = r.token_fingerprint AS fingerprint_matches,
       r.retain_until > s.expires_at AS retained FROM session s LEFT JOIN session_reference r ON r.native_session_id=s.id`)).rows;
     assert.equal(rows.length, 10);
     assert.ok(rows.every((row) => row.id === row.native_session_id && row.fingerprint_matches && row.retained));
+    assert.equal((await owner.query(`SELECT count(*)::int AS n FROM session s
+      JOIN session_reference r ON r.native_session_id=s.id AND r.user_id=s.user_id
+      JOIN sign_in_policy p ON p.sign_in_id=r.sign_in_id AND p.user_id=s.user_id`)).rows[0].n, 10);
+  });
+  await t.test('a live native cookie with no policy row requires full sign-in and gains no resource access', async () => {
+    const person = await runtime.seed();
+    const before = await runtime.readSessionPolicyStatus(person.headers, 'client');
+    assert.notEqual(before.reason, 'SESSION_POLICY_REQUIRED');
+    assert.ok(before.signInId, 'Native sign-in creates its policy group even before factor setup');
+    await owner.query(`DELETE FROM sign_in_policy WHERE sign_in_id=(
+      SELECT sign_in_id FROM session_reference WHERE native_session_id=$1)`, [person.sessionId]);
+    assert.deepEqual((await runtime.resolveCurrentSession(person.headers)).userId, person.userId);
+    const status = await runtime.readSessionPolicyStatus(person.headers, 'client');
+    assert.equal(status.state, 'reauthentication-required');
+    assert.equal(status.reason, 'SESSION_POLICY_REQUIRED');
   });
   await t.test('founder preview makes no writes; restricted apply and exact retry use actual migration history', async () => {
     const inspected = await clientFor(roles.operator, inspectProvisioningTarget);
@@ -440,9 +516,9 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     finally { await owner.query('DROP TRIGGER fixture_fail_reference ON session_reference'); await owner.query('DROP FUNCTION fixture_fail_reference()'); }
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM session')).rows[0].n, before);
   });
-  await t.test('all eight migration hashes and the0007 Auth shape survive the complete service chain', async () => {
+  await t.test('all nine migration hashes and the0008 Auth shape survive the complete service chain', async () => {
     const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, expected);
-    assert.deepEqual(await authShape(), currentAuth);
+    assert.deepEqual(await authShape(currentAuthTables), currentAuth);
   });
 });

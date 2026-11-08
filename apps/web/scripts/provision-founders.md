@@ -10,6 +10,12 @@ Real provisioning and migration application were not performed while building
 this tool. Tax filing case tables must first exist through the separately reviewed release
 process. Keep Auth/tax filing case routes closed until their remaining exposure gates pass.
 
+The November7 source/rehearsal checkpoint includes `0008_session_access_policy`
+and fifteen public application tables. No Neon project or real target is selected;
+this checkpoint grants neither real founder permissions nor permission to migrate
+an existing database. Use the separate offline-first Neon preflight described
+below before proposing that target's read-only connection and later provisioning.
+
 ## Files and execution
 
 - `provision-founders.mjs`: manifest validation, target inspection, preview/apply
@@ -81,6 +87,14 @@ environment file or DATABASE_URL. A password-provider function prevents pg from
 falling back to PGPASSWORD, PGPASSFILE or the default password file. Never put a
 password in the manifest, command arguments, source, receipts or this chat.
 
+TLS evidence comes from the actual connected `pg` TLS socket: encryption,
+certificate authorization and hostname validation must all pass. Backend
+`pg_stat_ssl` is diagnostic for TLS targets because a managed proxy may terminate
+the client-facing TLS connection. This behavior is tested with a disposable local
+TLS proxy and plaintext backend, not established by a real Neon connection.
+The separate [Neon preflight](preflight-neon-founders.md) validates reviewed
+deployment inputs without granting permissions.
+
 The release operator must pin the expected schema/history before approval.
 `inspectProvisioningTarget(connectedClient)` provides read-only metadata for that
 review: the fingerprint of public.user, public.staff_access, public.audit_event
@@ -100,10 +114,16 @@ Its `ready` result describes that snapshot, not a reserved right to apply later.
 
 Apply independently repeats these checks in a new transaction. One stable
 transaction advisory lock (`jambo-finance.support-founder-bootstrap.v1`) serializes
-all cooperating bootstrap tools. It then locks **all sorted Auth users first**,
+all cooperating bootstrap tools. It then locks **all sorted Auth users first**
+with `FOR NO KEY UPDATE`,
 then sorted staff records, and checks the target/state again. Other privileged
 founder-management tools must follow the same serialization protocol; the web role
 must not have management-write privileges.
+
+Acquiring the stronger user lock upfront serializes an absent-staff-to-staff
+promotion against a case transaction's user `FOR SHARE` policy check. It uses the
+existing narrow `UPDATE(updated_at)` lock privilege and changes no Auth timestamp;
+no later shared-to-exclusive lock upgrade is needed.
 
 Both approved accounts must exist with verified email. First-time provisioning
 requires no selected-user staff rows, no current managers (including suspended

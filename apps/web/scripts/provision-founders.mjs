@@ -4,6 +4,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
 import process from 'node:process';
+import { checkServerIdentity, TLSSocket } from 'node:tls';
 import { pathToFileURL } from 'node:url';
 import { TextDecoder } from 'node:util';
 import pg from 'pg';
@@ -133,6 +134,17 @@ export async function inspectProvisioningTarget(client) {
   } finally { if (started) await client.query('ROLLBACK'); }
 }
 
+// pg_stat_ssl describes the backend hop, which can differ from the verified
+// client-to-provider TLS hop. Inspect the actual socket owned by this pg client.
+export function assertVerifiedPostgresTls(client, hostname) {
+  const stream = client?.connection?.stream;
+  if (!(client instanceof Client) || !(stream instanceof TLSSocket)
+    || client.ssl?.rejectUnauthorized !== true || !stream.encrypted || !stream.authorized
+    || stream.authorizationError || checkServerIdentity(hostname, stream.getPeerCertificate())) {
+    fail('WRONG_TARGET', 'The connection requires verified TLS for the reviewed hostname.');
+  }
+}
+
 async function checkTarget(client, manifest, mode) {
   const expected = manifest.target;
   if (client.host !== expected.host || Number(client.port) !== expected.port
@@ -141,13 +153,14 @@ async function checkTarget(client, manifest, mode) {
       : !client.ssl || client.ssl.rejectUnauthorized !== true)) {
     fail('WRONG_TARGET', 'The connection does not match the reviewed target.');
   }
+  if (expected.transport === 'tls') assertVerifiedPostgresTls(client, expected.host);
   const { rows: [identity] } = await client.query(`SELECT current_database() AS database,
     current_user AS role, session_user AS login, r.rolsuper, r.rolcreaterole,
     r.rolcreatedb, r.rolreplication, r.rolbypassrls,
     COALESCE((SELECT ssl FROM pg_catalog.pg_stat_ssl WHERE pid = pg_backend_pid()), false) AS tls
     FROM pg_catalog.pg_roles r WHERE r.rolname = current_user`);
   if (identity?.database !== expected.database || identity.role !== expected.role || identity.login !== expected.role
-    || identity.tls !== (expected.transport === 'tls')) fail('WRONG_TARGET', 'The database identity does not match the reviewed target.');
+    || (expected.transport !== 'tls' && identity.tls)) fail('WRONG_TARGET', 'The database identity does not match the reviewed target.');
   if (identity.rolsuper || identity.rolcreaterole || identity.rolcreatedb || identity.rolreplication || identity.rolbypassrls) {
     fail('UNSAFE_ROLE', 'Use a dedicated restricted operator or preview role.');
   }
@@ -239,7 +252,7 @@ export async function provisionFounders(client, value, { mode = 'preview' } = {}
     if (mode === 'apply') {
       await client.query('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))', [bootstrapLock]);
       for (const id of manifest.founderUserIds) {
-        await client.query('SELECT id FROM public."user" WHERE id = $1 FOR SHARE', [id]);
+        await client.query('SELECT id FROM public."user" WHERE id = $1 FOR NO KEY UPDATE', [id]);
       }
       for (const id of manifest.founderUserIds) {
         await client.query('SELECT user_id FROM public.staff_access WHERE user_id = $1 FOR UPDATE', [id]);

@@ -1,8 +1,8 @@
 // Owner-local test runtime. Never import this module from application code.
 import assert from 'node:assert/strict';
 import console from 'node:console';
-import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,12 +10,13 @@ import process from 'node:process';
 import { parseEnv } from 'node:util';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { validateLocalRuntimeUrl } from '../../scripts/prepare-local-tax-filing-cases.mjs';
+import { getDisposableCaseDatabase } from './disposable-case-database.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const kitRequire = createRequire(await realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
 const { build } = kitRequire('esbuild');
 
-export async function createLocalAuthRuntime({ origin, additionalExports = '', acceptRecipient = (email) =>
+export async function createLocalAuthRuntime({ origin, disposableDatabase, additionalExports = '', acceptRecipient = (email) =>
   /^jambo-case-[a-z0-9-]+@example.invalid$/.test(email) }) {
   const location = new URL(origin);
   assert.ok(['localhost', '127.0.0.1'].includes(location.hostname) && location.protocol === 'http:'
@@ -25,6 +26,15 @@ export async function createLocalAuthRuntime({ origin, additionalExports = '', a
   const directory = await mkdtemp(path.join(os.tmpdir(), 'jambo-local-auth-runtime-'));
   const savedConsole = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug };
   let nativeCalls = 0, nativeLogCount = 0, runtime;
+  const sourceFiles = (await Promise.all(['src/database', 'src/server-adapters'].map(async folder =>
+    (await readdir(path.join(app, folder), { recursive: true })).filter(name => name.endsWith('.ts'))
+      .map(name => path.join(folder, name))))).flat().sort();
+  const sourceHashes = Object.freeze(Object.fromEntries(await Promise.all(sourceFiles.map(async name =>
+    [name, createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')]))));
+  async function assertSourceUnchanged() {
+    for (const name of sourceFiles) assert.equal(createHash('sha256').update(await readFile(path.join(app, name))).digest('hex'),
+      sourceHashes[name], `The captured backend source changed: ${name}`);
+  }
   async function native(work) {
     if (nativeCalls++ === 0) for (const key of Object.keys(savedConsole)) console[key] = () => { nativeLogCount++; };
     try { return await work(); }
@@ -43,8 +53,13 @@ export async function createLocalAuthRuntime({ origin, additionalExports = '', a
     if (failures.length) throw new AggregateError(failures, 'Local runtime cleanup incomplete.');
   }
   try {
-    const settings = parseEnv(await readFile(path.join(app, '.env.development.local'), 'utf8'));
-    process.env.DATABASE_URL = validateLocalRuntimeUrl(settings.DATABASE_URL);
+    // A disposable target is accepted only through this process's opaque owned
+    // factory handle. It never broadens the existing-local URL allowlist.
+    const disposable = disposableDatabase === undefined ? undefined : getDisposableCaseDatabase(disposableDatabase);
+    const target = disposable?.settings ?? { database: 'jambo_finance_development', runtimeRole: 'jambo_web_local',
+      host: '127.0.0.1', port: 5433, migrationOwner: 'jambo_finance_migrator' };
+    process.env.DATABASE_URL = disposable ? disposable.runtimeUrl
+      : validateLocalRuntimeUrl(parseEnv(await readFile(path.join(app, '.env.development.local'), 'utf8')).DATABASE_URL);
     process.env.BETTER_AUTH_URL = origin;
     process.env.BETTER_AUTH_SECRET = randomBytes(48).toString('base64url');
     process.env.NODE_ENV = 'development';
@@ -52,7 +67,7 @@ export async function createLocalAuthRuntime({ origin, additionalExports = '', a
     const output = path.join(directory, 'runtime.mjs');
     await build({ stdin: { contents: `
       export { getAuthentication } from './authentication/server';
-      export { resolveCurrentSession } from './authentication/current-session';
+      export { resolveCurrentSession, recheckCurrentSession } from './authentication/current-session';
       export { getDatabase } from './database';
       export { createTaxFilingCase } from './tax-filing-cases/creation';
       export { createTaxFilingWorkspaceRequestHandler } from './tax-filing-cases/workspace-http';
@@ -77,22 +92,25 @@ export async function createLocalAuthRuntime({ origin, additionalExports = '', a
       });
     } }] });
     runtime = await import(pathToFileURL(output));
+    await assertSourceUnchanged();
     const { rows: [identity] } = await runtime.getDatabase().$client.query(`SELECT current_database() AS database,
-      current_user AS role,session_user AS login,host(inet_server_addr()) AS host,inet_server_port() AS port,
+      current_user AS role,session_user AS login,host(inet_server_addr()) AS host,current_setting('port')::int AS port,
       r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,
-      pg_catalog.pg_has_role(current_user,'jambo_finance_migrator','MEMBER') AS migration_member,
+      pg_catalog.pg_has_role(current_user,$1,'MEMBER') AS migration_member,
       pg_catalog.has_schema_privilege(current_user,'public','CREATE') AS schema_create,
       pg_catalog.has_database_privilege(current_user,current_database(),'CREATE') AS database_create
-      FROM pg_catalog.pg_roles r WHERE r.rolname=current_user`);
-    assert.ok(identity?.database === 'jambo_finance_development' && identity.role === 'jambo_web_local'
-      && identity.login === identity.role && identity.host === '127.0.0.1' && identity.port === 5433
+      FROM pg_catalog.pg_roles r WHERE r.rolname=current_user`, [target.migrationOwner]);
+    assert.ok(identity?.database === target.database && identity.role === target.runtimeRole
+      && identity.login === identity.role && identity.host === (disposable ? null : target.host) && identity.port === target.port
       && ['rolsuper','rolcreatedb','rolcreaterole','rolreplication','rolbypassrls','migration_member','schema_create','database_create']
-        .every((key) => identity[key] === false), 'Actual native runtime must use the restricted local target.');
+        .every((key) => identity[key] === false)
+      && (!disposable || runtime.getDatabase().$client.options.connectionString === disposable.runtimeUrl),
+    'Actual native runtime must use the restricted owned target.');
     const auth = runtime.getAuthentication();
     const context = await auth.$context;
     assert.ok(context.rateLimit.enabled === true && context.options.rateLimit.storage === 'database',
       'Native database rate limits remain enabled.');
-    return { runtime, auth, directory, messages: state.messages, native, settle, close,
+    return { runtime, auth, directory, sourceHashes, assertSourceUnchanged, messages: state.messages, native, settle, close,
       logsWithheld: () => nativeLogCount };
   } catch (error) {
     try { await close(); } catch { /* Preserve the first failure; private runtime had no account writes. */ }

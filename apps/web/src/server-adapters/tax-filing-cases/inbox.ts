@@ -7,6 +7,7 @@ import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
 import { accessDenied, changed, taxFilingCaseOperationFailed, handlesSupport,
   inputObject, invalidInput, lockActor, uuid } from './context';
+import type { TaxFilingCaseOperationPolicy } from './context';
 
 type Scope = 'client' | 'staff' | 'manager';
 type Cursor = { createdAt: string; id: string };
@@ -22,7 +23,8 @@ function cursorInput(value: unknown): Cursor | undefined {
   return { createdAt: input.createdAt, id: uuid(input.id) };
 }
 
-export async function listTaxFilingCases(headers: Headers, value: unknown = {}) {
+export async function listTaxFilingCases(headers: Headers, value: unknown = {}, policy: TaxFilingCaseOperationPolicy = {}) {
+  const requestPolicy = Object.freeze({ recheckResourceAccess: policy.recheckResourceAccess });
   const input = inputObject(value, ['scope', 'cursor', 'limit']);
   const scope = input.scope ?? 'client';
   if (!['client', 'staff', 'manager'].includes(scope as string)) invalidInput();
@@ -34,7 +36,7 @@ export async function listTaxFilingCases(headers: Headers, value: unknown = {}) 
   try {
     const binding = await resolveCurrentSession(headers);
     return await getDatabase().transaction(async (transaction) => {
-      const { actor, assertLive } = await lockActor(transaction, binding);
+      const { actor, assertLive } = await lockActor(transaction, binding, [], requestPolicy);
       let staffRevision: number | undefined;
       if (selectedScope !== 'client') {
         const [eligibility] = await transaction.select().from(staffAccess)

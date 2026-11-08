@@ -602,7 +602,7 @@ export async function approveSyntheticStaff({ accounts, auth, origin }) {
     await inspect(admin);
     const people = [...accounts.founders, accounts.client, accounts.staff];
     for (const person of [...people].sort(byUserId)) {
-      const row = (await admin.query('SELECT id,email,email_verified FROM public."user" WHERE id=$1 FOR SHARE', [person.userId])).rows[0];
+      const row = (await admin.query('SELECT id,email,email_verified FROM public."user" WHERE id=$1 FOR NO KEY UPDATE', [person.userId])).rows[0];
       requireThat(row?.email === person.email && row.email_verified === true, 'EXACT_SYNTHETIC_ACCOUNT_SET_REQUIRED');
     }
     const native = (await admin.query(`SELECT id FROM public.session WHERE id=$1 AND user_id=$2

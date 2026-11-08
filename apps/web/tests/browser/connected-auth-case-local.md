@@ -1,125 +1,157 @@
-# Connected local authentication and tax filing case test
+# Connected authentication and tax filing case test
 
-This harness connects the real browser signup/signin and onboarding components to
-the existing local PostgreSQL database and tax filing case services. It creates
-four synthetic accounts through their normal forms. The account dropdown supplies
-test inputs and request tracking; it never signs someone in or selects a cookie.
-The older seeded `tax-filing-case-local.mjs` runner remains a separate test.
+This harness connects the saved native Auth forms to Better Auth, the current
+session policy and real tax filing case services. The recommended mode creates an
+owned disposable PostgreSQL cluster. Four synthetic accounts use normal browser
+signup/sign-in; the account dropdown supplies test inputs/request tracking and
+never selects a login cookie. No email is sent to SES or Lark.
 
-## Start
+## Start the current disposable flow
 
-From `apps/web`, inspect the target first:
-
-```sh
-pnpm exec node tests/browser/connected-auth-case-local.mjs
-```
-
-The default, also available as `--preview`, uses a database-enforced read-only
-transaction and prints safe target/schema metadata. It starts no browser host and
-creates no accounts. To run the connected test explicitly:
+From `apps/web`, with the existing dependencies and PostgreSQL test binaries:
 
 ```sh
-pnpm exec node tests/browser/connected-auth-case-local.mjs --apply
+pnpm exec node tests/browser/connected-auth-case-local.mjs --disposable
 ```
 
-The [local preparation helper](../../scripts/prepare-local-tax-filing-cases.md)
-requires the existing private `.env.development.local`, the exact
-`127.0.0.1:5433/jambo_finance_development` target, restricted `jambo_web_local`
-runtime role, reviewed migration history `0000`–`0007`, pinned schema/ACL evidence
-and fourteen empty application tables. Apply prepares only the reviewed case
-runtime grants; it does not apply migrations or change Auth grants. Any mismatch
-fails closed. Do not substitute a Neon or other database URL.
+This is an explicit synthetic test write, not an existing-database migration. The
+factory creates a socket-only private cluster and separate migration, runtime and
+founder-operator roles. It applies the actual ordered `0000`–`0008` migration chain,
+checks current Drizzle schema/snapshot consistency and exposes the current fifteen
+application tables through an opaque in-process handle. The imported runtime
+checks the actual connection identity; a caller cannot replace the handle with
+JSON, an arbitrary URL or a Neon endpoint. It uses no owner-local environment file
+or pinned `0007` receipt and does not change that existing database.
 
-Open the printed **`http://localhost:<port>`** URL. Keep that exact origin throughout
-the run; switching to `127.0.0.1` changes the browser origin and cookie context.
-The launcher prints the private software-authenticator input file's path, never
-its values. That temporary `browser-inputs.json` is mode `0600` inside a private
-temporary directory; it contains the generated test password and captured TOTP
-URIs. Treat it as credentials and do not copy it into reports or commits.
+Open the printed **`http://localhost:<port>`** URL and retain that exact origin.
+Changing to `127.0.0.1` changes browser origin/cookie context. The launcher prints
+only the path of its private software-authenticator inputs. The temporary
+`browser-inputs.json` is mode `0600` inside a private directory; it contains the
+generated test password and captured TOTP URIs. Do not copy its values into reports,
+screenshots or commits.
+
+## Existing owner-local mode is held
+
+The default command and `--preview` still perform the separate read-only metadata
+preview for the existing `127.0.0.1:5433/jambo_finance_development` target. That
+[local helper](../../scripts/prepare-local-tax-filing-cases.md) deliberately pins
+the earlier `0000`–`0007` history, fourteen-table schema and reviewed ACL receipt.
+Such a preview is not proof that current session-policy code can run there.
+
+Do not use `--apply` for the current flow against that owner database. It remains
+at `0007` and needs an explicitly authorized `0008` migration, runtime-role review
+and refreshed pinned evidence first. This milestone does not apply that migration
+or weaken the existing target checks. Use `--disposable` for current connected
+tests. No Neon project has been created for this rollout, and this runner neither
+creates one nor provisions real founders.
 
 ## Browser walkthrough
 
-1. Select each planned account in turn: first founder, second founder, client and
-   staff. Their unique addresses end in `@example.invalid`. Fill the actual signup
-   form using the displayed address/name and private test password.
-2. Use the fixture's email-verification button, then sign in through the actual
-   form. The saved Auth email callback runs against an in-memory capture transport;
-   no message reaches SES or Lark. The host validates and consumes the captured
-   verification JWT internally; the token never enters browser props, URLs or logs.
-3. Complete native TOTP enrollment with the private software-authenticator URI,
-   verify a current code, display recovery codes and explicitly acknowledge the
-   exact current batch. Skip optional passkey enrollment for this bounded test.
-   Completion adopts the real verified session; the readiness button can recheck
-   it. Native logout/signin, rather than the account dropdown, changes the user.
-4. Repeat for all four accounts. Client adoption creates one synthetic tax filing
-   case while that client's real session is live. Sign in as the first founder
-   again, recheck readiness and use the fixture's support-role preparation action.
-   It invokes controlled founder provisioning and local staff approval; no email
-   address alone grants authority.
-5. In the real workspace, exercise founder replies and primary staff assignment.
-   Sign out and sign in as the assigned staff member, recheck readiness and reply.
-   Arm the lost-response control before a reply to test retrying the same saved
-   message once. Reload, recheck readiness and confirm retained history. Finally
-   use native logout and confirm the protected workspace disappears.
+1. Select each planned account: first founder, second founder, client and staff.
+   Their unique addresses end in `@example.invalid`. Use the displayed name/email
+   and private test password in the actual signup form.
+2. Use the fixture verification button, then explicitly sign in. The native email
+   callback is captured in memory. The host validates and consumes its signed
+   verification link internally; the JWT never enters browser props, URLs or logs.
+3. Complete native TOTP enrollment, verify a current code, display recovery codes
+   and explicitly acknowledge that exact batch. Skip optional passkey enrollment
+   for this bounded browser run. Completion adopts the real verified session.
+   Native logout/sign-in, rather than the account dropdown, changes identity.
+4. After all four accounts finish, sign in as the first founder again. The fixture
+   prepares only the controlled synthetic founder pair and support-only staff
+   approval. The client's own live session creates one tax filing case. Email or
+   Lark membership never supplies a role.
+5. Use the founder picker to assign ordinary staff primary support. Sign out and
+   sign in as that staff member, recheck current access and send a reply. The
+   current case grant and native session are checked on the actual transaction.
+6. Exercise the staff session controls: warning/Keep working, idle expiry and full
+   native sign-in to resume. Lock now conceals immediately while the server locks
+   the group. The fixture can withhold one lock response to test honest uncertainty
+   and retry/reconciliation. A newly verified sign-in group can resume while the
+   old group remains locked. Test the absolute deadline and a second browser tab.
 
-## Boundaries and cleanup
+The disposable fixture's deadline controls age only the current owned synthetic
+sign-in-policy row using fixed server-side transitions. Browser timestamps, group
+IDs, factor flags and arbitrary SQL are not accepted as test authority. The
+withheld-response control does not imply that the server lock failed.
 
-The case policy rechecks current session, stored authenticator version, verified
-TOTP setup, acknowledged recovery batch and permitted native factor evidence on
-the caller's transaction connection. Case membership, staff eligibility and exact
-support grants remain separate checks. This is bounded local setup assurance:
-production idle/unlock, recovery, factor-generation, document/export and signing
-gates remain independent. A saved reply here proves persistence, not email delivery.
+## Session and case boundaries
 
-The temporary Next host reuses saved components and adapters without adding a
-production route. Its private loopback bridge validates Host/Origin, methods,
-bounded bodies and a server-only capability. Anonymous passkey authentication is
-excluded because this fixture cannot claim ownership of those challenges. The
-Next child receives no database credentials or Auth secret.
+The retained `recheckSetupForTaxFilingCase` name now delegates to Auth's
+`recheckSessionAccess` on the caller's transaction connection. TOTP proof binds the
+current authenticator generation; passkey proof identifies the exact current owned
+credential and holds its share lock. Verified setup and acknowledgement of the
+current recovery batch are also required. Password-only, stale-factor and
+recovery-code sessions do not enter protected case work. Active-authenticator
+recovery/replacement is not implemented by these controls.
 
-Stop with Ctrl-C or terminate the printed launcher PID. Shutdown stops new bridge
-requests and drains active handlers before closing the native runtime and deleting
-only run-owned accounts, case rows, observed verification records and tracked rate
-keys. Runtime grants remain prepared. Private IDs-only `fixture.json` and safe
-`cleanup.json` receipts live under `.local/connected-auth-case-*`. If draining or
-cleanup fails, inspect the retained private scope; do not truncate tables or
-reconstruct cleanup authority from a JSON manifest. Temporary credential inputs
-are removed during successful runtime shutdown.
+The server chooses staff versus client timing from the current application
+profile, independently of case authority. Staff idle is five minutes, client idle
+is fifteen minutes, each warns in the final minute, and the absolute lifetime is
+eight hours. Read-only status, polling and autosave do not renew activity. The
+staff browser panel admits only staff policy; it does not implement client screens.
+Full maintained sign-in is the unlock path. Founder-original-export freshness is
+a separate Auth action requiring verification within five minutes, alongside the
+still-independent export/custody/version/permission consumer.
+
+Case context rechecks current session/resource policy after relevant lock waits
+and before writes/return. The workspace facade snapshots the server callback;
+creation, client reply, revocation and inbox listing also accept it. For inbox
+calls use the third argument, for example
+`listTaxFilingCases(headers, {scope: 'staff'}, policy)`. Current eligibility, case
+participation, exact grants, preparation, document custody and signing authority
+remain separate. A saved reply proves persistence, not email delivery.
+
+## Private host and cleanup
+
+The temporary Next host reuses saved components and adapters without opening a
+production route. Its loopback bridge validates Host/Origin, methods, bounded
+bodies and a server-only capability. The Next child receives no database password
+or Auth secret. Only planned invalid-domain recipients reach the captured email
+transport. Current backend source hashes are checked so concurrent source changes
+cannot silently become the tested evidence.
+
+The disposable mode owns its entire cluster, including native verification rows;
+it can allow the maintained passkey authentication paths without broadening the
+older owner-local cleanup scope. No physical-passkey acceptance is claimed here.
+
+Stop with Ctrl-C or terminate the printed launcher PID. Shutdown stops admission
+and drains active handlers before closing the native runtime. It then closes the
+opaque owned database handle, stops/removes that private cluster and checks closure.
+All its roles/grants disappear with that cluster; the existing owner database's
+grants remain untouched. Temporary apps and private inputs are removed. Safe
+diagnostic counts and cleanup status are recorded under `.local/connected-auth-case-*`.
+If draining or cleanup fails, inspect that private scope; never redirect cleanup
+to another database or reconstruct an opaque handle from a JSON manifest.
 
 ## Code map
 
 | File | Responsibility |
 | --- | --- |
-| [connected-auth-case-local.mjs](connected-auth-case-local.mjs) | Target preview/apply, run ownership, native dispatch, adoption, controlled provisioning and shutdown. |
-| [connected-auth-case-fixture.tsx](connected-auth-case-fixture.tsx) | Test controls around the actual onboarding and workspace components. |
-| [local-auth-runtime.mjs](local-auth-runtime.mjs) | Restricted database identity check, saved backend compilation, captured mail and private runtime. |
-| [workspace-host.mjs](workspace-host.mjs), [local-http.mjs](local-http.mjs) | Temporary Next host, guarded proxy and bounded request reader. |
-| [prepare-local-tax-filing-cases.mjs](../../scripts/prepare-local-tax-filing-cases.mjs) | Pinned local preparation, opaque browser-run capability, session adoption and exact cleanup. |
-| [workspace-http.ts](../../src/server-adapters/tax-filing-cases/workspace-http.ts), [casepolicy.ts](../../src/server-adapters/tax-filing-cases/casepolicy.ts) | Real case dispatch and transaction-bound setup checks. |
+| [connected-auth-case-local.mjs](connected-auth-case-local.mjs) | Explicit mode, native dispatch, captured verification, controlled preparation and drained shutdown. |
+| [disposable-case-database.mjs](disposable-case-database.mjs) | Owned socket cluster, current schema/history, restricted roles, opaque handle and closure checks. |
+| [disposable-browser-flow.mjs](disposable-browser-flow.mjs) | Planned synthetic identity adoption, founder/staff preparation and fixed deadline test transitions. |
+| [connected-auth-case-fixture.tsx](connected-auth-case-fixture.tsx) | Saved Auth/workspace/staff-session composition and developer controls. |
+| [local-auth-runtime.mjs](local-auth-runtime.mjs) | Saved backend compilation, captured mail, actual runtime identity and source checks. |
+| [workspace-host.mjs](workspace-host.mjs), [local-http.mjs](local-http.mjs) | Temporary Next app, guarded proxy and bounded request reader. |
+| [resource-session.ts](../../src/server-adapters/authentication/resource-session.ts) | Auth's current-generation, exact-credential, idle/absolute and action-freshness policy. |
+| [casepolicy.ts](../../src/server-adapters/tax-filing-cases/casepolicy.ts) | Application profile selection and caller-transaction Auth delegation. |
 
-## Recorded local browser result — November 7, 2026
+## Current browser evidence — November 7, 2026
 
-The owner-local [checkpoint](../../../../docs/output/connected-auth-case-flow-2026-11-07/checkpoint.md)
-and [review receipt](../../../../docs/output/connected-auth-case-flow-2026-11-07/review.json)
-retain this run's evidence; these excluded documentation files are not runtime
-dependencies or portable test prerequisites.
+The disposable run passed four native account setups, controlled founder
+provisioning, primary staff assignment and a staff reply. It also passed warning/
+Keep working, idle expiry followed by new native sign-in, lost-lock-response
+concealment followed by confirmed lock, the eight-hour limit and two-tab
+concealment/revalidation. The viewport was 1280px desktop. The attempted narrow
+override did not take effect, so this run establishes no 320px result.
 
-The observed connected run completed all four signup → captured verification →
-signin → TOTP → recovery-code display → exact acknowledgement → optional-passkey
-skip → session adoption flows. Founder primary assignment to staff and a staff
-reply worked. With one successful reply response withheld, retry saved the message
-once; full reload showed two messages. Ordinary staff had no founder picker, and
-native logout hid the workspace. A wrong TOTP produced a translated error before a
-valid retry succeeded. One Swahili 320px sample had `scrollWidth` of 320px.
+The [current handoff](../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#04-current-learning-checkpoint)
+owns exact receipts, screenshots, source identities and remaining gates. The
+[earlier native-Auth checkpoint](../../../../docs/output/connected-auth-case-flow-2026-11-07/checkpoint.md)
+is historical evidence for the preceding `0007` integration, not proof of the new
+session-policy schema. Neither documentation path is a runtime dependency.
 
-A separate one-account run reloaded after TOTP but before recovery acknowledgement.
-Code actions, acknowledgement and Continue stayed disabled until explicit password-
-confirmed regeneration displayed a new batch. Acknowledging that batch completed
-setup. Partial cleanup removed the one account and its two session references;
-no case or support role was created. The timezone warning from the first run was
-absent after Auth aligned its standalone provider with the project's UTC setting.
-
-These are local browser observations, not production-route, Neon, provider-mail,
-tax-document or Form 8879 acceptance. Physical passkeys were not tested. The narrow
-viewport observation does not establish all-device accessibility, visual or
-native-language approval.
+Public Auth/case routes remain closed. Physical-device passkeys, native-language
+and full accessibility acceptance, live mail, tax documents, Form 8879 signing,
+whole-host RAM and real founder/Neon onboarding are not established by this run.

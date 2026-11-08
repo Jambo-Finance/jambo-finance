@@ -1,0 +1,19 @@
+{
+  "checking": "Tunakagua kama unaweza kufikia sehemu hii…",
+  "warningTitle": "Sehemu yako ya kazi itafungwa hivi karibuni",
+  "warningBody": "Chagua Endelea na kazi ili kuendelea kutumia sehemu hii ya kazi.",
+  "keepWorking": "Endelea na kazi",
+  "lockNow": "Funga sasa",
+  "lockedTitle": "Sehemu ya kazi imefungwa",
+  "lockedBody": "Ingia tena kwenye akaunti kabla ya kurudi kwenye kazi yako.",
+  "signIn": "Ingia tena kwenye akaunti",
+  "checkAgain": "Kagua tena kama unaweza kufikia sehemu hii",
+  "unavailable": "Hatukuweza kuthibitisha kama unaweza kufikia sehemu hii. Jaribu tena.",
+  "locking": "Tunafunga sehemu ya kazi…",
+  "lockUnconfirmedTitle": "Kufungwa hakujathibitishwa",
+  "lockUnconfirmedBody": "Hatukuweza kuthibitisha kuwa sehemu ya kazi imefungwa. Jaribu tena.",
+  "retryLock": "Jaribu kufunga tena",
+  "deniedTitle": "Sehemu ya kazi haipatikani",
+  "deniedBody": "Kwa sasa huna ruhusa ya kufikia sehemu hii ya kazi.",
+  "hidden": "Sehemu ya kazi imefichwa"
+}

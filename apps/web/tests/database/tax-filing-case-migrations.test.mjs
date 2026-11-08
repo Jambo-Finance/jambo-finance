@@ -110,7 +110,7 @@ test('0004→0005→0006 preserve populated tax filing cases, atomicity and priv
   assert.deepEqual(journal.entries.map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
-    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
+    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness', '0008_session_access_policy',
   ]);
   assert.equal(journal.entries[6].tag, stages.at(-1).tag);
   async function prefix(count) {

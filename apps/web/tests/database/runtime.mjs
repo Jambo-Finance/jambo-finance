@@ -21,7 +21,7 @@ const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 // These are trusted repository sources, not user uploads. The two infrastructure
 // imports below are replaced only in this test loader; no source file is changed.
 const sourceNames = [
-  'database/authentication', 'database/staff', 'database/tax-filing-cases',
+  'database/authentication', 'database/sign-in-policy', 'database/staff', 'database/tax-filing-cases',
   'database/conversations', 'database/audit',
   'server-adapters/authentication/options',
   'server-adapters/authentication/session-policy',
@@ -29,7 +29,9 @@ const sourceNames = [
   'server-adapters/authentication/transactions',
   'database/session-references',
   'server-adapters/authentication/current-session',
+  'server-adapters/authentication/resource-session',
   'server-adapters/authentication/logout',
+  'server-adapters/staff-session/profile', 'server-adapters/staff-session/access',
   'server-adapters/tax-filing-cases/context', 'server-adapters/tax-filing-cases/support',
   'server-adapters/tax-filing-cases/casepolicy',
   'server-adapters/tax-filing-cases/creation',
@@ -182,6 +184,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     });
     const context = await auth.$context;
     const currentSession = loadNamed('server-adapters/authentication/current-session');
+    const resourceSession = loadNamed('server-adapters/authentication/resource-session');
+    const { assertCurrentSupportStaff } = loadNamed('server-adapters/staff-session/access');
     const support = loadNamed('server-adapters/tax-filing-cases/support');
     const creation = loadNamed('server-adapters/tax-filing-cases/creation');
     const conversations = loadNamed('server-adapters/tax-filing-cases/conversations');
@@ -269,7 +273,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
         .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
       return { done, pids: observation.pids, queries: observation.queries };
     }
-    return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, database,
+    return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, ...resourceSession, database,
+      assertCurrentSupportStaff,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       createTaxFilingCaseWorkspacePort,
       recheckSetupForTaxFilingCase,

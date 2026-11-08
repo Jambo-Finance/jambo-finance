@@ -2,10 +2,12 @@
 
 This is reusable React application code, currently **unrouted**. There is no
 production application page, Route Handler or Server Action for this feature.
-The original loopback review uses synthetic in-memory operations. The separate
-explicit local-database runner connects these same components through `http.ts`
-and the server workspace adapter to the intended local PostgreSQL database.
-Neither runner sends email. This remains a review candidate, not a visual
+The original loopback review uses synthetic in-memory operations. The connected
+native-Auth runner uses these same components through `http.ts` and the server
+workspace adapter against an owned disposable PostgreSQL cluster. Its current
+schema includes migration `0008`; the separate owner-local `0007` path is held pending
+an explicitly authorized migration and refreshed review. Neither mode sends email.
+This remains a review candidate, not a visual
 selection or live-intake release.
 
 ## How the code connects
@@ -14,7 +16,7 @@ selection or live-intake release.
 type-only imports. Those imports disappear from the browser build: no database,
 Auth server, session binding or token enters the client bundle. `WorkspacePort`
 defines five operations the controller needs. `WorkspaceEnvelope.viewerUserId`
-must eventually come from the server's current-user guard, never a browser claim.
+comes from the server's current-user guard, never a browser claim.
 It prevents one viewer's retained draft/selection from being restored for another
 viewer; it is not an authorization mechanism.
 
@@ -81,10 +83,12 @@ intent; a later real view must load saved server history before starting new wor
 picker selections and drafts. An old success cannot repopulate it. A hidden tab
 conceals protected content; restoration fetches current access first. A draft can
 return only for the same viewer, and an uncertain reply cannot acquire a new grant
-through refresh. This is presentation concealment, not Auth's five-minute idle
-lock, MFA/recovery/action policy, sign-out or a guarantee against capture. Those
-remain gates before real exposure. There is no browser storage of conversation
-text or credentials.
+through refresh. This component's concealment is presentation behavior, separate
+from Auth's server enforcement and not a guarantee against capture. The connected
+host also mounts the isolated staff-session controls: current server deadlines,
+Keep working, Lock now, cross-tab revalidation and full native sign-in to resume.
+There is no browser storage of conversation text or credentials. A completed
+account setup or an unlocked view still grants no case/document permission.
 
 ## The backend is retained
 
@@ -101,29 +105,47 @@ does not replace them with browser permissions or synthetic storage.
 
 A **client-side host** creates the controller and its browser transport.
 Do not pass this function-bearing controller/port from a Server Component as
-serialized props, or pass database service functions into the browser. The future
-trusted transport must resolve current request identity, enforce applicable Auth
+serialized props, or pass database service functions into the browser. A production
+transport must resolve current request identity, enforce applicable Auth
 resource policy, validate Origin/CSRF and use private/no-store responses. No such
 production transport is exposed here. `http.ts` supplies the reusable browser
 transport; `server-adapters/tax-filing-cases/workspace.ts` delegates to the real
 services without opening an outer transaction. `workspace-http.ts` supplies an
 unrouted POST handler requiring an explicit trusted origin and resource-policy
 callback. It bounds request size/time, sanitizes errors and prevents caching.
-The legacy local runner supplies current-session checks solely for synthetic
-development accounts. The connected native-Auth runner additionally supplies
-`recheckSetupForTaxFilingCase` on each case transaction. `lockActor.assertLive`
-runs it after native session revalidation at the existing post-wait, pre-write
-and final boundaries; no default-connection session lookup runs under those locks.
-The policy requires verified email, one verified authenticator with a current
-UUID generation, an acknowledged current recovery batch and native TOTP/passkey
-session evidence. Password-only and recovery-code sessions fail. It does not
-bind that session evidence to the current authenticator generation or implement
-staff idle/unlock/export/recovery admission. Those remain production Auth gates.
-The policy is a server-selected callback, never browser data; the facade snapshots
-it for read/team/directory/assignment/reply. Creation, client reply and revocation
-also accept it. Inbox lists have not adopted this stronger policy. No production
-transport is mounted, and these optional service arguments do not silently change
-existing callers' assurance policy.
+The connected host supplies `recheckSetupForTaxFilingCase` on each case transaction.
+That retained export name now delegates to Auth's `recheckSessionAccess`; it is no
+longer a setup-only check. The application chooses the staff or client timing
+profile from current database staff-record presence under the actor's user lock.
+That choice grants no staff authority. `lockActor.assertLive` runs the guard after
+native session revalidation at existing post-wait, pre-write and final boundaries.
+No default-connection session lookup runs beneath those locks.
+
+Auth requires verified email, one verified authenticator, the acknowledged current
+recovery batch and valid native factor evidence. TOTP proof must match the current
+authenticator generation. Passkey proof must identify the exact current owned
+credential, which is share-locked across the protected operation; deleting an
+unrelated passkey does not invalidate that proof. Password-only, changed-factor and
+recovery-code sessions cannot enter protected case work. Recovery-code evidence
+is recorded and restricted; active-authenticator recovery/replacement is not
+implemented by this integration.
+
+The durable sign-in-group policy enforces staff idle locking after five minutes
+and client idle locking after fifteen minutes, with a warning in the last minute
+and an eight-hour absolute limit. Background status reads, polling and autosave
+do not renew activity. Lock now blocks the current group on the server; full
+maintained sign-in creates a new group while the old group stays locked. Auth's
+founder-original-export action additionally requires factor evidence no more than
+five minutes old; it supplies no export grant, custody check or export UI.
+
+The facade snapshots this server-selected callback for read/team/directory/
+assignment/reply. Creation, client reply and revocation also accept it. Inbox
+listing now accepts the same third argument, for example
+`listTaxFilingCases(headers, {scope: 'staff'}, policy)`. A caller must supply its
+approved policy; optional service arguments do not silently strengthen existing
+callers. Case membership, current staff eligibility, exact support grants,
+preparation, document custody and signing authority remain independent checks.
+No production transport is mounted.
 Existing assignment/revocation remain capability based
 under controlled founder provisioning; the directory adds the narrower bootstrap
 provenance check. UI visibility does not strengthen mutation guards.
@@ -158,19 +180,25 @@ current feature renders no file links and grants no document/signing authority.
 
 ## Actual verification
 
-For the intended local-database browser flow, see
+For the older local-database browser flow, see
 [`tests/browser/README.md`](../../../tests/browser/README.md#local-postgresql-integration).
 The newer [connected native Auth runner](../../../tests/browser/connected-auth-case-local.md)
-uses actual browser forms for all four synthetic accounts, exact-batch recovery
-acknowledgement and native returning-session MFA. Account choice in its developer
-controls is a form/ledger hint; it cannot select a session or grant permission.
+uses `--disposable` for the current `0000`–`0008` migration chain and fifteen-table
+schema. It creates actual browser forms/sessions for four synthetic accounts,
+exact-batch recovery acknowledgement and native returning-session MFA. Account
+choice in developer controls is a form/ledger hint; it cannot select a session or
+grant permission. An opaque factory handle pins the owned socket-only cluster,
+restricted roles and current schema; no arbitrary database URL is accepted.
 The runner reuses existing Auth signup, captured verification, sign-in and native
 cookies. Its synthetic founder accounts use the existing provisioning tool; an
 ordinary synthetic staff member receives audited, support-only eligibility.
 Database runtime permissions are deliberately narrower than the operator's rights.
 The browser never receives database credentials or permission-setting powers.
-Stopping the runner removes its owned synthetic records while retaining reviewed
-runtime grants. Public application/Auth routes remain closed.
+Stopping the disposable runner drains active handlers and removes its owned
+cluster, roles, temporary app and private inputs. It does not modify the existing
+owner-local `0007` database or a Neon target. The old explicit owner-database mode
+must not be used with current Auth code until a separately authorized migration
+and reviewed receipt update. Public application/Auth routes remain closed.
 
 From `apps/web` with existing dependencies:
 
@@ -189,8 +217,13 @@ TypeScript and focused feature/fixture ESLint check the saved source. Early chec
 encountered incomplete concurrently authored Auth UI files; the final full-app
 TypeScript check passed after their owner completed the routing correction.
 
-See `tests/browser/README.md` for the temporary loopback host. Real React browser
-checks and screenshots are retained in the owner-local handoff receipt. Existing
-backend tests establish their own server behavior; synthetic browser checks do
-not establish real service transport, tax compliance, mail delivery, device/MFA/
-idle acceptance, whole-host RAM or production readiness.
+The current disposable browser run passed four native setups, controlled founder
+provisioning, staff assignment/reply, warning/Keep working, idle expiry followed by
+new sign-in, lost-lock-response concealment followed by confirmed lock, absolute
+expiry and two-tab concealment/revalidation. Its actual viewport was 1280px desktop;
+the attempted narrow override did not take effect, so this run makes no 320px claim.
+Current screenshots and exact limits belong to the owner-local handoff evidence.
+These checks do not establish physical-device passkeys, native-language acceptance,
+tax compliance, live mail, whole-host RAM or production readiness. Active-factor
+recovery/replacement and real founder onboarding remain gated; no Neon project
+has been created for this rollout.

@@ -122,6 +122,7 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
   @source ${JSON.stringify(path.join(appDirectory, 'src/components'))};
   @source ${JSON.stringify(path.join(appDirectory, 'src/features/tax-filing-cases'))};
   @source ${JSON.stringify(path.join(appDirectory, 'src/features/authentication'))};
+  @source ${JSON.stringify(path.join(appDirectory, 'src/features/staff-session'))};
   @source ${JSON.stringify(path.join(appDirectory, 'tests/browser'))};
   html { min-height: 100%; }
   body { margin: 0; min-width: 0; }

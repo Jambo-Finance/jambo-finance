@@ -1,0 +1,24 @@
+.staff-session-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 1rem;
+}
+
+.staff-session-panel {
+  max-inline-size: 42rem;
+  margin: 1rem auto;
+  border: 1px solid var(--border);
+  border-radius: .625rem;
+  padding: clamp(1rem, 4vw, 1.5rem);
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-jambo-finance-sans), sans-serif;
+  overflow-wrap: anywhere;
+}
+
+.staff-session-panel h2 { margin: 0; font-size: 1.375rem; font-weight: 600; line-height: 1.35; }
+.staff-session-panel h2:focus-visible { outline: 3px solid var(--ring); outline-offset: 4px; }
+.staff-session-panel p { margin: .625rem 0 0; line-height: 1.6; }
+.staff-session-actions { display: flex; flex-wrap: wrap; gap: .625rem; margin-block-start: 1rem; }
+.staff-session-actions > button { min-inline-size: 0; flex: 1 1 10rem; overflow-wrap: anywhere; }
+.staff-session-actions:empty { display: none; }
