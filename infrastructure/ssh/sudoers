@@ -1,0 +1,4 @@
+# The empty argument string forbids arguments, rather than permitting any args.
+Cmnd_Alias JAMBO_FINANCE_DEPLOY = /usr/local/lib/jambo-finance/deployment/receive.sh ""
+Defaults!JAMBO_FINANCE_DEPLOY env_reset, !setenv, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+github-deploy ALL=(root) NOPASSWD: NOSETENV: JAMBO_FINANCE_DEPLOY
