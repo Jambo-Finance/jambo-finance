@@ -86,7 +86,7 @@
         "Questions": {
           "protection": {
             "question": "How are my documents protected?",
-            "answer": "Encryption during transfer and storage, restricted document access and upload checks protect the handling of your information."
+            "answer": "Encryption during transfer and storage, restricted document access and upload checks help protect your information."
           },
           "access": {
             "question": "Who can see my documents?",

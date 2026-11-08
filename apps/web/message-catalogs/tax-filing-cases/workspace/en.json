@@ -54,7 +54,7 @@
   "assignPrimary": "Primary support — replace the current primary, if any",
   "assignAdditional": "Additional support — keep the current primary",
   "assignmentReason": "Reason for this assignment",
-  "primaryWarning": "If there is a current primary assignment, choosing primary support replaces it. Adding help should keep any existing primary assignment in place.",
+  "primaryWarning": "If there is a current primary assignment, choosing primary support replaces it. Adding help keeps any existing primary assignment in place.",
   "assign": "Confirm assignment",
   "assigning": "Saving assignment…",
   "retryAssignment": "Retry original assignment",
@@ -73,7 +73,10 @@
     "assigned": "The assignment was saved and the team list updated.",
     "assignmentSavedRefreshFailed": "The assignment was saved, but the workspace could not be reloaded. Refresh the workspace; do not submit the assignment again.",
     "teamFailed": "More team members could not be loaded. Try again.",
-    "staffFailed": "The staff list could not be loaded. Try again."
+    "staffFailed": "The staff list could not be loaded. Try again.",
+    "replyRejected": "Your reply was not accepted. Review it and try again. If this continues, refresh the workspace.",
+    "assignmentRejected": "The assignment was not accepted. Review the details and try again. If this continues, refresh the workspace.",
+    "moreMessagesFailed": "More messages could not be loaded. Try again."
   },
   "replyLimit": "Use a shorter reply (maximum 32KB of text).",
   "assignmentReasonLimit": "Use a shorter reason (maximum 1KB of text).",

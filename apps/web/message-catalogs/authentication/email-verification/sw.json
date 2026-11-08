@@ -9,7 +9,7 @@
     "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
   },
   "heading": "Angalia barua pepe yako",
-  "description": "Fungua kiungo cha uthibitishaji tulichotuma, kisha urudi hapa kuendelea.",
+  "description": "Fungua kiungo cha uthibitishaji kwenye barua pepe yako, kisha ufuate maelekezo ya kuendelea.",
   "sentTo": "Kiungo cha uthibitishaji kimetumwa kwa {email}.",
   "checkStatus": "Nimethibitisha barua pepe yangu",
   "checking": "Tunakagua hali ya uthibitishaji…",
@@ -23,5 +23,5 @@
   "consumedLink": "Kiungo hiki tayari kimetumika. Kagua hali ya uthibitishaji ili kuendelea.",
   "verified": "Barua pepe imethibitishwa. Bado unahitaji kuunganisha programu ya uthibitishaji.",
   "continue": "Unganisha programu ya uthibitishaji",
-  "changeEmail": "Badili anwani ya barua pepe"
+  "changeEmail": "Tumia anwani nyingine ya barua pepe"
 }

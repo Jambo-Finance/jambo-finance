@@ -19,7 +19,7 @@ export async function getOnboardingMetadata(screen: NativeOnboardingScreen, para
   const { title, description, imageAlt } = messages.pages[screen].Metadata;
   const localizedPagePath = `/${locale}${nativeOnboardingRoutes[screen]}`;
   const socialPreviewImage = Object.hasOwn(onboardingRoutes, screen) ? {
-    url: `/images/authentication/social-previews/${screen}.png`,
+    url: `/images/authentication/social-previews/${screen}${locale === 'sw' ? '.sw' : ''}.png`,
     width: 1200,
     height: 630,
     type: 'image/png',

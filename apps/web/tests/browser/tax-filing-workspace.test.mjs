@@ -155,15 +155,36 @@ test('workspace UI controller: privacy, ordering and retry contracts', async (t)
     gate.resolve(message('2')); await sending;
   });
   await t.test('uncertain reply retry reuses its original body, grant and key', async () => {
-    const attempts = [];
-    const f = fixture({ reply: async (input) => {
-      attempts.push(clone(input)); if (attempts.length === 1) throw error(503); return message('2');
-    } });
-    await f.controller.open('case-a'); f.controller.setDraft('Original reply'); await f.controller.sendReply();
-    assert.equal(f.controller.getSnapshot().replyUncertain, true);
-    f.controller.setDraft('Do not silently change retry'); await f.controller.sendReply(); await f.controller.retryReply();
-    assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
-    assert.equal(f.controller.getSnapshot().workspace.messages.length, 2);
+    for (const failure of [error(500), error(503), new TypeError('Synthetic network failure')]) {
+      const attempts = [];
+      const f = fixture({ reply: async (input) => {
+        attempts.push(clone(input)); if (attempts.length === 1) throw failure; return message('2');
+      } });
+      await f.controller.open('case-a'); f.controller.setDraft('Original reply'); await f.controller.sendReply();
+      assert.equal(f.controller.getSnapshot().replyUncertain, true);
+      assert.equal(f.controller.getSnapshot().notice, 'sendFailed');
+      f.controller.setDraft('Do not silently change retry'); await f.controller.sendReply(); await f.controller.retryReply();
+      assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
+      assert.equal(f.controller.getSnapshot().workspace.messages.length, 2);
+    }
+  });
+  await t.test('known reply rejection permits correction but cannot retry a discarded original', async () => {
+    for (const status of [400, 409]) {
+      const attempts = [];
+      const f = fixture({ reply: async (input) => {
+        attempts.push(clone(input)); if (attempts.length === 1) throw error(status); return message('2');
+      } });
+      await f.controller.open('case-a'); f.controller.setDraft('Original reply'); await f.controller.sendReply();
+      const rejected = f.controller.getSnapshot();
+      assert.equal(rejected.notice, status === 400 ? 'replyRejected' : 'changed');
+      assert.equal(rejected.phase, 'ready'); assert.equal(rejected.sending, false);
+      assert.equal(rejected.replyUncertain, false); assert.equal(rejected.draft, 'Original reply');
+      await f.controller.retryReply(); assert.equal(attempts.length, 1);
+      f.controller.setDraft('Corrected reply'); await f.controller.sendReply();
+      assert.equal(attempts.length, 2); assert.equal(attempts[1].body, 'Corrected reply');
+      assert.notEqual(attempts[1].clientRequestId, attempts[0].clientRequestId);
+      assert.equal(f.controller.getSnapshot().notice, 'sent');
+    }
   });
   await t.test('refresh never adopts a replacement grant for an uncertain reply', async () => {
     let sends = 0;
@@ -203,17 +224,100 @@ test('workspace UI controller: privacy, ordering and retry contracts', async (t)
     assert.equal(f.calls.assign.length, 0);
   });
   await t.test('uncertain assignment retries retain person, role, reason, revision and request key', async () => {
-    const attempts = [];
-    const f = fixture({ assign: async (input) => {
-      attempts.push(clone(input)); if (attempts.length === 1) throw error(503);
-      return { grantId: 'saved-grant', taxFilingCaseRevision: 2 };
-    } });
-    await f.controller.open('case-a'); await choose(f.controller); await f.controller.assignStaff();
-    assert.equal(f.controller.getSnapshot().picker.uncertain, true);
-    f.controller.setAssignmentKind('primary'); f.controller.setAssignmentReason('Do not change original'); f.controller.closePicker();
-    await f.controller.retryAssignment();
-    assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
-    assert.equal(f.controller.getSnapshot().notice, 'assigned');
+    for (const failure of [error(500), error(503), new TypeError('Synthetic network failure')]) {
+      const attempts = [];
+      const f = fixture({ assign: async (input) => {
+        attempts.push(clone(input)); if (attempts.length === 1) throw failure;
+        return { grantId: 'saved-grant', taxFilingCaseRevision: 2 };
+      } });
+      await f.controller.open('case-a'); await choose(f.controller); await f.controller.assignStaff();
+      assert.equal(f.controller.getSnapshot().picker.uncertain, true);
+      assert.equal(f.controller.getSnapshot().notice, 'assignmentFailed');
+      assert.equal(f.controller.getSnapshot().picker.error, 'assignmentFailed');
+      f.controller.setAssignmentKind('primary'); f.controller.setAssignmentReason('Do not change original'); f.controller.closePicker();
+      await f.controller.retryAssignment();
+      assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
+      assert.equal(f.controller.getSnapshot().notice, 'assigned');
+    }
+  });
+  await t.test('known assignment rejection permits correction and keeps notice and picker error consistent', async () => {
+    for (const status of [400, 409]) {
+      const attempts = [];
+      const f = fixture({ assign: async (input) => {
+        attempts.push(clone(input)); if (attempts.length === 1) throw error(status);
+        return { grantId: 'saved-grant', taxFilingCaseRevision: 2 };
+      } });
+      await f.controller.open('case-a'); await choose(f.controller); await f.controller.assignStaff();
+      const rejected = f.controller.getSnapshot();
+      const notice = status === 400 ? 'assignmentRejected' : 'changed';
+      assert.equal(rejected.notice, notice); assert.equal(rejected.picker.error, notice);
+      assert.equal(rejected.phase, 'ready'); assert.equal(rejected.picker.submitting, false);
+      assert.equal(rejected.picker.uncertain, false); assert.equal(rejected.picker.open, true);
+      await f.controller.retryAssignment(); assert.equal(attempts.length, 1);
+      f.controller.setAssignmentKind('primary'); f.controller.setAssignmentReason('Corrected assignment');
+      await f.controller.assignStaff();
+      assert.equal(attempts.length, 2); assert.equal(attempts[1].kind, 'primary');
+      assert.equal(attempts[1].reason, 'Corrected assignment');
+      assert.notEqual(attempts[1].requestId, attempts[0].requestId);
+      assert.equal(f.controller.getSnapshot().notice, 'assigned');
+    }
+  });
+  await t.test('mutation session expiry or access loss still clears pending retries and protected state', async () => {
+    for (const status of [401, 403]) {
+      for (const action of ['reply', 'assign']) {
+        let attempts = 0;
+        const f = fixture({ [action]: async () => { attempts++; throw error(status); } });
+        await f.controller.open('case-a'); f.controller.setDraft('Private unsent text'); await choose(f.controller);
+        if (action === 'reply') await f.controller.sendReply(); else await f.controller.assignStaff();
+        const state = f.controller.getSnapshot();
+        assert.equal(state.phase, 'unavailable'); assert.equal(state.workspace, null);
+        assert.equal(state.draft, ''); assert.equal(state.picker.open, false);
+        assert.equal(state.notice, status === 401 ? 'sessionExpired' : 'accessLost');
+        assert.equal(state.replyUncertain, false); assert.equal(state.picker.uncertain, false);
+        assert.ok(!JSON.stringify(state).includes('Synthetic private error'));
+        await f.controller.retryReply(); await f.controller.retryAssignment(); assert.equal(attempts, 1);
+      }
+    }
+  });
+  await t.test('message pagination failure keeps the current workspace and names only the failed page', async () => {
+    for (const failure of [error(400), error(503), new TypeError('Synthetic network failure')]) {
+      const initial = envelope('case-a', { after: '1' }); let pages = 0;
+      const f = fixture({ read: async ({ after }) => {
+        if (!after) return clone(initial);
+        if (++pages === 1) throw failure;
+        const next = envelope(); next.workspace.messages = [message('2')]; return next;
+      } });
+      await f.controller.open('case-a'); f.controller.setDraft('Keep my draft'); await f.controller.loadMoreMessages();
+      const state = f.controller.getSnapshot();
+      assert.equal(state.notice, 'moreMessagesFailed'); assert.equal(state.phase, 'ready');
+      assert.equal(state.loadingMessages, false); assert.equal(state.draft, 'Keep my draft');
+      assert.equal(state.workspace.nextAfter, '1');
+      assert.deepEqual(state.workspace.messages.map((row) => row.number), ['1']);
+      assert.equal(state.workspace.supportTeam.members[0].fullName, 'Amina Wanjiku');
+      await f.controller.loadMoreMessages();
+      assert.deepEqual(f.controller.getSnapshot().workspace.messages.map((row) => row.number), ['1', '2']);
+      assert.equal(f.controller.getSnapshot().notice, null);
+    }
+    const initialFailure = fixture({ read: async () => { throw error(503); } });
+    await initialFailure.controller.open('case-a');
+    assert.equal(initialFailure.controller.getSnapshot().notice, 'loadFailed');
+    assert.equal(initialFailure.controller.getSnapshot().phase, 'error');
+    assert.equal(initialFailure.controller.getSnapshot().workspace, null);
+  });
+  await t.test('message pagination preserves session, access and conflict notices', async () => {
+    for (const status of [401, 403, 409]) {
+      const f = fixture({ read: async ({ after }) => {
+        if (after) throw error(status);
+        return envelope('case-a', { after: '1' });
+      } });
+      await f.controller.open('case-a'); f.controller.setDraft('Current viewer only'); await f.controller.loadMoreMessages();
+      const state = f.controller.getSnapshot();
+      assert.equal(state.notice, status === 401 ? 'sessionExpired' : status === 403 ? 'accessLost' : 'changed');
+      assert.equal(state.loadingMessages, false);
+      assert.equal(state.phase, status === 409 ? 'ready' : 'unavailable');
+      assert.equal(state.draft, status === 409 ? 'Current viewer only' : '');
+      assert.equal(state.workspace?.taxFilingCase.id ?? null, status === 409 ? 'case-a' : null);
+    }
   });
   await t.test('known assignment success plus refresh failure never offers a blind resubmission', async () => {
     let reads = 0;

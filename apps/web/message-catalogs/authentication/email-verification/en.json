@@ -9,7 +9,7 @@
     "description": "Your documents, questions and next steps—with human care along the way."
   },
   "heading": "Check your email",
-  "description": "Open the verification link we sent, then return here to continue.",
+  "description": "Open the verification link in your email, then follow the instructions to continue.",
   "sentTo": "Verification link sent to {email}.",
   "checkStatus": "I have verified my email",
   "checking": "Checking your verification status…",
@@ -23,5 +23,5 @@
   "consumedLink": "This link was already used. Check your verification status to continue.",
   "verified": "Email verified. Authenticator setup is still required.",
   "continue": "Set up authenticator",
-  "changeEmail": "Change email address"
+  "changeEmail": "Use a different email address"
 }

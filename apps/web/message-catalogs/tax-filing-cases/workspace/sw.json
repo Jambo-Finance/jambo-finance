@@ -54,7 +54,7 @@
   "assignPrimary": "Msaada mkuu — badilisha mgawo mkuu wa sasa, ikiwa upo",
   "assignAdditional": "Msaada wa ziada — hifadhi mgawo mkuu wa sasa",
   "assignmentReason": "Sababu ya mgawo huu",
-  "primaryWarning": "Ukichagua msaada mkuu, mgawo mkuu wa sasa utabadilishwa ikiwa upo. Ukiongeza msaidizi mwingine, mgawo mkuu uliopo unapaswa kubaki.",
+  "primaryWarning": "Ukichagua msaada mkuu, mgawo mkuu wa sasa utabadilishwa ikiwa upo. Ukiongeza msaidizi mwingine, mgawo mkuu uliopo utabaki.",
   "assign": "Thibitisha mgawo",
   "assigning": "Inahifadhi mgawo…",
   "retryAssignment": "Jaribu tena mgawo wa awali",
@@ -73,7 +73,10 @@
     "assigned": "Mgawo umehifadhiwa na orodha ya timu imesasishwa.",
     "assignmentSavedRefreshFailed": "Mgawo umehifadhiwa, lakini sehemu hii haikuweza kupakiwa upya. Pakia upya; usitume mgawo tena.",
     "teamFailed": "Hatukuweza kuonyesha wanatimu zaidi. Jaribu tena.",
-    "staffFailed": "Orodha ya wafanyakazi haikuweza kupakiwa. Jaribu tena."
+    "staffFailed": "Orodha ya wafanyakazi haikuweza kupakiwa. Jaribu tena.",
+    "replyRejected": "Jibu lako halikukubaliwa. Lipitie kisha ujaribu tena. Tatizo likiendelea, pakia sehemu hii upya.",
+    "assignmentRejected": "Mgawo haukukubaliwa. Pitia taarifa ulizoingiza kisha ujaribu tena. Tatizo likiendelea, pakia sehemu hii upya.",
+    "moreMessagesFailed": "Hatukuweza kupakia ujumbe zaidi. Jaribu tena."
   },
   "replyLimit": "Tumia jibu fupi zaidi (kiwango cha juu ni 32KB za maandishi).",
   "assignmentReasonLimit": "Tumia sababu fupi zaidi (kiwango cha juu ni 1KB ya maandishi).",

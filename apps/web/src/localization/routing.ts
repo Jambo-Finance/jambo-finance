@@ -4,7 +4,8 @@ export const routing = defineRouting({
   locales: ["en", "sw"],
   defaultLocale: "en",
   localePrefix: "always",
-  localeDetection: true,
+  // Explicit URL prefixes select the language; unprefixed links start in English.
+  localeDetection: false,
   localeCookie: {
     name: "JAMBO_FINANCE_LOCALE",
     path: "/",

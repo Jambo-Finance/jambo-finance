@@ -22,7 +22,7 @@ export async function generateMetadata({
   const title = t("title");
   const description = t("description");
   const image = {
-    url: "/images/homepage-social-preview.png",
+    url: locale === "sw" ? "/images/homepage-social-preview.sw.png" : "/images/homepage-social-preview.png",
     width: 1200,
     height: 630,
     type: "image/png",

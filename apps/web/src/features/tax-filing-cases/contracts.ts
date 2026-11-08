@@ -29,6 +29,7 @@ export interface WorkspacePort {
 }
 
 export type Notice = 'loadFailed' | 'accessLost' | 'sessionExpired' | 'sendFailed' | 'assignmentFailed'
+  | 'replyRejected' | 'assignmentRejected' | 'moreMessagesFailed'
   | 'changed' | 'sent' | 'assigned' | 'assignmentSavedRefreshFailed' | 'teamFailed' | 'staffFailed';
 export type PickerState = { open: boolean; loading: boolean; submitting: boolean; uncertain: boolean;
   staff: StaffMember[]; nextAfterUserId: string | null; selectedUserId: string | null;

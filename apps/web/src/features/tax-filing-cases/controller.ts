@@ -140,7 +140,7 @@ export function createWorkspaceController(port: WorkspacePort, options: { newId?
         ...(!envelope.workspace.permissions.pickSupportStaff ? { picker: emptyPicker() } : {}) });
     } catch (error) {
       if (!active('messages', ticket)) return;
-      if (!failure(error, 'loadFailed')) update({ loadingMessages: false });
+      if (!failure(error, 'moreMessagesFailed')) update({ loadingMessages: false });
     }
   }
   async function loadMoreTeam() {
@@ -208,8 +208,9 @@ export function createWorkspaceController(port: WorkspacePort, options: { newId?
         workspace: { ...state.workspace, messages: unique([...state.workspace.messages, receipt], (row) => row.id) } });
     } catch (error) {
       if (!active('reply', ticket)) return;
-      if (failure(error, 'sendFailed')) return;
-      if (statusOf(error) === 409 || statusOf(error) === 400) pendingReply = null;
+      const status = statusOf(error);
+      if (failure(error, status === 400 ? 'replyRejected' : 'sendFailed')) return;
+      if (status === 409 || status === 400) pendingReply = null;
       update({ sending: false, replyUncertain: !!pendingReply });
     }
   }
@@ -246,10 +247,12 @@ export function createWorkspaceController(port: WorkspacePort, options: { newId?
       else if (state.phase === 'ready') update({ notice: 'assigned' });
     } catch (error) {
       if (!active('assignment', ticket)) return;
-      if (failure(error, 'assignmentFailed')) return;
-      if (statusOf(error) === 409 || statusOf(error) === 400) pendingAssignment = null;
+      const status = statusOf(error);
+      const notice = status === 400 ? 'assignmentRejected' : 'assignmentFailed';
+      if (failure(error, notice)) return;
+      if (status === 409 || status === 400) pendingAssignment = null;
       update({ picker: { ...state.picker, submitting: false, uncertain: !!pendingAssignment,
-        error: statusOf(error) === 409 ? 'changed' : 'assignmentFailed' } });
+        error: status === 409 ? 'changed' : notice } });
     }
   }
   async function assignStaff() {
