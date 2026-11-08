@@ -17,9 +17,11 @@ history **offline**. Only explicit `--connect` opens a connection and runs
 database-enforced read-only inspections. A read-only Neon connection can still
 wake compute and consume its allowance. The November7 read-only inventory has
 selected an existing development project with PostgreSQL18.6; its bootstrap role
-is not an application runtime. No migration or founder grant has been performed
-by this tool. Follow the [staged cutover plan](neon-cutover.md); remote changes
-and application cutover remain held.
+is not an application runtime. The separately authorized November8 release has
+installed the reviewed migrations/restricted roles and passed native synthetic
+acceptance. Its branch is now `development`. This tool still performs no migration
+or founder grant. Follow the [staged cutover plan](neon-cutover.md); the running
+app's connection switch and real founder onboarding remain separate.
 
 ## Reviewed inputs
 

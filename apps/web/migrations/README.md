@@ -1,4 +1,16 @@
-# Tax filing case migrations: generated for review
+# Tax filing case migrations and release history
+
+**November8 development Neon application:** The owner authorized the reviewed
+0000–0008 chain and restricted SQL service roles in project
+`jambo-finance-development`, branch `development` (renamed from `production` with
+the same branch ID/endpoint). Actual schema/history/ownership/effective rights
+match the PostgreSQL18.6 rehearsal; rerun is no-op. Remote native Auth/case tests
+passed and all synthetic records were removed. No real founder account or public
+route was enabled, and the running app's local connection remains unchanged.
+See [the initial release tool](../scripts/apply-neon-development.md) and
+[cutover sequence](../scripts/neon-cutover.md). The following local-database
+paragraphs retain their dated scope; this applies no new SQL migration and
+rewrites no historical SQL/snapshot/journal entry.
 
 **November7 local application:** the owner's existing development database now has
 0004–0007 applied through the guarded Auth cutover, with a private backup/restore

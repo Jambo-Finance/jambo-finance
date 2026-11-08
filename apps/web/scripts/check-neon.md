@@ -39,3 +39,11 @@ is suitable here only for the explicitly read-only operator check; never copy it
 into normal Jambo runtime settings. The current local Auth environment remains
 separate, and production Auth routes remain closed. A new checker run reports
 actual metadata rather than assuming those earlier observations still hold.
+
+The separately authorized November8 development release has since installed
+0000–0008 and the three restricted service roles, passed full preflight and remote
+synthetic Auth/case acceptance, and renamed the same branch to `development`.
+Root `.neon`/`NEON_BRANCH` labels were updated without changing URLs; the active
+web environment remains separate. This limited checker intentionally still
+reports `applicationReady:false`; use the reviewed full preflight and
+[release receipts](apply-neon-development.md) for schema/role/flow acceptance.

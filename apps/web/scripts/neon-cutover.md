@@ -1,15 +1,27 @@
 # Reviewed Neon cutover sequence — not an apply command
 
+**November8 development execution:** The owner authorized and completed the
+initial development release using [the preview-first release tool](apply-neon-development.md).
+All0000–0008 migrations and three restricted service roles are installed. The
+full schema/history/ownership/ACL preflight, verified TLS1.3 pooler, interactive
+transactions/savepoints and fourteen actual native Auth/case acceptance checkpoints
+passed. Five synthetic users and their records were removed; all fifteen app
+tables are empty again. The owner also renamed the branch to `development`,
+preserving its ID/endpoint/database/roles. The running app's connection setting,
+real founder access and production route exposure remain unchanged. The Auth
+chat owns the separately requested read-only app-connection review and mode choice.
+
 This plan prepares the existing `jambo-finance-development` project for the next
-owner-authorized database step. It does not change Neon, credentials, application
+owner-authorized application step. The document itself does not change Neon, credentials, application
 environment files, Auth routes, migrations or real staff permissions. The current
 application still uses its existing local database. Keep self-hosted Better Auth;
 do not enable managed Neon Auth or split Auth and cases into different databases.
 
 The last read-only target inventory observed PostgreSQL18.6, Ohio
-(`aws-us-east-2`), project `lucky-mud-36999140`, branch `production`
+(`aws-us-east-2`), project `lucky-mud-36999140`, branch `development`
 (`br-muddy-poetry-bdig5pqy`), database `neondb`. The project name identifies it as
-development; the branch name alone does not make it a production environment.
+development. The owner renamed the original `production` branch on November8;
+the same branch ID, endpoint, database and roles were retained.
 The bootstrap login is `neondb_owner` and is too privileged for the application.
 That inventory observed no application relations; re-inspect before changing it.
 
@@ -35,6 +47,11 @@ PgBouncer and does not suspend. It proves neither remote transport/security nor
 Neon pooling, cold-start latency, provider ACL behavior or production capacity.
 
 ## Future steps, in order
+
+Steps1–6 below describe the now-completed initial development release. Step7 has
+the bounded synthetic acceptance above; it does not establish cold-resume, actual
+network-fault/uncertain-COMMIT, load/memory, hardware or public-browser acceptance.
+Steps8–9 remain separate and must not be inferred from the database release.
 
 1. **Freeze the release and target.** Reconfirm project/branch/compute/database,
    PostgreSQL major, current migration journal and source hashes. Review the

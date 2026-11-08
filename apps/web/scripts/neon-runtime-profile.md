@@ -10,6 +10,13 @@ connection are not approval. The owner-local receipt is
 `docs/output/neon-pg18-rehearsal-2026-11-07/`; the maintained tests reproduce the
 acceptance, including real failures when required grants are deliberately removed.
 
+The separately authorized November8 development release installed this exact
+default profile on `jambo_web`. Full remote schema/ACL preflight and fourteen
+native Auth/case checkpoints passed through the verified Neon pooler without
+widening grants. All synthetic rows were removed. This is development evidence;
+the descriptor's candidate status does not approve production or a running-app
+connection switch. See [release guidance](apply-neon-development.md).
+
 The source is Auth's [November7 ACL proposal](../../../docs/output/authentication-email-readiness/local-onboarding-2026-11-07/neon-runtime-acl.md)
 and the maintained [case grant contract](../migrations/README.md). Auth and Case
 share one logical database per environment: case/session locks and foreign keys
