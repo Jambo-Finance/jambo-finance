@@ -1,0 +1,24 @@
+{
+  "Actions": {
+    "home": "Rudi kwenye ukurasa wa mwanzo",
+    "back": "Rudi nyuma",
+    "retry": "Jaribu tena"
+  },
+  "NotFound": {
+    "heading": "Ukurasa haujapatikana",
+    "description": "Angalia anwani, au rudi kwenye ukurasa wa mwanzo.",
+    "Metadata": {
+      "title": "Ukurasa haujapatikana | Jambo Finance",
+      "description": "Ukurasa huu haujapatikana. Rudi kwenye ukurasa wa mwanzo wa Jambo Finance."
+    }
+  },
+  "Unexpected": {
+    "heading": "Hatukuweza kufungua ukurasa huu",
+    "description": "Jaribu tena, au rudi kwenye ukurasa wa mwanzo."
+  },
+  "Global": {
+    "home": "Ukurasa wa mwanzo wa Kiswahili",
+    "documentTitle": "Ukurasa haupatikani",
+    "metadataDescription": "Ukurasa huu haukuweza kufunguliwa. Jaribu tena au rudi kwenye ukurasa wa mwanzo wa Jambo Finance."
+  }
+}

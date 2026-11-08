@@ -6,15 +6,9 @@ import { notFound } from 'next/navigation';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import { routing } from '@/localization/routing';
 import { FaviconTheme } from '@/components/branding/favicon-theme';
+import { outfitFont } from '@/components/branding/outfit-font';
+import { getNotFoundMetadata } from '@/components/error-pages/error-metadata';
 import '@/app/globals.css';
-
-const outfit = localFont({
-  src: '../../fonts/outfit-variable.woff2',
-  weight: '100 900',
-  style: 'normal',
-  display: 'swap',
-  variable: '--font-jambo-finance-sans',
-});
 
 const fingerPaint = localFont({
   src: '../../fonts/jambo-finance-paint-en-sw-regular.woff2',
@@ -37,7 +31,9 @@ export async function generateMetadata({
   const { locale } = await params;
 
   if (!hasLocale(routing.locales, locale)) {
-    notFound();
+    // Rendering still rejects this locale below; metadata must not recurse into
+    // the invalid locale's request configuration during native 404 recovery.
+    return getNotFoundMetadata(routing.defaultLocale);
   }
 
   const t = await getTranslations({ locale, namespace: 'Metadata' });
@@ -67,7 +63,7 @@ export default async function LocaleLayout({
   return (
     <html
       lang={locale === 'sw' ? 'sw-TZ' : 'en'}
-      className={`${outfit.variable} ${fingerPaint.variable}`}
+      className={`${outfitFont.variable} ${fingerPaint.variable}`}
       data-theme='light'
       suppressHydrationWarning
     >

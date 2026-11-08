@@ -13,7 +13,7 @@ const navigationIcons = {
 };
 
 // Keep upcoming destinations visible without linking to pages that do not exist.
-export function PublicNavigationLinks({ labels, icons = false }: { labels: PublicLinkLabels; icons?: boolean }) {
+export function PublicNavigationLinks({ labels, icons = false, howItWorksHref = "#welcome-begin" }: { labels: PublicLinkLabels; icons?: boolean; howItWorksHref?: string }) {
   const content = (destination: keyof PublicLinkLabels) => (
     <>
       {icons && (
@@ -26,7 +26,7 @@ export function PublicNavigationLinks({ labels, icons = false }: { labels: Publi
   );
   return (
     <>
-      <a href="#welcome-begin">{content("howItWorks")}</a>
+      <a href={howItWorksHref}>{content("howItWorks")}</a>
       {(["about", "contact", "blog"] as const).map(destination => (
         <button
           key={destination}

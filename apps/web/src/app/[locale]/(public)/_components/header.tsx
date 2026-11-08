@@ -8,6 +8,8 @@ import { PublicMenu } from "./public-menu";
 
 type PublicHeaderProps = {
   currentLocale: Locale;
+  howItWorksHref?: string;
+  appearance?: "hero" | "surface";
   labels: PublicLinkLabels & {
     home: string;
     navigation: string;
@@ -22,14 +24,16 @@ type PublicHeaderProps = {
 export function PublicHeader({
   currentLocale,
   labels,
+  howItWorksHref,
+  appearance = "hero",
 }: PublicHeaderProps) {
   const themeLabels = { toNight: labels.toNight, toDay: labels.toDay };
 
   return (
-    <header className="public-header">
-      <Logo locale={currentLocale} homeLabel={labels.home} appearance="shadow" />
+    <header className="public-header" data-appearance={appearance}>
+      <Logo locale={currentLocale} homeLabel={labels.home} appearance={appearance === "hero" ? "shadow" : "plain"} />
       <nav className="public-page-links" aria-label={labels.navigation}>
-        <PublicNavigationLinks labels={labels} />
+        <PublicNavigationLinks labels={labels} howItWorksHref={howItWorksHref} />
       </nav>
       <div className="public-navigation">
         <LanguageSelector
@@ -44,7 +48,7 @@ export function PublicHeader({
         </span>
       </div>
       <PublicMenu labels={labels}>
-        <PublicNavigationLinks labels={labels} icons />
+        <PublicNavigationLinks labels={labels} icons howItWorksHref={howItWorksHref} />
       </PublicMenu>
     </header>
   );

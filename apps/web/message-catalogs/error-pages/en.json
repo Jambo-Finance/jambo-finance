@@ -1,0 +1,24 @@
+{
+  "Actions": {
+    "home": "Back to homepage",
+    "back": "Go back",
+    "retry": "Try again"
+  },
+  "NotFound": {
+    "heading": "We couldn’t find that page",
+    "description": "Check the address, or return to the homepage.",
+    "Metadata": {
+      "title": "Page not found | Jambo Finance",
+      "description": "This page could not be found. Return to the Jambo Finance homepage."
+    }
+  },
+  "Unexpected": {
+    "heading": "We couldn’t load this page",
+    "description": "Try again, or return to the homepage."
+  },
+  "Global": {
+    "home": "English homepage",
+    "documentTitle": "Page unavailable",
+    "metadataDescription": "This page could not be loaded. Try again or return to the Jambo Finance homepage."
+  }
+}
