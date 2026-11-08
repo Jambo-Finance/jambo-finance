@@ -386,3 +386,81 @@ test('a success-shaped sign-in receipt cannot finish reauthentication using the 
   assert.equal((await store.signIn('fixture@example.invalid', 'synthetic')).ok, false);
   assert.equal(store.getSnapshot().reauthenticating, true); assert.equal(store.getSnapshot().screen, 'sign-in');
 });
+
+test('ended or unavailable sign-in challenges display restart guidance until the existing Back action', async () => {
+  const failures = [
+    ['TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 400, 'native.challengeEnded'],
+    ['TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 429, 'native.challengeEnded'],
+    ['INVALID_TWO_FACTOR_COOKIE', 401, 'native.signInAttemptUnavailable'],
+    ['TWO_FACTOR_COOKIE_NOT_FOUND', 401, 'native.signInAttemptUnavailable'],
+    ['CHALLENGE_NOT_FOUND', 400, 'native.signInAttemptUnavailable'],
+    ['OTP_HAS_EXPIRED', 400, 'native.codeExpired'],
+  ];
+  for (const method of ['totp', 'recovery-code']) {
+    for (const [code, status, message] of failures) {
+      const { store, client } = fixture({ state: 'signed-out' });
+      client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+      await store.signIn('fixture@example.invalid', 'synthetic');
+      let verifications = 0;
+      client[method === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = async () => {
+        verifications++; return { error: { code, status } };
+      };
+      assert.deepEqual(await store.verifyChallenge('123456', method), { ok: false, message });
+      assert.equal(store.getSnapshot().screen, 'challenge'); // Local form alert remains mounted.
+      assert.equal(store.getSnapshot().challengePending, false);
+      assert.equal(store.getSnapshot().status.state, 'signed-out');
+      assert.equal((await store.verifyChallenge('123456', method)).message, 'native.signInAttemptUnavailable');
+      assert.equal(verifications, 1); // Never resubmit the known dead challenge.
+      store.navigate('sign-in'); assert.equal(store.getSnapshot().screen, 'sign-in');
+      await store.signIn('fixture@example.invalid', 'synthetic');
+      assert.equal(store.getSnapshot().challengePending, true);
+      assert.equal((await store.verifyChallenge('123456', method)).message, message);
+      assert.equal(verifications, 2); // A fresh sign-in may create a new native attempt.
+    }
+  }
+});
+
+test('temporary challenge limits retain the current attempt and allow retry after waiting', async () => {
+  for (const code of ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED', 'UNKNOWN_HTTP_LIMIT']) {
+    const { store, client } = fixture({ state: 'signed-out' });
+    client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+    await store.signIn('fixture@example.invalid', 'synthetic');
+    let verifications = 0;
+    client.verifyTotp = async () => { verifications++; return { error: { code, status: 429 }, retryAfterSeconds: 3 }; };
+    assert.equal((await store.verifyChallenge('123456', 'totp')).message, 'native.rateLimited');
+    assert.equal(store.getSnapshot().screen, 'challenge'); assert.equal(store.getSnapshot().challengePending, true);
+    assert(store.getSnapshot().resendAvailableAt > Date.now());
+    await store.verifyChallenge('123456', 'totp'); assert.equal(verifications, 2);
+  }
+});
+
+test('passkey ceremony failure retains sign-in or optional setup choices without claiming code expiry', async () => {
+  for (const code of ['CHALLENGE_NOT_FOUND', 'INVALID_TWO_FACTOR_COOKIE']) {
+    const anonymous = fixture({ state: 'signed-out' }); anonymous.store.navigate('sign-in');
+    anonymous.client.signInWithPasskey = async () => ({ error: { code, status: 400 } });
+    assert.equal((await anonymous.store.signInWithPasskey()).message, 'native.passkeyRequestUnconfirmed');
+    assert.equal(anonymous.store.getSnapshot().screen, 'sign-in');
+    assert.equal(anonymous.store.getSnapshot().status.state, 'signed-out');
+    const setup = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+      recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+    await setup.store.refresh(); setup.store.navigate('passkey-setup');
+    setup.client.addPasskey = async () => ({ error: { code, status: 400 } });
+    assert.equal((await setup.store.addPasskey('Fixture')).message, 'native.passkeyRequestUnconfirmed');
+    assert.equal(setup.store.getSnapshot().screen, 'passkey-setup');
+    assert.equal(setup.store.getSnapshot().status.state, 'authenticated');
+    assert.equal(setup.store.getSnapshot().status.hasPasskey, false);
+    setup.store.navigate('setup-complete'); assert.equal(setup.store.getSnapshot().screen, 'setup-complete');
+  }
+});
+
+test('authenticated enrollment does not receive sign-in expiry instructions for an unconfirmed ceremony', async () => {
+  for (const code of ['CHALLENGE_NOT_FOUND', 'INVALID_TWO_FACTOR_COOKIE', 'OTP_HAS_EXPIRED']) {
+    const { store, client } = fixture(); await store.refresh(); await store.initializeAuthenticator('synthetic');
+    const before = store.getSnapshot();
+    client.verifyTotp = async () => ({ error: { code, status: 400 } });
+    assert.equal((await store.verifyAuthenticator('123456')).message, 'native.requestUnconfirmed');
+    assert.equal(store.getSnapshot().screen, before.screen);
+    assert.equal(store.getSnapshot().status, before.status);
+    assert.equal(store.getSnapshot().batch, before.batch);
+  }
+});

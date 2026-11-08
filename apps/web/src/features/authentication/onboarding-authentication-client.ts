@@ -124,16 +124,25 @@ export function createNativeAuthenticationClient(origin: string): NativeAuthenti
 
 export function mapNativeAuthenticationError(
   result: NativeAuthenticationResult,
-  operation?: 'credentials' | 'password' | 'code' | 'passkey' | 'logout',
+  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'passkey' | 'logout',
 ): NativeOnboardingMessage {
   if (operation === 'logout') return 'native.logoutUnconfirmed';
   const code = result.error?.code;
-  if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
+  // This native error consumes the sign-in challenge; a temporary HTTP limit
+  // cannot turn it back into an attempt that can be resumed by waiting.
+  if (code === 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE') return 'native.challengeEnded';
+  if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
   if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
   if (code === 'INVALID_PASSWORD') return operation === 'credentials' ? 'native.invalidCredentials' : 'native.passwordRequired';
   if (['INVALID_CODE', 'INVALID_BACKUP_CODE'].includes(code ?? '')) return 'native.codeInvalid';
-  if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) return 'native.codeExpired';
+  if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'TWO_FACTOR_COOKIE_NOT_FOUND', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) {
+    if (operation === 'passkey') return 'native.passkeyRequestUnconfirmed';
+    if (operation === 'challenge') return code === 'OTP_HAS_EXPIRED' ? 'native.codeExpired' : 'native.signInAttemptUnavailable';
+    // Enrollment verification has an existing session. A missing ceremony does
+    // not establish expiry or that restarting sign-in is its recovery action.
+    return 'native.requestUnconfirmed';
+  }
   if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
   if (['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
   if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';

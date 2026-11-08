@@ -171,7 +171,7 @@ export function createNativeOnboardingStore(options: {
     return status?.state === 'authenticated' && status.account.id === id;
   }
   async function confirmedSignIn(epoch: number, result: NativeAuthenticationResult, factor?: 'totp' | 'passkey' | 'recovery-code') {
-    if (result.error) return nativeFailure(result, factor ? 'code' : 'credentials');
+    if (result.error) return nativeFailure(result, factor === 'passkey' ? 'passkey' : factor ? 'challenge' : 'credentials');
     const status = await awaitCurrent(epoch, readCurrent(epoch));
     if (status?.state !== 'authenticated' || (factor && status.session.factorMethod !== factor)) return failed('native.requestUnconfirmed');
     if (snapshot.reauthenticating && reauthenticationSessionId === status.session.id) return failed('native.requestUnconfirmed');
@@ -253,10 +253,15 @@ export function createNativeOnboardingStore(options: {
     },
     verifyChallenge(code: string, method: 'totp' | 'recovery-code') {
       return exclusively(async epoch => {
+        if (snapshot.screen === 'challenge' && !snapshot.challengePending) return failed('native.signInAttemptUnavailable');
         const result = await awaitCurrent(epoch, method === 'totp' ? options.client.verifyTotp(code) : options.client.verifyRecoveryCode(code));
         if (result.error) {
-          const rejection = nativeFailure(result, 'code');
-          if (['INVALID_TWO_FACTOR_COOKIE', 'TWO_FACTOR_COOKIE_NOT_FOUND', 'UNAUTHORIZED'].includes(result.error.code)) {
+          const rejection = nativeFailure(result, 'challenge');
+          if (!rejection.ok && ['native.challengeEnded', 'native.signInAttemptUnavailable', 'native.codeExpired'].includes(rejection.message)) {
+            // Keep this panel mounted so its local error displays the restart
+            // guidance. Its existing Back to sign-in action performs navigation.
+            update({ challengePending: false });
+          } else if (result.error.code === 'UNAUTHORIZED') {
             update({ challengePending: false, screen: 'sign-in' });
           }
           return rejection;

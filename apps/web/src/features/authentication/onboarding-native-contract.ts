@@ -21,6 +21,7 @@ export type NativeOnboardingMessage =
   | 'native.requestError' | 'native.invalidCredentials' | 'native.passwordRequired'
   | 'native.signInRequired' | 'native.emailUnverified' | 'native.codeInvalid'
   | 'native.codeExpired' | 'native.rateLimited' | 'native.setupChanged'
+  | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'
   | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
   | 'native.passkeyUnavailable' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed';
 

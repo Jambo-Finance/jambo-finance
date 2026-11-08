@@ -34,7 +34,7 @@
     "existing-account": "Existing account response",
     "email-invalid": "Invalid email link",
     "native": {
-      "requestError": "We could not complete the request. Check your connection and try again.",
+      "requestError": "We could not complete the request. Try again.",
       "invalidCredentials": "We could not sign you in. Check your email and password, then try again.",
       "passwordRequired": "Enter your current password to continue.",
       "signInRequired": "Sign in again to continue setting up your account.",
@@ -45,8 +45,8 @@
       "setupChanged": "Your account setup changed. Check its current status before continuing.",
       "requestUnconfirmed": "We could not confirm whether the request completed. Check your account setup before trying again.",
       "unavailable": "We could not check your account setup. Try again.",
-      "passkeyCancelled": "The passkey prompt was closed. Try again or use another available option.",
-      "passkeyUnavailable": "Passkeys are unavailable on this browser or device. Use another available option.",
+      "passkeyCancelled": "We could not confirm whether the passkey request completed. Try again or use another available option.",
+      "passkeyUnavailable": "We could not complete this passkey request. Use another available option.",
       "passkeyDuplicate": "This passkey is already registered. Use another passkey or continue with your current account setup.",
       "logoutUnconfirmed": "Sign-out is not confirmed. Try again before leaving this device.",
       "passwordLabel": "Password",
@@ -70,7 +70,10 @@
       "checkingSetup": "Checking account setup…",
       "signOut": "Sign out",
       "logoutPendingHeading": "Confirm sign-out",
-      "retryLogout": "Try signing out again"
+      "retryLogout": "Try signing out again",
+      "challengeEnded": "Too many verification attempts. Return to sign-in to start a new attempt.",
+      "signInAttemptUnavailable": "This sign-in attempt is no longer available. Return to sign-in to start a new one.",
+      "passkeyRequestUnconfirmed": "We could not confirm the passkey request. Try again or use another available option."
     }
   }
 }

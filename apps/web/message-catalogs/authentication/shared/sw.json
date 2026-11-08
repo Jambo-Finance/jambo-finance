@@ -34,7 +34,7 @@
     "existing-account": "Jibu la akaunti iliyopo",
     "email-invalid": "Kiungo batili cha barua pepe",
     "native": {
-      "requestError": "Hatukuweza kukamilisha ombi. Angalia muunganisho wako kisha ujaribu tena.",
+      "requestError": "Hatukuweza kukamilisha ombi. Jaribu tena.",
       "invalidCredentials": "Hatukuweza kukuingiza kwenye akaunti. Angalia barua pepe na nenosiri lako, kisha ujaribu tena.",
       "passwordRequired": "Weka nenosiri lako la sasa ili kuendelea.",
       "signInRequired": "Ingia tena ili kuendelea kuandaa akaunti yako.",
@@ -45,8 +45,8 @@
       "setupChanged": "Maandalizi ya akaunti yako yamebadilika. Angalia hali yake ya sasa kabla ya kuendelea.",
       "requestUnconfirmed": "Hatukuweza kuthibitisha kama ombi limekamilika. Angalia hali ya maandalizi ya akaunti yako kabla ya kujaribu tena.",
       "unavailable": "Hatukuweza kuangalia hali ya maandalizi ya akaunti yako. Jaribu tena.",
-      "passkeyCancelled": "Dirisha la passkey limefungwa. Jaribu tena au tumia chaguo jingine linalopatikana.",
-      "passkeyUnavailable": "Passkey hazipatikani kwenye kivinjari au kifaa hiki. Tumia chaguo jingine linalopatikana.",
+      "passkeyCancelled": "Hatukuweza kuthibitisha kama ombi la passkey limekamilika. Jaribu tena au tumia chaguo jingine linalopatikana.",
+      "passkeyUnavailable": "Hatukuweza kukamilisha ombi hili la passkey. Tumia chaguo jingine linalopatikana.",
       "passkeyDuplicate": "Passkey hii imesajiliwa tayari. Tumia passkey nyingine au endelea na maandalizi ya akaunti yako.",
       "logoutUnconfirmed": "Kutoka kwenye akaunti hakujathibitishwa. Jaribu tena kabla ya kuondoka kwenye kifaa hiki.",
       "passwordLabel": "Nenosiri",
@@ -70,7 +70,10 @@
       "checkingSetup": "Tunaangalia hali ya maandalizi ya akaunti…",
       "signOut": "Toka kwenye akaunti",
       "logoutPendingHeading": "Thibitisha kutoka kwenye akaunti",
-      "retryLogout": "Jaribu kutoka kwenye akaunti tena"
+      "retryLogout": "Jaribu kutoka kwenye akaunti tena",
+      "challengeEnded": "Umejaribu kuthibitisha mara nyingi sana. Rudi kwenye ukurasa wa kuingia ili kuanza jaribio jipya.",
+      "signInAttemptUnavailable": "Jaribio hili la kuingia halipatikani tena. Rudi kwenye ukurasa wa kuingia ili kuanza lingine.",
+      "passkeyRequestUnconfirmed": "Hatukuweza kuthibitisha kama ombi la passkey limekamilika. Jaribu tena au tumia chaguo jingine linalopatikana."
     }
   }
 }

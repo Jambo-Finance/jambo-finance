@@ -179,7 +179,6 @@ test('browser abort and unavailable capability names become safe passkey codes',
 test('known error meanings survive HTTP status overlap and unknown codes use a generic catalog key', () => {
   const { mapNativeAuthenticationError: map } = fixture();
   assert.equal(map({ error: { code: 'INVALID_CODE', status: 401 } }, 'code'), 'native.codeInvalid');
-  assert.equal(map({ error: { code: 'INVALID_TWO_FACTOR_COOKIE', status: 401 } }, 'code'), 'native.codeExpired');
   assert.equal(map({ error: { code: 'EMAIL_NOT_VERIFIED', status: 403 } }), 'native.emailUnverified');
   assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'credentials'), 'native.invalidCredentials');
   assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'password'), 'native.passwordRequired');
@@ -197,4 +196,54 @@ test('logout failure always remains unconfirmed; rate limits and passkey outcome
   assert.equal(map({ error: { code: 'PASSKEY_UNAVAILABLE' } }, 'passkey'), 'native.passkeyUnavailable');
   assert.equal(map({ error: { code: 'PASSKEY_ALREADY_REGISTERED' } }, 'passkey'), 'native.passkeyDuplicate');
   assert.equal(map({ error: { code: 'REQUEST_UNCONFIRMED' } }), 'native.requestUnconfirmed');
+});
+
+test('an exhausted challenge takes precedence over temporary throttling, including HTTP429', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  for (const status of [400, 429]) {
+    assert.equal(map({ error: { code: 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', status } }, 'challenge'), 'native.challengeEnded');
+    assert.equal(map({ error: { code: 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', status } }, 'logout'), 'native.logoutUnconfirmed');
+  }
+  for (const code of ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED', 'UNKNOWN_HTTP_LIMIT']) {
+    assert.equal(map({ error: { code, status: 429 } }, 'challenge'), 'native.rateLimited');
+  }
+});
+
+test('missing attempts do not claim expiry and use recovery appropriate to their operation', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  for (const code of ['INVALID_TWO_FACTOR_COOKIE', 'TWO_FACTOR_COOKIE_NOT_FOUND', 'CHALLENGE_NOT_FOUND']) {
+    const result = { error: { code, status: 400 } };
+    assert.equal(map(result, 'challenge'), 'native.signInAttemptUnavailable');
+    assert.equal(map(result, 'passkey'), 'native.passkeyRequestUnconfirmed');
+    for (const operation of ['code', 'password', 'credentials', undefined]) {
+      assert.equal(map(result, operation), 'native.requestUnconfirmed');
+    }
+    assert.equal(map(result, 'logout'), 'native.logoutUnconfirmed');
+  }
+  const expired = { error: { code: 'OTP_HAS_EXPIRED', status: 400 } };
+  assert.equal(map(expired, 'challenge'), 'native.codeExpired');
+  assert.equal(map(expired, 'passkey'), 'native.passkeyRequestUnconfirmed');
+  assert.equal(map(expired, 'code'), 'native.requestUnconfirmed');
+  assert.equal(map(expired), 'native.requestUnconfirmed');
+});
+
+test('unsupported or missing passkeys keep the neutral passkey key and other native meanings remain stable', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  for (const code of ['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT',
+    'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG']) {
+    assert.equal(map({ error: { code } }, 'passkey'), 'native.passkeyUnavailable');
+  }
+  const unchanged = {
+    'native.invalidCredentials': ['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'],
+    'native.codeInvalid': ['INVALID_CODE', 'INVALID_BACKUP_CODE'],
+    'native.signInRequired': ['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'],
+    'native.setupChanged': ['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'],
+    'native.passkeyCancelled': ['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'],
+    'native.passkeyDuplicate': ['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'],
+    'native.requestUnconfirmed': ['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'],
+    'native.unavailable': ['UNAVAILABLE'],
+  };
+  for (const [message, codes] of Object.entries(unchanged)) {
+    for (const code of codes) assert.equal(map({ error: { code } }, 'challenge'), message, code);
+  }
 });
