@@ -1,0 +1,23 @@
+{
+  "subject": "Kuna taarifa mpya kuhusu uwasilishaji | Jambo Finance",
+  "preheader": "Taarifa yako ya kodi ya shirikisho imetumwa. Bado inasubiri kukubaliwa.",
+  "category": "Taarifa ya uwasilishaji",
+  "heading": "Taarifa yako ya kodi imetumwa",
+  "intro": "Timu ya jalada lako imerekodi kuwa taarifa yako ya kodi ya shirikisho imetumwa. Bado inasubiri kukubaliwa.",
+  "cta": "Angalia hali ya uwasilishaji",
+  "advisory": "Kutumwa hakumaanishi kuwa imekubaliwa, marejesho ya kodi yametolewa au malipo ya kodi yamefanyika. Angalia hali ya kila mamlaka kando.",
+  "details": {
+    "case": {
+      "label": "Jalada",
+      "value": "{caseReference}"
+    },
+    "jurisdiction": {
+      "label": "Mamlaka",
+      "value": "Shirikisho"
+    },
+    "status": {
+      "label": "Hali",
+      "value": "Imetumwa; inasubiri kukubaliwa"
+    }
+  }
+}

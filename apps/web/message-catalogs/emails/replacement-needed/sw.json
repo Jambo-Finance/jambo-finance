@@ -1,0 +1,24 @@
+{
+  "subject": "Faili jingine linahitajika katika jalada lako | Jambo Finance",
+  "preheader": "Sehemu ya picha uliyopakia imekatika.",
+  "category": "Ombi la faili jingine",
+  "heading": "Tafadhali pakia faili jingine",
+  "intro": "Timu ya jalada lako haikuweza kusoma picha nzima ya hati iliyo kwenye orodha yako.",
+  "cta": "Angalia ombi la faili jingine",
+  "advisory": "Faili mbadala bado linahitaji ukaguzi wa usalama na ukaguzi wa timu. Kulipakia hakutamaliza ombi hili kiotomatiki.",
+  "details": {
+    "case": {
+      "label": "Jalada",
+      "value": "{caseReference}"
+    },
+    "item": {
+      "label": "Hati",
+      "value": "{itemName}"
+    },
+    "reason": {
+      "label": "Sababu",
+      "value": "Sehemu ya picha imekatika"
+    }
+  },
+  "message": "{message}"
+}

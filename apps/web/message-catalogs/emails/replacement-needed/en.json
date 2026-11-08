@@ -1,0 +1,24 @@
+{
+  "subject": "A replacement is needed in your case | Jambo Finance",
+  "preheader": "Part of the uploaded image is cut off.",
+  "category": "Replacement request",
+  "heading": "Please replace this upload",
+  "intro": "Your case team could not read the complete image for an item in your checklist.",
+  "cta": "View replacement request",
+  "advisory": "A replacement still needs checks and review. Uploading it will not automatically resolve the request.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "item": {
+      "label": "Item",
+      "value": "{itemName}"
+    },
+    "reason": {
+      "label": "Reason",
+      "value": "Part of the image is cut off"
+    }
+  },
+  "message": "{message}"
+}

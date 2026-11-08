@@ -1,0 +1,24 @@
+{
+  "subject": "A document request in your case | Jambo Finance",
+  "preheader": "Open your checklist to see the item and the requested action.",
+  "category": "Document request",
+  "heading": "Your team has requested a document",
+  "intro": "Your case team has requested a document. Open your checklist to see the item and why it is needed for your case.",
+  "cta": "View document request",
+  "advisory": "Upload documents through your account. Do not attach tax documents to an email.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "requester": {
+      "label": "Requested by",
+      "value": "{requesterName}"
+    },
+    "item": {
+      "label": "Item",
+      "value": "Identified in your document checklist"
+    }
+  },
+  "message": "{message}"
+}

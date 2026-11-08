@@ -1,0 +1,24 @@
+{
+  "subject": "Email feedback needs review | Jambo Finance",
+  "preheader": "A delivery-feedback event is awaiting founder review.",
+  "category": "Internal email operations",
+  "heading": "Email feedback needs review",
+  "intro": "A delivery-feedback event needs review by the founder responsible for email operations. Open the restricted record for the event details and next action.",
+  "cta": "Review email feedback",
+  "advisory": "A delivery problem does not change a client’s case status or remove their account access. Follow the approved feedback-handling process.",
+  "details": {
+    "event": {
+      "label": "Event",
+      "value": "Provider delivery feedback"
+    },
+    "owner": {
+      "label": "Review owner",
+      "value": "Founder email operations"
+    },
+    "status": {
+      "label": "Status",
+      "value": "Needs review"
+    }
+  },
+  "footer": "Internal notice for authorized founder reviewers. The Jambo Finance team."
+}

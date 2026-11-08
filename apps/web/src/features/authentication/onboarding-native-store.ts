@@ -227,18 +227,18 @@ export function createNativeOnboardingStore(options: {
       } else if ((screen === 'passkey-setup' || screen === 'setup-complete') && status.setupComplete) update({ screen });
       else if (screen === nextScreen(status)) update({ screen });
     },
-    register(values: RegistrationValues) {
+    register(values: RegistrationValues, pageLanguage?: string) {
       return exclusively(async epoch => {
-        const result = await awaitCurrent(epoch, options.client.signUp({ name: values.name.trim(), email: values.email.trim(), password: values.password, callbackURL: options.callbackURL }));
+        const result = await awaitCurrent(epoch, options.client.signUp({ name: values.name.trim(), email: values.email.trim(), password: values.password, callbackURL: options.callbackURL }, pageLanguage));
         if (result.error) return nativeFailure(result);
         clearSecrets(); update({ status: { state: 'signed-out' }, challengePending: false, emailHint: values.email.trim(), screen: 'email-verification', loading: false });
         return success;
       });
     },
-    resendEmail() {
+    resendEmail(pageLanguage?: string) {
       return exclusively(async epoch => {
         if (!snapshot.emailHint) return failed('native.signInRequired');
-        const result = await awaitCurrent(epoch, options.client.resendVerification({ email: snapshot.emailHint, callbackURL: options.callbackURL }));
+        const result = await awaitCurrent(epoch, options.client.resendVerification({ email: snapshot.emailHint, callbackURL: options.callbackURL }, pageLanguage));
         if (result.error) return nativeFailure(result);
         update({ resendAvailableAt: Date.now() + 30_000 }); return success;
       });

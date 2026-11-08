@@ -97,8 +97,8 @@ test('all operations use maintained methods and native cookie handling; code ver
   const resend = { email: registration.email, callbackURL: registration.callbackURL };
   const credentials = { email: registration.email, password: registration.password };
   const cases = [
-    [() => client.signUp(registration), 'signUp.email', [registration]],
-    [() => client.resendVerification(resend), 'sendVerificationEmail', [resend]],
+    [() => client.signUp(registration), 'signUp.email', [registration, { headers: { 'x-jambo-finance-locale': 'en' } }]],
+    [() => client.resendVerification(resend), 'sendVerificationEmail', [resend, { headers: { 'x-jambo-finance-locale': 'en' } }]],
     [() => client.signIn(credentials), 'signIn.email', [credentials]],
     [() => client.verifyTotp('123456'), 'twoFactor.verifyTotp', [{ code: '123456', trustDevice: false }]],
     [() => client.verifyRecoveryCode('synthetic-code'), 'twoFactor.verifyBackupCode', [{ code: 'synthetic-code', trustDevice: false }]],
@@ -119,6 +119,18 @@ test('all operations use maintained methods and native cookie handling; code ver
     assert.equal(configuration.fetchOptions.cache, 'no-store');
     assert.equal(configuration.fetchOptions.throw, false);
   }
+});
+
+test('verification language is supplied per signup/resend request without recreating the client', async () => {
+  const f = fixture();
+  const client = f.createNativeAuthenticationClient('https://example.invalid');
+  const registration = { name: 'Synthetic', email: 'fixture@example.invalid', password: 'transient-password', callbackURL: 'https://example.invalid/sw/verify-email' };
+  await client.signUp(registration, 'sw');
+  assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'sw' } });
+  await client.resendVerification({ email: registration.email, callbackURL: registration.callbackURL }, 'en');
+  assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'en' } });
+  await client.resendVerification({ email: registration.email, callbackURL: registration.callbackURL }, 'unsupported');
+  assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'en' } });
 });
 
 test('native errors expose only code/status and discard error messages, causes and error-side data', async () => {

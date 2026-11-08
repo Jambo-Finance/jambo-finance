@@ -1,0 +1,24 @@
+{
+  "subject": "Ombi la hati katika jalada lako | Jambo Finance",
+  "preheader": "Fungua orodha ya nyaraka uone hati inayoombwa na hatua ya kuchukua.",
+  "category": "Ombi la hati",
+  "heading": "Timu yako imeomba hati",
+  "intro": "Timu ya jalada lako imeomba hati. Fungua orodha ya nyaraka uone hati inayoombwa na sababu ya kuhitajika katika jalada lako.",
+  "cta": "Angalia ombi la hati",
+  "advisory": "Pakia nyaraka kupitia akaunti yako. Usiambatishe nyaraka za kodi kwenye barua pepe.",
+  "details": {
+    "case": {
+      "label": "Jalada",
+      "value": "{caseReference}"
+    },
+    "requester": {
+      "label": "Aliyeomba",
+      "value": "{requesterName}"
+    },
+    "item": {
+      "label": "Hati",
+      "value": "Imeainishwa kwenye orodha yako ya nyaraka"
+    }
+  },
+  "message": "{message}"
+}

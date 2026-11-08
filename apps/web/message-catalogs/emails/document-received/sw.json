@@ -1,0 +1,23 @@
+{
+  "subject": "Tumepokea ulichopakia | Jambo Finance",
+  "preheader": "Faili bado linahitaji ukaguzi.",
+  "category": "Faili limepokelewa",
+  "heading": "Tumepokea faili lako",
+  "intro": "Tumepokea faili ulilopakia. Bado linahitaji ukaguzi wa usalama na ukaguzi wa timu ya utayarishaji.",
+  "cta": "Angalia orodha ya nyaraka",
+  "advisory": "Kupokelewa kwa faili hakumaanishi limekubaliwa kwa utayarishaji au kuwa taarifa yako ya kodi imewasilishwa.",
+  "details": {
+    "case": {
+      "label": "Jalada",
+      "value": "{caseReference}"
+    },
+    "item": {
+      "label": "Hati",
+      "value": "{itemName}"
+    },
+    "status": {
+      "label": "Hali",
+      "value": "Limepokelewa; ukaguzi wa usalama na wa timu unasubiriwa"
+    }
+  }
+}

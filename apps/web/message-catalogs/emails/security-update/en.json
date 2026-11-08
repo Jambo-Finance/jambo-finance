@@ -1,0 +1,15 @@
+{
+  "subject": "Your password was changed | Jambo Finance",
+  "preheader": "Review this change if you did not make it.",
+  "category": "Account security",
+  "heading": "Your password was changed",
+  "intro": "The password for your Jambo Finance account was changed.",
+  "cta": "Review account security",
+  "advisory": "If you did not make this change, open your account’s recovery options. Never send your password or verification codes by email.",
+  "details": {
+    "change": {
+      "label": "Change",
+      "value": "Account password"
+    }
+  }
+}

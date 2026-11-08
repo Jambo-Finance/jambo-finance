@@ -12,8 +12,8 @@ export interface NativeAuthenticationResult {
 }
 
 export interface NativeAuthenticationClient {
-  signUp(input: { name: string; email: string; password: string; callbackURL: string }): Promise<NativeAuthenticationResult>;
-  resendVerification(input: { email: string; callbackURL: string }): Promise<NativeAuthenticationResult>;
+  signUp(input: { name: string; email: string; password: string; callbackURL: string }, pageLanguage?: string): Promise<NativeAuthenticationResult>;
+  resendVerification(input: { email: string; callbackURL: string }, pageLanguage?: string): Promise<NativeAuthenticationResult>;
   signIn(input: { email: string; password: string }): Promise<NativeAuthenticationResult>;
   verifyTotp(code: string): Promise<NativeAuthenticationResult>;
   verifyRecoveryCode(code: string): Promise<NativeAuthenticationResult>;
@@ -80,6 +80,10 @@ function createMaintainedClient(origin: string, observeResponse: (response: Resp
 export function createNativeAuthenticationClient(origin: string): NativeAuthenticationClient {
   const trustedOrigin = requireAuthenticationOrigin(origin);
 
+  function verificationOptions(pageLanguage?: string) {
+    return { headers: { 'x-jambo-finance-locale': pageLanguage === 'sw' ? 'sw' : 'en' } };
+  }
+
   async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>): Promise<NativeAuthenticationResult> {
     let retryAfterSeconds: number | undefined;
     let responseStatus: number | undefined;
@@ -108,8 +112,8 @@ export function createNativeAuthenticationClient(origin: string): NativeAuthenti
   }
 
   return {
-    signUp: (input) => execute((client) => client.signUp.email(input)),
-    resendVerification: (input) => execute((client) => client.sendVerificationEmail(input)),
+    signUp: (input, pageLanguage) => execute((client) => client.signUp.email(input, verificationOptions(pageLanguage))),
+    resendVerification: (input, pageLanguage) => execute((client) => client.sendVerificationEmail(input, verificationOptions(pageLanguage))),
     signIn: (input) => execute((client) => client.signIn.email(input)),
     verifyTotp: (code) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false })),
     verifyRecoveryCode: (code) => execute((client) => client.twoFactor.verifyBackupCode({ code, trustDevice: false })),

@@ -1,0 +1,97 @@
+import { render, toPlainText } from 'react-email';
+import { emailTemplates } from './templates';
+import { emailTemplateIds, type EmailContent, type RenderEmailInput, type RenderedEmail } from './types';
+
+const copyFields = [
+  'subject', 'preheader', 'category', 'heading', 'intro', 'cta',
+  'advisory', 'footer', 'copyright', 'fallback',
+] as const;
+
+// The maintained converter supplies this builder to custom formatters. Describe
+// only the public methods used to preserve the caller's complete message.
+type PlainTextBlockBuilder = {
+  openBlock(options: { leadingLineBreaks: number }): void;
+  addLiteral(value: string): void;
+  closeBlock(options: { trailingLineBreaks: number }): void;
+};
+
+function validateContent(content: EmailContent): void {
+  if (!content || typeof content !== 'object' || Array.isArray(content)
+    || copyFields.some(field => typeof content[field] !== 'string' || content[field].trim() === '')) {
+    throw new Error('Complete localized email content is required.');
+  }
+  if (Array.from(content.subject).some(character => {
+    const code = character.charCodeAt(0);
+    return code <= 31 || code === 127;
+  })) {
+    throw new Error('Email subject must not contain header control characters.');
+  }
+  if (!Array.isArray(content.details) || content.details.some(detail => !detail
+    || typeof detail !== 'object' || typeof detail.label !== 'string' || typeof detail.value !== 'string')) {
+    throw new Error('Email details must contain text label/value pairs.');
+  }
+  if (content.message !== undefined && typeof content.message !== 'string') {
+    throw new Error('Email messages must be plain text.');
+  }
+  if ((content.copyright.match(/\{year\}/g) ?? []).length !== 1) {
+    throw new Error('Email copyright must contain exactly one {year} placeholder.');
+  }
+}
+
+function validateActionUrl(value: string): void {
+  if (typeof value !== 'string' || !/^https?:\/\//i.test(value)
+    || Array.from(value).some(character => {
+      const code = character.charCodeAt(0);
+      return code <= 32 || (code >= 127 && code <= 159) || character === '\\';
+    })) {
+    throw new Error('An absolute HTTPS or explicit local-loopback email action URL without controls or credentials is required.');
+  }
+  let parsed: URL;
+  try { parsed = new URL(value); } catch {
+    throw new Error('An absolute HTTPS or explicit local-loopback email action URL without controls or credentials is required.');
+  }
+  const localHttp = parsed.protocol === 'http:'
+    && ['localhost', '127.0.0.1'].includes(parsed.hostname)
+    && parsed.port !== '' && Number(parsed.port) > 0;
+  if ((parsed.protocol !== 'https:' && !localHttp) || !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error('An absolute HTTPS or explicit local-loopback email action URL without controls or credentials is required.');
+  }
+}
+
+/** Rendering is pure delivery preparation: no transport, request or credentials. */
+export async function renderEmail({ template, locale, content, actionUrl, sentAt }: RenderEmailInput): Promise<RenderedEmail> {
+  if (!(emailTemplateIds as readonly unknown[]).includes(template)) {
+    throw new Error('Unsupported email template.');
+  }
+  if (locale !== 'en' && locale !== 'sw') throw new Error('Unsupported email locale.');
+  if (!(sentAt instanceof Date) || !Number.isFinite(sentAt.getTime())) {
+    throw new Error('A valid render/send timestamp is required.');
+  }
+  validateContent(content);
+  validateActionUrl(actionUrl);
+  if (['case-reply', 'document-request', 'replacement-needed'].includes(template)
+    && (typeof content.message !== 'string' || content.message.trim() === '')) {
+    throw new Error('This template requires the complete public message.');
+  }
+
+  const copyrightText = content.copyright.replace('{year}', String(sentAt.getUTCFullYear()));
+  const Template = emailTemplates[template];
+  const html = await render(<Template locale={locale} content={content}
+    actionUrl={actionUrl} copyrightText={copyrightText} />);
+  const text = toPlainText(html, {
+    wordwrap: false,
+    selectors: [
+      { selector: 'h1', format: 'heading', options: { uppercase: false } },
+      { selector: 'a.mail-action', format: 'anchor', options: { ignoreHref: true } },
+      { selector: '.mail-message-body', format: 'completeMessage' },
+    ],
+    formatters: {
+      completeMessage(_element: unknown, _walk: unknown, builder: PlainTextBlockBuilder) {
+        builder.openBlock({ leadingLineBreaks: 2 });
+        builder.addLiteral(content.message ?? '');
+        builder.closeBlock({ trailingLineBreaks: 2 });
+      },
+    },
+  });
+  return { subject: content.subject, html, text };
+}

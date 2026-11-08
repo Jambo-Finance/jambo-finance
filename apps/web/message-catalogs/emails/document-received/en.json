@@ -1,0 +1,23 @@
+{
+  "subject": "Your upload was received | Jambo Finance",
+  "preheader": "The file still needs checks and review.",
+  "category": "Upload received",
+  "heading": "We received your upload",
+  "intro": "Your upload was received. It still needs the required checks and review.",
+  "cta": "View document checklist",
+  "advisory": "Receiving a file does not mean it has been accepted for preparation or that your return has been filed.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "item": {
+      "label": "Item",
+      "value": "{itemName}"
+    },
+    "status": {
+      "label": "Status",
+      "value": "Received; checks and review pending"
+    }
+  }
+}

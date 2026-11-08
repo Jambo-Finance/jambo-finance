@@ -1,0 +1,19 @@
+{
+  "subject": "Mwaliko wa Jambo Finance",
+  "preheader": "Angalia mwaliko wako wa mfanyakazi na hatua zinazofuata.",
+  "category": "Mwaliko wa mfanyakazi",
+  "heading": "Umepokea mwaliko",
+  "intro": "Umealikwa kufungua akaunti ya mfanyakazi wa Jambo Finance. Fungua mwaliko uone ruhusa zinazopendekezwa na hatua zinazofuata.",
+  "cta": "Angalia mwaliko",
+  "advisory": "Mwaliko huu haukupi ruhusa ya kufungua majalada au nyaraka za wateja. Ruhusa hizo hutolewa kando.",
+  "details": {
+    "invitation": {
+      "label": "Mwaliko",
+      "value": "Kufungua akaunti ya mfanyakazi"
+    },
+    "access": {
+      "label": "Ruhusa",
+      "value": "Zinahitaji uthibitishaji na idhini"
+    }
+  }
+}

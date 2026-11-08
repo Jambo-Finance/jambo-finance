@@ -1,0 +1,24 @@
+{
+  "subject": "Jibu jipya katika jalada {caseReference} | Jambo Finance",
+  "preheader": "{senderName} amejibu kwenye mazungumzo ya jalada lako.",
+  "category": "Mazungumzo ya jalada",
+  "heading": "Jibu kutoka kwa timu ya jalada lako",
+  "intro": "{senderName} ametuma jibu kwenye mazungumzo ya jalada lako.",
+  "cta": "Fungua mazungumzo ya jalada",
+  "advisory": "Jibu barua pepe hii au fungua mazungumzo kwenye akaunti yako. Usitume nenosiri au misimbo ya uthibitishaji kwa barua pepe.",
+  "details": {
+    "case": {
+      "label": "Jalada",
+      "value": "{caseReference}"
+    },
+    "sender": {
+      "label": "Kutoka kwa",
+      "value": "{senderName}"
+    },
+    "role": {
+      "label": "Jukumu",
+      "value": "{senderRole}"
+    }
+  },
+  "message": "{message}"
+}

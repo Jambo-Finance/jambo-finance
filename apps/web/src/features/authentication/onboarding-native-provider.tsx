@@ -30,7 +30,7 @@ async function readResponse(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-export function NativeOnboardingProvider({ origin, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
+export function NativeOnboardingProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
@@ -141,9 +141,9 @@ export function NativeOnboardingProvider({ origin, children, initialScreen, veri
     },
     recoveryCodes: snapshot.batch?.codes ?? [],
     resendAvailableAt: snapshot.resendAvailableAt,
-    register: values => invalidating(() => store.register(values)),
+    register: values => invalidating(() => store.register(values, locale)),
     async checkEmail() { store.navigate('sign-in'); return { ok: true }; },
-    resendEmail: store.resendEmail,
+    resendEmail: () => store.resendEmail(locale),
     verifyAuthenticator: code => invalidating(() => store.verifyAuthenticator(code)),
     regenerateRecoveryCodes: password => invalidating(() => store.regenerateRecoveryCodes(password)),
     acknowledgeRecoveryCodes: version => invalidating(() => store.acknowledgeRecoveryCodes(version)),

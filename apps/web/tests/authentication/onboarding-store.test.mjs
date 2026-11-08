@@ -100,6 +100,20 @@ test('registration has no authenticated completion or retained password/token', 
   assert(!JSON.stringify(store.getSnapshot()).includes('NEVER-RETAIN'));
 });
 
+test('registration and resend pass the current action language without storing it in account state', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  const requests = [];
+  client.signUp = async (input, pageLanguage) => { requests.push({ operation: 'signup', input, pageLanguage }); return { data: {} }; };
+  client.resendVerification = async (input, pageLanguage) => { requests.push({ operation: 'resend', input, pageLanguage }); return { data: { status: true } }; };
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' }, 'sw');
+  await store.resendEmail('en');
+  assert.deepEqual(requests.map(({ operation, pageLanguage }) => ({ operation, pageLanguage })), [
+    { operation: 'signup', pageLanguage: 'sw' }, { operation: 'resend', pageLanguage: 'en' },
+  ]);
+  assert.equal(requests[0].input.callbackURL, requests[1].input.callbackURL);
+  assert.equal(Object.hasOwn(store.getSnapshot(), 'pageLanguage'), false);
+});
+
 test('credential success requiring a challenge never pretends to be a signed-in session', async () => {
   const { store, client } = fixture({ state: 'signed-out' });
   client.signIn = async () => ({ data: { twoFactorRedirect: true } });

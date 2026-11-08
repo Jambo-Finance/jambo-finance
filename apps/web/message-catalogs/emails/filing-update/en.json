@@ -1,0 +1,23 @@
+{
+  "subject": "A filing update is available | Jambo Finance",
+  "preheader": "Your federal return was transmitted. Acceptance is still pending.",
+  "category": "Filing update",
+  "heading": "Your return was transmitted",
+  "intro": "Your case team has recorded that your federal return was transmitted. Acceptance is still pending.",
+  "cta": "View filing status",
+  "advisory": "Transmission does not mean acceptance, a refund has been issued, or a tax payment has been made. Check each jurisdiction’s status separately.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "jurisdiction": {
+      "label": "Jurisdiction",
+      "value": "Federal"
+    },
+    "status": {
+      "label": "Status",
+      "value": "Transmitted; awaiting acceptance"
+    }
+  }
+}

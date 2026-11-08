@@ -1,0 +1,23 @@
+{
+  "subject": "Your prepared return is ready to review | Jambo Finance",
+  "preheader": "Open your account to read the return and next-step instructions.",
+  "category": "Prepared return review",
+  "heading": "Review your prepared return",
+  "intro": "Your case team has made a prepared return available for your review. Open your account to read it and the next-step instructions.",
+  "cta": "Review prepared return",
+  "advisory": "Review is a separate step from signing and filing. Ask your case team if anything appears incorrect.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "return": {
+      "label": "Return",
+      "value": "The reviewed version shown in your account"
+    },
+    "nextStep": {
+      "label": "Next step",
+      "value": "Client review"
+    }
+  }
+}

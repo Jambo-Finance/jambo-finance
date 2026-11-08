@@ -1,0 +1,23 @@
+{
+  "subject": "Authorization requested for your return | Jambo Finance",
+  "preheader": "Open your account for the signing instructions.",
+  "category": "Return authorization",
+  "heading": "Your authorization is requested",
+  "intro": "Your case team has requested your review and authorization for the prepared return identified in your account. Open your account for the approved signing instructions.",
+  "cta": "View signing instructions",
+  "advisory": "Only the intended signer may authorize their return. Opening this link does not complete a signature or submit the return.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "return": {
+      "label": "Return",
+      "value": "The version identified in your account"
+    },
+    "nextStep": {
+      "label": "Next step",
+      "value": "Review the signing instructions"
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "subject": "An invitation to Jambo Finance",
+  "preheader": "View your staff invitation and next steps.",
+  "category": "Staff invitation",
+  "heading": "You have been invited",
+  "intro": "You have been invited to set up staff access for Jambo Finance. Open the invitation to view the proposed access and next steps.",
+  "cta": "View invitation",
+  "advisory": "This invitation does not grant access to client cases or documents. Those permissions are assigned separately.",
+  "details": {
+    "invitation": {
+      "label": "Invitation",
+      "value": "Staff account setup"
+    },
+    "access": {
+      "label": "Access",
+      "value": "Subject to verification and approval"
+    }
+  }
+}

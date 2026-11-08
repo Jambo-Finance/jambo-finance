@@ -1,0 +1,24 @@
+{
+  "subject": "New reply in case {caseReference} | Jambo Finance",
+  "preheader": "{senderName} has replied in your case conversation.",
+  "category": "Case conversation",
+  "heading": "A reply from your case team",
+  "intro": "{senderName} sent a reply in your case conversation.",
+  "cta": "Open case conversation",
+  "advisory": "Reply to this email or open the conversation in your account. Do not email passwords or verification codes.",
+  "details": {
+    "case": {
+      "label": "Case",
+      "value": "{caseReference}"
+    },
+    "sender": {
+      "label": "From",
+      "value": "{senderName}"
+    },
+    "role": {
+      "label": "Role",
+      "value": "{senderRole}"
+    }
+  },
+  "message": "{message}"
+}
