@@ -149,8 +149,9 @@ test('email-link GET navigation remains compatible while supplied foreign Origin
 
 test('native exposure is restricted to selected endpoint and method pairs', () => {
   const config = load();
-  const getPaths = ['get-session', 'verify-email', 'passkey/generate-register-options', 'passkey/generate-authenticate-options'];
+  const getPaths = ['get-session', 'verify-email', 'reset-password/synthetic-token', 'passkey/generate-register-options', 'passkey/generate-authenticate-options'];
   const postPaths = ['sign-up/email', 'sign-in/email', 'send-verification-email', 'sign-out',
+    'request-password-reset', 'reset-password',
     'two-factor/enable', 'two-factor/get-totp-uri', 'two-factor/verify-totp',
     'two-factor/generate-backup-codes', 'two-factor/verify-backup-code',
     'passkey/verify-registration', 'passkey/verify-authentication'];
@@ -162,7 +163,8 @@ test('native exposure is restricted to selected endpoint and method pairs', () =
     assert.equal(config.isAllowedAuthenticationEndpoint(request(`/api/auth/${pathname}`, { method: 'POST' })), true);
     assert.equal(config.isAllowedAuthenticationEndpoint(request(`/api/auth/${pathname}`)), false);
   }
-  for (const pathname of ['ok', 'admin/list-users', 'change-password', 'request-password-reset',
+  for (const pathname of ['ok', 'admin/list-users', 'change-password', 'request-password-reset/',
+    'reset-password/', 'reset-password/synthetic-token/extra',
     'delete-user', 'two-factor/disable', 'two-factor/send-otp', 'revoke-sessions',
     'passkey/delete-passkey', 'sign-up/email/']) {
     assert.equal(config.isAllowedAuthenticationEndpoint(request(`/api/auth/${pathname}`, { method: 'POST' })), false, pathname);
@@ -174,7 +176,7 @@ test('native exposure is restricted to selected endpoint and method pairs', () =
 
 test('HTML path recognition is exact and does not expose adjacent preview or application paths', () => {
   const config = load();
-  const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'setup-authenticator', 'recovery-codes', 'setup-passkey', 'setup-complete'];
+  const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator', 'recovery-codes', 'setup-passkey', 'setup-complete'];
   for (const locale of ['en', 'sw']) for (const page of pages) {
     assert.equal(config.isAuthenticationPagePath(`/${locale}/${page}`), true);
     assert.equal(config.isAuthenticationPagePath(`/${locale}/${page}/`), true);

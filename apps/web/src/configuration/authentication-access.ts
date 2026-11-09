@@ -191,6 +191,7 @@ const nativeGetPaths = new Set([
 ]);
 const nativePostPaths = new Set([
   '/api/auth/sign-up/email', '/api/auth/sign-in/email', '/api/auth/send-verification-email', '/api/auth/sign-out',
+  '/api/auth/request-password-reset', '/api/auth/reset-password',
   '/api/auth/two-factor/enable', '/api/auth/two-factor/get-totp-uri', '/api/auth/two-factor/verify-totp',
   '/api/auth/two-factor/generate-backup-codes', '/api/auth/two-factor/verify-backup-code',
   '/api/auth/passkey/verify-registration', '/api/auth/passkey/verify-authentication',
@@ -203,7 +204,10 @@ export function isAllowedAuthenticationEndpoint(request: Request): boolean {
 }
 
 function allowedNativeEndpoint(method: string, pathname: string): boolean {
-  return method === 'GET' ? nativeGetPaths.has(pathname)
+  // The maintained reset email visits one token segment before returning to its
+  // trusted localized page. Token validity/expiry still belongs to Better Auth.
+  const resetLink = /^\/api\/auth\/reset-password\/[A-Za-z0-9_-]{1,512}$/.test(pathname);
+  return method === 'GET' ? nativeGetPaths.has(pathname) || resetLink
     : method === 'POST' && nativePostPaths.has(pathname);
 }
 
@@ -225,5 +229,5 @@ export function admitAuthenticationRequest(
 }
 
 export function isAuthenticationPagePath(pathname: string): boolean {
-  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|challenge|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
+  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|challenge|forgot-password|reset-password|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
 }

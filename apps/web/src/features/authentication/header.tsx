@@ -26,6 +26,7 @@ export function AuthenticationHeader({
           currentLocale={locale}
           label={labels.language}
           className="authentication-language"
+          preserveSearchParams
         />
         <Button
           asChild

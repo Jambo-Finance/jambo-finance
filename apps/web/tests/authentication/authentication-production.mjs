@@ -25,6 +25,7 @@ const pages = {
   registration: 'register', 'email-verification': 'verify-email', 'sign-in': 'sign-in',
   challenge: 'challenge', 'authenticator-setup': 'setup-authenticator', 'recovery-codes': 'recovery-codes',
   'passkey-setup': 'setup-passkey', 'setup-complete': 'setup-complete',
+  'forgot-password': 'forgot-password', 'reset-password': 'reset-password',
 };
 const artworkPages = new Set(['registration', 'email-verification', 'authenticator-setup', 'recovery-codes', 'passkey-setup', 'setup-complete']);
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -105,11 +106,16 @@ export async function checkAuthenticationProduction({ base, canonicalOrigin, ena
       const expected = enabled ? 200 : 404;
       const item = { path: pathname, status: response.status, expected, title: parsed.titles,
         authenticationPanelPresent: /\bid="authentication-content"/.test(parsed.markup),
+        referrerPolicy: response.headers.get('referrer-policy'),
         head: { title: parsed.titles, description: parsed.descriptions, metadata: parsed.metadata, markup: parsed.headMarkup } };
       result.routes.push(item);
       assert.equal(response.status, expected, `${pathname}: runtime configuration must control the built route.`);
       assert.equal(item.authenticationPanelPresent, enabled, `${pathname}: actual Auth frame must follow runtime admission.`);
       if (!enabled) continue;
+      if (screen === 'reset-password') {
+        assert.equal(item.referrerPolicy, 'no-referrer', 'Reset privacy must apply before parsing the document.');
+        assert(response.headers.get('cache-control')?.includes('no-store'));
+      }
       const catalog = JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication', screen, `${locale}.json`), 'utf8'));
       assert.deepEqual(parsed.titles, [catalog.Metadata.title], `${pathname}: localized page title.`);
       assert.deepEqual(parsed.descriptions, [catalog.Metadata.description], `${pathname}: localized description.`);

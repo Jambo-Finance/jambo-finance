@@ -14,7 +14,7 @@ const { matchHas, prepareDestination } = requireApp('next/dist/shared/lib/router
 const { NextURL } = requireApp('next/dist/server/web/next-url.js');
 const { getRelativeURL } = requireApp('next/dist/shared/lib/router/utils/relativize-url.js');
 const origin = 'http://localhost:3000';
-const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'setup-authenticator',
+const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator',
   'recovery-codes', 'setup-passkey', 'setup-complete'];
 const compiled = await Promise.all(['src/configuration/authentication-access.ts', 'next.config.ts']
   .map(async filename => typescript.transpileModule(await readFile(path.join(app, filename), 'utf8'), {

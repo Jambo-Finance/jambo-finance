@@ -1,0 +1,24 @@
+{
+  "Metadata": {
+    "title": "Reset your password | Jambo Finance",
+    "description": "Request a password reset link for your Jambo Finance account."
+  },
+  "introduction": {
+    "heading": "A clear way back.",
+    "description": "Use your account email to request a new password."
+  },
+  "heading": "Reset your password",
+  "description": "Enter your account email to request a password reset link.",
+  "emailLabel": "Email address",
+  "emailHint": "Use the email address for your account.",
+  "submit": "Send reset link",
+  "pending": "Requesting reset link…",
+  "receiptHeading": "Check your email",
+  "receipt": "If an account uses that address, check its inbox for a password reset link. Check spam as well.",
+  "requestAnother": "Request another link",
+  "backSignIn": "Back to sign in",
+  "emailInvalid": "Enter a valid email address.",
+  "requestError": "We could not complete the request. Try again.",
+  "requestUnconfirmed": "We could not confirm whether the request completed. Check your inbox before trying again.",
+  "rateLimited": "Too many requests. Wait a moment before trying again."
+}

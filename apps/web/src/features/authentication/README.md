@@ -1,6 +1,6 @@
 # Authentication UI: execution and debugging
 
-The eight localized authentication pages use real Better Auth/account-setup
+The ten localized authentication pages use real Better Auth/account-setup
 operations at the configured instance origin. `NODE_ENV` selects framework mode,
 not access availability or data. Missing/invalid configuration and rejected ingress
 return 404; valid configured HTTPS is supported in production runtime mode. The
@@ -69,9 +69,43 @@ A localhost passkey does not become a tunnel/main-site passkey by changing a URL
 
 Verification mail uses `src/server/authentication/email.ts`, typed localized content,
 `src/email/render.tsx` HTML/plain text and `src/server/email.ts` SES transport. Other
-email template definitions do not enable their triggers. Fresh credential, recipient,
+email template definitions do not enable their triggers. Password-reset mail now
+uses the same callback/rendering/transport path with its own template. Fresh credential, recipient,
 alias, feedback/suppression and actual delivery acceptance remain operational gates.
 Normal product routes contain no captured-mail or fixture-account controls.
+
+## Password reset
+
+`forgot-password/page.tsx` and `reset-password/page.tsx` are explicit Next route
+entries. `password-reset-pages.tsx` loads each page's EN/SW catalog and metadata;
+`password-reset.tsx` renders the forms with existing shared controls/frame.
+`route-content.tsx` bypasses the account-setup provider for these two routes, so
+an existing session cannot redirect someone away from their reset link.
+
+The maintained client sends `requestPasswordReset` and `resetPassword` through
+`authentication-client.ts`. Success requires the native acknowledgement. Request
+receipts do not reveal whether an email exists. Missing/duplicate/malformed link
+parameters are unusable; native endpoints still validate expiry and single use.
+Passwords and tokens remain transient page/form state without store persistence.
+Auth's language selector preserves query parameters, including duplicates that
+must remain invalid. A language/origin/link change clears transient form material.
+
+`password-operations.ts` serializes password sign-in/reset on the existing user-first
+lock order. Sign-in rechecks its captured credential and authenticator state after
+waiting. Reset delegates native hashing/token consumption/session revocation, then
+removes old pending MFA challenges on the same transaction. Actual authenticator,
+recovery-code and passkey registrations remain. `challenge-issuance.ts` refuses to
+issue a challenge from a provisional session already revoked by reset.
+
+Reset never automatically signs in. An uncertain response clears the form and
+offers normal sign-in/a new link; it does not claim the password stayed unchanged.
+Reset HTML/native callback responses use `no-referrer`; HTML is private/no-store,
+and social metadata does not contain its token. Existing social artwork is retained;
+no reset artwork is invented. Browser fixtures are isolated transport/UI evidence,
+while disposable PostgreSQL tests cover actual password changes and races.
+
+Email OTP is under owner discussion, not enabled. Its sign-in/password-reset
+endpoints remain outside the selected public route list.
 
 ## Preview and controls
 
@@ -107,6 +141,7 @@ measured limits remain in the dated handoff, not renewed current acceptance.
 | Unexpected next screen or stale result | `routes.ts`, `route-content.tsx`, `flow-store.ts` |
 | Form validation, focus, pending state | `screens.tsx`, shared field controls |
 | Native credential/factor rejection | `authentication-client.ts`, `src/server/authentication` |
+| Reset validation, invalid link or uncertain result | `password-reset.tsx`, `password-reset-state.ts`, `password-operations.ts` |
 | Exact-batch acknowledgement/state mismatch | `flow-store.ts`, server account-setup/recovery modules |
 | Verification wording or HTML/text | email catalogs, `src/email`, server Auth email callback |
 

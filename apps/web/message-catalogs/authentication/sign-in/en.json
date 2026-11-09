@@ -9,5 +9,6 @@
   "submit": "Sign in",
   "pending": "Signing you in…",
   "passkey": "Sign in with a passkey",
-  "createAccount": "Create an account"
+  "createAccount": "Create an account",
+  "forgotPassword": "Forgot your password?"
 }

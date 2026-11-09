@@ -147,7 +147,11 @@ export async function checkLogoutFailures({ check, client, context, raceRequest,
         operation = observe(perform);
         return operation.attempt;
       });
-      assertFailure(failed, jar, cookiesBefore, 500, 'SESSION_REFERENCE_NOT_SAVED');
+      // Password sign-in's outer guard maps server failures to its fixed public
+      // response; the authenticator operations retain the reference error.
+      assertFailure(failed, jar, cookiesBefore,
+        method === 'fresh sign-in' ? 503 : 500,
+        method === 'fresh sign-in' ? 'PASSWORD_OPERATION_UNAVAILABLE' : 'SESSION_REFERENCE_NOT_SAVED');
       const transaction = assertTransaction(operation.queries, ({ sql, errorCode }) => insertsReference(sql) && errorCode === 'P0001', /^rollback\s*;?\s*$/i);
       const inserted = operation.queries.findIndex(({ sql, rowCount }, index) => index > transaction.begin && index < transaction.statementIndex && insertsSession(sql) && rowCount === 1);
       assert(inserted >= 0, 'The native session INSERT must succeed before the real reference-trigger failure');

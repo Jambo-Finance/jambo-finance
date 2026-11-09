@@ -1,0 +1,28 @@
+{
+  "Metadata": {
+    "title": "Choose a new password | Jambo Finance",
+    "description": "Choose a new password using your Jambo Finance reset link."
+  },
+  "introduction": {
+    "heading": "A new password.\nThe same account.",
+    "description": "Your authenticator and passkeys stay in place."
+  },
+  "heading": "Choose a new password",
+  "description": "Changing your password signs out existing sessions. Your authenticator and passkeys stay in place.",
+  "passwordLabel": "New password",
+  "confirmationLabel": "Confirm new password",
+  "passwordHint": "Use between 8 and 128 characters.",
+  "submit": "Save new password",
+  "pending": "Saving new password…",
+  "completedHeading": "Password changed",
+  "completed": "Sign in again to continue. Password sign-in still requires your authenticator when it is set up.",
+  "invalidHeading": "Request a new reset link",
+  "invalidLink": "This reset link cannot be used. Request a new link.",
+  "requestAnother": "Request a new link",
+  "backSignIn": "Back to sign in",
+  "passwordTooShort": "Use at least 8 characters.",
+  "passwordTooLong": "Use no more than 128 characters.",
+  "passwordMismatch": "The passwords do not match. Enter the same password in both fields.",
+  "resetUnconfirmed": "We could not confirm whether your password changed. Try signing in with the new password, or request a new reset link.",
+  "rateLimited": "Too many attempts. Wait a moment before trying again."
+}

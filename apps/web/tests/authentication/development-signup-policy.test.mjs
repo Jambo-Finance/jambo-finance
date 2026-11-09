@@ -89,12 +89,16 @@ async function fixture(authenticationOrigin = origin) {
     if (name === './authenticator') return { serializeAuthenticatorOperations: () => ({
       guardAuthenticatorOperations: value => value, bindSignInChallenge: async () => undefined,
     }) };
-    if (name === './email') return { async sendVerificationEmail({ user, url }) {
-      state.mailRecipients.push(user.email); state.verificationURLs.push(url);
-    } };
+    if (name === './email') return {
+      async sendVerificationEmail({ user, url }) {
+        state.mailRecipients.push(user.email); state.verificationURLs.push(url);
+      },
+      async sendPasswordResetEmail() { assert.fail('Signup must not send a password-reset email.'); },
+    };
     if (name === './logout') return { confirmLogout: plugin('offline-logout-boundary') };
     if (name === './passkey-credentials') return { guardPasskeyCredentialWrites: value => value };
     if (name === './passkey-operations') return { guardPasskeyOperations: value => value };
+    if (name === './password-operations') return { guardPasswordOperations: plugin('offline-password-boundary') };
     if (name === './passkey-user-verification') return { requirePasskeyUserVerificationOptions: plugin('offline-passkey-options-boundary') };
     if (name === './recovery-codes') return { recoveryCodeTracking: plugin('offline-recovery-code-boundary') };
     if (name === './factor-evidence') return { requireRecordedFactorEvidence: nativeApi.createAuthMiddleware(async () => undefined) };

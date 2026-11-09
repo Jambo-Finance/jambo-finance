@@ -1,0 +1,28 @@
+{
+  "Metadata": {
+    "title": "Chagua nenosiri jipya | Jambo Finance",
+    "description": "Chagua nenosiri jipya kwa kiungo chako cha Jambo Finance."
+  },
+  "introduction": {
+    "heading": "Nenosiri jipya.\nAkaunti ileile.",
+    "description": "Programu yako ya uthibitishaji na passkey zako hazibadiliki."
+  },
+  "heading": "Chagua nenosiri jipya",
+  "description": "Ukibadilisha nenosiri, vipindi vya kuingia vilivyopo vitafungwa. Programu yako ya uthibitishaji na passkey zako hazibadiliki.",
+  "passwordLabel": "Nenosiri jipya",
+  "confirmationLabel": "Thibitisha nenosiri jipya",
+  "passwordHint": "Tumia herufi, namba au alama 8 hadi 128 kwa jumla.",
+  "submit": "Hifadhi nenosiri jipya",
+  "pending": "Tunahifadhi nenosiri jipya…",
+  "completedHeading": "Nenosiri limebadilishwa",
+  "completed": "Ingia tena ili kuendelea. Ukiingia kwa nenosiri, bado utahitaji programu yako ya uthibitishaji ikiwa umeiunganisha.",
+  "invalidHeading": "Omba kiungo kipya",
+  "invalidLink": "Kiungo hiki hakiwezi kutumika. Omba kiungo kipya.",
+  "requestAnother": "Omba kiungo kipya",
+  "backSignIn": "Rudi kuingia",
+  "passwordTooShort": "Tumia angalau herufi, namba au alama 8 kwa jumla.",
+  "passwordTooLong": "Tumia herufi, namba au alama zisizozidi 128 kwa jumla.",
+  "passwordMismatch": "Manenosiri hayafanani. Weka nenosiri lilelile katika sehemu zote mbili.",
+  "resetUnconfirmed": "Hatukuweza kuthibitisha kama nenosiri limebadilika. Jaribu kuingia kwa nenosiri jipya, au omba kiungo kipya.",
+  "rateLimited": "Majaribio ni mengi sana. Subiri kidogo kabla ya kujaribu tena."
+}

@@ -15,10 +15,11 @@ pnpm --filter @jambo-finance/web test:auth
 pnpm --filter @jambo-finance/web test:auth logout
 pnpm --filter @jambo-finance/web test:auth onboarding
 pnpm --filter @jambo-finance/web test:auth policy
+pnpm --filter @jambo-finance/web test:auth password-reset
 ```
 
 Selections are `verification`, `cancellation`, `challenges`, `versions`, `session`,
-`recovery-codes`, `logout`, `passkeys`, `onboarding`, `policy`, or default `all`.
+`recovery-codes`, `logout`, `passkeys`, `password-reset`, `onboarding`, `policy`, or default `all`.
 The historical `onboarding` selection name remains a script compatibility string;
 its source now uses authentication/account-setup terminology.
 
@@ -45,6 +46,7 @@ not a certificate for later renamed/changed files.
 | Request/route admission | Configured localhost/ngrok/HTTPS ingress, explicit method/path, canonical URL preservation and rejection before private runtime imports | Offline requests/module substitutions are not live Next/Nginx/Cloudflare acceptance. |
 | Session policy | Current factor/generation, group deadlines/locks, recovery restrictions and post-wait rechecks on a real owned DB fixture | Not full client/staff dashboard integration, physical-device or all future resource consumers. |
 | SES sender | SDK doubles check From/Reply-To/feedback, tracking options, pending/confirmed submission and errors | Loads no real credential chain, contacts no AWS and proves no inbox delivery. |
+| Password reset | Native reset links/single-use/password hashing, all-session and old-challenge revocation, retained factors, stale sign-in snapshots, both lock orders and SQL rollback; offline email/UI/route/limiter checks join onboarding | Captured email is not live delivery. Browser response fixtures do not change credentials; the native PostgreSQL selection does. |
 
 Actual lock races use independent PostgreSQL backends and observed blockers rather
 than choosing winners with a sleep. SQL-error cases verify rollback/withheld receipts;
@@ -121,3 +123,14 @@ Do not delete old failure/race tests because a later happy path passes. Consolid
 repeated fixture loading only when each denial, race ordering and cleanup assertion
 survives. CI currently runs lint/types/container smoke, not all suites here; report
 which exact selections actually ran and their source/build limits.
+
+When dependencies are already installed, the same runner can be invoked directly
+from the repository root with the project-managed Node binary:
+
+```sh
+node_modules/.bin/node apps/web/tests/authentication/run.mjs password-reset
+```
+
+This avoids package-manager synchronization during a test-only check. It does not
+install missing dependencies. Keep the package/lockfile owner involved if an
+existing install needs repair; do not fetch packages as a hidden test prerequisite.

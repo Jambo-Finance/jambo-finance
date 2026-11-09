@@ -16,6 +16,7 @@ import { checkLogoutConfirmation } from './logout-cases.mjs';
 import { checkLogoutRotations } from './logout-rotation-cases.mjs';
 import { checkLogoutFailures } from './logout-failure-cases.mjs';
 import { checkPasskeyPolicy } from './passkey-policy-cases.mjs';
+import { checkPasswordReset } from './password-reset-cases.mjs';
 
 const { Headers, Request, queueMicrotask } = globalThis;
 
@@ -36,7 +37,7 @@ const { symmetricDecrypt } = await import(pathToFileURL(appRequire.resolve('bett
 const { createOTP } = authRequire('@better-auth/utils/otp');
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(appRequire.resolve('better-auth')), '../package.json'), 'utf8')).version;
 assert.equal(packageVersion, '1.7.11');
-const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy'];
+const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset'];
 const [mode, ...extraArguments] = process.argv.slice(2);
 assert(modes.includes(mode) && extraArguments.length === 0, 'Choose one supported suite through the authentication test runner');
 const authenticatorRace = mode === '--authenticator-race';
@@ -46,6 +47,7 @@ const authenticatorVersion = mode === '--authenticator-version';
 const currentSession = mode === '--current-session';
 const logoutConfirmation = mode === '--logout-confirmation';
 const passkeyPolicy = mode === '--passkey-policy';
+const passwordReset = mode === '--password-reset';
 const concurrentFixture = mode !== '--exact-batch-disposable';
 const raceDirectory = process.env.AUTH_RACE_DATA_DIRECTORY;
 const raceSocket = process.env.AUTH_RACE_SOCKET_DIRECTORY;
@@ -81,9 +83,10 @@ const beforeHashes = await hashes();
 const testFiles = (await fs.readdir(testDirectory)).filter((name) => name.endsWith('.mjs')).sort().map((name) => path.relative(root, path.join(testDirectory, name)).split(path.sep).join('/'));
 const testHashes = async () => Object.fromEntries(await Promise.all(testFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
 const beforeTestHashes = await testHashes();
-const fixtureName = passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
+const fixtureName = passwordReset ? 'password-reset-library-postgresql-probe' : passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
 const key = '__jamboAuthenticationTest';
 const state = globalThis[key] = { captured: null, auth: null, emailAttempts: 0, networkAttempts: 0, failMetadata: false, failCiphertext: false, failAcknowledgement: false, metadataWrites: 0, ciphertextWrites: 0, generationBarrier: null, acknowledgementBarrier: null };
+state.resetEmails = [];
 // Inject skew only into the compiled evidence module. Native challenge/OTP and
 // WebAuthn libraries retain their real clocks; the global Date is never changed.
 state.proofClockSkewMilliseconds = 0;
@@ -186,7 +189,7 @@ async function request(endpoint, body, jar = new CookieJar(), additionalHeaders 
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       }));
   } catch (error) {
-    if (!authenticatorVersion || !directMethod || isAPIError(error)) throw error;
+    if (!(authenticatorVersion || passwordReset) || !directMethod || isAPIError(error)) throw error;
     // A non-API after-hook failure aborts direct dispatch rather than returning
     // a Response. Record that fact; no fixture response is sent to a browser.
     return { status: 500, data: { directDispatchRejected: true }, headers: new Headers(), jar, directThrown: true };
@@ -196,8 +199,9 @@ async function request(endpoint, body, jar = new CookieJar(), additionalHeaders 
   let data;
   try { data = JSON.parse(bodyText); }
   catch (error) {
-    if (!authenticatorVersion || response.status < 500) throw error;
-    data = { nonJsonServerError: true, bodyText };
+    if (passwordReset && response.status >= 300 && response.status < 400) data = null;
+    else if (!(authenticatorVersion || passwordReset) || response.status < 500) throw error;
+    else data = { nonJsonServerError: true, bodyText };
   }
   return { status: response.status, data, headers: response.headers, jar };
 }
@@ -332,7 +336,8 @@ try {
         'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;}};}`,
         'next-server': 'export function after(promise){return promise;}',
         database: `export function getDatabase(){return globalThis.${key}.database;}`,
-        email: `export async function sendVerificationEmail(){globalThis.${key}.emailAttempts++;throw new Error('Email forbidden');}`,
+        email: `export async function sendVerificationEmail(){globalThis.${key}.emailAttempts++;throw new Error('Email forbidden');}
+          export async function sendPasswordResetEmail({user,url,token},request){globalThis.${key}.resetEmails.push({userId:user.id,email:user.email,url,token,locale:request?.headers.get('x-jambo-finance-locale')});}`,
       }[module], loader: 'js' }));
       builder.onResolve({ filter: /^[^./]/ }, ({ path: module, namespace, importer }) => {
         if (namespace === 'probe' || module.startsWith('node:')) return undefined;
@@ -377,7 +382,11 @@ try {
   state.auth = auth;
   context = await auth.$context;
 
-  if (passkeyPolicy) {
+  if (passwordReset) {
+    await checkPasswordReset({ check, client, context, raceRequest, request, seed, enable, snapshot,
+      CookieJar, auth, runtime, headersFor, origin, password, createOTP, symmetricDecrypt, verifyEnrollment,
+      resetEmails: state.resetEmails });
+  } else if (passkeyPolicy) {
     await checkPasskeyPolicy({ check, client, context, raceRequest, request, seed, CookieJar, auth, runtime,
       headersFor, origin, enable, verifyEnrollment, nativeRuntimeIdentity, password, createOTP, symmetricDecrypt,
       setEvidenceClockSkew: value => { state.proofClockSkewMilliseconds = value; } });
@@ -774,6 +783,7 @@ try {
     suite: mode.slice(2), target, count: cases.length, cases, hashes: beforeHashes, testHashes: beforeTestHashes,
     metadataWrites: state.metadataWrites, ciphertextWrites: state.ciphertextWrites,
     emailAttempts: state.emailAttempts, externalNetworkAttempts: state.networkAttempts, fixtureTablesRemoved: true,
+    capturedResetEmailCount: state.resetEmails.length,
     removedAuthTables: tableNames,
     remainingPublicTablesBeforeClusterShutdown: remainingPublicTables,
     fixture: { dataDirectory: cluster.data_directory, socketDirectory: raceSocket, tcpAddress: cluster.ip_address, roleIsSuperuser: privilege.is_superuser },
@@ -798,10 +808,18 @@ try {
   if (authenticatorVersion) receipt.limitations.push('Some invalidation cases explicitly use fixture-only database transitions because ordinary active removal is forbidden. Migrations apply only to this disposable fixture.');
   if (currentSession) receipt.limitations.push('The current-session boundary protects enrollment acknowledgement. It grants no action step-up, current-factor, idle/recovery, business or signing authority.');
   if (logoutConfirmation) receipt.limitations.push('Group/rotation results cover only the tested enrollment and pending-cancellation interleavings. The five trigger-error cases use in-process HTTP; the race matrix covers HTTP and direct API. In-process late-response and lost-response controls are not browser/network acceptance; all-device logout and provider guarantees remain outside scope.');
+  if (passwordReset) receipt.limitations.push('Reset emails are captured in memory before transport; native tokens/password hashes are tested without a real inbox. Session/factor assertions and reported lock waits cover the named cases only, not physical devices or all possible authorization paths.');
   if (reportDirectory) await fs.writeFile(path.join(reportDirectory, `${fixtureName}.json`), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify({ status: receipt.status, suite: receipt.suite, count: receipt.count, fixtureTablesRemoved: true }));
 } catch (error) {
-  console.error(JSON.stringify({ status: 'FAIL', activeCase, passedCases: cases.length, error: error.name === 'AssertionError' ? error.message.split('\n')[0].slice(0, 200) : 'Probe failed; private details suppressed.', code: typeof error.code === 'string' ? error.code : error.name }));
+  console.error(JSON.stringify({ status: 'FAIL', activeCase, passedCases: cases.length,
+    error: error.name === 'AssertionError' ? 'Assertion failed; private values suppressed.' : 'Probe failed; private details suppressed.',
+    code: typeof error.code === 'string' ? error.code : error.name,
+    assertionLocation: error.stack?.split('\n').find(line => line.includes('/tests/authentication/') && /:\d+:\d+/.test(line))?.trim(),
+    assertionOperator: typeof error.operator === 'string' ? error.operator : undefined,
+    actualNumber: typeof error.actual === 'number' ? error.actual : undefined,
+    expectedNumber: typeof error.expected === 'number' ? error.expected : undefined,
+  }));
   process.exitCode = 1;
 } finally {
   await passkeyRuntimePool?.end().catch(() => {});

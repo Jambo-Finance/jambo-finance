@@ -8,12 +8,14 @@ type LanguageSelectorProps = {
   currentLocale: Locale;
   label: string;
   className: string;
+  preserveSearchParams?: boolean;
 };
 
 export function LanguageSelector({
   currentLocale,
   label,
   className,
+  preserveSearchParams = false,
 }: LanguageSelectorProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -31,7 +33,10 @@ export function LanguageSelector({
             nextLocale !== currentLocale
           ) {
             // next-intl owns locale prefixes and the configured preference cookie.
-            router.replace(pathname, {
+            // Auth link parameters belong to the current URL; retain duplicates
+            // so the receiving page can reject ambiguous token/error values.
+            const destination = preserveSearchParams ? `${pathname}${window.location.search}` : pathname;
+            router.replace(destination, {
               locale: nextLocale,
               scroll: false,
             });

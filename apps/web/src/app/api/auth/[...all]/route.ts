@@ -22,6 +22,9 @@ async function handleAuthentication(request: Request): Promise<Response> {
     ? handlers.GET(admittedRequest)
     : handlers.POST(admittedRequest));
   response.headers.set('Cache-Control', 'private, no-store');
+  if (new URL(admittedRequest.url).pathname.startsWith('/api/auth/reset-password/')) {
+    response.headers.set('Referrer-Policy', 'no-referrer');
+  }
   return response;
 }
 

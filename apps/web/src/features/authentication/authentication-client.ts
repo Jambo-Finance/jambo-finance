@@ -25,6 +25,11 @@ export interface AuthenticationClient {
   signOut(): Promise<AuthenticationRequestResult>;
 }
 
+export interface PasswordResetClient {
+  requestPasswordReset(input: { email: string; redirectTo: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
+  resetPassword(input: { newPassword: string; token: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
+}
+
 /** HTTP delta-seconds or the modern HTTP-date form; malformed values are ignored. */
 export function parseAuthenticationRetryAfter(value: string | null, now = Date.now()): number | undefined {
   if (value === null) return undefined;
@@ -77,14 +82,14 @@ function createMaintainedClient(origin: string, observeResponse: (response: Resp
   });
 }
 
-export function createAuthenticationClient(origin: string): AuthenticationClient {
+function languageOptions(pageLanguage?: string) {
+  return { headers: { 'x-jambo-finance-locale': pageLanguage === 'sw' ? 'sw' : 'en' } };
+}
+
+function createAuthenticationRequestExecutor(origin: string) {
   const trustedOrigin = requireAuthenticationOrigin(origin);
 
-  function verificationOptions(pageLanguage?: string) {
-    return { headers: { 'x-jambo-finance-locale': pageLanguage === 'sw' ? 'sw' : 'en' } };
-  }
-
-  async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>): Promise<AuthenticationRequestResult> {
+  return async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>): Promise<AuthenticationRequestResult> {
     let retryAfterSeconds: number | undefined;
     let responseStatus: number | undefined;
     // The maintained passkey plugin makes an options GET and a verification POST.
@@ -92,7 +97,8 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
     // client-level observer. Concurrent operations cannot share a retry counter.
     const client = createMaintainedClient(trustedOrigin, (response) => {
       responseStatus = response.status;
-      const retryAfter = parseAuthenticationRetryAfter(response.headers.get('retry-after'));
+      const retryAfter = parseAuthenticationRetryAfter(response.headers.get('retry-after'))
+        ?? parseAuthenticationRetryAfter(response.headers.get('x-retry-after'));
       if (retryAfter !== undefined) retryAfterSeconds = retryAfter;
     });
     try {
@@ -109,11 +115,15 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
       return { error: safeAuthenticationError(error, responseStatus),
         ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
     }
-  }
+  };
+}
+
+export function createAuthenticationClient(origin: string): AuthenticationClient {
+  const execute = createAuthenticationRequestExecutor(origin);
 
   return {
-    signUp: (input, pageLanguage) => execute((client) => client.signUp.email(input, verificationOptions(pageLanguage))),
-    resendVerification: (input, pageLanguage) => execute((client) => client.sendVerificationEmail(input, verificationOptions(pageLanguage))),
+    signUp: (input, pageLanguage) => execute((client) => client.signUp.email(input, languageOptions(pageLanguage))),
+    resendVerification: (input, pageLanguage) => execute((client) => client.sendVerificationEmail(input, languageOptions(pageLanguage))),
     signIn: (input) => execute((client) => client.signIn.email(input)),
     verifyTotp: (code) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false })),
     verifyRecoveryCode: (code) => execute((client) => client.twoFactor.verifyBackupCode({ code, trustDevice: false })),
@@ -123,6 +133,26 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
     addPasskey: (name) => execute((client) => client.passkey.addPasskey({ name })),
     signInWithPasskey: () => execute((client) => client.signIn.passkey()),
     signOut: () => execute((client) => client.signOut()),
+  };
+}
+
+/** Reset pages use maintained endpoints without creating an account-setup store. */
+export function createPasswordResetClient(origin: string): PasswordResetClient {
+  const execute = createAuthenticationRequestExecutor(origin);
+  async function confirmed(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>) {
+    const result = await execute(action);
+    if (result.error) return result;
+    // A successful HTTP response without the native acknowledgement cannot prove
+    // that a reset request or password change completed. Discard unrelated data.
+    if (object(result.data)?.status !== true) return {
+      error: { code: 'REQUEST_UNCONFIRMED' },
+      ...(result.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: result.retryAfterSeconds }),
+    };
+    return { data: { status: true } };
+  }
+  return {
+    requestPasswordReset: (input, pageLanguage) => confirmed(client => client.requestPasswordReset(input, languageOptions(pageLanguage))),
+    resetPassword: (input, pageLanguage) => confirmed(client => client.resetPassword(input, languageOptions(pageLanguage))),
   };
 }
 

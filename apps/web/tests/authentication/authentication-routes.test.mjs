@@ -306,3 +306,37 @@ test('production retains exact operation selection and does not expose adjacent 
     assert.equal(state.factories, 0);
   }
 });
+
+test('password reset exposes only its selected methods and the native token callback on each transport', async () => {
+  for (const profile of [
+    { settings: {}, make: request, origin },
+    { settings: ngrokSettings, make: ngrokRequest, origin: ngrokOrigin },
+    { settings: deployedSettings, make: deployedRequest, origin: deployedOrigin },
+  ]) {
+    const { routes, state } = loadRoute('native', profile.settings);
+    for (const pathname of ['/api/auth/request-password-reset', '/api/auth/reset-password']) {
+      const result = await routes.POST(profile.make(pathname, 'POST'));
+      assert.equal(result.status, 200);
+      assert.equal(state.nativeRequests.at(-1).url, profile.origin + pathname);
+      assert.equal(result.headers.get('cache-control'), 'private, no-store');
+    }
+    const callback = '/api/auth/reset-password/synthetic-reset-token?callbackURL=%2Fsw%2Freset-password';
+    const result = await routes.GET(profile.make(callback, 'GET', { 'sec-fetch-site': 'cross-site' }));
+    assert.equal(result.status, 200);
+    assert.equal(state.nativeRequests.at(-1).url, profile.origin + callback);
+    assert.equal(result.headers.get('referrer-policy'), 'no-referrer');
+    const count = state.runtimeImports;
+    for (const [method, pathname] of [
+      ['GET', '/api/auth/request-password-reset'], ['GET', '/api/auth/reset-password'],
+      ['POST', '/api/auth/reset-password/synthetic-reset-token'],
+      ['GET', '/api/auth/reset-password/token/extra'], ['GET', '/api/auth/reset-password/token/'],
+      ['GET', '/api/auth/reset-password/%2Ftoken'], ['GET', '/api/auth/reset-password/' + 'x'.repeat(513)],
+    ]) assert.equal((await routes[method](profile.make(pathname, method))).status, 404);
+    assert.equal(state.runtimeImports, count, 'Unselected reset routes must not import the runtime.');
+    assert.equal((await routes.POST(profile.make('/api/auth/request-password-reset', 'POST', {
+      origin: 'https://foreign.invalid',
+    }))).status, 404);
+    assert.equal((await routes.GET(profile.make(callback, 'GET', { origin: 'https://foreign.invalid' }))).status, 404);
+    assert.equal(state.runtimeImports, count);
+  }
+});

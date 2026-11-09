@@ -10,11 +10,12 @@ import * as authenticationSchema from '../../database/authentication';
 import { getDatabase } from '../database';
 import { serializeAuthenticatorOperations } from './authenticator';
 import { requireDevelopmentSignupEmail } from './development-signup-policy';
-import { sendVerificationEmail } from './email';
+import { sendPasswordResetEmail, sendVerificationEmail } from './email';
 import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
 import { guardPasskeyCredentialWrites } from './passkey-credentials';
 import { guardPasskeyOperations } from './passkey-operations';
+import { guardPasswordOperations } from './password-operations';
 import { requirePasskeyUserVerificationOptions } from './passkey-user-verification';
 import { recoveryCodeTracking } from './recovery-codes';
 import { requireRecordedFactorEvidence } from './factor-evidence';
@@ -51,6 +52,11 @@ function createAuthentication() {
         }),
       ),
     ),
+
+    emailAndPassword: {
+      ...authenticationOptions.emailAndPassword,
+      sendResetPassword: sendPasswordResetEmail,
+    },
 
     emailVerification: {
       ...authenticationOptions.emailVerification,
@@ -108,6 +114,7 @@ function createAuthentication() {
 
     plugins: [
       references.sessionReferenceTracking(),
+      guardPasswordOperations(runAuthenticationTransaction),
       ...authenticationOptions.plugins.map((plugin) =>
         plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin)
           : plugin.id === 'passkey' ? guardPasskeyOperations(

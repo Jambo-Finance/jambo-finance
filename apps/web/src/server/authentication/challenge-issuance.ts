@@ -144,6 +144,20 @@ export function createChallengeIssuanceGuard(withUserLock: WithUserLock) {
                       throw issuanceFailed();
                     }
 
+                    // Password reset may revoke the provisional session between
+                    // credential verification and this after-hook's user lock.
+                    // Such a response must not mint a new pending challenge.
+                    const currentSession = await context.internalAdapter.findSession(
+                      provisional.session.token,
+                    );
+                    if (!currentSession
+                      || currentSession.session.id !== provisional.session.id
+                      || currentSession.session.userId !== account.id
+                      || currentSession.session.token !== provisional.session.token
+                      || currentSession.user.id !== account.id) {
+                      throw issuanceFailed();
+                    }
+
                     if (enabled) {
                       const factors = await transaction
                         .select({ verified: authenticator.verified })

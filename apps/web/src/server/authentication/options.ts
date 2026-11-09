@@ -40,6 +40,7 @@ export const authenticationOptions = {
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: true,
+    revokeSessionsOnPasswordReset: true,
   },
 
   emailVerification: {

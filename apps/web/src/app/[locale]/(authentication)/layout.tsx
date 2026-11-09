@@ -7,6 +7,7 @@ import { AuthenticationHeader } from '@/features/authentication/header';
 import { AuthenticationLayout } from '@/features/authentication/layout';
 import { OnboardingIntroduction } from '@/features/authentication/introduction';
 import { AuthenticationRouteProvider } from '@/features/authentication/route-content';
+import { getPasswordResetIntroductions } from '@/features/authentication/password-reset-pages';
 import { onboardingNamespaces, onboardingScreens } from '@/features/authentication/setup-state';
 import '@/features/authentication/screens.css';
 
@@ -23,7 +24,10 @@ export default async function OnboardingRouteLayout({ children, params }: Layout
     const translate = await getTranslations({locale,namespace:`Authentication.${onboardingNamespaces[screen]}`});
     return [screen,{heading:translate('introduction.heading'),description:translate('introduction.description')}] as const;
   }));
-  const introductions = Object.fromEntries(introductionEntries) as Parameters<typeof OnboardingIntroduction>[0]['introductions'];
+  const introductions = {
+    ...Object.fromEntries(introductionEntries),
+    ...await getPasswordResetIntroductions(locale),
+  } as Parameters<typeof OnboardingIntroduction>[0]['introductions'];
   return <AuthenticationRouteProvider origin={origin} locale={locale}><AuthenticationLayout
       header={<AuthenticationHeader locale={locale} labels={{home:navigation('home'),language:navigation('label'),toNight:theme('toNight'),toDay:theme('toDay')}} />}
       introductionHeading={<OnboardingIntroduction introductions={introductions} part='heading' />}

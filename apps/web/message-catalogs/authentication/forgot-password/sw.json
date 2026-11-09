@@ -1,0 +1,24 @@
+{
+  "Metadata": {
+    "title": "Weka nenosiri upya | Jambo Finance",
+    "description": "Omba kiungo cha kuweka nenosiri la akaunti yako ya Jambo Finance upya."
+  },
+  "introduction": {
+    "heading": "Njia ya kurudi kwenye akaunti.",
+    "description": "Tumia barua pepe ya akaunti yako kuomba nenosiri jipya."
+  },
+  "heading": "Weka nenosiri upya",
+  "description": "Weka barua pepe ya akaunti yako ili kuomba kiungo cha kuweka nenosiri upya.",
+  "emailLabel": "Anwani ya barua pepe",
+  "emailHint": "Tumia barua pepe ya akaunti yako.",
+  "submit": "Tuma kiungo",
+  "pending": "Tunaomba kiungo…",
+  "receiptHeading": "Angalia barua pepe zako",
+  "receipt": "Ikiwa akaunti inatumia anwani hiyo, angalia kikasha chake ili kupata kiungo cha kuweka nenosiri upya. Angalia pia folda ya barua taka.",
+  "requestAnother": "Omba kiungo kingine",
+  "backSignIn": "Rudi kuingia",
+  "emailInvalid": "Weka anwani halali ya barua pepe.",
+  "requestError": "Hatukuweza kukamilisha ombi. Jaribu tena.",
+  "requestUnconfirmed": "Hatukuweza kuthibitisha kama ombi limekamilika. Angalia barua pepe zako kabla ya kujaribu tena.",
+  "rateLimited": "Maombi ni mengi sana. Subiri kidogo kabla ya kujaribu tena."
+}

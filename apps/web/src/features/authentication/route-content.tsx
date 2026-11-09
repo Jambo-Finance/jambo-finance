@@ -9,6 +9,7 @@ import { AuthenticationContent } from './authentication-flow';
 import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { authenticationRoutes, authenticationScreenForPathname } from './routes';
+import { isPasswordResetPathname } from './password-reset-state';
 
 /** The route layout owns this provider so page transitions retain current codes. */
 export function AuthenticationRouteProvider({ origin, locale, children }: {
@@ -18,6 +19,9 @@ export function AuthenticationRouteProvider({ origin, locale, children }: {
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  // Reset pages use their own form state. Account-setup refresh/navigation must
+  // not replace an external reset-link return or retain its transient inputs.
+  if (isPasswordResetPathname(pathname)) return children;
   const requestedScreen = authenticationScreenForPathname(pathname);
   const initialScreen = requestedScreen === 'registration' || requestedScreen === 'email-verification'
     || requestedScreen === 'challenge' ? requestedScreen : 'sign-in';

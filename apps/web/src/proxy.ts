@@ -18,6 +18,12 @@ export default function proxy(request: NextRequest) {
 
   const response = handleLocaleRouting(new NextRequest(request, { headers }));
 
+  // Apply before document parsing: reset tokens must not become image/link referrers.
+  if (/^(?:\/(?:en|sw))?\/reset-password\/?$/.test(request.nextUrl.pathname)) {
+    response.headers.set('Referrer-Policy', 'no-referrer');
+    response.headers.set('Cache-Control', 'private, no-store');
+  }
+
   // A shared cache must not reuse a visitor's language redirect or preference cookie.
   if (
     (response.status >= 300 && response.status < 400) ||

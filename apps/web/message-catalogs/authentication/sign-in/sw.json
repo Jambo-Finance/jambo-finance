@@ -9,5 +9,6 @@
   "submit": "Ingia",
   "pending": "Tunakuingiza kwenye akaunti…",
   "passkey": "Ingia kwa passkey",
-  "createAccount": "Fungua akaunti"
+  "createAccount": "Fungua akaunti",
+  "forgotPassword": "Umesahau nenosiri?"
 }
