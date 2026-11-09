@@ -22,7 +22,7 @@ const response = (value, options = {}) => new Response(JSON.stringify(value), {
 });
 const signal = () => new AbortController().signal;
 
-test('workspace HTTP port preserves the five operation payloads and native request security settings', async () => {
+test('workspace HTTP port preserves the six operation payloads and native request security settings', async () => {
   const calls = [];
   const result = { viewerUserId: 'founder', workspace: { taxFilingCase: { id: 'case' } } };
   const port = fixture(async (...args) => { calls.push(args); return response(result); })();
@@ -32,6 +32,7 @@ test('workspace HTTP port preserves the five operation payloads and native reque
     team: { taxFilingCaseId: 'case', cursor: { userId: 'staff', supportRole: 'primary' } },
     staff: { taxFilingCaseId: 'case', afterUserId: 'staff' },
     reply: { taxFilingCaseId: 'case', grantId: 'grant', clientRequestId: 'same-key', body: 'Same body' },
+    revoke: { taxFilingCaseId: 'case', grantId: 'grant', expectedTaxFilingCaseRevision: 2, reason: 'Support complete', requestId: 'same-removal-key' },
     assign: { taxFilingCaseId: 'case', staffUserId: 'staff', kind: 'escalation',
       expectedTaxFilingCaseRevision: 2, reason: 'Additional support', requestId: 'same-assignment-key' },
   };
@@ -73,6 +74,8 @@ test('browser identity, credentials and role extras are omitted from every paylo
   await port.reply({ taxFilingCaseId: 'case', grantId: 'grant', clientRequestId: 'key', body: 'Reply', ...extras }, signal());
   await port.assign({ taxFilingCaseId: 'case', staffUserId: 'staff', kind: 'primary',
     expectedTaxFilingCaseRevision: 1, reason: 'Assign', requestId: 'key', ...extras }, signal());
+  await port.revoke({ taxFilingCaseId: 'case', grantId: 'grant', expectedTaxFilingCaseRevision: 2,
+    reason: 'Support complete', requestId: 'key', ...extras }, signal());
   for (const call of calls) {
     const payload = JSON.stringify(call);
     for (const name of Object.keys(extras)) assert.ok(!payload.includes(name));

@@ -39,6 +39,13 @@ const sourceNames = [
   'server/tax-filing-cases/case-lists',
   'server/tax-filing-cases/support-team',
   'server/tax-filing-cases/conversation-operations',
+  'server/tax-filing-cases/request',
+  'server/tax-filing-cases/conversation-handler',
+  'server/tax-filing-cases/list-handler',
+  'server/tax-filing-cases/route-handler',
+  'configuration/authentication-access',
+  'app/api/tax-filing-cases/workspace/route',
+  'app/api/tax-filing-cases/inbox/route',
 ];
 
 export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
@@ -144,6 +151,15 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     const loaded = new Map();
     const databasePath = path.join(appDirectory, 'src/server/database.ts');
     const serverPath = path.join(appDirectory, 'src/server/authentication/server.ts');
+    const configurationPath = path.join(appDirectory, 'src/configuration/authentication-access.ts');
+    const aliases = new Map([
+      ['@/configuration/authentication-access', configurationPath],
+      ['@/server/tax-filing-cases/route-handler', path.join(appDirectory, 'src/server/tax-filing-cases/route-handler.ts')],
+    ]);
+    // Only this compiled configuration sees a synthetic Nginx profile. Do not
+    // change process.env or load any private application environment file.
+    const admissionEnvironment = Object.freeze({ NODE_ENV: 'production', BETTER_AUTH_URL: origin,
+      HOSTNAME: 'localhost', PORT: '3000' });
     let auth;
     function load(filename) {
       if (filename === databasePath) return { getDatabase: () => database };
@@ -154,11 +170,17 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       loaded.set(filename, entry);
       function requireSource(specifier) {
         if (specifier === 'server-only') return {};
+        if (aliases.has(specifier)) return load(aliases.get(specifier));
         if (!specifier.startsWith('.')) return appRequire(specifier);
         return load(path.resolve(path.dirname(filename), `${specifier}.ts`));
       }
-      const execute = new Function('require', 'module', 'exports', compiled.get(filename));
-      execute(requireSource, entry, entry.exports);
+      if (filename === configurationPath) {
+        const execute = new Function('require', 'module', 'exports', 'process', compiled.get(filename));
+        execute(requireSource, entry, entry.exports, Object.freeze({ env: admissionEnvironment }));
+      } else {
+        const execute = new Function('require', 'module', 'exports', compiled.get(filename));
+        execute(requireSource, entry, entry.exports);
+      }
       return entry.exports;
     }
     const loadNamed = (name) => load(path.join(appDirectory, 'src', `${name}.ts`));
@@ -193,6 +215,10 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     const { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } = loadNamed('server/tax-filing-cases/support-team');
     const { createCaseConversationOperations } = loadNamed('server/tax-filing-cases/conversation-operations');
     const { recheckTaxFilingCaseSessionAccess } = loadNamed('server/tax-filing-cases/session-access');
+    const caseRoutes = Object.freeze({
+      workspace: loadNamed('app/api/tax-filing-cases/workspace/route'),
+      inbox: loadNamed('app/api/tax-filing-cases/inbox/route'),
+    });
     let passwordHash;
     const people = new WeakMap();
 
@@ -278,6 +304,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       createCaseConversationOperations,
       recheckTaxFilingCaseSessionAccess,
+      caseRoutes, caseRequestOrigin: origin,
       seed, signIn, native, observe, close };
   } catch (error) {
     close();

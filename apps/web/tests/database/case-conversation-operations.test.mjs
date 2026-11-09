@@ -157,6 +157,26 @@ test('server workspace port delegates real case services under a restricted nati
     assert.deepEqual(await counts(filing), { revision: 2, last_message_number: '1', messages: 1, audits: 4 });
   });
 
+  await t.test('founder facade removal is idempotent and ends the exact worker grant', async () => {
+    const filing = await newCase();
+    const grant = await founder.port.assign(await assignment(filing), signal());
+    const roster = await founder.port.read({ taxFilingCaseId: filing.id }, signal());
+    assert.equal(roster.workspace.supportTeam.members[0].grantId, grant.grantId);
+    const removal = { taxFilingCaseId: filing.id, grantId: grant.grantId,
+      expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision, reason: 'Synthetic support complete', requestId: randomUUID() };
+    const saved = await founder.port.revoke(removal, signal());
+    assert.deepEqual(await founder.port.revoke(removal, signal()), saved);
+    assert.equal(saved.taxFilingCaseRevision, 3);
+    const after = await counts(filing);
+    assert.equal(after.audits, 4);
+    assert.deepEqual((await founder.port.read({ taxFilingCaseId: filing.id }, signal())).workspace.supportTeam.members, []);
+    await denied(() => worker.port.read({ taxFilingCaseId: filing.id }, signal()), 403);
+    await denied(() => worker.port.reply(reply(filing, grant), signal()), 403);
+    await denied(() => worker.port.revoke(removal, signal()), 403);
+    await denied(() => founder.port.revoke({ ...removal, reason: 'Changed original reason' }, signal()), 409);
+    assert.deepEqual(await counts(filing), after);
+  });
+
   await t.test('pre-aborted callbacks do not start an Auth lookup or a database operation', async () => {
     const filing = await newCase();
     const aborted = AbortSignal.abort();
@@ -166,6 +186,8 @@ test('server workspace port delegates real case services under a restricted nati
       () => founder.port.staff({ taxFilingCaseId: filing.id }, aborted),
       () => founder.port.team({ taxFilingCaseId: filing.id, cursor: { supportRole: 'primary', userId: worker.userId } }, aborted),
       () => founder.port.assign(input, aborted),
+      () => founder.port.revoke({ taxFilingCaseId: filing.id, grantId: randomUUID(),
+        expectedTaxFilingCaseRevision: 1, reason: 'Synthetic removal', requestId: randomUUID() }, aborted),
       () => founder.port.reply(reply(filing, { grantId: randomUUID() }), aborted),
     ];
     const observed = runtime.observe(async () => {
@@ -319,7 +341,7 @@ test('server workspace port delegates real case services under a restricted nati
     assert.deepEqual(await counts(filing), before);
   });
 
-  await t.test('all five facade operations propagate the same snapshotted server policy', async () => {
+  await t.test('all six facade operations propagate the same snapshotted server policy', async () => {
     const manager = await person({ founder: true });
     const filing = await newCase();
     const grant = await manager.port.assign(await assignment(filing, manager), signal());
@@ -334,8 +356,11 @@ test('server workspace port delegates real case services under a restricted nati
     await port.staff({ taxFilingCaseId: filing.id }, signal());
     await port.reply(reply(filing, grant), signal());
     const input = await assignment(filing, worker, 'escalation');
-    await port.assign(input, signal());
-    assert.ok(checks >= 16, 'Each operation checks after session locking, after case waiting and before returning');
+    const added = await port.assign(input, signal());
+    const removal = { taxFilingCaseId: filing.id, grantId: added.grantId,
+      expectedTaxFilingCaseRevision: added.taxFilingCaseRevision, reason: 'Synthetic policy removal', requestId: randomUUID() };
+    await port.revoke(removal, signal());
+    assert.ok(checks >= 20, 'Each operation checks after session locking, after case waiting and before returning');
     const before = await counts(filing);
     await owner.query('UPDATE "user" SET recovery_codes_acknowledged_version=NULL WHERE id=$1', [manager.userId]);
     for (const run of [
@@ -344,6 +369,7 @@ test('server workspace port delegates real case services under a restricted nati
       () => port.staff({ taxFilingCaseId: filing.id }, signal()),
       () => port.reply(reply(filing, grant), signal()),
       () => port.assign(input, signal()),
+      () => port.revoke(removal, signal()),
     ]) await denied(run, 403);
     assert.deepEqual(await counts(filing), before);
   });

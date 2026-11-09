@@ -64,6 +64,9 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
     reply: ({ taxFilingCaseId, grantId, clientRequestId, body }, signal) => request('reply', {
       taxFilingCaseId, grantId, clientRequestId, body,
     }, signal),
+    revoke: ({ taxFilingCaseId, grantId, expectedTaxFilingCaseRevision, reason, requestId }, signal) => request('revoke', {
+      taxFilingCaseId, grantId, expectedTaxFilingCaseRevision, reason, requestId,
+    }, signal),
     assign: ({ taxFilingCaseId, staffUserId, kind, expectedTaxFilingCaseRevision, reason, requestId }, signal) => request('assign', {
       taxFilingCaseId, staffUserId, kind, expectedTaxFilingCaseRevision, reason, requestId,
     }, signal),

@@ -28,6 +28,7 @@ the reported fixture; never delete an uncertain live cluster.
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
 | `tax-filing-case-{client,support,inbox,team}.test.mjs` | Current membership/grant generations, creation/replies, scoped lists/roster, exact retry and revocation races. |
 | `case-conversation-operations.test.mjs` | Conversation facade/policy projection and service behavior. |
+| `case-api-integration.test.mjs` | Actual case POST entries/dispatcher/validator/services under a restricted disposable role with native cookies and fixture-written assurance; not live Nginx/device acceptance. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |

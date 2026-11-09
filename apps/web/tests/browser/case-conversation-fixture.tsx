@@ -4,8 +4,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { createConversationController } from '@/features/tax-filing-cases/conversation-controller';
 import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
 import { CaseConversationWorkspace } from '@/features/tax-filing-cases/conversation-workspace';
+import { CaseConversationList } from '@/features/tax-filing-cases/conversation-list';
+import { createConversationListController } from '@/features/tax-filing-cases/list-controller';
+import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
+import type { ConversationListOperations } from '@/features/tax-filing-cases/list-contracts';
 import type { SupportAssignmentInput, SupportAssignmentReceipt, ConversationMessage, StaffReplyInput, StaffMember,
-  SupportMember, TeamCursor, ConversationResponse, ConversationOperations } from '@/features/tax-filing-cases/conversation-contracts';
+  SupportMember, TeamCursor, ConversationResponse, ConversationOperations, SupportRevocationInput } from '@/features/tax-filing-cases/conversation-contracts';
 
 type Viewer = 'founder' | 'staff' | 'client';
 type Failure = 'transport' | 'expired' | 'forbidden' | 'changed' | null;
@@ -36,10 +40,11 @@ function createSyntheticEngine() {
   ].sort((a, b) => a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0);
   const firstCase: SyntheticCase = {
     id: caseIds[0], taxYear: 2026, revision: 1,
-    grants: directory.filter((person) => person.userId !== 'founder-maya').map((person): Grant => ({
-      id: crypto.randomUUID(), member: { ...person,
-        supportRole: person.userId === 'support-amina' ? 'primary' : 'additional' },
-    })),
+    grants: directory.filter((person) => person.userId !== 'founder-maya').map((person): Grant => {
+      const id = crypto.randomUUID();
+      return { id, member: { ...person, grantId: id,
+        supportRole: person.userId === 'support-amina' ? 'primary' : 'additional' } };
+    }),
     messages: Array.from({ length: 31 }, (_, index): ConversationMessage => ({
       id: crypto.randomUUID(), number: String(index + 1),
       authorUserId: index % 2 ? 'support-amina' : 'client-salma',
@@ -55,6 +60,7 @@ function createSyntheticEngine() {
     [caseIds[1], { id: caseIds[1], taxYear: 2025, revision: 1, grants: [], messages: [] }],
   ]);
   const assignmentRetries = new Map<string, { input: SupportAssignmentInput; receipt: SupportAssignmentReceipt }>();
+  const revocationRetries = new Map<string, { input: SupportRevocationInput; receipt: SupportAssignmentReceipt }>();
   const replyRetries = new Map<string, { input: StaffReplyInput; receipt: ConversationMessage }>();
   const engine = {
     viewer: 'founder' as Viewer, delayMs: 180, nextFailure: null as Failure,
@@ -98,7 +104,7 @@ function createSyntheticEngine() {
     }
   }
   function orderedTeam(record: SyntheticCase) {
-    return record.grants.map((grant) => grant.member).sort((a, b) =>
+    return record.grants.map((grant) => ({ ...grant.member, grantId: grant.id })).sort((a, b) =>
       (a.supportRole === 'primary' ? 0 : 1) - (b.supportRole === 'primary' ? 0 : 1)
       || (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0));
   }
@@ -169,6 +175,23 @@ function createSyntheticEngine() {
       }
       return clone(message);
     },
+    async revoke(input, signal) {
+      await before(signal);
+      if (engine.viewer !== 'founder') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      const record = getCase(input.taxFilingCaseId);
+      const key = `${viewerIds[engine.viewer]}:${record.id}:${input.requestId}`;
+      const previous = revocationRetries.get(key);
+      if (previous) {
+        if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
+        return clone(previous.receipt);
+      }
+      if (record.revision !== input.expectedTaxFilingCaseRevision) throw failure(409, 'TAX_FILING_CASE_CHANGED');
+      if (!record.grants.some((grant) => grant.id === input.grantId)) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
+      record.grants = record.grants.filter((grant) => grant.id !== input.grantId);
+      const receipt = { grantId: input.grantId, taxFilingCaseRevision: ++record.revision };
+      revocationRetries.set(key, { input: clone(input), receipt });
+      return clone(receipt);
+    },
     async assign(input, signal) {
       await before(signal);
       if (engine.viewer !== 'founder') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
@@ -185,7 +208,7 @@ function createSyntheticEngine() {
       record.grants = record.grants.filter((grant) => grant.member.userId !== selected.userId
         && !(input.kind === 'primary' && grant.member.supportRole === 'primary'));
       const grantId = crypto.randomUUID();
-      record.grants.push({ id: grantId, member: { ...selected,
+      record.grants.push({ id: grantId, member: { ...selected, grantId,
         supportRole: input.kind === 'primary' ? 'primary' : 'additional' } });
       const receipt = { grantId, taxFilingCaseRevision: ++record.revision };
       assignmentRetries.set(key, { input: clone(input), receipt });
@@ -200,7 +223,20 @@ function createSyntheticEngine() {
       return clone(receipt);
     },
   };
-  return { controls: { configure(patch: Partial<typeof engine>) { Object.assign(engine, patch); } }, port };
+  const listPort: ConversationListOperations = { async list(input, signal) {
+    await before(signal);
+    if (engine.viewer === 'client' || (input.scope === 'manager' && engine.viewer !== 'founder')) throw failure(403, 'FORBIDDEN');
+    const rows = [...cases.values()].filter(record => input.scope === 'manager' || !!currentGrant(record));
+    return { viewerUserId: viewerIds[engine.viewer], scope: input.scope, nextCursor: null,
+      taxFilingCases: rows.map(record => {
+        const primary = record.grants.find(grant => grant.member.supportRole === 'primary')?.member;
+        return { id: record.id, taxYear: record.taxYear, revision: record.revision,
+          workflowState: 'DRAFT', createdAt: '2026-11-08T00:00:00.000000Z',
+          primarySupport: primary ? { userId: primary.userId, fullName: primary.fullName,
+            role: primary.role, supportRole: 'primary' as const } : null };
+      }) };
+  } };
+  return { controls: { configure(patch: Partial<typeof engine>) { Object.assign(engine, patch); } }, port, listPort };
 }
 
 const reviewStyle = {
@@ -216,6 +252,9 @@ export default function TaxFilingWorkspaceFixture() {
   const [slow, setSlow] = useState(false);
   const [reviewNotice, setReviewNotice] = useState('Synthetic data only. No messages leave this browser.');
   const controller = useMemo(() => createConversationController(engine.port), [engine]);
+  const listController = useMemo(() => createConversationListController(engine.listPort, {
+    onConceal: () => controller.conceal(), onViewerChanged: () => controller.invalidate(),
+  }), [controller, engine]);
 
   useEffect(() => {
     engine.controls.configure({ viewer, revoked: false, sessionExpired: false });
@@ -224,6 +263,12 @@ export default function TaxFilingWorkspaceFixture() {
     // No permanent dispose is used for that development-only lifecycle replay.
     return () => controller.conceal();
   }, [caseId, controller, engine, viewer]);
+  useEffect(() => {
+    void listController.open(viewer === 'founder' ? 'manager' : 'staff');
+    function visibility() { if (document.visibilityState === 'hidden') listController.conceal(); }
+    document.addEventListener('visibilitychange', visibility);
+    return () => { document.removeEventListener('visibilitychange', visibility); listController.conceal(); };
+  }, [listController, viewer]);
   useEffect(() => { document.documentElement.lang = locale === 'sw' ? 'sw-TZ' : 'en'; }, [locale]);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { engine.controls.configure({ delayMs: slow ? 1800 : 180 }); }, [engine, slow]);
@@ -280,6 +325,11 @@ export default function TaxFilingWorkspaceFixture() {
       </details>
       <p role='status' style={{ margin: '12px 0 0', fontSize: 14 }}>{reviewNotice}</p>
     </aside>
+    <div style={reviewStyle}>
+      <CaseConversationList controller={listController} labels={conversationListLabels[locale]}
+        workflowStates={conversationLabels[locale].workflowStates} unknownStatus={conversationLabels[locale].unknownStatus}
+        onSelect={(id) => { setCaseId(id); void controller.open(id); }} />
+    </div>
     <CaseConversationWorkspace controller={controller} labels={conversationLabels[locale]} locale={locale} />
   </>;
 }

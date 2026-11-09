@@ -8,8 +8,13 @@ import {
   inputObject, invalidInput, requireManager, revision, uuid, withTaxFilingCase,
 } from './transactions';
 import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
+import { canPickSupportStaff } from './support-team';
 
 type SupportAssignmentReceipt = { grantId: string; taxFilingCaseRevision: number };
+
+async function authorizeFounder(context: Pick<TaxFilingCaseContext, 'staff' | 'actor' | 'transaction'>) {
+  if (!await canPickSupportStaff(context)) accessDenied();
+}
 
 async function previousOperation(context: TaxFilingCaseContext, requestId: string) {
   return context.transaction.select().from(auditEvent).where(and(
@@ -36,8 +41,10 @@ export async function assignSupport(headers: Headers, value: unknown, policy: Ta
   if (input.kind !== 'primary' && input.kind !== 'escalation') invalidInput();
   const kind = input.kind;
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, targetStaffUserId: staffUserId, includeSupportGrantOwners: true }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, targetStaffUserId: staffUserId,
+    includeSupportGrantOwners: true, authorizeManagement: authorizeFounder }, async (context) => {
     requireManager(context);
+    if (!await canPickSupportStaff(context)) accessDenied();
     const target = context.staff.get(staffUserId);
     if (!handlesSupport(target)) accessDenied();
     // Authorization always precedes retry lookup, including founder eligibility.
@@ -92,8 +99,10 @@ export async function revokeSupport(headers: Headers, value: unknown, policy: Ta
   const expectedRevision = revision(input.expectedTaxFilingCaseRevision);
   const reason = boundedText(input.reason, 1024);
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, includeSupportGrantOwners: true, retainedGrantId: grantId }, async (context) => {
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: true, includeSupportGrantOwners: true,
+    retainedGrantId: grantId, authorizeManagement: authorizeFounder }, async (context) => {
     requireManager(context);
+    if (!await canPickSupportStaff(context)) accessDenied();
     const [grant] = await context.transaction.select().from(taxFilingCaseSupportGrant).where(and(
       eq(taxFilingCaseSupportGrant.id, grantId), eq(taxFilingCaseSupportGrant.taxFilingCaseId, taxFilingCaseId),
     ));

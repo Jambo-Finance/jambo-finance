@@ -17,7 +17,7 @@ type TeamCursor = { supportRole: SupportRole; userId: string };
 // Keep the correlated outer ID explicitly table-qualified: Drizzle otherwise
 // removes column qualifiers in a single-table projection, resolving id to the
 // audit row's UUID instead of the outer Auth user's text ID.
-const founderEvidence = sql<boolean>`EXISTS (SELECT 1 FROM ${auditEvent}
+export const supportFounderEvidence = sql<boolean>`EXISTS (SELECT 1 FROM ${auditEvent}
   WHERE ${auditEvent.subjectUserId} = ${user}.${sql.identifier('id')}
     AND ${auditEvent.action} = 'staff.bootstrap' AND ${auditEvent.actorKind} = 'bootstrap'
     AND ${auditEvent.actorUserId} IS NULL AND ${auditEvent.actorSessionId} IS NULL
@@ -60,10 +60,10 @@ export async function currentSupportGrant(context: TaxFilingCaseContext, grantId
   return grant;
 }
 
-export async function canPickSupportStaff(context: TaxFilingCaseContext): Promise<boolean> {
+export async function canPickSupportStaff(context: Pick<TaxFilingCaseContext, 'staff' | 'actor' | 'transaction'>): Promise<boolean> {
   const staff = context.staff.get(context.actor.userId);
   if (!handlesSupport(staff) || !staff.canManageSupport) return false;
-  const [identity] = await context.transaction.select({ founder: founderEvidence })
+  const [identity] = await context.transaction.select({ founder: supportFounderEvidence })
     .from(user).where(eq(user.id, context.actor.userId));
   return identity?.founder === true;
 }
@@ -76,7 +76,7 @@ export async function supportTeamPage(context: TaxFilingCaseContext, limit: numb
   const after = cursor ? sql`(${rank}, ${user.id}) >
     (${cursor.supportRole === 'primary' ? 0 : 1}::integer, ${cursor.userId}::text)` : undefined;
   const rows = await context.transaction.select({
-    userId: user.id, name: user.name, founder: founderEvidence, kind: taxFilingCaseSupportGrant.kind,
+    grantId: taxFilingCaseSupportGrant.id, userId: user.id, name: user.name, founder: supportFounderEvidence, kind: taxFilingCaseSupportGrant.kind,
   }).from(taxFilingCaseSupportGrant)
     .innerJoin(staffAccess, eq(staffAccess.userId, taxFilingCaseSupportGrant.staffUserId))
     .innerJoin(user, eq(user.id, taxFilingCaseSupportGrant.staffUserId))
@@ -84,7 +84,7 @@ export async function supportTeamPage(context: TaxFilingCaseContext, limit: numb
       isNull(taxFilingCaseSupportGrant.revokedAt), eq(staffAccess.status, 'active'),
       eq(staffAccess.canHandleSupport, true), eq(staffAccess.revision, taxFilingCaseSupportGrant.staffRevision), after))
     .orderBy(asc(rank), asc(user.id)).limit(limit + 1);
-  const members = rows.slice(0, limit).map((row) => ({ ...person(row),
+  const members = rows.slice(0, limit).map((row) => ({ ...person(row), grantId: row.grantId,
     supportRole: row.kind === 'primary' ? 'primary' as const : 'additional' as const }));
   const last = members.at(-1);
   return { members, nextCursor: rows.length > limit && last
@@ -111,7 +111,7 @@ export async function listAssignableSupportStaff(headers: Headers, value: unknow
   return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false }, async (context) => {
     requireManager(context);
     if (!await canPickSupportStaff(context)) accessDenied();
-    const rows = await context.transaction.select({ userId: user.id, name: user.name, founder: founderEvidence })
+    const rows = await context.transaction.select({ userId: user.id, name: user.name, founder: supportFounderEvidence })
       .from(staffAccess).innerJoin(user, eq(user.id, staffAccess.userId))
       .where(and(eq(staffAccess.status, 'active'), eq(staffAccess.canHandleSupport, true),
         after ? gt(user.id, after) : undefined)).orderBy(asc(user.id)).limit(limit + 1);

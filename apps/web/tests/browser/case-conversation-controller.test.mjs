@@ -33,12 +33,12 @@ function envelope(id = 'case-a', { viewer = 'founder', client = false, reply = t
     permissions: { manageSupport: picker, staffReply: !client && reply ? { grantId: 'grant-original' } : null,
       clientReply: client ? { membershipRevision: 1 } : null, ...(!client ? { pickSupportStaff: picker } : {}) },
     ...(!client ? { supportTeam: { members: [
-      { userId: 'staff-a', fullName: 'Amina Wanjiku', role: 'supportStaff', supportRole: 'primary' },
+      { grantId: 'grant-a', userId: 'staff-a', fullName: 'Amina Wanjiku', role: 'supportStaff', supportRole: 'primary' },
     ], nextCursor: null } } : {}), messages: [message()], nextAfter: after,
   } };
 }
 function fixture(overrides = {}, initial = envelope()) {
-  const calls = { read: [], team: [], staff: [], reply: [], assign: [] };
+  const calls = { read: [], team: [], staff: [], reply: [], assign: [], revoke: [] };
   const view = clone(initial);
   const port = {
     read: async (input) => { calls.read.push(clone(input)); return clone(view); },
@@ -47,6 +47,9 @@ function fixture(overrides = {}, initial = envelope()) {
       { userId: 'staff-b', fullName: 'Neema Charles', role: 'supportStaff' },
     ], nextAfterUserId: null }; },
     reply: async (input) => { calls.reply.push(clone(input)); return { ...message('2'), body: input.body }; },
+    revoke: async (input) => { calls.revoke.push(clone(input)); view.workspace.taxFilingCase.revision += 1;
+      view.workspace.supportTeam.members = view.workspace.supportTeam.members.filter((member) => member.grantId !== input.grantId);
+      return { grantId: input.grantId, taxFilingCaseRevision: view.workspace.taxFilingCase.revision }; },
     assign: async (input) => { calls.assign.push(clone(input)); return { grantId: 'grant-new', taxFilingCaseRevision: 2 }; },
     ...overrides,
   };
@@ -217,7 +220,7 @@ test('workspace UI controller: privacy, ordering and retry contracts', async (t)
   });
   await t.test('additional support cannot demote the existing primary accidentally', async () => {
     const f = fixture({ staff: async () => ({ staff: [
-      { userId: 'staff-a', fullName: 'Amina Wanjiku', role: 'supportStaff' },
+      { grantId: 'grant-a', userId: 'staff-a', fullName: 'Amina Wanjiku', role: 'supportStaff' },
     ], nextAfterUserId: null }) });
     await f.controller.open('case-a'); await f.controller.openPicker(); f.controller.selectStaff('staff-a');
     f.controller.setAssignmentReason('Do not demote primary'); await f.controller.assignSupportStaff();
@@ -398,4 +401,126 @@ test('workspace controller keeps transport, Auth and database dependencies outsi
   assert.deepEqual(Object.keys(values[0]).sort(), Object.keys(values[1]).sort());
   assert.deepEqual(Object.keys(values[0].notices).sort(), Object.keys(values[1].notices).sort());
   assert.deepEqual(Object.keys(values[0].workflowStates).sort(), Object.keys(values[1].workflowStates).sort());
+});
+
+test('founder support removal: exact intent, current access and safe restoration', async (t) => {
+  await t.test('management without founder picker provenance cannot choose a removal', async () => {
+    const original = envelope('case-a', { picker: false });
+    original.workspace.permissions.manageSupport = true;
+    const f = fixture({}, original); await f.controller.open('case-a');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('No longer assigned');
+    await f.controller.revokeSupportAssignment();
+    assert.equal(f.controller.getSnapshot().revocation.target, null); assert.equal(f.calls.revoke.length, 0);
+  });
+  await t.test('only a displayed exact grant can be selected and a nonblank bounded reason is required', async () => {
+    const f = fixture(); await f.controller.open('case-a');
+    f.controller.chooseRevocation('other-case-grant'); assert.equal(f.controller.getSnapshot().revocation.target, null);
+    f.controller.chooseRevocation('grant-a');
+    for (const reason of ['', ' ', '\u0000', '\ud800', 'é'.repeat(513)]) {
+      f.controller.setRevocationReason(reason); await f.controller.revokeSupportAssignment();
+      assert.equal(f.calls.revoke.length, 0);
+    }
+    f.controller.cancelRevocation(); assert.equal(f.controller.getSnapshot().revocation.target, null);
+  });
+  await t.test('removal uses the original grant/revision and confirms only after refreshed team access', async () => {
+    const f = fixture(); await f.controller.open('case-a');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('  Support complete\r\nReassigned  ');
+    await f.controller.revokeSupportAssignment();
+    assert.deepEqual(f.calls.revoke, [{ taxFilingCaseId: 'case-a', grantId: 'grant-a', expectedTaxFilingCaseRevision: 1,
+      reason: 'Support complete\nReassigned', requestId: 'synthetic-request-1' }]);
+    assert.equal(f.calls.read.length, 2); assert.equal(f.controller.getSnapshot().notice, 'revoked');
+    assert.deepEqual(f.controller.getSnapshot().workspace.supportTeam.members, []);
+    assert.equal(f.controller.getSnapshot().revocation.target, null);
+  });
+  await t.test('an uncertain removal freezes its original request and excludes other writes', async () => {
+    const attempts = [];
+    const f = fixture({ revoke: async (input) => {
+      attempts.push(clone(input)); if (attempts.length === 1) throw error(503);
+      return { grantId: input.grantId, taxFilingCaseRevision: 2 };
+    } });
+    await f.controller.open('case-a'); f.controller.setDraft('Preserve this unsent draft');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Support complete');
+    await f.controller.revokeSupportAssignment();
+    assert.equal(f.controller.getSnapshot().revocation.uncertain, true);
+    f.controller.setRevocationReason('Changed'); f.controller.cancelRevocation();
+    f.controller.chooseRevocation('other-grant'); await f.controller.sendReply(); await f.controller.openPicker();
+    assert.equal(f.calls.reply.length, 0); assert.equal(f.calls.staff.length, 0);
+    assert.equal(f.controller.getSnapshot().revocation.reason, 'Support complete');
+    await f.controller.retryRevocation(); assert.deepEqual(attempts[1], attempts[0]);
+    assert.equal(f.controller.getSnapshot().notice, 'revoked');
+  });
+  await t.test('in-flight removal prevents reply and assignment until its outcome is known', async () => {
+    const gate = deferred(); const f = fixture({ revoke: async () => gate.promise });
+    await f.controller.open('case-a'); f.controller.setDraft('Wait for removal');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Support complete');
+    const pending = f.controller.revokeSupportAssignment();
+    await f.controller.sendReply(); await f.controller.openPicker(); await f.controller.assignSupportStaff();
+    assert.equal(f.calls.reply.length, 0); assert.equal(f.calls.staff.length, 0); assert.equal(f.calls.assign.length, 0);
+    gate.resolve({ grantId: 'grant-a', taxFilingCaseRevision: 2 }); await pending;
+  });
+  await t.test('uncertain replies and assignments must be resolved before a removal begins', async () => {
+    for (const operation of ['reply', 'assign']) {
+      const f = fixture({ [operation]: async () => { throw error(503); } }); await f.controller.open('case-a');
+      if (operation === 'reply') { f.controller.setDraft('Reply first'); await f.controller.sendReply(); }
+      else { await choose(f.controller); await f.controller.assignSupportStaff(); }
+      f.controller.chooseRevocation('grant-a');
+      assert.equal(f.controller.getSnapshot().revocation.target, null); assert.equal(f.calls.revoke.length, 0);
+    }
+  });
+  await t.test('concealment hides target and reason; same-viewer reload permits only the original retry', async () => {
+    const attempts = []; const gate = deferred();
+    const f = fixture({ revoke: async (input) => {
+      attempts.push(clone(input)); return attempts.length === 1 ? gate.promise : { grantId: input.grantId, taxFilingCaseRevision: 2 };
+    } }); await f.controller.open('case-a');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Private removal reason');
+    const pending = f.controller.revokeSupportAssignment(); f.controller.conceal();
+    assert.equal(f.controller.getSnapshot().revocation.target, null);
+    assert.equal(f.controller.getSnapshot().revocation.reason, ''); assert.equal(f.controller.getSnapshot().workspace, null);
+    gate.resolve({ grantId: 'grant-a', taxFilingCaseRevision: 2 }); await pending;
+    assert.equal(f.controller.getSnapshot().phase, 'concealed');
+    await f.controller.refresh(); assert.equal(f.controller.getSnapshot().revocation.uncertain, true);
+    await f.controller.retryRevocation(); assert.deepEqual(attempts[1], attempts[0]);
+  });
+  await t.test('account switch discards retained removal and its reason', async () => {
+    const f = fixture({ revoke: async () => { throw error(503); } }); await f.controller.open('case-a');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Private reason');
+    await f.controller.revokeSupportAssignment(); f.controller.conceal();
+    f.view.viewerUserId = 'other-founder'; await f.controller.refresh();
+    assert.equal(f.controller.getSnapshot().revocation.target, null); assert.equal(f.controller.getSnapshot().revocation.reason, '');
+    await f.controller.retryRevocation(); assert.equal(f.controller.getSnapshot().notice, null);
+  });
+  await t.test('removed founder authority clears an uncertain intent before restore', async () => {
+    const f = fixture({ revoke: async () => { throw error(503); } }); await f.controller.open('case-a');
+    f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Private reason');
+    await f.controller.revokeSupportAssignment(); f.controller.conceal();
+    f.view.workspace.permissions.pickSupportStaff = false; await f.controller.refresh();
+    assert.equal(f.controller.getSnapshot().revocation.target, null); await f.controller.retryRevocation();
+  });
+  await t.test('session or permission denial clears all protected removal state', async () => {
+    for (const status of [401, 403]) {
+      const f = fixture({ revoke: async () => { throw error(status); } }); await f.controller.open('case-a');
+      f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Private reason');
+      await f.controller.revokeSupportAssignment();
+      assert.equal(f.controller.getSnapshot().phase, 'unavailable'); assert.equal(f.controller.getSnapshot().workspace, null);
+      assert.equal(f.controller.getSnapshot().revocation.target, null); assert.equal(f.controller.getSnapshot().revocation.reason, '');
+    }
+  });
+  await t.test('known invalid/conflicting removals do not retain an automatic retry intent', async () => {
+    for (const status of [400, 409]) {
+      let calls = 0; const f = fixture({ revoke: async () => { calls++; throw error(status); } });
+      await f.controller.open('case-a'); f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Support complete');
+      await f.controller.revokeSupportAssignment(); await f.controller.retryRevocation();
+      assert.equal(calls, 1); assert.equal(f.controller.getSnapshot().revocation.uncertain, false);
+    }
+  });
+  await t.test('known saved removal with failed refresh offers reload without resubmitting', async () => {
+    let reads = 0; const f = fixture({ read: async () => {
+      if (++reads === 2) throw error(503); return envelope();
+    } });
+    await f.controller.open('case-a'); f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Support complete');
+    await f.controller.revokeSupportAssignment(); await f.controller.retryRevocation();
+    assert.equal(f.calls.revoke.length, 1); assert.equal(f.controller.getSnapshot().phase, 'error');
+    assert.equal(f.controller.getSnapshot().notice, 'revocationSavedRefreshFailed');
+    await f.controller.refresh(); assert.equal(f.calls.revoke.length, 1); assert.equal(f.controller.getSnapshot().phase, 'ready');
+  });
 });

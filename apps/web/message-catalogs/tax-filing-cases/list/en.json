@@ -1,0 +1,25 @@
+{
+  "title": "Case conversations",
+  "assignedTitle": "Your assigned case conversations",
+  "description": "Open a tax filing case to read its support conversation.",
+  "loading": "Loading case conversations…",
+  "empty": "No case conversations in this view.",
+  "refresh": "Refresh conversations",
+  "nextPage": "Next page",
+  "open": "Open conversation",
+  "caseReference": "Tax filing case",
+  "taxYear": "Tax year",
+  "status": "Status",
+  "primarySupport": "Primary support",
+  "noPrimarySupport": "No current primary assignment",
+  "missingName": "Staff name unavailable",
+  "founder": "Founder",
+  "staff": "Support staff",
+  "concealed": "Case conversations are hidden. Resume your workspace to check your access.",
+  "notices": {
+    "loadFailed": "Case conversations could not be loaded. Try refreshing the list.",
+    "accessLost": "Your access has changed. This view has been cleared.",
+    "sessionExpired": "Sign in again before continuing.",
+    "changed": "Your access or the case list changed. Refresh the list before continuing."
+  }
+}

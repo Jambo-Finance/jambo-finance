@@ -13,6 +13,14 @@ const compiled = ts.transpileModule(source, { compilerOptions: {
 } }).outputText;
 const { AbortController, Headers, ReadableStream, Request, Response, TextDecoder, TextEncoder,
   Uint8Array, clearTimeout, setTimeout } = globalThis;
+const requestSource = await readFile(new URL('../../src/server/tax-filing-cases/request.ts', import.meta.url), 'utf8');
+const requestCompiled = ts.transpileModule(requestSource, { compilerOptions: {
+  module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+} }).outputText;
+const requestModule = { exports: {} };
+new Function('module', 'exports', 'require', requestCompiled)(requestModule, requestModule.exports, (name) => {
+  assert.equal(name, 'server-only'); return {};
+});
 const origin = 'http://127.0.0.1:59000';
 const defaultInput = { taxFilingCaseId: 'synthetic-case' };
 
@@ -21,9 +29,10 @@ function fixture({ result = { saved: true }, policy, operation } = {}) {
   const dependencies = {
     'server-only': {},
     'better-auth/api': { isAPIError },
+    './request': requestModule.exports,
     './conversation-operations': { createCaseConversationOperations(headers, requestPolicy) {
       calls.push({ type: 'port', cookie: headers.get('cookie'), policy: requestPolicy });
-      return Object.fromEntries(['read', 'team', 'staff', 'reply', 'assign'].map((name) => [name, async (input, signal) => {
+      return Object.fromEntries(['read', 'team', 'staff', 'reply', 'assign', 'revoke'].map((name) => [name, async (input, signal) => {
         calls.push({ type: 'operation', name, input, signal });
         if (operation) return operation(name, input, signal);
         return result;
@@ -72,8 +81,8 @@ test('workspace dispatcher requires an explicit exact origin and resource policy
   assert.throws(() => create({ origin }));
 });
 
-test('all five methods use guarded headers and policy before constructing or calling services', async () => {
-  for (const operation of ['read', 'team', 'staff', 'reply', 'assign']) {
+test('all six methods use guarded headers and policy before constructing or calling services', async () => {
+  for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
     const f = fixture({ result: { operation } });
     const req = request({ body: { operation, input: defaultInput } });
     const result = await f.handle(req);

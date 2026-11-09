@@ -172,7 +172,8 @@ test('internal support names, founder staff picker and revocation boundaries', {
     return result;
   }
   function memberKeys(member) {
-    assert.deepEqual(Object.keys(member).sort(), ['fullName', 'role', 'supportRole', 'userId']);
+    assert.deepEqual(Object.keys(member).sort(), ['fullName', 'grantId', 'role', 'supportRole', 'userId']);
+    assert.match(member.grantId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   }
   function staffKeys(row) {
     assert.deepEqual(Object.keys(row).sort(), ['fullName', 'role', 'userId']);
@@ -182,19 +183,19 @@ test('internal support names, founder staff picker and revocation boundaries', {
     const filing = await newCase();
     const primary = await person({ id: 'roles-z-primary', name: '  Josephine Nyerere  ' });
     const additional = await person({ id: 'roles-a-additional', name: 'Mariam Suleiman' });
-    await assign(filing, primary);
-    await assign(filing, additional, 'escalation');
+    const primaryGrant = await assign(filing, primary);
+    const additionalGrant = await assign(filing, additional, 'escalation');
     const before = await roster(primary, filing);
     assert.deepEqual(before, { members: [
-      { userId: primary.userId, fullName: 'Josephine Nyerere', role: 'supportStaff', supportRole: 'primary' },
-      { userId: additional.userId, fullName: 'Mariam Suleiman', role: 'supportStaff', supportRole: 'additional' },
+      { userId: primary.userId, grantId: primaryGrant.grantId, fullName: 'Josephine Nyerere', role: 'supportStaff', supportRole: 'primary' },
+      { userId: additional.userId, grantId: additionalGrant.grantId, fullName: 'Mariam Suleiman', role: 'supportStaff', supportRole: 'additional' },
     ], nextCursor: null });
     assert.ok(!before.members.some((member) => member.userId === founder.userId));
-    await assign(filing, founder, 'escalation');
+    const founderGrant = await assign(filing, founder, 'escalation');
     const after = await roster(founder, filing);
     assert.deepEqual(after.members.filter((member) => member.userId !== founder.userId), before.members);
     assert.deepEqual(after.members.find((member) => member.userId === founder.userId),
-      { userId: founder.userId, fullName: 'Neema Charles', role: 'founder', supportRole: 'additional' });
+      { userId: founder.userId, grantId: founderGrant.grantId, fullName: 'Neema Charles', role: 'founder', supportRole: 'additional' });
     after.members.forEach(memberKeys);
   });
 

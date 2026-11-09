@@ -76,10 +76,22 @@
     "staffFailed": "The staff list could not be loaded. Try again.",
     "replyRejected": "Your reply was not accepted. Review it and try again. If this continues, refresh the workspace.",
     "assignmentRejected": "The assignment was not accepted. Review the details and try again. If this continues, refresh the workspace.",
-    "moreMessagesFailed": "More messages could not be loaded. Try again."
+    "moreMessagesFailed": "More messages could not be loaded. Try again.",
+    "revocationFailed": "We could not confirm whether the assignment was removed. Retry the original removal.",
+    "revocationRejected": "The removal was not accepted. Review the details and try again. If this continues, refresh the workspace.",
+    "revoked": "The assignment was removed and the team list updated.",
+    "revocationSavedRefreshFailed": "The assignment was removed, but the workspace could not be reloaded. Refresh the workspace; do not submit the removal again."
   },
   "replyLimit": "Use a shorter reply (maximum 32KB of text).",
   "assignmentReasonLimit": "Use a shorter reason (maximum 1KB of text).",
   "invalidText": "Some characters in this text cannot be used. Retype the text and try again.",
-  "founderRole": "Founder"
+  "founderRole": "Founder",
+  "removeSupport": "Remove assignment",
+  "revocationTitle": "Remove support assignment",
+  "revocationReason": "Reason for removing this assignment",
+  "revocationWarning": "Remove this person's support assignment for this case? This does not change their other permissions.",
+  "confirmRevocation": "Confirm removal",
+  "revoking": "Removing assignment…",
+  "retryRevocation": "Retry original removal",
+  "retryRevocationHint": "We could not confirm whether the assignment was removed. Retry the same removal without changing the person or reason."
 }

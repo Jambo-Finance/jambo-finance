@@ -25,6 +25,13 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
     await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
       VALUES($1,'active',true,$2)`, [person.userId, person === founder]);
   }
+  async function bootstrap(person) {
+    await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+      revision,staff_status,can_handle_support,can_manage_support)
+      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
+  }
+  await bootstrap(founder);
+
   t.diagnostic(`Client-service fixture: ${fixture.directory}; synthetic users, no routes or external email`);
 
   function creation(fields = {}) {

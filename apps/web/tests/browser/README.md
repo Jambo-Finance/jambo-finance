@@ -66,3 +66,17 @@ Record actual viewport, language/theme, source/build and native-versus-simulated
 behavior. Pure/controller tests do not establish keyboard/assistive technology,
 physical passkeys, live mail, performance or production readiness. Preserve cleanup
 failures and exact recovery scope; never truncate an existing application database.
+
+## Case API and list checks
+
+`case-api-routes.test.mjs` executes the saved entries, Auth ingress validator,
+case dispatcher and handlers across local/ngrok/deployed profiles, with only
+identity/eligibility/database-service edges doubled. `case-list-handler.test.mjs`
+checks bounded JSON, explicit internal scopes and safe failures. The separate
+list client/controller suites check projected requests, DTOs, cancellation,
+account-switch/reentrant callbacks and bounded page replacement. These use no
+real database, email or application env files.
+
+The synthetic conversation preview now includes the list and explicit founder
+removal controls. Its in-memory UI is distinct from the real-route PostgreSQL
+integration suite. Final Staff Workspace composition remains separately owned.

@@ -28,6 +28,13 @@ test('tax filing case services: permissions, atomic writes and revocation races'
       VALUES ($1, 'active', true, $2)`, [person.userId, person === founder]);
   }
 
+  async function bootstrap(person) {
+    await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+      revision,staff_status,can_handle_support,can_manage_support)
+      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
+  }
+  await bootstrap(founder);
+
   async function newTaxFilingCase(person = customer) {
     const { rows: [row] } = await pool.query(`INSERT INTO tax_filing_case
       (tax_year, created_by_user_id, creation_request_id) VALUES (2026, $1, $2) RETURNING *`, [person.userId, randomUUID()]);
@@ -115,6 +122,18 @@ test('tax filing case services: permissions, atomic writes and revocation races'
     assert.deepEqual(await assignSupport(founder.headers, command), result);
     assert.deepEqual(await counts(row.id), { revision: 2, last_message_number: '0', messages: 0, audits: 1, grants: 1 });
     await denied(() => assignSupport(founder.headers, { ...command, reason: 'Changed payload' }), 409, 'REQUEST_KEY_REUSED');
+  });
+
+  await t.test('management capability without retained founder evidence cannot grant or revoke', async () => {
+    const person = await runtime.seed();
+    await pool.query("INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)", [person.userId]);
+    const filing = await assignedTaxFilingCase();
+    const before = await counts(filing.row.id);
+    await denied(() => assignSupport(person.headers, assignment(filing.row, secondStaff, {
+      expectedTaxFilingCaseRevision: filing.grant.taxFilingCaseRevision,
+    })), 403);
+    await denied(() => revokeSupport(person.headers, revoke(filing)), 403);
+    assert.deepEqual(await counts(filing.row.id), before);
   });
 
   await t.test('ordinary staff cannot assign; founders can explicitly pick up their own tax filing case', async () => {
@@ -442,6 +461,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
   await t.test('removing founder capability also denies assignment retries', async () => {
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support, can_manage_support) VALUES ($1, 'active', true, true)", [person.userId]);
+    await bootstrap(person);
     const row = await newTaxFilingCase();
     const command = assignment(row);
     await assignSupport(person.headers, command);
@@ -494,6 +514,23 @@ test('tax filing case services: permissions, atomic writes and revocation races'
     const row = await newTaxFilingCase();
     let changedSnapshot = false;
     const operation = runtime.observe(() => assignSupport(staff.headers, assignment(row)), async (details, run) => {
+      const result = await run();
+      if (!changedSnapshot && /from "tax_filing_case_support_grant"/.test(details.sql)) {
+        changedSnapshot = true;
+        await assignSupport(founder.headers, assignment(row));
+      }
+      return result;
+    });
+    await expectOutcome(operation, false, 403);
+    assert.equal(changedSnapshot, true);
+  });
+
+  await t.test('a nonfounder manager gets denial before a changed assignment snapshot is disclosed', async () => {
+    const manager = await runtime.seed();
+    await pool.query("INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)", [manager.userId]);
+    const row = await newTaxFilingCase();
+    let changedSnapshot = false;
+    const operation = runtime.observe(() => assignSupport(manager.headers, assignment(row)), async (details, run) => {
       const result = await run();
       if (!changedSnapshot && /from "tax_filing_case_support_grant"/.test(details.sql)) {
         changedSnapshot = true;

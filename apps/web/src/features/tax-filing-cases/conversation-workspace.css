@@ -26,6 +26,7 @@
 .filing-workspace h1,
 .filing-workspace h2,
 .filing-workspace p,
+.filing-workspace h3,
 .filing-workspace dl,
 .filing-workspace dd {
   margin: 0;
@@ -453,4 +454,20 @@
     transition: none;
     animation: none;
   }
+}
+
+.filing-workspace-account-reference {
+  color: var(--filing-workspace-muted);
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+
+.filing-workspace-people button {
+  margin-block-start: .625rem;
+}
+
+.filing-workspace h3 {
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.4;
 }

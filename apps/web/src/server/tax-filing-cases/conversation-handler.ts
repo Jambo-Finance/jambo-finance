@@ -3,11 +3,12 @@ import 'server-only';
 import { isAPIError } from 'better-auth/api';
 import type { TaxFilingCaseResourceAccess } from './transactions';
 import { createCaseConversationOperations } from './conversation-operations';
+import { readRequestBody } from './request';
 
 // A valid 32 KiB reply can expand sixfold through JSON escaping; leave bounded
 // room for the operation metadata without shrinking the existing service limit.
 const maximumBodyBytes = 204_800;
-const operations = ['read', 'team', 'staff', 'reply', 'assign'] as const;
+const operations = ['read', 'team', 'staff', 'reply', 'assign', 'revoke'] as const;
 type Operation = typeof operations[number];
 
 function response(value: unknown, status = 200): Response {
@@ -24,39 +25,7 @@ function failure(status: number): Response {
       : status >= 500 ? 'UNAVAILABLE' : 'INVALID_REQUEST' }, status);
 }
 
-async function readBody(request: Request): Promise<unknown> {
-  if (!request.body) throw new Error('INVALID_BODY');
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  // Bound slow/chunked bodies as well as Content-Length. No detached timer survives.
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const deadline = new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => { void reader.cancel().catch(() => {}); reject(new Error('INVALID_BODY')); }, 5_000);
-    });
-    const consume = async () => {
-      while (true) {
-        request.signal.throwIfAborted();
-        const part = await reader.read();
-        if (part.done) break;
-        size += part.value.byteLength;
-        if (size > maximumBodyBytes) { void reader.cancel().catch(() => {}); throw new Error('INVALID_BODY'); }
-        chunks.push(part.value);
-      }
-      const bytes = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
-    };
-    return await Promise.race([consume(), deadline]);
-  } finally {
-    clearTimeout(timeout);
-    reader.releaseLock();
-  }
-}
-
-/** Unrouted transport. A host must supply its applicable Auth resource policy.
+/** Request adapter. Its route composition supplies the applicable Auth resource policy.
  * Current-session facts alone are insufficient for production staff exposure. */
 export function createCaseConversationRequestHandler(options: {
   origin: string;
@@ -83,7 +52,7 @@ export function createCaseConversationRequestHandler(options: {
     if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumBodyBytes)) return failure(413);
 
     let payload: unknown;
-    try { payload = await readBody(request); } catch { return failure(400); }
+    try { payload = await readRequestBody(request); } catch { return failure(400); }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return failure(400);
     const fields = payload as Record<string, unknown>;
     if (Object.keys(fields).some((key) => key !== 'operation' && key !== 'input')

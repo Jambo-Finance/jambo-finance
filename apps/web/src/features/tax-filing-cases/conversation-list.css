@@ -1,0 +1,39 @@
+.case-conversation-list {
+  color: var(--foreground, #2e1a47);
+  font-family: var(--font-jambo-finance-sans), Arial, sans-serif;
+  line-height: 1.6;
+  min-inline-size: 0;
+  container: case-conversation-list / inline-size;
+}
+.case-conversation-list h2, .case-conversation-list p { margin: 0; }
+.case-conversation-list-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  padding-block-end: 1.25rem;
+}
+.case-conversation-list h2 { font-size: 1.375rem; font-weight: 600; line-height: 1.4; }
+.case-conversation-list-heading p { max-inline-size: 60ch; margin-block-start: .5rem; }
+.case-conversation-list-rows { list-style: none; padding: 0; margin: 0 0 1rem; }
+.case-conversation-list-rows li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  gap: 1rem 2rem;
+  align-items: center;
+  padding-block: 1.25rem;
+  border-block-start: 1px solid var(--border, #ded5e5);
+}
+.case-conversation-list-details, .case-conversation-list-primary { display: grid; gap: .25rem; min-inline-size: 0; }
+.case-conversation-list strong { font-weight: 600; overflow-wrap: anywhere; }
+.case-conversation-list span { overflow-wrap: anywhere; }
+.case-conversation-list-primary > span, .case-conversation-list-reference {
+  font-size: .875rem;
+  color: var(--muted-foreground, #594765);
+}
+.case-conversation-list-reference { font-variant-numeric: tabular-nums; }
+.case-conversation-list button:focus-visible { outline: 3px solid var(--ring, #4b0082); outline-offset: 3px; }
+@container case-conversation-list (max-width: 42rem) {
+  .case-conversation-list-rows li { grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 1rem; }
+}

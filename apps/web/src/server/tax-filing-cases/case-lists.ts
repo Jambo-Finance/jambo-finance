@@ -1,6 +1,7 @@
 import 'server-only';
 
-import { and, asc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { user } from '../../database/authentication';
 import { taxFilingCase, taxFilingCaseClientAccess, taxFilingCaseSupportGrant } from '../../database/tax-filing-cases';
 import { staffAccess } from '../../database/staff-access';
 import { resolveCurrentSession } from '../authentication/current-session';
@@ -8,6 +9,7 @@ import { getDatabase } from '../database';
 import { accessDenied, changed, taxFilingCaseOperationFailed, handlesSupport,
   inputObject, invalidInput, lockActor, uuid } from './transactions';
 import type { TaxFilingCaseOperationPolicy } from './transactions';
+import { supportFounderEvidence } from './support-team';
 
 type Scope = 'client' | 'staff' | 'manager';
 type Cursor = { createdAt: string; id: string };
@@ -82,8 +84,31 @@ export async function listTaxFilingCases(headers: Headers, value: unknown = {}, 
       if (rows.length !== candidates.length || rows.some((row, index) => row.id !== candidates[index].id)) {
         changed('TAX_FILING_CASE_ACCESS_CHANGED');
       }
+      const page = rows.slice(0, limit);
+      // Only a current internal reader receives this display fact. The active
+      // primary index permits at most one row per authorized case, so this is one
+      // bounded join, not a per-case directory/roster query. Never take earlier
+      // user/staff locks after the case locks; names/roles are statement-time
+      // labels and do not authorize a later action.
+      const primaryRows = selectedScope !== 'client' && page.length ? await transaction.select({
+        taxFilingCaseId: taxFilingCaseSupportGrant.taxFilingCaseId,
+        userId: user.id, name: user.name, founder: supportFounderEvidence,
+      }).from(taxFilingCaseSupportGrant)
+        .innerJoin(staffAccess, eq(staffAccess.userId, taxFilingCaseSupportGrant.staffUserId))
+        .innerJoin(user, eq(user.id, taxFilingCaseSupportGrant.staffUserId))
+        .where(and(inArray(taxFilingCaseSupportGrant.taxFilingCaseId, page.map((row) => row.id)),
+          eq(taxFilingCaseSupportGrant.kind, 'primary'), isNull(taxFilingCaseSupportGrant.revokedAt),
+          eq(staffAccess.status, 'active'), eq(staffAccess.canHandleSupport, true),
+          eq(staffAccess.revision, taxFilingCaseSupportGrant.staffRevision)))
+        .limit(limit) : [];
+      const primaryByCase = new Map(primaryRows.map((row) => [row.taxFilingCaseId, {
+        userId: row.userId, fullName: row.name.trim() || null,
+        role: row.founder ? 'founder' as const : 'supportStaff' as const,
+        supportRole: 'primary' as const,
+      }]));
       await assertSessionAccess();
-      const taxFilingCases = rows.slice(0, limit);
+      const taxFilingCases = page.map((row) => selectedScope === 'client'
+        ? row : { ...row, primarySupport: primaryByCase.get(row.id) ?? null });
       const last = taxFilingCases.at(-1);
       return { taxFilingCases,
         nextCursor: rows.length > limit && last ? { createdAt: last.createdAt, id: last.id } : null };

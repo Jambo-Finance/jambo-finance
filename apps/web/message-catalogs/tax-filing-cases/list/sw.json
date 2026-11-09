@@ -1,0 +1,25 @@
+{
+  "title": "Mazungumzo ya majalada ya kodi",
+  "assignedTitle": "Mazungumzo ya majalada uliyopangiwa",
+  "description": "Fungua jalada la kodi ili kusoma mazungumzo yake ya msaada.",
+  "loading": "Mazungumzo ya majalada yanapakiwa…",
+  "empty": "Hakuna mazungumzo ya majalada katika mwonekano huu.",
+  "refresh": "Onyesha upya mazungumzo",
+  "nextPage": "Ukurasa unaofuata",
+  "open": "Fungua mazungumzo",
+  "caseReference": "Jalada la kodi",
+  "taxYear": "Mwaka wa kodi",
+  "status": "Hali",
+  "primarySupport": "Mhusika mkuu wa msaada",
+  "noPrimarySupport": "Hakuna mhusika mkuu aliyepangiwa sasa",
+  "missingName": "Jina la mfanyakazi halipatikani",
+  "founder": "Mwanzilishi",
+  "staff": "Mfanyakazi wa msaada",
+  "concealed": "Mazungumzo ya majalada yamefichwa. Endelea kwenye eneo lako la kazi ili kukagua ruhusa zako.",
+  "notices": {
+    "loadFailed": "Mazungumzo ya majalada hayakuweza kupakiwa. Jaribu kuonyesha orodha upya.",
+    "accessLost": "Ruhusa zako zimebadilika. Taarifa zimeondolewa kwenye mwonekano huu.",
+    "sessionExpired": "Ingia tena kabla ya kuendelea.",
+    "changed": "Ruhusa zako au orodha ya majalada imebadilika. Onyesha orodha upya kabla ya kuendelea."
+  }
+}

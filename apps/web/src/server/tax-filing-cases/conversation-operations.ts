@@ -4,7 +4,7 @@ import type { ConversationOperations } from '../../features/tax-filing-cases/con
 import { resolveCurrentSession } from '../authentication/current-session';
 import type { TaxFilingCaseOperationPolicy } from './transactions';
 import { readTaxFilingCaseConversation, replyAsStaff } from './conversations';
-import { assignSupport } from './support-assignments';
+import { assignSupport, revokeSupport } from './support-assignments';
 import { listAssignableSupportStaff, readTaxFilingCaseSupportTeam } from './support-team';
 
 /** Request-scoped server bridge; never serialize this object to a browser. */
@@ -35,6 +35,10 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
     async reply(input, signal) {
       signal.throwIfAborted();
       return replyAsStaff(requestHeaders, input, requestPolicy);
+    },
+    async revoke(input, signal) {
+      signal.throwIfAborted();
+      return revokeSupport(requestHeaders, input, requestPolicy);
     },
     async assign(input, signal) {
       signal.throwIfAborted();

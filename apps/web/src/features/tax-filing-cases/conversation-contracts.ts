@@ -18,27 +18,33 @@ export type StaffReplyInput = { taxFilingCaseId: string; grantId: string; client
 // The retained wire/storage value 'escalation' means additional support.
 export type SupportAssignmentInput = { taxFilingCaseId: string; staffUserId: string; kind: 'primary' | 'escalation';
   expectedTaxFilingCaseRevision: number; reason: string; requestId: string };
+export type SupportRevocationInput = { taxFilingCaseId: string; grantId: string;
+  expectedTaxFilingCaseRevision: number; reason: string; requestId: string };
 
-// These callbacks are an integration seam, not public endpoints. The review
-// harness supplies an in-memory implementation. A real transport remains gated.
+// Browser operations share the real server-service DTOs. A client module
+// creates their transport; every request is authorized again on the server.
 export interface ConversationOperations {
   read(input: { taxFilingCaseId: string; after?: string }, signal: AbortSignal): Promise<ConversationResponse>;
   team(input: { taxFilingCaseId: string; cursor: TeamCursor }, signal: AbortSignal): Promise<SupportTeamPage>;
   staff(input: { taxFilingCaseId: string; afterUserId?: string }, signal: AbortSignal): Promise<SupportStaffPage>;
   reply(input: StaffReplyInput, signal: AbortSignal): Promise<ConversationMessage>;
   assign(input: SupportAssignmentInput, signal: AbortSignal): Promise<SupportAssignmentReceipt>;
+  revoke(input: SupportRevocationInput, signal: AbortSignal): Promise<SupportAssignmentReceipt>;
 }
 
 export type Notice = 'loadFailed' | 'accessLost' | 'sessionExpired' | 'sendFailed' | 'assignmentFailed'
+  | 'revocationFailed' | 'revocationRejected' | 'revoked' | 'revocationSavedRefreshFailed'
   | 'replyRejected' | 'assignmentRejected' | 'moreMessagesFailed'
   | 'changed' | 'sent' | 'assigned' | 'assignmentSavedRefreshFailed' | 'teamFailed' | 'staffFailed';
 export type SupportPickerState = { open: boolean; loading: boolean; submitting: boolean; uncertain: boolean;
   staff: StaffMember[]; nextAfterUserId: string | null; selectedUserId: string | null;
   kind: 'primary' | 'escalation'; reason: string; error: Notice | null };
+export type SupportRevocationState = { target: SupportMember | null; reason: string;
+  submitting: boolean; uncertain: boolean; error: Notice | null };
 export type ConversationState = { phase: 'idle' | 'loading' | 'ready' | 'concealed' | 'unavailable' | 'error';
   taxFilingCaseId: string | null; viewerUserId: string | null; workspace: ConversationSnapshot | null;
   draft: string; sending: boolean; replyUncertain: boolean; loadingMessages: boolean; loadingTeam: boolean;
-  notice: Notice | null; picker: SupportPickerState };
+  notice: Notice | null; picker: SupportPickerState; revocation: SupportRevocationState };
 
 export type ConversationLabels = {
   workspace: string; taxYear: string; status: string; caseReference: string;
@@ -52,5 +58,7 @@ export type ConversationLabels = {
   chooseStaff: string; pickerTitle: string; staffLabel: string; noStaff: string; moreStaff: string;
   assignmentKind: string; assignPrimary: string; assignAdditional: string; assignmentReason: string;
   primaryWarning: string; assign: string; assigning: string; retryAssignment: string; retryAssignmentHint: string;
+  removeSupport: string; revocationTitle: string; revocationReason: string; revocationWarning: string;
+  confirmRevocation: string; revoking: string; retryRevocation: string; retryRevocationHint: string;
   cancel: string; close: string; countLabel: string; notices: Record<Notice, string>;
 };

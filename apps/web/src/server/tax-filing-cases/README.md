@@ -1,7 +1,9 @@
 # Tax filing case services
 
-This is server-only code, with no Route Handler, Server Action or public endpoint.
-It consumes the existing Auth session contract and six tax filing case tables.
+This server-only code consumes the existing Auth session contract and six tax
+filing case tables. Two ordinary POST Route Handlers now mount staff conversation
+and list transports; shared Staff Workspace page composition is separately owned.
+Source wiring is not deployed acceptance.
 The saved development-Neon checkpoint records migrations0000–0008 and restricted
 roles applied, followed by native/browser synthetic Auth/case acceptance; all
 synthetic records were cleaned. Persistent owner demo grants and the real client/
@@ -83,9 +85,10 @@ identity approval, tax documents, preparation, signing or filing authority.
 `requestId`. UUIDs use v4, matching current generated IDs. Actor identity always
 comes from Auth.
 
-Management requires current active support-handler and management capabilities.
-Only controlled founder provisioning should grant management; company email or
-public signup never grants it. Ordinary staff cannot assign themselves. A founder
+Management mutations require active support handling/management capabilities and
+retained controlled-founder evidence. The transaction checks provenance before a
+changed assignment snapshot can disclose a conflict, and again before mutation.
+Company email or public signup never grants authority. Ordinary staff cannot assign themselves. A founder
 can explicitly assign themselves before replying. Targets must be active handlers.
 
 Assignment discovers existing grant owners before acquiring locks, then revalidates
@@ -146,7 +149,7 @@ still checks current session, eligibility and exact grant/membership again.
 `readTaxFilingCaseSupportTeam(headers, { taxFilingCaseId, cursor?, limit? })` is
 internal to current support managers and staff with an effective grant for that
 case. Client membership alone does not allow it. Each member contains only
-`userId`, `fullName`, `role` (`founder` or `supportStaff`) and `supportRole`
+`userId`, `grantId`, `fullName`, `role` (`founder` or `supportStaff`) and `supportRole`
 (`primary` or `additional`). UI labels should read **Primary support** and
 **Additional support**. Names come from the assigned worker's Auth `user.name`,
 never the assigning founder. A founder appears as a participant only with their
@@ -169,9 +172,9 @@ not locked snapshots or authority for later operations.
 Internal workspace reads include `supportTeam` (the first25 members and its
 continuation cursor) and `permissions.pickSupportStaff`. Client-only workspace
 reads keep their prior shape: neither field is returned, including for suspended
-staff using independent client membership. Inbox rows remain minimized metadata;
-load the roster after selecting a workspace instead of issuing an unbounded team
-query for every queue row. Named queue rows remain later UI/API composition work.
+staff using independent client membership. Internal list rows now include only a
+bounded primary-support display projection. Load the paginated roster after
+selecting a conversation instead of issuing an unbounded team query per row.
 
 `listAssignableSupportStaff(headers, { taxFilingCaseId, afterUserId?, limit? })`
 is the staff picker's server data function. It requires current active support
@@ -194,14 +197,13 @@ directory snapshot.
 Both functions reuse user → session → actor staff → case locks and the final
 session check. Workspace projections reuse its existing transaction, without a
 nested Auth call or new earlier-order locks. There are no new tables, packages,
-jobs, running services, routes or rendered React picker in this increment.
+jobs or additional running services for the roster itself.
 
-**Existing mutation boundary:** `assignSupport`/`revokeSupport` still require
-current management capability; they do not independently check bootstrap history.
-Only controlled founder provisioning may grant that capability under the current
-policy. The new picker enforces the narrower founder test, but hiding it is not a
-replacement for mutation authorization. A future delegated-management policy or
-founder-proof mutation guard needs its own explicit policy/test change.
+**Founder mutation boundary:** assignment and explicit revocation now reuse the
+same retained founder test as the picker inside their locked transactions.
+The exact roster `grantId` identifies removal; a name or user ID cannot substitute.
+The management callback runs after ordered user/session/staff locks and before
+case/snapshot conflicts; current eligibility and the final session check remain.
 
 ## Tax filing case lists
 
@@ -211,13 +213,16 @@ an unrevoked grant at the same eligibility revision; `manager` scope requires
 active management capability. Input never selects an account ID. Suspended staff
 retain independent own-client access, not their staff queue.
 
-Pages contain only ID, tax year, workflow state, revision and creation time, with
+Client pages contain only ID, tax year, workflow state, revision and creation time, with
 25 rows by default and a maximum of50. `(createdAt,id)` keyset cursors retain
 PostgreSQL's six fractional digits; JavaScript Date alone would lose microseconds.
 After discovering at most51 authorized IDs, the service locks them in sorted ID
 order, rechecks current access and session validity, then returns a page. A changed
 permission while waiting returns `TAX_FILING_CASE_ACCESS_CHANGED` for refresh,
-without leaking a partial page or cursor. No messages, documents or email addresses
+without leaking a partial page or cursor. Internal pages additionally return `primarySupport` or null, containing only
+user ID, full display name, founder/staff label and primary-support role. One
+bounded grant/staff/user join filters ineffective grants. Additional participants
+remain in the selected case roster. No messages, documents or email addresses
 are projected, and list reads do not update business records or audits.
 
 ## Evidence and remaining exposure work
@@ -234,10 +239,22 @@ The real-chain suite additionally runs these services using restricted LOGIN
 credentials after actual Auth/tax filing case migrations and synthetic founder provisioning.
 It verifies allowed operations and denied capability/history/schema writes.
 
-Before exposure, finish applicable Auth MFA/idle/recovery/action policy, real
-founder/bootstrap and migration/runtime-grant rollout, route Origin/CSRF controls,
-localization and UI/browser checks. Staff-administration and client-membership
+The actual resource entries are POST `/api/tax-filing-cases/workspace` and POST
+`/api/tax-filing-cases/inbox`. `route-handler.ts` checks exact path/method/query,
+uses Auth's `validateResourceRequest`, and lazy-loads the selected handler. Both
+mounts supply `assertCurrentSupportStaff` and mandatory transaction callback
+`recheckTaxFilingCaseSessionAccess`. The list accepts only explicit staff/manager
+scope. `request.ts` bounds byte count/UTF-8/time; conversation bodies cap at
+204800 bytes, list bodies at4096, with a five-second streamed-body deadline.
+Unsupported entries close with404; admitted errors are sanitized/private/no-store.
+Native Auth rate limits do not automatically cover these resource APIs.
+
+Disposable tests execute the actual entries, validator and services under a
+restricted role with native session cookies and fixture-written factor evidence.
+Separate offline tests cover local/ngrok/deployed ingress profiles. These do not
+establish live Next/Nginx/device/mail acceptance. Before deployment, finish shared
+page composition, reviewed real staff provisioning and current operational checks. Staff-administration and client-membership
 administration/regrant writers are not implemented here. Initial self-membership
 is created only with a new draft. Email, attachments, document custody, signing,
-workflow transitions and routes remain separate. No package, fork, Redis or extra
+workflow transitions and client-facing routes remain separate. No package, fork, Redis or extra
 process was introduced. Whole-host memory remains unmeasured.

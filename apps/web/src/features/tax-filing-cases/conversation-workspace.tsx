@@ -56,7 +56,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
           {unavailable && state.notice && <p>{labels.notices[state.notice]}</p>}
           {!loading && state.taxFilingCaseId && (
             <Button variant='secondary' onClick={refresh} data-testid='refresh-workspace'>
-              {concealed || state.notice === 'assignmentSavedRefreshFailed' ? labels.refresh : labels.retry}
+              {concealed || (state.notice === 'assignmentSavedRefreshFailed' || state.notice === 'revocationSavedRefreshFailed') ? labels.refresh : labels.retry}
             </Button>
           )}
         </div>
@@ -76,7 +76,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
     year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
     timeZone: 'UTC', timeZoneName: 'short',
   });
-  const positiveNotice = state.notice === 'sent' || state.notice === 'assigned';
+  const positiveNotice = state.notice === 'sent' || state.notice === 'assigned' || state.notice === 'revoked';
   const author = (userId: string) => {
     if (userId === state.viewerUserId) return labels.you;
     const member = team?.members.find((person) => person.userId === userId);
@@ -102,7 +102,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
           <div className={'filing-workspace-notice' + (positiveNotice ? '' : ' filing-workspace-error')}
             role={positiveNotice ? 'status' : 'alert'} data-testid='workspace-status'>
             <p>{labels.notices[state.notice]}</p>
-            {state.notice === 'assignmentSavedRefreshFailed'
+            {(state.notice === 'assignmentSavedRefreshFailed' || state.notice === 'revocationSavedRefreshFailed')
               && <Button variant='secondary' onClick={refresh}>{labels.refresh}</Button>}
           </div>
         )}
@@ -113,18 +113,22 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
               {workspace.permissions.pickSupportStaff && (
                 <div className='filing-workspace-assignment'>
                   <Button ref={pickerTrigger} variant='secondary' aria-expanded={state.picker.open}
-                    aria-controls={id + '-picker'} disabled={state.picker.open || state.sending || state.loadingMessages}
+                    aria-controls={id + '-picker'} disabled={state.picker.open || state.sending || state.loadingMessages || state.replyUncertain || Boolean(state.revocation.target)}
                     onClick={() => void controller.openPicker()} data-testid='open-picker'>
                     {labels.chooseStaff}
                   </Button>
                   <SupportStaffPicker id={id + '-picker'} controller={controller} picker={state.picker} team={team}
-                    labels={labels} blocked={state.sending || state.loadingMessages} onClose={() => {
+                    labels={labels} blocked={state.sending || state.loadingMessages || state.replyUncertain || Boolean(state.revocation.target)} onClose={() => {
                       controller.closePicker();
                     }} />
                 </div>
               )}
               <SupportTeam id={id + '-team'} page={team} labels={labels} loading={state.loadingTeam}
-                onLoadMore={() => void controller.loadMoreTeam()} />
+                onLoadMore={() => void controller.loadMoreTeam()}
+                removal={workspace.permissions.pickSupportStaff ? { state: state.revocation,
+                  blocked: state.sending || state.replyUncertain || state.loadingMessages || state.picker.open,
+                  onChoose: controller.chooseRevocation, onReason: controller.setRevocationReason, onCancel: controller.cancelRevocation,
+                  onConfirm: () => void controller.revokeSupportAssignment(), onRetry: () => void controller.retryRevocation() } : undefined} />
             </aside>
           )}
 
@@ -149,7 +153,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
               </div>
             ) : <p className='filing-workspace-empty'>{labels.noMessages}</p>}
             {workspace.nextAfter && (
-              <Button variant='secondary' disabled={state.loadingMessages || state.sending || state.picker.submitting}
+              <Button variant='secondary' disabled={state.loadingMessages || state.sending || state.picker.submitting || Boolean(state.revocation.target)}
                 onClick={() => void controller.loadMoreMessages()} data-testid='load-more-messages'>
                 {state.loadingMessages ? labels.loading : labels.moreMessages}
               </Button>
@@ -157,11 +161,11 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
 
             <form className='filing-workspace-composer' data-testid='reply-composer' onSubmit={(event) => {
               event.preventDefault();
-              if (canReply && validDraft && !frozenReply && !state.loadingMessages && !state.picker.submitting) void controller.sendReply();
+              if (canReply && validDraft && !frozenReply && !state.loadingMessages && !state.picker.submitting && !state.revocation.target && !state.picker.uncertain) void controller.sendReply();
             }}>
               <label htmlFor={id + '-reply'}>{labels.reply}</label>
               <textarea id={id + '-reply'} value={state.draft} rows={4} placeholder={labels.replyPlaceholder}
-                disabled={!canReply || frozenReply} required aria-invalid={Boolean(draftError)}
+                disabled={!canReply || frozenReply || Boolean(state.revocation.target) || state.picker.uncertain} required aria-invalid={Boolean(draftError)}
                 aria-describedby={draftError ? id + '-reply-error' : undefined}
                 onChange={(event) => controller.setDraft(event.target.value)} data-testid='reply-body' />
               {draftError && <p id={id + '-reply-error'} className='filing-workspace-field-error' role='alert'>{draftError}</p>}
@@ -169,12 +173,12 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
               {state.replyUncertain ? (
                 <div className='filing-workspace-notice' role='status'>
                   <p>{labels.retryReplyHint}</p>
-                  <Button disabled={state.sending || state.loadingMessages || state.picker.submitting}
+                  <Button disabled={state.sending || state.loadingMessages || state.picker.submitting || state.picker.uncertain || Boolean(state.revocation.target)}
                     onClick={() => void controller.retryReply()} data-testid='retry-reply'>{labels.retryReply}</Button>
                 </div>
               ) : (
                 <div className='filing-workspace-actions'>
-                  <Button type='submit' disabled={!canReply || !validDraft || state.sending || state.loadingMessages || state.picker.submitting} data-testid='send-reply'>
+                  <Button type='submit' disabled={!canReply || !validDraft || state.sending || state.loadingMessages || state.picker.submitting || state.picker.uncertain || Boolean(state.revocation.target)} data-testid='send-reply'>
                     {state.sending ? labels.sending : labels.send}
                   </Button>
                 </div>

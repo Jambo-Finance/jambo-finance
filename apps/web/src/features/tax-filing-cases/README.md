@@ -8,8 +8,9 @@ contract; do not infer a standalone dashboard from this component's test host.
 The full local scope matrix is
 `docs/architecture/ARCHITECTURE.md#shared-admin-dashboard-module-boundary`.
 
-This is reusable React application code, currently **unrouted**. There is no
-production application page, Route Handler or Server Action for this feature.
+This is reusable React module content. The staff conversation/list APIs are now
+mounted; the shared Staff Workspace page is not composed by this module. No
+standalone dashboard or second sign-in is introduced.
 The original loopback review uses synthetic in-memory operations. The connected
 native-Auth runner uses these same components through `conversation-client.ts` and the server
 workspace adapter against an owned disposable PostgreSQL cluster. Its current
@@ -23,7 +24,7 @@ selection or live-intake release.
 `conversation-contracts.ts` derives JSON result types from the existing server services using
 type-only imports. Those imports disappear from the browser build: no database,
 Auth server, session binding or token enters the client bundle. `ConversationOperations`
-defines five operations the controller needs. `ConversationResponse.viewerUserId`
+defines six operations: read, team, staff, reply, assign and revoke. `ConversationResponse.viewerUserId`
 comes from the server's current-user guard, never a browser claim.
 It prevents one viewer's retained draft/selection from being restored for another
 viewer; it is not an authorization mechanism.
@@ -110,22 +111,22 @@ does not replace them with browser permissions or synthetic storage.
 | `staff` | `listAssignableSupportStaff` |
 | `assign` | `assignSupport` with expected revision and original request key |
 | `reply` | `replyAsStaff` with exact grant and original request key |
+| `revoke` | `revokeSupport` with exact roster grant, expected revision and original request key |
 
 A **client-side host** creates the controller and its browser transport.
 Do not pass this function-bearing controller/port from a Server Component as
 serialized props, or pass database service functions into the browser. A production
 transport must resolve current request identity, enforce applicable Auth
-resource policy, validate Origin/CSRF and use private/no-store responses. No such
-production transport is exposed here. `conversation-client.ts` supplies the reusable browser
+resource policy, validate Origin/CSRF and use private/no-store responses. The mounted case dispatcher supplies those checks. `conversation-client.ts` supplies the reusable browser
 transport; `server/tax-filing-cases/conversation-operations.ts` delegates to the real
 services without opening an outer transaction. `conversation-handler.ts` supplies an
-unrouted POST handler requiring an explicit trusted origin and resource-policy
+reusable POST handler requiring an explicit trusted origin and resource-policy
 callback. It bounds request size/time, sanitizes errors and prevents caching.
 The connected host supplies `recheckTaxFilingCaseSessionAccess` on each case transaction.
 That guard delegates to Auth's `recheckSessionAccess`; it includes current
 session/factor/action policy rather than setup alone. The application chooses the staff or client timing
 profile from current database staff-record presence under the actor's user lock.
-That choice grants no staff authority. `lockActor.assertLive` runs the guard after
+That choice grants no staff authority. `lockActor.assertSessionAccess` runs the guard after
 native session revalidation at existing post-wait, pre-write and final boundaries.
 No default-connection session lookup runs beneath those locks.
 
@@ -147,16 +148,38 @@ founder-original-export action additionally requires factor evidence no more tha
 five minutes old; it supplies no export grant, custody check or export UI.
 
 The facade snapshots this server-selected callback for read/team/directory/
-assignment/reply. Creation, client reply and revocation also accept it. Inbox
+assignment/reply/revocation. Creation, client reply and revocation also accept it. Inbox
 listing now accepts the same third argument, for example
 `listTaxFilingCases(headers, {scope: 'staff'}, policy)`. A caller must supply its
 approved policy; optional service arguments do not silently strengthen existing
 callers. Case membership, current staff eligibility, exact support grants,
 preparation, document custody and signing authority remain independent checks.
-No production transport is mounted.
-Existing assignment/revocation remain capability based
-under controlled founder provisioning; the directory adds the narrower bootstrap
-provenance check. UI visibility does not strengthen mutation guards.
+The mounted transports always supply the callback. Assignment/revocation also
+check retained founder provenance in the transaction, including before a stale
+lock-target snapshot can disclose a conflict. UI visibility is not authority.
+
+## Conversation list and shared shell contract
+
+`conversation-list.tsx` renders `list-controller.ts` state using `list-labels.ts`.
+`list-client.ts` sends explicit staff/manager scope and keyset cursor to POST
+`/api/tax-filing-cases/inbox`; scope is a requested view, never a browser role.
+Each page replaces the previous page, keeping data bounded. Primary support is a
+last-read display fact, distinct from preparation responsibility. Additional
+participants stay in the selected conversation roster. Client-scope responses
+cannot enter this internal list. Server type references are type-only imports.
+
+The parent creates both controllers on the client. Bind list `onConceal` to
+conversation `conceal`, and `onViewerChanged` to conversation `invalidate`.
+On lock, hidden tab, account change or admission loss, conceal both synchronously.
+Restore only after current session admission plus fresh authorized list/detail
+reads. Refresh the list after known grant/revoke success when returning to it;
+no realtime synchronization is claimed. Callback reentrancy, aborts and epochs
+prevent old results from restoring cleared content. No private drafts enter storage.
+
+The revoke control uses the selected roster member's exact grant ID, a required
+reason and explicit confirmation. Uncertain retries retain original grant,
+revision, reason and UUID. A known saved removal followed by failed refresh offers
+refresh, not resubmission. Server checks still decide every action.
 
 ## Mail and document boundaries
 

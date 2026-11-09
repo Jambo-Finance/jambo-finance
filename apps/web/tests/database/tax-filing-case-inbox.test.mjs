@@ -25,6 +25,12 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
       VALUES($1,'active',true,$2)`, [person.userId, person === founder]);
   }
+  async function bootstrap(person) {
+    await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+      revision,staff_status,can_handle_support,can_manage_support)
+      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
+  }
+  await bootstrap(founder);
   t.diagnostic('Private inbox fixture: ' + fixture.directory + '; synthetic users, no public routes or external email');
 
   async function newRequest(person = client) {
@@ -246,6 +252,78 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     assert.ok(!JSON.stringify(page).includes('Synthetic private message'));
     assert.ok(!JSON.stringify(page).includes('example.invalid'));
   });
+  await t.test('internal rows identify only the effective primary support worker', async () => {
+    const person = await newStaff();
+    const helper = await newStaff();
+    const filing = await newRequest();
+    await pool.query('UPDATE "user" SET name=$2 WHERE id=$1', [person.userId, '  Neema <Charles> & Family  ']);
+    const primary = await assign(filing, person);
+    await assign(filing, helper, { kind: 'escalation', expectedTaxFilingCaseRevision: primary.taxFilingCaseRevision });
+    const page = await runtime.listTaxFilingCases(helper.headers, { scope: 'staff' });
+    assert.equal(page.taxFilingCases.length, 1);
+    assert.deepEqual(page.taxFilingCases[0].primarySupport, {
+      userId: person.userId, fullName: 'Neema <Charles> & Family', role: 'supportStaff', supportRole: 'primary',
+    });
+    assert.ok(!JSON.stringify(page).includes('example.invalid'));
+    const own = await runtime.listTaxFilingCases(client.headers, { limit: 50 });
+    assert.equal(Object.hasOwn(own.taxFilingCases.find((row) => row.id === filing.taxFilingCase.id), 'primarySupport'), false);
+  });
+  await t.test('missing names remain explicit and do not become email addresses', async () => {
+    const person = await newStaff();
+    const filing = await newRequest();
+    await pool.query('UPDATE "user" SET name=$2 WHERE id=$1', [person.userId, ' \n\t ']);
+    await assign(filing, person);
+    const page = await runtime.listTaxFilingCases(person.headers, { scope: 'staff' });
+    assert.deepEqual(page.taxFilingCases[0].primarySupport, {
+      userId: person.userId, fullName: null, role: 'supportStaff', supportRole: 'primary',
+    });
+    assert.ok(!JSON.stringify(page).includes('example.invalid'));
+  });
+  await t.test('founder labels require retained founder evidence, not management capability', async () => {
+    const genericManager = await newStaff({ manager: true });
+    const trueFounder = await newStaff({ manager: true });
+    await bootstrap(trueFounder);
+    const genericCase = await newRequest();
+    const founderCase = await newRequest();
+    await assign(genericCase, genericManager);
+    await assign(founderCase, trueFounder);
+    const genericPage = await runtime.listTaxFilingCases(genericManager.headers, { scope: 'staff' });
+    const founderPage = await runtime.listTaxFilingCases(trueFounder.headers, { scope: 'staff' });
+    assert.equal(genericPage.taxFilingCases[0].primarySupport.role, 'supportStaff');
+    assert.equal(founderPage.taxFilingCases[0].primarySupport.role, 'founder');
+  });
+  await t.test('manager rows omit revoked, suspended and stale-generation primary support', async () => {
+    for (const change of ['revoke', 'suspend', 'generation']) {
+      const person = await newStaff();
+      const filing = await newRequest();
+      const grant = await assign(filing, person);
+      if (change === 'revoke') await runtime.revokeSupport(founder.headers, {
+        taxFilingCaseId: filing.taxFilingCase.id, grantId: grant.grantId,
+        expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision, reason: 'Primary support removed', requestId: randomUUID(),
+      });
+      else if (change === 'suspend') await suspend(person);
+      else await pool.query('UPDATE staff_access SET revision=revision+1 WHERE user_id=$1', [person.userId]);
+      const page = await runtime.listTaxFilingCases(founder.headers, { scope: 'manager', limit: 50 });
+      assert.equal(page.taxFilingCases.find((row) => row.id === filing.taxFilingCase.id).primarySupport, null, change);
+    }
+  });
+  await t.test('a page joins primary display facts once and excludes other pages', async () => {
+    const person = await newStaff();
+    const filings = [await newRequest(), await newRequest(), await newRequest()];
+    for (const filing of filings) await assign(filing, person);
+    const listing = runtime.observe(() => runtime.listTaxFilingCases(person.headers, { scope: 'staff', limit: 1 }));
+    const first = await outcome(listing, true);
+    assert.equal(first.taxFilingCases.length, 1);
+    assert.equal(first.taxFilingCases[0].primarySupport.userId, person.userId);
+    const displayQueries = listing.queries.filter((query) =>
+      /from\s+"tax_filing_case_support_grant"\s+inner join\s+"staff_access"/i.test(query.sql)
+      && /inner join "user"/i.test(query.sql));
+    assert.equal(displayQueries.length, 1, 'One bounded display join supplies this page, not a query per case');
+    const next = await runtime.listTaxFilingCases(person.headers, { scope: 'staff', limit: 1, cursor: first.nextCursor });
+    assert.equal(next.taxFilingCases.length, 1);
+    assert.notEqual(next.taxFilingCases[0].id, first.taxFilingCases[0].id);
+    assert.equal(next.taxFilingCases[0].primarySupport.userId, person.userId);
+  });
   await t.test('malformed filters, cursor fields and actor overrides fail before returning rows', async () => {
     const cursor = { createdAt: '2026-11-07T10:00:00.000001Z', id: randomUUID() };
     const inputs = [null, [], { scope: 'founder' }, { scope: 7 }, { userId: otherClient.userId },
@@ -331,20 +409,20 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     const filing = await newRequest();
     const view = await workspace(founder, filing);
     assert.equal(view.access.kind, 'manager');
-    assert.deepEqual(view.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: false });
+    assert.deepEqual(view.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: true });
   });
   await t.test('self-pickup survives workspace refresh and revocation disables only staff reply', async () => {
     const filing = await newRequest();
     const grant = await assign(filing, founder);
     const pickedUp = await workspace(founder, filing);
     assert.equal(pickedUp.access.kind, 'manager');
-    assert.deepEqual(pickedUp.permissions, { manageSupport: true, staffReply: { grantId: grant.grantId }, clientReply: null, pickSupportStaff: false });
+    assert.deepEqual(pickedUp.permissions, { manageSupport: true, staffReply: { grantId: grant.grantId }, clientReply: null, pickSupportStaff: true });
     await runtime.revokeSupport(founder.headers, { taxFilingCaseId: filing.taxFilingCase.id,
       grantId: grant.grantId, expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision,
       reason: 'Synthetic self-pickup revoke', requestId: randomUUID() });
     const revoked = await workspace(founder, filing);
     assert.equal(revoked.access.kind, 'manager');
-    assert.deepEqual(revoked.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: false });
+    assert.deepEqual(revoked.permissions, { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: true });
     assert.equal((await workspace(client, filing)).permissions.clientReply.membershipRevision, 1);
   });
   await t.test('workspace computes client and staff reply permission independently', async () => {

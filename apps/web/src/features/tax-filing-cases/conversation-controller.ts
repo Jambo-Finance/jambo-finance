@@ -1,12 +1,13 @@
 import type { SupportAssignmentInput, Notice, SupportPickerState, StaffReplyInput, ConversationResponse,
-  ConversationOperations, ConversationState } from './conversation-contracts';
+  ConversationOperations, ConversationState, SupportRevocationInput, SupportRevocationState } from './conversation-contracts';
 
 const emptyPicker = (): SupportPickerState => ({ open: false, loading: false, submitting: false, uncertain: false,
   staff: [], nextAfterUserId: null, selectedUserId: null, kind: 'escalation', reason: '', error: null });
+const emptyRevocation = (): SupportRevocationState => ({ target: null, reason: '', submitting: false, uncertain: false, error: null });
 const initial = (): ConversationState => ({ phase: 'idle', taxFilingCaseId: null, viewerUserId: null,
   workspace: null, draft: '', sending: false, replyUncertain: false, loadingMessages: false,
-  loadingTeam: false, notice: null, picker: emptyPicker() });
-type Channel = 'read' | 'messages' | 'team' | 'staff' | 'reply' | 'assignment';
+  loadingTeam: false, notice: null, picker: emptyPicker(), revocation: emptyRevocation() });
+type Channel = 'read' | 'messages' | 'team' | 'staff' | 'reply' | 'assignment' | 'revocation';
 type Ticket = { epoch: number; abort: AbortController };
 
 function statusOf(error: unknown): number | undefined {
@@ -40,6 +41,8 @@ export function createConversationController(port: ConversationOperations, optio
   let pendingReply: StaffReplyInput | null = null;
   let pendingAssignment: SupportAssignmentInput | null = null;
   let retainedPicker = emptyPicker();
+  let pendingRevocation: SupportRevocationInput | null = null;
+  let retainedRevocation = emptyRevocation();
 
   function update(patch: Partial<ConversationState>) {
     state = { ...state, ...patch };
@@ -61,6 +64,7 @@ export function createConversationController(port: ConversationOperations, optio
   function forget() {
     retainedDraft = ''; retainedViewer = null; pendingReply = null;
     pendingAssignment = null; retainedPicker = emptyPicker();
+    pendingRevocation = null; retainedRevocation = emptyRevocation();
   }
   function invalidate(reason: 'accessLost' | 'sessionExpired' = 'accessLost') {
     cancelAll(); forget();
@@ -82,6 +86,7 @@ export function createConversationController(port: ConversationOperations, optio
     }
     if (!envelope.workspace.permissions.pickSupportStaff) {
       pendingAssignment = null; retainedPicker = emptyPicker();
+      pendingRevocation = null; retainedRevocation = emptyRevocation();
     }
     return true;
   }
@@ -90,6 +95,7 @@ export function createConversationController(port: ConversationOperations, optio
     else if (state.phase === 'ready') {
       retainedDraft = state.draft; retainedViewer = state.viewerUserId;
       retainedPicker = state.picker;
+      retainedRevocation = state.revocation;
     }
     cancelAll();
     update({ ...initial(), phase: 'loading', taxFilingCaseId: caseId });
@@ -99,8 +105,10 @@ export function createConversationController(port: ConversationOperations, optio
       if (!active('read', ticket) || !accept(envelope, caseId)) return;
       const picker = pendingAssignment ? { ...retainedPicker, open: true, loading: false,
         submitting: false, uncertain: true, error: 'assignmentFailed' as const } : emptyPicker();
+      const revocation = pendingRevocation ? { ...retainedRevocation,
+        submitting: false, uncertain: true, error: 'revocationFailed' as const } : emptyRevocation();
       update({ phase: 'ready', viewerUserId: envelope.viewerUserId, workspace: envelope.workspace,
-        draft: retainedDraft, replyUncertain: !!pendingReply, picker });
+        draft: retainedDraft, replyUncertain: !!pendingReply, picker, revocation });
     } catch (error) {
       if (!active('read', ticket)) return;
       if (!failure(error, 'loadFailed')) update({ phase: 'error', workspace: null });
@@ -108,19 +116,21 @@ export function createConversationController(port: ConversationOperations, optio
   }
   async function open(taxFilingCaseId: string) { await load(taxFilingCaseId, false); }
   async function refresh() {
-    if (state.taxFilingCaseId && !state.sending && !state.picker.submitting) await load(state.taxFilingCaseId, true);
+    if (state.taxFilingCaseId && !state.sending && !state.picker.submitting && !state.revocation.submitting) await load(state.taxFilingCaseId, true);
   }
   function conceal() {
     if (!state.taxFilingCaseId || state.phase === 'unavailable') return;
     if (state.phase === 'ready') {
       retainedDraft = state.draft; retainedViewer = state.viewerUserId; retainedPicker = state.picker;
+      retainedRevocation = state.revocation;
     }
     cancelAll();
     update({ ...initial(), taxFilingCaseId: state.taxFilingCaseId, phase: 'concealed' });
   }
   async function loadMoreMessages() {
     const view = state.workspace;
-    if (state.phase !== 'ready' || !view?.nextAfter || state.loadingMessages || state.sending || state.picker.submitting) return;
+    if (state.phase !== 'ready' || !view?.nextAfter || state.loadingMessages || state.sending
+      || state.picker.submitting || state.revocation.submitting) return;
     const ticket = start('messages');
     update({ loadingMessages: true, notice: null });
     try {
@@ -137,7 +147,7 @@ export function createConversationController(port: ConversationOperations, optio
       update({ workspace: { ...envelope.workspace, messages,
         supportTeam: state.workspace?.supportTeam ?? envelope.workspace.supportTeam }, loadingMessages: false,
         draft: retainedDraft, replyUncertain: !!pendingReply,
-        ...(!envelope.workspace.permissions.pickSupportStaff ? { picker: emptyPicker() } : {}) });
+        ...(!envelope.workspace.permissions.pickSupportStaff ? { picker: emptyPicker(), revocation: emptyRevocation() } : {}) });
     } catch (error) {
       if (!active('messages', ticket)) return;
       if (!failure(error, 'moreMessagesFailed')) update({ loadingMessages: false });
@@ -161,7 +171,8 @@ export function createConversationController(port: ConversationOperations, optio
   async function staffPage(more: boolean) {
     const view = state.workspace;
     if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || state.picker.loading
-      || state.picker.submitting || state.picker.uncertain || (more && !state.picker.nextAfterUserId)) return;
+      || state.picker.submitting || state.picker.uncertain || pendingRevocation || state.revocation.target
+      || (more && !state.picker.nextAfterUserId)) return;
     const ticket = start('staff');
     update({ picker: { ...state.picker, open: true, loading: true, error: null } });
     try {
@@ -217,7 +228,7 @@ export function createConversationController(port: ConversationOperations, optio
   async function sendReply() {
     const view = state.workspace;
     if (state.phase !== 'ready' || !view?.permissions.staffReply || state.sending || state.loadingMessages
-      || state.picker.submitting || pendingReply) return;
+      || state.picker.submitting || state.revocation.target || pendingAssignment || pendingRevocation || pendingReply) return;
     const body = canonical(state.draft, 32768);
     if (!body) return;
     pendingReply = { taxFilingCaseId: view.taxFilingCase.id, grantId: view.permissions.staffReply.grantId,
@@ -225,7 +236,8 @@ export function createConversationController(port: ConversationOperations, optio
     await performReply(pendingReply);
   }
   async function retryReply() {
-    if (state.phase !== 'ready' || state.sending || state.loadingMessages || state.picker.submitting || !pendingReply) return;
+    if (state.phase !== 'ready' || state.sending || state.loadingMessages || state.picker.submitting
+      || state.revocation.target || pendingAssignment || pendingRevocation || !pendingReply) return;
     if (pendingReply.grantId !== state.workspace?.permissions.staffReply?.grantId) {
       pendingReply = null; retainedDraft = ''; update({ draft: '', replyUncertain: false, notice: 'changed' }); return;
     }
@@ -259,7 +271,7 @@ export function createConversationController(port: ConversationOperations, optio
     const view = state.workspace;
     const picker = state.picker;
     if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || !editablePicker()
-      || state.sending || state.loadingMessages || pendingAssignment) return;
+      || state.sending || state.loadingMessages || state.revocation.target || pendingReply || pendingRevocation || pendingAssignment) return;
     const reason = canonical(picker.reason, 1024);
     if (!reason || !picker.selectedUserId || !picker.staff.some((row) => row.userId === picker.selectedUserId)) return;
     // Adding help cannot accidentally demote the primary through a target-slot
@@ -272,15 +284,73 @@ export function createConversationController(port: ConversationOperations, optio
     await performAssignment(pendingAssignment);
   }
   async function retryAssignment() {
-    if (state.phase !== 'ready' || state.picker.submitting || state.sending || state.loadingMessages || !pendingAssignment) return;
+    if (state.phase !== 'ready' || state.picker.submitting || state.sending || state.loadingMessages
+      || state.revocation.target || pendingReply || pendingRevocation || !pendingAssignment) return;
     if (!state.workspace?.permissions.pickSupportStaff) { invalidate(); return; }
     await performAssignment(pendingAssignment);
+  }
+  function chooseRevocation(grantId: string) {
+    const view = state.workspace;
+    if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || state.sending || state.loadingMessages
+      || state.picker.open || pendingReply || pendingAssignment || pendingRevocation || state.revocation.submitting) return;
+    const target = view.supportTeam?.members.find((member) => member.grantId === grantId);
+    if (target) update({ revocation: { ...emptyRevocation(), target } });
+  }
+  function cancelRevocation() {
+    if (!state.revocation.submitting && !pendingRevocation) update({ revocation: emptyRevocation() });
+  }
+  function setRevocationReason(reason: string) {
+    if (state.revocation.target && !state.revocation.submitting && !pendingRevocation) {
+      update({ revocation: { ...state.revocation, reason } });
+    }
+  }
+  async function performRevocation(input: SupportRevocationInput) {
+    const ticket = start('revocation');
+    update({ revocation: { ...state.revocation, submitting: true, uncertain: false, error: null }, notice: null });
+    try {
+      await port.revoke(input, ticket.abort.signal);
+      if (!active('revocation', ticket)) return;
+      pendingRevocation = null; retainedRevocation = emptyRevocation();
+      update({ revocation: emptyRevocation(), notice: null });
+      const refreshEpoch = epoch + 1;
+      await load(input.taxFilingCaseId, true);
+      if (epoch !== refreshEpoch || state.taxFilingCaseId !== input.taxFilingCaseId) return;
+      if (state.phase === 'error') update({ notice: 'revocationSavedRefreshFailed' });
+      else if (state.phase === 'ready') update({ notice: 'revoked' });
+    } catch (error) {
+      if (!active('revocation', ticket)) return;
+      const status = statusOf(error);
+      const notice = status === 400 ? 'revocationRejected' : 'revocationFailed';
+      if (failure(error, notice)) return;
+      if (status === 409 || status === 400) pendingRevocation = null;
+      update({ revocation: { ...state.revocation, submitting: false, uncertain: !!pendingRevocation,
+        error: status === 409 ? 'changed' : notice } });
+    }
+  }
+  async function revokeSupportAssignment() {
+    const view = state.workspace;
+    const removal = state.revocation;
+    if (state.phase !== 'ready' || !view?.permissions.pickSupportStaff || !removal.target || removal.submitting
+      || state.sending || state.loadingMessages || state.picker.open || pendingReply || pendingAssignment || pendingRevocation) return;
+    const reason = canonical(removal.reason, 1024);
+    if (!reason || !view.supportTeam?.members.some((member) => member.grantId === removal.target?.grantId)) return;
+    pendingRevocation = { taxFilingCaseId: view.taxFilingCase.id, grantId: removal.target.grantId,
+      expectedTaxFilingCaseRevision: view.taxFilingCase.revision, reason, requestId: newId() };
+    retainedRevocation = removal;
+    await performRevocation(pendingRevocation);
+  }
+  async function retryRevocation() {
+    if (state.phase !== 'ready' || state.revocation.submitting || state.sending || state.loadingMessages
+      || pendingReply || pendingAssignment || !pendingRevocation) return;
+    if (!state.workspace?.permissions.pickSupportStaff) { invalidate(); return; }
+    await performRevocation(pendingRevocation);
   }
   return { getSnapshot: () => state, subscribe: (listener: () => void) => {
     listeners.add(listener); return () => { listeners.delete(listener); };
   }, open, refresh, conceal, invalidate, loadMoreMessages, loadMoreTeam,
   openPicker: () => staffPage(false), loadMoreStaff: () => staffPage(true), selectStaff,
   setAssignmentKind, setAssignmentReason, closePicker, assignSupportStaff, retryAssignment,
+  chooseRevocation, cancelRevocation, setRevocationReason, revokeSupportAssignment, retryRevocation,
   setDraft, sendReply, retryReply, dispose: () => { cancelAll(); forget(); update(initial()); listeners.clear(); } };
 }
 

@@ -125,6 +125,7 @@ type OperationOptions = TaxFilingCaseOperationPolicy & {
   targetStaffUserId?: string;
   includeSupportGrantOwners?: boolean;
   retainedGrantId?: string;
+  authorizeManagement?: (context: ActorContext & { staff: ReadonlyMap<string, StaffAccess> }) => Promise<void>;
 };
 
 // No request principal or credential can be supplied through operation input.
@@ -166,6 +167,9 @@ export async function withTaxFilingCase<T>(
         const manager = staff.get(binding.userId);
         if (!handlesSupport(manager) || !manager.canManageSupport) accessDenied();
       }
+      // Authorize management before a changed lock-target snapshot can reveal a
+      // conflict. This callback uses the actor/staff locks already held.
+      await options.authorizeManagement?.({ ...actor, staff });
       const [filing] = await transaction.select({
         id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
         workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,

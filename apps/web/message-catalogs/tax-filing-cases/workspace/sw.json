@@ -76,10 +76,22 @@
     "staffFailed": "Orodha ya wafanyakazi haikuweza kupakiwa. Jaribu tena.",
     "replyRejected": "Jibu lako halikukubaliwa. Lipitie kisha ujaribu tena. Tatizo likiendelea, pakia sehemu hii upya.",
     "assignmentRejected": "Mgawo haukukubaliwa. Pitia taarifa ulizoingiza kisha ujaribu tena. Tatizo likiendelea, pakia sehemu hii upya.",
-    "moreMessagesFailed": "Hatukuweza kupakia ujumbe zaidi. Jaribu tena."
+    "moreMessagesFailed": "Hatukuweza kupakia ujumbe zaidi. Jaribu tena.",
+    "revocationFailed": "Hatukuweza kuthibitisha kama mgawo umeondolewa. Jaribu tena kuondoa mgawo uleule.",
+    "revocationRejected": "Ombi la kuondoa mgawo halikukubaliwa. Kagua maelezo na ujaribu tena. Hali ikiendelea, pakia upya eneo la kazi.",
+    "revoked": "Mgawo umeondolewa na orodha ya timu imesasishwa.",
+    "revocationSavedRefreshFailed": "Mgawo umeondolewa, lakini eneo la kazi halikuweza kupakiwa upya. Pakia upya eneo la kazi; usitume tena ombi la kuondoa mgawo."
   },
   "replyLimit": "Tumia jibu fupi zaidi (kiwango cha juu ni 32KB za maandishi).",
   "assignmentReasonLimit": "Tumia sababu fupi zaidi (kiwango cha juu ni 1KB ya maandishi).",
   "invalidText": "Baadhi ya vibambo katika maandishi haya havikubaliki. Andika maandishi hayo upya kisha ujaribu tena.",
-  "founderRole": "Mwanzilishi"
+  "founderRole": "Mwanzilishi",
+  "removeSupport": "Ondoa mgawo",
+  "revocationTitle": "Ondoa mgawo wa usaidizi",
+  "revocationReason": "Sababu ya kuondoa mgawo huu",
+  "revocationWarning": "Je, unataka kuondoa mgawo wa usaidizi wa mtu huyu katika jalada hili? Hatua hii haibadilishi ruhusa zake nyingine.",
+  "confirmRevocation": "Thibitisha kuondoa",
+  "revoking": "Tunaondoa mgawo…",
+  "retryRevocation": "Jaribu tena kuondoa mgawo uleule",
+  "retryRevocationHint": "Hatukuweza kuthibitisha kama mgawo umeondolewa. Jaribu tena kuondoa mgawo uleule bila kubadilisha mtu au sababu."
 }
