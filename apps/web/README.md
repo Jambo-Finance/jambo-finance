@@ -1,7 +1,7 @@
 # Jambo Finance web
 
 `@jambo-finance/web` is the Next.js App Router application. It contains the bilingual
-public homepage and error pages, configured-instance authentication/account setup,
+public homepage, Blog and error pages, configured-instance authentication/account setup,
 three staff session-control API entries, and reusable case-conversation UI/services.
 The case conversation feature is not yet a routed client portal or Staff Workspace.
 Preparation assignment, general support tickets, document custody, signing and
@@ -39,6 +39,7 @@ src/app/[locale]/
   layout.tsx                         locale document, metadata, fonts and providers
   (public)/page.tsx                   homepage composition
   (public)/_components/              route-private hero, journey and continuation
+  (public)/blog/                     Blog index, local messages loader and page styles
   (authentication)/                  eight explicit account/sign-in pages and layout
   error.tsx, not-found.tsx            localized native recovery boundaries
 src/app/api/
@@ -47,6 +48,7 @@ src/app/api/
   session-policy/                    status, activity and lock Route Handlers
 src/components/
   public/                            shared public header/footer/navigation
+  imagery/                           prepared photo shared by the homepage and Blog
   branding/, theme/, navigation/      logo, favicon, theme and locale controls
   controls/, ui/                     application wrappers and upstream shadcn source
   error-pages/                       shared recovery composition
@@ -86,6 +88,19 @@ use small client components. The approved journey is vertical on all screens;
 household content and all five FAQ answers remain visible. The registration action
 is a real locale-aware `/register` link. Its destination requires valid instance
 configuration; footer destinations retain their individual implementation limits.
+
+The Blog index is `/en/blog` or `/sw/blog`. Its Server Component and metadata use
+the route's server-only loader for `message-catalogs/blog/{en,sw}.json`; Blog copy
+is not added to every route's translation request. The visible empty state is
+intentional: no articles, authors, dates or article routes have been invented.
+
+Public pages and normal recovery screens use one `PublicFooter`. Their
+`public-page` wrapper in `components/public/public.css` is a column with a minimum
+viewport height. The footer's automatic top margin uses any remaining space, so
+it meets the bottom of a short page and follows long content without covering it.
+Keep the footer a direct child of that wrapper. Homepage header placement remains
+inside the hero; Blog and recovery pages use the shared surface header. The
+independent root-crash document keeps its minimal, provider-free recovery design.
 
 Outfit supplies UI/brand text and primary actions; original Finger Paint400 is only
 for the bronze greeting. Keep the official logo artwork intact, standard next-themes

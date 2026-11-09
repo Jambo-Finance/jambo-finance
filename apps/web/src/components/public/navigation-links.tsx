@@ -1,3 +1,6 @@
+import { Link } from "@/localization/navigation";
+import type { Locale } from "@/localization/routing";
+
 export type PublicLinkLabels = {
   howItWorks: string;
   about: string;
@@ -12,8 +15,20 @@ const navigationIcons = {
   blog: "M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7",
 };
 
-// Keep upcoming destinations visible without linking to pages that do not exist.
-export function PublicNavigationLinks({ labels, icons = false, howItWorksHref = "#welcome-begin" }: { labels: PublicLinkLabels; icons?: boolean; howItWorksHref?: string }) {
+// Upcoming destinations stay disabled until their pages exist.
+export function PublicNavigationLinks({
+  labels,
+  currentLocale,
+  currentPage,
+  icons = false,
+  howItWorksHref = "#welcome-begin",
+}: {
+  labels: PublicLinkLabels;
+  currentLocale: Locale;
+  currentPage?: "blog";
+  icons?: boolean;
+  howItWorksHref?: string;
+}) {
   const content = (destination: keyof PublicLinkLabels) => (
     <>
       {icons && (
@@ -27,7 +42,7 @@ export function PublicNavigationLinks({ labels, icons = false, howItWorksHref = 
   return (
     <>
       <a href={howItWorksHref}>{content("howItWorks")}</a>
-      {(["about", "contact", "blog"] as const).map(destination => (
+      {(["about", "contact"] as const).map(destination => (
         <button
           key={destination}
           type="button"
@@ -38,6 +53,9 @@ export function PublicNavigationLinks({ labels, icons = false, howItWorksHref = 
           {content(destination)}
         </button>
       ))}
+      <Link href="/blog" locale={currentLocale} prefetch={false} aria-current={currentPage === "blog" ? "page" : undefined}>
+        {content("blog")}
+      </Link>
     </>
   );
 }

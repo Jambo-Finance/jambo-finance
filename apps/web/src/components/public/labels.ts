@@ -2,8 +2,8 @@ import english from "../../../message-catalogs/en.json";
 import swahili from "../../../message-catalogs/sw.json";
 import type { Locale } from "@/localization/routing";
 
-// Consume the existing public catalogs; error catalogs never own copied nav text.
-export function getPublicErrorLabels(locale: Locale) {
+// Shared public chrome consumes the existing catalogs instead of copying wording.
+export function getPublicLabels(locale: Locale) {
   const messages = locale === "sw" ? swahili : english;
   const { Landing, LocaleNavigation, ThemeSwitch } = messages;
   return {

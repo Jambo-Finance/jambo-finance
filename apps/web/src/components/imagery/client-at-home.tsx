@@ -1,15 +1,16 @@
-import { getImageProps } from "next/image";
+import { getImageProps, type ImageProps } from "next/image";
 
-type ClientAtHomeImageProps = {
-  alt: string;
-  sizes?: string;
-  className?: string;
-};
+type ClientAtHomeImageProps = Pick<
+  ImageProps,
+  "alt" | "sizes" | "className" | "loading" | "fetchPriority"
+>;
 
 export function ClientAtHomeImage({
   alt,
   sizes = "(min-width: 1000px) 50vw, calc(100vw - 40px)",
   className = "warm-home-photograph",
+  loading = "lazy",
+  fetchPriority = "low",
 }: ClientAtHomeImageProps) {
   const sourceSet = (appearance: "phone" | "desktop", format: "avif" | "webp") =>
     (appearance === "phone" ? [480, 800] : [960, 1440]).map(width =>
@@ -20,8 +21,8 @@ export function ClientAtHomeImage({
     height: 960,
     alt,
     unoptimized: true,
-    loading: "lazy",
-    fetchPriority: "low",
+    loading,
+    fetchPriority,
     decoding: "async",
   });
 

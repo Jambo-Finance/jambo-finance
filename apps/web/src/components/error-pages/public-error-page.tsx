@@ -5,7 +5,7 @@ import { Button } from "@/components/controls/button";
 import type { Locale } from "@/localization/routing";
 import { BackButton } from "./back-button";
 import { getErrorMessages } from "./error-messages";
-import { getPublicErrorLabels } from "./public-error-labels";
+import { getPublicLabels } from "@/components/public/labels";
 import { PaperIllustration } from "./paper-illustration";
 
 type PublicErrorPageProps = { locale: Locale; headingRef?: Ref<HTMLHeadingElement> } & (
@@ -16,11 +16,11 @@ type PublicErrorPageProps = { locale: Locale; headingRef?: Ref<HTMLHeadingElemen
 export function PublicErrorPage({ locale, kind, retry, headingRef }: PublicErrorPageProps) {
   const messages = getErrorMessages(locale);
   const content = kind === "not-found" ? messages.NotFound : messages.Unexpected;
-  const labels = getPublicErrorLabels(locale);
+  const labels = getPublicLabels(locale);
   const homeHref = `/${locale}`;
 
   return (
-    <div className="public-error-page" data-error-kind={kind}>
+    <div className="public-page public-error-page" data-error-kind={kind}>
       <a className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring" href="#error-page-heading">
         {labels.footer.Accessibility.skipToContent}
       </a>

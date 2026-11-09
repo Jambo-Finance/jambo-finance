@@ -245,34 +245,6 @@
   color: var(--muted-foreground);
   font-size: .9375rem;
 }
-.landing-footer {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: start;
-  gap: 2.1875rem;
-  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max, 73.75rem));
-  margin-inline: auto;
-  padding-block: 2.25rem;
-}
-.landing-footer .brand span { font-size: 1.3125rem; }
-.landing-footer .brand img { width: 2.1875rem; height: 2.1875rem; }
-.landing-footer p {
-  margin-top: .75rem;
-  color: var(--muted-foreground);
-  font-size: .9375rem;
-}
-.landing-footer nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1.125rem 1.5625rem;
-  max-width: 26.875rem;
-  padding-top: .5rem;
-  font-size: .9375rem;
-}
-.landing-footer nav a { text-underline-offset: .3125rem; }
-.landing-footer nav a:hover { text-decoration: underline; }
-.landing-footer nav button { color: var(--muted-foreground); }
 @media (max-width: 1000px) {
   .landing-continuation .people-introduction { gap: 2.375rem; }
 }
@@ -324,7 +296,4 @@
   .landing-continuation .faq-grid { gap: 1.5625rem; margin-top: 1.6875rem; }
   .landing-continuation .faq-card { padding: 1.5rem; }
   .landing-continuation .close-copy h2 { font-size: 2.375rem; }
-  .landing-footer { gap: 1.5625rem; }
-  .landing-footer p { max-width: 31ch; }
-  .landing-footer nav { gap: 1.0625rem 1.5rem; }
 }

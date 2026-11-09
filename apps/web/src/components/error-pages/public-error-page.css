@@ -2,9 +2,6 @@
   --error-paper: #fffdf7;
   --error-paper-edge: #d9d1df;
   --error-sage: #9fae97;
-  min-height: 100svh;
-  display: flex;
-  flex-direction: column;
   background: var(--landing-subtle);
   color: var(--foreground);
   font-family: var(--font-jambo-finance-sans), Arial, sans-serif;
@@ -15,28 +12,6 @@
   --error-sage: #73876e;
 }
 .public-error-page .error-header-wrap { background: var(--background); }
-.public-error-page .public-header {
-  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max));
-  margin-inline: auto;
-  color: var(--foreground);
-}
-.public-error-page .public-header .brand img { color-scheme: inherit; }
-.public-error-page .public-header :focus-visible { outline-color: var(--ring); }
-.public-error-page .public-page-links,
-.public-error-page .public-page-links > :is(a, button) {
-  text-shadow: none;
-  font-weight: 500;
-  opacity: 1;
-}
-.public-error-page .public-navigation .language-selector,
-.public-error-page .public-navigation button,
-.public-error-page .public-menu-toggle {
-  color: var(--foreground);
-  border-color: var(--jambo-finance-button-secondary-border);
-  color-scheme: inherit;
-}
-.public-error-page .public-navigation button:hover,
-.public-error-page .public-menu-toggle:hover { background: var(--landing-close); }
 .error-recovery-main {
   display: grid;
   grid-template-columns: 1.12fr 1fr;
@@ -100,7 +75,6 @@
   outline-offset: 4px;
 }
 .public-error-page .landing-footer { margin-block: 0; }
-.public-error-page .landing-footer nav :is(a, button) { min-height: 2.75rem; display: inline-flex; align-items: center; }
 .error-paper-art { position: relative; min-width: 0; aspect-ratio: 1.12; display: grid; place-items: center; }
 .error-paper-stack { position: absolute; width: 71%; height: 83%; top: 10%; left: 18%; background: var(--landing-close); border-radius: .75rem; transform: rotate(9deg); }
 .error-paper-sheet { position: relative; width: 72%; height: 86%; background: var(--error-paper); border-radius: .6875rem 3.125rem .6875rem .6875rem; transform: rotate(-6deg); display: flex; align-items: center; justify-content: center; box-shadow: .4375rem .5625rem 0 var(--error-paper-edge); }

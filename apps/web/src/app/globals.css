@@ -6,6 +6,7 @@
 @import "./[locale]/(public)/_components/journey/motion.css";
 @import "./[locale]/(public)/_components/get-started-button.css";
 @import "../components/branding/logo.css";
+@import "../components/public/public.css";
 @import "../components/error-pages/public-error-page.css";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));

@@ -4,7 +4,7 @@ import type {
   LandingContinuationLabels,
 } from "./continuation-labels";
 import { Journey } from "../journey/journey";
-import { ClientAtHomeImage } from "./client-at-home";
+import { ClientAtHomeImage } from "@/components/imagery/client-at-home";
 
 export type LandingContinuationProps = {
   labels: LandingContinuationLabels;

@@ -4,9 +4,9 @@ import { getTranslations } from "next-intl/server";
 import { notFound } from "next/navigation";
 import { LandingHero } from "./_components/hero/hero";
 import { LandingContinuation } from "./_components/continuation/continuation";
-import { PublicFooter } from "../../../components/public/footer";
+import { PublicFooter } from "@/components/public/footer";
 import type { LandingContinuationLabels } from "./_components/continuation/continuation-labels";
-import { PublicHeader } from "../../../components/public/header";
+import { PublicHeader } from "@/components/public/header";
 import { routing } from "@/localization/routing";
 
 export async function generateMetadata({
@@ -72,11 +72,11 @@ export default async function PublicLandingPage({
   const continuationLabels = getLandingTranslation.raw("Continuation") as LandingContinuationLabels;
 
   return (
-    <div className="@container/jambo-finance-hero relative">
+    <div className="public-page @container/jambo-finance-hero relative">
       <a href="#jambo-finance-hero-purpose" className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground shadow-lg focus:outline-2 focus:outline-offset-2 focus:outline-ring">
         {continuationLabels.Accessibility.skipToContent}
       </a>
-      <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1} className="min-h-svh">
+      <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1}>
         <LandingHero
           header={<PublicHeader currentLocale={locale} labels={{
             home: getNavigationTranslation("home"),
