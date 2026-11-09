@@ -46,7 +46,7 @@ on exit. Both access stdout and error stderr are checked using synthetic markers
 including redirects, path/query tokens, referrers and forced failures. The private
 test config shortens proxy timeouts; production timeout values are unchanged.
 
-The workflow runs this check when Nginx or the logging harness changes, and during
-its existing pull-request image checks. A logging-test-only change can test the
-accepted image without rebuilding or deploying it. Image reuse is explained in
-the [CI guide](../../scripts/ci/README.md).
+The workflow runs this check before every main image publication and during its
+pull-request image checks. Both images are built using the existing Dockerfiles;
+main publication uses persistent private Docker layer caches, explained in the
+[CI guide](../../scripts/ci/README.md).

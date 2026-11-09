@@ -1,94 +1,106 @@
-# Image selection and release
+# CI builds, cache and deployment
 
-The [CI workflow](../../.github/workflows/ci.yml) validates changes. Main releases
-then read the VPS's **accepted current release**, compare its commit with the new
-commit, build changed images, and test the exact new/reused pair together.
-Failed or skipped earlier releases are included in that comparison. A previous
-push is not evidence that its images reached the VPS.
+The [workflow](../../.github/workflows/ci.yml) has three jobs:
 
-`plan-images.mjs` owns the current image-input map:
+1. **Validate** installs locked dependencies, checks lint/types and validates Compose.
+2. **Publish** builds web and Nginx, tests the finished pair and both Nginx log
+   channels, then pushes the tested runtime images to private GHCR packages.
+3. **Deploy** sends their immutable digests and source commit through restricted
+   SSH to the existing VPS helper. Main pushes automatically run all three jobs.
 
-| Changed input | Image to rebuild |
+Main images are built once, in Publish. Pull requests and manual branch checks
+build/test their own pair in Validate, without registry credentials or VPS secrets.
+The VPS-key job checks out no repository code and has no GitHub token permissions.
+Main releases remain serialized so a newer push cannot interrupt a rollout.
+
+## Standard Docker caching
+
+Each main publication runs both Dockerfiles with `docker buildx build --load`.
+BuildKit decides which layers it can reuse from these private registry tags:
+
+| Image | Disposable build cache |
 | --- | --- |
-| `apps/web/**` | Web |
-| Root `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.dockerignore` | Web |
-| `apps/nginx/**` | Nginx |
-| Both sets | Both |
-| Other files | Neither |
+| Web | `ghcr.io/jambo-finance/web:buildcache` |
+| Nginx | `ghcr.io/jambo-finance/nginx:buildcache` |
 
-The map is deliberately conservative within each workspace, so even a web README
-change currently rebuilds web. The Dockerfiles own the actual build instructions;
-this map must be reviewed whenever their COPY inputs/build commands change. The
-Nginx build context is `apps/nginx`, so a web dependency update cannot affect it.
-Workflow, helper and Compose edits alone do not rebuild images or install protected
-VPS configuration. That configuration has its own reviewed administrator update.
+`--cache-from` imports earlier build results. `--cache-to` saves them for the next
+GitHub runner; a runner's own disk does not persist between runs. `mode=max` keeps
+intermediate multi-stage layers, including pnpm installation and Brotli compilation.
+The official pinned Buildx action starts a temporary `docker-container` builder;
+this does not install anything on the VPS or change its Docker configuration.
 
-Normal main pushes with neither image changed skip image builds, registry writes
-and deployment. Validation still runs. A smoke-harness-only change tests the
-accepted pair without deploying it. Pull requests keep their existing full pair
-build/test checks and receive no VPS secrets.
+The Dockerfiles own cache invalidation through their COPY inputs and build steps:
 
-Nginx changes also run `test-nginx-logging.mjs` before publication. It exercises
-access and error logs against a synthetic upstream, reusing the web image's Node
-runtime without starting the app or pulling another fixture runtime. A change to
-that harness tests accepted images without rebuilding or deploying them. Web-only
-changes do not repeat this Nginx-only suite. See the
-[logging policy and trade-off](../../apps/nginx/README.md).
+- A web source edit can reuse dependency layers but still runs the Next.js build.
+- An unchanged Nginx build can reuse its compiler layers. An `nginx.conf` edit
+  happens after module compilation and can reuse those earlier layers too.
+- Dependency, base-image and build-command changes invalidate affected layers.
 
-Manual controls on main:
+There is no custom changed-file map, full-history comparison or pre-build VPS
+baseline request. A cold/missing cache builds normally. `ignore-error=true` makes
+cache export failures nonfatal; it does not forgive build, test, runtime-image
+publication or deployment failures. Check the build log's `CACHED` steps and
+cache-import/export warnings before drawing timing conclusions. Caching is no
+guarantee of a particular duration, and warm caches do not refresh pinned base
+images or rerun cached OS-package installation; dependency maintenance remains
+an explicit responsibility.
 
-- **Deploy**: test and deploy the changed/reused pair. With no image changes, this
-  can repair/reapply the accepted pair without rebuilding it. If only the request's
-  commit differs, the helper retains the actual accepted release and its previous
-  distinct rollback pair instead of rotating history to identical images.
-- **Force publication**: build/test/publish both images, even without a VPS
-  baseline. Select Deploy too if that full rebuild should reach the VPS.
-- **SSH check**: takes precedence over the other choices; no builds or deployment.
+Cache manifests are separate from runtime release tags. They contain intermediate
+source and dependencies, so the package-privacy check runs before any cache write.
+Only trusted main publication receives the temporary GitHub package-write token.
+Existing Docker contexts continue excluding private env/key files. Do not put
+credentials in Dockerfile ARG/COPY instructions or make these packages public.
 
-The runner pulls unchanged images using their immutable registry digest. It never
-retags them as newly built. Each image retains its original source-commit label;
-the release records the commit at which the pair was accepted together. The VPS
-helper checks platform, runtime user and source repository for both images. An
-older source label is allowed only for the exact digest already accepted as the
-current image of that same service. New digests must match the new release commit.
-If accepted state changes during the build, an older reused image can be rejected;
-rerun against the new accepted baseline rather than bypassing that check.
+Cache export happens during the build, before tests; it is disposable build
+material, never a deployable release. `--load` puts the finished runtime images
+on the runner so the existing integration tests can exercise them. Only after
+both suites pass does `docker push` publish both runtime tags. The workflow resolves
+their SHA256 digests for deployment; it never deploys a mutable cache tag.
 
-The `&vps_request` / `*vps_request` YAML anchor repeats the same restricted SSH
-client for read-only baseline lookup and deployment. It uses the existing four
-secrets, pinned host key and existing three-argument deployment command. It does
-not grant an interactive shell. Missing/malformed baseline metadata stops selective
-publication **before** any image build; it does not silently rebuild everything.
+The first run populates the cache. Later runs still create current-commit image
+metadata, test both images and may recreate both VPS containers. This simplifies
+the release contract rather than promising zero-work releases. Cache data stays
+in GHCR, not on your Mac or VPS; it is unnecessary for recovery and can be rebuilt.
+No new provider, subscription, PAT or VPS service is added. Registry/package
+storage and account billing remain subject to GitHub's terms and settings.
 
-Install the compatible `infrastructure/deploy.sh` and `infrastructure/ssh/receive.sh`
-on the VPS **before** enabling this workflow. The old full-build workflow remains
-compatible with those new helpers. Source edits alone do not update installed
-root-owned files. Recovery journaling, current/previous retention and health gates
-remain owned by the deployment helper.
+## Manual controls and protected deployment
 
-Run the small planner regression suite from the repository root:
+- **Publish** builds/tests/publishes both images without deploying them.
+- **Deploy** includes publication and then deploys both tested digests.
+- **SSH check** overrides both choices and skips validation/build/publication.
+- With no boxes selected, a manual run validates only.
 
-```sh
-node --test scripts/ci/plan-images.test.mjs
-```
+The existing Compose files remain authoritative for runtime settings. The installed
+helper already accepts two fresh current-commit images, so this workflow change
+requires no VPS helper installation. Its compatible accepted-image checks and
+read-only baseline diagnostics remain available, but CI no longer uses them to
+select builds. Source edits to protected helpers/Compose still require their own
+reviewed administrator installation; a release does not silently install them.
 
-It uses disposable local Git repositories and no network, containers, database or
-app build. `smoke-containers.sh` is the separate disposable Docker integration
-check used for actual image pairs in CI.
+Restricted SSH, host-key pinning, image metadata checks, deployment locking,
+health checks, recovery journal, rollback, current/previous release retention and
+project-scoped cleanup remain unchanged. Runtime images and release snapshots
+are recovery artifacts; the disposable build cache is not. A new VPS still needs
+the existing administrator bootstrap and private configuration before deployment.
 
-## Adding workers and other services
+The [logging regression](../../apps/nginx/README.md) checks synthetic requests in
+both access and error logs. `smoke-containers.sh` separately checks the finished
+pair, routes, TLS and compression. Both use disposable containers/networks and run
+before every main image publication and during pull-request packaging checks.
 
-A Next.js webhook Route Handler is web code and follows the web image. A separate
-long-running worker needs its own consumed workspace/Dockerfile, image-input map,
-registry image, Compose service, health/readiness checks and release/rollback
-handling. Shared package/schema changes must rebuild every image that consumes
-them. Update the map and its tests together with Docker COPY inputs; do not assume
-the current two-image planner discovers new workspaces automatically.
+## Additional services
 
-The current SSH receiver intentionally accepts only web and Nginx. Extending it to
-a worker requires a reviewed fixed service contract, immutable image selectors and
-the same narrow metadata checks. This is an extensible deployment pattern, not
-automatic multi-service orchestration or horizontal scaling. Worker concurrency,
-job retries/idempotency, resource budgets and compatible database migrations are
-separate application decisions. No worker, queue, package or permission is added
-by this change.
+A Next.js webhook Route Handler belongs to the web build. A separate long-running
+worker needs its own Dockerfile, image/cache, Compose service and health/recovery
+contract. BuildKit can invalidate its layers from actual COPY inputs without a
+new application-owned path-selection algorithm. Shared packages must be included
+in every consuming image's build inputs.
+
+The restricted receiver intentionally accepts only web and Nginx. Adding a worker
+requires a reviewed fixed service contract; Docker caching does not provide job
+retries, database migration compatibility or horizontal scaling by itself. No
+worker, queue or permission is added by this simplification.
+
+Reference: [Docker registry cache](https://docs.docker.com/build/cache/backends/registry/),
+[GitHub Actions cache examples](https://docs.docker.com/build/ci/github-actions/cache/).

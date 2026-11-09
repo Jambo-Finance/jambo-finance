@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Force rebuild, test, and publish both images (main only)
+        description: Build, test, and publish both images (main only)
         type: boolean
         default: false
       deploy:
-        description: Test and deploy changed images; reuse unchanged images (main only)
+        description: Build, test, publish, and deploy both images (main only)
         type: boolean
         default: false
       ssh_check:
@@ -63,9 +63,6 @@ jobs:
         run: |
           node -e 'const p=require("./package.json"); if(process.versions.node!==p.devEngines.runtime.version) process.exit(1)'
           test "pnpm@$(pnpm --version)" = "$(node -p 'require("./package.json").packageManager')"
-
-      - name: Test image selection
-        run: node --test scripts/ci/plan-images.test.mjs
 
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime
@@ -127,37 +124,155 @@ jobs:
       web_image: ${{ steps.release.outputs.web_image }}
       proxy_image: ${{ steps.release.outputs.proxy_image }}
       source_revision: ${{ steps.release.outputs.source_revision }}
-      release_requested: ${{ steps.plan.outputs.release_requested }}
 
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-          filter: blob:none
 
       - name: Set up the project Node.js version
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
 
-      # This read-only request reuses the existing restricted key and host pin.
-      - name: Read the accepted VPS image baseline
-        id: baseline
-        if: ${{ !inputs.publish }}
+      - name: Set release image names
+        run: |
+          tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          printf 'WEB_IMAGE=ghcr.io/jambo-finance/web:%s\n' "$tag" >> "$GITHUB_ENV"
+          printf 'PROXY_IMAGE=ghcr.io/jambo-finance/nginx:%s\n' "$tag" >> "$GITHUB_ENV"
+
+      - name: Check private package destinations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node --input-type=module <<'NODE'
+          const {GITHUB_API_URL, GITHUB_REPOSITORY_OWNER, GH_TOKEN} = process.env;
+          const headers = {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${GH_TOKEN}`,
+            'X-GitHub-Api-Version': '2026-03-10'
+          };
+          // New packages default to private. Refuse to update an existing public package.
+          for (const name of ['web', 'nginx']) {
+            const url = `${GITHUB_API_URL}/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${name}`;
+            const response = await fetch(url, {headers, signal: AbortSignal.timeout(15000)});
+            if (response.status === 404) continue;
+            if (!response.ok) throw new Error(`Cannot verify ${name} package privacy: HTTP ${response.status}`);
+            const metadata = await response.json();
+            if (metadata.visibility !== 'private') throw new Error(`The existing ${name} package must be private before publication.`);
+          }
+          NODE
+
+      - name: Log in to GHCR with the temporary workflow token
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      # Separate registry cache preserves intermediate multi-stage build layers.
+      # Cache artifacts stay in the existing private packages, apart from releases.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.38.2
+          driver: docker-container
+          driver-opts: image=moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe
+
+      - name: Build the web runtime image with Docker cache
+        timeout-minutes: 15
+        run: |
+          docker buildx build --load --platform linux/amd64 --tag "$WEB_IMAGE" \
+            --cache-from type=registry,ref=ghcr.io/jambo-finance/web:buildcache \
+            --cache-to type=registry,ref=ghcr.io/jambo-finance/web:buildcache,mode=max,ignore-error=true \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --file apps/web/Dockerfile .
+
+      - name: Build the Nginx runtime image with Docker cache
+        timeout-minutes: 10
+        run: |
+          docker buildx build --load --platform linux/amd64 --tag "$PROXY_IMAGE" \
+            --cache-from type=registry,ref=ghcr.io/jambo-finance/nginx:buildcache \
+            --cache-to type=registry,ref=ghcr.io/jambo-finance/nginx:buildcache,mode=max,ignore-error=true \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            apps/nginx
+
+      - name: Verify the finished containers together
+        timeout-minutes: 3
+        run: bash scripts/ci/smoke-containers.sh "$WEB_IMAGE" "$PROXY_IMAGE"
+
+      - name: Check Nginx access and error log privacy
+        timeout-minutes: 3
+        env:
+          NODE_TEST_IMAGE: ${{ env.WEB_IMAGE }}
+        run: node scripts/ci/test-nginx-logging.mjs "$PROXY_IMAGE"
+
+      - name: Publish tested images and record the release
+        id: release
+        timeout-minutes: 5
+        run: |
+          docker push "$WEB_IMAGE"
+          docker push "$PROXY_IMAGE"
+
+          web_digest=$(docker buildx imagetools inspect "$WEB_IMAGE" --format '{{.Manifest.Digest}}')
+          proxy_digest=$(docker buildx imagetools inspect "$PROXY_IMAGE" --format '{{.Manifest.Digest}}')
+          if ! [[ $web_digest =~ ^sha256:[0-9a-f]{64}$ && $proxy_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'The registry did not return two valid SHA256 manifest digests.\n' >&2
+            exit 1
+          fi
+          web_reference="ghcr.io/jambo-finance/web@${web_digest}"
+          proxy_reference="ghcr.io/jambo-finance/nginx@${proxy_digest}"
+
+          # Only a complete successful pair receives a release summary.
+          {
+            printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
+            printf '[Validation and publication run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\n```\n\n' "$web_reference" "$proxy_reference"
+            printf 'Both images passed the container and logging checks before publication. Docker cache was enabled; build logs show individual cache hits. When selected, VPS deployment follows in the next job.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\n' "$web_reference" "$proxy_reference"
+          {
+            printf 'web_image=%s\n' "$web_reference"
+            printf 'proxy_image=%s\n' "$proxy_reference"
+            printf 'source_revision=%s\n' "$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Remove registry login from the runner
+        if: always()
+        run: docker logout ghcr.io
+
+  vps:
+    name: ${{ inputs.ssh_check && 'Check restricted VPS connection' || 'Deploy published images to VPS' }}
+    needs: publish
+    # The connection-only test may run when publication is skipped; deployment requires success.
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.ssh_check) ||
+      (needs.publish.result == 'success' && (github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy))))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Send the validated request through restricted SSH
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          SSH_MODE: baseline
-        run: &vps_request |
+          SSH_MODE: ${{ inputs.ssh_check && 'check' || 'deploy' }}
+          DEPLOY_REQUESTED: ${{ github.event_name == 'push' || inputs.deploy }}
+          WEB_IMAGE: ${{ needs.publish.outputs.web_image }}
+          PROXY_IMAGE: ${{ needs.publish.outputs.proxy_image }}
+          SOURCE_REVISION: ${{ needs.publish.outputs.source_revision }}
+        # No checkout or build runs in the job that receives the VPS key.
+        run: |
           set -euo pipefail
           umask 077
 
           case "$SSH_MODE" in
-            check|baseline) request=check ;;
+            check) request=check ;;
             deploy)
               if ! [[ $DEPLOY_REQUESTED == true &&
                 $WEB_IMAGE =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
@@ -201,195 +316,10 @@ jobs:
             -o ConnectTimeout=10 \
             -o ServerAliveInterval=10 \
             -o ServerAliveCountMax=2 \
-            -T "$VPS_USER@$VPS_HOST" "$request" | tee "$ssh_directory/response"
+            -T "$VPS_USER@$VPS_HOST" "$request"
 
-          if [[ $SSH_MODE == baseline ]]; then
-            baseline_revision='' baseline_web='' baseline_proxy=''
-            # Parse only public selectors, never shell-source the remote response.
-            while IFS= read -r line; do
-              case "$line" in
-                JAMBO_BASELINE_REVISION=*)
-                  value=${line#*=}
-                  [[ -z $baseline_revision && $value =~ ^[0-9a-f]{40}$ ]] || exit 1
-                  baseline_revision=$value ;;
-                JAMBO_BASELINE_WEB_IMAGE=*)
-                  value=${line#*=}
-                  [[ -z $baseline_web && $value =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ ]] || exit 1
-                  baseline_web=$value ;;
-                JAMBO_BASELINE_PROXY_IMAGE=*)
-                  value=${line#*=}
-                  [[ -z $baseline_proxy && $value =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ ]] || exit 1
-                  baseline_proxy=$value ;;
-                JAMBO_BASELINE_*) printf 'Unexpected baseline field.\n' >&2; exit 1 ;;
-              esac
-            done < "$ssh_directory/response"
-            if [[ -z $baseline_revision || -z $baseline_web || -z $baseline_proxy ]]; then
-              printf 'Accepted VPS image baseline unavailable. Install the compatible receiver before selective builds; no images were built.\n' >&2
-              exit 1
-            fi
-            {
-              printf 'revision=%s\n' "$baseline_revision"
-              printf 'web_image=%s\n' "$baseline_web"
-              printf 'proxy_image=%s\n' "$baseline_proxy"
-            } >> "$GITHUB_OUTPUT"
-          elif [[ $SSH_MODE == check ]]; then
+          if [[ $SSH_MODE == check ]]; then
             printf 'Restricted SSH check passed. No images were built, published or deployed.\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            printf 'VPS helper completed the release request for `%s`, including health checks and retention. Its log records acceptance or an unchanged pair; unchanged settings preserve existing rollback history.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+            printf 'VPS helper completed the release request for `%s`, including health checks and retention. Its log records release acceptance and the retained rollback pair.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Select changed images
-        id: plan
-        env:
-          FORCE_PUBLISH: ${{ inputs.publish == true }}
-          MANUAL_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
-          BASELINE_REVISION: ${{ steps.baseline.outputs.revision }}
-          BASELINE_WEB_IMAGE: ${{ steps.baseline.outputs.web_image }}
-          BASELINE_PROXY_IMAGE: ${{ steps.baseline.outputs.proxy_image }}
-        run: node scripts/ci/plan-images.mjs
-
-      - name: Check private package destinations
-        if: steps.plan.outputs.test_pair == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          node --input-type=module <<'NODE'
-          const {GITHUB_API_URL, GITHUB_REPOSITORY_OWNER, GH_TOKEN} = process.env;
-          const headers = {
-            Accept: 'application/vnd.github+json',
-            Authorization: `Bearer ${GH_TOKEN}`,
-            'X-GitHub-Api-Version': '2026-03-10'
-          };
-          // New packages default to private. Refuse to update an existing public package.
-          for (const name of ['web', 'nginx']) {
-            const url = `${GITHUB_API_URL}/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${name}`;
-            const response = await fetch(url, {headers, signal: AbortSignal.timeout(15000)});
-            if (response.status === 404) continue;
-            if (!response.ok) throw new Error(`Cannot verify ${name} package privacy: HTTP ${response.status}`);
-            const metadata = await response.json();
-            if (metadata.visibility !== 'private') throw new Error(`The existing ${name} package must be private before publication.`);
-          }
-          NODE
-
-      - name: Log in to GHCR with the temporary workflow token
-        if: steps.plan.outputs.test_pair == 'true'
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-
-      - name: Pull unchanged images by accepted digest
-        if: steps.plan.outputs.test_pair == 'true'
-        env:
-          WEB_CHANGED: ${{ steps.plan.outputs.web_changed }}
-          PROXY_CHANGED: ${{ steps.plan.outputs.proxy_changed }}
-          WEB_IMAGE: ${{ steps.plan.outputs.web_image }}
-          PROXY_IMAGE: ${{ steps.plan.outputs.proxy_image }}
-        run: |
-          if [[ $WEB_CHANGED == false ]]; then docker pull "$WEB_IMAGE"; fi
-          if [[ $PROXY_CHANGED == false ]]; then docker pull "$PROXY_IMAGE"; fi
-
-      # Build only changed contexts; test the exact new/reused pair before pushing.
-      - name: Build the web runtime image
-        if: steps.plan.outputs.web_changed == 'true'
-        env:
-          WEB_IMAGE: ${{ steps.plan.outputs.web_image }}
-        timeout-minutes: 15
-        run: |
-          docker build --platform linux/amd64 --tag "$WEB_IMAGE" \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            --file apps/web/Dockerfile .
-
-      - name: Build the Nginx runtime image
-        if: steps.plan.outputs.proxy_changed == 'true'
-        env:
-          PROXY_IMAGE: ${{ steps.plan.outputs.proxy_image }}
-        timeout-minutes: 10
-        run: |
-          docker build --platform linux/amd64 --tag "$PROXY_IMAGE" \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            apps/nginx
-
-      - name: Verify the finished containers together
-        if: steps.plan.outputs.test_pair == 'true'
-        env:
-          WEB_IMAGE: ${{ steps.plan.outputs.web_image }}
-          PROXY_IMAGE: ${{ steps.plan.outputs.proxy_image }}
-        timeout-minutes: 3
-        run: bash scripts/ci/smoke-containers.sh "$WEB_IMAGE" "$PROXY_IMAGE"
-
-      - name: Check Nginx access and error log privacy
-        if: steps.plan.outputs.test_proxy_logging == 'true'
-        timeout-minutes: 3
-        env:
-          NODE_TEST_IMAGE: ${{ steps.plan.outputs.web_image }}
-          PROXY_IMAGE: ${{ steps.plan.outputs.proxy_image }}
-        run: node scripts/ci/test-nginx-logging.mjs "$PROXY_IMAGE"
-
-      - name: Publish changed images and record the tested pair
-        id: release
-        if: steps.plan.outputs.release_requested == 'true'
-        env:
-          WEB_CHANGED: ${{ steps.plan.outputs.web_changed }}
-          PROXY_CHANGED: ${{ steps.plan.outputs.proxy_changed }}
-          WEB_IMAGE: ${{ steps.plan.outputs.web_image }}
-          PROXY_IMAGE: ${{ steps.plan.outputs.proxy_image }}
-        timeout-minutes: 5
-        run: |
-          if [[ $WEB_CHANGED == true ]]; then docker push "$WEB_IMAGE"; fi
-          if [[ $PROXY_CHANGED == true ]]; then docker push "$PROXY_IMAGE"; fi
-
-          web_digest=$(docker buildx imagetools inspect "$WEB_IMAGE" --format '{{.Manifest.Digest}}')
-          proxy_digest=$(docker buildx imagetools inspect "$PROXY_IMAGE" --format '{{.Manifest.Digest}}')
-          if ! [[ $web_digest =~ ^sha256:[0-9a-f]{64}$ && $proxy_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            printf 'The registry did not return two valid SHA256 manifest digests.\n' >&2
-            exit 1
-          fi
-          web_reference="ghcr.io/jambo-finance/web@${web_digest}"
-          proxy_reference="ghcr.io/jambo-finance/nginx@${proxy_digest}"
-
-          # Only a complete successful pair receives a release summary.
-          {
-            printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
-            printf '[Validation and publication run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-            printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\n```\n\n' "$web_reference" "$proxy_reference"
-            printf 'Both tested digests are available in GHCR. Unchanged images were reused; only changed images were pushed. When selected, VPS deployment follows in the next job.\n'
-          } >> "$GITHUB_STEP_SUMMARY"
-          printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\n' "$web_reference" "$proxy_reference"
-          {
-            printf 'web_image=%s\n' "$web_reference"
-            printf 'proxy_image=%s\n' "$proxy_reference"
-            printf 'source_revision=%s\n' "$GITHUB_SHA"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Remove registry login from the runner
-        if: always() && steps.plan.outputs.test_pair == 'true'
-        run: docker logout ghcr.io
-
-  vps:
-    name: ${{ inputs.ssh_check && 'Check restricted VPS connection' || 'Deploy published images to VPS' }}
-    needs: publish
-    # The connection-only test may run when publication is skipped; deployment requires success.
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'workflow_dispatch' && inputs.ssh_check) ||
-      (needs.publish.result == 'success' && needs.publish.outputs.release_requested == 'true' && (github.event_name == 'push' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy))))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions: {}
-    steps:
-      - name: Send the validated request through restricted SSH
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          SSH_MODE: ${{ inputs.ssh_check && 'check' || 'deploy' }}
-          DEPLOY_REQUESTED: ${{ github.event_name == 'push' || inputs.deploy }}
-          WEB_IMAGE: ${{ needs.publish.outputs.web_image }}
-          PROXY_IMAGE: ${{ needs.publish.outputs.proxy_image }}
-          SOURCE_REVISION: ${{ needs.publish.outputs.source_revision }}
-        # Reuse the same pinned-host SSH client without checking out code in this job.
-        run: *vps_request
