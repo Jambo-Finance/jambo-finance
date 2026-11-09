@@ -193,10 +193,42 @@ test('known error meanings survive HTTP status overlap and unknown codes use a g
   assert.equal(map({ error: { code: 'INVALID_CODE', status: 401 } }, 'code'), 'native.codeInvalid');
   assert.equal(map({ error: { code: 'EMAIL_NOT_VERIFIED', status: 403 } }), 'native.emailUnverified');
   assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'credentials'), 'native.invalidCredentials');
-  assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'password'), 'native.passwordRequired');
+  assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'password'), 'native.passwordInvalid');
   assert.equal(map({ error: { code: 'RECOVERY_CODES_CHANGED', status: 409 } }), 'native.setupChanged');
   assert.equal(map({ error: { code: 'SESSION_EXPIRED', status: 401 } }), 'native.signInRequired');
   assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status: 400 } }), 'native.requestError');
+});
+
+test('rejected current passwords use the approved English and Swahili recovery message without changing other operations', async () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  const rejected = { error: { code: 'INVALID_PASSWORD', status: 401 } };
+  assert.equal(map(rejected, 'password'), 'native.passwordInvalid');
+  assert.equal(map(rejected, 'credentials'), 'native.invalidCredentials');
+  for (const operation of [undefined, 'code', 'challenge', 'passkey']) {
+    assert.equal(map(rejected, operation), 'native.passwordRequired');
+  }
+  assert.equal(map(rejected, 'logout'), 'native.logoutUnconfirmed');
+  assert.equal(map({ error: { code: 'REQUEST_UNCONFIRMED', status: 503 } }, 'password'), 'native.requestUnconfirmed');
+  assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status: 503 } }, 'password'), 'native.requestUnconfirmed');
+
+  const { createTranslator } = require('next-intl');
+  const expected = {
+    en: {
+      required: 'Enter your current password to continue.',
+      rejected: 'That password was not accepted. Check your current password and try again.',
+    },
+    sw: {
+      required: 'Weka nenosiri lako la sasa ili kuendelea.',
+      rejected: 'Nenosiri hilo halikukubaliwa. Angalia nenosiri lako la sasa, kisha ujaribu tena.',
+    },
+  };
+  for (const locale of ['en', 'sw']) {
+    const messages = JSON.parse(await readFile(path.join(app, `message-catalogs/authentication/shared/${locale}.json`), 'utf8'));
+    const translate = createTranslator({ locale, messages: messages.Onboarding });
+    assert.equal(translate(map(rejected, 'password')), expected[locale].rejected);
+    assert.equal(translate('native.passwordRequired'), expected[locale].required);
+    assert.notEqual(translate(map(rejected, 'password')), translate(map(rejected, 'credentials')));
+  }
 });
 
 test('logout failure always remains unconfirmed; rate limits and passkey outcomes use bounded keys', () => {
@@ -290,7 +322,7 @@ test('known native causes take precedence over an overlapping server failure sta
     ['ACCOUNT_TEMPORARILY_LOCKED', 'challenge', 'native.rateLimited'],
     ['EMAIL_NOT_VERIFIED', 'credentials', 'native.emailUnverified'],
     ['INVALID_PASSWORD', 'credentials', 'native.invalidCredentials'],
-    ['INVALID_PASSWORD', 'password', 'native.passwordRequired'],
+    ['INVALID_PASSWORD', 'password', 'native.passwordInvalid'],
     ['INVALID_TWO_FACTOR_COOKIE', 'challenge', 'native.signInAttemptUnavailable'],
     ['TWO_FACTOR_COOKIE_NOT_FOUND', 'challenge', 'native.signInAttemptUnavailable'],
     ['CHALLENGE_NOT_FOUND', 'passkey', 'native.passkeyRequestUnconfirmed'],

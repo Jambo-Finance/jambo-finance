@@ -38,6 +38,7 @@
       "registrationRestricted": "Registration is currently limited to approved test email addresses.",
       "invalidCredentials": "We could not sign you in. Check your email and password, then try again.",
       "passwordRequired": "Enter your current password to continue.",
+      "passwordInvalid": "That password was not accepted. Check your current password and try again.",
       "signInRequired": "Sign in again to continue setting up your account.",
       "emailUnverified": "Open the verification link in your email, then sign in.",
       "codeInvalid": "We could not verify that code. Check it and try again.",

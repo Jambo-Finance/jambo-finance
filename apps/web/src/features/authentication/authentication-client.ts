@@ -169,7 +169,10 @@ export function mapNativeAuthenticationError(
   if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
   if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
-  if (code === 'INVALID_PASSWORD') return operation === 'credentials' ? 'native.invalidCredentials' : 'native.passwordRequired';
+  if (code === 'INVALID_PASSWORD') {
+    if (operation === 'credentials') return 'native.invalidCredentials';
+    return operation === 'password' ? 'native.passwordInvalid' : 'native.passwordRequired';
+  }
   if (['INVALID_CODE', 'INVALID_BACKUP_CODE'].includes(code ?? '')) return 'native.codeInvalid';
   if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'TWO_FACTOR_COOKIE_NOT_FOUND', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) {
     if (operation === 'passkey') return 'native.passkeyRequestUnconfirmed';

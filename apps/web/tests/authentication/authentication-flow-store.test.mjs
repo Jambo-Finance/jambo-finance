@@ -183,6 +183,35 @@ test('reload with lost plaintext requires explicit password-confirmed replacemen
   assert.equal(store.getSnapshot().status.recoveryCodesAcknowledgedVersion, null);
 });
 
+test('current-password actions distinguish missing input, rejection and uncertain completion', async () => {
+  const operations = [
+    { name: 'enable', initial: account(), method: 'enableAuthenticator', action: 'initializeAuthenticator' },
+    { name: 'restore', initial: account({ authenticator: 'pending', recoveryCodesVersion: firstVersion }), method: 'restoreAuthenticator', action: 'initializeAuthenticator' },
+    { name: 'regenerate', initial: account({ authenticator: 'verified', recoveryCodesVersion: firstVersion }), method: 'regenerateRecoveryCodes', action: 'regenerateRecoveryCodes' },
+  ];
+  for (const operation of operations) {
+    const { store, client, state } = fixture(operation.initial);
+    await store.refresh();
+    assert.deepEqual(await store[operation.action](''), { ok: false, message: 'native.passwordRequired' }, operation.name);
+    assert.deepEqual(state.calls, [], `${operation.name}: missing input must not make a native call`);
+    client[operation.method] = async () => {
+      state.calls.push(operation.name);
+      return { error: { code: 'INVALID_PASSWORD', status: 401 } };
+    };
+    assert.deepEqual(await store[operation.action]('rejected-synthetic-password'), { ok: false, message: 'native.passwordInvalid' }, operation.name);
+    assert.deepEqual(state.calls, [operation.name]);
+    assert.equal(store.getSnapshot().batch, null);
+    assert.equal(store.getSnapshot().totpURI, '');
+
+    for (const code of ['REQUEST_UNCONFIRMED', 'NEW_UNKNOWN_NATIVE_CODE']) {
+      client[operation.method] = async () => ({ error: { code, status: 503 } });
+      assert.deepEqual(await store[operation.action]('synthetic-password'), { ok: false, message: 'native.requestUnconfirmed' }, `${operation.name}:${code}`);
+      assert.equal(store.getSnapshot().batch, null);
+      assert.equal(store.getSnapshot().totpURI, '');
+    }
+  }
+});
+
 test('another tab replacing a batch clears old visible codes and rejects their acknowledgement', async () => {
   const { store, state } = await enrolled();
   state.status = { ...state.status, recoveryCodesVersion: nextVersion }; await store.refresh();

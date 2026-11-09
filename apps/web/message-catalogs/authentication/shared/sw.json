@@ -38,6 +38,7 @@
       "registrationRestricted": "Kwa sasa, unaweza kujisajili kwa barua pepe za majaribio zilizoidhinishwa pekee.",
       "invalidCredentials": "Hatukuweza kukuingiza kwenye akaunti. Angalia barua pepe na nenosiri lako, kisha ujaribu tena.",
       "passwordRequired": "Weka nenosiri lako la sasa ili kuendelea.",
+      "passwordInvalid": "Nenosiri hilo halikukubaliwa. Angalia nenosiri lako la sasa, kisha ujaribu tena.",
       "signInRequired": "Ingia tena ili kuendelea kuandaa akaunti yako.",
       "emailUnverified": "Fungua kiungo cha uthibitishaji kwenye barua pepe yako, kisha uingie kwenye akaunti.",
       "codeInvalid": "Hatukuweza kuthibitisha msimbo huo. Uangalie kisha ujaribu tena.",

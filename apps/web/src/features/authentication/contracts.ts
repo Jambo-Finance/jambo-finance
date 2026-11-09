@@ -19,6 +19,7 @@ export type AuthenticationScreen =
 
 export type AuthenticationMessage =
   | 'native.requestError' | 'native.registrationRestricted' | 'native.invalidCredentials' | 'native.passwordRequired'
+  | 'native.passwordInvalid'
   | 'native.signInRequired' | 'native.emailUnverified' | 'native.codeInvalid'
   | 'native.codeExpired' | 'native.rateLimited' | 'native.setupChanged'
   | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'

@@ -2,7 +2,7 @@
   "workspace": "Sehemu ya kushughulikia jalada la kodi",
   "taxYear": "Mwaka wa kodi",
   "status": "Hali",
-  "caseReference": "Jalada la kuwasilisha kodi",
+  "caseReference": "Jalada la kodi",
   "workflowStates": {
     "DRAFT": "Rasimu",
     "COLLECTING_DOCUMENTS": "Kukusanya nyaraka",
@@ -52,7 +52,7 @@
   "moreStaff": "Onyesha wafanyakazi zaidi",
   "assignmentKind": "Jukumu la msaada",
   "assignPrimary": "Msaada mkuu — badilisha mgawo mkuu wa sasa, ikiwa upo",
-  "assignAdditional": "Msaada wa ziada — hifadhi mgawo mkuu wa sasa",
+  "assignAdditional": "Msaada wa ziada — mhusika mkuu wa sasa atabaki",
   "assignmentReason": "Sababu ya mgawo huu",
   "primaryWarning": "Ukichagua msaada mkuu, mgawo mkuu wa sasa utabadilishwa ikiwa upo. Ukiongeza msaidizi mwingine, mgawo mkuu uliopo utabaki.",
   "assign": "Thibitisha mgawo",

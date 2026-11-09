@@ -5,7 +5,7 @@
   "heading": "Your return was transmitted",
   "intro": "Your case team has recorded that your federal return was transmitted. Acceptance is still pending.",
   "cta": "View filing status",
-  "advisory": "Transmission does not mean acceptance, a refund has been issued, or a tax payment has been made. Check each jurisdiction’s status separately.",
+  "advisory": "Transmission does not mean the return has been accepted, a refund has been issued, or a tax payment has been made. Check each jurisdiction’s status separately.",
   "details": {
     "case": {
       "label": "Case",

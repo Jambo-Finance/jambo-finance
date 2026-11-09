@@ -58,6 +58,7 @@ export function LandingContinuation({
           <div className="landing-section-content begin-layout">
             <h2 id="welcome-begin-heading">{begin.heading}</h2>
             <div className="begin-explanation">
+              <p className="chapter-note">{begin.availability}</p>
               <p className="chapter-description">{begin.copy}</p>
               <p className="chapter-note">{begin.note}</p>
               <aside

@@ -12,7 +12,7 @@
   "description": "Your email is verified and your authenticator is confirmed. You’ve also confirmed saving your recovery codes.",
   "emailVerified": "Email verified",
   "authenticatorConfirmed": "Authenticator confirmed",
-  "recoveryCodesSaved": "Recovery codes saved",
+  "recoveryCodesSaved": "You confirmed saving your recovery codes",
   "passkeyAdded": "Passkey added",
   "passkeySkipped": "Passkey not added",
   "continue": "Continue",

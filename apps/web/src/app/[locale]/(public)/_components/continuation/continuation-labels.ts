@@ -19,6 +19,7 @@ export type LandingContinuationLabels = PublicFooterLabels & {
     Choices: Record<"encryption" | "access" | "account", ProtectionDetail>;
   };
   Begin: LandingChapterLabels & {
+    availability: string;
     journeyHeading: string;
     Steps: JourneySteps;
     Household: { question: string; answer: string };
