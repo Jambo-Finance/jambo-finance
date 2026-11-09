@@ -1,4 +1,4 @@
-import { getOnboardingMetadata, renderOnboardingPage } from '@/features/authentication/onboarding-page';
+import { getOnboardingMetadata, renderOnboardingPage } from '@/features/authentication/pages';
 import type { Locale } from '@/localization/routing';
 
 type PageProps = { params: Promise<{ locale: Locale }> };

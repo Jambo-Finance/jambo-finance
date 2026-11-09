@@ -2,7 +2,7 @@ import path from 'node:path';
 import { isIP } from 'node:net';
 import type { NextConfig } from 'next';
 import createNextIntlPlugin from 'next-intl/plugin';
-import { getLocalAuthenticationOrigin } from './src/configuration/local-authentication';
+import { getLocalAuthenticationOrigin } from './src/configuration/authentication-access';
 
 const withNextIntl = createNextIntlPlugin('./src/localization/request.ts');
 const developmentOrigins = [

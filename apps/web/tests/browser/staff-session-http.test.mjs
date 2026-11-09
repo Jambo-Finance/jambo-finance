@@ -5,7 +5,7 @@ import test from 'node:test';
 import { URL } from 'node:url';
 
 const require = createRequire(import.meta.url); const ts = require('typescript');
-const source = await readFile(new URL('../../src/features/staff-session/http.ts', import.meta.url), 'utf8');
+const source = await readFile(new URL('../../src/features/staff-session/http-client.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 const { Response, AbortController, DOMException } = globalThis;
 const group = '0597cd38-1dd8-4b10-a345-a17068691da1';

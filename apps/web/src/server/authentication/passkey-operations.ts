@@ -1,0 +1,168 @@
+import 'server-only';
+
+import type { passkey as passkeyPlugin } from '@better-auth/passkey';
+import type { Auth } from 'better-auth';
+import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
+import { parseSessionOutput, parseUserOutput } from 'better-auth/db';
+import { and, eq } from 'drizzle-orm';
+import { passkey, user } from '../../database/authentication';
+import { getDatabase } from '../database';
+import { savePasskeyVerificationEvidence } from './factor-evidence';
+import type { AuthenticationTransaction, RunAuthenticationTransaction } from './transaction-scope';
+
+type Plugin = ReturnType<typeof passkeyPlugin>;
+type AuthContext = Awaited<Auth['$context']>;
+type ExecutionInput = {
+  context?: unknown;
+  headers?: HeadersInit;
+  request?: Request;
+  body?: unknown;
+  asResponse?: boolean;
+  returnHeaders?: boolean;
+  returnStatus?: boolean;
+};
+type NativeResult = { headers: Headers; status: number; response: unknown };
+export type PreparePasskeyEnrollment = (headers: Headers) => Promise<{
+  userId: string;
+  recheck(transaction: AuthenticationTransaction): Promise<void>;
+}>;
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function requireContext(input: ExecutionInput | undefined): AuthContext {
+  if (!input?.context || input.asResponse !== false
+    || input.returnHeaders !== true || input.returnStatus !== true) {
+    throw new APIError('INTERNAL_SERVER_ERROR', { code: 'PASSKEY_VERIFICATION_NOT_SAVED' });
+  }
+  return input.context as AuthContext;
+}
+function rejected(): APIError {
+  return new APIError('UNAUTHORIZED', { code: 'PASSKEY_NOT_FOUND' });
+}
+function sanitize(error: unknown): APIError {
+  return isAPIError(error) ? new APIError(error.status, error.body)
+    : new APIError('INTERNAL_SERVER_ERROR', { code: 'PASSKEY_VERIFICATION_NOT_SAVED' });
+}
+const readSessionToken = createAuthMiddleware(request => request.getSignedCookie(
+  request.context.authCookies.sessionToken.name, request.context.secret,
+));
+
+export function guardPasskeyOperations(
+  plugin: Plugin,
+  runTransaction: RunAuthenticationTransaction,
+  prepareEnrollment: PreparePasskeyEnrollment,
+): Plugin {
+  const endpoints = plugin.endpoints;
+
+  async function authenticate(input?: Parameters<typeof endpoints.verifyPasskeyAuthentication>[0]) {
+    const context = requireContext(input);
+    try {
+      const response = record(input?.body) && record(input.body.response) ? input.body.response : null;
+      if (typeof response?.id !== 'string' || !response.id || response.id.length > 4096) throw rejected();
+      // This first lookup discovers lock ownership only. It cannot authorize or
+      // identify the final credential; the exact row is reread under the lock.
+      const [candidate] = await getDatabase().select({ id: passkey.id, userId: passkey.userId })
+        .from(passkey).where(eq(passkey.credentialID, response.id));
+      if (!candidate) throw rejected();
+      return await runTransaction(async transaction => {
+        const [account] = await transaction.select({ id: user.id }).from(user)
+          .where(eq(user.id, candidate.userId)).for('no key update');
+        if (!account) throw rejected();
+        const [credential] = await transaction.select({ id: passkey.id }).from(passkey).where(and(
+          eq(passkey.id, candidate.id), eq(passkey.userId, candidate.userId),
+          eq(passkey.credentialID, response.id as string),
+        )).for('no key update');
+        if (!credential) throw rejected();
+        // Native challenge consumption, signature/UV verification, counter,
+        // session/reference/policy creation and proof share this transaction.
+        const result = await endpoints.verifyPasskeyAuthentication({
+          ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+        });
+        await savePasskeyVerificationEvidence(transaction, result.response, context, credential.id);
+        if (!record(result.response) || !record(result.response.session) || !record(result.response.user)) throw rejected();
+        return { ...result, response: {
+          ...result.response,
+          session: parseSessionOutput(context.options, result.response.session),
+          user: parseUserOutput(context.options, result.response.user),
+        } };
+      });
+    } catch (error) {
+      // A failed native transaction must not publish the cookie it staged.
+      context.newSession = null;
+      throw sanitize(error);
+    }
+  }
+
+  async function withEnrollmentAuthorization(
+    input: ExecutionInput | undefined,
+    work: () => Promise<NativeResult>,
+    targetToDelete?: string,
+  ): Promise<NativeResult> {
+    const context = requireContext(input);
+    try {
+      const headers = new Headers(input?.headers ?? input?.request?.headers);
+      // The supported resolver runs before taking caller locks. Its cleanup
+      // must never use a default connection under our held session row lock.
+      const authorization = await prepareEnrollment(headers);
+      const sessionRequest = { context, headers, request: input?.request };
+      const token = await readSessionToken(sessionRequest);
+      return await runTransaction(async transaction => {
+        const [account] = await transaction.select({ id: user.id }).from(user)
+          .where(eq(user.id, authorization.userId)).for('no key update');
+        if (!account || typeof token !== 'string') throw rejected();
+        await authorization.recheck(transaction);
+        // Give native middleware current facts from the already scoped adapter,
+        // rather than its earlier cached context. The caller guard owns expiry.
+        const current = await context.internalAdapter.findSession(token);
+        if (current?.user.id !== authorization.userId) throw rejected();
+        context.session = current;
+        if (targetToDelete !== undefined) {
+          const [target] = await transaction.select({ id: passkey.id }).from(passkey).where(and(
+            eq(passkey.id, targetToDelete), eq(passkey.userId, authorization.userId),
+          )).for('update');
+          if (!target) throw rejected();
+          await authorization.recheck(transaction);
+        }
+        const result = await work();
+        // Self-removal intentionally invalidates its passkey proof for later
+        // requests; do not roll that authorized deletion back afterward.
+        if (targetToDelete === undefined) await authorization.recheck(transaction);
+        return result;
+      });
+    } catch (error) {
+      throw sanitize(error);
+    }
+  }
+
+  const generateOptions = (input?: Parameters<typeof endpoints.generatePasskeyRegistrationOptions>[0]) =>
+    withEnrollmentAuthorization(input, () => endpoints.generatePasskeyRegistrationOptions({
+      ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+    }));
+  const verifyRegistration = (input?: Parameters<typeof endpoints.verifyPasskeyRegistration>[0]) =>
+    withEnrollmentAuthorization(input, () => endpoints.verifyPasskeyRegistration({
+      ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+    }));
+  const deleteCredential = (input?: Parameters<typeof endpoints.deletePasskey>[0]) => {
+    const id = record(input?.body) && typeof input.body.id === 'string' ? input.body.id : '';
+    return withEnrollmentAuthorization(input, () => endpoints.deletePasskey({
+      ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+    }), id);
+  };
+
+  return { ...plugin, endpoints: {
+    ...endpoints,
+    verifyPasskeyAuthentication: Object.assign(authenticate, {
+      path: endpoints.verifyPasskeyAuthentication.path, options: endpoints.verifyPasskeyAuthentication.options,
+    }) as typeof endpoints.verifyPasskeyAuthentication,
+    generatePasskeyRegistrationOptions: Object.assign(generateOptions, {
+      path: endpoints.generatePasskeyRegistrationOptions.path, options: endpoints.generatePasskeyRegistrationOptions.options,
+    }) as typeof endpoints.generatePasskeyRegistrationOptions,
+    verifyPasskeyRegistration: Object.assign(verifyRegistration, {
+      path: endpoints.verifyPasskeyRegistration.path, options: endpoints.verifyPasskeyRegistration.options,
+    }) as typeof endpoints.verifyPasskeyRegistration,
+    deletePasskey: Object.assign(deleteCredential, {
+      path: endpoints.deletePasskey.path, options: endpoints.deletePasskey.options,
+    }) as typeof endpoints.deletePasskey,
+  } };
+}

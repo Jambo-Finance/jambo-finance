@@ -11,22 +11,24 @@ import { parseEnv } from 'node:util';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { validateLocalRuntimeUrl } from '../../scripts/prepare-local-tax-filing-cases.mjs';
 import { getDisposableCaseDatabase } from './disposable-case-database.mjs';
+import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from '../authentication/synthetic-signup-policy.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const kitRequire = createRequire(await realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
 const { build } = kitRequire('esbuild');
 
-export async function createLocalAuthRuntime({ origin, disposableDatabase, additionalExports = '', acceptRecipient = (email) =>
+export async function createLocalAuthRuntime({ origin, plannedEmails, disposableDatabase, additionalExports = '', acceptRecipient = (email) =>
   /^jambo-case-[a-z0-9-]+@example.invalid$/.test(email) }) {
   const location = new URL(origin);
   assert.ok(['localhost', '127.0.0.1'].includes(location.hostname) && location.protocol === 'http:'
     && location.port && location.origin === origin, 'Explicit loopback test origin required.');
+  const getPlannedSignupEmails = createSyntheticSignupPlan(plannedEmails, { allowDeferred: true });
   const stateKey = `__jamboLocalAuth${randomBytes(12).toString('hex')}`;
-  const state = globalThis[stateKey] = { messages: [], pending: new Set(), failures: 0, acceptRecipient };
+  const state = globalThis[stateKey] = { messages: [], pending: new Set(), failures: 0, acceptRecipient, getPlannedSignupEmails };
   const directory = await mkdtemp(path.join(os.tmpdir(), 'jambo-local-auth-runtime-'));
   const savedConsole = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug };
   let nativeCalls = 0, nativeLogCount = 0, runtime;
-  const sourceFiles = (await Promise.all(['src/database', 'src/server-adapters'].map(async folder =>
+  const sourceFiles = (await Promise.all(['src/database', 'src/server'].map(async folder =>
     (await readdir(path.join(app, folder), { recursive: true })).filter(name => name.endsWith('.ts'))
       .map(name => path.join(folder, name))))).flat().sort();
   const sourceHashes = Object.freeze(Object.fromEntries(await Promise.all(sourceFiles.map(async name =>
@@ -70,19 +72,20 @@ export async function createLocalAuthRuntime({ origin, disposableDatabase, addit
       export { resolveCurrentSession, recheckCurrentSession } from './authentication/current-session';
       export { getDatabase } from './database';
       export { createTaxFilingCase } from './tax-filing-cases/creation';
-      export { createTaxFilingWorkspaceRequestHandler } from './tax-filing-cases/workspace-http';
+      export { createCaseConversationRequestHandler } from './tax-filing-cases/conversation-handler';
       ${additionalExports}
-    `, resolveDir: path.join(app, 'src/server-adapters'), loader: 'ts', sourcefile: 'local-auth-runtime.ts' },
+    `, resolveDir: path.join(app, 'src/server'), loader: 'ts', sourcefile: 'local-auth-runtime.ts' },
     outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', jsx: 'automatic', logLevel: 'silent',
     plugins: [{ name: 'local-auth-boundaries', setup(builder) {
+      installSyntheticSignupPolicy(builder, { appDirectory: app, stateKey });
       builder.onResolve({ filter: /^server-only$/ }, () => ({ path: 'server-only', namespace: 'fixture' }));
       builder.onResolve({ filter: /^next\/server$/ }, () => ({ path: 'after', namespace: 'fixture' }));
-      builder.onResolve({ filter: /^\.\.\/email$/ }, ({ importer }) => importer.endsWith('/server-adapters/authentication/email.ts')
+      builder.onResolve({ filter: /^\.\.\/email$/ }, ({ importer }) => importer.endsWith('/server/authentication/email.ts')
         ? { path: 'capture-email', namespace: 'fixture' } : undefined);
       builder.onLoad({ filter: /.*/, namespace: 'fixture' }, ({ path: name }) => ({ contents: {
         'server-only': '',
         after: `export function after(work){const s=globalThis.${stateKey};let task;task=Promise.resolve(typeof work==='function'?work():work).catch(()=>{s.failures++}).finally(()=>s.pending.delete(task));s.pending.add(task);}`,
-        'capture-email': `export async function sendEmail(message){const s=globalThis.${stateKey};if(!s.acceptRecipient(message.to))throw new Error('Only planned synthetic recipients allowed');s.messages.push(message);return 'local-capture';}`,
+        'capture-email': `export async function sendEmail(message){const s=globalThis.${stateKey};if(!s.getPlannedSignupEmails().has(message.to)||!s.acceptRecipient(message.to))throw new Error('Only planned synthetic recipients allowed');s.messages.push(message);return 'local-capture';}`,
       }[name], loader: 'js' }));
       builder.onResolve({ filter: /^[^./]/ }, async ({ path: name, namespace, importer, kind, pluginData }) => {
         if (namespace === 'fixture' || name.startsWith('node:') || pluginData?.nativeResolution) return;

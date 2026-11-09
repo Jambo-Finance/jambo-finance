@@ -13,8 +13,9 @@ chat owns the separately requested read-only app-connection review and mode choi
 
 This plan prepares the existing `jambo-finance-development` project for the next
 owner-authorized application step. The document itself does not change Neon, credentials, application
-environment files, Auth routes, migrations or real staff permissions. The current
-application still uses its existing local database. Keep self-hosted Better Auth;
+environment files, Auth routes, migrations or real staff permissions. The application connection at that recorded checkpoint used the existing local
+database. Consult the live execution board for later connection evidence; this
+runbook does not inspect private current settings. Keep self-hosted Better Auth;
 do not enable managed Neon Auth or split Auth and cases into different databases.
 
 The last read-only target inventory observed PostgreSQL18.6, Ohio
@@ -23,7 +24,9 @@ The last read-only target inventory observed PostgreSQL18.6, Ohio
 development. The owner renamed the original `production` branch on November8;
 the same branch ID, endpoint, database and roles were retained.
 The bootstrap login is `neondb_owner` and is too privileged for the application.
-That inventory observed no application relations; re-inspect before changing it.
+That earlier pre-release inventory observed no application relations; the recorded
+release above supersedes that emptiness observation. Re-inspect before any new
+change; do not reuse an empty-target plan against populated data.
 
 ## What this rehearsal establishes
 
@@ -46,7 +49,7 @@ Local PostgreSQL is not Neon: the minimal local build has no TLS/ICU, runs no
 PgBouncer and does not suspend. It proves neither remote transport/security nor
 Neon pooling, cold-start latency, provider ACL behavior or production capacity.
 
-## Future steps, in order
+## Recorded stages and remaining steps
 
 Steps1–6 below describe the now-completed initial development release. Step7 has
 the bounded synthetic acceptance above; it does not establish cold-resume, actual
@@ -155,7 +158,7 @@ TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin \
   pnpm --filter @jambo-finance/web exec node --test --test-concurrency=1 \
   tests/database/neon-runtime-profile.test.mjs \
   tests/database/migration-chain.test.mjs \
-  tests/database/tax-filing-workspace.test.mjs \
+  tests/database/case-conversation-operations.test.mjs \
   tests/database/disposable-case-browser.test.mjs \
   tests/authentication/restricted-runtime-profile.test.mjs
 ```

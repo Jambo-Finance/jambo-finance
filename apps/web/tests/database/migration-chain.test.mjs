@@ -363,7 +363,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     const saved = await runtime.replyAsStaff(staff.headers, command);
     assert.deepEqual(await runtime.replyAsStaff(staff.headers, command), saved);
     await denied(() => runtime.replyAsStaff(staff.headers, { ...command, body: 'Changed retry' }), 409);
-    const history = await runtime.readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: row.id });
+    const history = await runtime.readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: row.id });
     assert.equal(history.messages.length, 1);
     assert.equal(history.messages[0].body, command.body);
     assert.deepEqual(await state(row.id), { revision: 2, last_message_number: '1', messages: 1, audits: 4 });
@@ -392,11 +392,11 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.deepEqual((await runtime.listTaxFilingCases(staff.headers, { scope: 'staff' })).taxFilingCases.map((item) => item.id), [row.id]);
     assert.equal((await runtime.listTaxFilingCases(founder.headers, { scope: 'manager' })).taxFilingCases.length, 2);
     await denied(() => runtime.listTaxFilingCases(customer.headers, { scope: 'manager' }));
-    assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(founder.headers, { taxFilingCaseId: row.id })).permissions,
+    assert.deepEqual((await runtime.readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: row.id })).permissions,
       { manageSupport: true, staffReply: null, clientReply: null, pickSupportStaff: true });
-    assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(staff.headers, { taxFilingCaseId: row.id })).permissions,
+    assert.deepEqual((await runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: row.id })).permissions,
       { manageSupport: false, staffReply: { grantId: grant.grantId }, clientReply: null, pickSupportStaff: false });
-    assert.deepEqual((await runtime.readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: row.id })).permissions,
+    assert.deepEqual((await runtime.readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: row.id })).permissions,
       { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
     assert.deepEqual(await state(row.id), before);
   });
@@ -413,7 +413,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM audit_event')).rows[0].n, before);
   });
   await t.test('native session alone grants no tax filing case authority or assignment rights', async () => {
-    await denied(() => runtime.readTaxFilingCaseWorkspace(stranger.headers, { taxFilingCaseId: row.id }));
+    await denied(() => runtime.readTaxFilingCaseConversation(stranger.headers, { taxFilingCaseId: row.id }));
     await denied(() => runtime.replyAsStaff(customer.headers, reply(row, grant)));
     const unrelated = await newTaxFilingCase();
     await denied(() => runtime.assignSupport(staff.headers, assignment(unrelated)));
@@ -502,8 +502,8 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision, requestId: randomUUID(), reason: 'Synthetic revoke' });
     const before = await state(row.id);
     await denied(() => runtime.replyAsStaff(staff.headers, command));
-    await denied(() => runtime.readTaxFilingCaseWorkspace(staff.headers, { taxFilingCaseId: row.id }));
-    assert.equal((await runtime.readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: row.id })).messages.length, 1);
+    await denied(() => runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: row.id }));
+    assert.equal((await runtime.readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: row.id })).messages.length, 1);
     assert.deepEqual(await state(row.id), before);
   });
   await t.test('suspension and revision changes invalidate old grants without altering history', async () => {
@@ -525,7 +525,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       const before = await state(next.id);
       assert.equal((await runtime.native(method, person)).status, 200);
       await denied(() => runtime.replyAsStaff(person.headers, reply(next, assigned)), 401);
-      await denied(() => runtime.readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: next.id }), 401);
+      await denied(() => runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: next.id }), 401);
       assert.deepEqual(await state(next.id), before);
       // Retired reference remains metadata; it never restores authentication.
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM session_reference WHERE native_session_id=$1', [person.sessionId])).rows[0].n, 1);

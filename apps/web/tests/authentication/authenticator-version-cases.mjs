@@ -148,7 +148,7 @@ export async function checkAuthenticatorVersions({ check, client, context, raceR
     const oldChallenge = await issue(active);
     await client.query('UPDATE public."user" SET authenticator_version=NULL WHERE id=ANY($1)', [[active.user.id, pending.user.id]]);
     await client.query('UPDATE public.verification SET authenticator_version=NULL WHERE identifier=$1', [oldChallenge.identifier]);
-    const migration = await readFile(new URL('../../../../apps/web/migrations/0002_authenticator_version.sql', import.meta.url), 'utf8');
+    const migration = await readFile(new URL('../../migrations/0002_authenticator_version.sql', import.meta.url), 'utf8');
     const backfill = migration.split('--> statement-breakpoint').find((statement) => /UPDATE "user"/.test(statement));
     assert(backfill, 'The reviewed migration must contain its explicit data backfill');
     await client.query(backfill);

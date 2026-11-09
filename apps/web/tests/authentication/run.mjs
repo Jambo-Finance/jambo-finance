@@ -112,13 +112,22 @@ for (const [name, mode] of selected) {
 if (selection === 'all' || selection === 'onboarding') {
   console.log('Checking Auth: onboarding');
   const result = spawnSync(process.execPath, ['--test',
-    'tests/authentication/onboarding-state.test.mjs',
-    'tests/authentication/onboarding-client.test.mjs',
-    'tests/authentication/onboarding-store.test.mjs',
-    'tests/authentication/onboarding-server.test.mjs',
-    'tests/authentication/local-authentication-boundary.test.mjs',
-    'tests/authentication/local-authentication-routes.test.mjs',
-    'tests/authentication/local-authentication-redirects.test.mjs',
+    'tests/authentication/account-setup-state.test.mjs',
+    'tests/authentication/authentication-client.test.mjs',
+    'tests/authentication/authentication-flow-store.test.mjs',
+    'tests/authentication/account-setup-server.test.mjs',
+    'tests/authentication/authentication-page-origin.test.mjs',
+    'tests/authentication/development-signup-policy.test.mjs',
+    'tests/authentication/passkey-origin.test.mjs',
+    'tests/authentication/synthetic-signup-policy.test.mjs',
+    'tests/authentication/authentication-access.test.mjs',
+    'tests/authentication/authentication-routes.test.mjs',
+    'tests/authentication/authentication-redirects.test.mjs',
+    'tests/authentication/resource-request.test.mjs',
+    'tests/authentication/session-policy-routes.test.mjs',
+    'tests/browser/staff-session-request.test.mjs',
+    'tests/browser/staff-session-http.test.mjs',
+    'tests/browser/staff-session-controller.test.mjs',
     'tests/authentication/email-sender.test.mjs',
   ], {
     cwd: app, stdio: 'inherit', timeout: 120_000,
@@ -131,7 +140,7 @@ if (selection === 'all' || selection === 'onboarding') {
 
 if (selection === 'all' || selection === 'policy') {
   console.log('Checking Auth: resource policy');
-  const result = spawnSync(process.execPath, ['--test', 'tests/authentication/resource-policy.test.mjs'], {
+  const result = spawnSync(process.execPath, ['--test', 'tests/authentication/session-policy.test.mjs'], {
     cwd: app, stdio: 'inherit', timeout: 120_000,
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
       TAX_FILING_CASE_SCHEMA_POSTGRES_BIN: binaries },

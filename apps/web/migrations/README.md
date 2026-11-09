@@ -20,7 +20,7 @@ change. The six case tables were ungranted at that cutover. The later local case
 milestone installed the narrow runtime profile below; its preparation, browser
 verification and cleanup are owned separately. See the
 [local case preparation guide](../scripts/prepare-local-tax-filing-cases.md) and
-[Auth test guide](../tests/authentication/README.md#separate-owner-local-runtime-smoke)
+[Auth test guide](../tests/authentication/README.md#browser-local-and-neon-boundaries)
 for the current prerequisites and historical smoke-runner boundary. Other
 databases are unaffected.
 
@@ -39,17 +39,20 @@ Both rename migrations operate in place inside the official migrator transaction
 No table is recreated. Four explicit short foreign-key names avoid PostgreSQL's
 63-byte limit, including the otherwise64-byte message-to-case relationship name.
 All0000–0005 SQL/snapshots and their six journal entries remain byte-identical.
-`meta/0006_snapshot.json` extends0005 and matches the current source definitions.
+`meta/0006_snapshot.json` extends0005 and records that rename snapshot. Later
+snapshots preserve the separate 0007 uniqueness and 0008 session-policy changes.
 
 Current application tables are `staff_access`, `tax_filing_case`,
 `tax_filing_case_client_access`, `tax_filing_case_support_grant`,
 `tax_filing_case_message` and `audit_event`. Their reference column is
-`tax_filing_case_id`. Auth's eight tables remain unchanged. The Drizzle configuration
-keeps both Auth inputs and adds four application modules; it is a generation input,
+`tax_filing_case_id`. At the 0006 rename snapshot Auth's eight tables were unchanged; 0008 later adds
+`sign_in_policy`, making nine Auth/policy plus six application tables. Current
+Drizzle configuration lists the consumed schema modules; it is a generation input,
 not an application-startup migration runner. No package was added.
 
-The [chain test](../tests/database/migration-chain.test.mjs) applies0000–0006 under
-a non-superuser migration owner in a fresh private fixture. Restricted roles then
+The [chain test](../tests/database/migration-chain.test.mjs) covers the historical
+rename prefixes and current0000–0008 chain under a non-superuser migration owner
+in fresh private fixtures. Restricted roles then
 run founder preview/provisioning, creation, assignment, replies, workspace reads
 and scoped lists. The [populated upgrade suite](../tests/database/tax-filing-case-migrations.test.mjs)
 rehearses both0004→0005 and0005→0006 with synthetic retained records. It injects a

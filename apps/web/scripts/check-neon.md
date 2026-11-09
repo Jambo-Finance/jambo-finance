@@ -36,8 +36,9 @@ acceptance belongs to the separate [preflight](preflight-neon-founders.md).
 The first live root-run probe observed PostgreSQL18.6, `neondb_owner` with
 administrative capabilities and no application relations. That owner credential
 is suitable here only for the explicitly read-only operator check; never copy it
-into normal Jambo runtime settings. The current local Auth environment remains
-separate, and production Auth routes remain closed. A new checker run reports
+into normal Jambo runtime settings. At that dated probe the local Auth environment was separate and Auth routes
+were closed. Current configured-instance source/deployment status belongs to the
+execution board; framework production mode is not a permanent closure policy. A new checker run reports
 actual metadata rather than assuming those earlier observations still hold.
 
 The separately authorized November8 development release has since installed

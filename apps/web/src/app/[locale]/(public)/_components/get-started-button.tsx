@@ -13,20 +13,9 @@ export function GetStartedButton({ label }: { label: string }) {
 
   return (
     <div className="jambo-finance-get-started-control">
-      {process.env.NODE_ENV === "development" ? (
-        <Button asChild variant="primary" className="jambo-finance-get-started-button">
-          <Link href="/register">{registrationActionContent}</Link>
-        </Button>
-      ) : (
-        <Button
-          variant="primary"
-          aria-disabled="true"
-          data-jambo-finance-pending-destination="registration"
-          className="jambo-finance-get-started-button"
-        >
-          {registrationActionContent}
-        </Button>
-      )}
+      <Button asChild variant="primary" className="jambo-finance-get-started-button">
+        <Link href="/register">{registrationActionContent}</Link>
+      </Button>
     </div>
   );
 }

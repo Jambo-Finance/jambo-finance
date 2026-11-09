@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { parseCatalog, flattenCatalog, inspectPair } from './mechanical.mjs';
+import {lintEnglishCatalogs} from './vale.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.dirname(HERE);
@@ -482,16 +483,33 @@ function args(argv) {
   }
   return {command,opts};
 }
+export function vale({root:inputRoot,scope,keys,binary}) {
+  const root=fs.realpathSync(inputRoot??process.cwd());
+  if(scope){
+    const selected=safePath(root,scope);
+    if(fs.statSync(selected).isFile()&&path.basename(selected)!=='en.json')fail('Vale checks English en.json catalogs only');
+  }
+  const prefixes=keys?.split(',').filter(Boolean),units=[],inputs=[];
+  for(const pair of catalogPairs(root,scope)){
+    const text=read(pair.en),file=rel(root,pair.en);
+    inputs.push({file,sha256:sha(text)});
+    for(const [key,value] of flattenCatalog(parseCatalog(text))){
+      if(!prefixes||prefixes.some(prefix=>key===prefix||key.startsWith(prefix+'/')))units.push({file,key,text:value});
+    }
+  }
+  if(!units.length)fail('No English catalog values selected');
+  return {...lintEnglishCatalogs(units,{root,binary}),inputs};
+}
 export function main(argv=process.argv.slice(2)) {
   const {command,opts}=args(argv);
-  const options={prepare:['root','scope','out','keys','brief','changedSince'],prethink:['root','scope','out','keys','brief','changedSince'],assess:['run','assessment'],challenge:['run','assessment'],adjudicate:['run','assessment'],propose:['run','changes'],approve:['run','ids','statement','by'],apply:['run'],verify:['run'],africomet:['run','python','model','timeout'],calibration:['labels','predictions'],references:['root']};
+  const options={prepare:['root','scope','out','keys','brief','changedSince'],prethink:['root','scope','out','keys','brief','changedSince'],assess:['run','assessment'],challenge:['run','assessment'],adjudicate:['run','assessment'],propose:['run','changes'],approve:['run','ids','statement','by'],apply:['run'],verify:['run'],africomet:['run','python','model','timeout'],vale:['root','scope','keys','binary'],calibration:['labels','predictions'],references:['root']};
   if(options[command]&&Object.keys(opts).some(k=>!options[command].includes(k)))fail('Unknown option for this command');
-  const commands={prepare:()=>prepare(opts),prethink:()=>prepare({...opts,mode:'prethink'}),assess:()=>assess(opts),challenge:()=>challenge(opts),adjudicate:()=>challenge({...opts,adjudicate:true}),propose:()=>propose(opts),approve:()=>approve(opts),apply:()=>apply(opts),verify:()=>verify(opts),africomet:()=>africomet(opts),calibration:()=>calibration(opts),references:()=>{
+  const commands={prepare:()=>prepare(opts),prethink:()=>prepare({...opts,mode:'prethink'}),assess:()=>assess(opts),challenge:()=>challenge(opts),adjudicate:()=>challenge({...opts,adjudicate:true}),propose:()=>propose(opts),approve:()=>approve(opts),apply:()=>apply(opts),verify:()=>verify(opts),africomet:()=>africomet(opts),vale:()=>vale(opts),calibration:()=>calibration(opts),references:()=>{
     const root=fs.realpathSync(opts.root??process.cwd()),state=referenceState(root);return {digest:state.digest,references:state.pack.references,approved:state.glossary.approved,draft:state.glossary.draft,local:state.local};
   }};
-  if(!commands[command])fail('Commands: prethink, prepare, assess, challenge, adjudicate, africomet, propose, approve, apply, verify, references, calibration');
+  if(!commands[command])fail('Commands: prethink, prepare, assess, challenge, adjudicate, africomet, vale, propose, approve, apply, verify, references, calibration');
   return commands[command]();
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
-  try{process.stdout.write(serialize(main()));}catch(error){process.stderr.write(error.message+'\n');process.exitCode=1;}
+  try{const result=main();process.stdout.write(serialize(result));if(result.tool==='vale'&&result.status==='unavailable')process.exitCode=1;}catch(error){process.stderr.write(error.message+'\n');process.exitCode=1;}
 }

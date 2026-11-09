@@ -35,6 +35,7 @@
     "email-invalid": "Invalid email link",
     "native": {
       "requestError": "We could not complete the request. Try again.",
+      "registrationRestricted": "Registration is currently limited to approved test email addresses.",
       "invalidCredentials": "We could not sign you in. Check your email and password, then try again.",
       "passwordRequired": "Enter your current password to continue.",
       "signInRequired": "Sign in again to continue setting up your account.",

@@ -88,8 +88,9 @@ grants, broad future-object defaults or unreviewed security-definer functions.
 Database TEMP is not needed; its effective PUBLIC grant remains a separate
 inventory/cutover decision. Do not certify its absence from schema CREATE checks.
 
-The current implementation task authorizes PostgreSQL18 disposable migration and
-native-Auth/case testing only. The fixture must install this profile on a fresh
+The original November7 implementation task authorized PostgreSQL18 disposable
+migration and native-Auth/case testing only; November8 development installation is
+recorded above. Future changes require their own target/scope acceptance. The fixture must install this profile on a fresh
 restricted role, record actual emitted SQL/effective rights, test denied writes,
 and report any justified profile correction. Keep the optional cancellation run
 separate. The [staged cutover plan](neon-cutover.md) records what remains. Before a Neon cutover, freeze reviewed source/history, reconcile actual

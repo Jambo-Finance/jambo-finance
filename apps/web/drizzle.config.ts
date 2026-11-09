@@ -6,10 +6,10 @@ export default defineConfig({
     './src/database/authentication.ts',
     './src/database/session-references.ts',
     './src/database/sign-in-policy.ts',
-    './src/database/staff.ts',
+    './src/database/staff-access.ts',
     './src/database/tax-filing-cases.ts',
-    './src/database/conversations.ts',
-    './src/database/audit.ts',
+    './src/database/tax-filing-case-messages.ts',
+    './src/database/audit-events.ts',
   ],
   out: './migrations',
 });

@@ -1,12 +1,22 @@
 # Jambo Finance web
 
-The `@jambo-finance/web` Next.js workspace implements the bilingual public homepage.
-English (`/en`) and Tanzanian Swahili (`/sw`) use server-rendered catalogs, with
-seamless next-intl navigation and a remembered language choice. The homepage is
-an alpha candidate; registration, protected accounts and tax operations are not
-implemented. The owner has not declared the homepage complete.
+`@jambo-finance/web` is the Next.js App Router application. It contains the bilingual
+public homepage and error pages, configured-instance authentication/account setup,
+three staff session-control API entries, and reusable case-conversation UI/services.
+The case conversation feature is not yet a routed client portal or Staff Workspace.
+Preparation assignment, general support tickets, document custody, signing and
+mail workers are separate work; source presence does not establish their completion.
 
-Run from the repository root:
+Start with the root [project instructions](../../AGENTS.md) and local
+[execution board](../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board).
+That board owns changing acceptance/deployment status. Private runtime settings are
+not included in the checkout. `NODE_ENV` selects framework mode; the configured
+`DATABASE_URL` selects data. Local/ngrok and deployed testing target the existing
+development Neon under the environment contract, with no automatic production cutover.
+
+## Commands
+
+Run from the repository root using the pinned Node/pnpm versions:
 
 ```sh
 pnpm --filter @jambo-finance/web dev
@@ -16,108 +26,99 @@ pnpm --filter @jambo-finance/web build
 pnpm --filter @jambo-finance/web start
 ```
 
-Build uses Turbopack. To test the production build on another device on the same
-network, start it with `--hostname 0.0.0.0 --port 3001`, then use this computer's
-current LAN address. Development overhead is not production performance evidence.
+`dev` starts Next development; `build` creates production output; `start` serves
+that build. `typecheck` generates Next route types then runs TypeScript. These
+commands change caches/build files and may start a listener. Coordinate shared
+runtime/build ownership before execution. A build is not a database migration.
+See [package.json](package.json) and the root lockfile for actual versions.
 
-## Ownership and rendering
+## Find the behavior
 
 ```text
 src/app/[locale]/
-  layout.tsx                 locale document, metadata and local fonts
-  (public)/page.tsx           homepage composition and translated wording
-  (public)/_components/
-    header.tsx, footer.tsx   homepage navigation and branding composition
-    get-started-button.*     repeated homepage action
-    hero/                    opening layout, savanna and bronze greeting
-    journey/                 four Sage steps and finite detail reveals
-    continuation/            information, support image and visible FAQ
+  layout.tsx                         locale document, metadata, fonts and providers
+  (public)/page.tsx                   homepage composition
+  (public)/_components/              route-private hero, journey and continuation
+  (authentication)/                  eight explicit account/sign-in pages and layout
+  error.tsx, not-found.tsx            localized native recovery boundaries
+src/app/api/
+  auth/[...all]/route.ts              admitted Better Auth operations
+  onboarding/[...action]/route.ts     account-setup facade; stable public API path
+  session-policy/                    status, activity and lock Route Handlers
 src/components/
-  branding/                  intact official logo and theme-following favicons
-  navigation/                shared native language selector
-  theme/                     standard next-themes provider and theme switch
-  controls/                  application Button wrapper
-  ui/                        unchanged upstream shadcn source
-src/features/authentication/ prepared layout/header/background/slideshow UI
-src/localization/            locale routing, catalog loading and navigation
-src/app/globals.css          tokens, Tailwind and ordered feature CSS imports
+  public/                            shared public header/footer/navigation
+  branding/, theme/, navigation/      logo, favicon, theme and locale controls
+  controls/, ui/                     application wrappers and upstream shadcn source
+  error-pages/                       shared recovery composition
+src/features/
+  authentication/                    route composition, transient flow and forms
+  staff-session/                     concealment, warning/activity/lock controls
+  tax-filing-cases/                   case conversations, support team and picker
+src/server/                          Auth/session, case services, DB and SES adapters
+src/database/                        Drizzle schema; migrations remain separate
+src/email/                           localized typed content and HTML/text rendering
+src/localization/                    next-intl routing, request and navigation
+message-catalogs/                    English and Tanzanian Swahili catalogs
+migrations/                         immutable SQL, snapshots and journal
+scripts/                            explicit operator commands; never app startup
 ```
 
-Outfit supplies UI, separate brand text and primary actions; Finger Paint400 is
-reserved for the bronze greeting. Both use `next/font/local`. The transparent
-header overlays the photograph; its intact white official symbol has a small
-drop-shadow, and individual navigation controls provide local contrast. The
-footer logo and browser favicons follow the selected site theme. One React component owns
-the three favicon links; Apple metadata stays static. The standard next-themes
-startup script applies saved theme state. No custom document bootstrap, compressed
-asset adapter or runtime Three.js is used.
+The route files are framework entrypoints. Follow their imports into the feature
+or server owner instead of treating every folder as a separate service. The
+`onboarding` API URL remains a compatibility contract even though source uses
+account-setup terminology. `src/server` contains ordinary application policy and
+maintained-library integration, not an additional deployed service.
 
-Ordinary page content is rendered on the server. Small client components own
-language/theme controls, illustrative choices, greeting and journey detail motion.
-The four journey sections follow natural vertical flow on every screen; the former
-horizontal track and sticky stage are retired. The household explanation stays
-visible before the Journey H3, whose four steps use H4 headings with left-aligned
-paragraphs directly below. Five FAQ articles keep every answer visible beneath
-their H2 section heading. Each question is an H3. The articles use a two-column
-grid, one column on phones, with the fifth article filling the last row. A small CSS
-hover transform applies only to fine-pointer users without reduced motion; the
-articles have no click handlers or button semantics.
+The [Auth UI guide](src/features/authentication/README.md) traces route, provider,
+store and client ownership. The [server Auth guide](src/server/authentication/README.md)
+explains transaction-bound factors/session access. The
+[case UI guide](src/features/tax-filing-cases/README.md) and
+[case services](src/server/tax-filing-cases/README.md) explain conversation permissions
+and exact retry. [Staff session controls](src/features/staff-session/README.md)
+conceal content; their [server boundary](src/server/staff-session/README.md) still
+requires current admission. None of these controls grants preparation/document authority.
 
-The journey controller uses viewport intersection, bounded scroll measurements
-and the Web Animations API. Only small secondary objects fade in when the stable
-illustration center crosses the viewport midpoint. People remain fixed. Motion
-replays after exit/re-entry, has no visible Replay control or continuous loop, and
-settles on cancellation/failure. Late-ready artwork already in view remains a
-complete still instead of being erased to prepare an animation.
+## Rendering and assets
 
-The journey stills use Next's documented `getImageProps` to create optimizer URLs
-for their prepared 480/640/880/1280px candidates. The owner-approved qualities are
-Register95, Verify90, Situation100 and Documents95. `picture`, `srcSet` and accurate
-`sizes` select the encoded AVIF; original responsive WebP is the recovery path.
-The fallback `Image` uses `unoptimized`; the first AVIF source still uses Next
-encoding. Small SVG image tiles retain their approved originals for native motion.
-Stable dimensions/aspect ratio reserve the full scene before loading.
+English `/en` and Tanzanian Swahili `/sw` use next-intl navigation and catalogs.
+Public homepage content is prepared on the server; controls and native finite motion
+use small client components. The approved journey is vertical on all screens;
+household content and all five FAQ answers remain visible. The registration action
+is a real locale-aware `/register` link. Its destination requires valid instance
+configuration; footer destinations retain their individual implementation limits.
 
-Hero, support and bronze images retain their reviewed prepared AVIF/WebP delivery:
-the tested re-encodings did not establish a smaller, detail-preserving replacement.
-Both hero-theme pictures have real initial-HTML sources, explicit dimensions,
-native lazy eligibility and high fetch priority. Standard next-themes startup
-selects `data-theme`; CSS hides the opposite picture. Measured Chrome requests
-only the selected source, which is not a universal engine/no-JavaScript guarantee.
-Browser caching/revalidation and first-visit loading are separate. Small transparent
-artwork tiles supply the optional detail animation; the complete still is the
-server-rendered/no-JavaScript/error fallback.
+Outfit supplies UI/brand text and primary actions; original Finger Paint400 is only
+for the bronze greeting. Keep the official logo artwork intact, standard next-themes
+startup, and React-owned theme favicons. See the
+[error-page guide](src/components/error-pages/README.md) for native fallback limits.
 
-The approved delivery copies are resized/lossy, not pixel-identical masters.
-Originals, settings, source hashes and visual comparisons remain in the local
-reference pack. Source and license notices ship under `public/licenses/`.
-Offline processing runs in a separate disposable tooling workspace. Next's normal
-optional Sharp dependency is retained with its scaffold installation script denied;
-Next owns the normal image optimizer and cache. No standalone Sharp processing
-runs in this repository. No Docker or new animation library was added for this pass.
+Journey pictures use documented `getImageProps`, responsive optimizer AVIF sources
+and prepared WebP recovery. Selected qualities are Register95, Verify90,
+Situation100 and Documents95. Hero/contact/bronze retain their reviewed prepared
+exceptions. Preserve dimensions, framing, source/license notices and usable stills;
+measured Chrome selected-theme delivery is not a universal engine/no-JavaScript promise.
+Offline Sharp work never runs here; Next's normal optional Sharp remains with its
+installation script denied. [Public licenses](public/licenses) ship with assets.
 
-The shared Button wrapper owns application styling and native/link contracts while
-[upstream shadcn source and its license](public/licenses/shadcn-ui-license.txt)
-remain unchanged. CSS/data/storage compatibility strings intentionally remain stable.
+## Checks and operational boundaries
 
-## Verification and remaining scope
+- [Auth checks](tests/authentication/README.md): pure/client/request checks and
+  isolated native PostgreSQL suites; production-profile checks are configuration based.
+- [Case/database checks](tests/database/README.md): schema, migration chain, grants,
+  transactions, provisioning and races in owned fixtures.
+- [Browser reviews](tests/browser/README.md): synthetic preview and current connected
+  disposable/explicit Neon modes, with distinct side effects and cleanup ownership.
+- [Error integration](tests/error-pages/README.md): actual built-server HTTP behavior
+  and separately recorded browser/native recovery limits.
 
-The precise current source/canvas identities, responsive/motion/fallback results,
-performance and limits belong in the local development handoff Section0.4 and its linked receipts;
-this README does not duplicate mutable score histories. The97+ measured-profile
-and99+ broader Lighthouse targets are not established by a build or planned check.
-Local Lighthouse is not field Core Web Vitals or public PageSpeed evidence.
+The CI workflow also checks lint/types and final web/Nginx container delivery;
+that smoke does not execute all behavioral suites. Operator scripts have individual
+preview/apply/target/recovery runbooks. Never run them as application bootstrap or
+assume a test filename means it contacts no existing database.
 
-Registration actions remain `aria-disabled` with pending-destination metadata;
-“How it works” reaches `#welcome-begin`. Footer About/Privacy/Terms remain pending.
-Catalog review status distinguishes reviewed public copy from expanded study copy;
-the new Swahili headings “Hatua za kuanza” and “Maswali yako” await native review.
-The [hero provenance](public/licenses/jambo-finance-hero-asset-provenance.txt)
-preserves historical source-photo rights limits separately from local staging.
-GitHub, initial CI and VPS delivery await owner-deemed homepage completion.
-
-The root `docs/` reference pack is local and excluded from application builds.
-It contains surviving masters, design studies, the learning tutorial and verification
-receipts. The exact former restoration ZIP is missing; the recovery record in the
-handoff documents that limitation. A fresh clone needs the local pack supplied separately;
-application imports and build commands must remain independent of it.
+The root local `docs/` pack is excluded from Git and Docker; runtime/build/CI must
+not depend on it. It preserves masters, licenses, dated reports and design sources.
+The exact former restoration ZIP is unavailable. Current source changes do not
+refresh old PDF/ZIP snapshots or certify language, accessibility, real devices,
+field performance, live mail or tax readiness. The board and dated receipts record
+actual checks, failure limits and the still-unmet performance targets.

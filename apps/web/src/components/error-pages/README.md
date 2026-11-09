@@ -78,7 +78,8 @@ The explicit Home action always remains available.
 ## Verification
 
 After a coordinated standard build, run the maintained checks described in
-`tests/error-pages/README.md`. The separate existing Auth production check verifies
-that closed pages/APIs and homepage registration actions remain closed. Real crash,
+`tests/error-pages/README.md`. The separate Auth production-profile check verifies configured-enabled and
+unconfigured/denied pages/APIs plus real registration links; runtime mode alone
+does not close Auth. Real crash,
 streaming, delayed-chunk, focus and retry checks use disposable copies with private
 fixture routes; those routes are never part of the production application.

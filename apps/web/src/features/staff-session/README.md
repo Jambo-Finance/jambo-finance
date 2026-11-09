@@ -37,7 +37,7 @@ The controller and callbacks are client-side objects, not Server Component props
   it cannot authorize a server request. A local expired timer reads shared state
   rather than locking another active tab. A lost manual-lock response retains the
   exact sign-in-group intent and stays concealed until reconciled or retried.
-- `http.ts` uses only same-origin GET status and POST activity/lock. Writes project
+- `http-client.ts` uses only same-origin GET status and POST activity/lock. Writes project
   exact server-issued group/revision fields, never browser identity, role, factor
   flags or timestamps. It validates staff-only safe DTOs and sanitizes failures.
 - `session-panel.tsx` uses the current Button and theme. The warning offers Keep
@@ -48,13 +48,17 @@ The controller and callbacks are client-side objects, not Server Component props
 - A BroadcastChannel carries only an empty `changed` hint. Peers perform their own
   server read; the hint cannot select a session, renew activity or grant access.
   The change is published synchronously before Auth-driven panel cleanup.
-- `copy.ts` supplies the isolated paired catalogs. No global provider or existing
+- `labels.ts` supplies the isolated paired catalogs. No global provider or existing
   Auth catalog is changed. Swahili remains a draft pending native review.
 
 The default paths are `/api/session-policy/status`, `/activity` and `/lock` under
-that same prefix. Their unrouted server facade is separately owned. Public routes
-remain closed until full acceptance. This feature deliberately rejects the client
-policy; it does not impose the staff deadline on clients.
+that same prefix. The application now has three explicit Route Handlers using
+the existing server facade and current support-staff eligibility. Their shared
+transport check supports the configured localhost/ngrok/deployed origin; this
+source wiring is not deployed-runtime acceptance. The dashboard owns composing
+these controls into its shared shell. This feature deliberately rejects the
+client policy; it does not impose the staff deadline on clients or grant general
+staff/admin access.
 
 ## Focused verification
 

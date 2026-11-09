@@ -3,7 +3,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import type { StaffSessionController } from './controller';
-import type { StaffSessionLabels } from './copy';
+import type { StaffSessionLabels } from './labels';
 import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */

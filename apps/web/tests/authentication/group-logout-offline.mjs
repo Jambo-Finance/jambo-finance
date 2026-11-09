@@ -34,15 +34,15 @@ for (const name of ['node:net', 'node:tls', 'node:http', 'node:https', 'node:dgr
 }
 require('node:net').Socket.prototype.connect = blockNetwork;
 
-const authDirectory = path.join(app, 'src/server-adapters/authentication');
-const sourceFiles = ['logout.ts', 'transactions.ts', 'session-references.ts'];
+const authDirectory = path.join(app, 'src/server/authentication');
+const sourceFiles = ['logout.ts', 'transaction-scope.ts', 'session-references.ts'];
 const sourceHashes = async () => Object.fromEntries(await Promise.all(sourceFiles.map(async (file) => [file, createHash('sha256').update(await fs.readFile(path.join(authDirectory, file))).digest('hex')])));
 const beforeHashes = await sourceHashes();
 const globalKey = '__offlineGroupLogoutNative';
 async function loadSource(actualMiddleware = false) {
   const output = await build({
     stdin: {
-      contents: "export { confirmLogout } from './logout'; export { createAuthenticationTransactions } from './transactions'; export { session } from '../../database/authentication';",
+      contents: "export { confirmLogout } from './logout'; export { createAuthenticationTransactionScope } from './transaction-scope'; export { session } from '../../database/authentication';",
       sourcefile: 'group-logout-offline-entry.ts', loader: 'ts', resolveDir: authDirectory,
     },
     bundle: true, write: false, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
@@ -181,21 +181,21 @@ function fixture(source = loadedSource) {
     }
   }
   const database = drizzle({ client: new RecordingPool() });
-  const { authenticationDatabase, runAuthenticationTransaction } = source.createAuthenticationTransactions(database);
+  const { databaseWithTransactionScope, runAuthenticationTransaction } = source.createAuthenticationTransactionScope(database);
   const nativeHelpers = {
     async findSession(token) {
-      const [record] = await authenticationDatabase.select().from(source.session).where(eq(source.session.token, token));
+      const [record] = await databaseWithTransactionScope.select().from(source.session).where(eq(source.session.token, token));
       return record ? { session: record, user: { id: record.userId } } : null;
     },
     async deleteSession(token) {
       state.deleteCalls.push([token]);
-      await authenticationDatabase.delete(source.session).where(eq(source.session.token, token));
+      await databaseWithTransactionScope.delete(source.session).where(eq(source.session.token, token));
     },
     async deleteSessions(tokens) {
       assert(Array.isArray(tokens), 'Group helper must receive an exact token list');
       state.deleteCalls.push([...tokens]);
       if (state.skipAdditionalDeletion) return;
-      await authenticationDatabase.delete(source.session).where(inArray(source.session.token, tokens));
+      await databaseWithTransactionScope.delete(source.session).where(inArray(source.session.token, tokens));
     },
     findAccounts: async () => [],
   };

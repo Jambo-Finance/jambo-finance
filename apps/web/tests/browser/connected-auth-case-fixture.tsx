@@ -2,20 +2,21 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ClientConversationFixture } from './client-conversation-fixture';
-import { NativeOnboardingExperience } from '@/features/authentication/onboarding-native-experience';
-import type { NativeOnboardingMessages } from '@/features/authentication/onboarding-native-messages';
-import type { OnboardingStatus } from '@/features/authentication/onboarding-native-contract';
-import { createWorkspaceController } from '@/features/tax-filing-cases/controller';
-import { workspaceLabels } from '@/features/tax-filing-cases/copy';
-import { createWorkspaceHttpPort } from '@/features/tax-filing-cases/http';
-import { TaxFilingWorkspace } from '@/features/tax-filing-cases/workspace';
+import { useFixtureVerificationReturn } from './fixture-verification-return';
+import { AuthenticationFlow } from '@/features/authentication/authentication-flow';
+import type { AuthenticationMessages } from '@/features/authentication/messages';
+import type { AccountSetupStatus } from '@/features/authentication/contracts';
+import { createConversationController } from '@/features/tax-filing-cases/conversation-controller';
+import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
+import { createConversationHttpClient } from '@/features/tax-filing-cases/conversation-client';
+import { CaseConversationWorkspace } from '@/features/tax-filing-cases/conversation-workspace';
 import { routing } from '@/localization/routing';
 import { createStaffSessionController } from '@/features/staff-session/controller';
-import { createStaffSessionHttpPort } from '@/features/staff-session/http';
+import { createStaffSessionHttpPort } from '@/features/staff-session/http-client';
 import { StaffSessionPanel } from '@/features/staff-session/session-panel';
-import { staffSessionLabels } from '@/features/staff-session/copy';
+import { staffSessionLabels } from '@/features/staff-session/labels';
 import '@/features/authentication/layout.css';
-import '@/features/authentication/onboarding.css';
+import '@/features/authentication/screens.css';
 
 const copy = {
   en: { title: 'Signup and tax filing case test', account: 'Test account', verify: 'Verify this test email',
@@ -39,11 +40,11 @@ type FixtureState = { registered: number; total: number; prepared: boolean; taxF
 const empty: FixtureState = { registered: 0, total: 4, prepared: false, taxFilingCaseId: null, canPrepare: false, showWorkspace: false };
 
 export default function ConnectedAuthCaseFixture({ origin, messages, plan, disposable = false, capturedLinkNavigation = false, capturedVerificationTickets }: {
-  origin: string; messages: Record<'en' | 'sw', NativeOnboardingMessages>;
+  origin: string; messages: Record<'en' | 'sw', AuthenticationMessages>;
   plan: { key: string; name: string; email: string }[];
   disposable?: boolean; capturedLinkNavigation?: boolean; capturedVerificationTickets?: Record<string, string>;
 }) {
-  const controller = useMemo(() => createWorkspaceController(createWorkspaceHttpPort('/api/workspace')), []);
+  const controller = useMemo(() => createConversationController(createConversationHttpClient('/api/workspace')), []);
   const staffSession = useMemo(() => createStaffSessionController(createStaffSessionHttpPort('/api/session-policy'), {
     onConceal: () => controller.conceal(),
   }), [controller]);
@@ -59,13 +60,15 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
   const lastKnownAccount = useRef<string | null>(null);
   const requireNewSession = useRef<string | null>(null);
   const generation = useRef(0);
+  const consumeVerificationReturn = useFixtureVerificationReturn();
   const labels = copy[locale];
   const selectedPerson = plan.find((person) => person.key === selected)!;
   const clearWorkspace = useCallback(() => {
     generation.current++; controller.invalidate(); staffSession.conceal(); setBusy(false); setNotice('');
     setState((current) => ({ ...current, showWorkspace: false, canPrepare: false }));
   }, [controller, staffSession]);
-  const sessionChanged = useCallback((status: OnboardingStatus | null) => {
+  const sessionChanged = useCallback((status: AccountSetupStatus | null) => {
+    consumeVerificationReturn(status);
     const key = status?.state === 'authenticated' ? `${status.account.id}:${status.session.id}` : null;
     if (key && lastKnownSession.current && lastKnownSession.current !== key) {
       // A native parent/child rotation can retain its logical sign-in group.
@@ -80,7 +83,7 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
     }
     if (!status || status.state === 'signed-out' || !status.setupComplete || session.current !== key) clearWorkspace();
     session.current = key;
-  }, [clearWorkspace, staffSession]);
+  }, [clearWorkspace, consumeVerificationReturn, staffSession]);
   useEffect(() => () => { controller.conceal(); staffSession.conceal(); }, [controller, staffSession]);
   useEffect(() => {
     if (state.client || !state.showWorkspace || !state.taxFilingCaseId || !['ready', 'warning'].includes(staffState.phase)) return;
@@ -147,7 +150,7 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
     </aside>
     <div className='authentication-layout' style={{ minHeight: 'auto', padding: '0 16px' }}>
       <section className='authentication-panel' style={{ width: 'min(42rem, 100%)', margin: '24px auto' }}>
-        <NativeOnboardingExperience origin={origin} locale={locale} messages={messages[locale]}
+        <AuthenticationFlow origin={origin} locale={locale} messages={messages[locale]}
           reauthenticationKey={reauthenticationKey}
           onSessionChange={sessionChanged} onSignOut={clearWorkspace} onComplete={() => { void action('adopt'); }} />
       </section>
@@ -158,8 +161,8 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
         clearWorkspace(); setReauthenticationKey(value => (value ?? 0) + 1);
       }} />}
     {state.showWorkspace && state.client && state.taxFilingCaseId
-      && <ClientConversationFixture taxFilingCaseId={state.taxFilingCaseId} labels={workspaceLabels[locale]} locale={locale} />}
+      && <ClientConversationFixture taxFilingCaseId={state.taxFilingCaseId} labels={conversationLabels[locale]} locale={locale} />}
     {state.showWorkspace && !state.client && ['ready', 'warning'].includes(staffState.phase)
-      && <TaxFilingWorkspace controller={controller} labels={workspaceLabels[locale]} locale={locale} />}
+      && <CaseConversationWorkspace controller={controller} labels={conversationLabels[locale]} locale={locale} />}
   </>;
 }

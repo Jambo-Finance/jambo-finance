@@ -37,7 +37,7 @@ export async function createDisposableBrowserFlow(handle, { origin, onProgress }
       JOIN public.session s ON s.user_id=u.id WHERE u.id=$1 AND s.id=$2 AND s.token=$3
       AND s.expires_at>clock_timestamp()`, [session.user.id, session.session.id, session.session.token])).rows;
     assert.ok(stored.length === 1 && stored[0].email === person.email && stored[0].email_verified);
-    const status = await runtime.readOnboardingStatus(new Headers(headers));
+    const status = await runtime.readAccountSetupStatus(new Headers(headers));
     assert.ok(status.state === 'authenticated' && status.account.id === session.user.id && status.setupComplete
       && ['totp', 'passkey'].includes(status.session.factorMethod));
     assert.ok(!registered.has(person.key) || registered.get(person.key).userId === session.user.id);

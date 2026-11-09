@@ -62,12 +62,12 @@ test('0007 refuses existing duplicate passkeys atomically and succeeds after exp
     });
   }
   const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
-  assert.deepEqual(journal.entries.map((entry) => entry.tag), [
+  assert.deepEqual(journal.entries.slice(0, 8).map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
     '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
   ]);
-  const guardedSources = journal.entries.slice(0, 7).flatMap((entry) => [
+  const guardedSources = journal.entries.slice(0, 8).flatMap((entry) => [
     `${entry.tag}.sql`, `meta/${String(entry.idx).padStart(4, '0')}_snapshot.json`,
   ]);
   async function hashes() {
@@ -77,10 +77,15 @@ test('0007 refuses existing duplicate passkeys atomically and succeeds after exp
   }
   sourceHashes = await hashes();
   const prefixFolder = path.join(fixture.directory, 'through-0006');
-  await mkdir(path.join(prefixFolder, 'meta'), { recursive: true });
-  await writeFile(path.join(prefixFolder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 7) }));
-  for (const entry of journal.entries.slice(0, 7)) {
-    await writeFile(path.join(prefixFolder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+  const upgradeFolder = path.join(fixture.directory, 'through-0007');
+  // Keep this regression scoped to the actual 0007 upgrade. Later migrations
+  // belong to the separate current-chain suite and must not change this fixture.
+  for (const [folder, entries] of [[prefixFolder, journal.entries.slice(0, 7)], [upgradeFolder, journal.entries.slice(0, 8)]]) {
+    await mkdir(path.join(folder, 'meta'), { recursive: true });
+    await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+    for (const entry of entries) {
+      await writeFile(path.join(folder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+    }
   }
   async function history() {
     return (await pool.query('SELECT id,hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
@@ -123,7 +128,7 @@ test('0007 refuses existing duplicate passkeys atomically and succeeds after exp
     assert.deepEqual(await indexState(), { ordinary_index: true, unique_constraint: false, unique_index: false });
   });
   await check('duplicate failure restores the old index and preserves rows, owners, keys and journal', async () => {
-    await assert.rejects(migrate(database, { migrationsFolder }), duplicateCredential);
+    await assert.rejects(migrate(database, { migrationsFolder: upgradeFolder }), duplicateCredential);
     assert.deepEqual(await rows(), beforeRows);
     assert.deepEqual(await catalog(), beforeCatalog, 'Transactional DROP INDEX must roll back, including its original OID');
     assert.deepEqual(await history(), beforeHistory);
@@ -135,11 +140,11 @@ test('0007 refuses existing duplicate passkeys atomically and succeeds after exp
     assert.equal(removed.rowCount, 1);
     repairedRows = beforeRows.filter((entry) => JSON.parse(entry.row).id === 'passkey-migration-A');
     assert.deepEqual(await rows(), repairedRows);
-    await migrate(database, { migrationsFolder });
+    await migrate(database, { migrationsFolder: upgradeFolder });
     assert.deepEqual(await rows(), repairedRows);
     assert.deepEqual(await indexState(), { ordinary_index: false, unique_constraint: true, unique_index: true });
     const actual = (await history()).map(({ hash, createdAt }) => ({ hash, createdAt }));
-    assert.deepEqual(actual, readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+    assert.deepEqual(actual, readMigrationFiles({ migrationsFolder: upgradeFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     assert.equal(actual.length, 8);
   });
   await check('the installed constraint rejects duplicate IDs within and across accounts', async () => {
@@ -154,7 +159,7 @@ test('0007 refuses existing duplicate passkeys atomically and succeeds after exp
   await check('official migration rerun is a no-op and historical source bytes remain unchanged', async () => {
     const savedHistory = await history();
     const savedCatalog = await catalog();
-    await migrate(database, { migrationsFolder });
+    await migrate(database, { migrationsFolder: upgradeFolder });
     assert.deepEqual(await history(), savedHistory);
     assert.deepEqual(await catalog(), savedCatalog);
     assert.deepEqual(await rows(), repairedRows);

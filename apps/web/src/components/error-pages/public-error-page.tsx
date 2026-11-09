@@ -1,6 +1,6 @@
 import type { Ref } from "react";
-import { PublicHeader } from "@/app/[locale]/(public)/_components/header";
-import { LandingFooter } from "@/app/[locale]/(public)/_components/footer";
+import { PublicHeader } from "@/components/public/header";
+import { PublicFooter } from "@/components/public/footer";
 import { Button } from "@/components/controls/button";
 import type { Locale } from "@/localization/routing";
 import { BackButton } from "./back-button";
@@ -43,7 +43,7 @@ export function PublicErrorPage({ locale, kind, retry, headingRef }: PublicError
           </div>
         </div>
       </main>
-      <LandingFooter labels={labels.footer} currentLocale={locale} homeLabel={labels.header.home} navigation={labels.navigation} homeHref={homeHref} />
+      <PublicFooter labels={labels.footer} currentLocale={locale} homeLabel={labels.header.home} navigation={labels.navigation} homeHref={homeHref} />
     </div>
   );
 }

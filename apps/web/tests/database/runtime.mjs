@@ -21,24 +21,24 @@ const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 // These are trusted repository sources, not user uploads. The two infrastructure
 // imports below are replaced only in this test loader; no source file is changed.
 const sourceNames = [
-  'database/authentication', 'database/sign-in-policy', 'database/staff', 'database/tax-filing-cases',
-  'database/conversations', 'database/audit',
-  'server-adapters/authentication/options',
-  'server-adapters/authentication/session-policy',
-  'server-adapters/authentication/session-references',
-  'server-adapters/authentication/transactions',
+  'database/authentication', 'database/sign-in-policy', 'database/staff-access', 'database/tax-filing-cases',
+  'database/tax-filing-case-messages', 'database/audit-events',
+  'server/authentication/options',
+  'server/authentication/session-policy',
+  'server/authentication/session-references',
+  'server/authentication/transaction-scope',
   'database/session-references',
-  'server-adapters/authentication/current-session',
-  'server-adapters/authentication/resource-session',
-  'server-adapters/authentication/logout',
-  'server-adapters/staff-session/profile', 'server-adapters/staff-session/access',
-  'server-adapters/tax-filing-cases/context', 'server-adapters/tax-filing-cases/support',
-  'server-adapters/tax-filing-cases/casepolicy',
-  'server-adapters/tax-filing-cases/creation',
-  'server-adapters/tax-filing-cases/conversations',
-  'server-adapters/tax-filing-cases/inbox',
-  'server-adapters/tax-filing-cases/team',
-  'server-adapters/tax-filing-cases/workspace',
+  'server/authentication/current-session',
+  'server/authentication/session-access',
+  'server/authentication/logout',
+  'server/staff-session/policy-selection', 'server/staff-session/support-eligibility',
+  'server/tax-filing-cases/transactions', 'server/tax-filing-cases/support-assignments',
+  'server/tax-filing-cases/session-access',
+  'server/tax-filing-cases/creation',
+  'server/tax-filing-cases/conversations',
+  'server/tax-filing-cases/case-lists',
+  'server/tax-filing-cases/support-team',
+  'server/tax-filing-cases/conversation-operations',
 ];
 
 export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
@@ -142,8 +142,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       }).outputText);
     }
     const loaded = new Map();
-    const databasePath = path.join(appDirectory, 'src/server-adapters/database.ts');
-    const serverPath = path.join(appDirectory, 'src/server-adapters/authentication/server.ts');
+    const databasePath = path.join(appDirectory, 'src/server/database.ts');
+    const serverPath = path.join(appDirectory, 'src/server/authentication/server.ts');
     let auth;
     function load(filename) {
       if (filename === databasePath) return { getDatabase: () => database };
@@ -163,36 +163,36 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     }
     const loadNamed = (name) => load(path.join(appDirectory, 'src', `${name}.ts`));
     const schema = loadNamed('database/authentication');
-    const { authenticationOptions } = loadNamed('server-adapters/authentication/options');
-    const { confirmLogout } = loadNamed('server-adapters/authentication/logout');
-    const { createAuthenticationTransactions } = loadNamed('server-adapters/authentication/transactions');
-    const { createSessionReferences } = loadNamed('server-adapters/authentication/session-references');
-    const { authenticationDatabase, runAuthenticationTransaction } = createAuthenticationTransactions(database);
+    const { authenticationOptions } = loadNamed('server/authentication/options');
+    const { confirmLogout } = loadNamed('server/authentication/logout');
+    const { createAuthenticationTransactionScope } = loadNamed('server/authentication/transaction-scope');
+    const { createSessionReferences } = loadNamed('server/authentication/session-references');
+    const { databaseWithTransactionScope, runAuthenticationTransaction } = createAuthenticationTransactionScope(database);
     const references = createSessionReferences(runAuthenticationTransaction);
     auth = betterAuth({
       ...authenticationOptions,
       baseURL: origin,
       secret: 'synthetic-tax-filing-case-fixture-secret-for-isolated-tests-64-characters-12345',
-      database: references.wrapAdapter(drizzleAdapter(authenticationDatabase, { provider: 'pg', schema, transaction: true })),
+      database: references.wrapAdapter(drizzleAdapter(databaseWithTransactionScope, { provider: 'pg', schema, transaction: true })),
       rateLimit: { ...authenticationOptions.rateLimit, enabled: false },
       logger: { disabled: true },
-      plugins: [references.sessionReferenceTracking(), ...authenticationOptions.plugins, confirmLogout(authenticationDatabase, runAuthenticationTransaction)],
+      plugins: [references.sessionReferenceTracking(), ...authenticationOptions.plugins, confirmLogout(databaseWithTransactionScope, runAuthenticationTransaction)],
       emailVerification: {
         ...authenticationOptions.emailVerification,
         sendVerificationEmail: async () => { throw new Error('Fixture email is forbidden'); },
       },
     });
     const context = await auth.$context;
-    const currentSession = loadNamed('server-adapters/authentication/current-session');
-    const resourceSession = loadNamed('server-adapters/authentication/resource-session');
-    const { assertCurrentSupportStaff } = loadNamed('server-adapters/staff-session/access');
-    const support = loadNamed('server-adapters/tax-filing-cases/support');
-    const creation = loadNamed('server-adapters/tax-filing-cases/creation');
-    const conversations = loadNamed('server-adapters/tax-filing-cases/conversations');
-    const inbox = loadNamed('server-adapters/tax-filing-cases/inbox');
-    const { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } = loadNamed('server-adapters/tax-filing-cases/team');
-    const { createTaxFilingCaseWorkspacePort } = loadNamed('server-adapters/tax-filing-cases/workspace');
-    const { recheckSetupForTaxFilingCase } = loadNamed('server-adapters/tax-filing-cases/casepolicy');
+    const currentSession = loadNamed('server/authentication/current-session');
+    const resourceSession = loadNamed('server/authentication/session-access');
+    const { assertCurrentSupportStaff } = loadNamed('server/staff-session/support-eligibility');
+    const support = loadNamed('server/tax-filing-cases/support-assignments');
+    const creation = loadNamed('server/tax-filing-cases/creation');
+    const conversations = loadNamed('server/tax-filing-cases/conversations');
+    const inbox = loadNamed('server/tax-filing-cases/case-lists');
+    const { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } = loadNamed('server/tax-filing-cases/support-team');
+    const { createCaseConversationOperations } = loadNamed('server/tax-filing-cases/conversation-operations');
+    const { recheckTaxFilingCaseSessionAccess } = loadNamed('server/tax-filing-cases/session-access');
     let passwordHash;
     const people = new WeakMap();
 
@@ -276,8 +276,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, ...resourceSession, database,
       assertCurrentSupportStaff,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
-      createTaxFilingCaseWorkspacePort,
-      recheckSetupForTaxFilingCase,
+      createCaseConversationOperations,
+      recheckTaxFilingCaseSessionAccess,
       seed, signIn, native, observe, close };
   } catch (error) {
     close();

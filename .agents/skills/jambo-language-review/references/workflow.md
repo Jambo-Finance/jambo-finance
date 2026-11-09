@@ -5,6 +5,18 @@ installation path. Pass the actual repository root and one bounded catalog scope
 The canonical source lives under `docs/skills/jambo-language-review`; the installed
 project-local copy must remain self-contained. Do not import it into application code.
 
+The `.agents/skills/jambo-language-review` installation is a directory copy, not a
+live link. During an authorized skill maintenance/install, refresh it from the
+canonical directory, preserving unrelated installed files and excluding bytecode:
+
+```sh
+rsync -a --exclude '__pycache__/' --exclude '*.pyc' docs/skills/jambo-language-review/ .agents/skills/jambo-language-review/
+```
+
+Use the installer permission path when `.agents` is protected; ordinary review
+does not write there. Compare source/resource hashes afterward and exercise the
+installed command before claiming future chats receive an update.
+
 ## Normal invocation
 
 Natural requests such as “draft this form,” “make these errors sound human,” or
@@ -177,6 +189,44 @@ These guarded corrections preserve an existing message's branch contract. If a
 language needs different CLDR plural categories, treat that as a separately scoped
 resource-contract change with actual runtime tests, rather than forcing source
 branch parity or bypassing the guard.
+
+## English style suggestions with Vale
+
+Use the already installed standalone Vale CLI, not a new application package.
+From the repository root, select the changed English catalog directory or `en.json`:
+
+```sh
+node docs/skills/jambo-language-review/scripts/review.mjs vale --root . --scope apps/web/message-catalogs/authentication/registration --binary /opt/homebrew/bin/vale
+```
+
+Omit `--binary` when Vale is on PATH. `--keys /Metadata,/heading` optionally selects
+JSON-pointer prefixes. The command prints JSON to stdout and writes no files. It
+does not update earlier review packets, approvals, glossary or application copy.
+If a saved result is wanted, keep it with the current review under
+`docs/output/language-review/`; do not overwrite an earlier receipt.
+
+Only English values are read. A selected `sw.json` is rejected. Existing ICU parsing
+extracts literal text from each plural/select branch and rich-text body; keys,
+arguments and tag names are excluded. Each finding includes repository-relative
+`file`, escaped JSON-pointer `key`, `branch`, `literal`, `rule`, `match` and
+`literalSpan`. The span is within the extracted literal with newlines replaced by
+spaces, not a JSON source column. Segments are separated, so a phrase split across
+a tag or argument can be missed. Invalid ICU or an unavailable parser is reported
+in `skipped`, never silently treated as checked. `status: partial` preserves that gap.
+
+`executed: true` and the recorded CLI version establish execution; `complete`
+describes the selected extraction/check only, not language approval. Missing/failing
+Vale returns `unavailable` and exit1. Warnings do not fail the command. These
+project-authored rules suggest contextual review of eight stock phrases; no
+downloaded styles, spelling dictionary, English readability score, AI detector or
+automatic rewrite runs. The helper disables global Vale configuration and uses only
+the skill's local config/rule. [CLI/JSON output](https://docs.vale.sh/topics/cli),
+[existence rules](https://docs.vale.sh/checks/existence) and
+[MIT license](https://github.com/vale-cli/vale/blob/master/LICENSE) describe the tool.
+
+Source-only UI/metadata, image pixels, factual support, permissions and native
+Tanzanian Swahili remain separate review work. Every product claim must match
+the verified source/requirements; a style suggestion never supplies a missing fact.
 
 ## Reference checks and calibration
 

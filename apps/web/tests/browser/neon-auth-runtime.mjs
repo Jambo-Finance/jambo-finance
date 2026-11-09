@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
+import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from '../authentication/synthetic-signup-policy.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const kitRequire = createRequire(await realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
@@ -71,7 +72,8 @@ async function createRuntime(options, mode) {
   const stateKey = `__jamboNeonSyntheticAuth${randomBytes(16).toString('hex')}`;
   activeRuntime = stateKey; // Reserve before the first await, including compilation.
   const state = { database, messages: [], pending: new Set(), failures: 0,
-    plannedEmails: new Set(plannedEmails), closed: false, closing: false };
+    plannedEmails: new Set(plannedEmails), getPlannedSignupEmails: createSyntheticSignupPlan(plannedEmails),
+    closed: false, closing: false };
   globalThis[stateKey] = state;
   const savedEnvironment = Object.fromEntries(environmentKeys.map(key => [key, process.env[key]]));
   const savedConsole = Object.fromEntries(consoleKeys.map(key => [key, console[key]]));
@@ -137,7 +139,7 @@ async function createRuntime(options, mode) {
   }
 
   try {
-    const sourceFiles = (await Promise.all(['src/database', 'src/server-adapters'].map(async folder =>
+    const sourceFiles = (await Promise.all(['src/database', 'src/server'].map(async folder =>
       (await readdir(path.join(app, folder), { recursive: true })).filter(name => name.endsWith('.ts'))
         .map(name => path.join(folder, name))))).flat().sort();
     sourceHashes = Object.freeze(Object.fromEntries(await Promise.all(sourceFiles.map(async name =>
@@ -149,28 +151,29 @@ async function createRuntime(options, mode) {
     process.env.BETTER_AUTH_SECRET = randomBytes(48).toString('base64url');
     process.env.NODE_ENV = mode === 'application' ? 'development' : 'test';
     const output = path.join(directory, 'runtime.mjs');
-    const databasePath = path.join(app, 'src/server-adapters/database.ts');
+    const databasePath = path.join(app, 'src/server/database.ts');
     await build({ stdin: { contents: `
       export { getAuthentication } from './authentication/server';
       export { getDatabase } from './database';
       export { resolveCurrentSession, recheckCurrentSession } from './authentication/current-session';
-      export { readSessionPolicyStatus, recheckSessionAccess, recordSessionActivity, lockCurrentSignIn } from './authentication/resource-session';
+      export { readSessionPolicyStatus, recheckSessionAccess, recordSessionActivity, lockCurrentSignIn } from './authentication/session-access';
       export { acknowledgeRecoveryCodes } from './authentication/recovery-code-acknowledgement';
-      export { readOnboardingStatus } from './authentication/onboarding';
-      export { handleOnboardingRequest } from './authentication/onboarding-http';
+      export { readAccountSetupStatus } from './authentication/account-setup';
+      export { handleAccountSetupRequest } from './authentication/account-setup-handler';
       export { createTaxFilingCase } from './tax-filing-cases/creation';
-      export { listTaxFilingCases } from './tax-filing-cases/inbox';
-      export { assignSupport, revokeSupport } from './tax-filing-cases/support';
-      export { readTaxFilingCaseWorkspace, replyAsStaff, replyAsClient } from './tax-filing-cases/conversations';
-      export { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } from './tax-filing-cases/team';
-      export { createTaxFilingCaseWorkspacePort } from './tax-filing-cases/workspace';
-      export { createTaxFilingWorkspaceRequestHandler } from './tax-filing-cases/workspace-http';
-      export { recheckSetupForTaxFilingCase } from './tax-filing-cases/casepolicy';
-      export { createStaffSessionRequestHandler } from './staff-session/http';
-      export { assertCurrentSupportStaff } from './staff-session/access';
-    `, resolveDir: path.join(app, 'src/server-adapters'), loader: 'ts', sourcefile: 'neon-synthetic-runtime.ts' },
+      export { listTaxFilingCases } from './tax-filing-cases/case-lists';
+      export { assignSupport, revokeSupport } from './tax-filing-cases/support-assignments';
+      export { readTaxFilingCaseConversation, replyAsStaff, replyAsClient } from './tax-filing-cases/conversations';
+      export { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } from './tax-filing-cases/support-team';
+      export { createCaseConversationOperations } from './tax-filing-cases/conversation-operations';
+      export { createCaseConversationRequestHandler } from './tax-filing-cases/conversation-handler';
+      export { recheckTaxFilingCaseSessionAccess } from './tax-filing-cases/session-access';
+      export { createStaffSessionRequestHandler } from './staff-session/http-handler';
+      export { assertCurrentSupportStaff } from './staff-session/support-eligibility';
+    `, resolveDir: path.join(app, 'src/server'), loader: 'ts', sourcefile: 'neon-synthetic-runtime.ts' },
     outfile: output, bundle: true, format: 'esm', platform: 'node', target: 'node24', jsx: 'automatic', logLevel: 'silent',
     plugins: [{ name: 'neon-synthetic-runtime-boundaries', setup(builder) {
+      installSyntheticSignupPolicy(builder, { appDirectory: app, stateKey });
       builder.onResolve({ filter: /^(?:\.|\/)/ }, args => {
         if (mode === 'application') return;
         const candidate = path.resolve(args.resolveDir, args.path);
@@ -179,7 +182,7 @@ async function createRuntime(options, mode) {
       });
       builder.onResolve({ filter: /^server-only$/ }, () => ({ path: 'server-only', namespace: 'neon-synthetic' }));
       builder.onResolve({ filter: /^next\/server$/ }, () => ({ path: 'after', namespace: 'neon-synthetic' }));
-      builder.onResolve({ filter: /^\.\.\/email$/ }, ({ importer }) => importer.endsWith('/server-adapters/authentication/email.ts')
+      builder.onResolve({ filter: /^\.\.\/email$/ }, ({ importer }) => importer.endsWith('/server/authentication/email.ts')
         ? { path: 'capture-email', namespace: 'neon-synthetic' } : undefined);
       builder.onLoad({ filter: /.*/, namespace: 'neon-synthetic' }, ({ path: name }) => ({ contents: {
         'server-only': '',

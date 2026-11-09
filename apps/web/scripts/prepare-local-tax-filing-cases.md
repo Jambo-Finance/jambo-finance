@@ -1,7 +1,11 @@
-# Local tax filing case preparation
+# Guarded historical local case preparation
 
-This operator script prepares the existing development PostgreSQL database for
-the first real browser workflow. It reuses the current migration history, native
+This operator script targets the exact reviewed owner-local 0007 PostgreSQL
+snapshot used by the earlier browser milestone. It is not the current connected
+launcher, nor permission to weaken its validator or operate on newer data. The
+current disposable/explicit Neon flow is in `../tests/browser/connected-auth-case.md`.
+
+Within that historical target it prepares case runtime permissions. It reuses the current migration history, native
 Better Auth account/session operations and controlled founder-provisioning tool.
 It does not apply migrations, expose application routes, send email, configure
 Neon or change Auth tables, Auth permissions or authentication policy.

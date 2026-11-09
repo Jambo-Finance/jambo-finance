@@ -1,9 +1,17 @@
 # Tax filing workspace UI
 
+Scope: this is the **case-conversation** UI slice. Its assignment picker grants
+support participation; it is not the preparation/reviewer work-assignment queue
+or general customer/account/technical helpdesk. Compose its content within the
+tax filing workspace and shared parent dashboard under the recorded module
+contract; do not infer a standalone dashboard from this component's test host.
+The full local scope matrix is
+`docs/architecture/ARCHITECTURE.md#shared-admin-dashboard-module-boundary`.
+
 This is reusable React application code, currently **unrouted**. There is no
 production application page, Route Handler or Server Action for this feature.
 The original loopback review uses synthetic in-memory operations. The connected
-native-Auth runner uses these same components through `http.ts` and the server
+native-Auth runner uses these same components through `conversation-client.ts` and the server
 workspace adapter against an owned disposable PostgreSQL cluster. Its current
 schema includes migration `0008`; the separate owner-local `0007` path is held pending
 an explicitly authorized migration and refreshed review. Neither mode sends email.
@@ -12,21 +20,21 @@ selection or live-intake release.
 
 ## How the code connects
 
-`contracts.ts` derives JSON result types from the existing server services using
+`conversation-contracts.ts` derives JSON result types from the existing server services using
 type-only imports. Those imports disappear from the browser build: no database,
-Auth server, session binding or token enters the client bundle. `WorkspacePort`
-defines five operations the controller needs. `WorkspaceEnvelope.viewerUserId`
+Auth server, session binding or token enters the client bundle. `ConversationOperations`
+defines five operations the controller needs. `ConversationResponse.viewerUserId`
 comes from the server's current-user guard, never a browser claim.
 It prevents one viewer's retained draft/selection from being restored for another
 viewer; it is not an authorization mechanism.
 
-`controller.ts` owns the interaction state outside React. React's built-in
+`conversation-controller.ts` owns the interaction state outside React. React's built-in
 `useSyncExternalStore` subscribes to its stable snapshots. Each async operation
 has an abort signal and generation; navigation, concealment or access loss makes
 old results obsolete, including old denials. An abort stops accepting a result;
 it cannot undo a request that a real backend may already have committed.
 
-`workspace.tsx` renders metadata, chronological plain-text messages and the reply
+`conversation-workspace.tsx` renders metadata, chronological plain-text messages and the reply
 composer. Management alone does not enable replies: the exact current reply grant
 must be supplied. Message text/names are ordinary escaped React text, with no HTML
 injection, linkification, attachment renderer or tax-document access. Authors use
@@ -43,7 +51,7 @@ team instead of collapsing it to the workspace endpoint's first25 rows. Team
 names remain last-read display facts, not permission evidence; explicit workspace
 refresh reloads them.
 
-`staff-picker.tsx` renders only when current `pickSupportStaff` permits it. Native
+`support-staff-picker.tsx` renders only when current `pickSupportStaff` permits it. Native
 labelled controls use full stable user IDs as values. Founder identity in the
 directory says Founder; Founder contributing appears only on an actual granted
 roster member. Duplicate/missing-equal names receive a disambiguating account
@@ -57,8 +65,8 @@ reject malformed/NUL text and explain UTF-8 limits rather than silently truncate
 Blank replies/reasons and conflicting operations cannot submit. These browser
 checks improve feedback; the backend still validates and authorizes every request.
 
-`workspace.css` uses current Outfit and theme variables, the existing Button and
-native controls. `copy.ts` passes explicit labels from the two workspace message
+`conversation-workspace.css` uses current Outfit and theme variables, the existing Button and
+native controls. `conversation-labels.ts` passes explicit labels from the two workspace message
 catalogs; the global locale provider and Auth catalogs are unchanged. Swahili is
 draft copy awaiting qualified/native review. The review does not approve a canvas
 merge, new assets, preparation/review roles or a client-visible staff panel.
@@ -92,12 +100,12 @@ account setup or an unlocked view still grants no case/document permission.
 
 ## The backend is retained
 
-The real services remain in `src/server-adapters/tax-filing-cases`. This feature
+The real services remain in `src/server/tax-filing-cases`. This feature
 does not replace them with browser permissions or synthetic storage.
 
 | UI port | Existing server operation when transport is authorized |
 |---|---|
-| `read` | `readTaxFilingCaseWorkspace`, plus the server-resolved viewer ID |
+| `read` | `readTaxFilingCaseConversation`, plus the server-resolved viewer ID |
 | `team` | `readTaxFilingCaseSupportTeam` |
 | `staff` | `listAssignableSupportStaff` |
 | `assign` | `assignSupport` with expected revision and original request key |
@@ -108,14 +116,14 @@ Do not pass this function-bearing controller/port from a Server Component as
 serialized props, or pass database service functions into the browser. A production
 transport must resolve current request identity, enforce applicable Auth
 resource policy, validate Origin/CSRF and use private/no-store responses. No such
-production transport is exposed here. `http.ts` supplies the reusable browser
-transport; `server-adapters/tax-filing-cases/workspace.ts` delegates to the real
-services without opening an outer transaction. `workspace-http.ts` supplies an
+production transport is exposed here. `conversation-client.ts` supplies the reusable browser
+transport; `server/tax-filing-cases/conversation-operations.ts` delegates to the real
+services without opening an outer transaction. `conversation-handler.ts` supplies an
 unrouted POST handler requiring an explicit trusted origin and resource-policy
 callback. It bounds request size/time, sanitizes errors and prevents caching.
-The connected host supplies `recheckSetupForTaxFilingCase` on each case transaction.
-That retained export name now delegates to Auth's `recheckSessionAccess`; it is no
-longer a setup-only check. The application chooses the staff or client timing
+The connected host supplies `recheckTaxFilingCaseSessionAccess` on each case transaction.
+That guard delegates to Auth's `recheckSessionAccess`; it includes current
+session/factor/action policy rather than setup alone. The application chooses the staff or client timing
 profile from current database staff-record presence under the actor's user lock.
 That choice grants no staff authority. `lockActor.assertLive` runs the guard after
 native session revalidation at existing post-wait, pre-write and final boundaries.
@@ -150,80 +158,37 @@ Existing assignment/revocation remain capability based
 under controlled founder provisioning; the directory adds the narrower bootstrap
 provenance check. UI visibility does not strengthen mutation guards.
 
-## SES and Lark remain in the pipeline
+## Mail and document boundaries
 
-The existing generic SES adapter is `src/server-adapters/email.ts`; it is not
-called from the browser. Case-email delivery/outbox and incoming-email workers
-are still unimplemented. The intended connected flow is:
+The existing `src/server/email.ts` sender is not called by the browser. Case mail
+needs a durable authorized message/job boundary, correlation and separately tested
+reply ingress; those are not implemented here. Saved messages prove persistence,
+not email delivery. The canonical architecture/mail contract owns Lark/SES channels
+and current operational gates. This component renders no document links and grants
+no preparation, custody, export or signing authority.
 
-```text
-staff UI → authenticated server → authorized reply + durable job intent
-                                  ↓
-                           PostgreSQL job worker → SES → customer
-                                                       ↓ ordinary reply
-case conversation ← authorized ingestion ← SES replies subdomain
-```
+## Verification
 
-Saving the message and its future email-job intent must share an atomic transaction
-before a worker sends. Do not call SES directly during a browser send, announce
-email delivery from a saved-message receipt, or let email failure erase the saved
-conversation. Persist/reconcile provider IDs and handle bounces/complaints before
-live application email. This UI does not claim those operations already exist.
-
-Lark remains ordinary employee/shared mail and internal staff DMs/groups. Its root
-MX and SES custom MAIL FROM records keep their separate purposes. A Lark reply
-does not automatically become a case message. The selected separate SES reply
-subdomain and proposed S3/SNS/SQS/Node ingress need their own wiring/tests; fresh
-root support@ intake still needs a routing decision. Document originals remain
-behind portal authorization rather than passing through SES attachments. The
-current feature renders no file links and grants no document/signing authority.
-
-## Actual verification
-
-For the older local-database browser flow, see
-[`tests/browser/README.md`](../../../tests/browser/README.md#local-postgresql-integration).
-The newer [connected native Auth runner](../../../tests/browser/connected-auth-case-local.md)
-uses `--disposable` for the current `0000`–`0008` migration chain and fifteen-table
-schema. It creates actual browser forms/sessions for four synthetic accounts,
-exact-batch recovery acknowledgement and native returning-session MFA. Account
-choice in developer controls is a form/ledger hint; it cannot select a session or
-grant permission. An opaque factory handle pins the owned socket-only cluster,
-restricted roles and current schema; no arbitrary database URL is accepted.
-The runner reuses existing Auth signup, captured verification, sign-in and native
-cookies. Its synthetic founder accounts use the existing provisioning tool; an
-ordinary synthetic staff member receives audited, support-only eligibility.
-Database runtime permissions are deliberately narrower than the operator's rights.
-The browser never receives database credentials or permission-setting powers.
-Stopping the disposable runner drains active handlers and removes its owned
-cluster, roles, temporary app and private inputs. It does not modify the existing
-owner-local `0007` database or a Neon target. The old explicit owner-database mode
-must not be used with current Auth code until a separately authorized migration
-and reviewed receipt update. Public application/Auth routes remain closed.
-
-From `apps/web` with existing dependencies:
+From `apps/web` with existing packages:
 
 ```sh
-pnpm exec node --test tests/browser/tax-filing-workspace.test.mjs
-pnpm exec tsc --noEmit
-pnpm exec eslint src/features/tax-filing-cases tests/browser --max-warnings=0
-pnpm exec node tests/browser/tax-filing-workspace-preview.mjs
+pnpm exec node --test tests/browser/case-conversation-controller.test.mjs tests/browser/case-conversation-client.test.mjs tests/browser/case-conversation-handler.test.mjs
 ```
 
-The controller suite executes the actual compiled controller in memory, with no
-network/Auth/DB instance. It tests stale success/denial, account switches, missing
-access, original retry keys, double-submit prevention, changed grants, generation
-races, assignment read-after, concealment and independent pagination. Full-app
-TypeScript and focused feature/fixture ESLint check the saved source. Early checks
-encountered incomplete concurrently authored Auth UI files; the final full-app
-TypeScript check passed after their owner completed the routing correction.
+Controller, browser HTTP client and server handler tests cover different layers;
+see [browser checks](../../../tests/browser/README.md) and
+[database suites](../../../tests/database/README.md) for exact isolation and effects.
+The current [connected runner](../../../tests/browser/connected-auth-case.md) supports
+owned disposable PostgreSQL and explicit reviewed development-Neon modes. It captures
+mail and authenticates through native forms/cookies; its selector is only a test
+input hint. Never run empty-baseline modes against retained manual demo records.
 
-The current disposable browser run passed four native setups, controlled founder
-provisioning, staff assignment/reply, warning/Keep working, idle expiry followed by
-new sign-in, lost-lock-response concealment followed by confirmed lock, absolute
-expiry and two-tab concealment/revalidation. Its actual viewport was 1280px desktop;
-the attempted narrow override did not take effect, so this run makes no 320px claim.
-Current screenshots and exact limits belong to the owner-local handoff evidence.
-These checks do not establish physical-device passkeys, native-language acceptance,
-tax compliance, live mail, whole-host RAM or production readiness. Active-factor
-recovery/replacement and real founder onboarding remain gated; no Neon project
-has been created for this rollout.
+The retired local 0007 launcher/fixture is not a current command; its guards and
+useful service/transaction assertions remain in maintained tests and dated evidence.
+Historical browser acceptance included 1280px desktop; an attempted narrow override
+did not take effect, so that run supplies no 320px claim. Exact screenshots/source
+hashes/results remain in the preserved handoff and original guide baseline.
+
+Source renames do not rerun those results or select a visual. Physical passkeys,
+assistive technology, native language, live mail, real staff provisioning,
+application shell/portal, whole-host memory and deployment remain separate checks.

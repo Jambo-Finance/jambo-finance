@@ -16,7 +16,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
   });
   const { pool } = fixture;
   runtime = await createRuntime(pool);
-  const { assignSupport, revokeSupport, replyAsStaff, readTaxFilingCaseWorkspace } = runtime;
+  const { assignSupport, revokeSupport, replyAsStaff, readTaxFilingCaseConversation } = runtime;
   const founder = await runtime.seed();
   const staff = await runtime.seed();
   const secondStaff = await runtime.seed();
@@ -130,7 +130,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
   await t.test('missing/unverified sessions, inactive targets and forged actor fields fail closed', async () => {
     const row = await newTaxFilingCase();
     await denied(() => assignSupport(new Headers(), assignment(row)), 401);
-    await denied(() => readTaxFilingCaseWorkspace(unverified.headers, { taxFilingCaseId: row.id }), 403);
+    await denied(() => readTaxFilingCaseConversation(unverified.headers, { taxFilingCaseId: row.id }), 403);
     await denied(() => assignSupport(founder.headers, assignment(row, stranger)), 403);
     await denied(() => assignSupport(founder.headers, { ...assignment(row), actorUserId: founder.userId }), 400);
     await denied(() => assignSupport(founder.headers, { ...assignment(row), expectedTaxFilingCaseRevision: '1' }), 400);
@@ -193,22 +193,22 @@ test('tax filing case services: permissions, atomic writes and revocation races'
   await t.test('conversation access is bounded, paginated and independent of document custody', async () => {
     const filing = await assignedTaxFilingCase();
     for (let i = 0; i < 3; i++) await replyAsStaff(staff.headers, reply(filing, { body: `Reply ${i + 1}` }));
-    const first = await readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: filing.row.id, limit: 2 });
+    const first = await readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: filing.row.id, limit: 2 });
     assert.equal(first.access.kind, 'client');
     assert.deepEqual(first.messages.map((message) => message.number), ['1', '2']);
     assert.equal(first.nextAfter, '2');
-    const second = await readTaxFilingCaseWorkspace(staff.headers, { taxFilingCaseId: filing.row.id, after: first.nextAfter, limit: 2 });
+    const second = await readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.row.id, after: first.nextAfter, limit: 2 });
     assert.equal(second.access.kind, 'staff');
     assert.deepEqual(second.messages.map((message) => message.number), ['3']);
     assert.equal(second.nextAfter, null);
-    assert.equal((await readTaxFilingCaseWorkspace(founder.headers, { taxFilingCaseId: filing.row.id })).access.kind, 'manager');
+    assert.equal((await readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: filing.row.id })).access.kind, 'manager');
     assert.deepEqual(Object.keys(first.taxFilingCase).sort(), ['id', 'revision', 'taxYear', 'workflowState']);
     assert.equal('documents' in first, false);
     assert.equal('token' in first, false);
-    await denied(() => readTaxFilingCaseWorkspace(stranger.headers, { taxFilingCaseId: filing.row.id }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
-    await denied(() => readTaxFilingCaseWorkspace(stranger.headers, { taxFilingCaseId: randomUUID() }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
-    await denied(() => readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: filing.row.id, limit: 51 }), 400);
-    await denied(() => readTaxFilingCaseWorkspace(customer.headers, { taxFilingCaseId: filing.row.id, after: '90071992547409930000' }), 400);
+    await denied(() => readTaxFilingCaseConversation(stranger.headers, { taxFilingCaseId: filing.row.id }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    await denied(() => readTaxFilingCaseConversation(stranger.headers, { taxFilingCaseId: randomUUID() }), 403, 'TAX_FILING_CASE_ACCESS_DENIED');
+    await denied(() => readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: filing.row.id, limit: 51 }), 400);
+    await denied(() => readTaxFilingCaseConversation(customer.headers, { taxFilingCaseId: filing.row.id, after: '90071992547409930000' }), 400);
   });
 
   await t.test('authorization precedes retrieving a saved reply after grant revocation', async () => {
@@ -217,7 +217,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
     await replyAsStaff(staff.headers, command);
     await revokeSupport(founder.headers, revoke(filing));
     await denied(() => replyAsStaff(staff.headers, command), 403);
-    await denied(() => readTaxFilingCaseWorkspace(staff.headers, { taxFilingCaseId: filing.row.id }), 403);
+    await denied(() => readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.row.id }), 403);
     assert.equal((await counts(filing.row.id)).messages, 1);
   });
 
@@ -310,7 +310,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
       const response = await runtime.native(method, person);
       assert.equal(response.status, 200);
       await denied(() => replyAsStaff(person.headers, command), 401);
-      await denied(() => readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: filing.row.id }), 401);
+      await denied(() => readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.row.id }), 401);
       assert.equal((await counts(filing.row.id)).messages, 1);
     }
   });
@@ -424,7 +424,7 @@ test('tax filing case services: permissions, atomic writes and revocation races'
       await expectOutcome(suspension, true);
     } finally { await gate.release(); }
     await denied(() => replyAsStaff(person.headers, command), 403);
-    await denied(() => readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: filing.row.id }), 403);
+    await denied(() => readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.row.id }), 403);
     assert.equal((await counts(filing.row.id)).messages, 1);
   });
 
@@ -432,11 +432,11 @@ test('tax filing case services: permissions, atomic writes and revocation races'
     const person = await runtime.seed();
     await pool.query("INSERT INTO staff_access (user_id, status, can_handle_support) VALUES ($1, 'suspended', true)", [person.userId]);
     const row = await newTaxFilingCase(person);
-    const result = await readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: row.id });
+    const result = await readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: row.id });
     assert.equal(result.access.kind, 'client');
     await pool.query(`UPDATE tax_filing_case_client_access SET revision = revision + 1, revoked_at = clock_timestamp(),
       revoked_by_user_id = $1, revocation_reason = 'Fixture membership policy' WHERE tax_filing_case_id = $2`, [founder.userId, row.id]);
-    await denied(() => readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: row.id }), 403);
+    await denied(() => readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: row.id }), 403);
   });
 
   await t.test('removing founder capability also denies assignment retries', async () => {

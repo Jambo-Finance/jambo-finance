@@ -23,7 +23,7 @@ options, administrator credentials, alternate hosts/databases or TLS overrides
 fail before any synthetic writes. The child process restores its prior
 DATABASE_URL afterward; it changes no env file.
 
-Application mode compiles the original `src/server-adapters/database.ts` and its
+Application mode compiles the original `src/server/database.ts` and its
 development singleton. It supplies no substitute database or Client, and retains
 the application's max10 connections, five-second connect timeout and explicit
 channel-binding option. All later Auth/case services use that exact original

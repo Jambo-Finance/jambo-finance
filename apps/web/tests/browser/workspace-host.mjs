@@ -110,9 +110,9 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
   }
   `);
     await writeFile(path.join(app, 'page.tsx'), nativeAuth ? `import Fixture from ${JSON.stringify(fixtureFile)};
-  import { getNativeOnboardingMessages } from ${JSON.stringify(path.join(appDirectory, 'src/features/authentication/onboarding-native-messages'))};
+  import { getAuthenticationMessages } from ${JSON.stringify(path.join(appDirectory, 'src/features/authentication/messages'))};
   export default async function Page() {
-    const messages = { en: await getNativeOnboardingMessages('en'), sw: await getNativeOnboardingMessages('sw') };
+    const messages = { en: await getAuthenticationMessages('en'), sw: await getAuthenticationMessages('sw') };
     return <Fixture {...${JSON.stringify(pageProps)}} messages={messages} origin=${JSON.stringify(publicOrigin)} />;
   }
   ` : `import Fixture from ${JSON.stringify(fixtureFile)};

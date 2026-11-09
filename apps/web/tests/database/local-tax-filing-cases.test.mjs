@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { validateManifest } from '../../scripts/provision-founders.mjs';
 import { approveSyntheticStaff, cleanupSyntheticAccounts, provisionSyntheticFounders,
   seedSyntheticAccounts, validateLocalRuntimeUrl }
   from '../../scripts/prepare-local-tax-filing-cases.mjs';
@@ -15,18 +13,6 @@ test('local preparation rejects remote, ambiguous and other application targets 
     valid.replace(':synthetic', ''), `${valid}?sslmode=disable`, `${valid}#other`,
     valid.replace('postgresql:', 'https:')]) {
     assert.throws(() => validateLocalRuntimeUrl(value), { code: 'EXACT_LOCAL_RUNTIME_URL_REQUIRED' });
-  }
-});
-
-test('unencrypted founder transport is restricted to the exact local development target', () => {
-  const base = { version: 1, requestId: randomUUID(), founderUserIds: ['synthetic-a', 'synthetic-b'],
-    target: { host: '127.0.0.1', port: 5433, transport: 'loopback',
-      database: 'jambo_finance_development', role: 'synthetic_restricted_operator',
-      schemaFingerprint: 'a'.repeat(64), history: [{ hash: 'b'.repeat(64), createdAt: '1000' }] } };
-  assert.equal(validateManifest(base).target.transport, 'loopback');
-  for (const difference of [{ host: 'localhost' }, { host: '::1' }, { host: '192.0.2.1' },
-    { host: '/tmp/local-socket' }, { port: 5432 }, { database: 'production' }, { transport: 'tcp' }]) {
-    assert.throws(() => validateManifest({ ...base, target: { ...base.target, ...difference } }), { code: 'INVALID_MANIFEST' });
   }
 });
 

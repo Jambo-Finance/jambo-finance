@@ -1,4 +1,4 @@
-import { admitLocalAuthenticationRequest, getLocalAuthenticationOrigin } from '@/configuration/local-authentication';
+import { admitAuthenticationRequest, getAuthenticationOrigin } from '@/configuration/authentication-access';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -8,12 +8,12 @@ function closed(): Response {
 }
 
 async function handleOnboarding(request: Request): Promise<Response> {
-  const admittedRequest = admitLocalAuthenticationRequest(request, 'onboarding');
+  const admittedRequest = admitAuthenticationRequest(request, 'onboarding');
   if (!admittedRequest) return closed();
-  const origin = getLocalAuthenticationOrigin();
+  const origin = getAuthenticationOrigin();
   if (!origin) return closed();
-  const { handleOnboardingRequest } = await import('@/server-adapters/authentication/onboarding-http');
-  return handleOnboardingRequest(admittedRequest, { origin });
+  const { handleAccountSetupRequest } = await import('@/server/authentication/account-setup-handler');
+  return handleAccountSetupRequest(admittedRequest, { origin });
 }
 
 export { handleOnboarding as GET, handleOnboarding as POST };

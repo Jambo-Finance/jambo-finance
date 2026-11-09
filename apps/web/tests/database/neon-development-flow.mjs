@@ -285,7 +285,7 @@ export async function main(args = process.argv.slice(2)) {
       applicationPoolObserver = observeApplicationPool(pool, url, target, tlsProofs);
       const client = await pool.connect();
       try { applicationPoolObserver.verify(client); } finally { client.release(); }
-      applicationAdapter = { databaseSource: 'src/server-adapters/database.ts', databaseInjected: false,
+      applicationAdapter = { databaseSource: 'src/server/database.ts', databaseInjected: false,
         poolMax: pool.options.max, connectionTimeoutMillis: pool.options.connectionTimeoutMillis,
         enableChannelBinding: pool.options.enableChannelBinding, singletonIdentityVerified: true };
     } else {
@@ -306,7 +306,7 @@ export async function main(args = process.argv.slice(2)) {
     };
     const headersFor = actor => new Headers({ origin, host: new URL(origin).host,
       cookie: actor.jar.header(), 'user-agent': 'jambo-neon-synthetic-acceptance', 'x-forwarded-for': actor.ip });
-    const policy = { recheckResourceAccess: runtime.recheckSetupForTaxFilingCase };
+    const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
     async function native(actor, endpoint, body, url) {
       check(actors.includes(actor), 'PLANNED_NATIVE_ACTOR_REQUIRED');
       const headers = headersFor(actor);
@@ -412,7 +412,7 @@ export async function main(args = process.argv.slice(2)) {
         actor.totpSecret = new TextDecoder().decode(base32.decode(encoded));
         expectSuccess(await native(actor, '/two-factor/verify-totp', { code: await createOTP(actor.totpSecret).totp() }));
         await local.native(() => runtime.acknowledgeRecoveryCodes(headersFor(actor), enrollment.data.recoveryCodesVersion));
-        const state = await local.native(() => runtime.readOnboardingStatus(headersFor(actor)));
+        const state = await local.native(() => runtime.readAccountSetupStatus(headersFor(actor)));
         check(state.state === 'authenticated' && state.account.id === actor.userId && state.account.email === actor.email
           && state.setupComplete && state.session.factorMethod === 'totp'
           && state.recoveryCodesVersion === state.recoveryCodesAcknowledgedVersion, 'NATIVE_CURRENT_SETUP_REQUIRED');
@@ -461,7 +461,7 @@ export async function main(args = process.argv.slice(2)) {
       const binding = await runtime.resolveCurrentSession(headersFor(founder));
       await drizzle({ client: migrator }).transaction(async tx => {
         for (const id of [founder.userId, staff.userId].sort()) await tx.execute(sql`SELECT id FROM public."user" WHERE id=${id} FOR NO KEY UPDATE`);
-        await runtime.recheckCurrentSession(tx, binding); await runtime.recheckSetupForTaxFilingCase(tx, binding);
+        await runtime.recheckCurrentSession(tx, binding); await runtime.recheckTaxFilingCaseSessionAccess(tx, binding);
         const manager = await tx.execute(sql`SELECT status,can_handle_support,can_manage_support FROM public.staff_access WHERE user_id=${founder.userId} FOR UPDATE`);
         check(manager.rows[0]?.status === 'active' && manager.rows[0].can_manage_support && manager.rows[0].can_handle_support,
           'CURRENT_SYNTHETIC_FOUNDER_APPROVAL_REQUIRED');
@@ -472,7 +472,7 @@ export async function main(args = process.argv.slice(2)) {
         await tx.execute(sql`INSERT INTO public.audit_event(actor_kind,actor_user_id,actor_session_id,subject_user_id,
           action,request_id,revision,staff_status,can_handle_support,can_manage_support)
           VALUES('user',${founder.userId},${binding.sessionId},${staff.userId},'staff.approved',${ledger.staffRequestId},1,'active',true,false)`);
-        await runtime.recheckSetupForTaxFilingCase(tx, binding);
+        await runtime.recheckTaxFilingCaseSessionAccess(tx, binding);
       });
     });
 
@@ -484,7 +484,7 @@ export async function main(args = process.argv.slice(2)) {
       assert.deepEqual(await local.native(() => runtime.createTaxFilingCase(headersFor(client), input, policy)), created);
       check((await local.native(() => runtime.listTaxFilingCases(headersFor(client), {}, policy))).taxFilingCases.length === 1, 'CLIENT_CASE_SCOPE_NOT_CONFIRMED');
       check((await local.native(() => runtime.listTaxFilingCases(headersFor(person('outsider')), {}, policy))).taxFilingCases.length === 0, 'OUTSIDER_CASE_SCOPE_NOT_EMPTY');
-      await denied(() => local.native(() => runtime.readTaxFilingCaseWorkspace(headersFor(person('outsider')), { taxFilingCaseId: filing.id }, policy)));
+      await denied(() => local.native(() => runtime.readTaxFilingCaseConversation(headersFor(person('outsider')), { taxFilingCaseId: filing.id }, policy)));
       check((await local.native(() => runtime.listTaxFilingCases(headersFor(person('founder-a')), { scope: 'manager' }, policy))).taxFilingCases.length === 1,
         'FOUNDER_CASE_SCOPE_NOT_CONFIRMED');
     });
@@ -515,12 +515,12 @@ export async function main(args = process.argv.slice(2)) {
       const before = await domainState(filing.id);
       const receipt = await local.native(() => runtime.replyAsStaff(headersFor(staff), input, policy));
       assert.deepEqual(await domainState(filing.id), before); check(receipt.body === input.body, 'REPLY_RETRY_NOT_CONFIRMED');
-      const history = await local.native(() => runtime.readTaxFilingCaseWorkspace(headersFor(client), { taxFilingCaseId: filing.id }, policy));
+      const history = await local.native(() => runtime.readTaxFilingCaseConversation(headersFor(client), { taxFilingCaseId: filing.id }, policy));
       check(history.messages.length === 2 && history.messages[1].id === receipt.id, 'CLIENT_CONVERSATION_HISTORY_NOT_CONFIRMED');
     });
     await checkStep('GRANT_REVOCATION_INVALIDATES_PREVIOUSLY_CREATED_STAFF_PORT', async () => {
       const founder = person('founder-a'), staff = person('staff');
-      const port = runtime.createTaxFilingCaseWorkspacePort(headersFor(staff), policy), signal = new AbortController().signal;
+      const port = runtime.createCaseConversationOperations(headersFor(staff), policy), signal = new AbortController().signal;
       await local.native(() => port.read({ taxFilingCaseId: filing.id }, signal));
       const revoked = await local.native(() => runtime.revokeSupport(headersFor(founder), { taxFilingCaseId: filing.id,
         grantId: grant.grantId, expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision,
@@ -565,7 +565,7 @@ export async function main(args = process.argv.slice(2)) {
       }
     });
     await checkStep('NATIVE_LOGOUT_INVALIDATES_A_RETAINED_FOUNDER_PORT', async () => {
-      const actor = person('founder-b'), port = runtime.createTaxFilingCaseWorkspacePort(headersFor(actor), policy);
+      const actor = person('founder-b'), port = runtime.createCaseConversationOperations(headersFor(actor), policy);
       const signal = new AbortController().signal;
       await local.native(() => port.read({ taxFilingCaseId: filing.id }, signal));
       const binding = await runtime.resolveCurrentSession(headersFor(actor));

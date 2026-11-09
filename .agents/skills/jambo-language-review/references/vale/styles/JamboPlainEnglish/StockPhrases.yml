@@ -1,0 +1,13 @@
+extends: existence
+message: "Review '%s': describe the actual task or result in plain English."
+level: warning
+ignorecase: true
+tokens:
+  - 'unlock the power of'
+  - 'take it to the next level'
+  - 'seamless experience'
+  - 'game-changing'
+  - 'state-of-the-art'
+  - 'in today[’'']s fast-paced world'
+  - 'ever-evolving landscape'
+  - 'delve into'

@@ -16,6 +16,11 @@ Read [workflow.md](references/workflow.md) for commands and artifact contracts a
 references relevant to the actual surface from [reference-pack.json](references/reference-pack.json).
 Check [glossary.json](references/glossary.json) before changing terminology.
 
+Before drafting a product claim, locate current code or requirements supporting
+the actor, action, result and conditions; record that source in the internal brief.
+If support is missing, flag the gap instead of inventing a feature, protection or
+outcome. Describe the actual task in plain words; preserve uncertainty and qualifiers.
+
 ## Choose the requested outcome
 
 - **New or changed UI:** pre-think first. Establish the task, audience, actual
@@ -38,6 +43,11 @@ the selected repository and scope explicitly. Reports go under
 `docs/output/language-review/`. It does not supply a language model or call a paid
 translation service. Codex performs the linguistic work and records its actual
 reviewer identity or `unknown`.
+
+Use the installed standalone Vale CLI for the selected English catalog scope
+when reviewing UI wording. The [Vale workflow](references/workflow.md#english-style-suggestions-with-vale)
+returns path/key suggestions without changing catalogs, glossary or approvals.
+It checks a few stock phrases, not factuality or Swahili; keep contextual review.
 
 For page/social metadata, OG artwork or generated/appended text, use the
 [metadata and image criteria](references/rubric.md#metadata-image-text-and-generated-content)

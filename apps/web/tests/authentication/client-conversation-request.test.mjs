@@ -15,7 +15,7 @@ function fixture() {
       authorUserId: 'native-client', body: 'Synthetic reply', createdAt: '2026-11-08T00:00:00.000Z', secret: 'must-not-return' }], nextAfter: null };
   const runtime = {
     async resolveCurrentSession(headers) { calls.push(['resolve', headers]); return { userId: 'native-client' }; },
-    async readTaxFilingCaseWorkspace(headers, input, selectedPolicy) { calls.push(['read', headers, input, selectedPolicy]); return snapshot; },
+    async readTaxFilingCaseConversation(headers, input, selectedPolicy) { calls.push(['read', headers, input, selectedPolicy]); return snapshot; },
     async replyAsClient(headers, input, selectedPolicy) { calls.push(['reply', headers, input, selectedPolicy]); return snapshot.messages[0]; },
   };
   return { calls, policy, snapshot, runtime, handle: createClientConversationRequestHandler({ origin, runtime, policy }) };
@@ -62,7 +62,7 @@ test('staff/manager snapshots and raw service errors never become client respons
   }
   for (const statusCode of [400, 401, 403, 409, 429, 500, 502]) {
     const { handle, runtime } = fixture();
-    runtime.readTaxFilingCaseWorkspace = async () => { throw Object.assign(new Error('private SQL token details'), { statusCode }); };
+    runtime.readTaxFilingCaseConversation = async () => { throw Object.assign(new Error('private SQL token details'), { statusCode }); };
     const response = await handle(request());
     assert.equal(response.status, [400, 401, 403, 409, 429].includes(statusCode) ? statusCode : 500);
     assert.ok(!JSON.stringify(await response.json()).includes('private'));

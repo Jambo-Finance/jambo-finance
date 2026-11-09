@@ -211,16 +211,16 @@ test('internal support names, founder staff picker and revocation boundaries', {
     const filing = await newCase();
     const worker = await person();
     await assign(filing, worker);
-    const own = await runtime.readTaxFilingCaseWorkspace(client.headers, { taxFilingCaseId: filing.id });
+    const own = await runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.id });
     assert.equal(Object.hasOwn(own, 'supportTeam'), false);
     assert.deepEqual(own.permissions, { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
-    const managed = await runtime.readTaxFilingCaseWorkspace(genericManager.headers, { taxFilingCaseId: filing.id });
+    const managed = await runtime.readTaxFilingCaseConversation(genericManager.headers, { taxFilingCaseId: filing.id });
     assert.equal(managed.access.kind, 'manager');
     assert.equal(managed.permissions.pickSupportStaff, false);
     assert.deepEqual(managed.supportTeam, await roster(worker, filing));
-    const assigned = await runtime.readTaxFilingCaseWorkspace(worker.headers, { taxFilingCaseId: filing.id });
+    const assigned = await runtime.readTaxFilingCaseConversation(worker.headers, { taxFilingCaseId: filing.id });
     assert.equal(assigned.permissions.pickSupportStaff, false);
-    assert.equal((await runtime.readTaxFilingCaseWorkspace(founder.headers,
+    assert.equal((await runtime.readTaxFilingCaseConversation(founder.headers,
       { taxFilingCaseId: filing.id })).permissions.pickSupportStaff, true);
   });
 
@@ -322,7 +322,7 @@ test('internal support names, founder staff picker and revocation boundaries', {
     await suspend(actor);
     await denied(() => roster(actor, filing));
     await denied(() => picker(actor, filing));
-    const view = await runtime.readTaxFilingCaseWorkspace(actor.headers, { taxFilingCaseId: filing.id });
+    const view = await runtime.readTaxFilingCaseConversation(actor.headers, { taxFilingCaseId: filing.id });
     assert.equal(view.access.kind, 'client');
     assert.equal(Object.hasOwn(view, 'supportTeam'), false);
     assert.equal(Object.hasOwn(view.permissions, 'pickSupportStaff'), false);
@@ -390,7 +390,7 @@ test('internal support names, founder staff picker and revocation boundaries', {
     assert.equal(largest.members.length, 50);
     assert.deepEqual(largest.members.map((row) => row.userId), expected.slice(0, 50));
     assert.ok(largest.nextCursor);
-    const workspace = await runtime.readTaxFilingCaseWorkspace(founder.headers, { taxFilingCaseId: filing.id });
+    const workspace = await runtime.readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: filing.id });
     assert.deepEqual(workspace.supportTeam, first);
     const actual = [];
     let cursor;
@@ -428,7 +428,7 @@ test('internal support names, founder staff picker and revocation boundaries', {
       const directory = await picker(founder, filing);
       assert.deepEqual(Object.keys(directory).sort(), ['nextAfterUserId', 'staff']);
       directory.staff.forEach(staffKeys);
-      await runtime.readTaxFilingCaseWorkspace(founder.headers, { taxFilingCaseId: filing.id });
+      await runtime.readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: filing.id });
     });
     await outcome(observed, true);
     assert.deepEqual(await domainSnapshot(), before);

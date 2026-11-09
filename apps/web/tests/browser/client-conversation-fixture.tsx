@@ -3,10 +3,10 @@
 // Browser-service acceptance only; this is not the final client portal.
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/controls/button';
-import type { Notice, WorkspaceLabels, WorkspaceSnapshot } from '@/features/tax-filing-cases/contracts';
-import '@/features/tax-filing-cases/workspace.css';
+import type { Notice, ConversationLabels, ConversationSnapshot } from '@/features/tax-filing-cases/conversation-contracts';
+import '@/features/tax-filing-cases/conversation-workspace.css';
 
-type Envelope = { viewerUserId: string; workspace: WorkspaceSnapshot };
+type Envelope = { viewerUserId: string; workspace: ConversationSnapshot };
 type Command = { taxFilingCaseId: string; membershipRevision: number; clientRequestId: string; body: string };
 type Pending = { viewerUserId: string; input: Readonly<Command> };
 type State = { phase: 'loading' | 'ready' | 'concealed' | 'error' | 'unavailable'; envelope: Envelope | null;
@@ -22,7 +22,7 @@ async function request(operation: 'read' | 'reply', input: unknown, signal: Abor
 }
 
 export function ClientConversationFixture({ taxFilingCaseId, labels, locale = 'en' }: {
-  taxFilingCaseId: string; labels: WorkspaceLabels; locale?: string;
+  taxFilingCaseId: string; labels: ConversationLabels; locale?: string;
 }) {
   const id = useId();
   const [state, setState] = useState<State>({ phase: 'loading', envelope: null, draft: '', sending: false, uncertain: false, notice: null });

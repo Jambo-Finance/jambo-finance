@@ -42,7 +42,7 @@ async function readBoundedBody(request) {
 export function createClientConversationRequestHandler({ origin, runtime, policy }) {
   const location = new URL(origin);
   if (origin !== location.origin || location.protocol !== 'http:' || !['localhost', '127.0.0.1'].includes(location.hostname)
-    || !location.port || !runtime || ['resolveCurrentSession', 'readTaxFilingCaseWorkspace', 'replyAsClient']
+    || !location.port || !runtime || ['resolveCurrentSession', 'readTaxFilingCaseConversation', 'replyAsClient']
       .some(name => typeof runtime[name] !== 'function') || typeof policy?.recheckResourceAccess !== 'function') {
     throw new Error('EXPLICIT_CLIENT_TEST_RUNTIME_REQUIRED');
   }
@@ -71,7 +71,7 @@ export function createClientConversationRequestHandler({ origin, runtime, policy
       const copiedHeaders = new Headers(request.headers);
       if (payload.operation === 'reply') return respond(messageDto(await runtime.replyAsClient(copiedHeaders, input, resourcePolicy)));
       const binding = await runtime.resolveCurrentSession(copiedHeaders);
-      const snapshot = await runtime.readTaxFilingCaseWorkspace(copiedHeaders, input, resourcePolicy);
+      const snapshot = await runtime.readTaxFilingCaseConversation(copiedHeaders, input, resourcePolicy);
       if (snapshot.access.kind !== 'client') return failure(403);
       // Keep the client snapshot free of internal roster/picker projections even
       // if an unrelated staff DTO later gains more fields.

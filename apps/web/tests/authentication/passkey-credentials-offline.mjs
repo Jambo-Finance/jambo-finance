@@ -17,7 +17,7 @@ const kitRequire = createRequire(await fs.realpath(path.join(app, 'node_modules/
 const { build } = kitRequire('esbuild');
 const apiUrl = pathToFileURL(require.resolve('better-auth/api')).href;
 const { APIError, isAPIError } = await import(apiUrl);
-const source = path.join(app, 'src/server-adapters/authentication/passkey-credentials.ts');
+const source = path.join(app, 'src/server/authentication/passkey-credentials.ts');
 const sourceHash = createHash('sha256').update(await fs.readFile(source)).digest('hex');
 const compiled = await build({
   entryPoints: [source], write: false, bundle: true, format: 'esm', platform: 'node',

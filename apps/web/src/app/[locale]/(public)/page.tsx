@@ -4,9 +4,9 @@ import { getTranslations } from "next-intl/server";
 import { notFound } from "next/navigation";
 import { LandingHero } from "./_components/hero/hero";
 import { LandingContinuation } from "./_components/continuation/continuation";
-import { LandingFooter } from "./_components/footer";
+import { PublicFooter } from "../../../components/public/footer";
 import type { LandingContinuationLabels } from "./_components/continuation/continuation-labels";
-import { PublicHeader } from "./_components/header";
+import { PublicHeader } from "../../../components/public/header";
 import { routing } from "@/localization/routing";
 
 export async function generateMetadata({
@@ -101,7 +101,7 @@ export default async function PublicLandingPage({
         />
         <LandingContinuation labels={continuationLabels} primaryActionLabel={getHeroTranslation("getStarted")} />
       </main>
-      <LandingFooter
+      <PublicFooter
         labels={continuationLabels}
         currentLocale={locale}
         homeLabel={getNavigationTranslation("home")}

@@ -46,7 +46,7 @@ test('filing inbox and refreshed workspace permissions', { timeout: 120000 }, as
     });
   }
   async function workspace(person, filing) {
-    return runtime.readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: filing.taxFilingCase.id });
+    return runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.taxFilingCase.id });
   }
   async function denied(work, status = 403, code) {
     await assert.rejects(work, (error) => {

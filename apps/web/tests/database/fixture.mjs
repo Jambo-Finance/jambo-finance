@@ -44,7 +44,7 @@ async function postgresBinaries() {
 // Compile only these trusted repository modules, in memory. No app startup,
 // environment files, generated migrations or authentication services are loaded.
 export async function currentSchemaSnapshot() {
-  const names = ['authentication', 'session-references', 'sign-in-policy', 'staff', 'tax-filing-cases', 'conversations', 'audit'];
+  const names = ['authentication', 'session-references', 'sign-in-policy', 'staff-access', 'tax-filing-cases', 'tax-filing-case-messages', 'audit-events'];
   const compiled = new Map();
   for (const name of names) {
     const source = await readFile(path.join(appDirectory, 'src/database', `${name}.ts`), 'utf8');

@@ -1,4 +1,5 @@
 import type { JourneySteps } from "../journey/journey";
+import type { PublicFooterLabels } from "@/components/public/footer";
 
 export type LandingChapterLabels = {
   heading: string;
@@ -11,7 +12,7 @@ type ProtectionDetail = {
   detail: string;
 };
 
-export type LandingContinuationLabels = {
+export type LandingContinuationLabels = PublicFooterLabels & {
   Protection: {
     heading: string;
     copy: string;
@@ -34,6 +35,5 @@ export type LandingContinuationLabels = {
     Questions: Record<"protection" | "access" | "checklist" | "replacement" | "filing", { question: string; answer: string }>;
   };
   Close: { heading: string; copy: string; registrationHelper: string };
-  Footer: { description: string; about: string; privacy: string; terms: string };
-  Accessibility: { skipToContent: string; footerNavigation: string };
+  Accessibility: PublicFooterLabels["Accessibility"] & { skipToContent: string };
 };

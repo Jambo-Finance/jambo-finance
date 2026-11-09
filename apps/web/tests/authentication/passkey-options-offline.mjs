@@ -22,7 +22,7 @@ const { betterAuth } = await import(pathToFileURL(require.resolve('better-auth/m
 const { memoryAdapter } = await import(pathToFileURL(require.resolve('better-auth/adapters/memory')));
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(require.resolve('better-auth')), '../package.json'), 'utf8')).version;
 assert.equal(packageVersion, '1.7.11');
-const source = path.join(app, 'src/server-adapters/authentication/passkey-options.ts');
+const source = path.join(app, 'src/server/authentication/passkey-user-verification.ts');
 const sourceHash = createHash('sha256').update(await fs.readFile(source)).digest('hex');
 let networkAttempts = 0;
 const blockNetwork = () => {
@@ -40,7 +40,7 @@ require('node:net').Socket.prototype.connect = blockNetwork;
 
 const bundled = await build({
   stdin: {
-    contents: "export { requirePasskeyUserVerificationOptions } from './passkey-options';",
+    contents: "export { requirePasskeyUserVerificationOptions } from './passkey-user-verification';",
     sourcefile: 'passkey-options-offline-entry.ts', loader: 'ts', resolveDir: path.dirname(source),
   },
   bundle: true, write: false, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',

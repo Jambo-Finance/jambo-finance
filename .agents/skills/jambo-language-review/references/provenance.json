@@ -46,6 +46,9 @@
     {"path": "docs/JAMBO_FINANCE_REQUIREMENTS.md", "sections": ["UX-006", "UX-007"], "application": "English/Tanzanian Swahili, existing next-intl and stage-appropriate native/qualified review."},
     {"path": "docs/architecture/DEVELOPMENT_HANDOFF.md", "application": "Current implementation evidence and bounded approved historical Tax/CTA wording; no whole-catalog approval inferred."}
   ],
+  "localTools": [
+    {"id":"vale","selectedOn":"2026-11-08","repository":"https://github.com/vale-cli/vale","license":{"spdx":"MIT","path":"LICENSE","copyright":"2016 Joseph Kato"},"validatedVersion":"3.26.0","rules":"Original JamboPlainEnglish.StockPhrases; no upstream style files copied","application":"Read-only English catalog literal suggestions with stable path/key/branch and CLI version","limits":"No Swahili, factual, legal, whole-UI or native-language approval; actual per-run execution remains separate from installation"}
+  ],
   "preservation": "Update pins only in a separately selected maintenance change after reviewing actual upstream differences. Routine review does not download or follow upstream main.",
   "validationLimit": "File hashes and license records establish retrieved source identity. They do not establish translation quality, legal correctness, model independence or 80% review coverage."
 }

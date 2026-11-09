@@ -85,12 +85,12 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       }
     });
     globalThis.fetch = async () => { externalAttempts++; throw new Error('External HTTP is forbidden in restricted native acceptance.'); };
-    local = await createLocalAuthRuntime({ origin, disposableDatabase: handle,
+    local = await createLocalAuthRuntime({ origin, plannedEmails: [email, pendingEmail], disposableDatabase: handle,
       acceptRecipient: recipient => [email, pendingEmail].includes(recipient),
       additionalExports: `
         export { acknowledgeRecoveryCodes } from './authentication/recovery-code-acknowledgement';
-        export { readOnboardingStatus } from './authentication/onboarding';
-        export { readSessionPolicyStatus } from './authentication/resource-session';
+        export { readAccountSetupStatus } from './authentication/account-setup';
+        export { readSessionPolicyStatus } from './authentication/session-access';
       `,
     });
     const pool = local.runtime.getDatabase().$client;
@@ -208,7 +208,7 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       successful(await call('/two-factor/verify-totp', { code: await createOTP(totpSecret).totp() }, primaryJar));
       await local.native(() => local.runtime.acknowledgeRecoveryCodes(headersFor(primaryJar), enrollment.recoveryCodesVersion));
       currentBatch = enrollment.recoveryCodesVersion;
-      const state = await local.native(() => local.runtime.readOnboardingStatus(headersFor(primaryJar)));
+      const state = await local.native(() => local.runtime.readAccountSetupStatus(headersFor(primaryJar)));
       assert.equal(state.authenticator, 'verified'); assert.equal(state.setupComplete, true);
       assert.equal(state.session.factorMethod, 'totp'); assert.equal(state.recoveryCodesAcknowledgedVersion, currentBatch);
       assert.ok(['active', 'warning'].includes((await status(primaryJar)).state));
@@ -302,7 +302,9 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
     await t.test('native database limiter persists and enforces its actual repeated-path attempt cap', async () => {
       const start = errors.length, ip = '192.0.2.254';
       const results = [];
-      for (let index = 0; index < 4; index++) results.push(await call('/sign-up/email', {}, new CookieJar(), { ip }));
+      // The planned address passes the fixture's signup policy; missing required
+      // fields still exercise native validation and its database-backed limiter.
+      for (let index = 0; index < 4; index++) results.push(await call('/sign-up/email', { email }, new CookieJar(), { ip }));
       assert.ok(results.slice(0, 3).every(result => result.status === 400));
       assert.equal(results[3].status, 429);
       assert.ok(Number(results[3].response.headers.get('x-retry-after')) > 0);
@@ -366,7 +368,7 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       successful(await call('/two-factor/disable', { password }, pendingJar));
       assert.deepEqual(errors.slice(optionalStart), []);
       assert.equal((await owner.query('SELECT count(*)::int AS n FROM two_factor WHERE user_id=(SELECT id FROM "user" WHERE email=$1)', [pendingEmail])).rows[0].n, 0);
-      assert.equal((await local.native(() => local.runtime.readOnboardingStatus(headersFor(pendingJar)))).authenticator, 'absent');
+      assert.equal((await local.native(() => local.runtime.readAccountSetupStatus(headersFor(pendingJar)))).authenticator, 'absent');
     });
 
     await t.test('the optional pending-cancellation grant never authorizes native removal of an active factor', async () => {

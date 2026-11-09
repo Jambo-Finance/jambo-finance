@@ -11,9 +11,10 @@ this tool. Tax filing case tables must first exist through the separately review
 process. Keep Auth/tax filing case routes closed until their remaining exposure gates pass.
 
 The November7 source/rehearsal checkpoint includes `0008_session_access_policy`
-and fifteen public application tables. No Neon project or real target is selected;
-this checkpoint grants neither real founder permissions nor permission to migrate
-an existing database. Use the separate offline-first Neon preflight described
+and fifteen public application tables. That dated tool checkpoint selected no Neon target and granted neither real
+founder permissions nor permission to migrate an existing database. Later
+development release evidence is in `apply-neon-development.md`; this command
+still supplies no implicit authority for a real account grant. Use the separate offline-first Neon preflight described
 below before proposing that target's read-only connection and later provisioning.
 
 ## Files and execution

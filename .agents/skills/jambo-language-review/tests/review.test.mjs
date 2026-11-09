@@ -3,11 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {URL} from 'node:url';
 import {prepare,assess,challenge,propose,approve,apply,verify,replaceLeaves,calibration,africomet,main,sha} from '../scripts/review.mjs';
 
-const project=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../../../..');
-const reference=()=>JSON.parse(fs.readFileSync(path.join(project,'docs/skills/jambo-language-review/references/reference-pack.json'),'utf8')).references[0].id;
+const reference=()=>JSON.parse(fs.readFileSync(new URL('../references/reference-pack.json',import.meta.url),'utf8')).references[0].id;
 function fixture(t,{en={label:'Send reply',hint:'No messages yet.'},sw={label:'Tuma jibu',hint:'Hakuna ujumbe bado.'}}={}){
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'jambo-language-test-')));
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));

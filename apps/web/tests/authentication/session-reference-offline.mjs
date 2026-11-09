@@ -32,12 +32,12 @@ for (const name of ['node:net', 'node:tls', 'node:http', 'node:https', 'node:dgr
   }
 }
 require('node:net').Socket.prototype.connect = rejectNetwork;
-const source = path.join(app, 'src/server-adapters/authentication/session-references.ts');
+const source = path.join(app, 'src/server/authentication/session-references.ts');
 const sourceHash = createHash('sha256').update(await fs.readFile(source)).digest('hex');
 async function loadModule(realMiddleware = false) {
   const result = await build({
   stdin: {
-    contents: "export { createSessionReferences } from './session-references'; export { createAuthenticationTransactions } from './transactions'; export { sessionLifetimeSeconds, sessionReferenceRetryWindowSeconds } from './session-policy';",
+    contents: "export { createSessionReferences } from './session-references'; export { createAuthenticationTransactionScope } from './transaction-scope'; export { sessionLifetimeSeconds, sessionReferenceRetryWindowSeconds } from './session-policy';",
     sourcefile: 'session-reference-offline-entry.ts', loader: 'ts',
     resolveDir: path.dirname(source),
   },
@@ -59,7 +59,7 @@ async function loadModule(realMiddleware = false) {
 });
   return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].contents).toString('base64')}`);
 }
-const { createSessionReferences, createAuthenticationTransactions, sessionLifetimeSeconds, sessionReferenceRetryWindowSeconds } = await loadModule();
+const { createSessionReferences, createAuthenticationTransactionScope, sessionLifetimeSeconds, sessionReferenceRetryWindowSeconds } = await loadModule();
 const lifetime = sessionLifetimeSeconds * 1_000;
 const retainedAfterExpiry = (sessionLifetimeSeconds + sessionReferenceRetryWindowSeconds) * 1_000;
 const fingerprint = (token) => createHash('sha256').update(token).digest('hex');
@@ -166,7 +166,7 @@ function fixture(referenceFactory = createSessionReferences) {
     },
   };
   const database = drizzle({ client });
-  const { authenticationDatabase, runAuthenticationTransaction: runTransaction } = createAuthenticationTransactions(database);
+  const { databaseWithTransactionScope, runAuthenticationTransaction: runTransaction } = createAuthenticationTransactionScope(database);
   const references = referenceFactory(runTransaction);
   let sequence = 0;
   const nativeAdapter = {
@@ -180,7 +180,7 @@ function fixture(referenceFactory = createSessionReferences) {
       state.nativeWrites.push(structuredClone(created));
       return state.malformedNative ? state.malformedNative(created) : structuredClone(created);
     },
-    transaction: (work) => authenticationDatabase.transaction(() => work(nativeAdapter)),
+    transaction: (work) => databaseWithTransactionScope.transaction(() => work(nativeAdapter)),
     findMany: async () => [], findOne: async () => null,
   };
   const wrappedFactory = references.wrapAdapter(() => nativeAdapter);

@@ -1,7 +1,7 @@
 import {
   getOnboardingMetadata,
   renderOnboardingPage,
-} from "@/features/authentication/onboarding-page";
+} from "@/features/authentication/pages";
 import type { Locale } from "@/localization/routing";
 
 type PageProps = {

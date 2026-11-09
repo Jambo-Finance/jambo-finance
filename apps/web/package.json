@@ -25,7 +25,8 @@
     "radix-ui": "1.8.1",
     "react": "19.3.0",
     "react-dom": "19.3.0",
-    "react-email": "6.11.8"
+    "react-email": "6.11.8",
+    "zustand": "5.1.0"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

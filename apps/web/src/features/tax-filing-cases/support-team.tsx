@@ -1,12 +1,12 @@
 'use client';
 
 import { Button } from '@/components/controls/button';
-import type { TeamPage, WorkspaceLabels } from './contracts';
+import type { SupportTeamPage, ConversationLabels } from './conversation-contracts';
 
 type SupportTeamProps = {
   id: string;
-  page: TeamPage;
-  labels: WorkspaceLabels;
+  page: SupportTeamPage;
+  labels: ConversationLabels;
   loading: boolean;
   onLoadMore: () => void;
 };

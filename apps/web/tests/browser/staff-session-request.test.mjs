@@ -8,7 +8,7 @@ import { pathToFileURL, URL } from 'node:url';
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const { APIError, isAPIError } = await import(pathToFileURL(require.resolve('better-auth/api')));
-const source = await readFile(new URL('../../src/server-adapters/staff-session/http.ts', import.meta.url), 'utf8');
+const source = await readFile(new URL('../../src/server/staff-session/http-handler.ts', import.meta.url), 'utf8');
 const compiled = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
 } }).outputText;
@@ -29,7 +29,7 @@ function fixture({ authorize, service } = {}) {
       return service ? service(name, input) : dto;
     }]));
   const dependencies = { 'server-only': {}, 'better-auth/api': { isAPIError },
-    '../authentication/resource-session': operations };
+    '../authentication/session-access': operations };
   const loadedModule = { exports: {} };
   const load = name => { assert.ok(Object.hasOwn(dependencies, name), `Unexpected import ${name}`); return dependencies[name]; };
   new Function('module', 'exports', 'require', 'Response', 'Headers', 'TextDecoder', 'Uint8Array',

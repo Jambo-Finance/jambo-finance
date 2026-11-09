@@ -71,7 +71,7 @@ if (process.env.AUTH_TEST_REPORT_DIRECTORY) {
   assert.equal(reportDirectory, await fs.realpath(path.join(app, 'test-results/authentication')), 'Only the runner-owned report directory is allowed');
 }
 const sourceFiles = [
-  ...(await fs.readdir(path.join(app, 'src/server-adapters/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server-adapters/authentication/${name}`),
+  ...(await fs.readdir(path.join(app, 'src/server/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server/authentication/${name}`),
   'apps/web/src/database/authentication.ts',
   'apps/web/src/database/session-references.ts',
   ...(await fs.readdir(path.join(app, 'migrations'))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort().map((name) => `apps/web/migrations/${name}`),
@@ -308,15 +308,15 @@ try {
     const httpModule = createRequire(import.meta.url)(moduleName);
     for (const method of ['request', 'get']) httpModule[method] = () => { state.networkAttempts++; throw new Error('External network forbidden'); };
   }
-  const authDirectory = path.join(app, 'src/server-adapters/authentication');
+  const authDirectory = path.join(app, 'src/server/authentication');
   await build({
     stdin: {
-      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './resource-session';",
+      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access';",
       resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
     }, outfile: runtimePath,
     bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
     plugins: [{ name: 'isolate-server-infrastructure', setup(builder) {
-      builder.onLoad({ filter: /[/\\]session-evidence\.ts$/ }, async ({ path: source }) => ({
+      builder.onLoad({ filter: /[/\\]factor-evidence\.ts$/ }, async ({ path: source }) => ({
         contents: (await transform(await fs.readFile(source, 'utf8'), {
           loader: 'ts', target: 'node24', define: { Date: `globalThis.${key}.proofDate` },
         })).code,
@@ -325,8 +325,8 @@ try {
       builder.onResolve({ filter: /^server-only$/ }, () => ({ path: 'server-only', namespace: 'probe' }));
       builder.onResolve({ filter: /^better-auth\/minimal$/ }, () => ({ path: 'better-auth', namespace: 'probe' }));
       builder.onResolve({ filter: /^next\/server$/ }, () => ({ path: 'next-server', namespace: 'probe' }));
-      builder.onResolve({ filter: /^\.\.\/database$/ }, ({ importer }) => importer.includes('server-adapters/authentication/') ? ({ path: 'database', namespace: 'probe' }) : undefined);
-      builder.onResolve({ filter: /^\.\/email$/ }, ({ importer }) => importer.includes('server-adapters/authentication/') ? ({ path: 'email', namespace: 'probe' }) : undefined);
+      builder.onResolve({ filter: /^\.\.\/database$/ }, ({ importer }) => importer.includes('server/authentication/') ? ({ path: 'database', namespace: 'probe' }) : undefined);
+      builder.onResolve({ filter: /^\.\/email$/ }, ({ importer }) => importer.includes('server/authentication/') ? ({ path: 'email', namespace: 'probe' }) : undefined);
       builder.onLoad({ filter: /.*/, namespace: 'probe' }, ({ path: module }) => ({ contents: {
         'server-only': '',
         'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;}};}`,

@@ -11,6 +11,12 @@ state; initiator, affected object, recipient and responsible person; surrounding
 labels; permitted recovery; language/register; tax year/jurisdiction if relevant.
 Read only the project sources needed to verify those facts.
 
+For each new factual claim, identify its current code/requirement source in the
+internal brief. A proposal or dated receipt is not proof of current behavior.
+If the source does not establish the claim, flag the uncertainty or missing
+decision; do not fill the gap with a plausible feature, cause, promise or statistic.
+Keep these source notes out of visitor-facing wording.
+
 List protected concepts and approved vocabulary before drafting. In this project,
 account verification, current access, case assignment, document custody, taxpayer
 identity, review and signing are distinct. Public copy must not promise a provider,
@@ -34,6 +40,11 @@ Identify boilerplate, vague reassuring claims, inflated promises, corporate fill
 repetitive slogans and unnatural fragments. Humanizer-style pattern detection is
 a prompt for judgment, not a banned-word regex or permission to rewrite product facts.
 Required statutory or approved terms may be the clearest accurate choice.
+
+Vale's project rules flag a small set of English stock phrases for review. A
+warning may justify clearer wording after checking the actual action and source;
+it never proves a claim false. Preserve legal/security qualifiers and reviewed
+terms. Zero warnings means only that these phrases were not found in checked literals.
 
 For uncertain delivery, preserve uncertainty and the safe retry behavior without
 exposing idempotency/request-key machinery. Do not invent the cause of an error.

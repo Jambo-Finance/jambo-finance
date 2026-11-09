@@ -150,12 +150,12 @@ export async function createNeonBrowserFlow(input) {
       const session = await auth.api.getSession({ headers: copied, query: { disableCookieCache: true, disableRefresh: true } });
       const person = plan.find(value => value.email === session?.user.email);
       check(person, 'CURRENT_PLANNED_NATIVE_IDENTITY_REQUIRED');
-      const status = await runtime.readOnboardingStatus(copied), binding = await runtime.resolveCurrentSession(copied);
+      const status = await runtime.readAccountSetupStatus(copied), binding = await runtime.resolveCurrentSession(copied);
       return inspect(async () => {
         const stored = await drizzle({ client: migrator }).transaction(async tx => {
           await tx.execute(sql`SELECT id FROM public."user" WHERE id=${binding.userId} FOR SHARE`);
           await runtime.recheckCurrentSession(tx, binding);
-          await runtime.recheckSetupForTaxFilingCase(tx, binding);
+          await runtime.recheckTaxFilingCaseSessionAccess(tx, binding);
           return (await tx.execute(sql`SELECT u.id,u.email,u.email_verified,s.id AS session_id
             FROM public."user" u JOIN public.session s ON s.user_id=u.id
             WHERE u.id=${session.user.id} AND s.id=${session.session.id} AND s.token=${session.session.token}
@@ -301,7 +301,7 @@ export async function createNeonBrowserFlow(input) {
           const staffId = registered.get('staff').userId;
           await inspect(() => drizzle({ client: migrator }).transaction(async tx => {
             for (const id of [actor.userId, staffId].sort()) await tx.execute(sql`SELECT id FROM public."user" WHERE id=${id} FOR NO KEY UPDATE`);
-            await runtime.recheckCurrentSession(tx, binding); await runtime.recheckSetupForTaxFilingCase(tx, binding);
+            await runtime.recheckCurrentSession(tx, binding); await runtime.recheckTaxFilingCaseSessionAccess(tx, binding);
             const manager = (await tx.execute(sql`SELECT status,can_handle_support,can_manage_support FROM public.staff_access
               WHERE user_id=${actor.userId} FOR UPDATE`)).rows[0];
             check(manager?.status === 'active' && manager.can_handle_support && manager.can_manage_support, 'CURRENT_SYNTHETIC_FOUNDER_REQUIRED');
@@ -320,7 +320,7 @@ export async function createNeonBrowserFlow(input) {
                 && audit.length === 1 && audit[0].actor_user_id === actor.userId && audit[0].subject_user_id === staffId
                 && audit[0].action === 'staff.approved', 'SYNTHETIC_STAFF_RETRY_STATE_CHANGED');
             }
-            await runtime.recheckSetupForTaxFilingCase(tx, binding);
+            await runtime.recheckTaxFilingCaseSessionAccess(tx, binding);
           }));
           phase = 'BROWSER_PREPARED'; await persist();
         })().finally(() => { preparing = undefined; });

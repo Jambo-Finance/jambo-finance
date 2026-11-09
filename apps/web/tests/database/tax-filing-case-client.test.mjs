@@ -174,8 +174,8 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
     const first = await runtime.createTaxFilingCase(client.headers, command);
     const second = await runtime.createTaxFilingCase(otherClient.headers, command);
     assert.notEqual(first.taxFilingCase.id, second.taxFilingCase.id);
-    await denied(() => runtime.readTaxFilingCaseWorkspace(otherClient.headers, { taxFilingCaseId: first.taxFilingCase.id }));
-    await denied(() => runtime.readTaxFilingCaseWorkspace(client.headers, { taxFilingCaseId: second.taxFilingCase.id }));
+    await denied(() => runtime.readTaxFilingCaseConversation(otherClient.headers, { taxFilingCaseId: first.taxFilingCase.id }));
+    await denied(() => runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: second.taxFilingCase.id }));
   });
   await t.test('new request keys permit separate tax filing cases for the same creator and year', async () => {
     const first = await newTaxFilingCase();
@@ -287,7 +287,7 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
         clientRequestId: randomUUID(), body: 'Synthetic staff reply' }),
     ]);
     assert.deepEqual(results.map((message) => message.number).sort(), ['1', '2']);
-    const history = await runtime.readTaxFilingCaseWorkspace(client.headers, { taxFilingCaseId: filing.taxFilingCase.id });
+    const history = await runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.taxFilingCase.id });
     assert.deepEqual(history.messages.map((message) => message.number), ['1', '2']);
     assert.deepEqual(await taxFilingCaseState(filing.taxFilingCase.id), { revision: 2, last_message_number: '2', messages: 2, audits: 5 });
   });
@@ -299,7 +299,7 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
     const before = await taxFilingCaseState(filing.taxFilingCase.id);
     await denied(() => runtime.replyAsClient(client.headers, command));
     await denied(() => runtime.replyAsClient(client.headers, { ...command, body: 'Changed revoked retry' }));
-    await denied(() => runtime.readTaxFilingCaseWorkspace(client.headers, { taxFilingCaseId: filing.taxFilingCase.id }));
+    await denied(() => runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.taxFilingCase.id }));
     assert.deepEqual(await taxFilingCaseState(filing.taxFilingCase.id), before);
   });
   await t.test('regrant advances membership generation and cannot revive an old queued request', async () => {
@@ -328,7 +328,7 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
     await denied(() => runtime.replyAsClient(client.headers, oldRequest));
     const saved = await runtime.replyAsClient(client.headers, reply(filing, { membershipRevision: 3 }));
     assert.equal(saved.number, '2');
-    assert.equal((await runtime.readTaxFilingCaseWorkspace(client.headers, { taxFilingCaseId: filing.taxFilingCase.id })).access.membershipRevision, 3);
+    assert.equal((await runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.taxFilingCase.id })).access.membershipRevision, 3);
   });
   await t.test('client revocation winning the tax filing case lock denies a queued reply', async () => {
     const filing = await newTaxFilingCase();
@@ -378,7 +378,7 @@ test('client tax filing cases: creation, replies, retries and revocation', { tim
       const before = await taxFilingCaseState(filing.taxFilingCase.id);
       assert.equal((await runtime.native(method, person)).status, 200);
       await denied(() => runtime.replyAsClient(person.headers, command), 401);
-      await denied(() => runtime.readTaxFilingCaseWorkspace(person.headers, { taxFilingCaseId: filing.taxFilingCase.id }), 401);
+      await denied(() => runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.taxFilingCase.id }), 401);
       await denied(() => runtime.createTaxFilingCase(person.headers, creation()), 401);
       assert.deepEqual(await taxFilingCaseState(filing.taxFilingCase.id), before);
     }

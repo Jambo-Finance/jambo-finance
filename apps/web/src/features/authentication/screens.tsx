@@ -1,0 +1,422 @@
+'use client';
+
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useTranslations } from 'next-intl';
+import { Button } from '@/components/controls/button';
+import { PasswordField } from '@/components/controls/password-field';
+import { TextField } from '@/components/controls/text-field';
+import { VerificationCodeField } from '@/components/controls/verification-code-field';
+import { Link, useRouter } from '@/localization/navigation';
+import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
+import type { AuthenticationScreen } from './contracts';
+import { canOpenAccountSetupScreen, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
+
+function useOnboardingNavigation() {
+  const controller = useAuthenticationFlow();
+  const router = useRouter();
+  return (screen: AuthenticationScreen) => {
+    if (controller.native) controller.native.navigate(screen);
+    else if (screen in onboardingRoutes) router.push(onboardingRoutes[screen as AccountSetupScreen]);
+  };
+}
+
+function CurrentPasswordField({ name = 'currentPassword', disabled = false, signIn = false }: {
+  name?: string; disabled?: boolean; signIn?: boolean;
+}) {
+  const common = useTranslations('Common');
+  return <PasswordField name={name} label={common(signIn ? 'native.passwordLabel' : 'native.currentPasswordLabel')}
+    showPasswordLabel={common('native.showPassword')} hidePasswordLabel={common('native.hidePassword')}
+    showPasswordText={common('native.show')} hidePasswordText={common('native.hide')}
+    autoComplete='current-password' required disabled={disabled} />;
+}
+
+function MessageText({ message }: { message: string }) {
+  const page = useTranslations('Page');
+  const common = useTranslations('Common');
+  return message.startsWith('native.') ? common(message) : page(message);
+}
+
+function useOnboardingAction(fallback = 'requestError') {
+  const native = useAuthenticationFlow().native;
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const inFlight = useRef(false);
+  const lifecycle = useRef(0);
+  useEffect(()=>()=>{lifecycle.current++;},[]);
+  async function run(work:()=>Promise<OnboardingResult>, onSuccess?:()=>void, successMessage = '') {
+    if (inFlight.current || native?.busy) return false;
+    const started = lifecycle.current;
+    const isCurrent = ()=>lifecycle.current === started;
+    inFlight.current = true; setPending(true); setError(''); setNotice('');
+    try {
+      const result = await work();
+      if (!isCurrent()) return false;
+      if (!result.ok) { setError(result.message); return false; }
+      setNotice(successMessage); onSuccess?.(); return true;
+    } catch { if (isCurrent()) setError(fallback); return false; }
+    finally { if (isCurrent()) {inFlight.current = false; setPending(false);} }
+  }
+  return { pending: pending || Boolean(native?.busy), error, notice, setError, setNotice, run };
+}
+
+function Messages({ error, notice }: { error:string; notice:string }) {
+  return <>
+    {error && <p className={error === 'validationError' ? 'sr-only':'authentication-status'} data-tone='error' role='alert'><MessageText message={error} /></p>}
+    {notice && <p className='authentication-status' data-tone='success' role='status'><MessageText message={notice} /></p>}
+  </>;
+}
+function Actions({ children }: { children:ReactNode }) { return <div className='authentication-actions'>{children}</div>; }
+function readFormText(form:HTMLFormElement, name:string) { return String(new FormData(form).get(name) ?? ''); }
+
+function RegistrationForm() {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const action = useOnboardingAction();
+  const navigate = useOnboardingNavigation();
+  const [errors, setErrors] = useState<Partial<Record<keyof RegistrationValues,string>>>({});
+  async function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const values = { name:readFormText(form,'name'), email:readFormText(form,'email'), password:readFormText(form,'password'), confirmPassword:readFormText(form,'confirmPassword') };
+    const nextErrors = validateRegistration(values); setErrors(nextErrors);
+    if (Object.keys(nextErrors).length) {
+      action.setError('validationError');
+      const field = form.elements.namedItem(Object.keys(nextErrors)[0]);
+      if (field instanceof HTMLElement) field.focus();
+      return;
+    }
+    await action.run(()=>controller.register(values), ()=>{form.reset();navigate('email-verification');});
+  }
+  return <form method='post' className='authentication-form' noValidate onSubmit={submit} aria-busy={action.pending}>
+    <div className='authentication-fields'>
+    <TextField name='name' label={t('nameLabel')} autoComplete='name' required maxLength={200} disabled={action.pending} error={errors.name && t(errors.name)} />
+    <TextField name='email' label={t('emailLabel')} hint={t('emailHint')} type='email' autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254} disabled={action.pending} error={errors.email && t(errors.email)} />
+    <PasswordField name='password' label={t('passwordLabel')} hint={t('passwordHint')}
+      showPasswordLabel={t('showPassword')} hidePasswordLabel={t('hidePassword')}
+      showPasswordText={t('showPasswordText')} hidePasswordText={t('hidePasswordText')}
+      autoComplete='new-password' required minLength={8} maxLength={128} disabled={action.pending} error={errors.password && t(errors.password)} />
+    <PasswordField name='confirmPassword' label={t('confirmPasswordLabel')}
+      showPasswordLabel={t('showConfirmationPassword')} hidePasswordLabel={t('hideConfirmationPassword')}
+      showPasswordText={t('showPasswordText')} hidePasswordText={t('hidePasswordText')}
+      autoComplete='new-password' required maxLength={128} disabled={action.pending} error={errors.confirmPassword && t(errors.confirmPassword)} />
+    </div>
+    <Messages error={action.error} notice={action.notice} />
+    <Actions><Button type='submit' disabled={action.pending}>{t(action.pending ? 'pending' : 'submit')}<span aria-hidden='true'>→</span></Button></Actions>
+    <p className='authentication-footer'>{t('signInPrompt')} <button type='button' className='authentication-secondary-link'
+      disabled={!controller.native} title={controller.native ? undefined : common('signInNext')}
+      onClick={()=>navigate('sign-in')}>{t('signInLink')}</button></p>
+  </form>;
+}
+
+function EmailVerificationPanel() {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const navigate = useOnboardingNavigation();
+  const action = useOnboardingAction('sendError');
+  const [now, setNow] = useState(()=>Date.now());
+  const remaining = Math.max(0, Math.ceil((controller.resendAvailableAt-now)/1000));
+  useEffect(()=>{
+    if (!controller.resendAvailableAt) return;
+    const timer = setInterval(()=>{
+      const time = Date.now(); setNow(time);
+      if (time >= controller.resendAvailableAt) clearInterval(timer);
+    },500);
+    return ()=>clearInterval(timer);
+  },[controller.resendAvailableAt]);
+  if (controller.native) return <div className='authentication-form' aria-busy={action.pending}>
+    {controller.progress.email && <p className='authentication-hint'>{common('native.verificationAddress',{email:controller.progress.email})}</p>}
+    <p className='authentication-hint'>{common('native.verificationInstructions')}</p>
+    <Messages error={action.error} notice={action.notice} />
+    <Actions><Button disabled={action.pending} onClick={()=>navigate('sign-in')}>{common('native.continueToSignIn')}</Button></Actions>
+    <Actions><Button variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
+      onClick={()=>void action.run(()=>controller.resendEmail(),()=>setNow(Date.now()),'resent')}>
+      {remaining>0 ? t('cooldown',{seconds:remaining}) : t('resend')}
+    </Button></Actions>
+    <button type='button' className='authentication-secondary-link' onClick={()=>navigate('registration')}>{t('changeEmail')}</button>
+  </div>;
+  return <div className='authentication-form' aria-busy={action.pending}>
+    <p className='authentication-hint'>{t('sentTo',{email:controller.progress.email})}</p>
+    <Messages error={action.error} notice={action.notice} />
+    {controller.progress.emailVerified ? <>
+      <p className='authentication-status' data-tone='success' role='status'>{t('verified')}</p>
+      <Actions><Button asChild><Link href='/setup-authenticator'>{t('continue')}<span aria-hidden='true'>→</span></Link></Button></Actions>
+    </> : <>
+      <Actions><Button disabled={action.pending} onClick={()=>void action.run(()=>controller.checkEmail())}>{t(action.pending ? 'checking':'checkStatus')}</Button></Actions>
+      <Actions><Button variant='secondary' disabled={action.pending || remaining>0} onClick={()=>void action.run(()=>controller.resendEmail(),()=>setNow(Date.now()),'resent')}>
+        {remaining>0 ? t('cooldown',{seconds:remaining}) : t('resend')}
+      </Button></Actions>
+      <Link className='authentication-secondary-link' href='/register'>{t('changeEmail')}</Link>
+    </>}
+  </div>;
+}
+
+function AuthenticatorSetupPanel() {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const navigate = useOnboardingNavigation();
+  const action = useOnboardingAction();
+  const [manual, setManual] = useState(false);
+  const [codeError, setCodeError] = useState('');
+  async function submit(event:FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const code = readFormText(form,'authenticatorCode').replace(/\s/g,'');
+    if (!/^\d{6}$/.test(code)) {
+      setCodeError('codeInvalid');
+      const input = form.elements.namedItem('authenticatorCode'); if (input instanceof HTMLElement) input.focus();
+      return;
+    }
+    setCodeError('');
+    await action.run(()=>controller.verifyAuthenticator(code),()=>{form.reset();navigate('recovery-codes');});
+  }
+  if (controller.native && !controller.native.hasEnrollment) {
+    const native = controller.native;
+    const pendingSetup = native.status.state === 'authenticated' && native.status.authenticator === 'pending';
+    return <div className='authentication-form'>
+      <p className='authentication-hint'>{common(pendingSetup ? 'native.pendingSetupHint' : 'native.initializeSetupHint')}</p>
+      <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
+        event.preventDefault();
+        const form = event.currentTarget;
+        const password = readFormText(form,'currentPassword');
+        if (!password) { action.setError('native.passwordRequired'); return; }
+        void action.run(()=>native.initializeAuthenticator(password),()=>form.reset());
+      }}>
+        <CurrentPasswordField disabled={action.pending || native.busy} />
+        <Messages error={action.error} notice={action.notice} />
+        <Actions><Button type='submit' disabled={action.pending || native.busy}>
+          {common(action.pending ? 'native.preparingSetup' : pendingSetup ? 'native.restoreSetup' : 'native.initializeSetup')}
+        </Button></Actions>
+      </form>
+      {pendingSetup && <form method='post' className='authentication-form' noValidate onSubmit={submit} aria-busy={action.pending}>
+        <p className='authentication-hint'>{common('native.alreadyScannedHint')}</p>
+        <VerificationCodeField name='authenticatorCode' label={t('codeLabel')} hint={t('codeHint')}
+          required disabled={action.pending || native.busy} error={codeError ? t(codeError) : undefined} />
+        <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'verifying' : 'verify')}</Button></Actions>
+      </form>}
+    </div>;
+  }
+  return <form method='post' className='authentication-form' noValidate onSubmit={submit} aria-busy={action.pending}>
+    <p className='authentication-hint'>{t('scanInstruction')}</p>
+    {manual ? <div className='authentication-field'><span className='authentication-label'>{t('setupKeyLabel')}</span>
+      <code className='authentication-setup-key'>{controller.enrollment.manualKey}</code>
+      <Button variant='secondary' disabled={action.pending} onClick={()=>void action.run(async()=>{
+        try { await navigator.clipboard.writeText(controller.enrollment.manualKey); return {ok:true}; }
+        catch { return {ok:false,message:'copyError'}; }
+      },undefined,'keyCopied')}>{t('copyKey')}</Button>
+    </div> : <figure className='authentication-qr-figure'>
+      <div className='authentication-qr' role='img' aria-label={t('qrLabel')}>{controller.enrollment.qr}</div>
+      {controller.testData && <figcaption className='authentication-hint'>{common('sampleQr')}</figcaption>}
+    </figure>}
+    <button type='button' className='authentication-secondary-link' aria-pressed={manual} onClick={()=>setManual(!manual)}>{t(manual ? 'showQr':'showManual')}</button>
+    <VerificationCodeField name='authenticatorCode' label={t('codeLabel')} hint={t('codeHint')} required disabled={action.pending} error={codeError ? t(codeError):undefined} />
+    <Messages error={action.error} notice={action.notice} />
+    <Actions><Button type='submit' disabled={action.pending}>{t(action.pending ? 'verifying':'verify')}<span aria-hidden='true'>→</span></Button></Actions>
+  </form>;
+}
+
+function RecoveryCodesPanel() {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const navigate = useOnboardingNavigation();
+  const action = useOnboardingAction();
+  const [checkedVersion, setCheckedVersion] = useState<string|null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const codeList = useRef<HTMLUListElement>(null);
+  const acknowledged = checkedVersion === controller.progress.recoveryVersion;
+  const hasCodes = controller.recoveryCodes.length > 0;
+  async function copyCodes():Promise<OnboardingResult> {
+    try { await navigator.clipboard.writeText(controller.recoveryCodes.join('\n')); return {ok:true}; }
+    catch { return {ok:false,message:'copyError'}; }
+  }
+  async function downloadCodes():Promise<OnboardingResult> {
+    let url:string|undefined;
+    try {
+      const header = controller.testData ? common('previewDescription')+'\n\n' : '';
+      url = URL.createObjectURL(new Blob([header+t('heading')+'\n\n'+controller.recoveryCodes.join('\n')+'\n'],{type:'text/plain;charset=utf-8'}));
+      const anchor = document.createElement('a'); anchor.href=url;
+      anchor.download=controller.testData ? 'jambo-recovery-codes-preview.txt':'jambo-recovery-codes.txt';
+      document.body.append(anchor); anchor.click(); anchor.remove(); return {ok:true};
+    } catch { return {ok:false,message:'downloadError'}; }
+    finally { if (url) { const attachmentUrl=url; setTimeout(()=>URL.revokeObjectURL(attachmentUrl),0); } }
+  }
+  return <div className='authentication-form' aria-busy={action.pending}>
+    <p className='authentication-hint'>{t('storageHint')}</p>
+    {controller.native && !hasCodes && <p role='status' className='authentication-status'>{common('native.codesUnavailable')}</p>}
+    {hasCodes && <ul ref={codeList} tabIndex={-1} className='authentication-code-list' aria-label={t('codesLabel')}>{controller.recoveryCodes.map((code)=><li key={code}><code className='authentication-code'>{code}</code></li>)}</ul>}
+    <Actions>
+      <Button variant='secondary' disabled={action.pending || !hasCodes} onClick={()=>void action.run(copyCodes,undefined,'copied')}>{t('copy')}</Button>
+      <Button variant='secondary' disabled={action.pending || !hasCodes} onClick={()=>void action.run(downloadCodes,undefined,'downloaded')}>{t('download')}</Button>
+    </Actions>
+    <Messages error={action.error} notice={action.notice} />
+    <form method='post' className='authentication-form' noValidate onSubmit={(event)=>{
+      event.preventDefault();
+      if (!hasCodes || !acknowledged) { action.setError('acknowledgementRequired'); return; }
+      const version = controller.progress.recoveryVersion;
+      void action.run(()=>controller.acknowledgeRecoveryCodes(version),()=>navigate('passkey-setup'));
+    }}>
+      <label className='authentication-checkbox'><input type='checkbox' checked={acknowledged && hasCodes} disabled={action.pending || !hasCodes}
+        onChange={(event)=>{setCheckedVersion(event.target.checked ? controller.progress.recoveryVersion:null);action.setError('');}} />{t('acknowledge')}</label>
+      <Actions><Button type='submit' disabled={action.pending || !hasCodes}>{t(action.pending ? 'pending':'continue')}<span aria-hidden='true'>→</span></Button></Actions>
+    </form>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>{action.setError('');action.setNotice('');dialog.current?.showModal();}}>{t('regenerate')}</button>
+    <dialog ref={dialog} className='authentication-dialog' aria-labelledby='regenerate-title' aria-describedby='regenerate-description'>
+      <form method='post' className='authentication-form' noValidate onSubmit={(event)=>{
+        event.preventDefault();
+        const form = event.currentTarget;
+        const password = controller.native ? readFormText(form,'currentPassword') : undefined;
+        if (controller.native && !password) { action.setError('native.passwordRequired'); return; }
+        void action.run(()=>controller.regenerateRecoveryCodes(password),()=>{
+          form.reset();setCheckedVersion(null);dialog.current?.close();codeList.current?.focus({preventScroll:true});
+        },'regenerated');
+      }}>
+      <h2 id='regenerate-title'>{t('regenerate')}</h2><p id='regenerate-description'>{t('regenerateConfirm')}</p>
+      {controller.native && <CurrentPasswordField disabled={action.pending || controller.native.busy} />}
+      {action.error && <p role='alert' className='authentication-error'><MessageText message={action.error} /></p>}
+      <Actions>
+        <Button variant='secondary' disabled={action.pending} onClick={()=>dialog.current?.close()}>{common('cancel')}</Button>
+        <Button type='submit' disabled={action.pending}>{t(action.pending ? 'regenerating':'regenerate')}</Button>
+      </Actions>
+      </form>
+    </dialog>
+  </div>;
+}
+
+function PasskeySetupPanel() {
+  const t = useTranslations('Page');
+  const controller = useAuthenticationFlow();
+  const action = useOnboardingAction();
+  const navigate = useOnboardingNavigation();
+  return <form method='post' className='authentication-form' onSubmit={(event)=>{
+    event.preventDefault(); const name=readFormText(event.currentTarget,'passkeyName').trim();
+    void action.run(()=>controller.addPasskey(name));
+  }} aria-busy={action.pending}>
+    <p className='authentication-hint'>{t('deviceHint')}</p>
+    {controller.progress.passkey === 'added' ? <>
+      <p role='status' className='authentication-status' data-tone='success'>{t('added')}</p>
+      <Messages error={action.error} notice={action.notice} />
+      <Actions>{controller.native ? <Button onClick={()=>navigate('setup-complete')}>{t('continue')}<span aria-hidden='true'>→</span></Button>
+        : <Button asChild><Link href='/setup-complete'>{t('continue')}<span aria-hidden='true'>→</span></Link></Button>}</Actions>
+    </> : <>
+      <TextField name='passkeyName' label={t('nameLabel')} hint={t('nameHint')} maxLength={80} autoComplete='off' disabled={action.pending} />
+      <Messages error={action.error} notice={action.notice} />
+      <Actions><Button type='submit' disabled={action.pending}>{t(action.pending ? 'adding':'add')}<span aria-hidden='true'>→</span></Button></Actions>
+      <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>{controller.skipPasskey();navigate('setup-complete');}}>{t('skip')}</button>
+    </>}
+  </form>;
+}
+
+function SetupCompletePanel() {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const [finished, setFinished] = useState(false);
+  return <div className='authentication-form'>
+    <ul className='authentication-completion-list'>{['emailVerified','authenticatorConfirmed','recoveryCodesSaved',controller.progress.passkey === 'added' ? 'passkeyAdded':'passkeySkipped'].map((key)=><li key={key}><span aria-hidden='true'>✓</span>{t(key)}</li>)}</ul>
+    <p className='authentication-hint'>{controller.native ? common('native.setupCompleteNotice') : t('readyNotice')}</p>
+    <Actions><Button onClick={()=>{if (controller.native) controller.native.finish();else setFinished(true);}} disabled={finished}>{t('continue')}<span aria-hidden='true'>→</span></Button></Actions>
+    {!controller.native && <>{finished && <p role='status' className='authentication-status'>{common('previewComplete')}</p>}
+        <Link href='/' className='authentication-secondary-link'>{common('backHome')}</Link></>}
+  </div>;
+}
+
+function SignInPanel() {
+  const t = useTranslations('Page');
+  const controller = useAuthenticationFlow();
+  const native = controller.native;
+  const action = useOnboardingAction('native.requestError');
+  if (!native) return null;
+  return <div className='authentication-form'>
+    <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
+      event.preventDefault();
+      const form = event.currentTarget;
+      const email = readFormText(form,'email').trim();
+      const password = readFormText(form,'currentPassword');
+      if (!email || !password) { action.setError('native.invalidCredentials'); return; }
+      void action.run(()=>native.signIn(email,password),()=>form.reset());
+    }}>
+      <TextField name='email' label={t('emailLabel')} type='email' defaultValue={controller.progress.email}
+        autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254}
+        disabled={action.pending || native.busy} />
+      <CurrentPasswordField signIn disabled={action.pending || native.busy} />
+      <Messages error={action.error} notice={action.notice} />
+      <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
+    </form>
+    <Actions><Button variant='secondary' disabled={action.pending || native.busy}
+      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
+      onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
+  </div>;
+}
+
+function SignInChallengePanel() {
+  const t = useTranslations('Page');
+  const controller = useAuthenticationFlow();
+  const native = controller.native;
+  const action = useOnboardingAction('native.requestError');
+  const [method, setMethod] = useState<'totp' | 'recovery-code'>('totp');
+  if (!native) return null;
+  return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
+    event.preventDefault();
+    const form = event.currentTarget;
+    const code = readFormText(form,'signInCode').trim();
+    if (!code || (method === 'totp' && !/^\d{6}$/.test(code))) { action.setError('native.codeInvalid'); return; }
+    void action.run(()=>native.verifyChallenge(code,method),()=>form.reset());
+  }}>
+    {method === 'totp'
+      ? <VerificationCodeField key='totp' name='signInCode' label={t('codeLabel')} hint={t('codeHint')}
+          required disabled={action.pending || native.busy} />
+      : <TextField key='recovery-code' name='signInCode' label={t('recoveryLabel')} hint={t('recoveryHint')}
+          autoComplete='off' autoCapitalize='none' spellCheck={false} maxLength={128}
+          required disabled={action.pending || native.busy} />}
+    <Messages error={action.error} notice={action.notice} />
+    <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+      onClick={()=>{setMethod(method === 'totp' ? 'recovery-code' : 'totp');action.setError('');}}>
+      {t(method === 'totp' ? 'useRecovery' : 'useAuthenticator')}
+    </button>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+      onClick={()=>native.navigate('sign-in')}>{t('backToSignIn')}</button>
+  </form>;
+}
+
+const panels = {
+  registration:RegistrationForm, 'email-verification':EmailVerificationPanel,
+  'authenticator-setup':AuthenticatorSetupPanel, 'recovery-codes':RecoveryCodesPanel,
+  'passkey-setup':PasskeySetupPanel, 'setup-complete':SetupCompletePanel,
+  'sign-in':SignInPanel, challenge:SignInChallengePanel,
+};
+
+export function OnboardingScreenContent({ screen }: { screen:AuthenticationScreen }) {
+  const t = useTranslations('Page');
+  const common = useTranslations('Common');
+  const controller = useAuthenticationFlow();
+  const Panel = panels[screen];
+  const native = controller.native;
+  const nativeAccount = native?.status.state === 'authenticated' ? native.status : undefined;
+  const nativeScreenAllowed = ['registration','email-verification','sign-in','challenge'].includes(screen)
+    || (nativeAccount?.account.emailVerified === true && (
+      screen === 'authenticator-setup'
+      || (screen === 'recovery-codes' && nativeAccount.authenticator === 'verified')
+      || (screen === 'passkey-setup' && nativeAccount.authenticator === 'verified'
+        && Boolean(nativeAccount.recoveryCodesVersion)
+        && nativeAccount.recoveryCodesVersion === nativeAccount.recoveryCodesAcknowledgedVersion)
+      || (screen === 'setup-complete' && nativeAccount.setupComplete)
+    ));
+  const screenAllowed = native ? nativeScreenAllowed
+    : screen in onboardingRoutes && canOpenAccountSetupScreen(screen as AccountSetupScreen,controller.progress);
+  return <>
+    {screen in onboardingRoutes && <p className='authentication-step'>{common('step',{current:onboardingScreens.indexOf(screen as AccountSetupScreen)+1,total:onboardingScreens.length})}</p>}
+    <h1 tabIndex={-1} className='authentication-heading'>{t('heading')}</h1>
+    <p className='authentication-description'>{t('description')}</p>
+    {screenAllowed ? <Panel /> : <div className='authentication-form'>
+      <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
+      <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>
+        : <Button asChild><Link href='/register'>{common('start')}</Link></Button>}</Actions>
+    </div>}
+  </>;
+}

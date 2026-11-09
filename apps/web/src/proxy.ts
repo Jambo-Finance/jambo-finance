@@ -1,14 +1,13 @@
 import createMiddleware from 'next-intl/middleware';
 import { NextRequest, NextResponse } from 'next/server';
-import { getLocalAuthenticationOrigin,
-  isLocalAuthenticationPagePath, isLocalAuthenticationRequest } from './configuration/local-authentication';
+import { isAuthenticationPagePath, isAuthenticationRequest } from './configuration/authentication-access';
 import { routing } from './localization/routing';
 
 const handleLocaleRouting = createMiddleware(routing);
 
 export default function proxy(request: NextRequest) {
-  if (getLocalAuthenticationOrigin() && isLocalAuthenticationPagePath(request.nextUrl.pathname)) {
-    if (!isLocalAuthenticationRequest(request)) {
+  if (isAuthenticationPagePath(request.nextUrl.pathname)) {
+    if (!isAuthenticationRequest(request)) {
       return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
     }
   }

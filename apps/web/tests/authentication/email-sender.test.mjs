@@ -10,7 +10,7 @@ import { fileURLToPath, URL } from 'node:url';
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const typescript = requireApp('typescript');
-const source = await readFile(path.join(app, 'src/server-adapters/email.ts'), 'utf8');
+const source = await readFile(path.join(app, 'src/server/email.ts'), 'utf8');
 const compiled = typescript.transpileModule(source, {
   fileName: 'email.ts', reportDiagnostics: true,
   compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },

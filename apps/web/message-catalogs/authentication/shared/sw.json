@@ -35,6 +35,7 @@
     "email-invalid": "Kiungo batili cha barua pepe",
     "native": {
       "requestError": "Hatukuweza kukamilisha ombi. Jaribu tena.",
+      "registrationRestricted": "Kwa sasa, unaweza kujisajili kwa barua pepe za majaribio zilizoidhinishwa pekee.",
       "invalidCredentials": "Hatukuweza kukuingiza kwenye akaunti. Angalia barua pepe na nenosiri lako, kisha ujaribu tena.",
       "passwordRequired": "Weka nenosiri lako la sasa ili kuendelea.",
       "signInRequired": "Ingia tena ili kuendelea kuandaa akaunti yako.",

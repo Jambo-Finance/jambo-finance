@@ -4,7 +4,7 @@ import {
   primaryKey, uniqueIndex, index, check, foreignKey,
 } from 'drizzle-orm/pg-core';
 import { user } from './authentication';
-import { staffAccess } from './staff';
+import { staffAccess } from './staff-access';
 
 const userRef = (name: string) =>
   text(name).references(() => user.id, { onDelete: 'restrict' });
