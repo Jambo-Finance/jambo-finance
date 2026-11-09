@@ -15,7 +15,7 @@
   "submit": "Save new password",
   "pending": "Saving new password…",
   "completedHeading": "Password changed",
-  "completed": "Sign in again to continue. Password sign-in still requires your authenticator when it is set up.",
+  "completed": "Sign in again to continue. If you have set up an authenticator, password sign-in still needs an authenticator code or one unused recovery code.",
   "invalidHeading": "Request a new reset link",
   "invalidLink": "This reset link cannot be used. Request a new link.",
   "requestAnother": "Request a new link",

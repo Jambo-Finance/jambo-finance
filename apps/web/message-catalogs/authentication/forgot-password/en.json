@@ -5,7 +5,7 @@
   },
   "introduction": {
     "heading": "A clear way back.",
-    "description": "Use your account email to request a new password."
+    "description": "Use your account email to request a password reset link."
   },
   "heading": "Reset your password",
   "description": "Enter your account email to request a password reset link.",

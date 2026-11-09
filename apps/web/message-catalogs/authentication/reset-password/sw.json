@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Chagua nenosiri jipya | Jambo Finance",
-    "description": "Chagua nenosiri jipya kwa kiungo chako cha Jambo Finance."
+    "description": "Tumia kiungo cha kuweka nenosiri upya ili kuchagua nenosiri jipya la akaunti yako ya Jambo Finance."
   },
   "introduction": {
     "heading": "Nenosiri jipya.\nAkaunti ileile.",
@@ -15,7 +15,7 @@
   "submit": "Hifadhi nenosiri jipya",
   "pending": "Tunahifadhi nenosiri jipya…",
   "completedHeading": "Nenosiri limebadilishwa",
-  "completed": "Ingia tena ili kuendelea. Ukiingia kwa nenosiri, bado utahitaji programu yako ya uthibitishaji ikiwa umeiunganisha.",
+  "completed": "Ingia tena ili kuendelea. Ikiwa umeunganisha programu ya uthibitishaji, ukiingia kwa nenosiri bado utahitaji msimbo wa programu hiyo au msimbo mmoja wa kurejesha akaunti ambao hujautumia.",
   "invalidHeading": "Omba kiungo kipya",
   "invalidLink": "Kiungo hiki hakiwezi kutumika. Omba kiungo kipya.",
   "requestAnother": "Omba kiungo kipya",
