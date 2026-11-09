@@ -46,8 +46,8 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
       if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       throw requestFailed(502);
     }
-    if (!record(value) || (operation === 'read'
-      && (typeof value.viewerUserId !== 'string' || !value.viewerUserId || !record(value.workspace)))) {
+    if (!record(value) || typeof value.viewerUserId !== 'string' || !value.viewerUserId
+      || (operation === 'read' && !record(value.workspace))) {
       throw requestFailed(502);
     }
     return value as T;

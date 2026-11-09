@@ -144,7 +144,7 @@ function createSyntheticEngine() {
       await before(signal);
       const record = getCase(input.taxFilingCaseId);
       authorizeInternal(record);
-      return teamPage(record, input.cursor);
+      return { ...teamPage(record, input.cursor), viewerUserId: viewerIds[engine.viewer] };
     },
     async staff(input, signal) {
       await before(signal);
@@ -152,7 +152,7 @@ function createSyntheticEngine() {
       if (engine.viewer !== 'founder') throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
       const rows = directory.filter((person) => !input.afterUserId || person.userId > input.afterUserId);
       const staff = rows.slice(0, 25);
-      return { staff: clone(staff), nextAfterUserId: rows.length > 25 ? staff.at(-1)!.userId : null };
+      return { viewerUserId: viewerIds[engine.viewer], staff: clone(staff), nextAfterUserId: rows.length > 25 ? staff.at(-1)!.userId : null };
     },
     async reply(input, signal) {
       await before(signal);
@@ -163,7 +163,7 @@ function createSyntheticEngine() {
       const previous = replyRetries.get(key);
       if (previous) {
         if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
-        return clone(previous.receipt);
+        return { ...clone(previous.receipt), viewerUserId: viewerIds[engine.viewer] };
       }
       const message = { id: crypto.randomUUID(), number: String(record.messages.length + 1),
         authorUserId: viewerIds[engine.viewer], body: input.body, createdAt: new Date().toISOString() };
@@ -173,7 +173,7 @@ function createSyntheticEngine() {
         engine.loseReplyReceipt = false;
         throw new TypeError('Synthetic response lost after saving');
       }
-      return clone(message);
+      return { ...clone(message), viewerUserId: viewerIds[engine.viewer] };
     },
     async revoke(input, signal) {
       await before(signal);
@@ -183,14 +183,14 @@ function createSyntheticEngine() {
       const previous = revocationRetries.get(key);
       if (previous) {
         if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
-        return clone(previous.receipt);
+        return { ...clone(previous.receipt), viewerUserId: viewerIds[engine.viewer] };
       }
       if (record.revision !== input.expectedTaxFilingCaseRevision) throw failure(409, 'TAX_FILING_CASE_CHANGED');
       if (!record.grants.some((grant) => grant.id === input.grantId)) throw failure(403, 'TAX_FILING_CASE_ACCESS_DENIED');
       record.grants = record.grants.filter((grant) => grant.id !== input.grantId);
       const receipt = { grantId: input.grantId, taxFilingCaseRevision: ++record.revision };
       revocationRetries.set(key, { input: clone(input), receipt });
-      return clone(receipt);
+      return { ...clone(receipt), viewerUserId: viewerIds[engine.viewer] };
     },
     async assign(input, signal) {
       await before(signal);
@@ -202,7 +202,7 @@ function createSyntheticEngine() {
       const previous = assignmentRetries.get(key);
       if (previous) {
         if (JSON.stringify(previous.input) !== JSON.stringify(input)) throw failure(409, 'REQUEST_KEY_REUSED');
-        return clone(previous.receipt);
+        return { ...clone(previous.receipt), viewerUserId: viewerIds[engine.viewer] };
       }
       if (record.revision !== input.expectedTaxFilingCaseRevision) throw failure(409, 'TAX_FILING_CASE_CHANGED');
       record.grants = record.grants.filter((grant) => grant.member.userId !== selected.userId
@@ -220,7 +220,7 @@ function createSyntheticEngine() {
         engine.loseAssignmentReceipt = false;
         throw new TypeError('Synthetic assignment response lost after saving');
       }
-      return clone(receipt);
+      return { ...clone(receipt), viewerUserId: viewerIds[engine.viewer] };
     },
   };
   const listPort: ConversationListOperations = { async list(input, signal) {

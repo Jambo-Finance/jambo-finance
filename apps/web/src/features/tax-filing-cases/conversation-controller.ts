@@ -76,6 +76,18 @@ export function createConversationController(port: ConversationOperations, optio
     update({ notice: status === 409 ? 'changed' : notice });
     return false;
   }
+  function sameViewer(response: { viewerUserId: string }): boolean {
+    if (!response.viewerUserId || response.viewerUserId !== state.viewerUserId) {
+      // Do not merge another account's facts or retry its mutation through the
+      // old account's retained intent. A fresh read/admission is required.
+      invalidate();
+      // The parent shell can observe the changed native viewer and conceal its
+      // own admission. Only the identifier survives; all case content is gone.
+      if (response.viewerUserId) update({ viewerUserId: response.viewerUserId });
+      return false;
+    }
+    return true;
+  }
   function accept(envelope: ConversationResponse, caseId: string): boolean {
     if (!internal(envelope, caseId)) { invalidate(); return false; }
     if (retainedViewer && retainedViewer !== envelope.viewerUserId) forget();
@@ -102,7 +114,7 @@ export function createConversationController(port: ConversationOperations, optio
     const ticket = start('read');
     try {
       const envelope = await port.read({ taxFilingCaseId: caseId }, ticket.abort.signal);
-      if (!active('read', ticket) || !accept(envelope, caseId)) return;
+      if (!active('read', ticket) || !accept(envelope, caseId) || !active('read', ticket)) return;
       const picker = pendingAssignment ? { ...retainedPicker, open: true, loading: false,
         submitting: false, uncertain: true, error: 'assignmentFailed' as const } : emptyPicker();
       const revocation = pendingRevocation ? { ...retainedRevocation,
@@ -136,8 +148,8 @@ export function createConversationController(port: ConversationOperations, optio
     try {
       const envelope = await port.read({ taxFilingCaseId: view.taxFilingCase.id, after: view.nextAfter }, ticket.abort.signal);
       if (!active('messages', ticket)) return;
-      if (envelope.viewerUserId !== state.viewerUserId) { invalidate(); return; }
-      if (!accept(envelope, view.taxFilingCase.id)) return;
+      if (!sameViewer(envelope)) return;
+      if (!accept(envelope, view.taxFilingCase.id) || !active('messages', ticket)) return;
       const messages = unique([...(state.workspace?.messages ?? []), ...envelope.workspace.messages], (row) => row.id)
         .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
       // Conversation pagination refreshes permission hints, but does not replace
@@ -161,6 +173,7 @@ export function createConversationController(port: ConversationOperations, optio
     try {
       const page = await port.team({ taxFilingCaseId: view.taxFilingCase.id, cursor: view.supportTeam.nextCursor }, ticket.abort.signal);
       if (!active('team', ticket) || state.phase !== 'ready' || !state.workspace?.supportTeam) return;
+      if (!sameViewer(page)) return;
       update({ workspace: { ...state.workspace, supportTeam: { ...page,
         members: unique([...state.workspace.supportTeam.members, ...page.members], (row) => row.userId) } }, loadingTeam: false });
     } catch (error) {
@@ -179,6 +192,7 @@ export function createConversationController(port: ConversationOperations, optio
       const page = await port.staff({ taxFilingCaseId: view.taxFilingCase.id,
         ...(more ? { afterUserId: state.picker.nextAfterUserId! } : {}) }, ticket.abort.signal);
       if (!active('staff', ticket) || !state.workspace?.permissions.pickSupportStaff || !state.picker.open) return;
+      if (!sameViewer(page)) return;
       update({ picker: { ...state.picker, loading: false, staff: more
         ? unique([...state.picker.staff, ...page.staff], (row) => row.userId) : page.staff,
       nextAfterUserId: page.nextAfterUserId } });
@@ -214,6 +228,7 @@ export function createConversationController(port: ConversationOperations, optio
     try {
       const receipt = await port.reply(input, ticket.abort.signal);
       if (!active('reply', ticket) || state.phase !== 'ready' || !state.workspace) return;
+      if (!sameViewer(receipt)) return;
       pendingReply = null; retainedDraft = '';
       update({ draft: '', sending: false, replyUncertain: false, notice: 'sent',
         workspace: { ...state.workspace, messages: unique([...state.workspace.messages, receipt], (row) => row.id) } });
@@ -247,8 +262,9 @@ export function createConversationController(port: ConversationOperations, optio
     const ticket = start('assignment');
     update({ picker: { ...state.picker, submitting: true, uncertain: false, error: null }, notice: null });
     try {
-      await port.assign(input, ticket.abort.signal);
+      const receipt = await port.assign(input, ticket.abort.signal);
       if (!active('assignment', ticket)) return;
+      if (!sameViewer(receipt)) return;
       pendingAssignment = null; retainedPicker = emptyPicker();
       update({ picker: emptyPicker(), notice: null });
       // A known saved assignment must not be submitted again if refresh fails.
@@ -308,8 +324,9 @@ export function createConversationController(port: ConversationOperations, optio
     const ticket = start('revocation');
     update({ revocation: { ...state.revocation, submitting: true, uncertain: false, error: null }, notice: null });
     try {
-      await port.revoke(input, ticket.abort.signal);
+      const receipt = await port.revoke(input, ticket.abort.signal);
       if (!active('revocation', ticket)) return;
+      if (!sameViewer(receipt)) return;
       pendingRevocation = null; retainedRevocation = emptyRevocation();
       update({ revocation: emptyRevocation(), notice: null });
       const refreshEpoch = epoch + 1;

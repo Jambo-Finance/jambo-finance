@@ -75,9 +75,14 @@ function fixture(profile = 'local', { environment = {}, authorize, service, impo
   } };
   const call = name => async (headers, input, policy) => {
     state.calls.push({ name, cookie: headers.get('cookie'), input });
-    assert.equal(policy.recheckResourceAccess, check, 'Mounted services must receive the current transaction guard');
+    if (name === 'list') assert.equal(policy.recheckResourceAccess, check);
+    else assert.equal(typeof policy.recheckResourceAccess, 'function');
     assert.equal(Object.isFrozen(policy), true);
+    const checksBefore = state.policies.length;
     await policy.recheckResourceAccess(transaction, binding);
+    // The conversation facade wraps the guard to capture its exact native
+    // transaction actor. Delegation, connection and binding must still be exact.
+    assert.deepEqual(state.policies.slice(checksBefore), [{ tx: transaction, actor: binding }]);
     return service ? service(name, input) : { saved: name };
   };
   const reader = evaluate('src/server/tax-filing-cases/request.ts', configuration, name => {
@@ -157,7 +162,8 @@ for (const profile of Object.keys(profiles)) {
       const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation, input } }));
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), operation === 'read'
-        ? { viewerUserId: 'server-viewer', workspace: { saved: operation } } : { saved: operation });
+        ? { viewerUserId: 'server-viewer', workspace: { saved: operation } }
+        : { saved: operation, viewerUserId: 'server-viewer' });
       assert.deepEqual(f.state.policies, [{ tx: f.transaction, actor: f.binding }]);
       const calls = f.state.calls;
       assert.equal(calls[0].name, 'assertCurrentSupportStaff');

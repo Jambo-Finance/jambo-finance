@@ -53,6 +53,10 @@ function fixture(overrides = {}, initial = envelope()) {
     assign: async (input) => { calls.assign.push(clone(input)); return { grantId: 'grant-new', taxFilingCaseRevision: 2 }; },
     ...overrides,
   };
+  for (const name of ['team', 'staff', 'reply', 'assign', 'revoke']) {
+    const operation = port[name];
+    port[name] = async (...args) => ({ viewerUserId: view.viewerUserId, ...await operation(...args) });
+  }
   let ids = 0;
   const controller = createConversationController(port, { newId: () => 'synthetic-request-' + (++ids) });
   return { controller, calls, view, port };
@@ -138,6 +142,46 @@ test('workspace UI controller: privacy, ordering and retry contracts', async (t)
     await f.controller.loadMoreMessages();
     assert.equal(f.controller.getSnapshot().phase, 'unavailable');
     assert.equal(f.controller.getSnapshot().draft, ''); assert.equal(f.controller.getSnapshot().picker.selectedUserId, null);
+  });
+  await t.test('every continuation and mutation rejects missing or changed viewer identities before accepting private results', async () => {
+    for (const operation of ['team', 'staff', 'reply', 'assign', 'revoke']) {
+      for (const viewerUserId of [undefined, 'another-founder']) {
+        const original = envelope();
+        original.workspace.supportTeam.nextCursor = { userId: 'staff-a', supportRole: 'primary' };
+        const value = { viewerUserId, members: [{ userId: 'private', fullName: 'Never merge this' }], nextCursor: null,
+          staff: [{ userId: 'private', fullName: 'Never merge this' }], nextAfterUserId: null,
+          ...message('2'), grantId: 'changed-account-grant', taxFilingCaseRevision: 2 };
+        let calls = 0;
+        const f = fixture({ [operation]: async () => { calls++; return value; } }, original);
+        await f.controller.open('case-a'); f.controller.setDraft('Only the initial viewer may retain this');
+        if (operation === 'team') await f.controller.loadMoreTeam();
+        else if (operation === 'staff') await f.controller.openPicker();
+        else if (operation === 'reply') await f.controller.sendReply();
+        else if (operation === 'assign') { await choose(f.controller); await f.controller.assignSupportStaff(); }
+        else { f.controller.chooseRevocation('grant-a'); f.controller.setRevocationReason('Remove support'); await f.controller.revokeSupportAssignment(); }
+        const state = f.controller.getSnapshot();
+        assert.equal(state.phase, 'unavailable', `${operation}: ${viewerUserId}`);
+        assert.equal(state.workspace, null); assert.equal(state.draft, '');
+        assert.deepEqual(state.picker.staff, []); assert.equal(state.revocation.target, null);
+        assert.ok(!JSON.stringify(state).includes('Never merge this'));
+        assert.equal(state.viewerUserId, viewerUserId ?? null);
+        await f.controller.retryReply(); await f.controller.retryAssignment(); await f.controller.retryRevocation();
+        assert.equal(calls, 1, 'An identity mismatch must discard pending retry intent');
+      }
+    }
+  });
+  await t.test('a reentrant conceal during refreshed permission acceptance cannot restore the response', async () => {
+    const f = fixture({ reply: async () => { throw error(503); } });
+    await f.controller.open('case-a'); f.controller.setDraft('Original uncertain reply'); await f.controller.sendReply();
+    f.view.workspace.permissions.staffReply.grantId = 'replacement-grant';
+    const unsubscribe = f.controller.subscribe(() => {
+      const state = f.controller.getSnapshot();
+      if (state.phase === 'loading' && state.notice === 'changed') f.controller.conceal();
+    });
+    await f.controller.refresh(); unsubscribe();
+    assert.equal(f.controller.getSnapshot().phase, 'concealed');
+    assert.equal(f.controller.getSnapshot().workspace, null);
+    assert.equal(f.controller.getSnapshot().draft, '');
   });
   await t.test('reply validation canonicalizes text and bounds UTF8 without silently truncating', async () => {
     const f = fixture(); await f.controller.open('case-a');

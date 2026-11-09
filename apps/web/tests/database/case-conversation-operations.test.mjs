@@ -123,10 +123,12 @@ test('server workspace port delegates real case services under a restricted nati
   await t.test('assignment, picker, named team, reply and continuation use the actual services', async () => {
     const filing = await newCase();
     const candidates = await founder.port.staff({ taxFilingCaseId: filing.id }, signal());
+    assert.equal(candidates.viewerUserId, founder.userId);
     assert.ok(candidates.staff.some((row) => row.userId === worker.userId && row.fullName === 'Synthetic Support'));
     const continued = await founder.port.staff({ taxFilingCaseId: filing.id, afterUserId: founder.userId }, signal());
     assert.deepEqual(continued.staff.map((row) => row.userId), [worker.userId]);
     const grant = await founder.port.assign(await assignment(filing), signal());
+    assert.equal(grant.viewerUserId, founder.userId);
     const helperGrant = await founder.port.assign(await assignment(filing, founder, 'escalation'), signal());
     const refreshed = await worker.port.read({ taxFilingCaseId: filing.id }, signal());
     assert.equal(refreshed.workspace.permissions.staffReply.grantId, grant.grantId);
@@ -134,9 +136,12 @@ test('server workspace port delegates real case services under a restricted nati
       [[worker.userId, 'primary'], [founder.userId, 'additional']]);
     const team = await worker.port.team({ taxFilingCaseId: filing.id,
       cursor: { supportRole: 'primary', userId: worker.userId } }, signal());
+    assert.equal(team.viewerUserId, worker.userId);
     assert.deepEqual(team.members.map((row) => row.userId), [founder.userId]);
     const first = await worker.port.reply(reply(filing, grant), signal());
     const second = await founder.port.reply(reply(filing, helperGrant, 'Synthetic founder reply'), signal());
+    assert.equal(first.viewerUserId, worker.userId);
+    assert.equal(second.viewerUserId, founder.userId);
     assert.deepEqual([first.number, second.number], ['1', '2']);
     const later = await worker.port.read({ taxFilingCaseId: filing.id, after: first.number }, signal());
     assert.deepEqual(later.workspace.messages.map((row) => row.id), [second.id]);
@@ -165,6 +170,7 @@ test('server workspace port delegates real case services under a restricted nati
     const removal = { taxFilingCaseId: filing.id, grantId: grant.grantId,
       expectedTaxFilingCaseRevision: grant.taxFilingCaseRevision, reason: 'Synthetic support complete', requestId: randomUUID() };
     const saved = await founder.port.revoke(removal, signal());
+    assert.equal(saved.viewerUserId, founder.userId);
     assert.deepEqual(await founder.port.revoke(removal, signal()), saved);
     assert.equal(saved.taxFilingCaseRevision, 3);
     const after = await counts(filing);

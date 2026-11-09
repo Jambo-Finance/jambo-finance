@@ -8,14 +8,18 @@ contract; do not infer a standalone dashboard from this component's test host.
 The full local scope matrix is
 `docs/architecture/ARCHITECTURE.md#shared-admin-dashboard-module-boundary`.
 
-This is reusable React module content. The staff conversation/list APIs are now
-mounted; the shared Staff Workspace page is not composed by this module. No
-standalone dashboard or second sign-in is introduced.
+This is reusable React module content. The staff conversation/list APIs are
+mounted. The separately owned Staff Workspace composes this module at
+`/[locale]/staff/work/conversations` and its selected-case child route, using
+one parent admission/session controller. No standalone dashboard or second sign-in
+is introduced. Workspace activation and actual environment acceptance remain
+separate from source composition.
 The original loopback review uses synthetic in-memory operations. The connected
 native-Auth runner uses these same components through `conversation-client.ts` and the server
-workspace adapter against an owned disposable PostgreSQL cluster. Its current
-schema includes migration `0008`; the separate owner-local `0007` path is held pending
-an explicitly authorized migration and refreshed review. Neither mode sends email.
+workspace adapter against an owned disposable PostgreSQL cluster. That launcher
+uses the current saved migration chain; its older receipts describe their tested
+snapshots, not the current real database. The separate owner-local `0007` path
+requires an explicitly authorized upgrade and refreshed review. Neither mode sends email.
 This remains a review candidate, not a visual
 selection or live-intake release.
 
@@ -24,10 +28,13 @@ selection or live-intake release.
 `conversation-contracts.ts` derives JSON result types from the existing server services using
 type-only imports. Those imports disappear from the browser build: no database,
 Auth server, session binding or token enters the client bundle. `ConversationOperations`
-defines six operations: read, team, staff, reply, assign and revoke. `ConversationResponse.viewerUserId`
-comes from the server's current-user guard, never a browser claim.
-It prevents one viewer's retained draft/selection from being restored for another
-viewer; it is not an authorization mechanism.
+defines six operations: read, team, staff, reply, assign and revoke. Every successful
+response includes `viewerUserId`, captured from the service's native binding in its
+transaction resource recheck. It is never a browser claim or a second session lookup
+after the operation. The controller checks it before merging pages or mutation
+receipts. A mismatch clears case data and pending retry intent, and exposes only
+the changed identifier so the parent shell can conceal its old admission.
+This prevents mixing accounts in one view; it is not an authorization mechanism.
 
 `conversation-controller.ts` owns the interaction state outside React. React's built-in
 `useSyncExternalStore` subscribes to its stable snapshots. Each async operation

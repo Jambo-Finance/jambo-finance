@@ -13,6 +13,7 @@ export type TeamCursor = NonNullable<SupportTeamPage['nextCursor']>;
 export type StaffMember = SupportStaffPage['staff'][number];
 export type SupportMember = SupportTeamPage['members'][number];
 export type ConversationResponse = { viewerUserId: string; workspace: ConversationSnapshot };
+export type ViewedResponse<Result> = Result & { viewerUserId: string };
 
 export type StaffReplyInput = { taxFilingCaseId: string; grantId: string; clientRequestId: string; body: string };
 // The retained wire/storage value 'escalation' means additional support.
@@ -25,11 +26,11 @@ export type SupportRevocationInput = { taxFilingCaseId: string; grantId: string;
 // creates their transport; every request is authorized again on the server.
 export interface ConversationOperations {
   read(input: { taxFilingCaseId: string; after?: string }, signal: AbortSignal): Promise<ConversationResponse>;
-  team(input: { taxFilingCaseId: string; cursor: TeamCursor }, signal: AbortSignal): Promise<SupportTeamPage>;
-  staff(input: { taxFilingCaseId: string; afterUserId?: string }, signal: AbortSignal): Promise<SupportStaffPage>;
-  reply(input: StaffReplyInput, signal: AbortSignal): Promise<ConversationMessage>;
-  assign(input: SupportAssignmentInput, signal: AbortSignal): Promise<SupportAssignmentReceipt>;
-  revoke(input: SupportRevocationInput, signal: AbortSignal): Promise<SupportAssignmentReceipt>;
+  team(input: { taxFilingCaseId: string; cursor: TeamCursor }, signal: AbortSignal): Promise<ViewedResponse<SupportTeamPage>>;
+  staff(input: { taxFilingCaseId: string; afterUserId?: string }, signal: AbortSignal): Promise<ViewedResponse<SupportStaffPage>>;
+  reply(input: StaffReplyInput, signal: AbortSignal): Promise<ViewedResponse<ConversationMessage>>;
+  assign(input: SupportAssignmentInput, signal: AbortSignal): Promise<ViewedResponse<SupportAssignmentReceipt>>;
+  revoke(input: SupportRevocationInput, signal: AbortSignal): Promise<ViewedResponse<SupportAssignmentReceipt>>;
 }
 
 export type Notice = 'loadFailed' | 'accessLost' | 'sessionExpired' | 'sendFailed' | 'assignmentFailed'

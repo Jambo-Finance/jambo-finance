@@ -115,6 +115,16 @@ test('malformed or unexpected successful responses fail safely', async () => {
   }
 });
 
+test('all successful operations require a native viewer identifier', async () => {
+  const input = { taxFilingCaseId: 'case', cursor: { userId: 'staff', supportRole: 'primary' } };
+  for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
+    for (const viewerUserId of [undefined, '', null, 42]) {
+      const port = fixture(async () => response({ viewerUserId, workspace: {} }))();
+      await assert.rejects(port[operation](input, signal()), error => error.statusCode === 502);
+    }
+  }
+});
+
 test('network errors become safe transient failures and cancellation preserves AbortError', async () => {
   const port = fixture(async () => { throw new Error('private network error'); })();
   await assert.rejects(port.read({ taxFilingCaseId: 'case' }, signal()), (error) => {

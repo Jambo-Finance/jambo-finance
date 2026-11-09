@@ -1,8 +1,7 @@
 import 'server-only';
 
 import type { ConversationOperations } from '../../features/tax-filing-cases/conversation-contracts';
-import { resolveCurrentSession } from '../authentication/current-session';
-import type { TaxFilingCaseOperationPolicy } from './transactions';
+import type { TaxFilingCaseOperationPolicy, TaxFilingCaseResourceAccess } from './transactions';
 import { readTaxFilingCaseConversation, replyAsStaff } from './conversations';
 import { assignSupport, revokeSupport } from './support-assignments';
 import { listAssignableSupportStaff, readTaxFilingCaseSupportTeam } from './support-team';
@@ -12,37 +11,49 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
   // Retain this request's credentials privately. Later caller mutation must not
   // switch the viewer or any delegated operation to a different cookie.
   const requestHeaders = new Headers(headers);
-  const requestPolicy = Object.freeze({ recheckResourceAccess: policy.recheckResourceAccess });
+  const recheckResourceAccess = policy.recheckResourceAccess;
+
+  async function viewed<Result extends object>(work: (requestPolicy: TaxFilingCaseOperationPolicy) => Promise<Result>) {
+    let viewerUserId: string | undefined;
+    const captureViewer: TaxFilingCaseResourceAccess = async (transaction, binding) => {
+      await recheckResourceAccess?.(transaction, binding);
+      // This is the service's native identity on its caller transaction, not a
+      // second request lookup. Every operation has its own capture, including
+      // concurrent calls and hosts that supply no additional resource policy.
+      viewerUserId = binding.userId;
+    };
+    const requestPolicy: TaxFilingCaseOperationPolicy = Object.freeze({ recheckResourceAccess: captureViewer });
+    const result = await work(requestPolicy);
+    if (!viewerUserId) throw new Error('The case operation did not establish its viewer.');
+    return { ...result, viewerUserId };
+  }
 
   return {
     async read(input, signal) {
       signal.throwIfAborted();
-      // Resolve before the service starts its transaction. Calling getSession
-      // beneath a held session lock could wait on its own expired-row cleanup.
-      const viewer = await resolveCurrentSession(requestHeaders);
-      signal.throwIfAborted();
-      const workspace = await readTaxFilingCaseConversation(requestHeaders, input, requestPolicy);
-      return { viewerUserId: viewer.userId, workspace };
+      return viewed(async requestPolicy => ({
+        workspace: await readTaxFilingCaseConversation(requestHeaders, input, requestPolicy),
+      }));
     },
     async team(input, signal) {
       signal.throwIfAborted();
-      return readTaxFilingCaseSupportTeam(requestHeaders, input, requestPolicy);
+      return viewed(requestPolicy => readTaxFilingCaseSupportTeam(requestHeaders, input, requestPolicy));
     },
     async staff(input, signal) {
       signal.throwIfAborted();
-      return listAssignableSupportStaff(requestHeaders, input, requestPolicy);
+      return viewed(requestPolicy => listAssignableSupportStaff(requestHeaders, input, requestPolicy));
     },
     async reply(input, signal) {
       signal.throwIfAborted();
-      return replyAsStaff(requestHeaders, input, requestPolicy);
+      return viewed(requestPolicy => replyAsStaff(requestHeaders, input, requestPolicy));
     },
     async revoke(input, signal) {
       signal.throwIfAborted();
-      return revokeSupport(requestHeaders, input, requestPolicy);
+      return viewed(requestPolicy => revokeSupport(requestHeaders, input, requestPolicy));
     },
     async assign(input, signal) {
       signal.throwIfAborted();
-      return assignSupport(requestHeaders, input, requestPolicy);
+      return viewed(requestPolicy => assignSupport(requestHeaders, input, requestPolicy));
     },
   };
 }
