@@ -31,18 +31,84 @@ fi
 installation=/usr/local/lib/jambo-finance/deployment
 # Protect the code AND its Compose inputs. No component may be a symlink or be
 # writable by the deployment account through group/other directory permissions.
-for path in /usr /usr/local /usr/local/lib /usr/local/lib/jambo-finance "$installation" \
-  "$installation/command.sh" "$installation/receive.sh" "$installation/deploy.sh" \
-  "$installation/compose.web.yaml" "$installation/compose.nginx.yaml"; do
+protected_path() {
+  local path=$1 metadata owner permissions
   [[ ! -L $path && ( -d $path || -f $path ) ]] || reject "missing or linked installation path: $path"
   metadata=$(/usr/bin/stat -c '%u %a' -- "$path")
   read -r owner permissions <<< "$metadata"
   [[ $owner == 0 && $permissions =~ ^[0-7]{3,4}$ ]] || reject "installation is not root-owned: $path"
   (( (8#$permissions & 0022) == 0 )) || reject "installation is writable by group/other: $path"
+}
+for path in /usr /usr/local /usr/local/lib /usr/local/lib/jambo-finance "$installation" \
+  "$installation/command.sh" "$installation/receive.sh" "$installation/deploy.sh" \
+  "$installation/compose.web.yaml" "$installation/compose.nginx.yaml"; do
+  protected_path "$path"
 done
 
 if [[ $mode == check ]]; then
+  # Capture a single accepted release without Docker, recovery or filesystem
+  # writes. Its immutable metadata is the planner's baseline, not a secret dump.
+  state=/etc/jambo-finance/deployment
+  baseline_revision=''
+  baseline_web=''
+  baseline_proxy=''
+  if [[ -e $state || -L $state ]]; then
+    for path in /etc /etc/jambo-finance "$state" "$state/releases"; do
+      protected_path "$path"
+      [[ -d $path ]] || reject 'accepted state directory is invalid'
+    done
+    if [[ -e $state/current || -L $state/current ]]; then
+      [[ -L $state/current && $(/usr/bin/stat -c '%u' -- "$state/current") == 0 ]] ||
+        reject 'accepted release pointer must be a root-owned symlink'
+      target=$(readlink "$state/current")
+      [[ $target =~ ^releases/[a-z0-9-]+$ ]] || reject 'invalid accepted release pointer'
+      directory=$state/$target
+      protected_path "$directory"
+      [[ -d $directory ]] || reject 'accepted release directory is invalid'
+      protected_path "$directory/release.env"
+      [[ -f $directory/release.env ]] || reject 'accepted metadata must be a regular file'
+
+      # Clean EOF from this bounded read is required; reject NUL/truncated input.
+      metadata=''
+      status=0
+      IFS= read -r -d '' -n 4096 -t 5 metadata < "$directory/release.env" || status=$?
+      (( status == 1 )) || reject 'accepted metadata is oversized or malformed'
+      seen_revision=false
+      seen_web=false
+      seen_proxy=false
+      while IFS= read -r line; do
+        case $line in
+          REVISION=*)
+            [[ $seen_revision == false ]] || reject 'duplicate accepted revision'
+            seen_revision=true; baseline_revision=${line#REVISION=} ;;
+          WEB_IMAGE=*)
+            [[ $seen_web == false ]] || reject 'duplicate accepted web image'
+            seen_web=true; baseline_web=${line#WEB_IMAGE=} ;;
+          PROXY_IMAGE=*)
+            [[ $seen_proxy == false ]] || reject 'duplicate accepted proxy image'
+            seen_proxy=true; baseline_proxy=${line#PROXY_IMAGE=} ;;
+        esac
+      done <<< "$metadata"
+      [[ $seen_revision == true && $seen_web == true && $seen_proxy == true ]] ||
+        reject 'accepted metadata is incomplete'
+      if [[ $baseline_revision == legacy ]]; then
+        [[ $baseline_web =~ ^jambo-finance-web:recovery-[a-z0-9-]+$ &&
+          $baseline_proxy =~ ^jambo-finance-nginx:recovery-[a-z0-9-]+$ ]] ||
+          reject 'legacy accepted metadata is malformed'
+        baseline_revision=''
+      else
+        [[ $baseline_revision =~ ^[0-9a-f]{40}$ &&
+          $baseline_web =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
+          $baseline_proxy =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ ]] ||
+          reject 'accepted metadata has invalid image references or revision'
+      fi
+    fi
+  fi
   printf 'Restricted SSH and sudo entrypoint ready; no deployment was started.\n'
+  if [[ -n $baseline_revision ]]; then
+    printf 'JAMBO_BASELINE_REVISION=%s\nJAMBO_BASELINE_WEB_IMAGE=%s\nJAMBO_BASELINE_PROXY_IMAGE=%s\n' \
+      "$baseline_revision" "$baseline_web" "$baseline_proxy"
+  fi
   exit 0
 fi
 

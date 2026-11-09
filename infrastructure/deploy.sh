@@ -110,9 +110,14 @@ resolve_image() {
   fi
 }
 check_image() {
-  local actual
+  local actual platform user image_revision source extra accepted=${3:-}
   actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}}|{{.Config.User}}|{{index .Config.Labels "org.opencontainers.image.revision"}}|{{index .Config.Labels "org.opencontainers.image.source"}}' "$1") || return 1
-  [[ $actual == "linux/amd64|$2|$revision|https://github.com/Jambo-Finance/jambo-finance" ]] || {
+  IFS='|' read -r platform user image_revision source extra <<< "$actual"
+  # A different digest must originate from this release. Reusing the exact
+  # accepted-current digest preserves its genuine, older component revision.
+  [[ $image_revision =~ ^[0-9a-f]{40}$ &&
+    $actual == "linux/amd64|$2|$image_revision|https://github.com/Jambo-Finance/jambo-finance" &&
+    ( $image_revision == "$revision" || ( -n $accepted && $1 == "$accepted" ) ) ]] || {
     printf 'Unexpected platform, user, revision or source for %s.\n' "$1" >&2; return 1;
   }
 }
@@ -196,6 +201,36 @@ trap 'failed 130' INT
 trap 'failed 143' TERM
 
 recover_pending
+baseline_directory=''
+accepted_web_image=''
+accepted_proxy_image=''
+if [[ -e $state/current || -L $state/current ]]; then
+  baseline=$(pointer current)
+  baseline_directory=$(release_path "$baseline")
+  # The reuse exception must come from protected accepted state, never caller
+  # arguments, a previous release, or a writable/link-substituted metadata file.
+  [[ $(stat -c '%u' -- "$state/current") == 0 ]] || {
+    printf 'Accepted release pointer is not root-owned.\n' >&2; exit 1;
+  }
+  for path in /etc /etc/jambo-finance "$state" "$state/releases" \
+    "$baseline_directory" "$baseline_directory/release.env"; do
+    [[ ! -L $path && ( -d $path || -f $path ) ]] || {
+      printf 'Accepted baseline path is missing or linked.\n' >&2; exit 1;
+    }
+    read -r owner permissions <<< "$(stat -c '%u %a' -- "$path")"
+    [[ $owner == 0 && $permissions =~ ^[0-7]{3,4}$ ]] &&
+      (( (8#$permissions & 0022) == 0 )) || {
+      printf 'Accepted baseline path is not protected by root.\n' >&2; exit 1;
+    }
+  done
+  [[ -f $baseline_directory/release.env ]] || {
+    printf 'Accepted release metadata must be a regular file.\n' >&2; exit 1;
+  }
+  accepted_web_image=$(value "$baseline_directory" WEB_IMAGE)
+  accepted_proxy_image=$(value "$baseline_directory" PROXY_IMAGE)
+  [[ $accepted_web_image =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ ]] || accepted_web_image=''
+  [[ $accepted_proxy_image =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ ]] || accepted_proxy_image=''
+fi
 if [[ $mode == rehearse ]]; then
   baseline=$(pointer current)
   prior=$(pointer previous)
@@ -253,8 +288,8 @@ tls_gid=$(getent group jambo-finance-tls | cut -d: -f3)
 docker network inspect jambo-finance-proxy >/dev/null
 web_image=$(resolve_image "$1" ghcr.io/jambo-finance/web)
 proxy_image=$(resolve_image "$2" ghcr.io/jambo-finance/nginx)
-check_image "$web_image" node
-check_image "$proxy_image" nginx
+check_image "$web_image" node "$accepted_web_image"
+check_image "$proxy_image" nginx "$accepted_proxy_image"
 
 stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
 if [[ ! -e $state/current && ! -L $state/current ]]; then
@@ -280,8 +315,10 @@ if [[ ! -e $state/current && ! -L $state/current ]]; then
   set_pointer current "bootstrap-$stamp"
 fi
 
-baseline=$(pointer current)
-baseline_directory=$(release_path "$baseline")
+if [[ -z $baseline_directory ]]; then
+  baseline=$(pointer current)
+  baseline_directory=$(release_path "$baseline")
+fi
 prior=none
 if [[ -e $state/previous || -L $state/previous ]]; then prior=$(pointer previous); fi
 # Refuse to discard an unrecorded manual deployment's rollback baseline.
@@ -303,13 +340,15 @@ compose "$candidate_directory" web config --quiet
 compose "$candidate_directory" nginx config --quiet
 compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
 
-if cmp -s "$candidate_directory/release.env" "$baseline_directory/release.env" && \
+if cmp -s <(sed '/^REVISION=/d' "$candidate_directory/release.env") \
+    <(sed '/^REVISION=/d' "$baseline_directory/release.env") && \
    cmp -s "$candidate_directory/compose.web.yaml" "$baseline_directory/compose.web.yaml" && \
    cmp -s "$candidate_directory/compose.nginx.yaml" "$baseline_directory/compose.nginx.yaml"; then
-  # Repair stopped/missing services without rotating away the real previous release.
+  # A source-only revision must not rotate away the last distinct rollback pair.
+  # Repair stopped/missing services using the actual accepted release metadata.
   if ! check_release "$baseline_directory"; then start_release "$baseline_directory"; fi
   rm -rf -- "$candidate_directory"
-  printf 'The requested release is already running.\n'
+  printf 'The requested images and configuration are already running; no new source release was accepted.\n'
 else
   printf '%s %s %s\n' "$baseline" "$candidate" "$prior" > "$state/.pending-$$"
   mv -T "$state/.pending-$$" "$state/pending"
