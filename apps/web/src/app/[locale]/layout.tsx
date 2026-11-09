@@ -17,6 +17,7 @@ const fingerPaint = localFont({
   display: 'swap',
   variable: '--font-jambo-finance-paint',
   adjustFontFallback: false,
+  preload: false,
 });
 
 export function generateStaticParams() {
