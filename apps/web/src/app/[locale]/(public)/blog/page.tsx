@@ -19,6 +19,14 @@ async function getPageContent(params: PageProps<"/[locale]/blog">["params"]) {
 export async function generateMetadata({ params }: PageProps<"/[locale]/blog">): Promise<Metadata> {
   const { locale, messages } = await getPageContent(params);
   const { title, description } = messages.Metadata;
+  const image = {
+    url: locale === "sw" ? "/images/blog-social-preview.sw.jpg" : "/images/blog-social-preview.jpg",
+    width: 1200,
+    height: 630,
+    type: "image/jpeg",
+    alt: messages.Metadata.socialImageAlt,
+  };
+
   return {
     title,
     description,
@@ -26,8 +34,8 @@ export async function generateMetadata({ params }: PageProps<"/[locale]/blog">):
       canonical: `/${locale}/blog`,
       languages: { en: "/en/blog", "sw-TZ": "/sw/blog" },
     },
-    openGraph: { type: "website", siteName: "Jambo Finance", url: `/${locale}/blog`, title, description },
-    twitter: { card: "summary", title, description },
+    openGraph: { type: "website", siteName: "Jambo Finance", url: `/${locale}/blog`, title, description, images: [image] },
+    twitter: { card: "summary_large_image", title, description, images: [image] },
   };
 }
 
