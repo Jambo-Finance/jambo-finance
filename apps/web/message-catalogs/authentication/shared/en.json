@@ -28,7 +28,7 @@
     "cancel": "Cancel",
     "sampleQr": "Sample QR only. It cannot configure an authenticator.",
     "testCodeHint": "For this test flow, use the sample authenticator code 123456.",
-    "previewComplete": "Test flow complete. Live account access and tax intake remain closed.",
+    "previewComplete": "Test flow complete. No real account was created and no tax information was submitted in this preview.",
     "signInNext": "Sign-in is outside this onboarding test flow.",
     "backHome": "Back to homepage",
     "existing-account": "Existing account response",

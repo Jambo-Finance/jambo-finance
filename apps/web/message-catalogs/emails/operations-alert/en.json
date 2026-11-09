@@ -13,7 +13,7 @@
     },
     "owner": {
       "label": "Review owner",
-      "value": "Founder email operations"
+      "value": "Founder responsible for email operations"
     },
     "status": {
       "label": "Status",
