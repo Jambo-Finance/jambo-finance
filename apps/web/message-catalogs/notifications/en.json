@@ -1,0 +1,8 @@
+{
+  "dismissLabel": "Dismiss notification",
+  "viewportLabel": "Notifications",
+  "sessionEnded": {
+    "title": "Your session has ended",
+    "body": "Please sign in again to continue."
+  }
+}

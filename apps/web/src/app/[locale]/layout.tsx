@@ -8,6 +8,8 @@ import { routing } from '@/localization/routing';
 import { FaviconTheme } from '@/components/branding/favicon-theme';
 import { outfitFont } from '@/components/branding/outfit-font';
 import { getNotFoundMetadata } from '@/components/error-pages/error-metadata';
+import { ToastProvider } from '@/components/feedback/toast';
+import { getNotificationMessages } from '@/features/notifications/messages';
 import '@/app/globals.css';
 
 const fingerPaint = localFont({
@@ -61,6 +63,8 @@ export default async function LocaleLayout({
     notFound();
   }
 
+  const notifications = await getNotificationMessages(locale);
+
   return (
     <html
       lang={locale === 'sw' ? 'sw-TZ' : 'en'}
@@ -72,7 +76,9 @@ export default async function LocaleLayout({
         <ThemeProvider>
           <FaviconTheme />
           <NextIntlClientProvider locale={locale} messages={null}>
-            {children}
+            <ToastProvider dismissLabel={notifications.dismissLabel} viewportLabel={notifications.viewportLabel}>
+              {children}
+            </ToastProvider>
           </NextIntlClientProvider>
         </ThemeProvider>
       </body>
