@@ -70,6 +70,9 @@ jobs:
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime
 
+      - name: Build shared mail package
+        run: pnpm --filter @jambo-finance/mail build
+
       - name: Lint web
         run: pnpm --filter @jambo-finance/web lint
 
