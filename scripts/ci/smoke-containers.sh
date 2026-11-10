@@ -14,6 +14,25 @@ for command in docker curl openssl node; do
   command -v "$command" >/dev/null
 done
 
+# Prove the one-shot preflight and its dependencies survive standalone packaging.
+# No private settings are supplied; the container cannot make network requests.
+docker run --rm --interactive --pull never --platform linux/amd64 \
+  --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges:true --entrypoint node \
+  "$web_image" --input-type=module - <<'NODE'
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+const { validateRuntime } = await import('/app/apps/web/check-runtime.mjs');
+assert.equal(validateRuntime({}).ok, false);
+const require = createRequire('/app/apps/web/server.js');
+const { Client } = require('pg');
+const { SESv2Client } = require('@aws-sdk/client-sesv2');
+assert.equal(typeof new Client({ host: 'fixture.invalid' }).connect, 'function');
+const client = new SESv2Client({ region: 'us-east-2' });
+client.destroy();
+console.log('Runtime checker and PostgreSQL/SES dependencies: loaded offline');
+NODE
+
 temporary_directory=$(mktemp -d)
 test_name="jambo-finance-ci-$$-$RANDOM"
 network="$test_name-network"

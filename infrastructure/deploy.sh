@@ -2,6 +2,7 @@
 # Image-only production deployment. Run with sudo -H; never builds on this VPS.
 set -Eeuo pipefail
 umask 077
+export LC_ALL=C
 
 usage() {
   printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE SOURCE_COMMIT\n' "$0" >&2
@@ -27,6 +28,8 @@ else
 fi
 source_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 state=/etc/jambo-finance/deployment
+runtime_source=/etc/jambo-finance/runtime/web.env
+runtime_check_container=''
 
 # Explicit local daemon/credential location; inherited shell variables must not
 # silently override a saved release's Compose interpolation values.
@@ -59,6 +62,81 @@ compose() {
   docker compose --project-name "jambo-finance-$2" --env-file "$1/release.env" \
     --file "$1/compose.$2.yaml" "${@:3}"
 }
+
+# Private settings use literal KEY=value lines, never shell source/eval. Reject
+# unsafe process overrides before Docker/Node sees them (including NODE_OPTIONS).
+check_runtime_file() {
+  local file=$1 path owner permissions content='' status=0 line key seen=' '
+  [[ -f $file && ! -L $file ]] || {
+    printf 'Runtime settings must be a protected regular file.\n' >&2; return 1;
+  }
+  path=$file
+  while [[ $path != / ]]; do
+    [[ ! -L $path ]] || { printf 'Runtime settings path must not contain symlinks.\n' >&2; return 1; }
+    read -r owner permissions <<< "$(stat -c '%u %a' -- "$path")"
+    [[ $owner == 0 && $permissions =~ ^[0-7]{3,4}$ ]] &&
+      (( (8#$permissions & 0022) == 0 )) || {
+      printf 'Runtime settings path must be root-owned and protected.\n' >&2; return 1;
+    }
+    if [[ $path == "$file" && $permissions != 600 ]]; then
+      printf 'Runtime settings require mode 600.\n' >&2; return 1;
+    fi
+    path=${path%/*}; [[ -n $path ]] || path=/
+  done
+  [[ $(stat -c '%a' -- "${file%/*}") == 700 ]] || {
+    printf 'Runtime settings directory requires mode 700.\n' >&2; return 1;
+  }
+  IFS= read -r -d '' -n 65536 content < "$file" || status=$?
+  (( status == 1 )) || { printf 'Runtime settings are oversized or contain NUL.\n' >&2; return 1; }
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ -n $line && $line != \#* ]] || continue
+    if [[ $line == *[[:cntrl:]]* || ! $line =~ ^[A-Z][A-Z0-9_]*= ]]; then
+      printf 'Runtime settings require literal single-line KEY=value entries.\n' >&2; return 1;
+    fi
+    key=${line%%=*}
+    case $key in
+      BETTER_AUTH_URL|BETTER_AUTH_SECRET|DATABASE_URL|AWS_REGION|SES_FROM_ADDRESS|SES_CONFIGURATION_SET|SES_REPLY_TO_ADDRESS|SES_FEEDBACK_ADDRESS|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN) ;;
+      *) printf 'Runtime settings contain an unsupported key.\n' >&2; return 1 ;;
+    esac
+    [[ $seen != *" $key "* ]] || { printf 'Runtime settings contain a duplicate key.\n' >&2; return 1; }
+    seen+="$key "
+  done <<< "$content"
+}
+same_runtime() {
+  if [[ -e $1/web.env || -L $1/web.env ]]; then
+    [[ -e $2/web.env || -L $2/web.env ]] && cmp -s -- "$1/web.env" "$2/web.env"
+  else
+    [[ ! -e $2/web.env && ! -L $2/web.env ]]
+  fi
+}
+has_runtime() {
+  [[ -e $1/web.env || -L $1/web.env ]] || grep -Fq 'path: ./web.env' "$1/compose.web.yaml"
+}
+check_saved_runtime() {
+  if has_runtime "$1"; then check_runtime_file "$1/web.env"; fi
+}
+runtime_check() {
+  local directory=$1 mode=$2 output status=0
+  has_runtime "$directory" || return 0
+  check_runtime_file "$directory/web.env" || return 1
+  runtime_check_container=jambo-finance-runtime-check-$$
+  # No service ports, no application startup and no sends. A timeout must not
+  # leave a one-off container behind. Only the checker's fixed safe record logs.
+  output=$(timeout 40s docker --config /root/.docker --host unix:///var/run/docker.sock \
+    compose --project-name jambo-finance-web --env-file "$directory/release.env" \
+    --file "$directory/compose.web.yaml" run --rm --no-deps --pull never \
+    --name "$runtime_check_container" -T web node /app/apps/web/check-runtime.mjs "$mode" 2>&1) || status=$?
+  docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
+  if docker inspect "$runtime_check_container" >/dev/null 2>&1; then
+    printf 'Runtime check cleanup failed; release acceptance is blocked.\n' >&2
+    return 1
+  fi
+  runtime_check_container=''
+  printf '%s\n' "$output" | sed -n '/^{"ok":/p'
+  (( status == 0 )) || {
+    printf 'Candidate runtime check failed; services have not been replaced by this check.\n' >&2; return 1;
+  }
+}
 # Project/service labels survive a container rename and remain compatible with
 # older saved Compose files. Exclude temporary `compose run` containers.
 service_container() {
@@ -87,6 +165,10 @@ write_release() {
   printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\nTLS_GID=%s\nREVISION=%s\n' \
     "$2" "$3" "$tls_gid" "$4" > "$directory/release.env"
   cp -- "$5/compose.web.yaml" "$5/compose.nginx.yaml" "$directory/"
+  if [[ -n ${6:-} ]]; then
+    install -o root -g root -m 0600 -- "$6" "$directory/web.env"
+    check_runtime_file "$directory/web.env" || return 1
+  fi
 }
 ensure_image() {
   docker image inspect "$1" >/dev/null 2>&1 || docker pull "$1" || return 1
@@ -122,7 +204,7 @@ check_image() {
   }
 }
 check_release() {
-  local directory=$1 service selected actual url status attempt
+  local directory=$1 service selected actual url status attempt output
   for service in web nginx; do
     selected=$(service_container "$service") || return 1
     actual=$(docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$selected") || return 1
@@ -144,9 +226,27 @@ check_release() {
     done
     [[ $status == 200 ]] || { printf 'Acceptance failed: %s (%s).\n' "$url" "$status" >&2; return 1; }
   done
+  if has_runtime "$directory"; then
+    check_runtime_file "$directory/web.env" || return 1
+    selected=$(service_container web) || return 1
+    status=0
+    output=$(docker exec "$selected" node /app/apps/web/check-runtime.mjs config 2>&1) || status=$?
+    printf '%s\n' "$output" | sed -n '/^{"ok":/p'
+    (( status == 0 )) || {
+      printf 'Running web runtime configuration check failed.\n' >&2; return 1;
+    }
+    for url in https://jambofinance.com/en/register https://jambofinance.com/sw/register \
+      https://jambofinance.com/en/sign-in https://jambofinance.com/sw/sign-in \
+      https://jambofinance.com/api/auth/get-session; do
+      status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --connect-timeout 5 --max-time 10 "$url") || status=''
+      [[ $status == 200 ]] || { printf 'Auth acceptance failed: %s (%s).\n' "$url" "$status" >&2; return 1; }
+    done
+  fi
 }
 start_release() {
   local directory=$1
+  check_saved_runtime "$directory" || return 1
   ensure_image "$(value "$directory" WEB_IMAGE)" || return 1
   ensure_image "$(value "$directory" PROXY_IMAGE)" || return 1
   compose "$directory" web up --detach --no-deps --no-build --pull never --wait --wait-timeout 120 web || return 1
@@ -184,6 +284,10 @@ recover_pending() {
 failed() {
   local status=${1:-$?}
   trap - ERR INT TERM
+  if [[ -n $runtime_check_container ]]; then
+    docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
+    runtime_check_container=''
+  fi
   printf 'Deployment stopped; cleanup will not run before recovery.\n' >&2
   if ! recover_pending; then
     printf 'Automatic recovery failed. Retained release files and images were preserved in %s.\n' "$state" >&2
@@ -226,11 +330,16 @@ if [[ -e $state/current || -L $state/current ]]; then
   [[ -f $baseline_directory/release.env ]] || {
     printf 'Accepted release metadata must be a regular file.\n' >&2; exit 1;
   }
+  check_saved_runtime "$baseline_directory"
   accepted_web_image=$(value "$baseline_directory" WEB_IMAGE)
   accepted_proxy_image=$(value "$baseline_directory" PROXY_IMAGE)
   [[ $accepted_web_image =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ ]] || accepted_web_image=''
   [[ $accepted_proxy_image =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ ]] || accepted_proxy_image=''
 fi
+[[ -n $baseline_directory ]] || {
+  printf 'Runtime-config rollout requires an accepted release baseline; bootstrap needs separate administrator review.\n' >&2
+  exit 1
+}
 if [[ $mode == rehearse ]]; then
   baseline=$(pointer current)
   prior=$(pointer previous)
@@ -242,6 +351,9 @@ if [[ $mode == rehearse ]]; then
   [[ ! -e $state/pending ]] || { printf 'Recovery journal is still present.\n' >&2; false; }
   cmp -s "$baseline_directory/release.env" "$previous_directory/release.env" || {
     printf 'This naming rehearsal requires identical image/settings references.\n' >&2; exit 1;
+  }
+  same_runtime "$baseline_directory" "$previous_directory" || {
+    printf 'Naming rehearsal requires identical runtime settings.\n' >&2; exit 1;
   }
   check_release "$baseline_directory"
   candidate=rehearsal-$(date -u +%Y%m%dt%H%M%Sz)-$$
@@ -262,6 +374,10 @@ if [[ $mode == rehearse ]]; then
   done
   rm -- "$candidate_directory/compare.yaml"
   cp -- "$previous_directory/release.env" "$candidate_directory/release.env"
+  if [[ -e $previous_directory/web.env || -L $previous_directory/web.env ]]; then
+    check_runtime_file "$previous_directory/web.env"
+    install -o root -g root -m 0600 -- "$previous_directory/web.env" "$candidate_directory/web.env"
+  fi
   compose "$candidate_directory" web config --quiet
   compose "$candidate_directory" nginx config --quiet
   compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
@@ -283,6 +399,7 @@ if [[ $mode == rehearse ]]; then
   printf 'Rollback rehearsal complete; current/previous history is unchanged.\n'
   exit 0
 fi
+check_runtime_file "$runtime_source"
 tls_gid=$(getent group jambo-finance-tls | cut -d: -f3)
 [[ $tls_gid =~ ^[1-9][0-9]*$ ]]
 docker network inspect jambo-finance-proxy >/dev/null
@@ -292,33 +409,6 @@ check_image "$web_image" node "$accepted_web_image"
 check_image "$proxy_image" nginx "$accepted_proxy_image"
 
 stamp=$(date -u +%Y%m%dt%H%M%sz)-$$
-if [[ ! -e $state/current && ! -L $state/current ]]; then
-  # The initial manual images have no GHCR recovery guarantee. Bind unique local
-  # aliases to the actual running IDs so they survive this first transition.
-  web_container=$(service_container web)
-  proxy_container=$(service_container nginx)
-  [[ $(docker inspect --format '{{.State.Running}}|{{.State.Health.Status}}' "$web_container") == 'true|healthy' ]]
-  [[ $(docker inspect --format '{{.State.Running}}' "$proxy_container") == true ]]
-  old_web=$(docker inspect --format '{{.Image}}' "$web_container")
-  old_proxy=$(docker inspect --format '{{.Image}}' "$proxy_container")
-  for selected in "$web_container" "$proxy_container"; do
-    if [[ $selected == "$web_container" ]]; then service=web; else service=nginx; fi
-    live_config=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$selected")
-    cmp -- "$source_directory/compose.$service.yaml" "$live_config" || {
-      printf 'The running Compose configuration differs; preserve/review it before adoption.\n' >&2; exit 1;
-    }
-  done
-  docker image tag "$old_web" "jambo-finance-web:recovery-$stamp"
-  docker image tag "$old_proxy" "jambo-finance-nginx:recovery-$stamp"
-  write_release "$state/releases/bootstrap-$stamp" "jambo-finance-web:recovery-$stamp" \
-    "jambo-finance-nginx:recovery-$stamp" legacy "$source_directory"
-  set_pointer current "bootstrap-$stamp"
-fi
-
-if [[ -z $baseline_directory ]]; then
-  baseline=$(pointer current)
-  baseline_directory=$(release_path "$baseline")
-fi
 prior=none
 if [[ -e $state/previous || -L $state/previous ]]; then prior=$(pointer previous); fi
 # Refuse to discard an unrecorded manual deployment's rollback baseline.
@@ -335,18 +425,21 @@ for service in web nginx; do
 done
 candidate=release-$stamp
 candidate_directory=$state/releases/$candidate
-write_release "$candidate_directory" "$web_image" "$proxy_image" "$revision" "$source_directory"
+write_release "$candidate_directory" "$web_image" "$proxy_image" "$revision" "$source_directory" "$runtime_source"
 compose "$candidate_directory" web config --quiet
 compose "$candidate_directory" nginx config --quiet
+runtime_check "$candidate_directory" readiness
 compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
 
 if cmp -s <(sed '/^REVISION=/d' "$candidate_directory/release.env") \
     <(sed '/^REVISION=/d' "$baseline_directory/release.env") && \
    cmp -s "$candidate_directory/compose.web.yaml" "$baseline_directory/compose.web.yaml" && \
-   cmp -s "$candidate_directory/compose.nginx.yaml" "$baseline_directory/compose.nginx.yaml"; then
+   cmp -s "$candidate_directory/compose.nginx.yaml" "$baseline_directory/compose.nginx.yaml" && \
+   same_runtime "$candidate_directory" "$baseline_directory"; then
   # A source-only revision must not rotate away the last distinct rollback pair.
-  # Repair stopped/missing services using the actual accepted release metadata.
-  if ! check_release "$baseline_directory"; then start_release "$baseline_directory"; fi
+  # Let Compose reconcile the saved environment as well as images. Identical
+  # configuration stays running; an operator's valid-but-different env converges.
+  start_release "$baseline_directory"
   rm -rf -- "$candidate_directory"
   printf 'The requested images and configuration are already running; no new source release was accepted.\n'
 else

@@ -1,5 +1,11 @@
 # CI builds, cache and deployment
 
+The owner operates private VPS checks. Coding agents use public HTTPS routes and
+owner-supplied Actions summaries/sanitized results; they must not connect directly
+to the VPS, use its keys or run SSH polling. The existing GitHub Actions deployment
+is approved automation, not permission for agent server access. See the root
+[owner-controlled access policy](../../AGENTS.md#owner-controlled-vps-access).
+
 The [workflow](../../.github/workflows/ci.yml) has three jobs:
 
 1. **Validate** installs locked dependencies, checks lint/types and validates Compose.
@@ -71,12 +77,12 @@ storage and account billing remain subject to GitHub's terms and settings.
 - **SSH check** overrides both choices and skips validation/build/publication.
 - With no boxes selected, a manual run validates only.
 
-The existing Compose files remain authoritative for runtime settings. The installed
-helper already accepts two fresh current-commit images, so this workflow change
-requires no VPS helper installation. Its compatible accepted-image checks and
-read-only baseline diagnostics remain available, but CI no longer uses them to
-select builds. Source edits to protected helpers/Compose still require their own
-reviewed administrator installation; a release does not silently install them.
+The existing Compose files remain authoritative for runtime settings. The earlier
+cache-only workflow needed no helper replacement. The runtime-config addition
+below does: the owner must install the reviewed helper and web Compose before
+releasing its new web image. A push does not silently replace protected host files.
+Accepted-image compatibility and read-only baseline diagnostics remain available;
+CI does not use them to select builds.
 
 Restricted SSH, host-key pinning, image metadata checks, deployment locking,
 health checks, recovery journal, rollback, current/previous release retention and
@@ -84,9 +90,69 @@ project-scoped cleanup remain unchanged. Runtime images and release snapshots
 are recovery artifacts; the disposable build cache is not. A new VPS still needs
 the existing administrator bootstrap and private configuration before deployment.
 
+## Owner-controlled application settings
+
+`infrastructure/web.env.example` lists names and safe public defaults only. The
+owner privately populates `/etc/jambo-finance/runtime/web.env`, root0600 under a
+root0700 directory, using the **existing development database and compatible Auth
+secret**. Do not edit the tracked example to hold real values. Use raw `KEY=value`
+lines: no `export`, no shell quoting/interpolation, and no multiline values. Literal
+dollars/quotes remain part of the value. AWS credentials/provider permissions remain
+an explicit owner prerequisite; Mac `aws login` is not a VPS machine identity.
+
+`web.env` identifies the Compose service receiving these settings. It is not a
+special Next.js filename. Next's `.env.production` convention is also valid, but
+this flow explicitly loads a host-side file through Compose into `process.env`,
+which Next reads before its dotenv files. No private dotenv file is copied into
+the image. Renaming it would require matching changes to Compose, the helper,
+fixtures and owner instructions; the filename itself provides no protection.
+`NODE_ENV=production` selects the optimized runtime, independently of the owner's
+selected development Neon data target.
+
+For each candidate release, the helper validates file protection and the exact
+allowed keys before Docker sees it. This rejects unsafe startup overrides such as
+`NODE_OPTIONS`. It copies a private `web.env` snapshot next to that release's saved
+Compose files. Compose2.30+ reads that relative snapshot using `format: raw` and
+injects the process environment; Node need not read a root-only mounted file.
+The external VPS disables EC2 metadata credential lookup. No new credential
+provider, role or privilege is provisioned by these changes.
+
+The consumed `apps/web/scripts/check-runtime.mjs` is copied beside standalone
+`server.js`. Next's documented `serverExternalPackages` includes the existing
+PostgreSQL/SES packages so that the checker can resolve its runtime dependencies.
+No new package is installed. Its `config` mode checks setting shape; `readiness`
+also verifies TLS and a bounded read-only database identity/role check, then resolves
+the AWS credential provider without a send or SES service API. Output contains
+fixed labels/booleans, never input values or raw provider errors. The helper removes
+the temporary checker container even after a timeout. Failure prevents replacement
+of either running service.
+
+After startup, private-setting releases also require the running config check and
+public EN/SW registration/sign-in plus anonymous session API admission. Public
+health remains inexpensive liveness, without a recurring Neon query. Passing these
+gates does not prove branch selection/shared-key compatibility, every database
+grant, email sending permission/inbox delivery, passkey ceremonies or key renewal;
+the owner retains those explicit acceptance checks.
+
+Environment-only changes are distinct releases. Recovery restores the saved image,
+Compose and matching private settings rather than today's mutable candidate file.
+Existing env-free accepted releases remain valid public-only rollback baselines.
+The helper requires an accepted baseline and refuses first adoption; new-host
+bootstrap is a separate administrator operation. The naming-only
+`--rehearse-rollback` requires identical settings and is not a generic rollback
+command. Current/previous secret snapshots require protected off-host backups;
+rollback cannot restore an expired/revoked credential or undo data writes/mail.
+
+CI runs `node --test scripts/ci/check-runtime.test.mjs` using synthetic settings and
+injected clients. Quiet Compose validation uses `--no-env-resolution`, keeping real
+runtime settings out of CI builds/caches. No real DB, provider or account is used.
+
 The [logging regression](../../apps/nginx/README.md) checks synthetic requests in
 both access and error logs. `smoke-containers.sh` separately checks the finished
-pair, routes, TLS and compression. Both use disposable containers/networks and run
+image's runtime checker and PostgreSQL/SES imports in a read-only container with
+networking disabled, then checks the pair, routes, TLS and compression. The import
+check supplies no private settings and neither connects to a database nor sends
+email. Both suites use disposable containers/networks and run
 before every main image publication and during pull-request packaging checks.
 
 ## Additional services

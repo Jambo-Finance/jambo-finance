@@ -25,6 +25,7 @@ test-results/
 *.tsbuildinfo
 
 # Environment values stay local; sanitized templates remain versioned
+**/web.env
 .env
 .env.*
 !.env.example

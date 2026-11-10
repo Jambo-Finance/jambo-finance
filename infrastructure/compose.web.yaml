@@ -9,6 +9,16 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
+    # The root-owned deployment helper snapshots this beside the saved Compose.
+    # raw preserves literal secret characters; requires Compose 2.30 or newer.
+    env_file:
+      - path: ./web.env
+        required: true
+        format: raw
+    environment:
+      # This external VPS has no AWS EC2 instance-profile metadata provider.
+      AWS_EC2_METADATA_DISABLED: 'true'
+
     cap_drop:
       - ALL
     security_opt:

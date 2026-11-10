@@ -33,6 +33,7 @@ tmp
 **/*.tsbuildinfo
 
 # Environment files and private keys stay outside the build context
+**/web.env
 **/.env
 **/.env.*
 **/*.pem

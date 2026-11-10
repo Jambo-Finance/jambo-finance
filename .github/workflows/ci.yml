@@ -64,6 +64,9 @@ jobs:
           node -e 'const p=require("./package.json"); if(process.versions.node!==p.devEngines.runtime.version) process.exit(1)'
           test "pnpm@$(pnpm --version)" = "$(node -p 'require("./package.json").packageManager')"
 
+      - name: Test runtime configuration validation
+        run: node --test scripts/ci/check-runtime.test.mjs
+
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime
 
@@ -79,7 +82,8 @@ jobs:
           PROXY_IMAGE: jambo-finance-nginx:ci
           TLS_GID: '65534'
         run: |
-          docker compose --file infrastructure/compose.web.yaml config --quiet
+          # Structural validation must not require or render private host settings.
+          docker compose --file infrastructure/compose.web.yaml config --quiet --no-env-resolution
           docker compose --file infrastructure/compose.nginx.yaml config --quiet
 
       # Main image builds/tests belong to the publish job. PRs and manual branch
