@@ -13,7 +13,7 @@ export type AuthenticationFlowActions = {
   busy: boolean;
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
-  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'verified';
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
   hasEnrollment: boolean;
   navigate(screen: AuthenticationScreen): void;
   initializeAuthenticator(password: string): Promise<OnboardingResult>;
@@ -23,7 +23,7 @@ export type AuthenticationFlowActions = {
   signInWithPasskey(): Promise<OnboardingResult>;
   refresh(): Promise<OnboardingResult>;
   logout(): Promise<OnboardingResult>;
-  finish(): void;
+  finish(): Promise<OnboardingResult>;
 };
 export type AuthenticationFlowController = {
   testData?: boolean;

@@ -35,5 +35,6 @@
   "codeSent": "Msimbo wa uthibitishaji umeombwa. Angalia barua pepe yako.",
   "codeUnconfirmed": "Hatukuweza kuthibitisha ombi la msimbo. Angalia barua pepe yako kabla ya kuomba msimbo mwingine.",
   "sendCode": "Omba msimbo wa uthibitishaji",
-  "continueToSignIn": "Endelea kuingia kwenye akaunti"
+  "continueToSignIn": "Endelea kuingia kwenye akaunti",
+  "requestingCode": "Tunaomba msimbo…"
 }

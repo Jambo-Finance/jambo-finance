@@ -178,6 +178,7 @@ export function mapNativeAuthenticationError(
   if (code === 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE') return 'native.challengeEnded';
   if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
   if (operation === 'email-verification') {
+    if (code === 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE') return 'native.emailCodeDeliveryUnavailable';
     if (['INVALID_OTP', 'INVALID_CODE'].includes(code ?? '')) return 'native.emailCodeInvalid';
     if (['OTP_EXPIRED', 'OTP_HAS_EXPIRED'].includes(code ?? '')) return 'native.emailCodeExpired';
     if (['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS'].includes(code ?? '')) return 'native.emailCodeRequired';

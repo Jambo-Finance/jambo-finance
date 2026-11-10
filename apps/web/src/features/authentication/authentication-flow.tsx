@@ -67,10 +67,12 @@ export function AuthenticationContent({
   locale,
   messages,
   presentation = 'page',
+  completeAutomatically = false,
 }: {
   locale: Locale;
   messages: AuthenticationMessages;
   presentation?: 'page' | 'dialog';
+  completeAutomatically?: boolean;
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
@@ -133,6 +135,8 @@ export function AuthenticationContent({
         <NativeSessionControls />
       </div>
     );
+  if (native.screen === 'setup-complete' && completeAutomatically)
+    return <p role='status' className='authentication-status'>{common('native.checkingSetup')}</p>;
   const sessionKey =
     native.status.state === 'authenticated'
       ? `${native.status.account.id}:${native.status.session.id}`

@@ -34,7 +34,7 @@ export type AuthenticationFlowSnapshot = Readonly<{
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
   challengePending: boolean;
-  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'verified';
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
   emailHint: string;
   totpURI: string;
   batch: RecoveryBatch | null;
@@ -487,15 +487,15 @@ export function createAuthenticationFlowStore(options: {
           ),
         );
         if (result.error) return nativeFailure(result);
+        const receipt = record(result.data) ? result.data.emailVerification : undefined;
         clearSecrets();
         update({
           status: { state: 'signed-out' },
           challengePending: false,
           emailHint: values.email.trim(),
-          // The server's receipt covers code issuance after native account
-          // creation. Missing/failed issuance still allows explicit resend;
-          // neither receipt establishes delivery to the recipient's inbox.
-          emailVerification: record(result.data) && result.data.emailVerification === 'requested' ? 'requested' : 'unconfirmed',
+          // The server distinguishes a known delivery failure from an accepted
+          // request. Missing receipts stay unconfirmed; none proves inbox delivery.
+          emailVerification: receipt === 'requested' || receipt === 'delivery-unavailable' ? receipt : 'unconfirmed',
           screen: 'email-verification',
           loading: false,
         });
@@ -513,10 +513,11 @@ export function createAuthenticationFlowStore(options: {
           ),
         );
         if (result.error) {
-          // A definite rejection (including throttling) does not revoke the
-          // previously requested code. Only ambiguous transport/server results
-          // lose confirmation of the new request.
-          if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(result.error.code)
+          // A known delivery failure replaces any earlier requested/sent notice.
+          // Throttling preserves it; ambiguous transport results stay unconfirmed.
+          if (result.error.code === 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE' && result.error.status !== 429) {
+            update({ emailVerification: 'delivery-unavailable' });
+          } else if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(result.error.code)
             || (result.error.status !== undefined && result.error.status >= 500)) {
             update({ emailVerification: 'unconfirmed' });
           }

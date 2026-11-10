@@ -28,10 +28,15 @@ function fixture({ status = { state: 'signed-out' }, completeExistingSession = f
     logoutUnconfirmed: false, reauthenticating: false, emailVerification: 'not-requested',
     totpURI: '', batch: null, resendAvailableAt: 0 };
   let result = { ok: true }, after = status, pending;
+  let refreshStatus, refreshPending, refreshResult = { ok: true };
   const store = {
     getSnapshot: () => snapshot,
     subscribe: () => () => {},
-    refresh: async () => ({ ok: true }),
+    async refresh() {
+      if (refreshPending) await refreshPending;
+      if (refreshStatus) snapshot = { ...snapshot, status: refreshStatus };
+      return refreshResult;
+    },
     invalidate() {},
     startReauthentication() { snapshot = { ...snapshot, reauthenticating: true }; },
     navigate() {},
@@ -75,6 +80,8 @@ function fixture({ status = { state: 'signed-out' }, completeExistingSession = f
   return { controller, completed, published,
     operation(next, response = { ok: true }, patch = {}) { after = next; result = response; snapshot = { ...snapshot, ...patch }; },
     defer() { let release; pending = new Promise(resolve => { release = resolve; }); return release; },
+    refreshTo(next, response = { ok: true }) { refreshStatus = next; refreshResult = response; },
+    deferRefresh() { let release; refreshPending = new Promise(resolve => { release = resolve; }); return release; },
     unmount() { for (const cleanup of cleanups) cleanup(); },
   };
 }
@@ -144,4 +151,48 @@ test('late sign-in after the host unmounts cannot navigate', async () => {
   const pending = f.controller.native.signInWithPasskey();
   f.unmount(); release(); await pending;
   assert.deepEqual(f.completed, []);
+});
+
+test('finishing optional passkey setup waits for authoritative status and needs no summary click', async () => {
+  const f = fixture({ status: authenticated('onboarding-session') });
+  f.refreshTo(authenticated('onboarding-session'));
+  const release = f.deferRefresh();
+  const finishing = f.controller.native.finish();
+  await Promise.resolve();
+  assert.deepEqual(f.completed, [], 'The previous setup snapshot cannot finish a pending refresh.');
+  release();
+  assert.deepEqual(await finishing, { ok: true });
+  assert.equal(f.completed.length, 1);
+  await f.controller.native.finish();
+  assert.equal(f.completed.length, 1, 'Repeated Continue cannot duplicate completion.');
+  f.unmount();
+});
+
+test('completion cannot bypass missing setup, a revoked session or a failed refresh', async () => {
+  for (const [status, response] of [[authenticated('pending-setup', false), { ok: true }],
+    [{ state: 'signed-out' }, { ok: true }], [authenticated(), { ok: false, message: 'native.unavailable' }]]) {
+    const f = fixture();
+    f.refreshTo(status, response);
+    assert.deepEqual(await f.controller.native.finish(), response);
+    assert.deepEqual(f.completed, []);
+    f.unmount();
+  }
+});
+
+test('a failed completion can be explicitly retried and late completion cannot navigate', async () => {
+  const f = fixture();
+  f.refreshTo(authenticated(), { ok: false, message: 'native.unavailable' });
+  await f.controller.native.finish();
+  assert.deepEqual(f.completed, []);
+  f.refreshTo(authenticated());
+  await f.controller.native.finish();
+  assert.equal(f.completed.length, 1);
+  f.unmount();
+
+  const late = fixture();
+  late.refreshTo(authenticated());
+  const release = late.deferRefresh();
+  const finishing = late.controller.native.finish();
+  late.unmount(); release(); await finishing;
+  assert.deepEqual(late.completed, []);
 });

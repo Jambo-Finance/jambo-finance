@@ -26,7 +26,7 @@ export type AuthenticationMessage =
   | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
   | 'native.passkeyUnavailable' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
   | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailCodeRequired'
-  | 'native.emailCodeUnconfirmed';
+  | 'native.emailCodeUnconfirmed' | 'native.emailCodeDeliveryUnavailable';
 
 export type OnboardingHttpErrorCode =
   | 'UNAUTHORIZED' | 'FORBIDDEN' | 'INVALID_REQUEST'

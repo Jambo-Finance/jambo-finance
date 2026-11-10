@@ -24,6 +24,13 @@ function unavailable(): APIError {
   });
 }
 
+function deliveryUnavailable(): APIError {
+  return new APIError('SERVICE_UNAVAILABLE', {
+    code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE',
+    message: 'Email verification could not finish. Please try again.',
+  });
+}
+
 function purposeNotAllowed(): APIError {
   return new APIError('FORBIDDEN', {
     code: 'EMAIL_OTP_PURPOSE_NOT_ALLOWED',
@@ -162,12 +169,13 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
       throw outcome.error;
     }
     try {
-      // All writes are now committed. Native scheduling still owns the mail
-      // request's lifetime; acceptance never claims inbox delivery.
-      for (const delivery of deliveries) await context.runInBackgroundOrAwait(delivery());
+      // All writes and locks are finished. A background scheduler may return
+      // before the provider accepts the message, so await this released work
+      // directly before reporting request success. Acceptance is not delivery.
+      for (const delivery of deliveries) await delivery();
     } catch {
       clearResponse(context, resultHeaders);
-      throw unavailable();
+      throw deliveryUnavailable();
     }
     return outcome.result;
   }
@@ -239,12 +247,14 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
             // A neutral duplicate has the same receipt: this confirms request
             // acceptance, never dispatch/delivery or account existence.
             return { ...returned, emailVerification: 'requested' as const };
-          } catch {
+          } catch (error) {
             clearResponse(input.context as OTPContext);
             // Account creation is already committed. The normal native signup
             // body stays truthful; the explicit receipt lets the UI offer
             // resend without pretending code issuance or email delivery worked.
-            return { ...returned, emailVerification: 'unconfirmed' as const };
+            return { ...returned, emailVerification: isAPIError(error)
+              && error.body?.code === 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE'
+              ? 'delivery-unavailable' as const : 'unconfirmed' as const };
           }
         }),
       })),

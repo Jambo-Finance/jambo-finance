@@ -8,6 +8,7 @@ import { URL } from 'node:url';
 const requireApp = createRequire(new URL('../../package.json', import.meta.url));
 const ts = requireApp('typescript');
 const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
 const source = ts.transpileModule(await readFile(new URL('../../src/features/staff-workspace/frame.tsx', import.meta.url), 'utf8'), {
   fileName: 'frame.tsx', compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 }).outputText;
@@ -32,6 +33,7 @@ function fixture() {
     react: { useEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
       useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
     '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
+    '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
     '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
     '@/localization/navigation': { Link: component, usePathname: () => '/staff', useRouter: () => router },
     '@/features/authentication/authentication-client': { createAuthenticationClient(origin) {

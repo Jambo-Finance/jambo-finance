@@ -103,6 +103,7 @@ state.resetEmails = [];
 state.verificationEmails = [];
 state.sqlErrorCodes = [];
 state.otpUpdateOverride = null;
+state.otpDelivery = null;
 if (emailVerificationOTP) state.getPlannedSignupEmails = createSyntheticSignupPlan([
   'otp-signup@example.invalid', 'otp-signup-failure@example.invalid', 'otp-signup-race@example.invalid',
   'otp-signup-direct-failure@example.invalid',
@@ -401,7 +402,7 @@ try {
         database: `export function getDatabase(){return globalThis.${key}.database;}`,
         email: `export async function sendVerificationEmail(){globalThis.${key}.emailAttempts++;throw new Error('Email forbidden');}
           export async function sendPasswordResetEmail({user,url,token},request){globalThis.${key}.resetEmails.push({userId:user.id,email:user.email,url,token,locale:request?.headers.get('x-jambo-finance-locale')});}
-          export async function sendEmailVerificationOTP({email,otp,type},request){globalThis.${key}.verificationEmails.push({email,otp,type,locale:request?.headers.get('x-jambo-finance-locale')==='sw'?'sw':'en'});}`,
+          export async function sendEmailVerificationOTP({email,otp,type},request){await globalThis.${key}.otpDelivery?.({email,otp,type});globalThis.${key}.verificationEmails.push({email,otp,type,locale:request?.headers.get('x-jambo-finance-locale')==='sw'?'sw':'en'});}`,
         // In two negative cases only, corrupt the installed verifier's final
         // adapter arguments AFTER its actual OTP consume/compare. The saved
         // application guard must reject and roll the PostgreSQL consume back.
@@ -471,6 +472,7 @@ try {
       auth, runtime, headersFor, origin, password, nativeRuntimeIdentity, verificationEmails: state.verificationEmails,
       createOTP, symmetricDecrypt, enable, verifyEnrollment,
       setOTPUpdateOverride: value => { state.otpUpdateOverride = value; },
+      setOTPDelivery: value => { state.otpDelivery = value; },
       makeRateLimitedAuth: () => betterAuth({ ...state.captured, logger: { disabled: true } }) });
   } else if (passwordReset) {
     await checkPasswordReset({ check, client, context, raceRequest, request, seed, enable, snapshot,

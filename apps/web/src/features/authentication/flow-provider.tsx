@@ -156,6 +156,12 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     // request. Locale/callback renders must not restart an in-progress sign-in.
   }, [reauthenticationKey, store]);
 
+  // The routed host can finish a terminal setup state without a summary page.
+  // Recovery acknowledgement still selects the optional passkey screen first.
+  useEffect(() => {
+    if (completeOnEntry && snapshot.screen === 'setup-complete') completeCurrentSession();
+  }, [completeOnEntry, completeCurrentSession, snapshot]);
+
   const controller: AuthenticationFlowController = {
     progress: store.progress(),
     enrollment: {
@@ -190,10 +196,10 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
         if (result.ok && mounted.current) callbacks.current.onSignOut?.();
         return result;
       },
-      finish() {
-        void store.refresh().then(result => {
-          if (result.ok) completeCurrentSession();
-        });
+      async finish() {
+        const result = await invalidating(() => store.refresh());
+        if (result.ok) completeCurrentSession();
+        return result;
       },
     },
   };

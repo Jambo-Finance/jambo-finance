@@ -35,5 +35,6 @@
   "codeSent": "A verification code was requested. Check your inbox.",
   "codeUnconfirmed": "We could not confirm the code request. Check your inbox before requesting another code.",
   "sendCode": "Request verification code",
-  "continueToSignIn": "Continue to sign in"
+  "continueToSignIn": "Continue to sign in",
+  "requestingCode": "Requesting a code…"
 }

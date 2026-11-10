@@ -1,17 +1,21 @@
-import {
-  getOnboardingMetadata,
-  renderOnboardingPage,
-} from "@/features/authentication/pages";
-import type { Locale } from "@/localization/routing";
+import { hasLocale } from 'next-intl';
+import { notFound, redirect } from 'next/navigation';
+import { readAuthenticationContinuation } from '@/features/authentication/continuation';
+import { routing } from '@/localization/routing';
 
 type PageProps = {
-  params: Promise<{ locale: Locale }>;
+  params: Promise<{ locale: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 };
 
-export async function generateMetadata({ params }: PageProps) {
-  return getOnboardingMetadata("setup-complete", params);
-}
-
-export default function SetupCompletePage({ params }: PageProps) {
-  return renderOnboardingPage(params);
+// Retain old bookmarks as a redirect; the destination rechecks account access.
+export default async function SetupCompletePage({ params, searchParams }: PageProps) {
+  const { locale } = await params;
+  if (!hasLocale(routing.locales, locale)) notFound();
+  const values = await searchParams;
+  const continuation = readAuthenticationContinuation({ getAll(key) {
+    const value = values[key];
+    return typeof value === 'string' ? [value] : value ?? [];
+  } });
+  redirect(`/${locale}${continuation ?? '/account'}`);
 }

@@ -132,6 +132,7 @@ function EmailVerificationPanel() {
   const controller = useAuthenticationFlow();
   const navigate = useOnboardingNavigation();
   const action = useOnboardingAction('sendError');
+  const [sendingCode, setSendingCode] = useState(false);
   const [now, setNow] = useState(()=>Date.now());
   const remaining = Math.max(0, Math.ceil((controller.resendAvailableAt-now)/1000));
   useEffect(()=>{
@@ -156,14 +157,16 @@ function EmailVerificationPanel() {
     {controller.progress.email && <p className='authentication-hint'>{common('native.verificationAddress',{email:controller.progress.email})}</p>}
     {['requested','sent'].includes(controller.native.emailVerification) && <p className='authentication-status' data-tone='info' role='status'>{t(controller.native.emailVerification === 'requested' ? 'codeRequested' : 'codeSent')}</p>}
     {controller.native.emailVerification === 'unconfirmed' && <p className='authentication-status' data-tone='info' role='status'>{t('codeUnconfirmed')}</p>}
+    {controller.native.emailVerification === 'delivery-unavailable' && !action.pending && action.error !== 'native.emailCodeDeliveryUnavailable'
+      && <Messages error='native.emailCodeDeliveryUnavailable' notice='' />}
     <VerificationCodeField name='emailVerificationCode' label={t('codeLabel')} hint={t('codeHint')}
       required disabled={action.pending || !controller.progress.email}
       error={['native.emailCodeInvalid','native.emailCodeExpired','native.emailCodeRequired'].includes(action.error) ? common(action.error) : undefined} />
     <Messages error={action.error} notice={action.notice} />
-    <Actions><Button type='submit' disabled={action.pending || !controller.progress.email}>{t(action.pending ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
+    <Actions><Button type='submit' disabled={action.pending || !controller.progress.email}>{t(action.pending && !sendingCode ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
     <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
-      onClick={()=>void action.run(()=>controller.resendEmail(),()=>setNow(Date.now()))}>
-      {remaining>0 ? t('cooldown',{seconds:remaining}) : t(controller.native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
+      onClick={()=>{setSendingCode(true);void action.run(()=>controller.resendEmail(),()=>setNow(Date.now())).finally(()=>setSendingCode(false));}}>
+      {sendingCode && action.pending ? t('requestingCode') : remaining>0 ? t('cooldown',{seconds:remaining}) : t(controller.native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
     </Button></Actions>
     <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('sign-in')}>{t('continueToSignIn')}</button>
     <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('registration')}>{t('changeEmail')}</button>
@@ -325,7 +328,10 @@ function PasskeySetupPanel() {
   const availability = usePasskeyAvailability();
   const unavailable = availability === 'unsupported';
   const prioritizeContinue = unavailable || availability === 'no-platform';
-  const skip = ()=>{controller.skipPasskey();navigate('setup-complete');};
+  const skip = ()=>{
+    if (controller.native) void action.run(()=>controller.native!.finish());
+    else {controller.skipPasskey();navigate('setup-complete');}
+  };
   return <form method='post' className='authentication-form' onSubmit={(event)=>{
     event.preventDefault();
     if (unavailable || availability === 'checking') return;
@@ -336,7 +342,7 @@ function PasskeySetupPanel() {
     {controller.progress.passkey === 'added' ? <>
       <p role='status' className='authentication-status' data-tone='success'>{t('added')}</p>
       <Messages error={action.error} notice={action.notice} />
-      <Actions>{controller.native ? <Button onClick={()=>navigate('setup-complete')}>{t('continue')}<span aria-hidden='true'>→</span></Button>
+      <Actions>{controller.native ? <Button type='button' disabled={action.pending} onClick={()=>void action.run(()=>controller.native!.finish())}>{t('continue')}<span aria-hidden='true'>→</span></Button>
         : <Button asChild><Link href='/setup-complete'>{t('continue')}<span aria-hidden='true'>→</span></Link></Button>}</Actions>
     </> : <>
       <PasskeyAvailabilityNotice availability={availability} />
@@ -353,17 +359,25 @@ function PasskeySetupPanel() {
   </form>;
 }
 
-function SetupCompletePanel() {
+function SetupCompletionPanel() {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
   const controller = useAuthenticationFlow();
   const [finished, setFinished] = useState(false);
+  const action = useOnboardingAction('native.requestError');
+  // Embedded hosts such as Staff invitations retain their explicit acceptance
+  // action. Routed onboarding finishes automatically and never renders this.
+  if (controller.native) return <div className='authentication-form' aria-busy={action.pending}>
+    <Messages error={action.error} notice={action.notice} />
+    <Actions><Button type='button' disabled={action.pending}
+      onClick={()=>void action.run(()=>controller.native!.finish())}>{t('continue')}<span aria-hidden='true'>→</span></Button></Actions>
+  </div>;
   return <div className='authentication-form'>
     <ul className='authentication-completion-list'>{['emailVerified','authenticatorConfirmed','recoveryCodesSaved',controller.progress.passkey === 'added' ? 'passkeyAdded':'passkeySkipped'].map((key)=><li key={key}><span aria-hidden='true'>✓</span>{t(key)}</li>)}</ul>
-    <p className='authentication-hint'>{controller.native ? common('native.setupCompleteNotice') : t('readyNotice')}</p>
-    <Actions><Button onClick={()=>{if (controller.native) controller.native.finish();else setFinished(true);}} disabled={finished}>{t('continue')}<span aria-hidden='true'>→</span></Button></Actions>
-    {!controller.native && <>{finished && <p role='status' className='authentication-status'>{common('previewComplete')}</p>}
-        <Link href='/' className='authentication-secondary-link'>{common('backHome')}</Link></>}
+    <p className='authentication-hint'>{t('readyNotice')}</p>
+    <Actions><Button onClick={()=>setFinished(true)} disabled={finished}>{t('continue')}<span aria-hidden='true'>→</span></Button></Actions>
+    {finished && <p role='status' className='authentication-status'>{common('previewComplete')}</p>}
+    <Link href='/' className='authentication-secondary-link'>{common('backHome')}</Link>
   </div>;
 }
 
@@ -442,7 +456,7 @@ function SignInChallengePanel() {
 const panels = {
   registration:RegistrationForm, 'email-verification':EmailVerificationPanel,
   'authenticator-setup':AuthenticatorSetupPanel, 'recovery-codes':RecoveryCodesPanel,
-  'passkey-setup':PasskeySetupPanel, 'setup-complete':SetupCompletePanel,
+  'passkey-setup':PasskeySetupPanel, 'setup-complete':SetupCompletionPanel,
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
@@ -468,8 +482,10 @@ export function OnboardingScreenContent({ screen, presentation = 'page' }: {
     ));
   const screenAllowed = native ? nativeScreenAllowed
     : screen in onboardingRoutes && canOpenAccountSetupScreen(screen as AccountSetupScreen,controller.progress);
+  const setupScreens: readonly AccountSetupScreen[] = native
+    ? onboardingScreens.filter(value => value !== 'setup-complete') : onboardingScreens;
   return <>
-    {screen in onboardingRoutes && <p className='authentication-step'>{common('step',{current:onboardingScreens.indexOf(screen as AccountSetupScreen)+1,total:onboardingScreens.length})}</p>}
+    {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
     {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
     {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : <Panel /> : <div className='authentication-form'>

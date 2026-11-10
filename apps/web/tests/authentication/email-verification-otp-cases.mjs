@@ -5,7 +5,7 @@ import { URL } from 'node:url';
 import { createEmailVerificationToken } from 'better-auth/api';
 import { createSoftwareAuthenticator } from './passkey-authenticator.mjs';
 
-const { AbortController, Request } = globalThis;
+const { AbortController, Headers, Request } = globalThis;
 const locksEmail = sql => /pg_advisory_xact_lock\(hashtextextended\(/i.test(sql);
 const rootCommit = sql => /^commit\b/i.test(sql);
 const insertsCode = sql => /^insert\s+into\s+"verification"\s/i.test(sql);
@@ -24,7 +24,7 @@ export async function checkEmailVerificationOTP({
   check, client, context, raceRequest, request, CookieJar, auth, origin, password,
   verificationEmails, nativeRuntimeIdentity, makeRateLimitedAuth,
   seed, enable, verifyEnrollment, createOTP, symmetricDecrypt, runtime, headersFor,
-  setOTPUpdateOverride,
+  setOTPUpdateOverride, setOTPDelivery,
 }) {
   let counter = 0;
   let hash;
@@ -55,6 +55,32 @@ export async function checkEmailVerificationOTP({
     assert.equal(message.type, 'email-verification');
     assert.equal(message.locale, locale);
     return message;
+  }
+  function scheduleOnlyIssue(user) {
+    const plugin = context.options.plugins.find(value => value.id === 'email-otp');
+    assert(plugin?.endpoints.sendVerificationOTP);
+    const scheduled = [];
+    const requestContext = {
+      ...context,
+      responseHeaders: new Headers(),
+      runInBackgroundOrAwait(promise) {
+        // A production scheduler registers work and returns immediately. The
+        // application must await released delivery without relying on this.
+        scheduled.push(Promise.resolve(promise).catch(() => {}));
+        return undefined;
+      },
+    };
+    const body = { email: user.email, type: 'email-verification' };
+    const headers = headersFor(new CookieJar(), { 'content-type': 'application/json' });
+    return {
+      scheduled, context: requestContext,
+      run: () => plugin.endpoints.sendVerificationOTP({
+        body, headers, request: new Request(`${origin}/api/auth/email-otp/send-verification-otp`, {
+          method: 'POST', headers, body: JSON.stringify(body),
+        }),
+        context: requestContext, asResponse: false, returnHeaders: true, returnStatus: true,
+      }),
+    };
   }
   const verify = (user, otp, direct = false) => request('/email-otp/verify-email', { email: user.email, otp },
     new CookieJar(), {}, direct ? 'verifyEmailOTP' : undefined);
@@ -133,6 +159,62 @@ export async function checkEmailVerificationOTP({
     assert.equal(context.options.emailVerification.autoSignInAfterVerification, false);
     assert.equal(context.options.emailAndPassword.requireEmailVerification, true);
     assert.equal(context.options.emailAndPassword.revokeSessionsOnPasswordReset, true);
+  });
+
+  await check('resend waits for provider acceptance after committing and releasing its PostgreSQL locks', async () => {
+    const user = await person(), send = scheduleOnlyIssue(user);
+    const entered = Promise.withResolvers(), accepted = Promise.withResolvers();
+    let committed = false, settled = false;
+    setOTPDelivery(async () => {
+      assert.equal(committed, true, 'Provider work must start only after code commit.');
+      entered.resolve();
+      await accepted.promise;
+    });
+    const operation = attempt(send.run, async (details, run) => {
+      const result = await run();
+      if (rootCommit(details.sql)) committed = true;
+      return result;
+    }).promise.finally(() => { settled = true; });
+    try {
+      await deadline(Promise.race([entered.promise,
+        operation.then(() => assert.fail('Resend finished before provider acceptance began'))]), 'Provider boundary was not reached');
+      await delay(0);
+      assert.equal(settled, false, 'A scheduled but pending send must not become HTTP/API success.');
+      assert.equal((await records(user.email)).length, 1, 'The stored code is visible to another connection.');
+      const inspector = await client.connect();
+      try {
+        await inspector.query('BEGIN');
+        assert.equal((await inspector.query('SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS acquired',
+          [`email-verification-otp:${user.email}`])).rows[0].acquired, true);
+        assert.equal((await inspector.query('SELECT id FROM public."user" WHERE id=$1 FOR NO KEY UPDATE NOWAIT', [user.id])).rows[0].id, user.id);
+      } finally { await inspector.query('ROLLBACK'); inspector.release(); }
+      accepted.resolve();
+      assert.deepEqual((await operation).response, { success: true });
+      assert.equal(send.scheduled.length, 1, 'Only native intent preparation may use the background scheduler.');
+      return { providerAcceptanceAwaited: true, codeCommittedBeforeDelivery: true, databaseLocksReleasedWhilePending: true };
+    } finally {
+      accepted.resolve(); setOTPDelivery(null);
+      await deadline(Promise.allSettled([operation, ...send.scheduled]), 'Pending-delivery fixture did not finish');
+    }
+  });
+
+  for (const failure of ['provider rejection', 'network timeout']) await check(`resend ${failure} is a sanitized delivery failure after committed native issuance`, async () => {
+    const user = await person(), send = scheduleOnlyIssue(user);
+    const count = verificationEmails.length;
+    setOTPDelivery(async () => { throw new Error(`Synthetic private OTP ${failure}`); });
+    try {
+      await assert.rejects(send.run(), error => {
+        assert.equal(error.statusCode, 503);
+        assert.equal(error.body.code, 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE');
+        assert(!JSON.stringify(error.body).includes('Synthetic private'));
+        return true;
+      });
+      assert.equal((await records(user.email)).length, 1, 'Mail failure must not undo the committed native code.');
+      assert.equal(verificationEmails.length, count, 'The captured provider must not record acceptance after rejection.');
+      assert.equal(send.context.responseHeaders.getSetCookie().length, 0);
+      assert.equal(send.context.newSession, null);
+      assert.equal(send.scheduled.length, 1);
+    } finally { setOTPDelivery(null); await Promise.all(send.scheduled); }
   });
 
   await check('the actual runtime profile still denies an email-column rewrite', async () => {

@@ -169,6 +169,9 @@ test('verification language is supplied per signup/resend request without recrea
 
 test('email ownership codes use their own failure meanings without changing authenticator/reset semantics', () => {
   const { mapNativeAuthenticationError: map } = fixture();
+  assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } }, 'email-verification'), 'native.emailCodeDeliveryUnavailable');
+  assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } }, 'passkey'), 'native.requestUnconfirmed');
+  assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 429 } }, 'email-verification'), 'native.rateLimited');
   for (const code of ['INVALID_OTP', 'INVALID_CODE']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeInvalid');
   for (const code of ['OTP_EXPIRED', 'OTP_HAS_EXPIRED']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeExpired');
   for (const code of ['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeRequired');

@@ -67,7 +67,7 @@ function AuthenticationRouteNavigation() {
   const waiting = !native || native.loading || native.busy || native.unavailable || native.logoutUnconfirmed;
 
   useEffect(() => {
-    if (waiting || !screen) return;
+    if (waiting || !screen || screen === 'setup-complete') return;
     const destination = authenticationRoutes[screen];
     if (pathname !== destination) {
       router.replace(withAuthenticationContinuation(destination, continuation), { scroll: false });
@@ -95,7 +95,7 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   }}>
     <AuthenticationRouteNavigation />
     <VerificationReturnNotice error={verificationReturnError} />
-    <AuthenticationContent locale={locale} messages={messages} />
+    <AuthenticationContent locale={locale} messages={messages} completeAutomatically />
     {pathname === '/sign-in' && <GeneralSupportSignInEntry locale={locale} />}
   </NextIntlClientProvider>;
 }

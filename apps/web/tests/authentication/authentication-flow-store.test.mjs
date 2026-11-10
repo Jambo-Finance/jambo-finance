@@ -106,6 +106,7 @@ test('registration has no authenticated completion or retained password/token', 
 test('signup receipt distinguishes requested code from post-account issuance failure and missing acknowledgement', async () => {
   for (const [data, expected] of [
     [{ token: null, emailVerification: 'requested' }, 'requested'],
+    [{ token: null, emailVerification: 'delivery-unavailable' }, 'delivery-unavailable'],
     [{ token: null, emailVerification: 'unconfirmed' }, 'unconfirmed'],
     [{ token: null }, 'unconfirmed'],
     [undefined, 'unconfirmed'],
@@ -117,6 +118,7 @@ test('signup receipt distinguishes requested code from post-account issuance fai
     assert.equal(store.getSnapshot().emailVerification, expected);
     assert.equal(store.getSnapshot().emailHint, 'fixture@example.invalid');
     assert.equal(store.getSnapshot().status.state, 'signed-out');
+    assert.equal(store.getSnapshot().resendAvailableAt, 0, 'Signup never manufactures a successful resend cooldown.');
     assert.deepEqual(await store.resendEmail(), { ok: true }, 'explicit resend can recover after account creation without another signup');
   }
 });
@@ -188,6 +190,38 @@ test('email code requests require native acknowledgement and retain cooldown wit
   client.resendVerification = async () => ({ error: { code: 'UNKNOWN_ERROR', status: 503 } });
   assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.emailCodeUnconfirmed' });
   assert.equal(store.getSnapshot().emailVerification, 'unconfirmed');
+});
+
+test('an awaited resend delivery failure replaces earlier success and permits an explicit retry', async () => {
+  for (const priorState of ['requested', 'sent']) {
+    const { store, client } = fixture({ state: 'signed-out' });
+    await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+    if (priorState === 'sent') assert.deepEqual(await store.resendEmail(), { ok: true });
+    const priorCooldown = store.getSnapshot().resendAvailableAt;
+    let respond;
+    client.resendVerification = () => new Promise(resolve => { respond = resolve; });
+    const pending = store.resendEmail();
+    assert.equal(store.getSnapshot().busy, true);
+    assert.equal(store.getSnapshot().emailVerification, priorState);
+    respond({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } });
+    assert.deepEqual(await pending, { ok: false, message: 'native.emailCodeDeliveryUnavailable' });
+    assert.equal(store.getSnapshot().busy, false);
+    assert.equal(store.getSnapshot().emailVerification, 'delivery-unavailable');
+    assert.equal(store.getSnapshot().resendAvailableAt, priorCooldown, 'A failed send must not create or extend the success cooldown.');
+    assert.equal(store.getSnapshot().screen, 'email-verification');
+    assert.equal(store.getSnapshot().status.state, 'signed-out');
+    assert.equal(store.getSnapshot().totpURI, '');
+    assert.equal(store.getSnapshot().batch, null);
+    client.resendVerification = async () => ({ data: { success: true } });
+    const retryStartedAt = Date.now();
+    assert.deepEqual(await store.resendEmail(), { ok: true });
+    assert.equal(store.getSnapshot().emailVerification, 'sent');
+    assert.ok(store.getSnapshot().resendAvailableAt >= retryStartedAt + 30_000);
+    client.resendVerification = async () => ({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 429 }, retryAfterSeconds: 45 });
+    assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
+    assert.equal(store.getSnapshot().emailVerification, 'sent', 'HTTP throttling takes priority over the native error label.');
+    assert.ok(store.getSnapshot().resendAvailableAt >= Date.now() + 44_000);
+  }
 });
 
 test('invalidated email verification cannot move a discarded signup flow or falsely complete sign-in', async () => {

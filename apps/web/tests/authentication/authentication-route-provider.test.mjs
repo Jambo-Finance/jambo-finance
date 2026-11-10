@@ -91,6 +91,7 @@ function fixture({ pathname = '/sign-in', search = '', locale = 'en', broadcast 
     './routes': routes,
     './password-reset-state': reset,
     './continuation': continuation,
+    '@/features/general-support/sign-in-entry': { GeneralSupportSignInEntry: () => null },
   };
   const loaded = evaluate(routeSource, dependencies, {}, broadcast === 'missing' ? undefined : HintChannel);
   const messages = { common: {}, pages: { 'email-verification': {} } };
@@ -156,6 +157,17 @@ test('routed Auth completion uses the locale-aware account landing by default', 
   }
 });
 
+test('terminal setup state does not navigate through the retired summary page', () => {
+  for (const locale of ['en', 'sw']) {
+    const f = fixture({ pathname: '/setup-passkey', locale, search: 'next=/account/intake' });
+    f.state.native.screen = 'setup-complete';
+    f.navigate();
+    assert.deepEqual(f.calls, []);
+    f.provider().props.onComplete({ state: 'authenticated' });
+    assert.deepEqual(f.calls, [{ method: 'push', destination: '/account/intake', locale }]);
+  }
+});
+
 test('routed completion publishes one fact-free session hint and closes its channel before navigating', () => {
   const f = fixture({ search: '?next=/staff/account' });
   const provider = f.provider();
@@ -200,7 +212,7 @@ test('invalid or duplicate continuation input falls back to account without copy
 
 test('normal Auth transitions preserve only the selected continuation across all routed screens', () => {
   const f = fixture({ pathname: '/register', search: 'next=%2Fstaff%2Faccount&token=private&invitation=private' });
-  for (const screen of ['email-verification', 'sign-in', 'challenge', 'authenticator-setup', 'recovery-codes', 'passkey-setup', 'setup-complete']) {
+  for (const screen of ['email-verification', 'sign-in', 'challenge', 'authenticator-setup', 'recovery-codes', 'passkey-setup']) {
     f.state.native.screen = screen;
     f.navigate();
     assert.equal(f.state.pathname, routes.authenticationRoutes[screen]);
@@ -264,4 +276,24 @@ test('embedded AuthenticationFlow keeps its host completion callback', () => {
   assert.equal(element.props.onComplete(), 'host-owned');
   assert.deepEqual(f.calls, []);
   assert.deepEqual(f.channels, []);
+});
+
+test('only routed completion conceals the retired summary; embedded hosts keep explicit confirmation', () => {
+  const f = fixture();
+  f.state.native = { ...f.state.native, screen: 'setup-complete', busy: false,
+    status: { state: 'authenticated', account: { id: 'synthetic-account' }, session: { id: 'synthetic-session' } } };
+  const Panel = () => null;
+  const embedded = evaluate(experienceSource, {
+    ...f.dependencies,
+    react: { ...f.dependencies.react, useState: value => [value, () => {}], useRef: value => ({ current: value }) },
+    '@/components/controls/button': { Button: () => null },
+    './screens': { OnboardingScreenContent: Panel },
+  });
+  const automatic = embedded.AuthenticationContent({ locale: 'en', messages: f.messages, completeAutomatically: true });
+  assert.equal(automatic.type, 'p');
+  assert.equal(automatic.props.role, 'status');
+  const confirmation = embedded.AuthenticationContent({ locale: 'en', messages: f.messages });
+  assert.equal(confirmation.props.children.props.children[0].type, Panel,
+    'An existing Staff invitation cannot be silently accepted or left without its explicit action.');
+  assert.deepEqual(f.calls, []);
 });
