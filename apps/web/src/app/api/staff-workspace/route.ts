@@ -1,0 +1,11 @@
+import { closeWorkspaceRequest, handleWorkspaceRequest } from '@/server/staff-workspace/transport';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const POST = handleWorkspaceRequest;
+export const GET = closeWorkspaceRequest;
+export const HEAD = closeWorkspaceRequest;
+export const OPTIONS = closeWorkspaceRequest;
+export const PUT = closeWorkspaceRequest;
+export const PATCH = closeWorkspaceRequest;
+export const DELETE = closeWorkspaceRequest;

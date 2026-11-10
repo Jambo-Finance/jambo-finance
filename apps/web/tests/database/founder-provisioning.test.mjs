@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import {
   inspectProvisioningTarget, parseArguments, provisionFounders,
-  readManifest, validateManifest,
+  readManifest, validateManifest, founderAuditRequestId,
 } from '../../scripts/provision-founders.mjs';
 import { createFixture } from './fixture.mjs';
 
@@ -79,6 +79,8 @@ test('controlled founder provisioning on synthetic accounts only', { timeout: 12
   async function reset() {
     await pool.query('DELETE FROM public.audit_event');
     await pool.query('DELETE FROM public.staff_access');
+    await pool.query('DELETE FROM public.tax_filing_case_client_access');
+    await pool.query('DELETE FROM public.tax_filing_case');
     await pool.query('DELETE FROM public."user"');
     await pool.query('DELETE FROM drizzle.__drizzle_migrations');
     for (const [i, row] of historyRows.entries()) {
@@ -107,6 +109,17 @@ test('controlled founder provisioning on synthetic accounts only', { timeout: 12
         subject_user_id, action, request_id, revision, staff_status,
         can_handle_support, can_manage_support FROM public.audit_event ORDER BY subject_user_id, id`)).rows,
     };
+  }
+  async function singleManifest(role = operatorRole, founderUserId = founderIds[0], requestId = randomUUID()) {
+    const { target } = await manifest(role);
+    return { version: 2, stage: 'single-initial', requestId, founderUserId, target };
+  }
+  async function clientIdentityState() {
+    const result = {};
+    for (const table of ['user', 'account', 'session', 'two_factor', 'passkey', 'verification', 'tax_filing_case', 'tax_filing_case_client_access']) {
+      result[table] = (await pool.query(`SELECT * FROM public."${table}" ORDER BY 1,2`)).rows;
+    }
+    return result;
   }
   async function rejected(work, code) {
     await assert.rejects(work, (error) => {
@@ -175,6 +188,87 @@ test('controlled founder provisioning on synthetic accounts only', { timeout: 12
       { ...base, target: { ...base.target, history: [historyRows[0], historyRows[0]] } },
       { ...base, target: { ...base.target, history: [...historyRows].reverse() } },
     ]) assert.throws(() => validateManifest(input), (error) => error.code === 'INVALID_MANIFEST');
+  });
+
+  await check('v2 single-initial is explicit, immutable and never weakens v1 pair validation', async () => {
+    const input = await singleManifest(), validated = validateManifest(input);
+    assert.equal(validated.version, 2); assert.equal(validated.stage, 'single-initial');
+    assert.equal(validated.founderUserId, founderIds[0]); assert.equal(Object.hasOwn(validated, 'founderUserIds'), false);
+    assert.ok(Object.isFrozen(validated)); assert.ok(Object.isFrozen(validated.target));
+    const correlation = founderAuditRequestId(validated);
+    assert.match(correlation, /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(founderAuditRequestId(validateManifest({ ...input, requestId: input.requestId.toUpperCase() })), correlation);
+    assert.notEqual(correlation, input.requestId);
+    for (const malformed of [{ ...input, stage: 'addition' }, { ...input, stage: undefined },
+      { ...input, version: 3 }, { ...input, founderUserId: ' ' }, { ...input, founderUserIds: [founderIds[1]] },
+      { ...input, founderUserId: [founderIds[0]] }, { ...await manifest(), founderUserIds: [founderIds[0]] }]) {
+      assert.throws(() => validateManifest(malformed), error => error.code === 'INVALID_MANIFEST');
+    }
+  });
+
+  await check('v2 CLI previews then grants only founder1; exact replay preserves credentials and client authority', async () => {
+    const id = founderIds[0], caseId = randomUUID();
+    await pool.query(`INSERT INTO public.account(id,account_id,provider_id,user_id,password,updated_at)
+      VALUES($1,$2,'credential',$2,'SYNTHETIC-NOT-A-LOGIN-HASH',clock_timestamp())`, [randomUUID(), id]);
+    await pool.query(`INSERT INTO public.session(id,token,user_id,expires_at,updated_at)
+      VALUES($1,$2,$3,clock_timestamp()+interval '1 hour',clock_timestamp())`, [randomUUID(), randomUUID(), id]);
+    await pool.query(`INSERT INTO public.tax_filing_case(id,tax_year,created_by_user_id,creation_request_id) VALUES($1,2026,$2,$3)`, [caseId, id, randomUUID()]);
+    await pool.query(`INSERT INTO public.tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id) VALUES($1,$2,$2)`, [caseId, id]);
+    const before = await clientIdentityState(), input = await singleManifest(previewRole);
+    const filename = path.join(fixture.directory, 'single-initial-private.json');
+    await writeFile(filename, JSON.stringify(input), { mode: 0o600 });
+    const preview = await cli(['--manifest', filename]);
+    assert.equal(preview.code, 0, preview.stderr); assert.equal(JSON.parse(preview.stdout).founderCount, 1);
+    assert.deepEqual(await state(), { staff: [], audits: [] }); assert.deepEqual(await clientIdentityState(), before);
+    const applied = { ...input, target: { ...input.target, role: operatorRole } };
+    await writeFile(filename, JSON.stringify(applied), { mode: 0o600 });
+    const first = await cli(['--manifest', filename, '--apply']);
+    assert.equal(first.code, 0, first.stderr);
+    const receipt = JSON.parse(first.stdout);
+    assert.equal(receipt.status, 'provisioned'); assert.equal(receipt.founderCount, 1); assert.equal(receipt.requestId, input.requestId);
+    assert.equal(receipt.auditRequestId, founderAuditRequestId(validateManifest(applied)));
+    const saved = await state();
+    assert.deepEqual(saved.staff.map(row => row.user_id), [id]); assert.equal(saved.audits.length, 1);
+    assert.equal(saved.audits[0].subject_user_id, id); assert.equal(saved.audits[0].request_id, receipt.auditRequestId);
+    assert.equal(saved.staff.some(row => row.user_id === founderIds[1]), false);
+    assert.deepEqual(await clientIdentityState(), before);
+    const retry = await cli(['--manifest', filename, '--apply']);
+    assert.equal(retry.code, 0, retry.stderr); assert.equal(JSON.parse(retry.stdout).status, 'already_provisioned');
+    assert.deepEqual(await state(), saved); assert.deepEqual(await clientIdentityState(), before);
+  });
+
+  await check('v2 cannot add a later target, expand to v1, reuse changed intent or restore altered eligibility', async () => {
+    const input = await singleManifest();
+    await withClient(operatorRole, client => provisionFounders(client, input, { mode: 'apply' }));
+    const saved = await state();
+    for (const changed of [{ ...input, requestId: randomUUID() },
+      { ...input, founderUserId: founderIds[1], requestId: randomUUID() }, await manifest()]) {
+      await rejected(() => withClient(operatorRole, client => provisionFounders(client, changed, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    }
+    assert.deepEqual(await state(), saved);
+    await pool.query("UPDATE public.staff_access SET status='suspended',revision=2 WHERE user_id=$1", [founderIds[0]]);
+    const changed = await state();
+    await rejected(() => withClient(operatorRole, client => provisionFounders(client, input, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), changed);
+  });
+
+  await check('v2 cannot reinterpret a truncated legacy v1 pair as an exact single retry', async () => {
+    const pair = await manifest();
+    await withClient(operatorRole, client => provisionFounders(client, pair, { mode: 'apply' }));
+    await pool.query('DELETE FROM public.audit_event WHERE subject_user_id=$1', [founderIds[1]]);
+    await pool.query('DELETE FROM public.staff_access WHERE user_id=$1', [founderIds[1]]);
+    const before = await state();
+    const single = { version: 2, stage: 'single-initial', requestId: pair.requestId, founderUserId: founderIds[0], target: pair.target };
+    await rejected(() => withClient(operatorRole, client => provisionFounders(client, single, { mode: 'apply' })), 'BOOTSTRAP_STATE_CHANGED');
+    assert.deepEqual(await state(), before);
+  });
+
+  await check('concurrent exact v2 retries serialize to one initial target and one no-op', async () => {
+    const input = await singleManifest();
+    const results = await Promise.all([1, 2].map(() => withClient(operatorRole, client => provisionFounders(client, input, { mode: 'apply' }))));
+    assert.deepEqual(results.map(result => result.status).sort(), ['already_provisioned', 'provisioned']);
+    const saved = await state(); assert.equal(saved.staff.length, 1); assert.equal(saved.audits.length, 1);
+    assert.equal(saved.staff[0].user_id, founderIds[0]);
   });
 
   await check('default preview succeeds with a SELECT-only role and writes nothing', async () => {

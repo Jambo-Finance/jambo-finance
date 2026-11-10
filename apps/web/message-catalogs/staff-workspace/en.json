@@ -1,0 +1,176 @@
+{
+  "title": "Staff Workspace",
+  "Metadata": {
+    "title": "Staff Workspace"
+  },
+  "nav": {
+    "overview": "Overview",
+    "work": "Work",
+    "support": "Support",
+    "administration": "Administration",
+    "myAccount": "My account",
+    "caseConversations": "Case conversations",
+    "staffDirectory": "Staff directory",
+    "staffInvitations": "Staff invitations",
+    "permissions": "Permissions"
+  },
+  "roles": {
+    "admin": "Admin",
+    "staff": "Staff"
+  },
+  "common": {
+    "menu": "Menu",
+    "closeMenu": "Close menu",
+    "view": "View",
+    "back": "Back",
+    "cancel": "Cancel",
+    "save": "Save",
+    "refresh": "Refresh",
+    "loading": "Loading…",
+    "fullName": "Full name",
+    "emailAddress": "Email address",
+    "role": "Role",
+    "status": "Status",
+    "active": "Active",
+    "pending": "Pending",
+    "revoked": "Revoked",
+    "noRecords": "No records.",
+    "signOut": "Sign out",
+    "nameUnavailable": "Name unavailable",
+    "skipToContent": "Skip to workspace content",
+    "close": "Close",
+    "retry": "Retry",
+    "loadMore": "Load more",
+    "actions": "Actions"
+  },
+  "admission": {
+    "unavailableTitle": "Workspace access is unavailable",
+    "unavailableBody": "You do not currently have access to this workspace.",
+    "signIn": "Sign in",
+    "completeSetup": "Complete account setup",
+    "checkAgain": "Check access again"
+  },
+  "overview": {
+    "nextActions": "Next actions",
+    "noPendingActions": "No pending actions.",
+    "conversationsShown": "Conversations shown",
+    "activeMembers": "Members with access",
+    "pendingInvitations": "Pending invitations",
+    "viewConversations": "View conversations",
+    "viewMembers": "View staff directory",
+    "viewInvitations": "View invitations"
+  },
+  "account": {
+    "title": "My account",
+    "emailVerified": "Email verified",
+    "resetPassword": "Reset password",
+    "signOutUnconfirmed": "Sign out could not be confirmed. Try again."
+  },
+  "members": {
+    "title": "Staff directory",
+    "member": "Staff member",
+    "workAccess": "Work access",
+    "revokeStaff": "Revoke staff access",
+    "revoking": "Revoking access…",
+    "revoked": "Staff access revoked.",
+    "revokeReason": "Reason for removing access",
+    "confirmRevoke": "Confirm access removal"
+  },
+  "permissions": {
+    "title": "Permissions",
+    "caseConversations": "Case conversations",
+    "caseConversationsHint": "Allow assignments to case conversations.",
+    "enabled": "Enabled",
+    "notEnabled": "Not enabled"
+  },
+  "invitations": {
+    "title": "Staff invitations",
+    "inviteStaff": "Invite staff",
+    "staffInvitation": "Staff invitation",
+    "creating": "Creating invitation…",
+    "created": "Invitation created.",
+    "resend": "Resend invitation",
+    "resending": "Updating invitation…",
+    "updated": "Invitation updated.",
+    "resendHint": "The previous invitation link will stop working.",
+    "cancel": "Cancel invitation",
+    "cancelling": "Cancelling invitation…",
+    "cancelled": "Invitation cancelled.",
+    "expiresAt": "Expires",
+    "invitedBy": "Invited by",
+    "email": {
+      "subject": "You’re invited to Jambo Finance Staff Workspace",
+      "heading": "Your staff invitation",
+      "body": "Sign in or create an account with the email address used for this invitation, then complete account setup.",
+      "cta": "Accept invitation",
+      "expires": "This invitation link expires after 48 hours."
+    },
+    "deliveryUnconfirmed": "The invitation is saved, but we could not confirm that its email was sent. You can resend the invitation.",
+    "emailNotSent": "The invitation is saved. Its email has not been sent."
+  },
+  "acceptance": {
+    "title": "Staff invitation",
+    "accept": "Accept invitation",
+    "accepting": "Accepting invitation…",
+    "accepted": "Your workspace access is active.",
+    "openWorkspace": "Open Staff Workspace",
+    "signIn": "Sign in to accept this invitation.",
+    "signInRequired": "Sign in with your authenticator or passkey, then accept the invitation.",
+    "completeSetup": "Complete account setup to accept this invitation.",
+    "expiredHint": "Ask an admin for a new invitation."
+  },
+  "removal": {
+    "title": "Admin access removal",
+    "request": "Request access removal",
+    "reason": "Reason for removing access",
+    "requestedBy": "Requested by",
+    "requested": "Access removal requested.",
+    "awaitingYourConfirmation": "Awaiting your confirmation",
+    "confirmMyRemoval": "Confirm my access removal",
+    "decline": "Decline removal request",
+    "submitting": "Saving removal request…",
+    "confirming": "Removing access…",
+    "declined": "Removal request declined.",
+    "removed": "Your workspace access has been removed.",
+    "target": "Admin losing workspace access",
+    "requestedOn": "Requested on"
+  },
+  "states": {
+    "membership": {
+      "active": "Active",
+      "revoked": "Revoked"
+    },
+    "invitation": {
+      "pending": "Invitation pending",
+      "accepted": "Accepted",
+      "cancelled": "Cancelled",
+      "expired": "Expired"
+    },
+    "removal": {
+      "pending": "Pending",
+      "accepted": "Access removed",
+      "rejected": "Declined"
+    }
+  },
+  "notices": {
+    "unconfirmed": "We could not confirm the result. Refresh to check before trying again.",
+    "signInAgain": "Sign in again to continue.",
+    "loadFailed": "The workspace could not be loaded. Try again.",
+    "mutationUnconfirmed": "We could not confirm the result. Retry or refresh to check."
+  },
+  "errors": {
+    "INVALID_REQUEST": "Check the details and try again.",
+    "WORKSPACE_REQUIRED": "You do not currently have access to Staff Workspace.",
+    "WORKSPACE_ADMIN_REQUIRED": "This action requires Admin access.",
+    "WORKSPACE_CHANGED": "These details have changed. Refresh before continuing.",
+    "WORKSPACE_UNAVAILABLE": "We could not load Staff Workspace. Try again.",
+    "INVITATION_INVALID": "This invitation is no longer available.",
+    "INVITATION_EXPIRED": "This invitation has expired.",
+    "INVITATION_RECIPIENT_MISMATCH": "This invitation is for another email address.",
+    "MEMBERSHIP_ALREADY_ACTIVE": "This account cannot accept a staff invitation.",
+    "ADMIN_SELF_REMOVAL": "Ask another admin to request your access removal.",
+    "LAST_ADMIN": "Keep at least one active admin.",
+    "REQUEST_KEY_REUSED": "The request has changed. Refresh before trying again.",
+    "INVITATION_ALREADY_PENDING": "An invitation for this email address is already pending. Open the invitations list to resend or cancel it."
+  }
+}

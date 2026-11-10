@@ -1,7 +1,8 @@
 # Restricted runtime profile candidate
 
 `neon-runtime-profile.mjs` is data and a pure grant renderer for the current nine
-Auth and six tax-filing-case tables. It imports no application code, driver,
+Auth and six tax-filing-case tables by default, with an explicit Staff Workspace
+extension described below. It imports no application code, driver,
 filesystem, environment or network client. It has no CLI and executes no SQL.
 The profile remains a Neon cutover candidate. The November7 PostgreSQL18.6
 rehearsal passed111 database/case/preflight checks and15 actual native Auth checks
@@ -27,8 +28,10 @@ depend on that boundary. This changes no Auth table or migration.
 `getNeonRuntimeProfile({pendingSetupCancellation:false})` returns deeply frozen
 version/status/options, fifteen table descriptors and effective-access boundaries.
 Each descriptor has `schema`, `table`, `select`, `insert`, `update` (database column
-names) and `delete`. There is no UPDATE wildcard. SELECT/INSERT cover each table's
-current columns because pinned Drizzle inserts enumerate DEFAULT columns and its
+names) and `delete`. `insert` is either the existing boolean table permission or
+an explicit list of database columns. There is no UPDATE wildcard. In the default
+profile SELECT/INSERT cover each permitted table's current columns because pinned
+Drizzle inserts enumerate DEFAULT columns and its
 adapter reads/returns complete models. This includes server-only credential data;
 end users never receive the database credential or direct SQL authority.
 
@@ -67,6 +70,65 @@ replacement INSERT clamps expiry. Legitimate user/session/passkey/policy updates
 provide the UPDATE privilege PostgreSQL additionally requires for row-locking
 SELECT. The staff timestamp update serves that same requirement. No UPDATE on ID
 or ownership keys is needed merely to acquire a lock.
+
+## Optional Staff Workspace rights
+
+`getNeonRuntimeProfile({staffWorkspace:true})` and the corresponding renderer
+option select version2 with nineteen tables. Omission or `false` preserves the
+version1 descriptor and emitted grant bytes, including the independent pending
+factor-cancellation option. Existing initial-release/preflight consumers keep
+their fifteen-table contract until an upgrade explicitly selects this extension.
+Neither option applies a migration, grants a real role or activates a person.
+
+The additional rights follow the current
+[workspace service contract](../src/server/staff-workspace/README.md). Every table
+below has SELECT and explicit column INSERT, without table-wide INSERT/UPDATE or
+DELETE. The normal runtime cannot choose an Admin role or operator provenance.
+
+| Table | INSERT columns | UPDATE columns |
+| --- | --- | --- |
+| `staff_access` | `user_id,status,can_handle_support,revision` | `status,can_handle_support,revision,updated_at` |
+| `staff_workspace_membership` | `user_id,state,revision` | `state,revision,updated_at` |
+| `staff_workspace_invitation` | `id,email,token_hash,state,can_handle_case_conversations,invited_by_user_id,accepted_by_user_id,revision,expires_at,created_at,updated_at` | `token_hash,state,accepted_by_user_id,revision,expires_at,updated_at` |
+| `staff_workspace_admin_removal` | `id,requested_by_user_id,target_user_id,target_membership_revision,reason,state,revision,responded_at,created_at` | `state,revision,responded_at` |
+| `staff_workspace_event` | `actor_user_id,actor_session_id,target_user_id,request_id,action,payload_hash,resource_id,revision,reason` | None |
+
+Membership `role` defaults to Staff; event `actor_kind` defaults to a user event.
+Their protected role/operator columns are omitted by the actual service SQL.
+Invitations/removals use pinned Drizzle INSERTs that enumerate DEFAULT columns,
+so their current defaulted columns also need INSERT permission. Explicit lists
+avoid automatically granting writes to a future column. Recipient, creator,
+target and conversation-capability fields remain immutable after creation.
+
+Legacy `can_manage_support` is never insertable/updatable by this extension.
+Revocation can suspend eligibility while preserving stored management flags.
+All existing Auth/credential/factor grants and other case grants are unchanged;
+this extension is not a new password, email-change, signing or general-support
+permission. SQL privileges still cannot enforce the caller, target, invitation
+state or lifecycle predicate. Current native session proof and transactional
+application authorization remain mandatory.
+
+Use this source profile only after the separately reviewed workspace schema
+upgrade and an effective-privilege comparison. A table-wide/inherited prior grant
+would defeat a column restriction; the renderer does not revoke it. Founder/Admin
+membership uses the separate controlled operator, never this runtime renderer.
+The November9 source task prepares only existing founder1 activation while
+retaining that same Auth identity and client permissions; no actual target,
+grants, migration, account, membership or mail action is performed here.
+
+From the repository root, using the pinned Node binary directly:
+
+```sh
+node_modules/.bin/node --test apps/web/tests/database/staff-workspace-runtime-profile.test.mjs
+```
+
+The dedicated test compares both old descriptor/SQL modes byte for byte, reads
+effective column ACLs for every current table, runs actual invitation/removal
+services on a fresh restricted socket-only PostgreSQL login, rejects protected
+writes, and proves a missing event privilege rolls back invitation creation.
+It uses the saved workspace draft over a disposable schema, not a live Neon
+target or the separately owned numbered-chain upgrade rehearsal. No packages,
+application build, shared `.next`, private env or existing database is needed.
 
 ## Optional pending cancellation
 

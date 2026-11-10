@@ -38,11 +38,22 @@ function text(value, maximumBytes) {
 }
 
 export function validateManifest(value) {
-  const input = object(value, ['version', 'requestId', 'founderUserIds', 'target']);
-  if (input.version !== 1 || typeof input.requestId !== 'string' || !uuidPattern.test(input.requestId)
-    || !Array.isArray(input.founderUserIds) || input.founderUserIds.length !== 2) invalid();
-  const founderUserIds = input.founderUserIds.map((id) => text(id, 256)).sort();
-  if (founderUserIds[0] === founderUserIds[1]) invalid();
+  const single = value?.version === 2;
+  const input = object(value, single
+    ? ['version', 'stage', 'requestId', 'founderUserId', 'target']
+    : ['version', 'requestId', 'founderUserIds', 'target']);
+  if (typeof input.requestId !== 'string' || !uuidPattern.test(input.requestId)) invalid();
+  let founderUserIds;
+  if (single) {
+    if (input.stage !== 'single-initial') invalid();
+    founderUserIds = [text(input.founderUserId, 256)];
+  } else {
+    // Version 1 remains the exact two-target contract; one-item arrays and
+    // unrecognized versions never acquire the new staged semantics implicitly.
+    if (input.version !== 1 || !Array.isArray(input.founderUserIds) || input.founderUserIds.length !== 2) invalid();
+    founderUserIds = input.founderUserIds.map((id) => text(id, 256)).sort();
+    if (founderUserIds[0] === founderUserIds[1]) invalid();
+  }
   const target = object(input.target, ['host', 'port', 'transport', 'database', 'role', 'schemaFingerprint', 'history']);
   const host = text(target.host, 1024);
   if (!Number.isInteger(target.port) || target.port < 1 || target.port > 65535
@@ -61,12 +72,33 @@ export function validateManifest(value) {
   });
   if (new Set(history.map((entry) => entry.hash)).size !== history.length
     || history.some((entry, i) => i > 0 && BigInt(entry.createdAt) <= BigInt(history[i - 1].createdAt))) invalid();
-  return Object.freeze({ version: 1, requestId: input.requestId.toLowerCase(),
-    founderUserIds: Object.freeze(founderUserIds), target: Object.freeze({
+  const reviewedTarget = Object.freeze({
       host, port: target.port, transport: target.transport,
       database: text(target.database, 63), role: text(target.role, 63),
       schemaFingerprint: target.schemaFingerprint, history: Object.freeze(history),
-    }) });
+    });
+  return single
+    ? Object.freeze({ version: 2, stage: 'single-initial', requestId: input.requestId.toLowerCase(),
+      founderUserId: founderUserIds[0], target: reviewedTarget })
+    : Object.freeze({ version: 1, requestId: input.requestId.toLowerCase(),
+      founderUserIds: Object.freeze(founderUserIds), target: reviewedTarget });
+}
+
+/** Operates only on the validated immutable v1 or explicit v2 contract. */
+export function provisioningUserIds(manifest) {
+  return manifest.version === 1 ? manifest.founderUserIds : Object.freeze([manifest.founderUserId]);
+}
+
+export function founderAuditRequestId(manifest) {
+  if (manifest.version === 1) return manifest.requestId;
+  // A v2 retry must not reinterpret an externally truncated v1 pair as complete
+  // single-target evidence. v1 requests are UUIDv4; use a deterministic UUIDv8
+  // correlation for the separately versioned v2 intent, without schema changes.
+  const hex = createHash('sha256').update(JSON.stringify({ version: 2, stage: 'single-initial',
+    requestId: manifest.requestId, founderUserId: manifest.founderUserId })).digest('hex').slice(0, 32).split('');
+  hex[12] = '8'; hex[16] = ((Number.parseInt(hex[16], 16) & 3) | 8).toString(16);
+  const value = hex.join('');
+  return `${value.slice(0, 8)}-${value.slice(8, 12)}-${value.slice(12, 16)}-${value.slice(16, 20)}-${value.slice(20)}`;
 }
 
 async function schemaObjects(client) {
@@ -205,10 +237,12 @@ async function checkApplyPrivileges(client) {
 }
 
 async function checkState(client, manifest) {
-  const ids = manifest.founderUserIds;
+  const ids = provisioningUserIds(manifest);
+  const auditRequestId = founderAuditRequestId(manifest);
   const { rows: users } = await client.query('SELECT id, email_verified FROM public."user" WHERE id = ANY($1::text[])', [ids]);
-  if (users.length !== 2 || users.some((row) => row.email_verified !== true)) {
-    fail('ACCOUNTS_NOT_READY', 'Both approved existing accounts must have verified email.');
+  if (users.length !== ids.length || users.some((row) => row.email_verified !== true)) {
+    fail('ACCOUNTS_NOT_READY', manifest.version === 1 ? 'Both approved existing accounts must have verified email.'
+      : 'The approved existing single account must have verified email.');
   }
   const { rows: selected } = await client.query(`SELECT user_id, status, can_handle_support,
     can_manage_support, revision FROM public.staff_access WHERE user_id = ANY($1::text[])`, [ids]);
@@ -219,16 +253,16 @@ async function checkState(client, manifest) {
     actor_session_id, subject_user_id, tax_filing_case_id, resource_id, action, request_id,
     previous_revision, revision, staff_status, can_handle_support, can_manage_support,
     grant_kind, message_number FROM public.audit_event
-    WHERE action = 'staff.bootstrap' OR request_id = $1 LIMIT 4`, [manifest.requestId]);
+    WHERE action = 'staff.bootstrap' OR request_id = $1 OR request_id = $2 LIMIT 4`, [manifest.requestId, auditRequestId]);
   if (!events.length && !selected.length && !managers.length) return 'ready';
-  const exactPair = (rows, key) => rows.length === 2 && rows.map((row) => row[key]).sort().every((id, i) => id === ids[i]);
-  const exactEvents = exactPair(events, 'subject_user_id') && events.every((event) =>
+  const exactTargets = (rows, key) => rows.length === ids.length && rows.map((row) => row[key]).sort().every((id, i) => id === ids[i]);
+  const exactEvents = exactTargets(events, 'subject_user_id') && events.every((event) =>
     event.actor_kind === 'bootstrap' && event.action === 'staff.bootstrap'
-    && event.request_id === manifest.requestId && event.revision === 1
+    && event.request_id === auditRequestId && event.revision === 1
     && event.staff_status === 'active' && event.can_handle_support && event.can_manage_support
     && ['actor_user_id', 'actor_session_id', 'tax_filing_case_id', 'resource_id', 'previous_revision', 'grant_kind', 'message_number']
       .every((key) => event[key] === null));
-  if (exactEvents && exactPair(managers, 'user_id') && exactPair(selected, 'user_id')
+  if (exactEvents && exactTargets(managers, 'user_id') && exactTargets(selected, 'user_id')
     && selected.every((row) => row.status === 'active' && row.can_handle_support && row.can_manage_support && row.revision === 1)) {
     return 'already_provisioned';
   }
@@ -237,6 +271,8 @@ async function checkState(client, manifest) {
 
 export async function provisionFounders(client, value, { mode = 'preview' } = {}) {
   const manifest = validateManifest(value);
+  const ids = provisioningUserIds(manifest);
+  const auditRequestId = founderAuditRequestId(manifest);
   if (!['preview', 'apply'].includes(mode)) fail('INVALID_MODE', 'Choose preview or apply.');
   if (!(client instanceof Client)) fail('INVALID_CONNECTION', 'Use a dedicated connected PostgreSQL client.');
   let started = false;
@@ -251,24 +287,24 @@ export async function provisionFounders(client, value, { mode = 'preview' } = {}
     await checkTarget(client, manifest, mode);
     if (mode === 'apply') {
       await client.query('SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))', [bootstrapLock]);
-      for (const id of manifest.founderUserIds) {
+      for (const id of ids) {
         await client.query('SELECT id FROM public."user" WHERE id = $1 FOR NO KEY UPDATE', [id]);
       }
-      for (const id of manifest.founderUserIds) {
+      for (const id of ids) {
         await client.query('SELECT user_id FROM public.staff_access WHERE user_id = $1 FOR UPDATE', [id]);
       }
       await checkTarget(client, manifest, mode);
     }
     const state = await checkState(client, manifest);
     if (mode === 'apply' && state === 'ready') {
-      for (const id of manifest.founderUserIds) {
+      for (const id of ids) {
         await client.query(`INSERT INTO public.staff_access
           (user_id, status, can_handle_support, can_manage_support, revision)
           VALUES ($1, 'active', true, true, 1)`, [id]);
         await client.query(`INSERT INTO public.audit_event
           (actor_kind, subject_user_id, action, request_id, revision,
             staff_status, can_handle_support, can_manage_support)
-          VALUES ('bootstrap', $1, 'staff.bootstrap', $2, 1, 'active', true, true)`, [id, manifest.requestId]);
+          VALUES ('bootstrap', $1, 'staff.bootstrap', $2, 1, 'active', true, true)`, [id, auditRequestId]);
       }
       if (await checkState(client, manifest) !== 'already_provisioned') fail('BOOTSTRAP_STATE_CHANGED', 'The bootstrap could not be confirmed.');
     }
@@ -276,7 +312,8 @@ export async function provisionFounders(client, value, { mode = 'preview' } = {}
     await client.query(mode === 'preview' ? 'ROLLBACK' : 'COMMIT');
     started = false;
     return { mode, status: mode === 'apply' && state === 'ready' ? 'provisioned' : state,
-      founderCount: 2, requestId: manifest.requestId };
+      founderCount: ids.length, requestId: manifest.requestId,
+      ...(manifest.version === 2 ? { auditRequestId } : {}) };
   } catch (error) {
     if (started) { try { await client.query('ROLLBACK'); } catch { /* Preserve the safe original outcome. */ } }
     if (error instanceof ProvisioningError) throw error;
@@ -318,7 +355,7 @@ export async function main(args = process.argv.slice(2), environment = process.e
   try {
     const options = parseArguments(args);
     if (options.help) {
-      process.stdout.write('Usage: node scripts/provision-founders.mjs --manifest PATH [--preview | --apply]\nPreview is the read-only default. No Auth accounts or migrations are created.\n');
+      process.stdout.write('Usage: node scripts/provision-founders.mjs --manifest PATH [--preview | --apply]\nPreview is the read-only default. Manifest v1 provisions the exact pair; v2 single-initial provisions one initial target only. No Auth accounts or migrations are created.\n');
       return 0;
     }
     const manifest = await readManifest(options.manifestPath);

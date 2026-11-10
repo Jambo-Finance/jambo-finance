@@ -1,0 +1,176 @@
+{
+  "title": "Sehemu ya kazi ya wafanyakazi",
+  "Metadata": {
+    "title": "Sehemu ya kazi ya wafanyakazi"
+  },
+  "nav": {
+    "overview": "Muhtasari",
+    "work": "Kazi",
+    "support": "Msaada",
+    "administration": "Usimamizi",
+    "myAccount": "Akaunti yangu",
+    "caseConversations": "Mazungumzo ya majalada ya kodi",
+    "staffDirectory": "Orodha ya wafanyakazi",
+    "staffInvitations": "Mialiko ya wafanyakazi",
+    "permissions": "Ruhusa"
+  },
+  "roles": {
+    "admin": "Msimamizi",
+    "staff": "Mfanyakazi"
+  },
+  "common": {
+    "menu": "Menyu",
+    "closeMenu": "Funga menyu",
+    "view": "Angalia",
+    "back": "Rudi",
+    "cancel": "Ghairi",
+    "save": "Hifadhi",
+    "refresh": "Onyesha upya",
+    "loading": "Inapakia…",
+    "fullName": "Jina kamili",
+    "emailAddress": "Barua pepe",
+    "role": "Jukumu",
+    "status": "Hali",
+    "active": "Inatumika",
+    "pending": "Inasubiri",
+    "revoked": "Imebatilishwa",
+    "noRecords": "Hakuna kumbukumbu.",
+    "signOut": "Toka kwenye akaunti",
+    "nameUnavailable": "Jina halipatikani",
+    "skipToContent": "Nenda kwenye maudhui ya sehemu ya kazi",
+    "close": "Funga",
+    "retry": "Jaribu tena",
+    "loadMore": "Onyesha zaidi",
+    "actions": "Hatua"
+  },
+  "admission": {
+    "unavailableTitle": "Sehemu ya kazi haipatikani",
+    "unavailableBody": "Kwa sasa huna ruhusa ya kufikia sehemu hii ya kazi.",
+    "signIn": "Ingia kwenye akaunti",
+    "completeSetup": "Kamilisha maandalizi ya akaunti",
+    "checkAgain": "Kagua ruhusa tena"
+  },
+  "overview": {
+    "nextActions": "Hatua zinazofuata",
+    "noPendingActions": "Hakuna hatua zinazosubiri.",
+    "conversationsShown": "Mazungumzo yanayoonyeshwa",
+    "activeMembers": "Watumiaji wenye ruhusa ya kazi",
+    "pendingInvitations": "Mialiko inayosubiri",
+    "viewConversations": "Angalia mazungumzo",
+    "viewMembers": "Angalia orodha ya wafanyakazi",
+    "viewInvitations": "Angalia mialiko"
+  },
+  "account": {
+    "title": "Akaunti yangu",
+    "emailVerified": "Barua pepe imethibitishwa",
+    "resetPassword": "Weka nenosiri jipya",
+    "signOutUnconfirmed": "Hatukuweza kuthibitisha kuwa umetoka kwenye akaunti. Jaribu tena."
+  },
+  "members": {
+    "title": "Orodha ya wafanyakazi",
+    "member": "Mfanyakazi",
+    "workAccess": "Ruhusa ya kazi",
+    "revokeStaff": "Ondoa ruhusa za mfanyakazi",
+    "revoking": "Tunaondoa ruhusa…",
+    "revoked": "Ruhusa za mfanyakazi zimeondolewa.",
+    "revokeReason": "Sababu ya kuondoa ruhusa",
+    "confirmRevoke": "Thibitisha kuondoa ruhusa"
+  },
+  "permissions": {
+    "title": "Ruhusa",
+    "caseConversations": "Mazungumzo ya majalada ya kodi",
+    "caseConversationsHint": "Ruhusu kupewa majukumu katika mazungumzo ya majalada.",
+    "enabled": "Imewashwa",
+    "notEnabled": "Haijawashwa"
+  },
+  "invitations": {
+    "title": "Mialiko ya wafanyakazi",
+    "inviteStaff": "Mwalike mfanyakazi",
+    "staffInvitation": "Mwaliko wa mfanyakazi",
+    "creating": "Tunaunda mwaliko…",
+    "created": "Mwaliko umeundwa.",
+    "resend": "Tuma tena mwaliko",
+    "resending": "Tunasasisha mwaliko…",
+    "updated": "Mwaliko umesasishwa.",
+    "resendHint": "Kiungo cha awali cha mwaliko hakitatumika tena.",
+    "cancel": "Ghairi mwaliko",
+    "cancelling": "Tunaghairi mwaliko…",
+    "cancelled": "Mwaliko umeghairiwa.",
+    "expiresAt": "Muda wa kuisha",
+    "invitedBy": "Aliyealika",
+    "email": {
+      "subject": "Umealikwa kwenye sehemu ya kazi ya Jambo Finance",
+      "heading": "Mwaliko wako wa mfanyakazi",
+      "body": "Ingia au fungua akaunti kwa barua pepe iliyotumika kukualika, kisha ukamilishe maandalizi ya akaunti.",
+      "cta": "Kubali mwaliko",
+      "expires": "Kiungo hiki cha mwaliko kinatumika kwa saa 48."
+    },
+    "deliveryUnconfirmed": "Mwaliko umehifadhiwa, lakini hatukuweza kuthibitisha kuwa barua pepe yake imetumwa. Unaweza kutuma mwaliko tena.",
+    "emailNotSent": "Mwaliko umehifadhiwa. Barua pepe yake haijatumwa."
+  },
+  "acceptance": {
+    "title": "Mwaliko wa mfanyakazi",
+    "accept": "Kubali mwaliko",
+    "accepting": "Tunakubali mwaliko…",
+    "accepted": "Ruhusa yako ya sehemu ya kazi imeanza kutumika.",
+    "openWorkspace": "Fungua sehemu ya kazi",
+    "signIn": "Ingia kwenye akaunti ili ukubali mwaliko huu.",
+    "signInRequired": "Ingia kwa msimbo wa programu yako ya uthibitishaji au kwa passkey, kisha ukubali mwaliko.",
+    "completeSetup": "Kamilisha maandalizi ya akaunti ili ukubali mwaliko huu.",
+    "expiredHint": "Mwombe msimamizi mwaliko mpya."
+  },
+  "removal": {
+    "title": "Kuondoa ruhusa za msimamizi",
+    "request": "Omba kuondoa ruhusa",
+    "reason": "Sababu ya kuondoa ruhusa",
+    "requestedBy": "Aliyeomba",
+    "requested": "Ombi la kuondoa ruhusa limetolewa.",
+    "awaitingYourConfirmation": "Inasubiri uthibitisho wako",
+    "confirmMyRemoval": "Thibitisha kuondolewa kwa ruhusa yangu",
+    "decline": "Kataa ombi la kuondoa ruhusa",
+    "submitting": "Tunahifadhi ombi la kuondoa ruhusa…",
+    "confirming": "Tunaondoa ruhusa…",
+    "declined": "Ombi la kuondoa ruhusa limekataliwa.",
+    "removed": "Ruhusa yako ya sehemu ya kazi imeondolewa.",
+    "target": "Msimamizi atakayeondolewa ruhusa ya sehemu ya kazi",
+    "requestedOn": "Tarehe ya ombi"
+  },
+  "states": {
+    "membership": {
+      "active": "Inatumika",
+      "revoked": "Imebatilishwa"
+    },
+    "invitation": {
+      "pending": "Mwaliko unasubiri",
+      "accepted": "Umekubaliwa",
+      "cancelled": "Umeghairiwa",
+      "expired": "Muda umeisha"
+    },
+    "removal": {
+      "pending": "Inasubiri",
+      "accepted": "Ruhusa imeondolewa",
+      "rejected": "Limekataliwa"
+    }
+  },
+  "notices": {
+    "unconfirmed": "Hatukuweza kuthibitisha matokeo. Onyesha taarifa upya kabla ya kujaribu tena.",
+    "signInAgain": "Ingia tena kwenye akaunti ili uendelee.",
+    "loadFailed": "Sehemu ya kazi haikuweza kupakiwa. Jaribu tena.",
+    "mutationUnconfirmed": "Hatukuweza kuthibitisha matokeo. Jaribu tena au onyesha taarifa upya ili ukague."
+  },
+  "errors": {
+    "INVALID_REQUEST": "Kagua taarifa ulizoingiza kisha ujaribu tena.",
+    "WORKSPACE_REQUIRED": "Kwa sasa huna ruhusa ya kufikia sehemu ya kazi.",
+    "WORKSPACE_ADMIN_REQUIRED": "Hatua hii inahitaji ruhusa za msimamizi.",
+    "WORKSPACE_CHANGED": "Taarifa hizi zimebadilika. Onyesha taarifa upya kabla ya kuendelea.",
+    "WORKSPACE_UNAVAILABLE": "Hatukuweza kupakia sehemu ya kazi. Jaribu tena.",
+    "INVITATION_INVALID": "Mwaliko huu haupatikani tena.",
+    "INVITATION_EXPIRED": "Muda wa mwaliko huu umeisha.",
+    "INVITATION_RECIPIENT_MISMATCH": "Mwaliko huu ni wa barua pepe nyingine.",
+    "MEMBERSHIP_ALREADY_ACTIVE": "Akaunti hii haiwezi kukubali mwaliko wa mfanyakazi.",
+    "ADMIN_SELF_REMOVAL": "Mwombe msimamizi mwingine aombe kuondolewa kwa ruhusa yako.",
+    "LAST_ADMIN": "Angalau msimamizi mmoja lazima abaki na ruhusa ya kazi.",
+    "REQUEST_KEY_REUSED": "Ombi limebadilika. Onyesha taarifa upya kabla ya kujaribu tena.",
+    "INVITATION_ALREADY_PENDING": "Mwaliko wa barua pepe hii tayari unasubiri. Fungua orodha ya mialiko ili kuutuma tena au kuughairi."
+  }
+}

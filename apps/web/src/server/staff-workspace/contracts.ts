@@ -1,0 +1,41 @@
+import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
+
+export type WorkspaceRole = 'admin' | 'staff';
+export type WorkspaceMember = {
+  userId: string; fullName: string | null; email: string; emailVerified: boolean;
+  role: WorkspaceRole; state: 'active' | 'revoked'; revision: number;
+  canHandleCaseConversations: boolean;
+};
+export type WorkspaceAdmission = {
+  viewer: { userId: string; sessionId: string; fullName: string | null; email: string };
+  membership: { role: WorkspaceRole; state: 'active'; revision: number };
+  sessionPolicy: SessionPolicyStatus;
+  capabilities: { caseConversations: boolean; manageCaseConversations: boolean };
+};
+export type WorkspaceOverview = { activeMembers: number; pendingInvitations: number };
+export type Invitation = {
+  id: string; email: string; role: 'staff'; state: 'pending' | 'accepted' | 'cancelled' | 'expired';
+  canHandleCaseConversations: boolean; invitedByUserId: string; acceptedByUserId: string | null;
+  revision: number; expiresAt: string; createdAt: string;
+};
+/** Private server delivery material. Never serialize this object into an HTTP response/log. */
+export type InvitationIssue = {
+  invitation: Invitation; replayed: boolean;
+  delivery: { token: string; email: string; invitationId: string; expiresAt: string } | null;
+};
+export type AdminRemoval = {
+  id: string; requestedByUserId: string; targetUserId: string; targetMembershipRevision: number;
+  reason: string; state: 'pending' | 'accepted' | 'rejected'; revision: number;
+  createdAt: string; respondedAt: string | null;
+  requestedBy: { userId: string; fullName: string | null; email: string };
+  target: { userId: string; fullName: string | null; email: string };
+};
+export type PageInput = { after?: string; limit?: number };
+export type InviteInput = { email: string; canHandleCaseConversations?: boolean; requestId: string };
+export type InvitationChange = { invitationId: string; expectedRevision: number; requestId: string };
+export type RevokeStaffInput = { targetUserId: string; expectedRevision: number; reason: string; requestId: string };
+export type RemovalResponse = { removalRequestId: string; expectedRevision: number; consent: boolean; requestId: string };
+export type WorkspaceErrorCode = 'INVALID_REQUEST' | 'WORKSPACE_REQUIRED' | 'WORKSPACE_ADMIN_REQUIRED'
+  | 'WORKSPACE_CHANGED' | 'WORKSPACE_UNAVAILABLE' | 'INVITATION_INVALID' | 'INVITATION_EXPIRED'
+  | 'INVITATION_RECIPIENT_MISMATCH' | 'INVITATION_ALREADY_PENDING' | 'MEMBERSHIP_ALREADY_ACTIVE'
+  | 'ADMIN_SELF_REMOVAL' | 'LAST_ADMIN' | 'REQUEST_KEY_REUSED';

@@ -1,0 +1,72 @@
+'use client';
+
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Button } from '@/components/controls/button';
+import { useWorkspace, workspaceError } from './context';
+import { WorkspaceRequestError } from './http-client';
+
+export function MutationDialog({ title, operation, input, submitLabel, busyLabel, children, destructive = false,
+  onSuccess, onClose, onRefresh }: {
+  title: string; operation: string; input: () => object; submitLabel: string; busyLabel: string;
+  children: ReactNode; destructive?: boolean; onSuccess: (result: unknown) => void;
+  onClose: () => void; onRefresh: () => void;
+}) {
+  const { controller, state, locale, labels } = useWorkspace();
+  const titleId = useId(), dialog = useRef<HTMLDialogElement>(null);
+  const activeRequest = useRef<AbortController | null>(null);
+  const body = useRef<object | null>(null);
+  const [phase, setPhase] = useState<'idle' | 'pending' | 'uncertain'>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const epoch = state.epoch, frozen = phase !== 'idle';
+
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => { activeRequest.current?.abort(); element?.close(); };
+  }, []);
+
+  async function submit(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    if (activeRequest.current || phase === 'pending' || state.phase !== 'active' || state.admission?.membership.role !== 'admin') return;
+    // Retain this exact body through an uncertain result. A retry is the same action.
+    body.current ??= { ...input(), requestId: crypto.randomUUID() };
+    const abort = new AbortController();
+    activeRequest.current = abort;
+    setPhase('pending'); setError(null);
+    const current = () => !abort.signal.aborted && controller.getSnapshot().phase === 'active'
+      && controller.getSnapshot().epoch === epoch;
+    let result: unknown;
+    try {
+      result = await controller.client.request(operation, body.current, abort.signal, locale);
+    } catch (failure) {
+      if (!current()) return;
+      if (failure instanceof WorkspaceRequestError && failure.status === 401) { void controller.recheckSession(); return; }
+      if (failure instanceof WorkspaceRequestError && failure.status === 403) { controller.denied(); return; }
+      if (!(failure instanceof WorkspaceRequestError) || failure.status >= 500) setPhase('uncertain');
+      else { body.current = null; setPhase('idle'); setError(workspaceError(labels, failure)); }
+      return;
+    } finally { if (activeRequest.current === abort) activeRequest.current = null; }
+    if (current()) onSuccess(result);
+  }
+
+  return <dialog ref={dialog} className="workspace-dialog" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); if (!frozen) onClose(); }}>
+    <form onSubmit={submit} className="workspace-form">
+      <h2 id={titleId}>{title}</h2>
+      <fieldset disabled={frozen}>{children}</fieldset>
+      {error && <p role="alert">{error}</p>}
+      {phase === 'uncertain' ? <>
+        <p role="alert">{labels.notices.mutationUnconfirmed}</p>
+        <div className="workspace-actions">
+          <Button type="button" onClick={() => void submit()}>{labels.common.retry}</Button>
+          <Button type="button" variant="secondary" onClick={onRefresh}>{labels.common.refresh}</Button>
+        </div>
+      </> : <div className="workspace-actions">
+        <Button type="submit" disabled={phase === 'pending'} variant={destructive ? 'secondary' : 'primary'} className={destructive ? 'workspace-danger' : undefined}>
+          {phase === 'pending' ? busyLabel : submitLabel}
+        </Button>
+        <Button type="button" variant="secondary" disabled={phase === 'pending'} onClick={onClose}>{labels.common.cancel}</Button>
+      </div>}
+    </form>
+  </dialog>;
+}

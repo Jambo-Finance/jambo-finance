@@ -1,7 +1,11 @@
 # Controlled support-founder provisioning
 
 This operator-only Node.js tool grants **support handling and support management**
-to exactly two explicitly approved existing Auth accounts. It does not create
+to explicitly approved existing Auth accounts. Version1 retains the exact two-account
+bootstrap. The separately versioned **v2 single-initial** contract grants one named
+initial account only; it is the source path for the owner-selected founder1-only
+development stage and grants nothing to founder2. Neither contract can add a later
+founder to an existing bootstrap. It does not create
 accounts, passwords, factors, document permissions, taxpayer identity approvals,
 preparer assignments or signing authority. It is not imported by a route, Server
 Action or application startup. It uses the existing `pg` dependency.
@@ -28,14 +32,14 @@ below before proposing that target's read-only connection and later provisioning
 From `apps/web`, help is safe and requires no database:
 
 ```sh
-pnpm exec node scripts/provision-founders.mjs --help
+../../node_modules/.bin/node scripts/provision-founders.mjs --help
 ```
 
 The later operator commands are:
 
 ```sh
-pnpm exec node scripts/provision-founders.mjs --manifest /private/reviewed/founders.json
-pnpm exec node scripts/provision-founders.mjs --manifest /private/reviewed/founders.json --apply
+../../node_modules/.bin/node scripts/provision-founders.mjs --manifest /private/reviewed/founders.json
+../../node_modules/.bin/node scripts/provision-founders.mjs --manifest /private/reviewed/founders.json --apply
 ```
 
 The first is the default **read-only preview**. The second is an explicit write
@@ -68,12 +72,46 @@ not a valid approved manifest:
 }
 ```
 
-Account IDs are opaque strings, not assumed to be UUIDs. Their order is irrelevant;
-the request UUID and exact pair identify the bootstrap intent. Capabilities are
+Version1's keys and exact pair behavior are unchanged; a one-item `founderUserIds`
+array remains invalid. The explicit single-initial manifest instead has exactly
+`version,stage,requestId,founderUserId,target`:
+
+```json
+{
+  "version": 2,
+  "stage": "single-initial",
+  "requestId": "replace-with-the-reviewed-request-UUID-v4",
+  "founderUserId": "existing-approved-Auth-user-id",
+  "target": {
+    "host": "db.example.invalid",
+    "port": 5432,
+    "transport": "tls",
+    "database": "reviewed-database-name",
+    "role": "reviewed-operator-role",
+    "schemaFingerprint": "replace-with-reviewed-lowercase-SHA256",
+    "history": [
+      { "hash": "reviewed-migration-SHA256", "createdAt": "reviewed-decimal-timestamp" }
+    ]
+  }
+}
+```
+
+Account IDs are opaque strings, not assumed to be UUIDs. Version1's pair order is
+irrelevant; version2 contains one singular target. The request UUID and approved
+target(s) identify the bootstrap intent. Capabilities are
 fixed by code and cannot be selected through JSON. Email/domain/Lark membership
 never grants a role. Retain the manifest and operator approval receipt privately,
 correlated by the request UUID. This is not a cryptographic multi-person approval
 system, and the database does not store every byte of the approval document.
+
+For v2 only, the retained `staff.bootstrap.request_id` is a deterministic UUIDv8
+correlation: take the first128 bits of SHA-256 over JSON with the ordered fields
+`{version:2,stage:"single-initial",requestId,founderUserId}` after manifest validation,
+then set UUID version8 and the RFC variant bits. The result returns the original
+`requestId` plus `auditRequestId`. Version1 still stores/returns its original UUIDv4
+unchanged. The disjoint UUID versions prevent truncated v1 pair history from being
+accepted as a completed v2 single request. This correlation is audit provenance,
+not a signature, secret, credential or authorization proof.
 
 Connection host, port, database and role come only from this manifest. A TLS target
 requires certificate verification and a nonempty `FOUNDER_PROVISION_PASSWORD`
@@ -126,24 +164,32 @@ promotion against a case transaction's user `FOR SHARE` policy check. It uses th
 existing narrow `UPDATE(updated_at)` lock privilege and changes no Auth timestamp;
 no later shared-to-exclusive lock upgrade is needed.
 
-Both approved accounts must exist with verified email. First-time provisioning
+Both approved accounts in v1, or the single named account in v2, must already exist
+with verified email. First-time provisioning
 requires no selected-user staff rows, no current managers (including suspended
 managers), and no historical bootstrap events or reused request ID. Existing
 ordinary staff outside the pair do not acquire privileges from this command.
 
-The new rows are active handlers/managers at eligibility revision1. Each receives
+The named new row(s) are active handlers/managers at eligibility revision1. Each receives
 a typed `staff.bootstrap` audit in the same transaction. Bootstrap actor/session
 fields are null because the separate operator approval is the authority; no fake
 interactive session is recorded. A failed second insert/audit rolls back both
-people. Target/schema/history checks run again before commit. Success is returned
+targets. Target/schema/history checks run again before commit. Success is returned
 only after PostgreSQL acknowledges commit.
 
-An exact completed request/pair/audit/current-state retry returns
-`already_provisioned` without another write. Changed pair/request, partial history,
+An exact completed request/target(s)/audit/current-state retry returns
+`already_provisioned` without another write. Changed target(s)/request, partial history,
 an extra manager/bootstrap event or later altered eligibility fails closed. The
 tool never reactivates, promotes an existing row, resets revisions, or repairs
 ambiguous state. A lost commit response is reported as unconfirmed; investigate
 and retry the **same** approved request rather than inventing a new UUID.
+
+Version2 is **initial-only**, not a general appointment or staged-addition API.
+A second target, a v1 expansion after v2, changed/revoked eligibility or ambiguous
+history is refused. Adding a second founder/Admin later requires a separately
+reviewed contract, explicit manifest and evidence path; none is implemented here.
+Both versions lock only their named existing user IDs and change no Auth users,
+credentials, factors, native sessions or client case-participation rows.
 
 The exported core expects an **idle, dedicated connected pg.Client**, not a Pool
 or a client already in another transaction. The CLI always creates its own client.
@@ -171,7 +217,7 @@ No role or GRANT is installed automatically by the tool.
 ## Synthetic checks
 
 ```sh
-pnpm exec node --test tests/database/founder-provisioning.test.mjs
+../../node_modules/.bin/node --test tests/database/founder-provisioning.test.mjs
 ```
 
 Tests use a fresh private socket-only cluster, synthetic opaque account IDs,
