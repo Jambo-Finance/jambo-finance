@@ -26,11 +26,15 @@ RUN test "$(node --version)" = "v24.22.1" \
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json ./apps/web/
+COPY apps/worker/package.json ./apps/worker/
+COPY packages/mail/package.json ./packages/mail/
 
 RUN pnpm install --frozen-lockfile --no-runtime
 
 COPY apps/web/ ./apps/web/
+COPY packages/mail/ ./packages/mail/
 
+RUN pnpm --filter @jambo-finance/mail build
 RUN pnpm --filter @jambo-finance/web build
 
 # Run only the finished application.

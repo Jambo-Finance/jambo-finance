@@ -1,17 +1,17 @@
 const authenticationDestinations = [
-  '/account', '/account/intake', '/staff', '/staff/account',
+  '/account', '/account/intake', '/account/support', '/staff', '/staff/account',
   '/staff/administration/members', '/staff/administration/invitations',
-  '/staff/administration/removal-requests', '/staff/work/conversations',
+  '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
 ] as const;
 
 export type AuthenticationContinuation = typeof authenticationDestinations[number]
-  | `/staff/work/conversations/${string}`;
+  | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`;
 
 /** Accept only implemented protected pages, with no query, fragment or URL decoding. */
 export function authenticationContinuationForPathname(pathname: string): AuthenticationContinuation | null {
   const destination = authenticationDestinations.find(value => value === pathname);
   if (destination) return destination;
-  return /^\/staff\/work\/conversations\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pathname)
+  return /^\/(?:staff\/work\/(?:conversations|general-support)|account\/support)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pathname)
     ? pathname as AuthenticationContinuation : null;
 }
 

@@ -17,10 +17,12 @@ new Function('module', 'exports', compiled)(loaded, loaded.exports);
 const { readAuthenticationContinuation, withAuthenticationContinuation, authenticationContinuationForPathname, hasSessionEndNotice } = loaded.exports;
 
 test('one exact implemented account or staff destination is accepted', () => {
-  for (const destination of ['/account', '/account/intake', '/staff', '/staff/account',
+  for (const destination of ['/account', '/account/intake', '/account/support', '/staff', '/staff/account',
     '/staff/administration/members', '/staff/administration/invitations',
-    '/staff/administration/removal-requests', '/staff/work/conversations',
-    '/staff/work/conversations/11111111-1111-4111-8111-111111111111']) {
+    '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
+    '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
+    '/staff/work/general-support/11111111-1111-4111-8111-111111111111',
+    '/account/support/11111111-1111-4111-8111-111111111111']) {
     const parameters = new URLSearchParams({ next: destination });
     assert.equal(readAuthenticationContinuation(parameters), destination);
     assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
@@ -60,6 +62,16 @@ test('only one exact session-end notice is consumed', () => {
   for (const query of ['', 'notice=', 'notice=expired', 'notice=session-ended&notice=session-ended',
     'notice=session-ended&notice=other', 'notice=%2573ession-ended']) {
     assert.equal(hasSessionEndNotice(new URLSearchParams(query)), false, query);
+  }
+});
+
+test('support continuations accept only exact implemented ticket destinations', () => {
+  for (const prefix of ['/staff/work/general-support', '/account/support']) {
+    for (const suffix of ['/', '/new', '/not-a-ticket', '/11111111-1111-4111-8111-111111111111/extra',
+      '/11111111-1111-4111-8111-111111111111?email=private',
+      '/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111', '/..', '#private']) {
+      assert.equal(authenticationContinuationForPathname(prefix + suffix), null);
+    }
   }
 });
 

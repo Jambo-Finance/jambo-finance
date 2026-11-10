@@ -44,7 +44,8 @@ const policy = (extra = {}) => ({ state: 'active', policy: 'staff', reason: null
 const admission = (viewer = 'staff-a', manager = false, work = true) => ({
   viewer: { userId: viewer, sessionId: viewer + '-native-session', fullName: viewer, email: `${viewer}@example.invalid` },
   membership: { role: manager ? 'admin' : 'staff', state: 'active', revision: 1 },
-  sessionPolicy: policy(), capabilities: { caseConversations: work, manageCaseConversations: manager },
+  sessionPolicy: policy(), capabilities: { caseConversations: work, manageCaseConversations: manager,
+    generalSupport: manager, manageGeneralSupport: manager },
 });
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
 function fixture(options = {}) {
@@ -303,6 +304,32 @@ test('workspace admission accepts explicit Admin/staff timing but never client o
     for (const viewer of [{ userId: 'staff-a', fullName: null, email: 'a@example.invalid' },
       { ...admission().viewer, token: 'private' }, { ...admission().viewer, sessionId: '' }]) {
       globalThis.fetch = async () => Response.json({ data: { ...admission(), viewer } });
+      await assert.rejects(createWorkspaceClient().admission(), error => error.code === 'WORKSPACE_UNAVAILABLE');
+    }
+  } finally { globalThis.fetch = saved; }
+});
+
+test('general-only Staff admission remains independent of case work and rejects malformed management capability', async () => {
+  const generalOnly = { ...admission('staff-a', false, false),
+    capabilities: { caseConversations: false, manageCaseConversations: false,
+      generalSupport: true, manageGeneralSupport: false } };
+  const f = fixture({ admission: async () => generalOnly });
+  await ready(f.controller);
+  assert.equal(f.controller.getSnapshot().phase, 'active');
+  assert.equal(f.controller.getSnapshot().admission.capabilities.generalSupport, true);
+  assert.equal(f.calls.length, 0, 'A general-only member does not fetch case conversations.');
+  f.controller.dispose();
+
+  const { createWorkspaceClient } = load()('staff-workspace/http-client'), saved = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => Response.json({ data: generalOnly });
+    assert.deepEqual((await createWorkspaceClient().admission()).capabilities, generalOnly.capabilities);
+    for (const capabilities of [
+      { caseConversations: false, manageCaseConversations: false },
+      { ...generalOnly.capabilities, generalSupport: 'true' },
+      { ...generalOnly.capabilities, manageGeneralSupport: true },
+    ]) {
+      globalThis.fetch = async () => Response.json({ data: { ...generalOnly, capabilities } });
       await assert.rejects(createWorkspaceClient().admission(), error => error.code === 'WORKSPACE_UNAVAILABLE');
     }
   } finally { globalThis.fetch = saved; }

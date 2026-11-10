@@ -70,6 +70,9 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
       || !Number.isSafeInteger(data.membership.revision) || data.membership.revision < 1
       || !data.capabilities || typeof data.capabilities.caseConversations !== 'boolean'
       || typeof data.capabilities.manageCaseConversations !== 'boolean'
+      || typeof data.capabilities.generalSupport !== 'boolean'
+      || typeof data.capabilities.manageGeneralSupport !== 'boolean'
+      || data.capabilities.manageGeneralSupport && (!data.capabilities.generalSupport || data.membership.role !== 'admin')
       || !data.sessionPolicy || !['admin', 'staff'].includes(data.sessionPolicy.policy)
       || !['active', 'warning'].includes(data.sessionPolicy.state)) {
       throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);

@@ -37,3 +37,7 @@ test-results/
 *.p12
 *.pfx
 .neon
+
+# Compiled consumed mail and worker workspaces
+/packages/*/dist/
+/apps/worker/dist/

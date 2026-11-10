@@ -26,6 +26,7 @@ tmp
 **/node_modules
 **/.next
 **/.next-comparisons
+**/dist
 **/coverage
 **/playwright-report
 **/test-results

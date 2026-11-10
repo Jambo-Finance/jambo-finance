@@ -15,6 +15,7 @@ import { readAuthenticationContinuation, withAuthenticationContinuation } from '
 import { notifySessionChange } from './session-change';
 import { useToast } from '@/components/feedback/toast';
 import { hasSessionEndNotice } from './continuation';
+import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';
 
 /** The route layout owns this provider so page transitions retain current codes. */
 export function AuthenticationRouteProvider({ origin, locale, children, sessionEndedNotice }: {
@@ -88,11 +89,13 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   messages: AuthenticationMessages;
   verificationReturnError?: 'expiredLink' | 'invalidLink';
 }) {
+  const pathname = usePathname();
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{
     Common: messages.common, VerificationReturn: messages.pages['email-verification'],
   }}>
     <AuthenticationRouteNavigation />
     <VerificationReturnNotice error={verificationReturnError} />
     <AuthenticationContent locale={locale} messages={messages} />
+    {pathname === '/sign-in' && <GeneralSupportSignInEntry locale={locale} />}
   </NextIntlClientProvider>;
 }

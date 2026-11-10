@@ -5,8 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 
-// Execute the saved sender in memory with an explicit environment and SDK
-// doubles. The real SDK, credential chain and network are never loaded.
+// Execute the actual wrapper and portable transport in memory with an explicit
+// environment and SDK doubles. No real SDK, credential chain or network loads.
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const typescript = requireApp('typescript');
@@ -16,6 +16,12 @@ const compiled = typescript.transpileModule(source, {
   compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
 });
 assert.equal(compiled.diagnostics.filter(item => item.category === typescript.DiagnosticCategory.Error).length, 0);
+const transportSource = await readFile(path.resolve(app, '../../packages/mail/src/transport.ts'), 'utf8');
+const compiledTransport = typescript.transpileModule(transportSource, {
+  fileName: 'transport.ts', reportDiagnostics: true,
+  compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
+});
+assert.equal(compiledTransport.diagnostics.filter(item => item.category === typescript.DiagnosticCategory.Error).length, 0);
 
 function fixture(overrides = {}) {
   const clients = [];
@@ -38,12 +44,19 @@ function fixture(overrides = {}) {
     SES_CONFIGURATION_SET: 'synthetic-authentication',
     ...overrides,
   };
+  const transport = { exports: {} };
+  new Function('exports', 'module', 'require', 'process', compiledTransport.outputText)(
+    transport.exports, transport, specifier => {
+      assert.equal(specifier, '@aws-sdk/client-sesv2', 'Unexpected portable transport dependency');
+      return { SESv2Client, SendEmailCommand };
+    }, { env },
+  );
   const loaded = { exports: {} };
   new Function('exports', 'module', 'require', 'process', compiled.outputText)(
     loaded.exports, loaded, specifier => {
       if (specifier === 'server-only') return {};
-      assert.equal(specifier, '@aws-sdk/client-sesv2', 'Unexpected runtime dependency');
-      return { SESv2Client, SendEmailCommand };
+      assert.equal(specifier, '@jambo-finance/mail/transport', 'Unexpected wrapper dependency');
+      return transport.exports;
     }, { env },
   );
   return { ...loaded.exports, clients, commands, setHandler(value) { handler = value; } };

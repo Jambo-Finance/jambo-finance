@@ -1,0 +1,81 @@
+import { sql } from 'drizzle-orm';
+import { pgTable, uuid, text, integer, timestamp, check, uniqueIndex, index } from 'drizzle-orm/pg-core';
+
+/** Portable correlations, not imported web authority. Producers and workers
+ * independently recheck the current source, requester and verified contact. */
+export const mailDelivery = pgTable('mail_delivery', {
+  id: uuid('id').primaryKey(),
+  kind: text('kind', { enum: ['proof-code', 'received', 'staff-reply', 'resolved'] }).notNull(),
+  sourceId: uuid('source_id').notNull(),
+  ticketId: uuid('ticket_id').notNull(),
+  requesterUserId: text('requester_user_id'),
+  requesterGuestId: uuid('requester_guest_id'),
+  recipientEmail: text('recipient_email').notNull(),
+  locale: text('locale', { enum: ['en', 'sw'] }).notNull(),
+  origin: text('origin').notNull(),
+  challengeGeneration: integer('challenge_generation'),
+  encryptedPayload: text('encrypted_payload'),
+  payloadPurgedAt: timestamp('payload_purged_at', { withTimezone: true }),
+  payloadPurgeReason: text('payload_purge_reason', { enum: ['accepted', 'skipped', 'expired', 'consumed'] }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  state: text('state', { enum: ['pending', 'sending', 'accepted', 'skipped', 'failed'] }).notNull().default('pending'),
+  attempts: integer('attempts').notNull().default(0),
+  revision: integer('revision').notNull().default(1),
+  attemptToken: uuid('attempt_token'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  providerMessageId: text('provider_message_id'),
+  lastAttemptAt: timestamp('last_attempt_at', { withTimezone: true }),
+  acceptedAt: timestamp('accepted_at', { withTimezone: true }),
+  skippedAt: timestamp('skipped_at', { withTimezone: true }),
+  failedAt: timestamp('failed_at', { withTimezone: true }),
+  lastFailureCode: text('last_failure_code'),
+  skipReason: text('skip_reason'),
+  replayCount: integer('replay_count').notNull().default(0),
+  replayReviewId: uuid('replay_review_id'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => [
+  uniqueIndex('mail_delivery_source_uq').on(t.kind, t.sourceId),
+  index('mail_delivery_review_ix').on(t.state, t.updatedAt, t.id),
+  check('mail_delivery_kind_ck', sql`${t.kind} IN ('proof-code','received','staff-reply','resolved')`),
+  check('mail_delivery_recipient_ck', sql`(${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL)
+    OR (${t.requesterUserId} IS NULL AND ${t.requesterGuestId} IS NOT NULL)`),
+  check('mail_delivery_email_ck', sql`${t.recipientEmail} ~ '[^[:space:]]' AND ${t.recipientEmail} !~ '[[:cntrl:]]'
+    AND octet_length(${t.recipientEmail}) <= 320`),
+  check('mail_delivery_locale_ck', sql`${t.locale} IN ('en','sw')`),
+  check('mail_delivery_origin_ck', sql`${t.origin} ~ '[^[:space:]]' AND ${t.origin} !~ '[[:cntrl:]]' AND octet_length(${t.origin}) <= 2048`),
+  check('mail_delivery_payload_ck', sql`(${t.kind} = 'proof-code' AND ${t.requesterGuestId} IS NOT NULL
+    AND ${t.challengeGeneration} IS NOT NULL AND ${t.challengeGeneration} > 0 AND ${t.expiresAt} IS NOT NULL
+    AND (${t.encryptedPayload} IS NOT NULL OR ${t.payloadPurgedAt} IS NOT NULL))
+    OR (${t.kind} != 'proof-code' AND ${t.challengeGeneration} IS NULL AND ${t.expiresAt} IS NULL AND ${t.encryptedPayload} IS NULL)`),
+  check('mail_delivery_ciphertext_ck', sql`${t.encryptedPayload} IS NULL OR octet_length(${t.encryptedPayload}) <= 256`),
+  check('mail_delivery_purge_ck', sql`
+    (${t.kind} != 'proof-code' AND ${t.payloadPurgedAt} IS NULL AND ${t.payloadPurgeReason} IS NULL)
+    OR (${t.kind} = 'proof-code' AND ${t.encryptedPayload} IS NOT NULL AND ${t.payloadPurgedAt} IS NULL
+      AND ${t.payloadPurgeReason} IS NULL AND ${t.state} NOT IN ('accepted','skipped'))
+    OR (${t.kind} = 'proof-code' AND ${t.encryptedPayload} IS NULL AND ${t.payloadPurgedAt} IS NOT NULL
+      AND ${t.payloadPurgeReason} IS NOT NULL AND (
+        (${t.payloadPurgeReason} = 'accepted' AND ${t.state} = 'accepted')
+        OR (${t.payloadPurgeReason} = 'skipped' AND ${t.state} = 'skipped')
+        OR (${t.payloadPurgeReason} = 'expired' AND ${t.expiresAt} <= ${t.payloadPurgedAt})
+        OR ${t.payloadPurgeReason} = 'consumed'))`),
+  check('mail_delivery_state_ck', sql`${t.state} IN ('pending','sending','accepted','skipped','failed')`),
+  check('mail_delivery_attempts_ck', sql`${t.attempts} >= 0 AND ${t.revision} > 0 AND ${t.replayCount} >= 0`),
+  check('mail_delivery_lease_ck', sql`(${t.state} = 'sending' AND ${t.attemptToken} IS NOT NULL AND ${t.leaseExpiresAt} IS NOT NULL)
+    OR (${t.state} != 'sending' AND ${t.attemptToken} IS NULL AND ${t.leaseExpiresAt} IS NULL)`),
+  check('mail_delivery_outcome_ck', sql`
+    (${t.state} IN ('pending','sending') AND ${t.acceptedAt} IS NULL AND ${t.skippedAt} IS NULL AND ${t.failedAt} IS NULL)
+    OR (${t.state} = 'accepted' AND ${t.acceptedAt} IS NOT NULL AND ${t.skippedAt} IS NULL AND ${t.failedAt} IS NULL AND ${t.providerMessageId} IS NOT NULL)
+    OR (${t.state} = 'skipped' AND ${t.acceptedAt} IS NULL AND ${t.skippedAt} IS NOT NULL AND ${t.failedAt} IS NULL AND ${t.skipReason} IS NOT NULL)
+    OR (${t.state} = 'failed' AND ${t.acceptedAt} IS NULL AND ${t.skippedAt} IS NULL AND ${t.failedAt} IS NOT NULL AND ${t.lastFailureCode} IS NOT NULL)`),
+  check('mail_delivery_failure_ck', sql`${t.lastFailureCode} IS NULL OR ${t.lastFailureCode} IN ('transport-failed','payload-invalid','attempts-exhausted','eligibility-unavailable','interrupted')`),
+  check('mail_delivery_skip_ck', sql`${t.skipReason} IS NULL OR ${t.skipReason} IN ('expired','superseded','consumed','revoked','recipient-unavailable','origin-mismatch','source-unavailable')`),
+  check('mail_delivery_time_ck', sql`isfinite(${t.createdAt}) AND isfinite(${t.updatedAt})
+    AND (${t.expiresAt} IS NULL OR isfinite(${t.expiresAt}))
+    AND (${t.payloadPurgedAt} IS NULL OR (isfinite(${t.payloadPurgedAt}) AND ${t.payloadPurgedAt} >= ${t.createdAt}))
+    AND (${t.leaseExpiresAt} IS NULL OR isfinite(${t.leaseExpiresAt}))
+    AND (${t.lastAttemptAt} IS NULL OR isfinite(${t.lastAttemptAt}))
+    AND (${t.acceptedAt} IS NULL OR isfinite(${t.acceptedAt}))
+    AND (${t.skippedAt} IS NULL OR isfinite(${t.skippedAt}))
+    AND (${t.failedAt} IS NULL OR isfinite(${t.failedAt}))`),
+]);

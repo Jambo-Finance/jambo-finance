@@ -13,6 +13,7 @@ const catalogRoot = fileURLToPath(new URL('../../message-catalogs/', import.meta
 const emailSourceRoot = path.join(sourceRoot, 'email') + path.sep;
 const callbackPath = path.join(sourceRoot, 'server/authentication/email.ts');
 const transportPath = path.join(sourceRoot, 'server/email');
+const portableComponentPath = fileURLToPath(new URL('../../../../packages/mail/src/components/guiding-thread-email.tsx', import.meta.url));
 
 // Compile only the actual email modules in memory. The real React Email/next-intl
 // renderers run; the sole delivery boundary is captured before any AWS import.
@@ -24,17 +25,19 @@ function fixture({ failSend = false } = {}) {
       assert.ok(filename.startsWith(catalogRoot), 'Only owned message catalogs may load.');
       return JSON.parse(readFileSync(filename, 'utf8'));
     }
-    assert.ok(filename.startsWith(emailSourceRoot) || filename === callbackPath,
+    assert.ok(filename.startsWith(emailSourceRoot) || filename === callbackPath || filename === portableComponentPath,
       `Unexpected source dependency: ${filename}`);
     if (cache.has(filename)) return cache.get(filename).exports;
     const loaded = { exports: {} };
     cache.set(filename, loaded);
-    const compiled = ts.transpileModule(readFileSync(filename, 'utf8'), { compilerOptions: {
+    const compiled = ts.transpileModule(readFileSync(filename, 'utf8'), { fileName: filename, reportDiagnostics: true, compilerOptions: {
       module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
       jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true,
-    } }).outputText;
-    new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, name => {
+    } });
+    assert.equal(compiled.diagnostics.filter(item => item.category === ts.DiagnosticCategory.Error).length, 0);
+    new Function('module', 'exports', 'require', compiled.outputText)(loaded, loaded.exports, name => {
       if (name === 'server-only') return {};
+      if (name === '@jambo-finance/mail/components/guiding-thread-email') return load(portableComponentPath);
       if (name.startsWith('.')) {
         const candidate = path.resolve(path.dirname(filename), name);
         if (candidate === transportPath) return { async sendEmail(message) {
@@ -46,7 +49,7 @@ function fixture({ failSend = false } = {}) {
         assert.ok(selected, `Missing email source: ${name}`);
         return load(selected);
       }
-      assert.ok(['react', 'react/jsx-runtime', 'react-email', 'next-intl'].includes(name),
+      assert.ok(['react', 'react/jsx-runtime', 'react-email', 'next-intl', '@jambo-finance/mail/types'].includes(name),
         `Unexpected runtime dependency: ${name}`);
       return require(name);
     });

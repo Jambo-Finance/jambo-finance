@@ -1,0 +1,37 @@
+{
+  "common": {
+    "category": "Msaada wa akaunti na matatizo ya kiufundi",
+    "cta": "Fungua ombi lako la msaada",
+    "fallback": "Ikiwa kitufe hakifanyi kazi, fungua kiungo hiki:",
+    "advisory": "Soma na ujibu ndani ya Jambo Finance. Kujibu barua pepe hii hakuongezi jibu kwenye ombi lako.",
+    "footer": "Jambo Finance",
+    "copyright": "© {year} Jambo Finance. Haki zote zimehifadhiwa."
+  },
+  "code": {
+    "subject": "Msimbo wako wa kuthibitisha barua pepe kwa msaada",
+    "preheader": "Weka msimbo huu kwenye ukurasa wa msaada uliofungua.",
+    "heading": "Thibitisha barua pepe yako kwa msaada",
+    "intro": "Weka msimbo huu kwenye ukurasa wa msaada uliofungua. Unakupa ufikiaji wa ombi hili la msaada pekee.",
+    "codeLabel": "Msimbo wa uthibitisho",
+    "expiry": "Msimbo huu unaisha muda wake {time}.",
+    "advisory": "Weka msimbo huu kwa siri. Ikiwa hukuomba msimbo, unaweza kupuuza barua pepe hii."
+  },
+  "received": {
+    "subject": "Tumepokea ombi lako la msaada",
+    "preheader": "Unaweza kufungua ombi lako la msaada.",
+    "heading": "Tumepokea ombi lako",
+    "intro": "Fungua ombi lako la msaada ili kusoma ujumbe na kujibu."
+  },
+  "staff-reply": {
+    "subject": "Kuna jibu kwenye ombi lako la msaada",
+    "preheader": "Fungua Jambo Finance ili kusoma jibu.",
+    "heading": "Una jibu jipya",
+    "intro": "Fungua ombi lako la msaada ili kusoma jibu na kujibu."
+  },
+  "resolved": {
+    "subject": "Ombi lako la msaada limetiwa alama kuwa limetatuliwa",
+    "preheader": "Unaweza kufungua ombi tena ikiwa bado unahitaji msaada.",
+    "heading": "Ombi lako limetiwa alama kuwa limetatuliwa",
+    "intro": "Unaweza kufungua tena ombi lako la msaada ndani ya Jambo Finance ikiwa bado unahitaji msaada."
+  }
+}

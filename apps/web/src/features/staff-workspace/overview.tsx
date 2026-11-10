@@ -3,12 +3,13 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Link } from '@/localization/navigation';
 import { Button } from '@/components/controls/button';
+import { generalSupportLabels } from '@/features/general-support/labels';
 import type { WorkspaceOverview } from '@/server/staff-workspace/contracts';
 import { WorkspaceRequestError } from './http-client';
 import { useWorkspace, workspaceError } from './context';
 
 export function WorkspaceOverviewPage() {
-  const { controller, state, labels } = useWorkspace();
+  const { controller, state, labels, locale } = useWorkspace();
   const list = useSyncExternalStore(controller.conversations.subscribe, controller.conversations.getSnapshot, controller.conversations.getSnapshot);
   const [counts, setCounts] = useState<WorkspaceOverview | null>(null);
   const [error, setError] = useState<unknown>(null);
@@ -27,6 +28,7 @@ export function WorkspaceOverviewPage() {
     return () => abort.abort();
   }, [admin, controller, epoch]);
   const hasCaseWork = state.admission?.capabilities.caseConversations;
+  const hasGeneralSupport = state.admission?.capabilities.generalSupport;
   return <>
     <header className='workspace-heading'><div><p>{state.admission && labels.roles[state.admission.membership.role]}</p><h1>{labels.nav.overview}</h1></div></header>
     <div className='workspace-summary-strip'>
@@ -40,9 +42,11 @@ export function WorkspaceOverviewPage() {
     {error !== null && <p role='alert' className='workspace-error'>{workspaceError(labels, error)}</p>}
     <div className='workspace-overview-columns'><section className='workspace-ledger'><h2>{labels.overview.nextActions}</h2>
       {hasCaseWork && <div className='workspace-task'><strong>{labels.nav.caseConversations}</strong><Link href='/staff/work/conversations' className='workspace-link'>{labels.overview.viewConversations}</Link></div>}
+      {hasGeneralSupport && <div className='workspace-task'><strong>{generalSupportLabels[locale].nav.staff}</strong>
+        <Link href='/staff/work/general-support' className='workspace-link'>{labels.common.view}</Link></div>}
       {admin && <><div className='workspace-task'><strong>{labels.nav.staffInvitations}</strong><Link href='/staff/administration/invitations' className='workspace-link'>{labels.overview.viewInvitations}</Link></div>
         <div className='workspace-task'><strong>{labels.removal.title}</strong><Link href='/staff/administration/removal-requests' className='workspace-link'>{labels.common.view}</Link></div></>}
-      {!hasCaseWork && !admin && <p className='workspace-muted'>{labels.overview.noPendingActions}</p>}
+      {!hasCaseWork && !hasGeneralSupport && !admin && <p className='workspace-muted'>{labels.overview.noPendingActions}</p>}
     </section>
       <section className='workspace-panel'><h2>{labels.account.title}</h2><dl className='workspace-definition-list'>
         <div><dt>{labels.common.fullName}</dt><dd>{state.admission?.viewer.fullName ?? '—'}</dd></div>

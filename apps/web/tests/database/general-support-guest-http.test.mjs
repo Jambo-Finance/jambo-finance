@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath, URL } from 'node:url';
+
+const app = fileURLToPath(new URL('../../', import.meta.url));
+const requireApp = createRequire(path.join(app, 'package.json')), ts = requireApp('typescript');
+const { APIError, isAPIError } = requireApp('better-auth/api');
+const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, ReadableStream, AbortController } = globalThis;
+const files = ['configuration/authentication-access', 'server/general-support/guest-handler',
+  'server/general-support/guest-route-handler', 'app/api/general-support/guest/route'];
+const source = new Map(await Promise.all(files.map(async file => [file,
+  ts.transpileModule(await readFile(path.join(app, 'src', `${file}.ts`), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText])));
+const profiles = {
+  local: { origin: 'http://localhost:3000', transport: 'http://localhost:3000', env: {
+    NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
+  }, forwarding: {} },
+  ngrok: { origin: 'https://support-fixture.ngrok-free.dev', transport: 'https://localhost:3000', env: {
+    NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'https://support-fixture.ngrok-free.dev',
+    JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: 'http://localhost:3000',
+  }, forwarding: { 'x-forwarded-host': 'support-fixture.ngrok-free.dev', 'x-forwarded-proto': 'https',
+    'x-forwarded-port': '3000', 'x-forwarded-for': '2001:db8::19' } },
+  deployed: { origin: 'https://jambofinance.com', transport: 'http://0.0.0.0:3000', env: {
+    NODE_ENV: 'production', BETTER_AUTH_URL: 'https://jambofinance.com', HOSTNAME: '0.0.0.0', PORT: '3000',
+  }, forwarding: { 'x-forwarded-host': 'jambofinance.com', 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
+    'x-forwarded-for': '203.0.113.19', 'x-real-ip': '203.0.113.19' } },
+};
+const operations = ['challenge', 'verify', 'status', 'create', 'read', 'reply', 'reopen', 'close'];
+const required = () => ({ scope: 'general-support-guest', state: 'required', serverNow: '2026-11-09T12:00:00.000Z',
+  binding: null, challenge: null, ticketCreated: false });
+
+// Actual configured transport, public route entry and streamed HTTP handler run.
+// Only the guest service factory is replaced: this pure test never starts a DB,
+// reads private configuration or invokes Auth/mail/provider work.
+function fixture(profile = 'local', { environment = {}, service, privateImportError, immediateDeadline = false } = {}) {
+  const configuration = { ...profiles[profile].env, ...environment };
+  for (const key of ['DATABASE_URL', 'MIGRATION_DATABASE_URL', 'BETTER_AUTH_SECRET', 'GENERAL_SUPPORT_PROOF_KEY', 'MAIL_DELIVERY_KEY', 'AWS_PROFILE']) {
+    Object.defineProperty(configuration, key, { get() { return assert.fail(`Transport must not read ${key}`); } });
+  }
+  const state = { privateImports: 0, runtimeImports: 0, calls: [], canceled: 0 };
+  function evaluate(file, require) {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'require', 'process', 'setTimeout', 'clearTimeout', source.get(file))(
+      loaded, loaded.exports, require, { env: configuration }, immediateDeadline ? (callback, delay) => {
+        assert.equal(delay, 5000); queueMicrotask(callback); return 0;
+      } : setTimeout, immediateDeadline ? () => {} : clearTimeout);
+    return loaded.exports;
+  }
+  const config = evaluate('configuration/authentication-access', specifier => { assert.equal(specifier, 'node:net'); return { isIP }; });
+  const services = Object.fromEntries(operations.map(operation => [operation, async (headers, input, context) => {
+    state.calls.push({ operation, input, context, cookie: headers.get('cookie'), locale: headers.get('x-jambo-finance-locale') });
+    return service ? service(operation, input) : { data: required(), cookie: 'synthetic-guest-cookie=opaque; HttpOnly; Path=/' };
+  }]));
+  const http = evaluate('server/general-support/guest-handler', specifier => {
+    if (specifier === 'server-only') return {};
+    if (specifier === 'node:net') return { isIP };
+    if (specifier === 'better-auth/api') return { isAPIError };
+    assert.fail(`Unexpected guest HTTP dependency ${specifier}`);
+  });
+  const route = evaluate('server/general-support/guest-route-handler', specifier => {
+    if (specifier === 'server-only') return {};
+    if (specifier === '@/configuration/authentication-access') return config;
+    if (specifier === './guest-handler') { state.privateImports++; return http; }
+    if (specifier === './guest-runtime') {
+      state.runtimeImports++;
+      if (privateImportError) throw new Error('PRIVATE_CONFIGURATION_MUST_NOT_ESCAPE');
+      return { createGuestRuntime: async () => services };
+    }
+    assert.fail(`Unexpected guest route dependency ${specifier}`);
+  });
+  const entries = evaluate('app/api/general-support/guest/route', specifier => {
+    assert.equal(specifier, '@/server/general-support/guest-route-handler'); return route;
+  });
+  return { state, http, async handle(options = {}) {
+    const method = options.method ?? 'POST', spec = profiles[profile];
+    const headers = new Headers({ host: new URL(spec.origin).host, origin: spec.origin, 'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json', cookie: 'synthetic-guest-cookie=opaque; better-auth.session_token=ignored',
+      'x-jambo-finance-locale': 'sw', ...spec.forwarding, ...options.headers });
+    for (const key of options.omit ?? []) headers.delete(key);
+    const body = ['GET', 'HEAD'].includes(method) ? undefined : options.body ?? JSON.stringify({ operation: 'status', input: {} });
+    const request = new Request(`${options.transport ?? spec.transport}${options.path ?? '/api/general-support/guest'}`, {
+      method, headers, body, signal: options.signal, ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
+    });
+    return entries[method](request);
+  } };
+}
+
+test('guest route uses canonical local/ngrok/deployed transport and keeps the cookie out of JSON', async () => {
+  for (const profile of Object.keys(profiles)) {
+    const value = fixture(profile), response = await value.handle();
+    assert.equal(response.status, 200, profile); assert.equal(value.state.privateImports, 1); assert.equal(value.state.runtimeImports, 1);
+    assert.equal(value.state.calls[0].context.origin, profiles[profile].origin);
+    assert.equal(value.state.calls[0].context.clientAddress, profile === 'local' ? 'loopback' : profiles[profile].forwarding['x-forwarded-for']);
+    assert.equal(value.state.calls[0].locale, 'sw');
+    assert.equal(value.state.calls[0].cookie, 'synthetic-guest-cookie=opaque; better-auth.session_token=ignored');
+    assert.equal(response.headers.get('set-cookie'), 'synthetic-guest-cookie=opaque; HttpOnly; Path=/');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual(await response.json(), { data: required() });
+  }
+});
+
+test('guest private runtime stays unloaded for unsupported methods/routes/configuration and foreign transport', async () => {
+  for (const profile of Object.keys(profiles)) {
+    for (const method of ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE']) {
+      const value = fixture(profile); assert.equal((await value.handle({ method })).status, 404); assert.equal(value.state.runtimeImports, 0);
+    }
+    for (const options of [{ path: '/api/general-support/guest/extra' }, { path: '/api/general-support/guest?code=000000' },
+      { path: '/api/general-support/guest#fragment' }, { headers: { origin: 'https://foreign.invalid' } },
+      { headers: { 'sec-fetch-site': 'cross-site' } }, { headers: { host: 'foreign.invalid' } }, { omit: ['origin'] }]) {
+      const value = fixture(profile); assert.equal((await value.handle(options)).status, 404); assert.equal(value.state.runtimeImports, 0);
+    }
+    const value = fixture(profile, { environment: { BETTER_AUTH_URL: undefined } });
+    assert.equal((await value.handle()).status, 404); assert.equal(value.state.privateImports, 0); assert.equal(value.state.runtimeImports, 0);
+  }
+  const unavailable = fixture('deployed', { privateImportError: true }), response = await unavailable.handle();
+  assert.equal(response.status, 503); assert.deepEqual(await response.json(), { code: 'GENERAL_GUEST_UNAVAILABLE' });
+});
+
+test('all eight guest operations retain exact input and never dispatch an account or recovery operation', async () => {
+  for (const operation of operations) {
+    const value = fixture(), input = { synthetic: operation }, response = await value.handle({ body: JSON.stringify({ operation, input }) });
+    assert.equal(response.status, 200); assert.deepEqual(value.state.calls.map(call => [call.operation, call.input]), [[operation, input]]);
+    for (const data of [undefined, {}, { scope: 'account', viewerUserId: 'forged' }]) {
+      const invalid = fixture('local', { service: () => ({ data }) });
+      assert.equal((await invalid.handle({ body: JSON.stringify({ operation, input: {} }) })).status, 503);
+    }
+  }
+  for (const operation of ['sign-in', 'sign-up', 'recover', 'reset-password', 'listOwn', 'listStaff', '__proto__']) {
+    const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify({ operation, input: {} }) })).status, 400);
+    assert.equal(value.state.calls.length, 0);
+  }
+});
+
+test('guest malformed envelopes, UTF8, oversized bodies and unsupported representations never reach proof services', async () => {
+  for (const payload of [null, [], {}, { operation: 'status', input: [] }, { operation: 'status', input: {}, nativeUserId: 'forged' }]) {
+    const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify(payload) })).status, 400); assert.equal(value.state.calls.length, 0);
+  }
+  for (const body of ['{invalid', new Uint8Array([0xc3, 0x28]), 'x'.repeat(204801)]) {
+    const value = fixture(); assert.equal((await value.handle({ body })).status, 400); assert.equal(value.state.calls.length, 0);
+  }
+  for (const [headers, status] of [[{ 'content-length': '204801' }, 413], [{ 'content-length': 'bad' }, 413],
+    [{ 'content-type': 'text/plain' }, 415], [{ 'content-encoding': 'gzip' }, 415]]) {
+    const value = fixture(); assert.equal((await value.handle({ headers })).status, status); assert.equal(value.state.calls.length, 0);
+  }
+  for (const address of ['', '203.0.113.1, 203.0.113.2', '2001:db8::1%eth0', 'not-an-ip']) {
+    const value = fixture('deployed'); assert.notEqual((await value.handle({ headers: { 'x-forwarded-for': address } })).status, 200);
+    assert.equal(value.state.calls.length, 0);
+  }
+});
+
+test('guest streamed deadline and request cancellation prevent private service dispatch', async () => {
+  const value = fixture('local', { immediateDeadline: true }), stream = new ReadableStream({ cancel() { value.state.canceled++; } });
+  assert.equal((await value.handle({ body: stream })).status, 400); assert.equal(value.state.calls.length, 0); assert.ok(value.state.canceled > 0);
+  const abort = new AbortController(); abort.abort();
+  const canceled = fixture(); assert.equal((await canceled.handle({ signal: abort.signal })).status, 400); assert.equal(canceled.state.calls.length, 0);
+});
+
+test('guest safe failures preserve current cookie on context rejection and bound rate-limit recovery', async () => {
+  for (const [error, status, code] of [[new APIError('FORBIDDEN', { code: 'GENERAL_GUEST_ACCESS_REQUIRED', message: 'SECRET_SQL_TEXT' }), 403, 'GENERAL_GUEST_ACCESS_REQUIRED'],
+    [new APIError('CONFLICT', { code: 'GENERAL_GUEST_CONTEXT_CHANGED' }), 409, 'GENERAL_GUEST_CONTEXT_CHANGED'],
+    [new APIError('TOO_MANY_REQUESTS', { code: 'GENERAL_GUEST_RATE_LIMITED' }), 429, 'GENERAL_GUEST_RATE_LIMITED'],
+    [new APIError('FORBIDDEN', { code: 'NATIVE_ACCOUNT_ERROR' }), 403, 'GENERAL_GUEST_UNAVAILABLE'],
+    [new Error('SECRET_SQL_TEXT'), 503, 'GENERAL_GUEST_UNAVAILABLE']]) {
+    const value = fixture('local', { service: () => { throw error; } }), response = await value.handle();
+    assert.equal(response.status, status); assert.deepEqual(await response.json(), { code });
+    assert.equal(response.headers.get('set-cookie'), null); assert.equal(response.headers.get('retry-after'), status === 429 ? '60' : null);
+  }
+  const value = fixture();
+  for (const origin of ['https://foreign.invalid/path', 'http://localhost:3000/', 'file:///private']) {
+    assert.throws(() => value.http.createGuestRequestHandler({ origin, services: {} }));
+  }
+});

@@ -11,7 +11,7 @@
   },
   "scripts": {
     "local-db": "node .local/database.mjs",
-    "build": "pnpm --filter @jambo-finance/web build",
+    "build": "pnpm --recursive --workspace-concurrency=1 --filter @jambo-finance/web... --filter @jambo-finance/worker... build",
     "neon:check": "pnpm --filter @jambo-finance/web exec node scripts/check-neon.mjs"
   },
   "devDependencies": {

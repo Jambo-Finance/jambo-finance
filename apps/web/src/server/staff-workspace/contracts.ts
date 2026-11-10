@@ -10,7 +10,10 @@ export type WorkspaceAdmission = {
   viewer: { userId: string; sessionId: string; fullName: string | null; email: string };
   membership: { role: WorkspaceRole; state: 'active'; revision: number };
   sessionPolicy: SessionPolicyStatus;
-  capabilities: { caseConversations: boolean; manageCaseConversations: boolean };
+  capabilities: {
+    caseConversations: boolean; manageCaseConversations: boolean;
+    generalSupport: boolean; manageGeneralSupport: boolean;
+  };
 };
 export type WorkspaceOverview = { activeMembers: number; pendingInvitations: number };
 export type Invitation = {

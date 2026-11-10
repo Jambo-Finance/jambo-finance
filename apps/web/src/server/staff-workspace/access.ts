@@ -9,6 +9,7 @@ import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBindin
 import { recheckSessionAccess } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
+import { readGeneralSupportCapabilities } from '../general-support/capabilities';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
@@ -108,12 +109,13 @@ export async function readWorkspaceAdmission(headers: Headers): Promise<Workspac
     if (!viewer || !context.membership) fail('WORKSPACE_REQUIRED');
     const [eligibility] = await context.transaction.select().from(staffAccess)
       .where(eq(staffAccess.userId, context.binding.userId)).for('share');
+    const generalSupport = await readGeneralSupportCapabilities(context.transaction, context.membership);
     await context.assertLive();
     const caseConversations = eligibility?.status === 'active' && eligibility.canHandleSupport === true;
     return { viewer: { ...viewer, sessionId: context.binding.sessionId, fullName: viewer.fullName.trim() || null },
       membership: { role: context.membership.role, state: 'active', revision: context.membership.revision },
       sessionPolicy: context.sessionPolicy,
-      capabilities: { caseConversations,
+      capabilities: { ...generalSupport, caseConversations,
         manageCaseConversations: caseConversations && eligibility?.canManageSupport === true && context.membership.role === 'admin' } };
   });
 }

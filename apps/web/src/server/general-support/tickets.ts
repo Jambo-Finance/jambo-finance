@@ -1,0 +1,369 @@
+import 'server-only';
+
+import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { user } from '../../database/authentication';
+import { workspaceMembership } from '../../database/staff-workspace';
+import { generalSupportEvent, generalSupportMessage, generalSupportStaffAccess, generalSupportTicket } from '../../database/general-support';
+import type { GeneralSupportAction } from '../../database/general-support';
+import type { Actor, GuestTicketProofProvider, OperationContext, SupportTransaction, Ticket, TicketContext } from './contracts';
+import { generalSupportAuthority } from './capabilities';
+import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportNotificationWriter } from './notifications';
+import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest } from './transactions';
+import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
+
+type Message = typeof generalSupportMessage.$inferSelect;
+type Event = typeof generalSupportEvent.$inferSelect;
+type ContributionRole = Message['authorRole'];
+
+// Display data must fit the browser DTO contract even when an older retained
+// Auth name exceeds it. Missing/oversized names remain explicit; never truncate
+// a person's identity or substitute their private email as a label.
+function displayName(value: string): string | null {
+  const name = value.trim();
+  return name && name.length <= 4096 ? name : null;
+}
+
+async function names(transaction: SupportTransaction, ids: (string | null)[]) {
+  const unique = [...new Set(ids.filter((id): id is string => id !== null))];
+  const rows = unique.length ? await transaction.select({ id: user.id, name: user.name }).from(user)
+    .where(inArray(user.id, unique)) : [];
+  return new Map(rows.map(row => [row.id, displayName(row.name)]));
+}
+async function ticketDtos(transaction: SupportTransaction, tickets: Ticket[]) {
+  const people = await names(transaction, tickets.flatMap(ticket => [ticket.requesterUserId, ticket.assigneeUserId]));
+  return tickets.map(ticket => ({ id: ticket.id, subject: ticket.subject, status: ticket.status, revision: ticket.revision,
+    requester: { userId: ticket.requesterUserId, fullName: ticket.requesterUserId ? people.get(ticket.requesterUserId) ?? null : null,
+      role: ticket.requesterUserId ? 'requester' as const : 'guest' as const },
+    assignee: ticket.assigneeUserId === null ? null : { userId: ticket.assigneeUserId,
+      fullName: people.get(ticket.assigneeUserId) ?? null, role: ticket.assigneeRole!,
+      staffRevision: ticket.assigneeStaffRevision!, membershipRevision: ticket.assigneeMembershipRevision! },
+    createdAt: ticket.createdAt.toISOString(), updatedAt: ticket.updatedAt.toISOString(), resolvedAt: ticket.resolvedAt?.toISOString() ?? null }));
+}
+async function messageDtos(transaction: SupportTransaction, messages: Message[]) {
+  const people = await names(transaction, messages.map(message => message.authorUserId));
+  return messages.map(message => ({ id: message.id, number: message.messageNumber.toString(), body: message.body,
+    author: { userId: message.authorUserId, fullName: message.authorUserId ? people.get(message.authorUserId) ?? null : null,
+      role: message.authorRole }, createdAt: message.createdAt.toISOString() }));
+}
+function actorFields(actor: Actor) {
+  return actor.kind === 'user' ? { actorKind: 'user' as const, actorUserId: actor.userId, actorSessionId: actor.sessionId }
+    : { actorKind: 'guest' as const, actorGuestId: actor.guestId, actorProofId: actor.proofId };
+}
+function eventActor(actor: Actor) {
+  return actor.kind === 'user' ? eq(generalSupportEvent.actorUserId, actor.userId) : eq(generalSupportEvent.actorGuestId, actor.guestId);
+}
+async function previousEvent(context: TicketContext, requestId: string, action: GeneralSupportAction) {
+  const [event] = await context.transaction.select().from(generalSupportEvent).where(and(
+    eq(generalSupportEvent.ticketId, context.ticket.id), eventActor(context.actor), eq(generalSupportEvent.requestId, requestId)));
+  if (event && event.action !== action) changed('REQUEST_KEY_REUSED');
+  return event;
+}
+function requireExpectedRevision(ticket: Ticket, expected: number) {
+  if (ticket.revision !== expected || ticket.revision === 2147483647) changed();
+}
+function actionReceipt(event: Event) {
+  if (!event.ticketId) changed();
+  return { ticketId: event.ticketId, eventId: event.id, revision: event.revision, action: event.action, occurredAt: event.createdAt.toISOString() };
+}
+async function saveEvent(context: TicketContext, requestId: string, action: GeneralSupportAction,
+  values: { revision: number; messageId?: string; targetStaffUserId?: string; targetStaffRevision?: number; targetMembershipRevision?: number },
+) {
+  const [event] = await context.transaction.insert(generalSupportEvent).values({ ticketId: context.ticket.id,
+    ...actorFields(context.actor), requestId, action, previousRevision: action === 'ticket.created' ? null : context.ticket.revision, ...values }).returning();
+  return event;
+}
+async function creationReceipt(context: TicketContext, subject: string, body: string, requestId: string) {
+  const event = await previousEvent(context, requestId, 'ticket.created');
+  if (!event || context.ticket.creationRequestId !== requestId || context.ticket.subject !== subject || !event.messageId) changed('REQUEST_KEY_REUSED');
+  const [message] = await context.transaction.select().from(generalSupportMessage)
+    .where(and(eq(generalSupportMessage.ticketId, context.ticket.id), eq(generalSupportMessage.id, event.messageId)));
+  if (!message || message.body !== body) changed('REQUEST_KEY_REUSED');
+  return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
+}
+async function insertTicket(context: OperationContext, fields: { id?: string; requesterUserId?: string; requesterGuestId?: string },
+  subject: string, body: string, requestId: string, notify: GeneralSupportNotificationWriter, locale: 'en' | 'sw',
+) {
+  await context.assertAccess();
+  const [ticket] = await context.transaction.insert(generalSupportTicket).values({ ...fields,
+    requesterEmail: context.email, subject, creationRequestId: requestId, lastMessageNumber: BigInt(1) }).returning();
+  const [message] = await context.transaction.insert(generalSupportMessage).values({ ticketId: ticket.id, messageNumber: BigInt(1),
+    requestId, body, authorRole: context.actor.kind === 'user' ? 'requester' : 'guest',
+    ...(context.actor.kind === 'user' ? { authorUserId: context.actor.userId } : { authorGuestId: context.actor.guestId }) }).returning();
+  const event = await saveEvent({ ...context, ticket }, requestId, 'ticket.created', { revision: 1, messageId: message.id });
+  await notify(context, { kind: 'received', eventId: event.id, ticket, locale });
+  return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
+}
+async function appendReply(context: TicketContext, body: string, requestId: string, authorRole: ContributionRole, notify?: GeneralSupportNotificationWriter) {
+  const previous = await previousEvent(context, requestId, 'message.created');
+  if (previous) {
+    const [message] = await context.transaction.select().from(generalSupportMessage)
+      .where(and(eq(generalSupportMessage.ticketId, context.ticket.id), eq(generalSupportMessage.id, previous.messageId!)));
+    if (!message || message.body !== body || message.authorRole !== authorRole) changed('REQUEST_KEY_REUSED');
+    return { ...actionReceipt(previous), message: (await messageDtos(context.transaction, [message]))[0] };
+  }
+  requireExpectedRevision(context.ticket, context.ticket.revision);
+  if (context.ticket.lastMessageNumber === BigInt('9223372036854775807')) changed();
+  await context.assertAccess();
+  const [ticket] = await context.transaction.update(generalSupportTicket).set({ lastMessageNumber: context.ticket.lastMessageNumber + BigInt(1),
+    revision: context.ticket.revision + 1, updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, context.ticket.id)).returning();
+  const [message] = await context.transaction.insert(generalSupportMessage).values({ ticketId: ticket.id,
+    messageNumber: ticket.lastMessageNumber, requestId, body, authorRole,
+    ...(context.actor.kind === 'user' ? { authorUserId: context.actor.userId } : { authorGuestId: context.actor.guestId }) }).returning();
+  const event = await saveEvent(context, requestId, 'message.created', { revision: ticket.revision, messageId: message.id });
+  if (notify) await notify(context, { kind: 'staff-reply', eventId: event.id, ticket });
+  return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
+}
+async function conversation(context: TicketContext, after: bigint, limit: number, permissions: {
+  requester: boolean; staffRevision: number | null; membershipRevision: number | null; assign: boolean; resolve: boolean;
+}) {
+  const rows = await context.transaction.select().from(generalSupportMessage).where(and(eq(generalSupportMessage.ticketId, context.ticket.id),
+    gt(generalSupportMessage.messageNumber, after))).orderBy(asc(generalSupportMessage.messageNumber)).limit(limit + 1);
+  const messages = await messageDtos(context.transaction, rows.slice(0, limit));
+  return { ticket: (await ticketDtos(context.transaction, [context.ticket]))[0], permissions, messages,
+    nextAfter: rows.length > limit ? messages.at(-1)!.number : null };
+}
+function viewer(input: Record<string, unknown>) { return accountId(input.expectedViewerUserId); }
+function staffVersion(input: Record<string, unknown>) {
+  return { staffRevision: revision(input.staffRevision), membershipRevision: revision(input.membershipRevision) };
+}
+function requesterInput(value: unknown, guest = false) {
+  const input = inputObject(value, ['ticketId', 'requestId', 'body', ...(guest ? [] : ['expectedViewerUserId'])]);
+  return { ticketId: uuid(input.ticketId), requestId: uuid(input.requestId), body: boundedText(input.body, 32768),
+    expectedViewerUserId: guest ? undefined : viewer(input) };
+}
+function transitionInput(value: unknown, staff: boolean, guest = false) {
+  const input = inputObject(value, ['ticketId', 'requestId', 'expectedRevision', ...(guest ? [] : ['expectedViewerUserId']),
+    ...(staff ? ['staffRevision', 'membershipRevision'] : [])]);
+  return { ticketId: uuid(input.ticketId), requestId: uuid(input.requestId), expectedRevision: revision(input.expectedRevision),
+    expectedViewerUserId: guest ? undefined : viewer(input), ...(staff ? staffVersion(input) : {}) };
+}
+async function transition(context: TicketContext, requestId: string, expectedRevision: number, action: 'ticket.resolved' | 'ticket.reopened', notify?: GeneralSupportNotificationWriter) {
+  const previous = await previousEvent(context, requestId, action);
+  if (previous) { if (previous.previousRevision !== expectedRevision) changed('REQUEST_KEY_REUSED'); return actionReceipt(previous); }
+  requireExpectedRevision(context.ticket, expectedRevision);
+  if (context.ticket.status !== (action === 'ticket.resolved' ? 'open' : 'resolved')) changed();
+  await context.assertAccess();
+  await context.transaction.update(generalSupportTicket).set({ status: action === 'ticket.resolved' ? 'resolved' : 'open',
+    resolvedByUserId: action === 'ticket.resolved' && context.actor.kind === 'user' ? context.actor.userId : null,
+    resolvedAt: action === 'ticket.resolved' ? sql`clock_timestamp()` : null, revision: expectedRevision + 1,
+    updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, context.ticket.id));
+  const event = await saveEvent(context, requestId, action, { revision: expectedRevision + 1 });
+  if (notify && action === 'ticket.resolved') await notify(context, { kind: 'resolved', eventId: event.id, ticket: context.ticket });
+  return actionReceipt(event);
+}
+function staffPage(value: unknown) {
+  const input = inputObject(value, ['afterUserId', 'limit']), limit = input.limit ?? 25;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalidInput();
+  return { after: input.afterUserId === undefined ? undefined : accountId(input.afterUserId), limit };
+}
+
+/** All public account results are bound to the actual native viewer inside their
+ * transaction. Guest consumers use the separate ticket-proof API contract. */
+export function createGeneralSupportServices(options: { guestProof?: GuestTicketProofProvider; notifications?: GeneralSupportNotificationWriter } = {}) {
+  const guestProof = options.guestProof;
+  const notify = options.notifications ?? enqueueGeneralSupportNotice;
+  return {
+    async createTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['subject', 'body', 'requestId', 'expectedViewerUserId']);
+      const subject = boundedText(input.subject, 512), body = boundedText(input.body, 32768), requestId = uuid(input.requestId);
+      return withAccount(headers, { creation: true, expectedViewerUserId: viewer(input) }, async context => {
+        const [ticket] = await context.transaction.select().from(generalSupportTicket).where(and(
+          eq(generalSupportTicket.requesterUserId, context.actor.userId), eq(generalSupportTicket.creationRequestId, requestId))).for('update');
+        return ticket ? creationReceipt({ ...context, ticket }, subject, body, requestId)
+          : insertTicket(context, { requesterUserId: context.actor.userId }, subject, body, requestId, notify, supportRequestLocale(headers));
+      });
+    },
+    async createGuestTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['subject', 'body', 'requestId']);
+      const subject = boundedText(input.subject, 512), body = boundedText(input.body, 32768), requestId = uuid(input.requestId);
+      return withGuest(headers, guestProof, undefined, { write: true, creation: true }, context => context.ticket
+        ? creationReceipt({ ...context, ticket: context.ticket }, subject, body, requestId)
+        : insertTicket(context, { id: context.ticketId, requesterGuestId: context.guestId }, subject, body, requestId, notify, supportRequestLocale(headers)));
+    },
+    async listOwnTickets(headers: Headers, value: unknown) {
+      const input = pageInput(value);
+      return withAccount(headers, {}, async context => {
+        const scope = eq(generalSupportTicket.requesterUserId, context.actor.userId);
+        if (input.afterId && !(await context.transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
+          .where(and(scope, eq(generalSupportTicket.id, input.afterId))))[0]) accessDenied();
+        const rows = await context.transaction.select().from(generalSupportTicket).where(and(scope,
+          input.afterId ? sql`(${generalSupportTicket.createdAt},${generalSupportTicket.id}) >
+            (SELECT created_at,id FROM general_support_ticket WHERE id=${input.afterId})` : undefined))
+          .orderBy(asc(generalSupportTicket.createdAt), asc(generalSupportTicket.id)).limit(input.limit + 1);
+        const tickets = await ticketDtos(context.transaction, rows.slice(0, input.limit));
+        return { tickets, nextAfterId: rows.length > input.limit ? tickets.at(-1)!.id : null };
+      });
+    },
+    async listStaffTickets(headers: Headers, value: unknown) {
+      const input = pageInput(value);
+      return withAccount(headers, { mode: 'staff' }, async context => {
+        const staff = requireStaff(context);
+        if (input.afterId && !(await context.transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
+          .where(eq(generalSupportTicket.id, input.afterId)))[0]) accessDenied();
+        const rows = await context.transaction.select().from(generalSupportTicket).where(input.afterId
+          ? sql`(${generalSupportTicket.createdAt},${generalSupportTicket.id}) >
+            (SELECT created_at,id FROM general_support_ticket WHERE id=${input.afterId})` : undefined)
+          .orderBy(asc(generalSupportTicket.createdAt), asc(generalSupportTicket.id)).limit(input.limit + 1);
+        const tickets = await ticketDtos(context.transaction, rows.slice(0, input.limit));
+        return { staff, tickets, nextAfterId: rows.length > input.limit ? tickets.at(-1)!.id : null };
+      });
+    },
+    async listAssignableStaff(headers: Headers, value: unknown) {
+      const input = staffPage(value);
+      return withAccount(headers, { mode: 'staff' }, async context => {
+        const candidates = await context.transaction.select({ membership: workspaceMembership, approval: generalSupportStaffAccess, fullName: user.name })
+          .from(workspaceMembership).innerJoin(user, eq(user.id, workspaceMembership.userId))
+          .leftJoin(generalSupportStaffAccess, eq(generalSupportStaffAccess.userId, workspaceMembership.userId))
+          .where(and(eq(workspaceMembership.state, 'active'), input.after ? gt(workspaceMembership.userId, input.after) : undefined,
+            or(eq(workspaceMembership.role, 'admin'), and(eq(generalSupportStaffAccess.status, 'active'),
+              eq(generalSupportStaffAccess.membershipRevision, workspaceMembership.revision)))))
+          .orderBy(asc(workspaceMembership.userId)).limit(input.limit + 1);
+        const staff = [];
+        for (const row of candidates.slice(0, input.limit)) {
+          const authority = await generalSupportAuthority(context.transaction, row.membership, row.approval ?? undefined);
+          if (authority) staff.push({ userId: row.membership.userId, fullName: displayName(row.fullName),
+            role: authority.role, staffRevision: authority.revision, membershipRevision: authority.membershipRevision });
+        }
+        return { staff, nextAfterUserId: candidates.length > input.limit ? candidates[input.limit - 1].membership.userId : null };
+      });
+    },
+    async readTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
+      return withAccountTicket(headers, ticketId, { write: false }, async context => {
+        requireRequester(context);
+        return conversation(context, page.after, page.limit, { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false });
+      });
+    },
+    async readStaffTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
+      return withAccountTicket(headers, ticketId, { write: false, mode: 'staff' }, async context => {
+        const staff = requireStaff(context);
+        return conversation(context, page.after, page.limit, { requester: false, staffRevision: staff.revision,
+          membershipRevision: staff.membershipRevision, assign: true, resolve: staff.role === 'admin'
+            || (context.ticket.assigneeUserId === context.actor.userId && context.ticket.assigneeStaffRevision === staff.revision
+              && context.ticket.assigneeMembershipRevision === staff.membershipRevision) });
+      });
+    },
+    async readGuestTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
+      return withGuest(headers, guestProof, ticketId, { write: false }, context => conversation({ ...context, ticket: context.ticket! }, page.after, page.limit,
+        { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false }));
+    },
+    async replyAsRequester(headers: Headers, value: unknown) {
+      const input = requesterInput(value);
+      return withAccountTicket(headers, input.ticketId, { write: true, expectedViewerUserId: input.expectedViewerUserId }, async context => {
+        requireRequester(context); return appendReply(context, input.body, input.requestId, 'requester');
+      });
+    },
+    async replyAsGuest(headers: Headers, value: unknown) {
+      const input = requesterInput(value, true);
+      return withGuest(headers, guestProof, input.ticketId, { write: true }, context =>
+        appendReply({ ...context, ticket: context.ticket! }, input.body, input.requestId, 'guest'));
+    },
+    async replyAsStaff(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'requestId', 'body', 'staffRevision', 'membershipRevision', 'expectedViewerUserId']);
+      const ticketId = uuid(input.ticketId), requestId = uuid(input.requestId), body = boundedText(input.body, 32768), version = staffVersion(input);
+      return withAccountTicket(headers, ticketId, { write: true, mode: 'staff', expectedViewerUserId: viewer(input) }, async context => {
+        const staff = requireStaff(context, version.staffRevision, version.membershipRevision);
+        return appendReply(context, body, requestId, staff.role, notify);
+      });
+    },
+    async assignTicket(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'requestId', 'expectedRevision', 'staffRevision', 'membershipRevision',
+        'targetUserId', 'targetStaffRevision', 'targetMembershipRevision', 'expectedViewerUserId']);
+      const ticketId = uuid(input.ticketId), requestId = uuid(input.requestId), expectedRevision = revision(input.expectedRevision), version = staffVersion(input);
+      const targetUserId = accountId(input.targetUserId), targetStaffRevision = revision(input.targetStaffRevision), targetMembershipRevision = revision(input.targetMembershipRevision);
+      return withAccountTicket(headers, ticketId, { write: true, mode: 'staff', targetStaffUserId: targetUserId, expectedViewerUserId: viewer(input) }, async context => {
+        requireStaff(context, version.staffRevision, version.membershipRevision);
+        const target = context.authorities.get(targetUserId);
+        if (!target || target.revision !== targetStaffRevision || target.membershipRevision !== targetMembershipRevision) accessDenied();
+        const previous = await previousEvent(context, requestId, 'ticket.assigned');
+        if (previous) {
+          if (previous.previousRevision !== expectedRevision || previous.targetStaffUserId !== targetUserId
+            || previous.targetStaffRevision !== targetStaffRevision || previous.targetMembershipRevision !== targetMembershipRevision) changed('REQUEST_KEY_REUSED');
+          return actionReceipt(previous);
+        }
+        requireExpectedRevision(context.ticket, expectedRevision); await context.assertAccess();
+        await context.transaction.update(generalSupportTicket).set({ assigneeUserId: targetUserId, assigneeRole: target.role,
+          assigneeStaffRevision: targetStaffRevision, assigneeMembershipRevision: targetMembershipRevision,
+          revision: expectedRevision + 1, updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, ticketId));
+        return actionReceipt(await saveEvent(context, requestId, 'ticket.assigned', { revision: expectedRevision + 1,
+          targetStaffUserId: targetUserId, targetStaffRevision, targetMembershipRevision }));
+      });
+    },
+    async resolveTicket(headers: Headers, value: unknown) {
+      const input = transitionInput(value, true);
+      return withAccountTicket(headers, input.ticketId, { write: true, mode: 'staff', expectedViewerUserId: input.expectedViewerUserId }, async context => {
+        const staff = requireStaff(context, input.staffRevision, input.membershipRevision);
+        if (staff.role !== 'admin' && (context.ticket.assigneeUserId !== context.actor.userId
+          || context.ticket.assigneeStaffRevision !== staff.revision || context.ticket.assigneeMembershipRevision !== staff.membershipRevision)) accessDenied();
+        return transition(context, input.requestId, input.expectedRevision, 'ticket.resolved', notify);
+      });
+    },
+    async reopenTicket(headers: Headers, value: unknown) {
+      const input = transitionInput(value, false);
+      return withAccountTicket(headers, input.ticketId, { write: true, expectedViewerUserId: input.expectedViewerUserId }, async context => {
+        requireRequester(context); return transition(context, input.requestId, input.expectedRevision, 'ticket.reopened');
+      });
+    },
+    async reopenGuestTicket(headers: Headers, value: unknown) {
+      const input = transitionInput(value, false, true);
+      return withGuest(headers, guestProof, input.ticketId, { write: true }, context =>
+        transition({ ...context, ticket: context.ticket! }, input.requestId, input.expectedRevision, 'ticket.reopened'));
+    },
+    async listAccess(headers: Headers, value: unknown) {
+      const input = staffPage(value);
+      return withAccount(headers, { mode: 'admin' }, async context => {
+        const staff = requireStaff(context);
+        const rows = await context.transaction.select({ userId: workspaceMembership.userId, fullName: user.name,
+          membershipRevision: workspaceMembership.revision, approval: generalSupportStaffAccess }).from(workspaceMembership)
+          .innerJoin(user, eq(user.id, workspaceMembership.userId))
+          .leftJoin(generalSupportStaffAccess, eq(generalSupportStaffAccess.userId, workspaceMembership.userId))
+          .where(and(eq(workspaceMembership.state, 'active'), eq(workspaceMembership.role, 'staff'),
+            input.after ? gt(workspaceMembership.userId, input.after) : undefined)).orderBy(asc(workspaceMembership.userId)).limit(input.limit + 1);
+        const members = rows.slice(0, input.limit).map(row => ({ userId: row.userId, fullName: displayName(row.fullName),
+          role: 'staff' as const, membershipRevision: row.membershipRevision, accessRevision: row.approval?.revision ?? 0,
+          approved: row.approval?.status === 'active' && row.approval.membershipRevision === row.membershipRevision }));
+        return { staff, members, nextAfterUserId: rows.length > input.limit ? members.at(-1)!.userId : null };
+      });
+    },
+    async setAccess(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['targetUserId', 'targetMembershipRevision', 'expectedRevision', 'approved',
+        'requestId', 'expectedViewerUserId', 'staffRevision', 'membershipRevision']);
+      const targetUserId = accountId(input.targetUserId), targetMembershipRevision = revision(input.targetMembershipRevision);
+      const requestId = uuid(input.requestId), version = staffVersion(input);
+      if (typeof input.approved !== 'boolean' || typeof input.expectedRevision !== 'number' || !Number.isSafeInteger(input.expectedRevision)
+        || input.expectedRevision < 0 || input.expectedRevision >= 2147483647) invalidInput();
+      const approved = input.approved, expectedRevision = input.expectedRevision, action = approved ? 'staff.approved' as const : 'staff.revoked' as const;
+      return withAccount(headers, { mode: 'admin', writeEligibility: true, targetStaffUserId: targetUserId, expectedViewerUserId: viewer(input) }, async context => {
+        requireStaff(context, version.staffRevision, version.membershipRevision);
+        const membership = context.memberships.get(targetUserId);
+        if (!membership || membership.state !== 'active' || membership.role !== 'staff' || membership.revision !== targetMembershipRevision) accessDenied();
+        const [previous] = await context.transaction.select().from(generalSupportEvent).where(and(isNull(generalSupportEvent.ticketId),
+          eq(generalSupportEvent.actorUserId, context.actor.userId), eq(generalSupportEvent.requestId, requestId)));
+        const receipt = (event: Event) => ({ targetUserId, approved, revision: event.revision, membershipRevision: targetMembershipRevision,
+          eventId: event.id, action, occurredAt: event.createdAt.toISOString() });
+        if (previous) {
+          if (previous.action !== action || previous.targetStaffUserId !== targetUserId || previous.previousRevision !== expectedRevision
+            || previous.targetMembershipRevision !== targetMembershipRevision) changed('REQUEST_KEY_REUSED');
+          return receipt(previous);
+        }
+        const current = context.staff.get(targetUserId);
+        if ((current?.revision ?? 0) !== expectedRevision || (!approved && !current)) changed();
+        await context.assertAccess();
+        const next = expectedRevision + 1;
+        // Deliberately name only the columns granted to the normal web role.
+        await context.transaction.execute(sql`INSERT INTO general_support_staff_access(user_id,status,membership_revision,revision)
+          VALUES(${targetUserId},${approved ? 'active' : 'suspended'},${targetMembershipRevision},${next})
+          ON CONFLICT(user_id) DO UPDATE SET status=EXCLUDED.status,membership_revision=EXCLUDED.membership_revision,
+            revision=EXCLUDED.revision,updated_at=clock_timestamp()`);
+        const [event] = await context.transaction.insert(generalSupportEvent).values({ ...actorFields(context.actor), requestId, action,
+          previousRevision: expectedRevision, revision: next, targetStaffUserId: targetUserId,
+          targetStaffRevision: next, targetMembershipRevision }).returning();
+        return receipt(event);
+      });
+    },
+  };
+}
+
+export type GeneralSupportServices = ReturnType<typeof createGeneralSupportServices>;

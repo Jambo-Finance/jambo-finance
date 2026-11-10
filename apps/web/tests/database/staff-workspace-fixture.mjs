@@ -60,6 +60,12 @@ export async function createStaffWorkspaceRuntime(pool, options) {
   const runtime = await createRuntime(pool, options);
   try {
     const replacements = new Map([
+      // This retained Workspace unit fixture intentionally has the pre-G1b
+      // schema. General-support admission is exercised with the real helper and
+      // real tables in general-support integration tests, never through this seam.
+      [file('server/general-support/capabilities'), { readGeneralSupportCapabilities: async (_transaction, membership) => ({
+        generalSupport: membership.role === 'admin', manageGeneralSupport: membership.role === 'admin',
+      }) }],
       [file('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: runtime.selectApplicationSessionPolicy }],
       [file('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: runtime.hasRetainedFounderEvidence }],
       [file('server/database'), { getDatabase: () => runtime.database }],

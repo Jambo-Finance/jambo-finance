@@ -1,0 +1,53 @@
+.general-support { min-inline-size: 0; display: grid; gap: 1.5rem; color: var(--foreground); }
+.general-support[hidden], .general-support [hidden] { display: none !important; }
+.support-heading, .support-ticket-heading { display: grid; gap: .75rem; }
+.general-support h1, .general-support h2, .general-support h3, .general-support p { margin: 0; overflow-wrap: anywhere; }
+.general-support h1 { font-size: clamp(1.75rem, 3vw, 2.375rem); line-height: 1.2; font-weight: 600; }
+.general-support h2 { font-size: 1.375rem; line-height: 1.4; font-weight: 600; }
+.general-support h3 { font-size: 1.125rem; line-height: 1.5; font-weight: 600; }
+.general-support p { line-height: 1.65; }
+.support-back { color: var(--primary); text-decoration: underline; text-underline-offset: .2em; inline-size: fit-content; padding-block: .625rem; }
+.support-toolbar, .support-actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-block-end: 1rem; }
+.support-list-section, .support-compose, .support-access { display: grid; gap: 1rem; margin-block: 1.25rem; }
+.support-list, .support-messages, .support-access-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .875rem; min-inline-size: 0; }
+.support-ticket-link { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem 1rem; padding: 1.125rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--card); color: var(--card-foreground); text-decoration: none; }
+.support-ticket-link strong { font-size: 1.125rem; line-height: 1.5; overflow-wrap: anywhere; }
+.support-ticket-link > span:not(.support-status) { grid-column: 1 / -1; overflow-wrap: anywhere; line-height: 1.5; }
+.support-ticket-link:focus-visible, .support-back:focus-visible { outline: 3px solid var(--ring); outline-offset: 3px; }
+.support-status { justify-self: start; align-self: start; padding: .25rem .625rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--muted); font-size: .875rem; line-height: 1.5; white-space: nowrap; }
+.support-status[data-status='open'] { color: var(--primary); background: var(--secondary); }
+.support-secondary, .support-facts dt { color: var(--muted-foreground); }
+.support-notice { padding: 1rem; border-inline-start: 3px solid var(--primary); background: var(--muted); border-radius: .375rem; }
+.support-notice .support-actions { margin-block: .875rem 0; }
+.support-empty { padding-block: 1.25rem; }
+.support-compose form, .support-assignment form { display: grid; gap: 1rem; }
+.support-compose form > button, .support-assignment button { justify-self: start; }
+.support-field { display: grid; gap: .5rem; font-weight: 500; line-height: 1.5; min-inline-size: 0; }
+.support-field textarea, .support-field select { inline-size: 100%; min-inline-size: 0; min-block-size: 3rem; padding: .8125rem .875rem; border: 1px solid var(--input); border-radius: .625rem; background: var(--background); color: var(--foreground); font: inherit; font-weight: 400; font-size: 1.0625rem; line-height: 1.6; }
+.support-field textarea { resize: vertical; }
+.support-field textarea:focus-visible, .support-field select:focus-visible, .support-check input:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+.support-field :disabled { color: var(--muted-foreground); cursor: not-allowed; }
+.support-detail { display: grid; gap: 1.5rem; }
+.support-facts { margin: .25rem 0 0; display: flex; flex-wrap: wrap; gap: .875rem 2rem; font-size: .9375rem; line-height: 1.6; }
+.support-facts > div { min-inline-size: 0; }
+.support-facts dd { margin: 0; overflow-wrap: anywhere; }
+.support-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+.support-conversation { min-inline-size: 0; display: grid; gap: 1rem; }
+.support-message { padding: 1.125rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--card); }
+.support-message header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .375rem .75rem; margin-block-end: .75rem; font-size: .9375rem; line-height: 1.5; }
+.support-message header span, .support-message time { color: var(--muted-foreground); }
+.support-message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.support-message-gap { display: grid; justify-items: center; padding-block: .625rem; border-block: 1px dashed var(--border); }
+.general-support [data-support-focus='heading']:focus { outline: 3px solid var(--ring); outline-offset: .25rem; }
+.support-ticket-actions { display: grid; align-content: start; justify-items: start; gap: 1.25rem; min-inline-size: 0; }
+.support-assignment { inline-size: 100%; display: grid; gap: 1rem; }
+.support-access { padding: 1.125rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--card); }
+.support-access-list > li { display: grid; gap: .875rem; padding-block: 1rem; border-block-start: 1px solid var(--border); }
+.support-access-list > li > div { display: grid; gap: .25rem; }
+.support-access-list form { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; }
+.support-check { display: flex; align-items: center; gap: .625rem; min-block-size: 2.75rem; line-height: 1.5; cursor: pointer; }
+.support-check input { inline-size: 1.25rem; block-size: 1.25rem; accent-color: var(--primary); }
+@media (min-width: 64rem) { .support-detail-grid { grid-template-columns: minmax(0, 1fr) minmax(14rem, 18rem); gap: 2rem; } }
+@media (max-width: 30rem) { .support-ticket-link { grid-template-columns: minmax(0, 1fr); } .support-status { grid-column: 1; } }
+@media (hover: hover) and (pointer: fine) { .support-ticket-link:hover { border-color: var(--primary); background: var(--muted); } }
+@media (forced-colors: active) { .support-status, .support-access, .support-message, .support-ticket-link, .support-notice { border-color: CanvasText; } }

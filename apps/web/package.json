@@ -26,7 +26,8 @@
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-email": "6.11.8",
-    "zustand": "5.1.0"
+    "zustand": "5.1.0",
+    "@jambo-finance/mail": "workspace:*"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

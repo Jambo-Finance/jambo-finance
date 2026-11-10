@@ -1,0 +1,21 @@
+.guest-support-page { min-block-size: 100dvh; background: var(--background); color: var(--foreground); }
+.guest-support-main { inline-size: min(100%, 62rem); margin-inline: auto; padding: clamp(1.25rem, 4vw, 3rem); padding-block-end: 4rem; }
+.guest-support-flow { min-inline-size: 0; }
+.guest-support-heading { display: grid; gap: .875rem; margin-block-end: .5rem; }
+.guest-support-heading p { max-inline-size: 65ch; }
+.guest-support-step { display: grid; gap: 1.125rem; min-inline-size: 0; }
+.guest-support-step form { display: grid; gap: 1rem; }
+.guest-support-step button { justify-self: start; }
+.guest-support-choice { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; }
+.guest-support-choice legend { font-weight: 500; margin-block-end: .5rem; line-height: 1.5; }
+.guest-support-choice label { min-block-size: 2.75rem; display: flex; align-items: center; gap: .625rem; cursor: pointer; line-height: 1.5; }
+.guest-support-choice input { inline-size: 1.25rem; block-size: 1.25rem; accent-color: var(--primary); }
+.guest-support-choice input:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
+.guest-support-access { display: grid; gap: .625rem; border-block: 1px solid var(--border); padding-block: 1.125rem; margin-block-end: .5rem; }
+.guest-support-access .support-actions { margin-block-end: 0; }
+.guest-support-reference { display: grid; gap: .375rem; }
+.guest-support-reference code { user-select: all; overflow-wrap: anywhere; font-size: .9375rem; }
+.guest-support-skip { position: absolute; inset-block-start: .5rem; inset-inline-start: .5rem; transform: translateY(-200%); padding: .75rem 1rem; background: var(--background); color: var(--foreground); }
+.guest-support-skip:focus { transform: none; z-index: 10; outline: 3px solid var(--ring); outline-offset: 2px; }
+.guest-support-flow [data-guest-focus='heading']:focus, .guest-support-flow h1:focus { outline: 3px solid var(--ring); outline-offset: .25rem; }
+@media (forced-colors: active) { .guest-support-access { border-color: CanvasText; } }

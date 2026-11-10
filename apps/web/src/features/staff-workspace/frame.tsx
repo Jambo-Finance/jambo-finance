@@ -16,6 +16,7 @@ import { useSessionRedirect } from '@/features/authentication/use-session-redire
 import { ReauthenticationDialog } from '@/features/authentication/reauthentication-dialog';
 import { authenticationContinuationForPathname, withAuthenticationContinuation } from '@/features/authentication/continuation';
 import type { AuthenticationMessages } from '@/features/authentication/messages';
+import { generalSupportLabels } from '@/features/general-support/labels';
 import { NextIntlClientProvider } from 'next-intl';
 import { useWorkspace } from './context';
 import './workspace.css';
@@ -57,8 +58,11 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     aria-current={pathname === href || href !== '/staff' && pathname.startsWith(href + '/') ? 'page' : undefined}
     className='workspace-nav-link'>{text}</Link>;
   const groups = admission ? [
-    ...(admission.capabilities.caseConversations ? [{ label: labels.nav.work,
-      links: [{ href: '/staff/work/conversations', label: labels.nav.caseConversations }] }] : []),
+    ...(admission.capabilities.caseConversations || admission.capabilities.generalSupport ? [{ label: labels.nav.work,
+      links: [
+        ...(admission.capabilities.caseConversations ? [{ href: '/staff/work/conversations', label: labels.nav.caseConversations }] : []),
+        ...(admission.capabilities.generalSupport ? [{ href: '/staff/work/general-support', label: generalSupportLabels[locale].nav.staff }] : []),
+      ] }] : []),
     ...(admission.membership.role === 'admin' ? [{ label: labels.nav.administration,
       links: [{ href: '/staff/administration/members', label: labels.nav.staffDirectory },
         { href: '/staff/administration/invitations', label: labels.nav.staffInvitations },
