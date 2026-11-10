@@ -19,7 +19,9 @@ native-Auth runner uses these same components through `conversation-client.ts` a
 workspace adapter against an owned disposable PostgreSQL cluster. That launcher
 uses the current saved migration chain; its older receipts describe their tested
 snapshots, not the current real database. The separate owner-local `0007` path
-requires an explicitly authorized upgrade and refreshed review. Neither mode sends email.
+requires an explicitly authorized upgrade and refreshed review. Those historical
+checks did not send live email. The maintained client/mail composition below
+uses disposable delivery records and fake SES only.
 The owner selected the responsive **Conversation inbox** composition. This visual
 selection does not authorize live intake, preparation assignments or email delivery.
 
@@ -205,12 +207,37 @@ refresh, not resubmission. Server checks still decide every action.
 
 ## Mail and document boundaries
 
-The existing `src/server/email.ts` sender is not called by the browser. Case mail
-needs a durable authorized message/job boundary, correlation and separately tested
-reply ingress; those are not implemented here. Saved messages prove persistence,
-not email delivery. The canonical architecture/mail contract owns Lark/SES channels
-and current operational gates. This component renders no document links and grants
-no preparation, custody, export or signing authority.
+The Account case conversation is mounted at
+`/[locale]/account/tax-filing-cases/[caseId]/conversation`. Its controller uses the
+actual Account parent and binds results to the current native user, session and
+policy generation. The client-only API requires current client membership even
+when that account also has an Admin role. The Account intake link is independently
+composed by the Account owner; it does not depend on identity-review approval.
+
+An uncertain send retains its original request ID and body. A first-page history
+refresh cannot establish that the write failed, so it cannot release that retry
+state. Hidden, locked or changed Account state conceals content and invalidates
+stale completions. Founder assignment/revocation stays in Staff Workspace.
+
+The browser does not call `src/server/email.ts`. The canonical reply service
+atomically stores the message, audit, encrypted per-client delivery intent and
+ID-only job for the shared worker. Clients see status for their own email copies;
+authorized staff see aggregate progress without addresses or provider IDs.
+Service acceptance is labelled separately from inbox delivery. This requires the
+reviewed draft schema and restricted grants before environment activation.
+
+Mail includes the full reply and a normal, permission-checked portal CTA. This
+slice directs replies to the portal; direct email ingestion remains unimplemented.
+Lark sends do not automatically append case history. No attachments, document
+links, preparation, custody, export or signing rights are added here. Whole-host
+normal RAM remains a measurement target rather than a tested guarantee.
+
+`tests/browser/client-case-conversation-host.mjs --preview` describes the bounded
+composition without starting it; `--run` is the explicit disposable native
+Account/Staff/Case host with fake SES. It does not read private environment files
+or connect to retained databases. Its factor evidence is seeded and does not
+prove a physical authentication ceremony. Exact current checks belong to the
+execution board and dated Case receipt.
 
 ## Verification
 

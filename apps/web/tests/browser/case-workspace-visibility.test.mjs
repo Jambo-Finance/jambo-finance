@@ -16,6 +16,23 @@ const source = ts.transpileModule(await readFile(new URL(
 const labels = JSON.parse(await readFile(new URL(
   '../../message-catalogs/tax-filing-cases/workspace/en.json', import.meta.url), 'utf8'));
 const component = () => null;
+const clientConversationLabels = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
+  JSON.parse(await readFile(new URL(`../../message-catalogs/tax-filing-cases/client-conversation/${locale}.json`, import.meta.url), 'utf8')),
+])));
+const deliveryState = { exports: {} };
+new Function('module', 'exports', ts.transpileModule(await readFile(new URL(
+  '../../src/features/tax-filing-cases/email-delivery.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText)(deliveryState, deliveryState.exports);
+const deliveryView = { exports: {} };
+new Function('module', 'exports', 'require', ts.transpileModule(await readFile(new URL(
+  '../../src/features/tax-filing-cases/message-email-delivery.tsx', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+}).outputText)(deliveryView, deliveryView.exports, name => {
+  if (name === 'react/jsx-runtime') return jsx;
+  if (name === './email-delivery') return deliveryState.exports;
+  assert.equal(name, './message-email-delivery.css'); return {};
+});
 
 /** Runs the actual component's lifecycle wiring with a controlled document and
  * hook schedule. It does not emulate React rendering, a browser or admission. */
@@ -60,6 +77,7 @@ function fixture({ embedded = false, phase = 'concealed', visibility = 'visible'
   const dependencies = { react, 'react/jsx-runtime': jsx,
     '@/components/controls/button': { Button: component }, './case-reference': { CaseReference: component },
     './support-team': { SupportTeam: component }, './support-staff-picker': { SupportStaffPicker: component },
+    './message-email-delivery': deliveryView.exports, './client-conversation-labels': { clientConversationLabels },
     './conversation-workspace.css': {},
   };
   const entry = { exports: {} };
@@ -71,10 +89,12 @@ function fixture({ embedded = false, phase = 'concealed', visibility = 'visible'
   return {
     calls, added, removed, listeners,
     setPhase(next) { snapshot = { ...snapshot, phase: next }; },
+    setMessages(messages) { snapshot = { ...snapshot, workspace: { ...snapshot.workspace, messages } }; },
     render(patch = {}) {
       Object.assign(props, patch); cursor = 0;
-      entry.exports.CaseConversationWorkspace(props);
+      const tree = entry.exports.CaseConversationWorkspace(props);
       for (const effect of pendingEffects.splice(0)) effect();
+      return tree;
     },
     visibility(next) { document.visibilityState = next; for (const listener of [...listeners]) listener(); },
     unmount() { for (const slot of slots) slot?.cleanup?.(); },
@@ -87,6 +107,23 @@ test('embedded visible mount and visibility restoration leave fresh reads to the
   assert.equal(f.listeners.size, 1);
   f.visibility('visible');
   assert.deepEqual(f.calls, [], 'A concealed embedded mount must not race the parent-selected read.');
+});
+
+test('Staff message presentation uses the same truthful email acceptance label without changing access behavior', () => {
+  const f = fixture({ embedded: true, phase: 'ready' });
+  f.setMessages([{ id: 'synthetic-message', number: '1', authorUserId: 'fixture-viewer',
+    body: 'Synthetic reply', createdAt: '2026-11-09T12:00:00.000Z', emailDelivery: 'accepted' }]);
+  function find(element) {
+    if (!element || typeof element !== 'object') return null;
+    if (element.type === deliveryView.exports.MessageEmailDelivery) return element;
+    for (const child of [element.props?.children].flat(Infinity)) { const result = find(child); if (result) return result; }
+    return null;
+  }
+  const badge = find(f.render());
+  assert.ok(badge); assert.equal(badge.props.value, 'accepted');
+  const rendered = deliveryView.exports.MessageEmailDelivery(badge.props);
+  assert.equal(rendered.props.children, 'Email copy accepted by the email service');
+  assert.deepEqual(f.calls, []);
 });
 
 test('standalone concealed workspace restores on visible mount and a later visibility event', () => {

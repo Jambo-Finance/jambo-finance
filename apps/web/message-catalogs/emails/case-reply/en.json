@@ -2,10 +2,10 @@
   "subject": "New reply in case {caseReference} | Jambo Finance",
   "preheader": "{senderName} has replied in your case conversation.",
   "category": "Case conversation",
-  "heading": "A reply from your case team",
-  "intro": "{senderName} sent a reply in your case conversation.",
+  "heading": "A new reply in your tax filing case",
+  "intro": "{senderName} sent a new reply in your tax filing case conversation.",
   "cta": "Open case conversation",
-  "advisory": "Reply to this email or open the conversation in your account. Do not email passwords or verification codes.",
+  "advisory": "Open the conversation in your account to reply. Do not email passwords or verification codes.",
   "details": {
     "case": {
       "label": "Case",
@@ -20,5 +20,10 @@
       "value": "{senderRole}"
     }
   },
-  "message": "{message}"
+  "message": "{message}",
+  "senderRoles": {
+    "support": "Case support",
+    "client": "Case participant"
+  },
+  "missingSender": "Conversation participant"
 }

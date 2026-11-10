@@ -7,13 +7,18 @@ import { taxFilingCaseMessage } from '../../database/tax-filing-case-messages';
 import { accessDenied, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withTaxFilingCase } from './transactions';
 import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
 import { canPickSupportStaff, currentSupportGrant, supportTeamPage } from './support-team';
+import { enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
+import type { CaseReplyNotificationWriter } from './notifications';
+import type { CaseEmailDelivery } from './notification-state';
 
-function messageDto(message: typeof taxFilingCaseMessage.$inferSelect) {
+function messageDto(message: typeof taxFilingCaseMessage.$inferSelect, emailDelivery: CaseEmailDelivery = 'not-requested') {
   return { id: message.id, number: message.messageNumber.toString(), authorUserId: message.authorUserId,
-    body: message.body, createdAt: message.createdAt.toISOString() };
+    body: message.body, createdAt: message.createdAt.toISOString(),
+    ...(emailDelivery === 'not-requested' ? {} : { emailDelivery }) };
 }
 
-export async function replyAsStaff(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
+export async function replyAsStaff(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {},
+  notify: CaseReplyNotificationWriter = enqueueCaseReplyNotification) {
   const input = inputObject(value, ['taxFilingCaseId', 'grantId', 'clientRequestId', 'body']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const grantId = uuid(input.grantId);
@@ -24,11 +29,12 @@ export async function replyAsStaff(headers: Headers, value: unknown, policy: Tax
     if (!await currentSupportGrant(context, grantId)) accessDenied();
     // A revoked retry cannot retrieve its previous message, and a queued reply
     // cannot adopt a newly issued grant just because the person is still staff.
-    return appendMessage(context, requestId, body);
+    return appendMessage(context, requestId, body, 'support', notify);
   });
 }
 
-export async function replyAsClient(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
+export async function replyAsClient(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {},
+  notify: CaseReplyNotificationWriter = enqueueCaseReplyNotification) {
   const input = inputObject(value, ['taxFilingCaseId', 'membershipRevision', 'clientRequestId', 'body']);
   const taxFilingCaseId = uuid(input.taxFilingCaseId);
   const membershipRevision = revision(input.membershipRevision);
@@ -43,11 +49,12 @@ export async function replyAsClient(headers: Headers, value: unknown, policy: Ta
     if (!membership) accessDenied();
     // Check the exact generation before any retry lookup. Staff powers cannot
     // replace client membership, nor can a regrant adopt an old queued send.
-    return appendMessage(context, requestId, body);
+    return appendMessage(context, requestId, body, 'client', notify);
   });
 }
 
-async function appendMessage(context: TaxFilingCaseContext, requestId: string, body: string) {
+async function appendMessage(context: TaxFilingCaseContext, requestId: string, body: string,
+  senderKind: 'support' | 'client', notify: CaseReplyNotificationWriter) {
   const taxFilingCaseId = context.taxFilingCase.id;
   const [previous] = await context.transaction.select().from(taxFilingCaseMessage).where(and(
     eq(taxFilingCaseMessage.taxFilingCaseId, taxFilingCaseId), eq(taxFilingCaseMessage.authorUserId, context.actor.userId),
@@ -55,7 +62,9 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
   ));
   if (previous) {
     if (previous.body !== body) changed('REQUEST_KEY_REUSED');
-    return messageDto(previous);
+    const states = await readCaseEmailDelivery(context.transaction, taxFilingCaseId, [previous.id],
+      senderKind === 'client' ? context.actor.userId : undefined);
+    return messageDto(previous, states.get(previous.id));
   }
   await context.assertSessionAccess();
   const [counter] = await context.transaction.update(taxFilingCase).set({
@@ -69,7 +78,8 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
     actorKind: 'user', actorUserId: context.actor.userId, actorSessionId: context.actor.sessionId,
     taxFilingCaseId, resourceId: message.id, action: 'message.created', requestId, messageNumber: counter.number,
   });
-  return messageDto(message);
+  const emailDelivery = await notify(context, message, senderKind);
+  return messageDto(message, senderKind === 'client' ? 'not-requested' : emailDelivery);
 }
 
 export async function readTaxFilingCaseConversation(headers: Headers, value: unknown, policy: TaxFilingCaseOperationPolicy = {}) {
@@ -96,7 +106,10 @@ export async function readTaxFilingCaseConversation(headers: Headers, value: unk
     const messages = await context.transaction.select().from(taxFilingCaseMessage).where(and(
       eq(taxFilingCaseMessage.taxFilingCaseId, taxFilingCaseId), gt(taxFilingCaseMessage.messageNumber, BigInt(after)),
     )).orderBy(asc(taxFilingCaseMessage.messageNumber)).limit(limit + 1);
-    const page = messages.slice(0, limit).map(messageDto);
+    const visible = messages.slice(0, limit);
+    const states = await readCaseEmailDelivery(context.transaction, taxFilingCaseId, visible.map(message => message.id),
+      access.kind === 'client' ? context.actor.userId : undefined);
+    const page = visible.map(message => messageDto(message, states.get(message.id)));
     // Reading/management and each reply mode are independent. These are current
     // UI hints, not credentials; every subsequent mutation rechecks its own grant.
     const internal = access.kind !== 'client';

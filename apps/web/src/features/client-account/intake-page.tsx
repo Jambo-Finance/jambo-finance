@@ -6,6 +6,7 @@ import { Link } from '@/localization/navigation';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
+import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 
 const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
 
@@ -103,6 +104,9 @@ export function ClientIntakePage() {
         </div>
         <p>{labels.documentsUnavailable}</p>
       </form>}
+      {state.phase === 'editing' && state.intake && <ClientConversationLink
+        taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
+        onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />}
     </section>
   </>;
 }

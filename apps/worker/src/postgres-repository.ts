@@ -5,7 +5,8 @@ import { deliveryMaximumAttempts, type DeliveryRecord, type DeliverySkipReason, 
 import type { DeliveryRepository } from './contracts.js';
 
 const projection = `id,kind,source_id AS "sourceId",ticket_id AS "ticketId",requester_user_id AS "requesterUserId",
-  requester_guest_id AS "requesterGuestId",recipient_email AS "recipientEmail",locale,origin,
+  requester_guest_id AS "requesterGuestId",tax_filing_case_id AS "taxFilingCaseId",
+  case_message_id AS "caseMessageId",membership_revision AS "membershipRevision",case_payload_hash AS "casePayloadHash",recipient_email AS "recipientEmail",locale,origin,
   challenge_generation AS "challengeGeneration",encrypted_payload AS "encryptedPayload",expires_at AS "expiresAt",
   state,attempts,revision,attempt_token AS "attemptToken",lease_expires_at AS "leaseExpiresAt",replay_count AS "replayCount"`;
 
@@ -23,6 +24,19 @@ async function transaction<T>(pool: Pool, action: (client: PoolClient) => Promis
 export class PostgresDeliveryRepository implements DeliveryRepository {
   constructor(private readonly pool: Pool) {}
 
+  /** Startup recovery cannot depend on a delayed job surviving a long outage.
+   * Each query is bounded; only expired derived case payloads are erased. */
+  async purgeExpiredCasePayloads(limit = 100): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('A bounded case payload cleanup batch is required.');
+    const result = await this.pool.query(`WITH expired AS (
+      SELECT id FROM mail_delivery WHERE kind='case-reply' AND encrypted_payload IS NOT NULL
+        AND expires_at<=clock_timestamp() ORDER BY expires_at,id FOR UPDATE SKIP LOCKED LIMIT $1
+      ) UPDATE mail_delivery d SET encrypted_payload=NULL,payload_purged_at=clock_timestamp(),
+        payload_purge_reason='expired',revision=d.revision+1,updated_at=clock_timestamp()
+      FROM expired e WHERE d.id=e.id RETURNING d.id`, [limit]);
+    return result.rows.length;
+  }
+
   async claim(deliveryId: string): Promise<DeliveryRecord | null> {
     return transaction(this.pool, async client => {
       const found = await client.query<DeliveryRecord>(`SELECT ${projection},clock_timestamp() AS "databaseNow"
@@ -31,12 +45,12 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
       if (!row) return null;
       // Expiry cleanup runs before terminal handling. It clears only ciphertext,
       // never another live attempt's state/token or retained outcome metadata.
-      if (row.kind === 'proof-code' && row.expiresAt && row.expiresAt <= row.databaseNow && row.encryptedPayload !== null) {
+      if (['proof-code', 'case-reply'].includes(row.kind) && row.expiresAt && row.expiresAt <= row.databaseNow && row.encryptedPayload !== null) {
         await client.query(`UPDATE mail_delivery SET encrypted_payload=NULL,payload_purged_at=clock_timestamp(),payload_purge_reason='expired',
           revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [deliveryId]);
       }
       if (['accepted', 'skipped', 'failed'].includes(row.state)) return null;
-      if (row.kind === 'proof-code' && row.expiresAt && row.expiresAt <= row.databaseNow
+      if (['proof-code', 'case-reply'].includes(row.kind) && row.expiresAt && row.expiresAt <= row.databaseNow
         && row.state === 'sending' && row.leaseExpiresAt && row.leaseExpiresAt > row.databaseNow) return null;
       if (row.state === 'sending' && row.leaseExpiresAt && row.leaseExpiresAt > row.databaseNow) throw new Error('Mail delivery already has a live attempt.');
       if (row.attempts >= deliveryMaximumAttempts) {
@@ -52,6 +66,23 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
   }
 
   async eligibility(record: DeliveryRecord): Promise<DeliverySkipReason | null> {
+    if (record.kind === 'case-reply') {
+      if (!record.taxFilingCaseId || !record.caseMessageId || !record.requesterUserId || !record.membershipRevision) return 'source-unavailable';
+      const result = await this.pool.query(`SELECT a.revision,a.revoked_at,u.email,u.email_verified,clock_timestamp() AS "databaseNow"
+        FROM tax_filing_case_message m
+        JOIN tax_filing_case_client_access a ON a.tax_filing_case_id=m.tax_filing_case_id AND a.user_id=$3
+        JOIN "user" u ON u.id=a.user_id
+        WHERE m.tax_filing_case_id=$1 AND m.id=$2 AND m.author_user_id<>a.user_id`, [record.taxFilingCaseId, record.caseMessageId, record.requesterUserId]);
+      const row = result.rows[0];
+      if (!row) return 'source-unavailable';
+      if (!(row.databaseNow instanceof Date) || !Number.isFinite(row.databaseNow.getTime())) throw new Error('Database case time is unavailable.');
+      if (!record.expiresAt || record.expiresAt <= row.databaseNow) return 'expired';
+      if (row.revoked_at || row.revision !== record.membershipRevision) return 'revoked';
+      try {
+        if (!row.email_verified || canonicalEmail(row.email) !== record.recipientEmail) return 'recipient-unavailable';
+      } catch { return 'recipient-unavailable'; }
+      return null;
+    }
     if (record.kind === 'proof-code') {
       const result = await this.pool.query(`SELECT c.generation,c.recipient_email,c.expires_at,c.consumed_at,c.superseded_at,c.eligible,
         a.ticket_id,a.guest_id,a.email,a.state,a.challenge_generation,a.expires_at AS access_expires_at,clock_timestamp() AS now
@@ -93,8 +124,8 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
   async accepted(record: DeliveryRecord, providerMessageId: string) {
     const result = await this.pool.query(`UPDATE mail_delivery SET state='accepted',provider_message_id=$3,
       accepted_at=clock_timestamp(),encrypted_payload=NULL,
-      payload_purged_at=CASE WHEN kind='proof-code' THEN clock_timestamp() ELSE NULL END,
-      payload_purge_reason=CASE WHEN kind='proof-code' THEN 'accepted' ELSE NULL END,
+      payload_purged_at=CASE WHEN kind IN ('proof-code','case-reply') THEN clock_timestamp() ELSE NULL END,
+      payload_purge_reason=CASE WHEN kind IN ('proof-code','case-reply') THEN 'accepted' ELSE NULL END,
       attempt_token=NULL,lease_expires_at=NULL,last_failure_code=NULL,revision=revision+1,updated_at=clock_timestamp()
       WHERE id=$1 AND state='sending' AND attempt_token=$2`, [record.id, record.attemptToken, providerMessageId]);
     return result.rowCount === 1;
@@ -102,8 +133,8 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
   async skipped(record: DeliveryRecord, reason: DeliverySkipReason) {
     const result = await this.pool.query(`UPDATE mail_delivery SET state='skipped',skip_reason=$3,
       skipped_at=clock_timestamp(),encrypted_payload=NULL,
-      payload_purged_at=CASE WHEN kind='proof-code' THEN clock_timestamp() ELSE NULL END,
-      payload_purge_reason=CASE WHEN kind='proof-code' THEN 'skipped' ELSE NULL END,
+      payload_purged_at=CASE WHEN kind IN ('proof-code','case-reply') THEN clock_timestamp() ELSE NULL END,
+      payload_purge_reason=CASE WHEN kind IN ('proof-code','case-reply') THEN 'skipped' ELSE NULL END,
       attempt_token=NULL,lease_expires_at=NULL,revision=revision+1,updated_at=clock_timestamp()
       WHERE id=$1 AND state='sending' AND attempt_token=$2`, [record.id, record.attemptToken, reason]);
     return result.rowCount === 1;

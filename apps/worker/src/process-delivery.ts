@@ -1,5 +1,5 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
-import { decryptProofCode } from '@jambo-finance/mail/crypto';
+import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
 import { deliveryMaximumAttempts, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderDeliveryEmail } from '@jambo-finance/mail/render';
 import type { EmailMessage } from '@jambo-finance/mail/transport';
@@ -41,14 +41,16 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       return result;
     };
     if (record.origin !== origin) return finishSkip('origin-mismatch');
-    if (record.kind === 'proof-code' && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
+    if (['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
     const ineligible = await checkEligibility();
     if (ineligible) return finishSkip(ineligible);
     let message: EmailMessage;
     try {
       const code = record.kind === 'proof-code'
         ? decryptProofCode(record.encryptedPayload ?? '', record, options.deliveryKey) : undefined;
-      const rendered = await renderDeliveryEmail(record, now(), code);
+      const rendered = record.kind === 'case-reply'
+        ? decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey)
+        : await renderDeliveryEmail(record, now(), code);
       message = { to: record.recipientEmail, ...rendered };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();
@@ -64,7 +66,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     }
     const beforeSend = await checkEligibility();
     if (beforeSend) return finishSkip(beforeSend);
-    if (record.kind === 'proof-code' && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
+    if (['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
     let providerId: string | undefined;
     try {
       const timeout = AbortSignal.timeout(10_000);

@@ -1,0 +1,139 @@
+'use client';
+
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Button } from '@/components/controls/button';
+import { Link } from '@/localization/navigation';
+import type { Locale } from '@/localization/routing';
+import { useClientAccount } from '../client-account/context';
+import { connectClientConversationBoundary, type ClientConversationParent } from './client-conversation-boundary';
+import { createClientConversationClient } from './client-conversation-client';
+import { createClientConversationController, sameClientConversationBinding, type ClientConversationController } from './client-conversation-controller';
+import type { ClientConversationState } from './client-conversation-contracts';
+import { clientConversationLabels, type ClientConversationLabels } from './client-conversation-labels';
+import { conversationLabels } from './conversation-labels';
+import { CaseReference } from './case-reference';
+import { MessageEmailDelivery } from './message-email-delivery';
+import './client-conversation.css';
+
+export function ClientConversationPage({ taxFilingCaseId }: { taxFilingCaseId: string }) {
+  const { controller: account, locale } = useClientAccount();
+  const parent = useMemo<ClientConversationParent>(() => ({
+    binding() {
+      const state = account.getSnapshot(), session = account.session.getSnapshot();
+      if (state.phase !== 'active' || state.reauthenticationKey !== null || !state.profile
+        || !['ready', 'warning'].includes(session.phase)) return null;
+      return { userId: state.profile.viewer.userId, sessionId: state.profile.viewer.sessionId,
+        generation: `${state.profile.session.signInId}:${state.profile.session.revision}` };
+    },
+    subscribe(listener) { const a = account.subscribe(listener), b = account.session.subscribe(listener); return () => { a(); b(); }; },
+    conceal: account.conceal, resume: account.refresh, deny: account.deny,
+  }), [account]);
+  const [port] = useState(() => createClientConversationClient('/api/tax-filing-cases/conversation', locale));
+  useLayoutEffect(() => { port.setLocale(locale); }, [port, locale]);
+  const [controller] = useState(() => createClientConversationController(port, {
+    onViewerChanged: parent.deny,
+    onSessionEnded() { parent.conceal(); void parent.resume(); },
+  }));
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
+  const content = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null);
+  const focusEpoch = useRef(0);
+
+  useLayoutEffect(() => {
+    function protect() {
+      const current = controller.getSnapshot();
+      const visible = current.phase === 'ready' && !document.hidden && sameClientConversationBinding(parent.binding(), current.binding);
+      if (!visible) { focusEpoch.current++; if (content.current) content.current.hidden = true; }
+    }
+    const a = parent.subscribe(protect), b = controller.subscribe(protect);
+    protect(); return () => { a(); b(); };
+  }, [parent, controller]);
+  useEffect(() => connectClientConversationBoundary(parent, controller, taxFilingCaseId, document), [parent, controller, taxFilingCaseId]);
+  const visible = state.phase === 'ready' && sameClientConversationBinding(parent.binding(), state.binding);
+  useLayoutEffect(() => {
+    if (content.current) content.current.hidden = !visible || document.hidden;
+  }, [visible, state, parent]);
+  async function send() {
+    const binding = state.binding, epoch = focusEpoch.current;
+    await controller.send();
+    const current = controller.getSnapshot();
+    if (epoch === focusEpoch.current && current.phase === 'ready' && current.notice === 'replySaved'
+      && !current.sending && !current.uncertain && !document.hidden
+      && sameClientConversationBinding(binding, current.binding) && sameClientConversationBinding(parent.binding(), current.binding)
+      && content.current && !content.current.hidden) composer.current?.focus();
+  }
+  function retry() {
+    const binding = parent.binding();
+    if (binding && !document.hidden) void controller.open(taxFilingCaseId, binding, true);
+    else void parent.resume();
+  }
+  return <ClientConversationView state={state} locale={locale} labels={clientConversationLabels[locale]}
+    controller={controller} visible={visible} contentRef={content} composerRef={composer} onSend={send} onRetry={retry} />;
+}
+
+export function ClientConversationView({ state, locale, labels, controller, visible,
+  contentRef, composerRef, onSend, onRetry }: {
+  state: ClientConversationState; locale: Locale; labels: ClientConversationLabels;
+  controller: Pick<ClientConversationController, 'setDraft' | 'refresh' | 'more' | 'checkConversation'>;
+  visible: boolean; contentRef?: React.Ref<HTMLDivElement>; composerRef?: React.Ref<HTMLTextAreaElement>;
+  onSend(): Promise<unknown>; onRetry(): void;
+}) {
+  const replyId = useId(), headingId = useId(), hintId = useId();
+  const workspace = state.workspace, busy = state.sending || state.loadingMore;
+  const frozen = busy || state.uncertain || state.notice === 'changed';
+  const date = (value: string) => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC',
+  }).format(new Date(value));
+  const workflowStates: Record<string, string> = conversationLabels[locale].workflowStates;
+  const workflow = workspace ? workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus : '';
+  return <section className='client-conversation' aria-busy={state.phase === 'loading' || busy}>
+    <Link href='/account' className='account-back-link' aria-disabled={state.sending || state.uncertain || undefined}
+      onClick={event => { if (state.sending || state.uncertain) event.preventDefault(); }}>{labels.back}</Link>
+    <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
+    {(state.phase === 'idle' || state.phase === 'loading') && <p role='status'>{labels.loading}</p>}
+    {state.phase === 'concealed' && <p role='status'>{labels.concealed}</p>}
+    {state.notice && <p className='client-conversation-notice' role={state.notice === 'replySaved' ? 'status' : 'alert'}>{labels[state.notice]}</p>}
+    {(state.phase === 'error' || state.phase === 'unavailable') && <Button variant='secondary' onClick={onRetry}>{labels.retry}</Button>}
+    <div ref={contentRef} hidden={!visible} className='client-conversation-private'>
+      {visible && workspace && <>
+        <div className='client-conversation-summary'>
+          <dl>
+            <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
+            <div><dt>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
+            <div><dt>{labels.status}</dt><dd>{workflow}</dd></div>
+          </dl>
+          <Button variant='secondary' disabled={busy || state.uncertain} onClick={() => void controller.refresh()}>{labels.refresh}</Button>
+        </div>
+        <section className='client-conversation-thread account-sheet' aria-labelledby={headingId}>
+          <h2 id={headingId}>{labels.messages}</h2>
+          {!workspace.messages.length && <p className='client-conversation-empty'>{labels.empty}</p>}
+          <ol className='client-conversation-messages'>
+            {workspace.messages.map(message => <li key={message.id} className='client-conversation-message'
+              data-own={message.authorUserId === state.binding?.userId ? 'true' : 'false'}>
+              <article>
+                <header><div><strong>{message.authorName ?? labels.nameUnavailable}</strong>
+                  {message.authorUserId === state.binding?.userId && <span>{labels.you}</span>}</div>
+                  <time dateTime={message.createdAt}>{date(message.createdAt)} UTC</time></header>
+                <p>{message.body}</p>
+                <MessageEmailDelivery value={message.emailDelivery} labels={labels.emailDelivery} />
+              </article>
+            </li>)}
+          </ol>
+          {state.loadingMore && <p role='status'>{labels.loadingMore}</p>}
+          {workspace.nextAfter && <Button variant='secondary' disabled={busy || state.notice === 'changed'} onClick={() => void controller.more()}>{labels.more}</Button>}
+          <form className='client-conversation-composer' onSubmit={event => { event.preventDefault(); void onSend(); }}>
+            <label htmlFor={replyId}>{labels.replyLabel}</label>
+            <textarea ref={composerRef} id={replyId} value={state.draft} disabled={frozen} maxLength={32768}
+              aria-describedby={hintId} onChange={event => controller.setDraft(event.target.value)} />
+            <p id={hintId} className='client-conversation-hint'>{labels.replyHint}</p>
+            {!state.uncertain && <Button type='submit' disabled={frozen || !state.draft.trim()}>{state.sending ? labels.sending : labels.send}</Button>}
+          </form>
+          {state.uncertain && <div className='client-conversation-uncertain' role='alert'>
+            <p>{labels.uncertainHint}</p>
+            <div><Button disabled={busy} onClick={() => void onSend()}>{state.sending ? labels.sending : labels.retryReply}</Button>
+              <Button variant='secondary' disabled={busy} onClick={() => void controller.checkConversation()}>{labels.checkConversation}</Button></div>
+          </div>}
+        </section>
+      </>}
+    </div>
+  </section>;
+}

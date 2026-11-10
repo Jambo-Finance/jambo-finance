@@ -255,6 +255,45 @@ Separate offline tests cover local/ngrok/deployed ingress profiles. These do not
 establish live Next/Nginx/device/mail acceptance. Before deployment, finish shared
 page composition, reviewed real staff provisioning and current operational checks. Staff-administration and client-membership
 administration/regrant writers are not implemented here. Initial self-membership
-is created only with a new draft. Email, attachments, document custody, signing,
-workflow transitions and client-facing routes remain separate. No package, fork, Redis or extra
-process was introduced. Whole-host memory remains unmeasured.
+is created only with a new draft. Attachments, document custody, signing and
+workflow transitions remain separate. Whole-host memory remains unmeasured.
+
+## Client conversation and durable reply notifications
+
+POST `/api/tax-filing-cases/conversation` mounts the client-only read/reply
+service. It derives native identity, then compares the screen's expected native
+user/session as equality preconditions. Neither those values nor an Admin role
+grant client membership. Current Account assurance and exact membership generation
+are rechecked on the transaction connection after waits and before completion.
+The minimized projection has actual author names, case status and own-recipient
+email progress, without staff directories or assignment controls.
+
+`conversations.ts` reuses the existing append, exact retry, message counter and
+audit transaction. Its notification hook uses that same Drizzle transaction to
+enqueue one copy per currently verified active client member except the author.
+Recipient reads add no user locks after the case lock. The shared worker checks
+current message correlation, membership generation, verified address and database
+expiry before attempting the external send. Accepted/in-flight sends cannot be
+recalled, and an ambiguous provider acknowledgement can cause duplicate email.
+
+`notification-content.ts` reuses the existing localized email shell. The rendered
+full reply is purpose-bound encrypted in delivery storage, not copied into job
+JSON. `notification-preferences.ts` remembers only an admitted client's own locale
+against their membership revision. `notification-state.ts` returns closed safe
+states; service acceptance does not claim inbox delivery. Mail links use configured
+`PUBLIC_APP_ORIGIN`, independent of the author's local/ngrok/main-site request
+origin, and still require current application authorization.
+
+The additive `migrations/drafts/case-mail-delivery.sql` and
+`tax-filing-case-notifications.sql` are unregistered review drafts. The former
+extends the historical General mail schema; it does not replace General SQL or
+registered history. `scripts/case-notification-permissions.mjs` supplements the
+existing web/worker/operator profiles with narrowly consumed rights. These must
+be separately reviewed/activated before new queries or the worker run on a
+retained environment. This source batch applies none of them there.
+
+No new library, upstream fork, Redis or separate resident mail service is added.
+The existing supervised TypeScript worker is extended. Direct ordinary-email
+replies, inbound sender/thread trust, MIME handling and attachment ingestion remain
+a later slice; current email copy directs clients back to the portal. Lark regular
+mail and internal staff communication remain separate.

@@ -1,6 +1,6 @@
 export type MailLocale = 'en' | 'sw';
 export type SupportNoticeKind = 'received' | 'staff-reply' | 'resolved';
-export type DeliveryKind = 'proof-code' | SupportNoticeKind;
+export type DeliveryKind = 'proof-code' | SupportNoticeKind | 'case-reply';
 export type DeliveryState = 'pending' | 'sending' | 'accepted' | 'skipped' | 'failed';
 
 export type DeliveryRecipient =
@@ -17,8 +17,15 @@ export type SupportNoticeInput = Readonly<{
   recipientEmail: string; locale: MailLocale; origin: string; kind: SupportNoticeKind;
 }>;
 
+export type CaseReplyInput = Readonly<{
+  deliveryId: string; taxFilingCaseId: string; messageId: string; recipientUserId: string;
+  membershipRevision: number; recipientEmail: string; locale: MailLocale; origin: string;
+  expiresAt: Date; rendered: Readonly<{ subject: string; html: string; text: string }>;
+}>;
+
 export type DeliveryRecord = Readonly<{
-  id: string; kind: DeliveryKind; sourceId: string; ticketId: string;
+  id: string; kind: DeliveryKind; sourceId: string; ticketId: string | null;
+  taxFilingCaseId?: string | null; caseMessageId?: string | null; membershipRevision?: number | null; casePayloadHash?: string | null;
   requesterUserId: string | null; requesterGuestId: string | null;
   recipientEmail: string; locale: MailLocale; origin: string;
   challengeGeneration: number | null; encryptedPayload: string | null;

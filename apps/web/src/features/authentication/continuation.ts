@@ -5,12 +5,17 @@ const authenticationDestinations = [
 ] as const;
 
 export type AuthenticationContinuation = typeof authenticationDestinations[number]
-  | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`;
+  | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`
+  | `/account/tax-filing-cases/${string}/conversation`;
 
 /** Accept only implemented protected pages, with no query, fragment or URL decoding. */
 export function authenticationContinuationForPathname(pathname: string): AuthenticationContinuation | null {
   const destination = authenticationDestinations.find(value => value === pathname);
   if (destination) return destination;
+  // This destination selects a client screen, never case participation. Require
+  // the complete selected path as well as the exact identifier shape.
+  const clientCase = /^\/account\/tax-filing-cases\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}\/conversation$/.exec(pathname);
+  if (clientCase?.[0] === pathname) return pathname as AuthenticationContinuation;
   return /^\/(?:staff\/work\/(?:conversations|general-support)|account\/support)\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(pathname)
     ? pathname as AuthenticationContinuation : null;
 }

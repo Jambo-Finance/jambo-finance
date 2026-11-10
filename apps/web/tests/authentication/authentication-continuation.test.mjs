@@ -37,6 +37,39 @@ test('missing, empty and duplicated next values provide no continuation', () => 
   }
 });
 
+test('client case conversation continuation preserves one exact version-four destination', () => {
+  for (const id of ['11111111-1111-4111-8111-111111111111', 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF']) {
+    const destination = `/account/tax-filing-cases/${id}/conversation`;
+    const parameters = new URLSearchParams({ next: destination });
+    assert.equal(authenticationContinuationForPathname(destination), destination);
+    assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
+    for (const locale of ['en', 'sw']) {
+      const link = withAuthenticationContinuation(`/${locale}/sign-in`, destination);
+      assert.equal(new URL(link, 'https://example.invalid').searchParams.get('next'), destination);
+    }
+    for (const suffix of ['/', '/extra', '?role=admin', '#private', '\n', '\r', '\u2028', '\u2029']) {
+      assert.equal(authenticationContinuationForPathname(destination + suffix), null, JSON.stringify(suffix));
+    }
+    assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=${encodeURIComponent(destination)}&next=${encodeURIComponent(destination)}`)), null);
+    for (const prefix of ['/en', '/sw', 'https://example.invalid', '/..']) {
+      assert.equal(authenticationContinuationForPathname(prefix + destination), null);
+    }
+  }
+});
+
+test('client case continuation rejects invalid identifiers and encoded or partial paths', () => {
+  for (const id of ['', 'not-a-case', '11111111-1111-3111-8111-111111111111',
+    '11111111-1111-4111-7111-111111111111', '%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
+    assert.equal(authenticationContinuationForPathname(`/account/tax-filing-cases/${id}/conversation`), null);
+  }
+  for (const value of ['/account/tax-filing-cases', '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111',
+    '/ACCOUNT/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
+    '/account/tax-filing-cases/../conversation', '//foreign.invalid/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
+    '%2Faccount%2Ftax-filing-cases%2F11111111-1111-4111-8111-111111111111%2Fconversation']) {
+    assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: value })), null, value);
+  }
+});
+
 test('absolute, protocol-relative, prefixed and partial routes cannot become navigation', () => {
   for (const next of ['https://foreign.invalid/account', 'https://jambofinance.com/account',
     '//foreign.invalid/account', '///staff', 'javascript:alert(1)', 'data:text/html,private',

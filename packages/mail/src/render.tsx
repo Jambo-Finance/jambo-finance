@@ -7,6 +7,7 @@ import en from './message-catalogs/general-support/en.json' with { type: 'json' 
 import sw from './message-catalogs/general-support/sw.json' with { type: 'json' };
 
 export async function renderDeliveryEmail(record: DeliveryRecord, sentAt: Date, code?: string): Promise<RenderedEmail> {
+  if (record.kind === 'case-reply') throw new Error('Case reply rendering requires its authenticated snapshot.');
   if (!Number.isFinite(sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
   const locale = requireLocale(record.locale);
   const catalog = locale === 'sw' ? sw : en;
@@ -27,7 +28,7 @@ export async function renderDeliveryEmail(record: DeliveryRecord, sentAt: Date, 
   } else {
     if (!['received', 'staff-reply', 'resolved'].includes(record.kind)) throw new Error('Unsupported mail purpose.');
     const origin = canonicalOrigin(record.origin);
-    const ticketId = requireUuid(record.ticketId);
+    const ticketId = requireUuid(record.ticketId ?? '');
     const path = record.requesterUserId ? `/${locale}/account/support/${ticketId}` : `/${locale}/support/${ticketId}`;
     const content: EmailContent = { ...catalog.common, ...catalog[record.kind], details: [] };
     subject = content.subject;

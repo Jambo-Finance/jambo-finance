@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
-import { decryptProofCode, encryptProofCode } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, type ProofCodeInput, type SupportNoticeInput } from './contracts.js';
+import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
+import { deliveryMaximumAttempts, deliveryQueueName, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
 
-export type QueueDependencies = Readonly<{ deliveryKey: Buffer }>;
+export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
 
 /** UUIDv8 from a purpose-separated digest; this is correlation, never a secret. */
 function derivedJobId(purpose: string, deliveryId: string): string {
@@ -101,10 +101,58 @@ export async function enqueueSupportNotice(db: Db, input: SupportNoticeInput): P
   return id;
 }
 
+/** Case correlation is message plus recipient, never a reusable access secret.
+ * A regrant must not create a second copy of an old message. */
+export function caseReplySourceId(messageId: string, recipientUserId: string): string {
+  return derivedJobId('case-reply-source', JSON.stringify([messageId, recipientUserId]));
+}
+function strictCaseUuid(value: string): string {
+  const match = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.exec(value);
+  if (match?.[0] !== value) throw new Error('Invalid case mail correlation.');
+  return value.toLowerCase();
+}
+export async function enqueueCaseReply(db: Db, input: CaseReplyInput, dependencies: QueueDependencies): Promise<string> {
+  const id = strictCaseUuid(input.deliveryId), taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId), caseMessageId = strictCaseUuid(input.messageId);
+  const requesterUserId = input.recipientUserId;
+  if (typeof requesterUserId !== 'string' || !requesterUserId || requesterUserId.trim() !== requesterUserId
+    || Buffer.byteLength(requesterUserId, 'utf8') > 512 || /[\u0000-\u001f\u007f-\u009f]/u.test(requesterUserId)
+    || !Number.isSafeInteger(input.membershipRevision) || input.membershipRevision < 1 || input.membershipRevision > 2_147_483_647) throw new Error('An exact case recipient generation is required.');
+  const recipientEmail = canonicalEmail(input.recipientEmail), locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const now = dependencies.now?.() ?? new Date();
+  if (!(input.expiresAt instanceof Date) || !Number.isFinite(input.expiresAt.getTime())
+    || input.expiresAt <= now || input.expiresAt.getTime() > now.getTime() + 604_800_000) throw new Error('Case payload expiry must be within seven days.');
+  const sourceId = caseReplySourceId(caseMessageId, requesterUserId), casePayloadHash = hashCaseReply(input.rendered);
+  const context = { id, sourceId, taxFilingCaseId, caseMessageId, requesterUserId, membershipRevision: input.membershipRevision,
+    casePayloadHash, recipientEmail, locale, origin, expiresAt: input.expiresAt };
+  const encrypted = encryptCaseReply(input.rendered, context, dependencies.deliveryKey);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,ticket_id,requester_user_id,recipient_email,locale,origin,
+      tax_filing_case_id,case_message_id,membership_revision,case_payload_hash,encrypted_payload,expires_at)
+    VALUES ($1,'case-reply',$2,NULL,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, sourceId, requesterUserId, recipientEmail, locale, origin, taxFilingCaseId, caseMessageId,
+    input.membershipRevision, casePayloadHash, encrypted, input.expiresAt]);
+  if (result.rows.length !== 1) {
+    const previous = await db.executeSql(`SELECT id,tax_filing_case_id,case_message_id,requester_user_id,
+      recipient_email,locale,origin,membership_revision,case_payload_hash,expires_at
+      FROM mail_delivery WHERE kind='case-reply' AND source_id=$1`, [sourceId]);
+    const row = previous.rows[0];
+    if (!row || row.tax_filing_case_id !== taxFilingCaseId || row.case_message_id !== caseMessageId
+      || row.requester_user_id !== requesterUserId || row.recipient_email !== recipientEmail || row.locale !== locale
+      || row.origin !== origin || row.membership_revision !== input.membershipRevision
+      || row.case_payload_hash !== casePayloadHash || new Date(row.expires_at).getTime() !== input.expiresAt.getTime()) throw new Error('Case delivery correlation conflicts.');
+    return row.id;
+  }
+  await schedule(db, id, id);
+  await schedule(db, derivedJobId('case-expire', id), id, input.expiresAt);
+  return id;
+}
+
 export function createDeliveryQueue(dependencies: QueueDependencies) {
   return {
     enqueueProofCode: (db: Db, input: ProofCodeInput) => enqueueProofCode(db, input, dependencies),
     enqueueSupportNotice: (db: Db, input: SupportNoticeInput) => enqueueSupportNotice(db, input),
+    enqueueCaseReply: (db: Db, input: CaseReplyInput) => enqueueCaseReply(db, input, dependencies),
   };
 }
 
@@ -120,12 +168,15 @@ export async function replayDelivery(db: Db, input: {
     replay_count=replay_count+1,replay_review_id=$3,
     revision=revision+1,updated_at=clock_timestamp()
     WHERE id=$1 AND revision=$2 AND kind!='proof-code'
+      AND (kind!='case-reply' OR (payload_purged_at IS NULL AND expires_at>clock_timestamp()))
       AND (state='failed' OR (state='sending' AND lease_expires_at<=clock_timestamp()))
       AND EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
-        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state='failed')
+        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state='failed'
+        AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
       AND NOT EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
-        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state IN ('created','retry','active'))
-    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId]);
+        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state IN ('created','retry','active')
+        AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
+    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId, derivedJobId('case-expire', input.deliveryId.toLowerCase())]);
   if (result.rows.length !== 1) throw new Error('Delivery is not eligible for reviewed replay.');
   // A new job UUID is necessary after the original job is retained as failed.
   return schedule(db, derivedJobId(`replay:${input.reviewId}`, input.deliveryId), input.deliveryId);

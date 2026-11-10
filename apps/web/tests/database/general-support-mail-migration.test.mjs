@@ -62,12 +62,21 @@ test('saved G1c application and library migration candidates preserve populated 
   const applicationSql = await draft('general-support-mail.sql'), applicationStatements = statements(applicationSql);
   const queueSql = await draft('application-jobs.sql');
 
-  await t.test('saved application SQL and snapshots match actual additive schemas', async () => {
+  await t.test('saved historical General SQL matches its frozen mail table and all29 other current tables; Case upgrade separately verifies the current mail table', async () => {
     const { baseline, snapshot } = await currentGeneralSupportMailSnapshot();
     const saved = JSON.parse(await draft('general-support-mail.snapshot.json'));
+    const frozenMail = JSON.parse(await draft('case-mail-delivery.general.snapshot.json'));
+    assert.deepEqual(frozenMail.tables['public.mail_delivery'], saved.tables['public.mail_delivery'],
+      'The later Case upgrade must begin from the exact historical General mail table');
+    // Current portable source deliberately extends this one shared table. Keep
+    // the historical General draft immutable; case-mail-upgrade.test compares
+    // the additive upgrade with the actual current mail schema and populated rows.
+    const historical = { ...snapshot, tables: { ...snapshot.tables,
+      'public.mail_delivery': frozenMail.tables['public.mail_delivery'] } };
+    assert.equal(Object.keys(historical.tables).length, 30);
     assert.equal(saved.prevId, baseline.id);
-    assert.deepEqual(saved.tables, snapshot.tables);
-    const actual = await generateMigration(baseline, snapshot);
+    assert.deepEqual(saved.tables, historical.tables);
+    const actual = await generateMigration(baseline, historical);
     assert.deepEqual(applicationStatements, actual.map(part => part.trim()));
     assert.equal(applicationStatements.length, 14);
     for (const statement of applicationStatements) assert.match(statement, /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|ALTER TABLE)/);

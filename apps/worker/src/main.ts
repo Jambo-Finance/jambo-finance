@@ -23,7 +23,8 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
     useListenNotify: false, persistWarnings: false, application_name: 'jambo-finance-mail-queue' });
   const client = new SESv2Client({ region: settings.ses.region, maxAttempts: 1,
     requestHandler: { connectionTimeout: 2000, requestTimeout: 10_000 } });
-  const processor = createDeliveryProcessor({ repository: new PostgresDeliveryRepository(pool),
+  const repository = new PostgresDeliveryRepository(pool);
+  const processor = createDeliveryProcessor({ repository,
     deliveryKey: settings.deliveryKey, origin: settings.origin,
     send: paceSender(createSesSender(settings.ses, client)), log });
   let stopped: Promise<void> | undefined;
@@ -47,6 +48,9 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
     if (await boss.schemaVersion() !== 46) throw new Error('Reviewed queue schema version is required.');
     const queue = await boss.getQueue(deliveryQueueName);
     if (!queue || queue.policy !== 'standard') throw new Error('Reviewed mail queue is not installed.');
+    // Recover derived case ciphertext even when its cleanup job aged out during
+    // an extended outage. Existing selected polling/wakeup behavior is unchanged.
+    while (await repository.purgeExpiredCasePayloads() === 100) { /* Next bounded batch. */ }
     await boss.work<{ deliveryId: string }>(deliveryQueueName, {
       localConcurrency: 1, batchSize: 1, pollingIntervalSeconds: settings.pollSeconds,
     }, async jobs => {

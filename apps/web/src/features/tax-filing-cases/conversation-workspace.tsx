@@ -7,6 +7,8 @@ import type { ConversationLabels, ConversationState, SupportTeamPage } from './c
 import { CaseReference } from './case-reference';
 import { SupportTeam } from './support-team';
 import { SupportStaffPicker } from './support-staff-picker';
+import { MessageEmailDelivery } from './message-email-delivery';
+import { clientConversationLabels } from './client-conversation-labels';
 import './conversation-workspace.css';
 
 type CaseConversationWorkspaceProps = {
@@ -145,6 +147,8 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
                         <time dateTime={message.createdAt}>{formatter.format(new Date(message.createdAt))}</time>
                       </header>
                       <p className='filing-workspace-message-body'>{message.body}</p>
+                      <MessageEmailDelivery value={'emailDelivery' in message ? message.emailDelivery : undefined}
+                        labels={clientConversationLabels[locale === 'sw' ? 'sw' : 'en'].emailDelivery} />
                     </article>
                   </li>
                 ))}

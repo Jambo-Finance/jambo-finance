@@ -5,9 +5,13 @@ import { pgTable, uuid, text, integer, timestamp, check, uniqueIndex, index } fr
  * independently recheck the current source, requester and verified contact. */
 export const mailDelivery = pgTable('mail_delivery', {
   id: uuid('id').primaryKey(),
-  kind: text('kind', { enum: ['proof-code', 'received', 'staff-reply', 'resolved'] }).notNull(),
+  kind: text('kind', { enum: ['proof-code', 'received', 'staff-reply', 'resolved', 'case-reply'] }).notNull(),
   sourceId: uuid('source_id').notNull(),
-  ticketId: uuid('ticket_id').notNull(),
+  ticketId: uuid('ticket_id'),
+  taxFilingCaseId: uuid('tax_filing_case_id'),
+  caseMessageId: uuid('case_message_id'),
+  membershipRevision: integer('membership_revision'),
+  casePayloadHash: text('case_payload_hash'),
   requesterUserId: text('requester_user_id'),
   requesterGuestId: uuid('requester_guest_id'),
   recipientEmail: text('recipient_email').notNull(),
@@ -36,8 +40,17 @@ export const mailDelivery = pgTable('mail_delivery', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
 }, (t) => [
   uniqueIndex('mail_delivery_source_uq').on(t.kind, t.sourceId),
+  uniqueIndex('mail_delivery_case_recipient_uq').on(t.caseMessageId, t.requesterUserId).where(sql`${t.kind} = 'case-reply'`),
   index('mail_delivery_review_ix').on(t.state, t.updatedAt, t.id),
-  check('mail_delivery_kind_ck', sql`${t.kind} IN ('proof-code','received','staff-reply','resolved')`),
+  index('mail_delivery_case_expiry_ix').on(t.expiresAt, t.id).where(sql`${t.kind} = 'case-reply' AND ${t.encryptedPayload} IS NOT NULL`),
+  check('mail_delivery_kind_ck', sql`${t.kind} IN ('proof-code','received','staff-reply','resolved','case-reply')`),
+  check('mail_delivery_domain_ck', sql`
+    (${t.kind} = 'case-reply' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
+      AND ${t.caseMessageId} IS NOT NULL AND ${t.membershipRevision} IS NOT NULL AND ${t.membershipRevision} > 0
+      AND ${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL
+      AND ${t.casePayloadHash} IS NOT NULL AND ${t.casePayloadHash} ~ '^[0-9a-f]{64}$')
+    OR (${t.kind} != 'case-reply' AND ${t.ticketId} IS NOT NULL AND ${t.taxFilingCaseId} IS NULL
+      AND ${t.caseMessageId} IS NULL AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)`),
   check('mail_delivery_recipient_ck', sql`(${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL)
     OR (${t.requesterUserId} IS NULL AND ${t.requesterGuestId} IS NOT NULL)`),
   check('mail_delivery_email_ck', sql`${t.recipientEmail} ~ '[^[:space:]]' AND ${t.recipientEmail} !~ '[[:cntrl:]]'
@@ -47,18 +60,23 @@ export const mailDelivery = pgTable('mail_delivery', {
   check('mail_delivery_payload_ck', sql`(${t.kind} = 'proof-code' AND ${t.requesterGuestId} IS NOT NULL
     AND ${t.challengeGeneration} IS NOT NULL AND ${t.challengeGeneration} > 0 AND ${t.expiresAt} IS NOT NULL
     AND (${t.encryptedPayload} IS NOT NULL OR ${t.payloadPurgedAt} IS NOT NULL))
-    OR (${t.kind} != 'proof-code' AND ${t.challengeGeneration} IS NULL AND ${t.expiresAt} IS NULL AND ${t.encryptedPayload} IS NULL)`),
-  check('mail_delivery_ciphertext_ck', sql`${t.encryptedPayload} IS NULL OR octet_length(${t.encryptedPayload}) <= 256`),
+    OR (${t.kind} = 'case-reply' AND ${t.challengeGeneration} IS NULL AND ${t.expiresAt} IS NOT NULL
+      AND ${t.expiresAt} > ${t.createdAt} AND ${t.expiresAt} <= ${t.createdAt} + interval '7 days'
+      AND (${t.encryptedPayload} IS NOT NULL OR ${t.payloadPurgedAt} IS NOT NULL))
+    OR (${t.kind} NOT IN ('proof-code','case-reply') AND ${t.challengeGeneration} IS NULL AND ${t.expiresAt} IS NULL AND ${t.encryptedPayload} IS NULL)`),
+  check('mail_delivery_ciphertext_ck', sql`${t.encryptedPayload} IS NULL
+    OR (${t.kind} = 'case-reply' AND octet_length(${t.encryptedPayload}) <= 786432)
+    OR (${t.kind} != 'case-reply' AND octet_length(${t.encryptedPayload}) <= 256)`),
   check('mail_delivery_purge_ck', sql`
-    (${t.kind} != 'proof-code' AND ${t.payloadPurgedAt} IS NULL AND ${t.payloadPurgeReason} IS NULL)
-    OR (${t.kind} = 'proof-code' AND ${t.encryptedPayload} IS NOT NULL AND ${t.payloadPurgedAt} IS NULL
+    (${t.kind} NOT IN ('proof-code','case-reply') AND ${t.payloadPurgedAt} IS NULL AND ${t.payloadPurgeReason} IS NULL)
+    OR (${t.kind} IN ('proof-code','case-reply') AND ${t.encryptedPayload} IS NOT NULL AND ${t.payloadPurgedAt} IS NULL
       AND ${t.payloadPurgeReason} IS NULL AND ${t.state} NOT IN ('accepted','skipped'))
-    OR (${t.kind} = 'proof-code' AND ${t.encryptedPayload} IS NULL AND ${t.payloadPurgedAt} IS NOT NULL
+    OR (${t.kind} IN ('proof-code','case-reply') AND ${t.encryptedPayload} IS NULL AND ${t.payloadPurgedAt} IS NOT NULL
       AND ${t.payloadPurgeReason} IS NOT NULL AND (
         (${t.payloadPurgeReason} = 'accepted' AND ${t.state} = 'accepted')
         OR (${t.payloadPurgeReason} = 'skipped' AND ${t.state} = 'skipped')
         OR (${t.payloadPurgeReason} = 'expired' AND ${t.expiresAt} <= ${t.payloadPurgedAt})
-        OR ${t.payloadPurgeReason} = 'consumed'))`),
+        OR (${t.kind} = 'proof-code' AND ${t.payloadPurgeReason} = 'consumed')))`),
   check('mail_delivery_state_ck', sql`${t.state} IN ('pending','sending','accepted','skipped','failed')`),
   check('mail_delivery_attempts_ck', sql`${t.attempts} >= 0 AND ${t.revision} > 0 AND ${t.replayCount} >= 0`),
   check('mail_delivery_lease_ck', sql`(${t.state} = 'sending' AND ${t.attemptToken} IS NOT NULL AND ${t.leaseExpiresAt} IS NOT NULL)

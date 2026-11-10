@@ -48,7 +48,7 @@ const sourceNames = [
   'app/api/tax-filing-cases/inbox/route',
 ];
 
-export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
+export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotifications } = {}) {
   // Reject an application pool before constructing Auth or creating any records.
   assert.match(pool.options.host, /^\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+$/);
   assert.equal(fixtureOwnerPool.options.user, 'tax_filing_case_schema_fixture');
@@ -164,6 +164,14 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
     function load(filename) {
       if (filename === databasePath) return { getDatabase: () => database };
       if (filename === serverPath) return { getAuthentication: () => auth };
+      // Permission-only suites isolate this side effect. The composed mail
+      // suite supplies the actual caller-transaction writer and state queries.
+      if (filename === path.join(appDirectory, 'src/server/tax-filing-cases/notifications.ts')) {
+        return caseNotifications ?? {
+          enqueueCaseReplyNotification: async () => 'not-requested',
+          readCaseEmailDelivery: async () => new Map(),
+        };
+      }
       if (loaded.has(filename)) return loaded.get(filename).exports;
       assert.ok(compiled.has(filename), `Unexpected fixture source import: ${filename}`);
       const entry = { exports: {} };
