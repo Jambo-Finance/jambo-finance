@@ -93,6 +93,8 @@ try {
       export { readTaxFilingCaseConversation, replyAsClient } from './tax-filing-cases/conversations';
       export { recheckTaxFilingCaseSessionAccess } from './tax-filing-cases/session-access';
       export { recheckSessionAccess } from './authentication/session-access';
+      export { readSessionPolicyStatus } from './authentication/session-access';
+      export { sessionTiming } from './authentication/session-policy';
       export { createStaffSessionRequestHandler } from './staff-session/http-handler';
       export { assertCurrentSupportStaff } from './staff-session/support-eligibility';
     ` });

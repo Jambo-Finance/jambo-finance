@@ -17,10 +17,11 @@ pnpm --filter @jambo-finance/web test:auth onboarding
 pnpm --filter @jambo-finance/web test:auth policy
 pnpm --filter @jambo-finance/web test:auth password-reset
 pnpm --filter @jambo-finance/web test:auth email-otp
+pnpm --filter @jambo-finance/web test:auth account
 ```
 
 Selections are `verification`, `cancellation`, `challenges`, `versions`, `session`,
-`recovery-codes`, `logout`, `passkeys`, `password-reset`, `email-otp`, `onboarding`, `policy`, or default `all`.
+`recovery-codes`, `logout`, `passkeys`, `password-reset`, `email-otp`, `account`, `onboarding`, `policy`, or default `all`.
 The historical `onboarding` selection name remains a script compatibility string;
 its source now uses authentication/account-setup terminology.
 
@@ -49,6 +50,16 @@ not a certificate for later renamed/changed files.
 | SES sender | SDK doubles check From/Reply-To/feedback, tracking options, pending/confirmed submission and errors | Loads no real credential chain, contacts no AWS and proves no inbox delivery. |
 | Password reset | Native reset links/single-use/password hashing, all-session and old-challenge revocation, retained factors, stale sign-in snapshots, both lock orders and SQL rollback; offline email/UI/route/limiter checks join onboarding | Captured email is not live delivery. Browser response fixtures do not change credentials; the native PostgreSQL selection does. |
 | Signup email OTP | Native issue/hash/consume, committed wrong-attempt accounting, duplicate/signup/resend/verification contention, user-before-expired-cleanup locking, partial signup receipts and enabled database quotas under a restricted runtime login | Captured codes are not inbox delivery. Named races and separate quota cases do not establish load or physical-device/autofill acceptance. |
+| Own account and credential addition | Safe own-account projection, server-selected founder/Admin30, Staff5 or client15 idle timing, revocation/lock checks and five-minute full-sign-in requirement around native passkey enrollment | Disposable restricted runtime only; controlled current eligibility selects timing, never admission. Software credentials and in-process HTTP do not establish physical-device or final client-page acceptance. |
+
+Settings enrollment adds an exact displayed user/session assertion at native
+options and verification. `passkey-enrollment-transport.test.mjs` runs the installed
+client/plugin and SimpleWebAuthn conversion with substituted HTTP/OS boundaries,
+proving both requests carry operation-scoped headers. Native `account` cases test
+cross-account and same-user replacement-session rejection, unchanged stored state
+and no staged cookies. Existing headerless native/onboarding clients stay covered
+by the separate passkey regression selection. These checks do not prove a physical
+device ceremony or final deployed/browser acceptance.
 
 Actual lock races use independent PostgreSQL backends and observed blockers rather
 than choosing winners with a sleep. SQL-error cases verify rollback/withheld receipts;

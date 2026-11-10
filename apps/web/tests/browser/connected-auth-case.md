@@ -16,9 +16,11 @@ pnpm exec node tests/browser/connected-auth-case.mjs --disposable
 
 This is an explicit synthetic test write, not an existing-database migration. The
 factory creates a socket-only private cluster and separate migration, runtime and
-founder-operator roles. It applies the actual ordered `0000`–`0008` migration chain,
-checks current Drizzle schema/snapshot consistency and exposes the current fifteen
-application tables through an opaque in-process handle. The imported runtime
+founder-operator roles. It applies the actual registered migration chain (currently
+`0000`–`0010`), checks current Drizzle schema/snapshot consistency and exposes the
+current twenty-one public tables through an opaque in-process handle. Current
+session-policy consumers require the narrow Workspace membership SELECT right;
+that read grants no Workspace admission or membership writes. The imported runtime
 checks the actual connection identity; a caller cannot replace the handle with
 JSON, an arbitrary URL or a Neon endpoint. It uses no owner-local environment file
 or pinned `0007` receipt and does not change that existing database.
@@ -53,14 +55,14 @@ and limiter bookkeeping; the real browser cookie selects identity. Founder roles
 are provisioned only for those exact synthetic identities through the restricted
 operator after all four accounts are ready. There is no real founder promotion.
 
-The Neon-only verification form posts a one-use ten-minute actor-bound ticket in
-the body. The private relay validates exactly one captured native verification URL
-and callback, calls the original handler, and forwards its original302, validated
-Location and separate Set-Cookie headers to the browser. The browser returns to
-`/?onboarding=sign-in`; verification does not itself establish sign-in. Native JWTs
-and relay tickets never enter request URLs, logs or screenshots. The legacy
-internal verification operation is disabled in Neon mode. Branded footer URLs
-cannot replace the native action link, and ambiguous action links are rejected.
+Signup now captures the real typed code email. The private `browser-inputs.json`
+contains its current synthetic code per exact planned recipient; use that code
+in the actual verification form to test entry/paste. The fixture verification
+button can instead submit the captured code to the same native endpoint for
+setup convenience; that shortcut does not test the code input itself. Verification
+must acknowledge `status:true` and `token:null`, then normal sign-in follows.
+Codes stay out of URLs, props and logs. The older signed-link relay and its tests
+remain only for retained-link compatibility; new signup uses no relay ticket.
 
 All mail is captured in this child process; this is not mailbox/SES/Lark delivery
 acceptance. The normal app's configured sender remains separately gated by current
@@ -106,9 +108,10 @@ explicit Neon mode above uses the existing reviewed development project.
 1. Select each planned account: first founder, second founder, client and staff.
    Their unique addresses end in `@example.invalid`. Use the displayed name/email
    and private test password in the actual signup form.
-2. Use the fixture verification button, then explicitly sign in. The native email
-   callback is captured in memory. The host validates and consumes its signed
-   verification link internally; the JWT never enters browser props, URLs or logs.
+2. Enter the captured code from the private test-input file into the real form,
+   then explicitly sign in. The optional fixture verification button submits the
+   same native code without testing input interaction. Mail remains in memory;
+   no real recipient or provider is contacted.
 3. Complete native TOTP enrollment, verify a current code, display recovery codes
    and explicitly acknowledge that exact batch. Skip optional passkey enrollment
    for this bounded browser run. Completion adopts the real verified session.
@@ -141,11 +144,15 @@ current recovery batch are also required. Password-only, stale-factor and
 recovery-code sessions do not enter protected case work. Active-authenticator
 recovery/replacement is not implemented by these controls.
 
-The server chooses staff versus client timing from the current application
-profile, independently of case authority. Staff idle is five minutes, client idle
-is fifteen minutes, each warns in the final minute, and the absolute lifetime is
-eight hours. Read-only status, polling and autosave do not renew activity. The
-staff browser panel admits only staff policy; it does not implement client screens.
+The server chooses current founder/Admin, ordinary Staff or client timing from
+controlled application eligibility and provenance, independently of case authority.
+Founder/Admin idle is thirty minutes; ordinary Staff is five and clients fifteen.
+Each warns in the final minute; absolute lifetime is eight hours. Read-only status,
+polling and autosave do not renew activity. The shared Staff panel accepts the
+server-selected `admin` and `staff` timing profiles; own-account consumers also
+accept `client`. A timing profile never grants resource access. The separate
+`auth-session-browser.mjs` synthetic HTTP composition checks the new concealed
+Admin modal and ordinary timeout redirects; it is not a native Auth/DB ceremony.
 Full maintained sign-in is the unlock path. Founder-original-export freshness is
 a separate Auth action requiring verification within five minutes, alongside the
 still-independent export/custody/version/permission consumer.

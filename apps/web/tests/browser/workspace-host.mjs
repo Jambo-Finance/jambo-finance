@@ -29,7 +29,7 @@ async function availablePort() {
 }
 
 export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, port: chosenPort = 0,
-  hostname = '127.0.0.1', nativeAuth = false }) {
+  hostname = '127.0.0.1', nativeAuth = false, prepare, onReady }) {
   const port = chosenPort || await availablePort();
   assert.ok(['127.0.0.1', 'localhost'].includes(hostname), 'Only literal loopback review names are allowed.');
   assert.ok(!nativeAuth || bridge, 'Native browser Auth requires the private local bridge.');
@@ -198,6 +198,10 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
   `);
     }
 
+    // Optional fixture-owned routes/layouts are prepared inside this disposable
+    // app. Existing launchers retain their original page and bridge behavior.
+    await prepare?.({ temporaryDirectory, appDirectory: app, publicOrigin });
+
     // The temporary app has no production API/Auth/Server Action, credentials, database URL
     // or repository .env file. Only installed packages and synthetic UI are used.
     const environment = Object.fromEntries(['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM']
@@ -222,6 +226,7 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     console.log(`Repository: ${repositoryDirectory} (no product route or configuration changed)`);
     console.log('Press Ctrl-C to stop the loopback server and remove this temporary app.');
     await bridge?.onReady?.({ port, child, temporaryDirectory });
+    await onReady?.({ port, child, temporaryDirectory, publicOrigin });
     const exitCode = await exitPromise;
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);

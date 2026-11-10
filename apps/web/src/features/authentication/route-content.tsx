@@ -1,6 +1,7 @@
 'use client';
 
 import { NextIntlClientProvider, useTranslations } from 'next-intl';
+import { useSearchParams } from 'next/navigation';
 import { useEffect, type ReactNode } from 'react';
 import { usePathname, useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
@@ -10,15 +11,32 @@ import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { authenticationRoutes, authenticationScreenForPathname } from './routes';
 import { isPasswordResetPathname } from './password-reset-state';
+import { readAuthenticationContinuation, withAuthenticationContinuation } from './continuation';
+import { notifySessionChange } from './session-change';
+import { useToast } from '@/components/feedback/toast';
+import { hasSessionEndNotice } from './continuation';
 
 /** The route layout owns this provider so page transitions retain current codes. */
-export function AuthenticationRouteProvider({ origin, locale, children }: {
+export function AuthenticationRouteProvider({ origin, locale, children, sessionEndedNotice }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
+  sessionEndedNotice: { title: string; body: string };
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const { toast } = useToast();
+  const continuation = readAuthenticationContinuation(searchParams);
+  const sessionEnded = pathname === '/sign-in' && hasSessionEndNotice(searchParams);
+
+  useEffect(() => {
+    if (!sessionEnded) return;
+    toast({ id: 'session-ended', title: sessionEndedNotice.title, description: sessionEndedNotice.body });
+    // Consume the notice once; keep only a validated destination, never tokens
+    // or arbitrary query values from an earlier page.
+    router.replace(withAuthenticationContinuation('/sign-in', continuation), { scroll: false });
+  }, [sessionEnded, sessionEndedNotice.title, sessionEndedNotice.body, toast, router, continuation]);
   // Reset pages use their own form state. Account-setup refresh/navigation must
   // not replace an external reset-link return or retain its transient inputs.
   if (isPasswordResetPathname(pathname)) return children;
@@ -27,8 +45,13 @@ export function AuthenticationRouteProvider({ origin, locale, children }: {
     || requestedScreen === 'challenge' ? requestedScreen : 'sign-in';
 
   return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen={initialScreen}
-    verificationReturnPath={`/${locale}/verify-email?onboarding=sign-in`}
-    onComplete={() => router.push('/')}>
+    completeExistingSession
+    reauthenticationKey={sessionEnded ? 'session-ended' : undefined}
+    verificationReturnPath={withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation)}
+    onComplete={() => {
+      notifySessionChange();
+      router.push(continuation ?? '/account');
+    }}>
     {children}
   </AuthenticationFlowProvider>;
 }
@@ -36,6 +59,8 @@ export function AuthenticationRouteProvider({ origin, locale, children }: {
 function AuthenticationRouteNavigation() {
   const pathname = usePathname();
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const continuation = readAuthenticationContinuation(searchParams);
   const native = useAuthenticationFlow().native;
   const screen = native?.screen;
   const waiting = !native || native.loading || native.busy || native.unavailable || native.logoutUnconfirmed;
@@ -43,8 +68,10 @@ function AuthenticationRouteNavigation() {
   useEffect(() => {
     if (waiting || !screen) return;
     const destination = authenticationRoutes[screen];
-    if (pathname !== destination) router.replace(destination, { scroll: false });
-  }, [pathname, router, screen, waiting]);
+    if (pathname !== destination) {
+      router.replace(withAuthenticationContinuation(destination, continuation), { scroll: false });
+    }
+  }, [pathname, router, screen, waiting, continuation]);
   return null;
 }
 

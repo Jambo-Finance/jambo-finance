@@ -67,7 +67,7 @@ export async function createDisposableBrowserFlow(handle, { origin, onProgress }
         await transaction.execute(sql`SELECT id FROM public."user" WHERE id=${id} FOR NO KEY UPDATE`);
       }
       await runtime.recheckCurrentSession(transaction, binding);
-      await runtime.recheckSessionAccess(transaction, binding, { policy: 'staff', action: 'resource' });
+      await runtime.recheckTaxFilingCaseSessionAccess(transaction, binding);
       const manager = await transaction.execute(sql`SELECT status,can_handle_support,can_manage_support
         FROM public.staff_access WHERE user_id=${actor.userId} FOR UPDATE`);
       assert.ok(manager.rows[0]?.status === 'active' && manager.rows[0].can_handle_support && manager.rows[0].can_manage_support);
@@ -79,18 +79,20 @@ export async function createDisposableBrowserFlow(handle, { origin, onProgress }
           action,request_id,revision,staff_status,can_handle_support,can_manage_support)
           VALUES('user',${actor.userId},${binding.sessionId},${staffId},'staff.approved',${approvalRequestId},1,'active',true,false)`);
       }
-      await runtime.recheckSessionAccess(transaction, binding, { policy: 'staff', action: 'resource' });
+      await runtime.recheckTaxFilingCaseSessionAccess(transaction, binding);
     });
   }
   async function agePolicy(runtime, headers, operation) {
     assert.ok(['warnSession', 'expireSession', 'expireAbsolute'].includes(operation));
     const binding = await runtime.resolveCurrentSession(new Headers(headers));
     assert.ok([...registered.values()].some(value => value.userId === binding.userId));
-    const offset = operation === 'warnSession' ? '4 minutes 5 seconds' : '5 minutes 1 second';
+    const status = await runtime.readSessionPolicyStatus(new Headers(headers));
+    const timing = runtime.sessionTiming(status.policy);
+    const offset = `${operation === 'warnSession' ? timing.idleSeconds - timing.warningSeconds + 5 : timing.idleSeconds + 1} seconds`;
     // Fixed test transitions only. Neither timestamps nor arbitrary IDs are
     // accepted from a browser. Current native identity selects its own group.
     const result = await database.ownerPool.query(`WITH current_clock AS (SELECT clock_timestamp() AS at)
-      UPDATE public.sign_in_policy p SET signed_in_at=LEAST(p.signed_in_at,c.at-interval '20 minutes'),
+      UPDATE public.sign_in_policy p SET signed_in_at=LEAST(p.signed_in_at,c.at-interval '1 hour'),
       absolute_expires_at=LEAST(p.absolute_expires_at,c.at+interval '7 hours'),
       last_activity_at=LEAST(p.last_activity_at,c.at-$2::interval),revision=$3
       FROM public.session_reference r,current_clock c WHERE r.native_session_id=$1

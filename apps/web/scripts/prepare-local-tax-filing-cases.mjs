@@ -45,6 +45,7 @@ function requireThat(value, code) { if (!value) throw new LocalCasePreparationEr
 
 const browserRoles = ['founder-1', 'founder-2', 'client', 'staff'];
 const browserNativePaths = new Set(['/sign-up/email', '/sign-in/email', '/send-verification-email',
+  '/email-otp/send-verification-otp', '/email-otp/verify-email',
   '/verify-email', '/sign-out', '/get-session', '/two-factor/enable', '/two-factor/get-totp-uri',
   '/two-factor/verify-totp', '/two-factor/generate-backup-codes', '/two-factor/verify-backup-code',
   '/passkey/generate-register-options', '/passkey/verify-registration',
@@ -153,6 +154,7 @@ export async function observeSyntheticBrowserVerification({ run } = {}) {
   try {
     await inspect(inspector);
     const users = await discoverBrowserUsers(inspector, state);
+    for (const person of users) state.identifiers.add(`email-verification-otp-${person.email}`);
     const ids = users.map((person) => person.id);
     const challenges = (await inspector.query(`SELECT identifier FROM public.verification
       WHERE value=ANY($1::text[]) AND starts_with(identifier,'2fa-')`, [ids])).rows;

@@ -114,7 +114,7 @@ for (const [name, mode] of selected) {
 
 if (selection === 'all' || selection === 'onboarding') {
   console.log('Checking Auth: onboarding');
-  const result = spawnSync(process.execPath, ['--test',
+  const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1',
     'tests/authentication/account-setup-state.test.mjs',
     'tests/authentication/authentication-client.test.mjs',
     'tests/authentication/authentication-flow-store.test.mjs',
@@ -136,9 +136,23 @@ if (selection === 'all' || selection === 'onboarding') {
     'tests/authentication/password-reset-ui.test.mjs',
     'tests/authentication/password-reset-rate-limit.test.mjs',
     'tests/authentication/passkey-capability.test.mjs',
-    'tests/authentication/email-verification-code.test.mjs',
+    'tests/authentication/passkey-enrollment.test.mjs',
+    'tests/authentication/passkey-enrollment-transport.test.mjs',
+    'tests/authentication/account-profile.test.mjs',
+    'tests/authentication/account-policy-selection.test.mjs',
+    'tests/authentication/account-routes.test.mjs',
+    'tests/authentication/authentication-continuation.test.mjs',
+    'tests/authentication/authentication-route-provider.test.mjs',
+    'tests/authentication/authentication-sign-in-completion.test.mjs',
     'tests/authentication/email-verification-transport.test.mjs',
+    'tests/authentication/email-verification-code.test.mjs',
     'tests/authentication/captured-verification.test.mjs',
+    'tests/browser/session-redirect.test.mjs',
+    'tests/browser/reauthentication-dialog.test.mjs',
+    'tests/browser/client-account-controller.test.mjs',
+    'tests/browser/staff-workspace-controller.test.mjs',
+    'tests/browser/staff-workspace-logout.test.mjs',
+    'tests/browser/toast.test.mjs',
   ], {
     cwd: app, stdio: 'inherit', timeout: 120_000,
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
