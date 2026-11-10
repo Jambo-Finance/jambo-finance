@@ -86,6 +86,12 @@ jobs:
           TLS_GID: '65534'
         run: |
           # Structural validation must not require or render private host settings.
+          # Some Compose versions still check env-file existence before resolution.
+          docker compose version
+          test ! -e infrastructure/web.env
+          test ! -L infrastructure/web.env
+          (umask 077; set -C; : > infrastructure/web.env)
+          trap 'rm -f -- infrastructure/web.env' EXIT
           docker compose --file infrastructure/compose.web.yaml config --quiet --no-env-resolution
           docker compose --file infrastructure/compose.nginx.yaml config --quiet
 
