@@ -1,0 +1,89 @@
+{
+  "Metadata": {
+    "title": "Kuhusu sisi | Jambo Finance",
+    "description": "Wafahamu waanzilishi wa Jambo Finance na huduma zetu za maandalizi ya ritani binafsi, mchakato wa mtandaoni na mahali pa mikutano huko West Covina."
+  },
+  "Hero": {
+    "headline": "Msaada wa Tax unaoeleweka",
+    "supporting": "Waandaaji wawili wa ritani walianzisha Jambo Finance ili kufanya mchakato ueleweke zaidi, huku maswali yako yakipata nafasi."
+  },
+  "HeroImageAlt": "Watu wawili wamekaa pamoja wakiwa na kompyuta mpakato na daftari.",
+  "Actions": {
+    "howItWorks": "Jinsi inavyofanya kazi",
+    "ourStory": "Historia yetu"
+  },
+  "Story": {
+    "heading": "Historia yetu",
+    "paragraphs": [
+      "Tulianzisha Jambo Finance baada ya kuona jinsi maandalizi ya Tax yalivyoweza kutawanyika kwenye ujumbe wa WhatsApp na kuhitaji ziara za mara kwa mara. Wakati mwingine, haikuwa rahisi kufahamu taarifa zilizohitajika au hatua iliyofikiwa katika maandalizi ya ritani.",
+      "Tulitaka huduma ya mtandaoni inayoeleweka, yenye nafasi ya kuuliza maswali na kujua hatua inayofuata. Lengo hilo ndilo linaloongoza mawasiliano na msaada binafsi tunaotoa."
+    ]
+  },
+  "Founders": {
+    "heading": "Waanzilishi wa Jambo Finance",
+    "experience": "Kila mwanzilishi ana uzoefu wa miaka mitatu au zaidi wa kuandaa ritani za Tax.",
+    "people": [
+      {
+        "name": "Saint Tarila Brisbe",
+        "role": "Mwanzilishi mwenza"
+      },
+      {
+        "name": "Selestine Sadiki Tarila Brisbe",
+        "role": "Mwanzilishi mwenza"
+      }
+    ]
+  },
+  "Services": {
+    "heading": "Ritani tunazoandaa",
+    "intro": "Tunaandaa ritani binafsi za Tax za Marekani, tukipitia hali yako ili kubaini kazi inayohitajika.",
+    "items": [
+      {
+        "id": "personal",
+        "heading": "Ritani binafsi za shirikisho na majimbo",
+        "copy": "Ritani binafsi za serikali ya shirikisho na ritani za majimbo zinazohusu hali yako."
+      },
+      {
+        "id": "self-employment",
+        "heading": "Ritani za wanaojiajiri",
+        "copy": "Mapato kutokana na kujiajiri, kazi za kujitegemea au za mikataba, pamoja na gharama zinazohusika kwenye Schedule C."
+      },
+      {
+        "id": "rental-investment",
+        "heading": "Mapato ya upangishaji na uwekezaji",
+        "copy": "Mapato ya upangishaji na uwekezaji yanayojumuishwa kwenye ritani yako binafsi, kwa kutumia fomu zinazohusika."
+      },
+      {
+        "id": "amended-prior",
+        "heading": "Marekebisho na ritani za miaka iliyopita",
+        "copy": "Marekebisho ya ritani binafsi na ritani za miaka iliyopita. Uwasilishaji wa kielektroniki hutegemea mwaka na aina ya fomu; baadhi ya ritani hutumwa kwa posta."
+      }
+    ],
+    "scopeNote": "Huduma hii inalenga ritani binafsi. Ritani tofauti za kampuni au ubia hazijajumuishwa.",
+    "formContext": {
+      "label": "Fomu zinazoweza kuhusika",
+      "forms": [
+        "Form 1040",
+        "Form 1040-X",
+        "Schedule C",
+        "Schedule D",
+        "Schedule E"
+      ]
+    }
+  },
+  "Location": {
+    "heading": "Mtandaoni na kwa miadi",
+    "copy": "Maandalizi ya kawaida ya ritani na mawasiliano hufanyika mtandaoni.",
+    "appointmentNote": "Kwa jambo lisiloweza kutatuliwa mtandaoni, mkutano wa ana kwa ana unaweza kupangwa kwa miadi iliyothibitishwa.",
+    "addressLabel": "Mahali pa mikutano",
+    "addressLines": [
+      "1730 W Cameron Avenue, Suite 200",
+      "West Covina, CA 91790"
+    ],
+    "mapApproximateLabel": "Eneo kwa makadirio",
+    "mapArea": "West Covina, California"
+  },
+  "Closing": {
+    "heading": "Fahamu hatua inayofuata",
+    "copy": "Ukurasa wa mwanzo unaeleza hatua za kufungua akaunti na kushughulikia nyaraka."
+  }
+}

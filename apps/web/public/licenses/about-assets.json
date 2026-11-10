@@ -1,0 +1,84 @@
+{
+  "title": "Jambo Finance About page assets",
+  "recordedOn": "2026-11-10",
+  "photograph": {
+    "title": "Women having a Meeting",
+    "creator": "RDNE Stock project",
+    "provider": "Pexels",
+    "photoId": "7490839",
+    "sourcePage": "https://www.pexels.com/photo/women-having-a-meeting-7490839/",
+    "sourceDownload": "https://images.pexels.com/photos/7490839/pexels-photo-7490839.jpeg?auto=compress&cs=tinysrgb&w=960",
+    "license": "Pexels License",
+    "licenseUrl": "https://www.pexels.com/license/",
+    "termsUrl": "https://www.pexels.com/terms-of-service/",
+    "termsLastUpdated": "2026-10-20",
+    "attributionRequired": false,
+    "conditions": "Commercial use and modification are permitted subject to the Pexels terms and applicable third-party rights. Do not imply endorsement or affiliation by the people or brands depicted. The photograph is contextual imagery, not a portrait of Jambo Finance founders, staff or identified clients.",
+    "source": {
+      "width": 960,
+      "height": 1440,
+      "format": "JPEG",
+      "sha256": "eeceef36ce8b3bc03dd28eb66f72fc077ccf35e4469dbd9032a36cafa742a828",
+      "description": "Provider-resized, lossy JPEG used for the selected composition; not the original camera master."
+    },
+    "preparation": {
+      "method": "Deterministic macOS sips-316 crop to PNG without resizing or retouching.",
+      "coordinateConvention": "Crop boxes are [left, top, right, bottom] in source pixels; right and bottom are exclusive.",
+      "decodedBaselineRgbSha256": "b39570fce15d5c10cd8015620ba6064cea9abee01bcb1eb36591d90ead2c0db6",
+      "qualification": "The PNGs preserve the exact RGB crop of the declared macOS-decoded baseline. JPEG decoders can differ. This does not restore the source JPEG's prior loss or establish original-master quality."
+    },
+    "files": [
+      {
+        "path": "/images/about/conversation-wide.png",
+        "width": 960,
+        "height": 576,
+        "format": "PNG",
+        "cropBox": [0, 363, 960, 939],
+        "sha256": "dc7772c8d85660d6e66e3b7c6d0499a8d5569c3ba6aabf940587c0d54fbfa954",
+        "decodedRgbSha256": "07c6eef6ec48807214a530790d8a6686449e1451e0ee6936d183a11f45777856"
+      },
+      {
+        "path": "/images/about/conversation-phone.png",
+        "width": 960,
+        "height": 540,
+        "format": "PNG",
+        "cropBox": [0, 378, 960, 918],
+        "sha256": "8a92908324097c5823cbc20fbe26f0863698d6899513af04727962875784b735",
+        "decodedRgbSha256": "7014f961daff21fde87ad234f9a4cd9d99e4b4020441274edfd6994c62708225"
+      }
+    ]
+  },
+  "map": {
+    "path": "/images/about/west-covina-vicinity.svg",
+    "width": 640,
+    "height": 360,
+    "sha256": "0b58c3cb2ab179bd0f84f888e7135a31cfa56612709b371bacec4eaeb04d3806",
+    "dataCreator": "U.S. Census Bureau",
+    "roadData": {
+      "service": "Census Current (2026) Physical Features Web Map Service",
+      "vintage": "2026-01-01",
+      "sourceUrl": "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_PhysicalFeatures/MapServer",
+      "layers": [1, 5],
+      "coordinateSystem": "EPSG:4326 source geometry, projected with Web Mercator",
+      "projectionTool": "d3-geo in D3 7.9.0",
+      "projectionToolLicense": "https://cdn.jsdelivr.net/npm/d3@7.9.0/LICENSE"
+    },
+    "dataRights": {
+      "description": "U.S. Government Census material is not subject to U.S. copyright protection under 17 U.S.C. 105. The Census documentation permits reproduction and requests source citation; public attribution is not stated as a condition.",
+      "sourceUrl": "https://www2.census.gov/geo/pdfs/maps-data/data/tiger/tgrshp2026/TGRSHP2026_TechDoc_Ch1.pdf",
+      "mandatoryPublicAttribution": false
+    },
+    "location": {
+      "matchedAddress": "1730 W CAMERON AVE, WEST COVINA, CA, 91790",
+      "longitude": -117.944027115128,
+      "latitude": 34.069882042547,
+      "method": "Census address-range interpolation",
+      "benchmark": "Public_AR_Current",
+      "tigerLineId": "241245486",
+      "addressRange": [1600, 1798],
+      "sourceUrl": "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?address=1730+W+Cameron+Avenue%2C+West+Covina%2C+CA+91790&benchmark=Public_AR_Current&format=json",
+      "methodReference": "https://www2.census.gov/geo/pdfs/maps-data/data/Census_Geocoder_User_Guide.pdf",
+      "qualification": "General vicinity only. The point does not verify a building, entrance, Suite 200, parking or route. The circle is illustrative, not an accuracy or confidence radius."
+    }
+  }
+}

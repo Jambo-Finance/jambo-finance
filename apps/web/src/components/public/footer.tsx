@@ -21,7 +21,7 @@ export function PublicFooter({
   homeLabel: string;
   navigation: { home: string; contact: string; blog: string };
   homeHref?: string;
-  currentPage?: "blog";
+  currentPage?: "about" | "blog";
   className?: string;
 }) {
   return (
@@ -33,16 +33,14 @@ export function PublicFooter({
         </div>
         <nav aria-label={labels.Accessibility.footerNavigation}>
           <a href={homeHref}>{navigation.home}</a>
-          {(["about", "contact"] as const).map((destination) => (
-            <button
-              key={destination}
+          <Link href="/about" locale={currentLocale} prefetch={false} aria-current={currentPage === "about" ? "page" : undefined}>{labels.Footer.about}</Link>
+          <button
               type="button"
               aria-disabled="true"
-              data-jambo-finance-pending-destination={destination}
+              data-jambo-finance-pending-destination="contact"
             >
-              {destination === "contact" ? navigation.contact : labels.Footer.about}
-            </button>
-          ))}
+              {navigation.contact}
+          </button>
           <Link href="/blog" locale={currentLocale} prefetch={false} aria-current={currentPage === "blog" ? "page" : undefined}>{navigation.blog}</Link>
           <span className="public-footer-legal">
             {(["privacy", "terms"] as const).map((destination) => (

@@ -25,7 +25,7 @@ export function PublicNavigationLinks({
 }: {
   labels: PublicLinkLabels;
   currentLocale: Locale;
-  currentPage?: "blog";
+  currentPage?: "about" | "blog";
   icons?: boolean;
   howItWorksHref?: string;
 }) {
@@ -42,17 +42,17 @@ export function PublicNavigationLinks({
   return (
     <>
       <a href={howItWorksHref}>{content("howItWorks")}</a>
-      {(["about", "contact"] as const).map(destination => (
-        <button
-          key={destination}
+      <Link href="/about" locale={currentLocale} prefetch={false} aria-current={currentPage === "about" ? "page" : undefined}>
+        {content("about")}
+      </Link>
+      <button
           type="button"
           disabled
           aria-disabled="true"
-          data-jambo-finance-pending-destination={destination}
+          data-jambo-finance-pending-destination="contact"
         >
-          {content(destination)}
-        </button>
-      ))}
+          {content("contact")}
+      </button>
       <Link href="/blog" locale={currentLocale} prefetch={false} aria-current={currentPage === "blog" ? "page" : undefined}>
         {content("blog")}
       </Link>

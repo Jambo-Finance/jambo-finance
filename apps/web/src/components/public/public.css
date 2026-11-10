@@ -2,11 +2,11 @@
 .public-header { position: relative; z-index: 3; display: flex; align-items: center; gap: 1.5rem; min-height: 6rem; padding-block: 1.125rem; }
 .public-header .brand { flex-shrink: 0; gap: .875rem; min-height: 44px; }
 .public-header .brand img { width: 2.75rem; height: 2.75rem; color-scheme: dark; }
-.public-header .brand span { font-size: 1.4375rem; font-weight: 700; letter-spacing: -.02em; max-width: none; }
+.public-header .brand span { font-size: 1.4375rem; font-weight: 700; letter-spacing: -.02em; max-width: none; min-width: min-content; overflow-wrap: normal; }
 .public-header :focus-visible { outline: 2px solid #fff8eb; outline-offset: 5px; }
 .public-menu { display: none; }
 .public-page-links { display: flex; align-items: center; gap: 1.4375rem; margin-left: auto; font-size: .9375rem; font-weight: 500; }
-.public-page-links > :is(a, button) { display: inline-flex; align-items: center; min-height: 44px; text-shadow: 0 1px 2px #160d21, 0 0 1px #160d21; }
+.public-page-links > :is(a, button) { display: inline-flex; align-items: center; min-height: 44px; white-space: nowrap; text-shadow: 0 1px 2px #160d21, 0 0 1px #160d21; }
 .public-page-links a { color: inherit; text-decoration: none; }
 .public-page-links a:hover { text-decoration: underline; text-underline-offset: .375rem; }
 .public-page-links button { padding: 0; border: 0; background: transparent; color: inherit; font: inherit; }
@@ -54,12 +54,14 @@
 @keyframes public-menu-exit { to { opacity: 0; transform: translateY(-4px); } }
 @media (prefers-reduced-motion: reduce) { .public-menu-panel { animation: none !important; } }
 
-@media (max-width: 1000px) {
-  .public-header { gap: 1.125rem; }
-  .public-header .brand { gap: .6875rem; }
-  .public-header .brand img { width: 2.4375rem; height: 2.4375rem; }
-  .public-header .brand span { font-size: 1.3125rem; }
-  .public-page-links { gap: 1rem; }
+/* Give longer translated links room before the existing menu breakpoint.
+   Keep navigation type and touch targets intact; compact only the brand/gaps. */
+@media (max-width: 1100px) {
+  .public-header { gap: .75rem; }
+  .public-header .brand { gap: .5rem; }
+  .public-header .brand img { width: 2.25rem; height: 2.25rem; }
+  .public-header .brand span { font-size: 1.1875rem; }
+  .public-page-links { gap: .75rem; }
 }
 @media (max-width: 850px) {
   .public-menu { display: block; flex-shrink: 0; }

@@ -1,0 +1,89 @@
+{
+  "Metadata": {
+    "title": "About | Jambo Finance",
+    "description": "Meet the founders of Jambo Finance and learn about our individual tax preparation services, online process and West Covina meeting location."
+  },
+  "Hero": {
+    "headline": "Tax help you can follow",
+    "supporting": "Two tax preparers started Jambo Finance to make the work easier to follow, with room for your questions along the way."
+  },
+  "HeroImageAlt": "Two people sit together with a laptop and a notebook.",
+  "Actions": {
+    "howItWorks": "How it works",
+    "ourStory": "Our story"
+  },
+  "Story": {
+    "heading": "Our story",
+    "paragraphs": [
+      "We started Jambo Finance after seeing tax preparation spread across WhatsApp messages and repeated physical visits. People could be left unsure about what information was needed or how their return was progressing.",
+      "We wanted a clearer online process where people could ask questions and understand the next step. That aim still guides how we communicate and offer personal support."
+    ]
+  },
+  "Founders": {
+    "heading": "The people behind Jambo Finance",
+    "experience": "Each founder has at least three years of experience preparing tax returns.",
+    "people": [
+      {
+        "name": "Saint Tarila Brisbe",
+        "role": "Co-founder"
+      },
+      {
+        "name": "Selestine Sadiki Tarila Brisbe",
+        "role": "Co-founder"
+      }
+    ]
+  },
+  "Services": {
+    "heading": "Tax returns we prepare",
+    "intro": "We prepare individual U.S. tax returns and review the work needed for your situation.",
+    "items": [
+      {
+        "id": "personal",
+        "heading": "Personal federal and state returns",
+        "copy": "Individual federal income tax returns and the state returns that apply to your situation."
+      },
+      {
+        "id": "self-employment",
+        "heading": "Self-employed tax returns",
+        "copy": "Income from freelance, contract or other self-employed work, including the income and expenses reported on Schedule C."
+      },
+      {
+        "id": "rental-investment",
+        "heading": "Rental and investment income",
+        "copy": "Rental and investment income reported within your individual return, using the forms and schedules that apply."
+      },
+      {
+        "id": "amended-prior",
+        "heading": "Amended and prior-year returns",
+        "copy": "Corrections to individual returns and returns for earlier tax years. Electronic filing depends on the year and form; some returns need to be mailed."
+      }
+    ],
+    "scopeNote": "Corporation and partnership returns are outside this individual-return service.",
+    "formContext": {
+      "label": "Forms that may apply",
+      "forms": [
+        "Form 1040",
+        "Form 1040-X",
+        "Schedule C",
+        "Schedule D",
+        "Schedule E"
+      ]
+    }
+  },
+  "Location": {
+    "heading": "Online and by appointment",
+    "copy": "Routine preparation and communication happen online.",
+    "appointmentNote": "For something we cannot resolve online, an in-person meeting can be arranged by confirmed appointment.",
+    "addressLabel": "Meeting location",
+    "addressLines": [
+      "1730 W Cameron Avenue, Suite 200",
+      "West Covina, CA 91790"
+    ],
+    "mapApproximateLabel": "Approximate location",
+    "mapArea": "West Covina, California"
+  },
+  "Closing": {
+    "heading": "Know what comes next",
+    "copy": "The homepage explains the account and document steps."
+  }
+}

@@ -1,0 +1,112 @@
+.page {
+  --landing-gutter: 2.5rem;
+  --landing-content-max: 68.75rem;
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 1.125rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.main :is(section, div, figure, h1, h2, h3, p, article, address) { min-width: 0; }
+.main :is(h1, h2, h3, p, figure, ul) { margin: 0; }
+.main :is(a, button, h1):focus-visible { outline: 3px solid var(--ring); outline-offset: 5px; }
+.main p { max-width: 64ch; text-wrap: pretty; }
+.main h1 { font-size: clamp(2.75rem, 7.4vw, 5.5rem); font-weight: 550; line-height: 1.02; letter-spacing: -.045em; text-wrap: balance; }
+.main h2 { font-size: clamp(1.875rem, 3.5vw, 2.75rem); font-weight: 550; line-height: 1.12; letter-spacing: -.035em; text-wrap: balance; }
+.main h3 { font-size: clamp(1.375rem, 2.4vw, 1.875rem); font-weight: 500; line-height: 1.18; letter-spacing: -.02em; text-wrap: pretty; }
+
+.main { min-width: 0; flex: 1; }
+.wrap { width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max)); margin-inline: auto; }
+.section { padding-block: 5.25rem; }
+.sectionTitle { margin-bottom: 2rem !important; max-width: 22ch; }
+.copyStack { display: grid; gap: 1.375rem; }
+
+.hero { padding-block: 3.875rem 5rem; }
+.heroTitle { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 2.1875rem; align-items: center; }
+.heroTitle h1 { max-width: 15ch; }
+.heroImage { display: block; min-width: 0; width: 100%; aspect-ratio: 5 / 3; overflow: hidden; border-radius: 50% 0 50% 0; background: var(--landing-field); }
+.heroImage img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 42%; }
+.heroIntro { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .8fr); gap: 2.1875rem; align-items: start; margin-top: 2rem; }
+.heroIntro > p { max-width: 44ch; font-size: 1.25rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 1.5rem; }
+.primaryAction { min-height: 3.125rem; gap: .875rem; padding: .75rem 1.4375rem; border-radius: .625rem; font-size: 1.0625rem; font-weight: 550; line-height: 1.35; letter-spacing: 0; text-align: center; text-decoration: none; }
+.primaryAction .actionIcon { width: 1.125rem; height: 1.125rem; flex-shrink: 0; }
+.storyLink { display: inline-flex; align-items: center; min-height: 2.75rem; color: inherit; font-weight: 500; text-decoration: underline; text-underline-offset: .3125rem; }
+
+.story { display: grid; grid-template-columns: minmax(0, .7fr) minmax(0, 1.3fr); gap: 4.375rem; }
+.story h2 { max-width: 8ch; }
+.founderSection, .locationSection, .footer { background: var(--landing-field); }
+.founders { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.5rem; margin-top: 2.125rem !important; padding: 0; list-style: none; }
+.founders li { padding-block: 1.5rem; }
+.founders h3 { max-width: 22ch; font-size: 1.75rem; }
+.founders p { margin-top: .5rem; color: var(--muted-foreground); font-size: 1.0625rem; }
+
+.services { max-width: 61.25rem; }
+.servicesIntro { max-width: 54ch !important; margin-top: 1.25rem !important; }
+.serviceList { display: grid; gap: 2.125rem; margin-top: 2.375rem; }
+.service { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: first baseline; gap: 2.75rem; }
+.service p { color: var(--muted-foreground); }
+.forms { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1.375rem; margin-top: 2.5rem; }
+.forms h3 { font-size: 1.125rem; letter-spacing: 0; }
+.forms ul { display: flex; flex-wrap: wrap; gap: .375rem 1.25rem; padding: 0; list-style: none; font-size: 1.0625rem; }
+.scopeNote { margin-top: 1.125rem !important; color: var(--muted-foreground); font-size: 1rem; }
+
+.location { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); align-items: center; gap: 3.4375rem; }
+.location h2 { max-width: 20ch; margin-bottom: 1.375rem; }
+.locationCopy { display: grid; gap: 1rem; }
+.address { margin-top: 1.625rem; font: inherit; }
+.address strong { display: block; margin-bottom: .5rem; font-size: 1rem; font-weight: 550; }
+.address span { display: block; }
+.map { display: block; width: 100%; height: auto; background: var(--landing-field); }
+.mapCaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .75rem; margin-top: .875rem; color: var(--muted-foreground); font-size: .875rem; line-height: 1.5; }
+
+.closing { display: flex; align-items: center; justify-content: space-between; gap: 2.5rem; }
+.closing p { max-width: 53ch; margin-top: 1.125rem; }
+
+@media (max-width: 900px) {
+  .page { --landing-gutter: 1.75rem; }
+  .section { padding-block: 3.875rem; }
+  .heroTitle, .heroIntro { grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); gap: 1.5rem; }
+  .story { gap: 2.5rem; }
+  .founders h3 { font-size: 1.5625rem; }
+  .location { gap: 1.875rem; }
+}
+
+@media (max-width: 600px) {
+  .page { --landing-gutter: 1.25rem; font-size: 1.0625rem; }
+  .main h1 { font-size: clamp(2.0625rem, 8.9vw, 3rem); line-height: 1.06; letter-spacing: -.04em; }
+  .main h2 { font-size: 1.875rem; line-height: 1.15; }
+  .main h3 { font-size: 1.4375rem; }
+  .section { padding-block: 3rem; }
+  .sectionTitle { margin-bottom: 1.5rem !important; }
+  .copyStack { gap: 1.125rem; }
+  .hero { padding-block: 2.25rem 3rem; }
+  .heroTitle, .heroIntro { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .heroTitle h1 { max-width: 18ch; }
+  .heroImage { aspect-ratio: 16 / 9; max-height: 15rem; border-radius: 0 50% 0 0; }
+  .heroIntro { margin-top: 1.5rem; }
+  .heroIntro > p { font-size: 1.125rem; }
+  .actions { justify-content: start; gap: 1.25rem; }
+  .story { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .story h2 { max-width: none; }
+  .founders { grid-template-columns: minmax(0, 1fr); gap: 1.75rem; margin-top: 1.75rem !important; }
+  .founders li { padding: 0; }
+  .founders h3 { max-width: none; font-size: 1.5625rem; }
+  .founders p { font-size: 1rem; }
+  .serviceList { gap: 1.875rem; margin-top: 1.75rem; }
+  .service { grid-template-columns: minmax(0, 1fr); gap: .625rem; }
+  .forms { gap: .75rem; margin-top: 1.875rem; }
+  .scopeNote { font-size: .9375rem; }
+  .location { grid-template-columns: minmax(0, 1fr); gap: 1.75rem; }
+  .location h2 { max-width: 19ch; }
+  .map { width: calc(100% + 2 * var(--landing-gutter)); max-width: none; margin-inline: calc(-1 * var(--landing-gutter)); }
+  .closing { display: grid; gap: 1.625rem; }
+  .closing .primaryAction { justify-self: start; }
+}
+
+@media (max-width: 355px) {
+  .page { --landing-gutter: 1rem; }
+  .main h1 { font-size: 1.9375rem; }
+  .primaryAction { padding-inline: 1.125rem; font-size: 1rem; }
+}

@@ -9,7 +9,7 @@ import { PublicMenu } from "./menu";
 type PublicHeaderProps = {
   currentLocale: Locale;
   howItWorksHref?: string;
-  currentPage?: "blog";
+  currentPage?: "about" | "blog";
   appearance?: "hero" | "surface";
   labels: PublicLinkLabels & {
     home: string;
