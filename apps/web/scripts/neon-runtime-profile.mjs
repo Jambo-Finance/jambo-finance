@@ -22,6 +22,28 @@ const tables = [
   relation('tax_filing_case_message'),
   relation('audit_event'),
 ];
+// Explicit column lists keep future columns outside this capability. Drizzle
+// enumerates DEFAULT columns in invitation/removal INSERTs, so their current
+// defaulted columns are included; UPDATE remains lifecycle-only.
+const workspaceTables = [
+  relation('staff_workspace_membership', ['state', 'revision', 'updated_at'], false,
+    ['user_id', 'state', 'revision']),
+  relation('staff_workspace_invitation', ['token_hash', 'state', 'accepted_by_user_id',
+    'revision', 'expires_at', 'updated_at'], false,
+    ['id', 'email', 'token_hash', 'state', 'can_handle_case_conversations', 'invited_by_user_id',
+      'accepted_by_user_id', 'revision', 'expires_at', 'created_at', 'updated_at']),
+  relation('staff_workspace_admin_removal', ['state', 'revision', 'responded_at'], false,
+    ['id', 'requested_by_user_id', 'target_user_id', 'target_membership_revision', 'reason',
+      'state', 'revision', 'responded_at', 'created_at']),
+  relation('staff_workspace_event', [], false,
+    ['actor_user_id', 'actor_session_id', 'target_user_id', 'request_id', 'action',
+      'payload_hash', 'resource_id', 'revision', 'reason']),
+];
+const intakeTables = [
+  relation('tax_filing_case_intake', ['revision', 'filing_status', 'residence_state', 'dependent_count', 'updated_at']),
+  // Exact retry receipts stay append-only for application connections.
+  relation('tax_filing_case_intake_command'),
+];
 function freeze(value) {
   if (value && typeof value === 'object') {
     for (const child of Object.values(value)) freeze(child);
@@ -30,6 +52,8 @@ function freeze(value) {
   return value;
 }
 freeze(tables);
+freeze(workspaceTables);
+freeze(intakeTables);
 
 // These requirements are evidence to check, not rights that GRANT can deny.
 // Caller-owned fixture/release tooling must inspect effective privileges; adding
@@ -55,14 +79,27 @@ export const neonRuntimeBoundaries = freeze({
 
 export function getNeonRuntimeProfile(options = {}) {
   if (!options || Object.getPrototypeOf(options) !== Object.prototype
-    || Object.keys(options).some(key => key !== 'pendingSetupCancellation')
-    || options.pendingSetupCancellation !== undefined && typeof options.pendingSetupCancellation !== 'boolean') {
+    || Object.keys(options).some(key => !['pendingSetupCancellation', 'staffWorkspace', 'intake'].includes(key))
+    || Object.values(options).some(value => value !== undefined && typeof value !== 'boolean')) {
     throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
   }
   const pendingSetupCancellation = options.pendingSetupCancellation === true;
-  return freeze({ version: 1, status: 'candidate_for_neon_cutover',
+  const staffWorkspace = options.staffWorkspace === true;
+  const intake = options.intake === true;
+  const selected = staffWorkspace ? [...tables.map(row => row.table === 'staff_access'
+    ? relation('staff_access', ['status', 'can_handle_support', 'revision', 'updated_at'], false,
+      ['user_id', 'status', 'can_handle_support', 'revision']) : row), ...workspaceTables] : tables;
+  // The account timing selector reads retained membership even for clients.
+  // Intake alone needs that read, never workspace admission/provisioning writes.
+  const extended = intake ? [...selected,
+    ...(staffWorkspace ? [] : [relation('staff_workspace_membership', [], false, false)]),
+    ...intakeTables] : selected;
+  return freeze({ version: intake ? 3 : staffWorkspace ? 2 : 1, status: 'candidate_for_neon_cutover',
     pendingSetupCancellation,
-    tables: tables.map(row => ({ ...row, update: [...row.update],
+    ...(staffWorkspace ? { staffWorkspace: true } : {}),
+    ...(intake ? { intake: true } : {}),
+    tables: extended.map(row => ({ ...row,
+      insert: Array.isArray(row.insert) ? [...row.insert] : row.insert, update: [...row.update],
       delete: row.delete || row.table === 'two_factor' && pendingSetupCancellation })),
     boundaries: neonRuntimeBoundaries });
 }
@@ -78,8 +115,11 @@ export function buildNeonRuntimeGrantStatements(role, options = {}) {
   const statements = [`GRANT USAGE ON SCHEMA "public" TO ${quotedRole}`];
   for (const row of profile.tables) {
     const name = `"${row.schema}"."${row.table}"`;
-    const rights = ['SELECT', ...(row.insert ? ['INSERT'] : []), ...(row.delete ? ['DELETE'] : [])];
+    const rights = ['SELECT', ...(row.insert === true ? ['INSERT'] : []), ...(row.delete ? ['DELETE'] : [])];
     statements.push(`GRANT ${rights.join(', ')} ON TABLE ${name} TO ${quotedRole}`);
+    if (Array.isArray(row.insert) && row.insert.length) {
+      statements.push(`GRANT INSERT (${row.insert.map(column => `"${column}"`).join(', ')}) ON TABLE ${name} TO ${quotedRole}`);
+    }
     if (row.update.length) {
       statements.push(`GRANT UPDATE (${row.update.map(column => `"${column}"`).join(', ')}) ON TABLE ${name} TO ${quotedRole}`);
     }

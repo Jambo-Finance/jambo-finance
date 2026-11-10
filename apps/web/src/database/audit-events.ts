@@ -13,7 +13,8 @@ export type AuditAction =
   | 'staff.bootstrap' | 'staff.approved' | 'staff.suspended'
   | 'staff.reactivated' | 'staff.permissions_changed'
   | 'tax_filing_case.created' | 'client.granted' | 'client.revoked'
-  | 'support.granted' | 'support.revoked' | 'message.created';
+  | 'support.granted' | 'support.revoked' | 'message.created'
+  | 'intake.created' | 'intake.saved';
 
 export const auditEvent = pgTable('audit_event', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -40,7 +41,7 @@ export const auditEvent = pgTable('audit_event', {
     'staff.bootstrap', 'staff.approved', 'staff.suspended',
     'staff.reactivated', 'staff.permissions_changed', 'tax_filing_case.created',
     'client.granted', 'client.revoked', 'support.granted',
-    'support.revoked', 'message.created'
+    'support.revoked', 'message.created', 'intake.created', 'intake.saved'
   )`),
   check('audit_actor_ck', sql`
     (${t.actorKind} = 'user' AND ${t.actorUserId} IS NOT NULL

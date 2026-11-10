@@ -28,11 +28,11 @@ const currentAuthTables = [...authTables, 'sign_in_policy'];
 const migrationsFolder = path.join(app, 'migrations');
 const workspaceTables = ['staff_workspace_admin_removal', 'staff_workspace_event',
   'staff_workspace_invitation', 'staff_workspace_membership'];
+const intakeTables = ['tax_filing_case_intake', 'tax_filing_case_intake_command'];
 
-// Inspect only the two trusted schema modules needed for the new tables. This
-// does not import Staff/Auth services, environment files or shared runtime WIP.
-async function workspaceSchemaTables() {
-  const names = ['authentication', 'staff-workspace'];
+// Inspect only the explicitly named trusted schema modules. This does not import
+// Staff/Auth/intake services, environment files or shared runtime WIP.
+async function trustedSchemaSnapshot(names) {
   const compiled = new Map();
   for (const name of names) {
     const source = await readFile(path.join(app, 'src/database', `${name}.ts`), 'utf8');
@@ -44,7 +44,7 @@ async function workspaceSchemaTables() {
   const modules = new Map();
   function load(name) {
     if (modules.has(name)) return modules.get(name).exports;
-    assert.ok(compiled.has(name), `Unexpected workspace schema import: ${name}`);
+    assert.ok(compiled.has(name), `Unexpected trusted schema import: ${name}`);
     const entry = { exports: {} }; modules.set(name, entry);
     new Function('require', 'module', 'exports', compiled.get(name))(specifier => {
       if (specifier.startsWith('.')) return load(specifier);
@@ -54,7 +54,11 @@ async function workspaceSchemaTables() {
     return entry.exports;
   }
   // Drizzle persists snapshots as JSON, which omits optional undefined fields.
-  const snapshot = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign({}, ...names.map(name => load(`./${name}`))))));
+  return JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign({}, ...names.map(name => load(`./${name}`))))));
+}
+
+async function workspaceSchemaTables() {
+  const snapshot = await trustedSchemaSnapshot(['authentication', 'staff-workspace']);
   return Object.fromEntries(Object.entries(snapshot.tables).filter(([name]) => name.startsWith('public.staff_workspace_')));
 }
 
@@ -83,13 +87,17 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   });
   t.diagnostic(`Disposable fixture: ${fixture.directory}; TCP disabled; no application credentials`);
   const { pool: owner } = fixture;
+  const serverVersion = (await owner.query('SHOW server_version')).rows[0].server_version;
+  assert.match(serverVersion, /^18\./, 'This registered-chain rehearsal requires existing PostgreSQL18 server tools.');
+  t.diagnostic(`PostgreSQL ${serverVersion}; registered0000–0010 chain`);
   const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
   assert.deepEqual(journal.entries.map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
     '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness', '0008_session_access_policy',
-    '0009_staff_workspace',
+    '0009_staff_workspace', '0010_tax_filing_case_intake',
   ]);
+  const intake = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0010_snapshot.json'), 'utf8'));
   const reviewedSql = await readFile(path.join(migrationsFolder, '0004_case_foundation.sql'), 'utf8');
   const statements = reviewedSql.split('--> statement-breakpoint').map((sql) => sql.trim()).filter(Boolean);
   await t.test('historical snapshots preserve Auth;0008 matches retained source;0009 adds only workspace', async () => {
@@ -140,7 +148,15 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.deepEqual(addedColumns.sort(), ['factor_authenticator_version', 'factor_passkey_id', 'factor_recovery_codes_version']);
     assert.ok(policy.tables['public.session'].checkConstraints.session_factor_binding_check);
     assert.ok(policy.tables['public.sign_in_policy'].checkConstraints.sign_in_policy_time_check);
-    assert.deepEqual(await generateMigration(policy, await currentSchemaSnapshot()), [], 'Saved current migration snapshot must match current trusted source');
+    const sourceCore = await currentSchemaSnapshot();
+    // Only the separately verified0010 audit extension differs at this historical
+    // boundary. Normalize a generated snapshot, never immutable history/source.
+    const currentActionCheck = sourceCore.tables['public.audit_event'].checkConstraints.audit_action_ck;
+    const historicalActionCheck = policy.tables['public.audit_event'].checkConstraints.audit_action_ck;
+    assert.deepEqual(currentActionCheck, intake.tables['public.audit_event'].checkConstraints.audit_action_ck);
+    assert.deepEqual({ ...currentActionCheck, value: currentActionCheck.value.replace(", 'intake.created', 'intake.saved'", '') }, historicalActionCheck);
+    sourceCore.tables['public.audit_event'].checkConstraints.audit_action_ck = globalThis.structuredClone(historicalActionCheck);
+    assert.deepEqual(await generateMigration(policy, sourceCore), [], 'Saved0008 must match retained source apart from the explicitly verified0010 audit actions');
     const workspace = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0009_snapshot.json'), 'utf8'));
     assert.equal(workspace.prevId, policy.id);
     assert.equal(Object.keys(workspace.tables).length, 19);
@@ -162,6 +178,50 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       assert.ok(workspaceTables.includes(target), `Only new workspace tables may change: ${target}`);
       assert.match(statement, /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|ALTER TABLE)/);
       if (statement.startsWith('ALTER TABLE')) assert.match(statement, / ADD CONSTRAINT .+ FOREIGN KEY /);
+    }
+  });
+
+  await t.test('0010 snapshot adds only two intake tables and two audit actions and matches trusted schema source', async () => {
+    const workspace = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/0009_snapshot.json'), 'utf8'));
+    assert.equal(intake.prevId, workspace.id);
+    assert.notEqual(intake.id, workspace.id);
+    assert.equal(Object.keys(intake.tables).length, 21);
+    const beforeAction = workspace.tables['public.audit_event'].checkConstraints.audit_action_ck;
+    const afterAction = intake.tables['public.audit_event'].checkConstraints.audit_action_ck;
+    assert.doesNotMatch(beforeAction.value, /intake\.(created|saved)/);
+    assert.deepEqual({ ...afterAction, value: afterAction.value.replace(", 'intake.created', 'intake.saved'", '') }, beforeAction);
+    for (const [name, table] of Object.entries(workspace.tables)) {
+      const expected = globalThis.structuredClone(table);
+      if (name === 'public.audit_event') expected.checkConstraints.audit_action_ck = afterAction;
+      assert.deepEqual(intake.tables[name], expected, name);
+    }
+    assert.deepEqual(Object.keys(intake.tables).filter(name => !Object.hasOwn(workspace.tables, name)).sort(),
+      intakeTables.map(name => `public.${name}`));
+    const intakeStatements = (await readFile(path.join(migrationsFolder, '0010_tax_filing_case_intake.sql'), 'utf8'))
+      .split('--> statement-breakpoint').map(statement => statement.trim()).filter(Boolean);
+    assert.equal(intakeStatements.length, 8);
+    assert.equal(intakeStatements.filter(statement => statement.startsWith('CREATE TABLE')).length, 2);
+    assert.equal(intakeStatements.filter(statement => /^CREATE (UNIQUE )?INDEX/.test(statement)).length, 1);
+    assert.equal(intakeStatements.filter(statement => / ADD CONSTRAINT .+ FOREIGN KEY /.test(statement)).length, 3);
+    assert.equal(intakeStatements.filter(statement => statement === 'ALTER TABLE "audit_event" DROP CONSTRAINT "audit_action_ck";').length, 1);
+    assert.equal(intakeStatements.filter(statement => statement.startsWith('ALTER TABLE "audit_event" ADD CONSTRAINT "audit_action_ck" CHECK')).length, 1);
+    assert.deepEqual(intakeStatements, (await generateMigration(workspace, intake)).map(statement => statement.trim()));
+    for (const statement of intakeStatements) {
+      if (statement.startsWith('ALTER TABLE "audit_event"')) continue;
+      const target = statement.match(/^(?:CREATE TABLE|ALTER TABLE) "([^"]+)"/)?.[1]
+        ?? statement.match(/^CREATE (?:UNIQUE )?INDEX "[^"]+" ON "([^"]+)"/)?.[1];
+      assert.ok(intakeTables.includes(target), `Only new intake tables or the exact audit action check may change: ${target}`);
+      assert.match(statement, /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|ALTER TABLE)/);
+      if (statement.startsWith('ALTER TABLE')) assert.match(statement, / ADD CONSTRAINT .+ FOREIGN KEY /);
+    }
+    const source = await trustedSchemaSnapshot(['authentication', 'session-references', 'sign-in-policy',
+      'staff-access', 'tax-filing-cases', 'tax-filing-case-messages', 'audit-events',
+      'staff-workspace', 'tax-filing-case-intake']);
+    assert.equal(Object.keys(source.tables).length, 21);
+    assert.deepEqual(await generateMigration(intake, source), [], 'Saved0010 must reproduce the complete trusted current schema');
+    const schemaConfiguration = await readFile(path.join(app, 'drizzle.config.ts'), 'utf8');
+    for (const name of ['staff-workspace', 'tax-filing-case-intake']) {
+      assert.ok(schemaConfiguration.includes(`'./src/database/${name}.ts'`));
     }
   });
 
@@ -207,6 +267,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   const semanticFolder = await migrationPrefix(7);
   const passkeyFolder = await migrationPrefix(8);
   const policyFolder = await migrationPrefix(9);
+  const workspaceFolder = await migrationPrefix(10);
   async function authShape(tables = authTables) {
     return (await owner.query(`SELECT c.relname,
       (SELECT json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid,a.atttypmod),
@@ -347,13 +408,13 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       const beforeRows = await retainedRows(), beforeShape = await authShape(currentAuthTables);
       const prefixHistory = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
       assert.equal(prefixHistory.length, 9);
-      await migrate(migrationDatabase, { migrationsFolder });
+      await migrate(migrationDatabase, { migrationsFolder: workspaceFolder });
       assert.deepEqual(await retainedRows(), beforeRows);
       assert.deepEqual(await authShape(currentAuthTables), beforeShape);
       const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
       assert.equal(history.length, 10);
       assert.deepEqual(history.slice(0, 9), prefixHistory);
-      assert.deepEqual(history, readMigrationFiles({ migrationsFolder })
+      assert.deepEqual(history, readMigrationFiles({ migrationsFolder: workspaceFolder })
         .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
       const tables = (await owner.query("SELECT tablename,tableowner FROM pg_tables WHERE schemaname='public'")).rows;
       assert.equal(tables.length, 19);
@@ -363,12 +424,67 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
         assert.equal((await migrationPool.query(`SELECT count(*)::int AS n FROM "${table}"`)).rows[0].n, 0,
           'Schema migration must not create memberships, invitations, removals or events');
       }
-      await migrate(migrationDatabase, { migrationsFolder });
+      await migrate(migrationDatabase, { migrationsFolder: workspaceFolder });
       assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
       assert.deepEqual(await retainedRows(), beforeRows);
       assert.deepEqual(await authShape(currentAuthTables), beforeShape);
     } finally {
       // Only this fixture's synthetic owner and its cascading native rows.
+      await migrationPool.query('DELETE FROM "user" WHERE id=$1', [userId]);
+    }
+  });
+
+  await t.test('0010 preserves populated retained records and adds only empty intake tables and audit actions with a no-op rerun', async () => {
+    const userId = 'synthetic-intake-upgrade-user';
+    await migrationPool.query(`INSERT INTO "user"(id,name,email,email_verified)
+      VALUES($1,'Synthetic intake upgrade owner','intake-upgrade@example.invalid',true)`, [userId]);
+    try {
+      const retained = (await owner.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows
+        .map(row => row.tablename);
+      assert.equal(retained.length, 19);
+      async function retainedRows() {
+        const rows = {};
+        for (const table of retained) {
+          assert.match(table, /^[a-z_]+$/);
+          rows[table] = (await owner.query(`SELECT to_jsonb(t) AS row FROM public."${table}" t ORDER BY to_jsonb(t)::text`)).rows;
+        }
+        return rows;
+      }
+      const actionCheck = async () => (await owner.query(`SELECT pg_get_constraintdef(oid) AS definition
+        FROM pg_constraint WHERE conrelid='audit_event'::regclass AND conname='audit_action_ck'`)).rows[0].definition;
+      const beforeRows = await retainedRows(), beforeShape = await authShape(retained), beforeAction = await actionCheck();
+      const prefixHistory = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+      assert.equal(prefixHistory.length, 10);
+      await migrate(migrationDatabase, { migrationsFolder });
+      const afterShape = await authShape(retained), afterAction = await actionCheck();
+      assert.doesNotMatch(beforeAction, /intake\.(created|saved)/);
+      assert.match(afterAction, /intake\.created/);
+      assert.match(afterAction, /intake\.saved/);
+      for (const table of beforeShape) {
+        const current = afterShape.find(value => value.relname === table.relname);
+        if (table.relname !== 'audit_event') assert.deepEqual(current, table);
+        else assert.deepEqual({ ...current, constraints: current.constraints.filter(value => value !== afterAction) },
+          { ...table, constraints: table.constraints.filter(value => value !== beforeAction) });
+      }
+      assert.deepEqual(await retainedRows(), beforeRows);
+      const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+      assert.equal(history.length, 11);
+      assert.deepEqual(history.slice(0, 10), prefixHistory);
+      assert.deepEqual(history, readMigrationFiles({ migrationsFolder })
+        .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+      const tables = (await owner.query("SELECT tablename,tableowner FROM pg_tables WHERE schemaname='public'")).rows;
+      assert.equal(tables.length, 21);
+      assert.ok(tables.every(table => table.tableowner === roles.migration));
+      assert.deepEqual(tables.map(table => table.tablename).filter(name => !retained.includes(name)).sort(), intakeTables);
+      for (const table of intakeTables) {
+        assert.equal((await migrationPool.query(`SELECT count(*)::int AS n FROM "${table}"`)).rows[0].n, 0,
+          'Schema migration must not create intake answers or command receipts');
+      }
+      await migrate(migrationDatabase, { migrationsFolder });
+      assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
+      assert.deepEqual(await retainedRows(), beforeRows);
+      assert.deepEqual(await authShape(retained), afterShape);
+    } finally {
       await migrationPool.query('DELETE FROM "user" WHERE id=$1', [userId]);
     }
   });
@@ -646,12 +762,14 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     finally { await owner.query('DROP TRIGGER fixture_fail_reference ON session_reference'); await owner.query('DROP FUNCTION fixture_fail_reference()'); }
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM session')).rows[0].n, before);
   });
-  await t.test('all ten active migration hashes retain the original nine prefix and0008 Auth shape', async () => {
+  await t.test('all eleven active migration hashes retain the original nine and ten prefixes and0008 Auth shape', async () => {
     const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
-    assert.equal(history.length, 10);
+    assert.equal(history.length, 11);
     assert.deepEqual(history, expected);
     assert.deepEqual(history.slice(0, 9), readMigrationFiles({ migrationsFolder: policyFolder })
+      .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+    assert.deepEqual(history.slice(0, 10), readMigrationFiles({ migrationsFolder: workspaceFolder })
       .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     assert.deepEqual(await authShape(currentAuthTables), currentAuth);
   });
