@@ -22,7 +22,7 @@ const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 // imports below are replaced only in this test loader; no source file is changed.
 const sourceNames = [
   'database/authentication', 'database/sign-in-policy', 'database/staff-access', 'database/tax-filing-cases',
-  'database/tax-filing-case-messages', 'database/audit-events',
+  'database/tax-filing-case-messages', 'database/audit-events', 'database/staff-workspace',
   'server/authentication/options',
   'server/authentication/session-policy',
   'server/authentication/session-references',
@@ -31,7 +31,7 @@ const sourceNames = [
   'server/authentication/current-session',
   'server/authentication/session-access',
   'server/authentication/logout',
-  'server/staff-session/policy-selection', 'server/staff-session/support-eligibility',
+  'server/staff-session/policy-selection', 'server/staff-session/founder-evidence', 'server/staff-session/support-eligibility',
   'server/tax-filing-cases/transactions', 'server/tax-filing-cases/support-assignments',
   'server/tax-filing-cases/session-access',
   'server/tax-filing-cases/creation',
@@ -300,6 +300,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool } = {}) {
       return { done, pids: observation.pids, queries: observation.queries };
     }
     return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, ...resourceSession, database,
+      ...load(path.join(appDirectory, 'src/server/staff-session/policy-selection.ts')),
+      ...load(path.join(appDirectory, 'src/server/staff-session/founder-evidence.ts')),
       assertCurrentSupportStaff,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       createCaseConversationOperations,

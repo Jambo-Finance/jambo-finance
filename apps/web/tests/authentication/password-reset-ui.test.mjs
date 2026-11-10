@@ -76,11 +76,13 @@ test('unusable tokens and uncertain reset outcomes remain distinct; private mess
 });
 
 const clientSource = await compiled('src/features/authentication/authentication-client.ts');
+const enrollmentContract = evaluate(await compiled('src/features/authentication/passkey-enrollment-contract.ts'), {});
 function clientFixture() {
   const calls = [];
   const configurations = [];
   let handler = async () => ({ data: { status: true } });
   const loaded = evaluate(clientSource, {
+    './passkey-enrollment-contract': enrollmentContract,
     'better-auth/react': { createAuthClient(configuration) {
       configurations.push(configuration);
       const call = name => async (...args) => {

@@ -18,12 +18,18 @@ const compiled = typescript.transpileModule(source, {
   compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
 });
 assert.equal(compiled.diagnostics.filter((item) => item.category === typescript.DiagnosticCategory.Error).length, 0);
+const contract = { exports: {} };
+new Function('module', 'exports', typescript.transpileModule(await readFile(path.join(app,
+  'src/features/authentication/passkey-enrollment-contract.ts'), 'utf8'), {
+  compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
+}).outputText)(contract, contract.exports);
 
 function fixture() {
   const configurations = [];
   const calls = [];
   let handler = async () => ({ data: { accepted: true }, error: null });
   const imported = {
+    './passkey-enrollment-contract': contract.exports,
     'better-auth/react': {
       createAuthClient(configuration) {
         configurations.push(configuration);
@@ -121,6 +127,29 @@ test('all operations use maintained methods and native cookie handling; code ver
     assert.equal(configuration.fetchOptions.cache, 'no-store');
     assert.equal(configuration.fetchOptions.throw, false);
   }
+});
+
+test('settings enrollment headers are isolated to that operation and snapshot the displayed viewer', async () => {
+  const f = fixture(), client = f.createAuthenticationClient('https://example.invalid');
+  const expected = { userId: 'displayed-account', sessionId: 'displayed-session' };
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  f.setHandler(async (_, args) => {
+    if (args[0]?.name === 'First device') await held;
+    return { data: { accepted: true } };
+  });
+  const first = client.addPasskey('First device', expected);
+  expected.userId = 'changed-account'; expected.sessionId = 'changed-session';
+  await client.addPasskey('Second device', { userId: 'other-account', sessionId: 'other-session' });
+  await client.addPasskey('Onboarding device');
+  await client.signOut();
+  release(); await first;
+  const headers = contract.exports.passkeyEnrollmentHeaders;
+  assert.deepEqual(f.configurations[0].fetchOptions.headers, { [headers.userId]: 'displayed-account', [headers.sessionId]: 'displayed-session' });
+  assert.deepEqual(f.configurations[1].fetchOptions.headers, { [headers.userId]: 'other-account', [headers.sessionId]: 'other-session' });
+  assert.equal(f.configurations[2].fetchOptions.headers, undefined);
+  assert.equal(f.configurations[3].fetchOptions.headers, undefined);
+  assert.deepEqual(f.calls[0], { operation: 'passkey.addPasskey', args: [{ name: 'First device' }] }, 'Assertions use global operation headers, not ignored per-call options.');
 });
 
 test('verification language is supplied per signup/resend request without recreating the client', async () => {

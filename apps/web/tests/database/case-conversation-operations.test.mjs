@@ -16,7 +16,7 @@ const role = 'fixture_workspace_runtime';
 const signal = () => new AbortController().signal;
 
 test('server workspace port delegates real case services under a restricted native session', { timeout: 120000 }, async (t) => {
-  const fixture = await createFixture();
+  const fixture = await createFixture({ workspace: true });
   const owner = fixture.pool;
   let pool;
   let runtime;
@@ -32,6 +32,7 @@ test('server workspace port delegates real case services under a restricted nati
 
   await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`);
   for (const statement of buildNeonRuntimeGrantStatements(role)) await owner.query(statement);
+  await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${role}`);
   pool = new Pool({ ...owner.options, user: role, max: 3, application_name: 'workspace_port_fixture' });
   runtime = await createRuntime(pool, { fixtureOwnerPool: owner });
 

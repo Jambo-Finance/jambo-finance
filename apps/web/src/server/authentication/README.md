@@ -130,12 +130,32 @@ normalizing them respects `returned:false` instead of accidentally publishing th
 new proof bindings or the existing private authenticator generation.
 
 Registration options and registration verification both require current resource
-admission. `server.ts` resolves the supported current-session binding before the
-transaction, then passes a recheck callback. Under the user lock, the application's
-staff-profile selector chooses staff/client timing and the resource guard rechecks
-the session. A recovery-restricted session cannot create a passkey and use it to
-launder itself into stronger access, even with a previously issued registration
-challenge.
+admission. `server.ts` lazily imports `passkey-enrollment-access.ts`, which resolves
+the supported current-session binding before the transaction. Under the user lock,
+its callback selects account timing, rechecks resource access, and requires both
+the original sign-in group and verified factor to be at most five minutes old.
+This credential-add rule has its own constant; founder-export freshness grants no
+credential permission. Rotation and activity never reset the original clock.
+The callback runs again after native work, so expiry across a wait rolls back a
+credential write. A recovery-restricted session cannot create a passkey and use it
+to launder itself into stronger access, even with an older registration challenge.
+
+Settings enrollment also supplies the displayed user/session assertion through
+`x-jambo-finance-enrollment-user` and `x-jambo-finance-enrollment-session`. Both
+must match the supported native binding before options/verification work and in
+the transaction callback. A mismatch returns401 `SESSION_CHANGED`; malformed
+partial/empty/oversized pairs return400 `INVALID_PASSKEY_ENROLLMENT`. These IDs
+never authenticate a request. Headerless onboarding retains its existing guarded
+behavior, while a partial settings assertion cannot silently drop that intent.
+The maintained client receives these as operation-scoped global fetch headers:
+the pinned passkey plugin omits per-call headers from its options GET.
+
+`FRESH_SIGN_IN_REQUIRED` asks the settings host to start full maintained sign-in.
+Merely opening an ordinary sign-in route can resume an existing complete session
+and is insufficient. The host retains the expected original account in memory,
+discards that intent if reauthentication changes accounts, and asks for another
+explicit enrollment action after authoritative account reload. Credential secrets,
+codes and proof never belong in persisted browser state.
 
 Passkey deletion uses the same user-first authorization order, locks its exact
 target and rechecks after the target wait. An authorized deletion of the current
@@ -194,12 +214,28 @@ Offline reference tests simulate rollback/creation contracts; they do not prove
 PostgreSQL concurrency. Final aggregate/browser results and remaining production
 gates belong in the current learning checkpoint, not in an undated claim here.
 
-The policy/status/activity functions accept an optional server-selected profile;
-their default is staff. Client callers use the approved15-minute idle/one-minute
-warning profile; staff use five minutes/one minute. The application identity
-composition helper chooses from current records under the caller's user lock.
-The staff HTTP facade is intentionally staff-only. Neither the generic function
-argument nor a status DTO grants the caller staff or case authority.
+The policy/status/activity functions accept a server-selected staff/client value
+or trusted selector callback; their default is staff. The callback runs inside the
+same user lock as the read/write. Client callers use the approved15-minute idle/
+one-minute warning profile; staff use five minutes/one minute. The existing staff
+HTTP facade stays staff-only. Neither a function argument nor a status DTO grants
+staff or case authority.
+
+`own-account.ts` supplies a safe read-only own-account projection and neutral
+session services. `account-session-policy.ts` adds retained Staff Workspace
+membership to the legacy staff-profile timing check for these new consumers only.
+Revoked membership still selects stricter timing; it grants no admission or role.
+This composition requires schema0009 and runtime SELECT on its membership table;
+missing schema or permissions fail closed. Existing Case/General Support selectors
+keep their original dependency graph.
+
+The four ordinary App Router entries are `app/api/account/profile/route.ts` and
+`app/api/account/session/{status,activity,lock}/route.ts`. Each validates configured
+transport before importing private services. `account-handler.ts` reuses the shared
+bounded session transport in `session-policy-handler.ts`; staff and account paths
+keep separate service choices. Profile responses expose name/email, setup facts,
+safe viewer IDs and session timing only, with private/no-store headers. There is
+no generic profile, email, role or credential-list mutation endpoint here.
 
 The browser's `reauthenticationKey` only requests a fresh sign-in screen. It
 invalidates old UI responses and clears transient QR/codes; it does not revoke a

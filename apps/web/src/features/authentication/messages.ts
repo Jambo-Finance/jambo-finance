@@ -4,8 +4,23 @@ import type { AbstractIntlMessages } from 'next-intl';
 import type { Locale } from '@/localization/routing';
 import type { AuthenticationScreen } from './contracts';
 
+export type ReauthenticationLabels = Readonly<{
+  title: string;
+  description: string;
+  close: string;
+  reopen: string;
+  fullSignIn: string;
+  checking: string;
+  unavailable: string;
+  retry: string;
+  setupRequired: string;
+  recoveryRestricted: string;
+  accessDenied: string;
+}>;
+
 export type AuthenticationMessages = {
   common: AbstractIntlMessages;
+  reauthentication: ReauthenticationLabels;
   pages: Record<AuthenticationScreen, AbstractIntlMessages & {
     Metadata: {
       title: string;
@@ -31,6 +46,7 @@ export async function getAuthenticationMessages(locale: Locale): Promise<Authent
   ]);
   return {
     common: shared.default.Onboarding,
+    reauthentication: shared.default.Reauthentication,
     pages: {
       registration: registration.default,
       'email-verification': verification.default,

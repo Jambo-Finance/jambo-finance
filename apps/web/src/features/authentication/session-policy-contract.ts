@@ -1,4 +1,5 @@
-/** Safe account/session policy facts. No staff or resource permission is granted. */
+/** Safe account/session policy facts. Admin names a timing/resume profile only;
+ * it grants no workspace, case, identity or signing permission. */
 export type SessionPolicyReason =
   | 'SESSION_REQUIRED'
   | 'SESSION_POLICY_REQUIRED'
@@ -16,7 +17,7 @@ export type SessionPolicyReason =
 export type SessionPolicyStatus = Readonly<{
   state: 'signed-out' | 'unavailable' | 'setup-required' | 'recovery-restricted'
     | 'reauthentication-required' | 'locked' | 'active' | 'warning';
-  policy: 'staff' | 'client';
+  policy: 'admin' | 'staff' | 'client';
   reason: SessionPolicyReason | null;
   signInId: string | null;
   revision: string | null;

@@ -1,5 +1,18 @@
 {
   "skipToContent": "Ruka hadi maudhui makuu",
+  "Reauthentication": {
+    "title": "Ingia tena",
+    "description": "Ukurasa huu umefichwa. Ingia tena ili kuendelea.",
+    "close": "Funga dirisha la kuingia",
+    "reopen": "Fungua tena dirisha la kuingia",
+    "fullSignIn": "Fungua ukurasa wa kuingia",
+    "checking": "Tunaangalia ruhusa yako…",
+    "unavailable": "Hatukuweza kuthibitisha ruhusa yako. Jaribu tena.",
+    "retry": "Jaribu tena",
+    "setupRequired": "Kamilisha kuandaa akaunti yako kwenye ukurasa wa kuingia.",
+    "recoveryRestricted": "Kuingia kwa msimbo wa kurejesha akaunti hakuruhusu kufungua ukurasa huu. Tumia passkey, au nenosiri lako na msimbo wa programu ya uthibitishaji.",
+    "accessDenied": "Kwa sasa, huna ruhusa ya kufungua ukurasa huu."
+  },
   "Slideshow": {
     "pause": "Sitisha picha zinazobadilika",
     "play": "Endelea kubadilisha picha"

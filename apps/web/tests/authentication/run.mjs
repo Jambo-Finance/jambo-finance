@@ -17,6 +17,7 @@ const suites = {
   passkeys: '--passkey-policy',
   'password-reset': '--password-reset',
   'email-otp': '--email-verification-otp',
+  account: '--account-access',
 };
 const [selection = 'all', ...extra] = process.argv.slice(2);
 assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || selection === 'policy' || Object.hasOwn(suites, selection)),

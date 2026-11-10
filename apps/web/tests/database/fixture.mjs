@@ -89,10 +89,18 @@ async function schemaSql() {
   return statements;
 }
 
-export async function createFixture({ schema = 'current' } = {}) {
+export async function createFixture({ schema = 'current', workspace = false } = {}) {
   assert.ok(['current', 'empty'].includes(schema), 'Choose an explicit fixture schema mode');
+  assert.equal(typeof workspace, 'boolean');
+  assert(!workspace || schema === 'current', 'Workspace extends only the explicit current fixture');
   const binaries = await postgresBinaries();
   const statements = schema === 'current' ? await schemaSql() : [];
+  if (workspace) {
+    // Current application policy requires registered0009. Historical schema
+    // checks retain the15-table default instead of silently changing their base.
+    statements.push(...(await readFile(path.join(appDirectory, 'migrations/0009_staff_workspace.sql'), 'utf8'))
+      .split('--> statement-breakpoint').map(value => value.trim()).filter(Boolean));
+  }
   // Keep Unix socket paths short on macOS; mkdtemp creates this private (0700).
   const directory = await mkdtemp('/tmp/tax-filing-case-schema-');
   const data = path.join(directory, 'data');

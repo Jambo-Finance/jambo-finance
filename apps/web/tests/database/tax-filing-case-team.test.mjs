@@ -12,7 +12,7 @@ const domainTables = [
 ];
 
 test('internal support names, founder staff picker and revocation boundaries', { timeout: 120000 }, async (t) => {
-  const fixture = await createFixture();
+  const fixture = await createFixture({ workspace: true });
   const { pool } = fixture;
   let runtime;
   t.after(async () => {

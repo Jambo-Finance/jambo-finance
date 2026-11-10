@@ -4,6 +4,7 @@ import { passkeyClient } from '@better-auth/passkey/client';
 import { emailOTPClient, twoFactorClient } from 'better-auth/client/plugins';
 import { createAuthClient } from 'better-auth/react';
 import type { AuthenticationMessage } from './contracts';
+import { passkeyEnrollmentHeaders, type PasskeyEnrollmentViewer } from './passkey-enrollment-contract';
 
 export interface AuthenticationRequestResult {
   data?: unknown;
@@ -21,7 +22,7 @@ export interface AuthenticationClient {
   enableAuthenticator(password: string): Promise<AuthenticationRequestResult>;
   restoreAuthenticator(password: string): Promise<AuthenticationRequestResult>;
   regenerateRecoveryCodes(password: string): Promise<AuthenticationRequestResult>;
-  addPasskey(name: string): Promise<AuthenticationRequestResult>;
+  addPasskey(name: string, expectedViewer?: PasskeyEnrollmentViewer): Promise<AuthenticationRequestResult>;
   signInWithPasskey(): Promise<AuthenticationRequestResult>;
   signOut(): Promise<AuthenticationRequestResult>;
 }
@@ -70,7 +71,7 @@ function safeAuthenticationError(value: unknown, responseStatus?: number): { cod
   return { code, ...(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}) };
 }
 
-function createMaintainedClient(origin: string, observeResponse: (response: Response) => void) {
+function createMaintainedClient(origin: string, observeResponse: (response: Response) => void, headers?: Record<string, string>) {
   return createAuthClient({
     baseURL: origin,
     plugins: [twoFactorClient(), passkeyClient(), emailOTPClient()],
@@ -78,6 +79,7 @@ function createMaintainedClient(origin: string, observeResponse: (response: Resp
       credentials: 'include',
       cache: 'no-store',
       throw: false,
+      ...(headers === undefined ? {} : { headers }),
       onResponse: ({ response }) => { observeResponse(response); },
     },
   });
@@ -90,7 +92,7 @@ function languageOptions(pageLanguage?: string) {
 function createAuthenticationRequestExecutor(origin: string) {
   const trustedOrigin = requireAuthenticationOrigin(origin);
 
-  return async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>): Promise<AuthenticationRequestResult> {
+  return async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>, headers?: Record<string, string>): Promise<AuthenticationRequestResult> {
     let retryAfterSeconds: number | undefined;
     let responseStatus: number | undefined;
     // The maintained passkey plugin makes an options GET and a verification POST.
@@ -101,7 +103,7 @@ function createAuthenticationRequestExecutor(origin: string) {
       const retryAfter = parseAuthenticationRetryAfter(response.headers.get('retry-after'))
         ?? parseAuthenticationRetryAfter(response.headers.get('x-retry-after'));
       if (retryAfter !== undefined) retryAfterSeconds = retryAfter;
-    });
+    }, headers);
     try {
       const result = object(await action(client));
       const retry = retryAfterSeconds === undefined ? {} : { retryAfterSeconds };
@@ -132,7 +134,13 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
     enableAuthenticator: (password) => execute((client) => client.twoFactor.enable({ password })),
     restoreAuthenticator: (password) => execute((client) => client.twoFactor.getTotpUri({ password })),
     regenerateRecoveryCodes: (password) => execute((client) => client.twoFactor.generateBackupCodes({ password })),
-    addPasskey: (name) => execute((client) => client.passkey.addPasskey({ name })),
+    addPasskey: (name, expectedViewer) => execute((client) => client.passkey.addPasskey({ name }),
+      // Client-level headers reach BOTH native requests in the maintained plugin;
+      // its options GET does not forward per-call fetchOptions.
+      expectedViewer === undefined ? undefined : {
+        [passkeyEnrollmentHeaders.userId]: expectedViewer.userId,
+        [passkeyEnrollmentHeaders.sessionId]: expectedViewer.sessionId,
+      }),
     signInWithPasskey: () => execute((client) => client.signIn.passkey()),
     signOut: () => execute((client) => client.signOut()),
   };

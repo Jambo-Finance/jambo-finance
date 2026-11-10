@@ -10,7 +10,7 @@ const source = await readFile(new URL('../../src/features/staff-session/controll
 const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 const compiledModule = { exports: {} };
 new Function('module', 'exports', compiled)(compiledModule, compiledModule.exports);
-const { createStaffSessionController } = compiledModule.exports;
+const { createStaffSessionController, createAccountSessionController, sessionChangeChannel } = compiledModule.exports;
 const base = Date.parse('2026-11-07T12:00:00.000Z');
 const groupA = '0597cd38-1dd8-4b10-a345-a17068691da1';
 const groupB = '0597cd38-1dd8-4b10-a345-a17068691da2';
@@ -41,6 +41,15 @@ test('warning comes from the server deadline and never renews activity by itself
   f.clock.value = 240_000; await f.controller.tick();
   assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), 60_000);
   assert.equal(f.calls.activity.length, 0); assert.equal(f.calls.lock.length, 0); assert.equal(f.calls.status.length, 1);
+});
+
+test('Admin warning uses the server-selected29-minute deadline while eight-hour expiry stays separate', async () => {
+  const f = fixture({ status: async () => status(0, { policy: 'admin', warningAt: iso(1_740_000), idleExpiresAt: iso(1_800_000) }) });
+  await f.controller.resume(); assert.equal(f.controller.nextCheckDelay(), 1_740_000);
+  f.clock.value = 1_740_000; await f.controller.tick();
+  assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), 60_000);
+  assert.equal(f.controller.getSnapshot().status.absoluteExpiresAt, iso(28_800_000));
+  assert.equal(f.calls.activity.length, 0); f.controller.dispose();
 });
 
 test('expiry conceals synchronously and reads shared state instead of locking another active tab', async () => {
@@ -179,4 +188,34 @@ test('the staff controller never treats a client-policy response as staff admiss
   const f = fixture({ status: async () => status(0, { policy: 'client' }) }); await f.controller.resume();
   assert.equal(f.controller.getSnapshot().phase, 'denied');
   await f.controller.keepWorking(); assert.equal(f.calls.activity.length, 0);
+});
+
+test('own-account controller accepts server-selected client or staff deadlines without changing staff defaults', async () => {
+  for (const policy of ['client', 'staff']) {
+    let time = 0;
+    const idle = policy === 'client' ? 900_000 : 300_000;
+    const active = () => status(0, { policy, warningAt: iso(idle - 60_000), idleExpiresAt: iso(idle) });
+    const controller = createAccountSessionController({ status: async () => active(),
+      activity: async () => active(), lock: async () => active() }, { now: () => time });
+    await controller.resume();
+    assert.equal(controller.getSnapshot().phase, 'ready');
+    assert.equal(controller.nextCheckDelay(), idle - 60_000);
+    time = idle - 60_000; await controller.tick();
+    assert.equal(controller.getSnapshot().phase, 'warning');
+    controller.dispose();
+  }
+});
+
+test('own-account controller preserves concealment and rejects unknown policy without changing the shared hint channel', async () => {
+  assert.equal(sessionChangeChannel, 'jambo-finance.staff-session.changed');
+  const gate = deferred();
+  const controller = createAccountSessionController({ status: async () => gate.promise,
+    activity: async () => status(), lock: async () => status() });
+  const pending = controller.resume(); controller.conceal();
+  gate.resolve(status(0, { policy: 'client' })); await pending;
+  assert.equal(controller.getSnapshot().phase, 'concealed');
+  controller.dispose();
+  const unknown = createAccountSessionController({ status: async () => status(0, { policy: 'forged' }),
+    activity: async () => status(), lock: async () => status() });
+  await unknown.resume(); assert.equal(unknown.getSnapshot().phase, 'denied'); unknown.dispose();
 });

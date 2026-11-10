@@ -9,11 +9,19 @@ import { sessionReference } from '../../database/session-references';
 import type { SessionActivityInput, SessionLockInput, SessionPolicyReason, SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
 import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
-import { clientIdleSeconds, clientWarningSeconds, founderExportFreshnessSeconds, sessionLifetimeSeconds, staffIdleSeconds, staffWarningSeconds } from './session-policy';
+import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
+import { founderExportFreshnessSeconds, sessionLifetimeSeconds, sessionTiming } from './session-policy';
 import type { AuthenticationTransaction } from './transaction-scope';
 
+export type SessionPolicySelector = (
+  transaction: AuthenticationTransaction,
+  userId: string,
+) => Promise<SessionPolicyStatus['policy']>;
+// A trusted service may supply a selector, evaluated inside the user lock.
+// Existing staff/client strings stay compatible; browsers never supply either.
+export type SessionPolicySelection = SessionPolicyStatus['policy'] | SessionPolicySelector;
 export type SessionAccessOptions = Readonly<{
-  policy: 'staff' | 'client';
+  policy: SessionPolicySelection;
   action: 'resource' | 'founder-original-export';
 }>;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -25,7 +33,7 @@ function denial(reason: SessionPolicyReason): APIError {
   return new APIError(reason === 'SESSION_REQUIRED' ? 'UNAUTHORIZED'
     : reason === 'SESSION_POLICY_CHANGED' ? 'CONFLICT' : 'FORBIDDEN', { code: reason });
 }
-function emptyStatus(state: 'signed-out' | 'unavailable' | 'reauthentication-required', reason: SessionPolicyReason, policy: SessionAccessOptions['policy'] = 'staff'): SessionPolicyStatus {
+function emptyStatus(state: 'signed-out' | 'unavailable' | 'reauthentication-required', reason: SessionPolicyReason, policy: SessionPolicyStatus['policy'] = 'client'): SessionPolicyStatus {
   return { state, policy, reason, signInId: null, revision: null,
     serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
 }
@@ -40,8 +48,9 @@ async function inspectSessionAccess(
   options: SessionAccessOptions,
   policyLock: 'share' | 'update' = 'share',
 ): Promise<SessionPolicyStatus> {
-  if (!['staff', 'client'].includes(options.policy) || !['resource', 'founder-original-export'].includes(options.action)
-    || (options.policy === 'client' && options.action === 'founder-original-export')) throw unavailable();
+  const policy = await selectPolicy(transaction, binding, options.policy);
+  if (!['resource', 'founder-original-export'].includes(options.action)
+    || (policy === 'client' && options.action === 'founder-original-export')) throw unavailable();
   await recheckCurrentSession(transaction, binding);
   const [current] = await transaction.select({
     signInId: signInPolicy.signInId, revision: signInPolicy.revision,
@@ -63,7 +72,7 @@ async function inspectSessionAccess(
     .innerJoin(signInPolicy, and(eq(signInPolicy.signInId, sessionReference.signInId), eq(signInPolicy.userId, user.id)))
     .where(and(eq(session.id, binding.sessionId), eq(user.id, binding.userId)))
     .for(policyLock, { of: signInPolicy });
-  if (!current) return emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', options.policy);
+  if (!current) return emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy);
 
   // Exact credential ownership must survive later case waits. Native key removal
   // cannot commit ahead of a protected operation already holding this row lock.
@@ -84,11 +93,10 @@ async function inspectSessionAccess(
   if (!uuid.test(current.signInId) || !uuid.test(current.revision) || signedIn > now
     || lastActivity < signedIn || lastActivity > now
     || absolute > signedIn + sessionLifetimeSeconds * 1_000 || absolute <= signedIn) throw unavailable();
-  const idleSeconds = options.policy === 'staff' ? staffIdleSeconds : clientIdleSeconds;
-  const warningSeconds = options.policy === 'staff' ? staffWarningSeconds : clientWarningSeconds;
+  const { idleSeconds, warningSeconds } = sessionTiming(policy);
   const idle = Math.min(lastActivity + idleSeconds * 1_000, absolute);
   const warning = Math.max(signedIn, idle - warningSeconds * 1_000);
-  const base = { policy: options.policy, signInId: current.signInId, revision: current.revision,
+  const base = { policy, signInId: current.signInId, revision: current.revision,
     serverNow: new Date(now).toISOString(), warningAt: new Date(warning).toISOString(),
     idleExpiresAt: new Date(idle).toISOString(), absoluteExpiresAt: new Date(absolute).toISOString() };
   const deny = (state: SessionPolicyStatus['state'], reason: SessionPolicyReason): SessionPolicyStatus => ({ ...base, state, reason });
@@ -144,11 +152,23 @@ export async function recheckSessionAccess(
   }
 }
 
-export async function readSessionPolicyStatus(headers: Headers, policy: SessionAccessOptions['policy'] = 'staff'): Promise<SessionPolicyStatus> {
+async function selectPolicy(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  selection: SessionPolicySelection,
+): Promise<SessionPolicyStatus['policy']> {
+  const policy = typeof selection === 'function' ? await selection(transaction, binding.userId) : selection;
+  if (policy !== 'admin' && policy !== 'staff' && policy !== 'client') throw unavailable();
+  return policy;
+}
+
+export async function readSessionPolicyStatus(headers: Headers, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {
+  let policy: SessionPolicyStatus['policy'] = typeof selection === 'function' ? 'client' : selection;
   try {
     const binding = await resolveCurrentSession(headers);
     return await getDatabase().transaction(async transaction => {
       await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
+      policy = await selectPolicy(transaction, binding, selection);
       return inspectSessionAccess(transaction, binding, { policy, action: 'resource' });
     }, { isolationLevel: 'read committed' });
   } catch (error) {
@@ -170,9 +190,10 @@ async function withPolicyWriter<Result>(headers: Headers, work: (transaction: Au
   }
 }
 
-export async function recordSessionActivity(headers: Headers, input: SessionActivityInput, policy: SessionAccessOptions['policy'] = 'staff'): Promise<SessionPolicyStatus> {
+export async function recordSessionActivity(headers: Headers, input: SessionActivityInput, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {
   if (!uuid.test(input.signInId) || !uuid.test(input.revision)) throw denial('SESSION_POLICY_CHANGED');
   return withPolicyWriter(headers, async (transaction, binding) => {
+    const policy = await selectPolicy(transaction, binding, selection);
     const before = await inspectSessionAccess(transaction, binding, { policy, action: 'resource' }, 'update');
     if (before.reason) throw denial(before.reason);
     if (before.signInId !== input.signInId || before.revision !== input.revision) throw denial('SESSION_POLICY_CHANGED');
@@ -187,7 +208,7 @@ export async function recordSessionActivity(headers: Headers, input: SessionActi
         AND ${signInPolicy.userId} = ${binding.userId}
         AND ${signInPolicy.revision} = ${input.revision}
         AND ${signInPolicy.lockedAt} IS NULL
-        AND ${signInPolicy.lastActivityAt} + ${(policy === 'staff' ? staffIdleSeconds : clientIdleSeconds)} * interval '1 second' > policy_clock.checked_at
+        AND ${signInPolicy.lastActivityAt} + ${sessionTiming(policy).idleSeconds} * interval '1 second' > policy_clock.checked_at
         AND ${signInPolicy.absoluteExpiresAt} > policy_clock.checked_at
       RETURNING ${signInPolicy.signInId}
     `);
@@ -196,9 +217,10 @@ export async function recordSessionActivity(headers: Headers, input: SessionActi
   });
 }
 
-export async function lockCurrentSignIn(headers: Headers, input: SessionLockInput, policy: SessionAccessOptions['policy'] = 'staff'): Promise<SessionPolicyStatus> {
+export async function lockCurrentSignIn(headers: Headers, input: SessionLockInput, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {
   if (!uuid.test(input.signInId)) throw denial('SESSION_POLICY_CHANGED');
   return withPolicyWriter(headers, async (transaction, binding) => {
+    const policy = await selectPolicy(transaction, binding, selection);
     // Lock also works during an idle expiry: it never supplies admission or
     // clears a lock. The supported current-session binding still has to exist.
     const before = await inspectSessionAccess(transaction, binding, { policy, action: 'resource' }, 'update');

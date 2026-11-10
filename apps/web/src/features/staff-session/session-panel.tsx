@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
-import type { StaffSessionController } from './controller';
+import { sessionChangeChannel, type StaffSessionController } from './controller';
 import type { StaffSessionLabels } from './labels';
 import './session-panel.css';
 
@@ -28,7 +28,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
     let stopChanges = () => {};
     if (typeof BroadcastChannel !== 'undefined') {
       try {
-        const activeChannel = new BroadcastChannel('jambo-finance.staff-session.changed');
+        const activeChannel = new BroadcastChannel(sessionChangeChannel);
         channel.current = activeChannel;
         activeChannel.onmessage = (event: MessageEvent<unknown>) => {
           // A hint only. It carries no credentials or tax/case content and cannot

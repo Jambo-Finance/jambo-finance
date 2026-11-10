@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import type { Locale } from '@/localization/routing';
 import { AuthenticationFlowContext, type AuthenticationFlowController } from './flow-context';
@@ -30,13 +30,14 @@ async function readResponse(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, onComplete, onSignOut, onSessionChange }: {
+export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, completeExistingSession = false, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
   initialScreen?: 'registration' | 'sign-in' | 'email-verification' | 'challenge';
   verificationReturnPath?: string;
   reauthenticationKey?: string | number;
+  completeExistingSession?: boolean;
   onComplete?: (status: AccountSetupStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: AccountSetupStatus | null) => void;
@@ -44,6 +45,8 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   const callbacks = useRef({ onComplete, onSignOut, onSessionChange });
   const publishedStatus = useRef<string | undefined>(undefined);
   const mounted = useRef(false);
+  const completedSession = useRef<string | null>(null);
+  const [completeOnEntry] = useState(completeExistingSession);
   useEffect(() => { callbacks.current = { onComplete, onSignOut, onSessionChange }; }, [onComplete, onSignOut, onSessionChange]);
   const [store] = useState(() => {
     const client = createAuthenticationClient(origin);
@@ -92,6 +95,24 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     try { return await work(); } finally { publishCurrent(); }
   }
 
+  const completeCurrentSession = useCallback(() => {
+    const current = store.getSnapshot();
+    if (!mounted.current || current.loading || current.busy || current.unavailable
+      || current.logoutUnconfirmed || current.reauthenticating
+      || current.status.state !== 'authenticated' || !current.status.setupComplete
+      || !callbacks.current.onComplete || completedSession.current === current.status.session.id) return;
+    completedSession.current = current.status.session.id;
+    callbacks.current.onComplete(current.status);
+  }, [store]);
+
+  async function signInAndContinue(work: () => Promise<Awaited<ReturnType<typeof store.signIn>>>) {
+    const result = await invalidating(work);
+    // A password-only challenge and unfinished onboarding cannot complete here.
+    // The store already reread the server after native sign-in/factor success.
+    if (result.ok) completeCurrentSession();
+    return result;
+  }
+
   useEffect(() => {
     if (!mounted.current) return;
     const current = store.getSnapshot();
@@ -109,7 +130,9 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     callbacks.current.onSessionChange?.(null);
     const returnParameters = new URL(window.location.href).searchParams;
     if (returnParameters.get('onboarding') === 'sign-in' && !returnParameters.has('error')) store.navigate('sign-in');
-    void store.refresh();
+    void store.refresh().then(result => {
+      if (result.ok && completeOnEntry) completeCurrentSession();
+    });
     const restore = () => { if (document.visibilityState === 'visible') void store.refresh(); };
     window.addEventListener('focus', restore);
     document.addEventListener('visibilitychange', restore);
@@ -119,7 +142,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       window.removeEventListener('focus', restore);
       document.removeEventListener('visibilitychange', restore);
     };
-  }, [store]);
+  }, [store, completeOnEntry, completeCurrentSession]);
 
   useEffect(() => {
     if (reauthenticationKey !== undefined) {
@@ -157,10 +180,10 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       emailVerification: snapshot.emailVerification,
       navigate: store.navigate,
       initializeAuthenticator: password => invalidating(() => store.initializeAuthenticator(password)),
-      signIn: (email, password) => invalidating(() => store.signIn(email, password)),
+      signIn: (email, password) => signInAndContinue(() => store.signIn(email, password)),
       verifyEmailCode: code => invalidating(() => store.verifyEmailCode(code, locale)),
-      verifyChallenge: (code, method) => invalidating(() => store.verifyChallenge(code, method)),
-      signInWithPasskey: () => invalidating(() => store.signInWithPasskey()),
+      verifyChallenge: (code, method) => signInAndContinue(() => store.verifyChallenge(code, method)),
+      signInWithPasskey: () => signInAndContinue(() => store.signInWithPasskey()),
       refresh: store.refresh,
       async logout() {
         const result = await invalidating(() => store.logout());
@@ -169,10 +192,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       },
       finish() {
         void store.refresh().then(result => {
-          const current = store.getSnapshot();
-          if (mounted.current && result.ok && !current.logoutUnconfirmed && !current.reauthenticating && current.status.state === 'authenticated' && current.status.setupComplete) {
-            callbacks.current.onComplete?.(current.status);
-          }
+          if (result.ok) completeCurrentSession();
         });
       },
     },

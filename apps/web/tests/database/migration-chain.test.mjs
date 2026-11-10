@@ -492,6 +492,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   // Exercise the reviewed candidate on this fresh fixture role. Adding narrow
   // column grants over broad CRUD would not establish the effective boundary.
   for (const statement of buildNeonRuntimeGrantStatements(roles.runtime)) await owner.query(statement);
+  await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO "${roles.runtime}"`);
   for (const role of [roles.operator, roles.preview]) {
     await owner.query(`GRANT USAGE ON SCHEMA drizzle TO ${role}`);
     await owner.query(`GRANT SELECT (id, email_verified) ON public."user" TO ${role}`);
@@ -689,6 +690,12 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     await assert.rejects(web.query(sql), (error) => error.code === '42501');
   });
   await t.test('effective relation and column privileges match the shared candidate without table-level UPDATE', async () => {
+    const membershipRights = (await web.query(`SELECT
+      has_table_privilege(current_user,'public.staff_workspace_membership','SELECT') AS can_select,
+      has_any_column_privilege(current_user,'public.staff_workspace_membership','INSERT') AS can_insert,
+      has_any_column_privilege(current_user,'public.staff_workspace_membership','UPDATE') AS can_update,
+      has_table_privilege(current_user,'public.staff_workspace_membership','DELETE') AS can_delete`)).rows[0];
+    assert.deepEqual(membershipRights, { can_select: true, can_insert: false, can_update: false, can_delete: false });
     for (const row of getNeonRuntimeProfile().tables) {
       const relation = `${row.schema}.${row.table}`;
       const actual = (await web.query(`SELECT has_table_privilege(current_user,$1,'SELECT') AS "select",

@@ -18,6 +18,7 @@ import { checkLogoutFailures } from './logout-failure-cases.mjs';
 import { checkPasskeyPolicy } from './passkey-policy-cases.mjs';
 import { checkPasswordReset } from './password-reset-cases.mjs';
 import { checkEmailVerificationOTP } from './email-verification-otp-cases.mjs';
+import { checkAccountAccess } from './account-access-cases.mjs';
 import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from './synthetic-signup-policy.mjs';
 import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 
@@ -40,7 +41,7 @@ const { symmetricDecrypt } = await import(pathToFileURL(appRequire.resolve('bett
 const { createOTP } = authRequire('@better-auth/utils/otp');
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(appRequire.resolve('better-auth')), '../package.json'), 'utf8')).version;
 assert.equal(packageVersion, '1.7.11');
-const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset', '--email-verification-otp'];
+const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset', '--email-verification-otp', '--account-access'];
 const [mode, ...extraArguments] = process.argv.slice(2);
 assert(modes.includes(mode) && extraArguments.length === 0, 'Choose one supported suite through the authentication test runner');
 const authenticatorRace = mode === '--authenticator-race';
@@ -52,6 +53,7 @@ const logoutConfirmation = mode === '--logout-confirmation';
 const passkeyPolicy = mode === '--passkey-policy';
 const passwordReset = mode === '--password-reset';
 const emailVerificationOTP = mode === '--email-verification-otp';
+const accountAccess = mode === '--account-access';
 const concurrentFixture = mode !== '--exact-batch-disposable';
 const raceDirectory = process.env.AUTH_RACE_DATA_DIRECTORY;
 const raceSocket = process.env.AUTH_RACE_SOCKET_DIRECTORY;
@@ -81,6 +83,12 @@ const sourceFiles = [
   ...(await fs.readdir(path.join(app, 'src/server/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server/authentication/${name}`),
   'apps/web/src/database/authentication.ts',
   'apps/web/src/database/session-references.ts',
+  'apps/web/src/database/sign-in-policy.ts',
+  'apps/web/src/database/staff-access.ts',
+  'apps/web/src/database/staff-workspace.ts',
+  'apps/web/src/server/staff-session/policy-selection.ts',
+  'apps/web/src/server/staff-session/founder-evidence.ts',
+  'apps/web/src/features/authentication/passkey-enrollment-contract.ts',
   ...(await fs.readdir(path.join(app, 'migrations'))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort().map((name) => `apps/web/migrations/${name}`),
 ];
 const hashes = async () => Object.fromEntries(await Promise.all(sourceFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
@@ -88,7 +96,7 @@ const beforeHashes = await hashes();
 const testFiles = (await fs.readdir(testDirectory)).filter((name) => name.endsWith('.mjs')).sort().map((name) => path.relative(root, path.join(testDirectory, name)).split(path.sep).join('/'));
 const testHashes = async () => Object.fromEntries(await Promise.all(testFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
 const beforeTestHashes = await testHashes();
-const fixtureName = emailVerificationOTP ? 'email-verification-otp-library-postgresql-probe' : passwordReset ? 'password-reset-library-postgresql-probe' : passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
+const fixtureName = accountAccess ? 'account-access-library-postgresql-probe' : emailVerificationOTP ? 'email-verification-otp-library-postgresql-probe' : passwordReset ? 'password-reset-library-postgresql-probe' : passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
 const key = '__jamboAuthenticationTest';
 const state = globalThis[key] = { captured: null, auth: null, emailAttempts: 0, networkAttempts: 0, failMetadata: false, failCiphertext: false, failAcknowledgement: false, metadataWrites: 0, ciphertextWrites: 0, generationBarrier: null, acknowledgementBarrier: null };
 state.resetEmails = [];
@@ -306,16 +314,16 @@ try {
     const result = await client.query("SELECT c.relnamespace='public'::regnamespace AS shared FROM pg_class c WHERE c.oid=to_regclass($1)", [`"${name}"`]);
     assert.equal(result.rows[0]?.shared, true, `${name} must resolve to the disposable public schema before auth initialization`);
   }
-  if (passkeyPolicy || emailVerificationOTP) {
+  if (passkeyPolicy || emailVerificationOTP || accountAccess) {
     // Setup/inspection uses the owner; native handlers get only runtime grants.
     await client.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
     await client.query('CREATE ROLE auth_runtime_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS');
     await client.query('GRANT CONNECT ON DATABASE postgres TO auth_runtime_fixture');
     if (emailVerificationOTP) {
-      // The maintained HEAD v1 runtime profile uses column-level UPDATE, including no
+      // The real application profile uses column-level UPDATE, including no
       // email/password rewrite right. Broad fixture DML hid the native OTP bug.
       for (const statement of buildNeonRuntimeGrantStatements('auth_runtime_fixture', {
-        pendingSetupCancellation: true,
+        pendingSetupCancellation: true, staffWorkspace: true, intake: true,
       })) await client.query(statement);
     } else {
       await client.query('GRANT USAGE ON SCHEMA public TO auth_runtime_fixture');
@@ -325,6 +333,7 @@ try {
       await client.query('GRANT SELECT, INSERT ON public.session_reference TO auth_runtime_fixture');
       await client.query('GRANT SELECT, INSERT, UPDATE ON public.sign_in_policy TO auth_runtime_fixture');
       await client.query('GRANT SELECT ON public.staff_access TO auth_runtime_fixture');
+      await client.query('GRANT SELECT ON public.staff_workspace_membership TO auth_runtime_fixture');
     }
     passkeyRuntimePool = new Pool({ host: raceSocket, port: Number(racePort), user: 'auth_runtime_fixture',
       database: 'postgres', max: 5, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
@@ -337,7 +346,7 @@ try {
       has_table_privilege(current_user,'public.session_reference','DELETE') AS can_delete_references
       FROM pg_roles WHERE rolname=current_user`)).rows[0];
     if (emailVerificationOTP) {
-      for (const row of getNeonRuntimeProfile({ pendingSetupCancellation: true }).tables) {
+      for (const row of getNeonRuntimeProfile({ pendingSetupCancellation: true, staffWorkspace: true, intake: true }).tables) {
         const name = `${row.schema}.${row.table}`;
         const columns = (await passkeyRuntimePool.query(`SELECT a.attname AS name FROM pg_attribute a
           WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped
@@ -363,7 +372,7 @@ try {
   const authDirectory = path.join(app, 'src/server/authentication');
   await build({
     stdin: {
-      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access';",
+      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';",
       resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
     }, outfile: runtimePath,
     bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
@@ -454,7 +463,10 @@ try {
   state.auth = auth;
   context = await auth.$context;
 
-  if (emailVerificationOTP) {
+  if (accountAccess) {
+    await checkAccountAccess({ check, client, context, raceRequest, request, seed, enable, verifyEnrollment,
+      runtime, headersFor, CookieJar, auth, origin, password, createOTP, symmetricDecrypt, nativeRuntimeIdentity });
+  } else if (emailVerificationOTP) {
     await checkEmailVerificationOTP({ check, client, context, raceRequest, request, seed, CookieJar,
       auth, runtime, headersFor, origin, password, nativeRuntimeIdentity, verificationEmails: state.verificationEmails,
       createOTP, symmetricDecrypt, enable, verifyEnrollment,
@@ -868,7 +880,7 @@ try {
     fixture: { dataDirectory: cluster.data_directory, socketDirectory: raceSocket, tcpAddress: cluster.ip_address, roleIsSuperuser: privilege.is_superuser },
     appliedFixtureMigrations: migrationNames,
     nativeRuntimeIdentity,
-    ...(emailVerificationOTP ? { sqlErrorCodes: [...new Set(state.sqlErrorCodes)].sort(), runtimeProfile: { version: 1, options: { pendingSetupCancellation: true } } } : {}),
+    ...(emailVerificationOTP ? { sqlErrorCodes: [...new Set(state.sqlErrorCodes)].sort() } : {}),
     poolConnections: concurrentFixture ? 5 : 1,
     observedIndependentLockWaitCases: cases.filter((test) => test.postgresConfirmedIndependentLockWait === true).length,
     method: 'Installed Better Auth handlers, saved application adapters/hooks and real PostgreSQL on a guarded disposable Unix-socket cluster. Individual cases identify client-boundary injected failures or real PostgreSQL trigger errors; application transactions perform actual commit and rollback.',
@@ -881,7 +893,7 @@ try {
       'The exact-batch suite uses one connection. Independent lock waits are reported only by race cases that observe pg_blocking_pids.',
       'No real email, public Auth route, external provider or network request is used.',
       'Fixture SQL is applied directly, not through the Drizzle migration journal; this does not replace migration-chain acceptance.',
-      passkeyPolicy || emailVerificationOTP ? 'Native handlers run as the restricted fixture runtime login; the owner only sets up/inspects fixtures and race triggers. No existing database grants are installed.' : 'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
+      passkeyPolicy || emailVerificationOTP || accountAccess ? 'Native handlers run as the restricted fixture runtime login; the owner only sets up/inspects fixtures and race triggers. No existing database grants are installed.' : 'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
       'Only the named Auth tables are explicitly dropped here. The runner separately confirms PostgreSQL shutdown before removing the entire private cluster.',
     ],
   };
@@ -892,6 +904,7 @@ try {
   if (logoutConfirmation) receipt.limitations.push('Group/rotation results cover only the tested enrollment and pending-cancellation interleavings. The five trigger-error cases use in-process HTTP; the race matrix covers HTTP and direct API. In-process late-response and lost-response controls are not browser/network acceptance; all-device logout and provider guarantees remain outside scope.');
   if (passwordReset) receipt.limitations.push('Reset emails are captured in memory before transport; native tokens/password hashes are tested without a real inbox. Session/factor assertions and reported lock waits cover the named cases only, not physical devices or all possible authorization paths.');
   if (emailVerificationOTP) receipt.limitations.push('Email codes are captured in memory after transaction commit; no SES delivery or physical-device autofill is established. Rate limits are tested separately from deterministic native races.');
+  if (accountAccess) receipt.limitations.push('Account/session handlers run in process with native signed cookies; software WebAuthn fixtures establish server rules, not physical-device support or final C1 page/browser acceptance. Workspace membership is timing evidence only.');
   if (reportDirectory) await fs.writeFile(path.join(reportDirectory, `${fixtureName}.json`), JSON.stringify(receipt, null, 2) + '\n');
   console.log(JSON.stringify({ status: receipt.status, suite: receipt.suite, count: receipt.count, fixtureTablesRemoved: true }));
 } catch (error) {
@@ -902,6 +915,7 @@ try {
     assertionOperator: typeof error.operator === 'string' ? error.operator : undefined,
     actualNumber: typeof error.actual === 'number' ? error.actual : undefined,
     expectedNumber: typeof error.expected === 'number' ? error.expected : undefined,
+    ...(emailVerificationOTP ? { sqlErrorCodes: [...new Set(state.sqlErrorCodes)].sort() } : {}),
   }));
   process.exitCode = 1;
 } finally {

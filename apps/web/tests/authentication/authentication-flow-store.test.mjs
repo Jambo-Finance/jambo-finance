@@ -11,7 +11,7 @@ const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const ts = requireApp('typescript');
 const modules = new Map();
-for (const name of ['flow-store', 'authentication-client', 'setup-state']) {
+for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract']) {
   const source = await readFile(path.join(app, `src/features/authentication/${name}.ts`), 'utf8');
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
   modules.set(`./${name}`, { source: compiled });

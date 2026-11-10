@@ -15,7 +15,7 @@ const valid = () => ({ state: 'active', policy: 'staff', reason: null, signInId:
   idleExpiresAt: '2026-11-07T12:05:00.000Z', absoluteExpiresAt: '2026-11-07T20:00:00.000Z' });
 const response = (body, options = {}) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, ...options });
 const signal = () => new AbortController().signal;
-function factory(fetch) { const compiledModule = { exports: {} }; new Function('module', 'exports', 'fetch', 'DOMException', compiled)(compiledModule, compiledModule.exports, fetch, DOMException); return compiledModule.exports.createStaffSessionHttpPort; }
+function factory(fetch, scope = 'staff') { const compiledModule = { exports: {} }; new Function('module', 'exports', 'fetch', 'DOMException', compiled)(compiledModule, compiledModule.exports, fetch, DOMException); return scope === 'account' ? compiledModule.exports.createAccountSessionHttpPort : compiledModule.exports.createStaffSessionHttpPort; }
 
 test('status is read-only GET and writes project only the expected current-group fields', async () => {
   const calls = []; const port = factory(async (...args) => { calls.push(args); return response(valid()); })();
@@ -78,4 +78,25 @@ test('network uncertainty and canceled observations remain distinct without leak
   await assert.rejects(port.status(signal()), (error) => error.statusCode === 503 && !error.message.includes('private'));
   const controller = new AbortController(); controller.abort();
   await assert.rejects(port.status(controller.signal), { name: 'AbortError' });
+});
+
+test('own-account transport uses its facade and accepts only server-selected client/staff/Admin policy', async () => {
+  for (const policy of ['client', 'staff', 'admin']) {
+    const calls = [];
+    const port = factory(async (...args) => { calls.push(args); return response({ ...valid(), policy }); }, 'account')();
+    const abort = signal();
+    assert.equal((await port.status(abort)).policy, policy);
+    await port.activity({ signInId: group, revision }, abort); await port.lock({ signInId: group }, abort);
+    assert.deepEqual(calls.map(([url, input]) => [url, input.method]), [
+      ['/api/account/session/status', 'GET'], ['/api/account/session/activity', 'POST'], ['/api/account/session/lock', 'POST']]);
+  }
+  for (const policy of ['forged', null, undefined]) {
+    const port = factory(async () => response({ ...valid(), policy }), 'account')();
+    await assert.rejects(port.status(signal()), error=>error.statusCode === 502);
+  }
+});
+
+test('staff transport accepts server-selected Admin deadlines without choosing timing or granting membership', async () => {
+  const value = { ...valid(), policy: 'admin', warningAt: '2026-11-07T12:29:00.000Z', idleExpiresAt: '2026-11-07T12:30:00.000Z' };
+  assert.deepEqual(await factory(async () => response(value))().status(signal()), value);
 });

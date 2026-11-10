@@ -9,7 +9,7 @@ const ts = require('typescript');
 const native = new Map(['better-auth/react', 'better-auth/client/plugins',
   '@better-auth/passkey/client', 'zustand/vanilla'].map(name => [name, require(name)]));
 const compiled = new Map();
-for (const name of ['flow-store', 'authentication-client', 'setup-state']) {
+for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract']) {
   const source = await readFile(new URL(`../../src/features/authentication/${name}.ts`, import.meta.url), 'utf8');
   const result = ts.transpileModule(source, { reportDiagnostics: true,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });

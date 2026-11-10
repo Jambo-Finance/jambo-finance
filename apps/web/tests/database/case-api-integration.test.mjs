@@ -17,7 +17,9 @@ const publicKeys = ['NODE_ENV', 'BETTER_AUTH_URL', 'HOSTNAME', 'PORT'];
 
 test('actual case API entries integrate native cookies, resource policy and restricted PostgreSQL services', { timeout: 120000 }, async t => {
   const originalPublicEnvironment = Object.fromEntries(publicKeys.map(key => [key, process.env[key]]));
-  const fixture = await createFixture();
+  // Current session timing reads registered Workspace membership even when the
+  // caller has only a case grant. Rehearse the current schema, not a pre-0009 one.
+  const fixture = await createFixture({ workspace: true });
   const owner = fixture.pool;
   let pool, runtime;
   t.after(async () => {
@@ -32,7 +34,16 @@ test('actual case API entries integrate native cookies, resource policy and rest
   t.diagnostic(`Owned socket-only fixture ${fixture.directory}; actual route/config/services, no application DB, network or mail`);
   await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
   for (const statement of buildNeonRuntimeGrantStatements(runtimeRole)) await owner.query(statement);
+  // Match the current session-policy consumer's narrow read; case access does
+  // not need the Staff Workspace mutation/operator profile.
+  await owner.query(`GRANT SELECT ON staff_workspace_membership TO ${runtimeRole}`);
   pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_api_integration_fixture' });
+  const { rows: [membershipPrivileges] } = await pool.query(`SELECT
+    has_table_privilege(current_user,'staff_workspace_membership','SELECT') AS can_select,
+    has_any_column_privilege(current_user,'staff_workspace_membership','INSERT') AS can_insert,
+    has_any_column_privilege(current_user,'staff_workspace_membership','UPDATE') AS can_update,
+    has_table_privilege(current_user,'staff_workspace_membership','DELETE') AS can_delete`);
+  assert.deepEqual(membershipPrivileges, { can_select: true, can_insert: false, can_update: false, can_delete: false });
   runtime = await createRuntime(pool, { fixtureOwnerPool: owner });
   const origin = runtime.caseRequestOrigin;
 

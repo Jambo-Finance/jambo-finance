@@ -43,6 +43,7 @@ const filenames = [
   'src/server/staff-session/route-handler.ts',
   'src/server/staff-session/http-handler.ts',
   ...Object.keys(operations).map(action => `src/app/api/session-policy/${action}/route.ts`),
+  'src/server/authentication/session-policy-handler.ts',
 ];
 const sources = await Promise.all(filenames.map(async filename => typescript.transpileModule(
   await readFile(path.join(app, filename), 'utf8'), {
@@ -77,10 +78,16 @@ function fixture(profile = 'local', { environment = {}, authorize, service, runt
     state.calls.push({ name, cookie: headers.get('cookie'), input });
     return service ? service(name, input) : status;
   }]));
+  const sessionTransport = evaluate(sources.at(-1), configuration, name => {
+    if (name === 'server-only') return {};
+    if (name === 'better-auth/api') return { isAPIError };
+    assert.fail(`Unexpected session transport dependency: ${name}`);
+  });
   const facade = evaluate(sources[2], configuration, name => {
     if (name === 'server-only') return {};
     if (name === 'better-auth/api') return { isAPIError };
     if (name === '../authentication/session-access') return policyServices;
+    if (name === '../authentication/session-policy-handler') return sessionTransport;
     assert.fail(`Unexpected facade dependency: ${name}`);
   });
   const staffAuthorizer = async headers => {

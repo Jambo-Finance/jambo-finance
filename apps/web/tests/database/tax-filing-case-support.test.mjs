@@ -8,7 +8,7 @@ import { createRuntime } from './runtime.mjs';
 const { Headers } = globalThis;
 
 test('tax filing case services: permissions, atomic writes and revocation races', { timeout: 120000 }, async (t) => {
-  const fixture = await createFixture();
+  const fixture = await createFixture({ workspace: true });
   let runtime;
   t.after(async () => {
     runtime?.close();

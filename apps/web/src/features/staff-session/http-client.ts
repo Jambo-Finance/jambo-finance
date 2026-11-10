@@ -1,5 +1,5 @@
 import type { SessionPolicyReason, SessionPolicyStatus } from '../authentication/session-policy-contract';
-import type { StaffSessionPort } from './controller';
+import type { AccountSessionPort, StaffSessionPort } from './controller';
 
 const states = ['signed-out', 'unavailable', 'setup-required', 'recovery-restricted',
   'reauthentication-required', 'locked', 'active', 'warning'] as const;
@@ -14,9 +14,9 @@ const date = (value: unknown) => typeof value === 'string' && value.length <= 40
 function requestFailed(statusCode: number) {
   return Object.assign(new Error('Session policy request failed.'), { statusCode });
 }
-function safeStatus(value: unknown): SessionPolicyStatus {
+function safeStatus(value: unknown, acceptClient: boolean): SessionPolicyStatus {
   if (!record(value) || Object.keys(value).length !== keys.length || Object.keys(value).some((key) => !keys.includes(key))
-    || !states.includes(value.state as typeof states[number]) || value.policy !== 'staff'
+    || !states.includes(value.state as typeof states[number]) || (!['admin', 'staff'].includes(String(value.policy)) && !(acceptClient && value.policy === 'client'))
     || !(value.reason === null || reasons.includes(value.reason as SessionPolicyReason))
     || !(value.signInId === null || typeof value.signInId === 'string' && group.test(value.signInId))
     || !(value.revision === null || typeof value.revision === 'string' && group.test(value.revision))
@@ -33,7 +33,7 @@ function safeStatus(value: unknown): SessionPolicyStatus {
 }
 
 /** Same-origin browser transport. The cookie is the caller identity. */
-export function createStaffSessionHttpPort(base = '/api/session-policy'): StaffSessionPort {
+function createSessionHttpPort(base: string, acceptClient: boolean): AccountSessionPort {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(base)) throw new Error('The session policy endpoint must be a same-origin absolute path.');
   async function request(operation: 'status' | 'activity' | 'lock', input: object | undefined, signal: AbortSignal) {
     let response: Response;
@@ -54,9 +54,17 @@ export function createStaffSessionHttpPort(base = '/api/session-policy'): StaffS
       if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
       throw requestFailed(502);
     }
-    return safeStatus(value);
+    return safeStatus(value, acceptClient);
   }
   return { status: (signal) => request('status', undefined, signal),
     activity: ({ signInId, revision }, signal) => request('activity', { signInId, revision }, signal),
     lock: ({ signInId }, signal) => request('lock', { signInId }, signal) };
+}
+
+export function createStaffSessionHttpPort(base = '/api/session-policy'): StaffSessionPort {
+  return createSessionHttpPort(base, false);
+}
+
+export function createAccountSessionHttpPort(base = '/api/account/session'): AccountSessionPort {
+  return createSessionHttpPort(base, true);
 }

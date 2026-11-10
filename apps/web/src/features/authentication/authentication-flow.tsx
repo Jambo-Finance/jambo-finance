@@ -24,7 +24,7 @@ function NativeSessionControls() {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
   const [error, setError] = useState('');
-  if (!native) return null;
+  if (!native || (!native.unavailable && native.status.state !== 'authenticated')) return null;
   async function run(operation: () => Promise<OnboardingResult>) {
     setError('');
     try {
@@ -42,13 +42,13 @@ function NativeSessionControls() {
         </p>
       )}
       <div className='authentication-actions'>
-        <Button
+        {native.unavailable && <Button
           variant='secondary'
           disabled={native.busy || native.loading}
           onClick={() => void run(() => native.refresh())}
         >
           {common('native.refreshSetup')}
-        </Button>
+        </Button>}
         {native.status.state === 'authenticated' && (
           <Button
             variant='secondary'
@@ -66,9 +66,11 @@ function NativeSessionControls() {
 export function AuthenticationContent({
   locale,
   messages,
+  presentation = 'page',
 }: {
   locale: Locale;
   messages: AuthenticationMessages;
+  presentation?: 'page' | 'dialog';
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
@@ -146,7 +148,7 @@ export function AuthenticationContent({
       }}
     >
       <div ref={content} aria-busy={native.busy}>
-        <OnboardingScreenContent key={screenKey} screen={native.screen} />
+        <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation} />
         <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />
         </div>

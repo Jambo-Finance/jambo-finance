@@ -2,11 +2,12 @@ import type {
   SessionActivityInput, SessionLockInput, SessionPolicyStatus,
 } from '../authentication/session-policy-contract';
 
-export interface StaffSessionPort {
+export interface AccountSessionPort {
   status(signal: AbortSignal): Promise<SessionPolicyStatus>;
   activity(input: SessionActivityInput, signal: AbortSignal): Promise<SessionPolicyStatus>;
   lock(input: SessionLockInput, signal: AbortSignal): Promise<SessionPolicyStatus>;
 }
+export type StaffSessionPort = AccountSessionPort;
 
 export type StaffSessionPhase = 'checking' | 'ready' | 'warning' | 'concealed'
   | 'locking' | 'lock-unconfirmed' | 'locked' | 'reauthenticate' | 'denied' | 'unavailable';
@@ -15,16 +16,20 @@ export type StaffSessionSnapshot = Readonly<{
   status: SessionPolicyStatus | null;
   busy: boolean;
   changeSequence: number;
+  /** A supported server response confirmed that the native session is absent. */
+  sessionRequired: boolean;
 }>;
 
-const initial: StaffSessionSnapshot = Object.freeze({ phase: 'checking', status: null, busy: false, changeSequence: 0 });
+const initial: StaffSessionSnapshot = Object.freeze({ phase: 'checking', status: null, busy: false, changeSequence: 0, sessionRequired: false });
 const admitted = (phase: StaffSessionPhase) => phase === 'ready' || phase === 'warning';
+// Preserve the existing same-origin hint channel across client/staff surfaces.
+// It carries no account facts; each receiver reads its own server policy.
+export const sessionChangeChannel = 'jambo-finance.staff-session.changed';
+
+type SessionControllerOptions = { now?: () => number; onConceal?: () => void };
 
 /** Presentation only. Every protected request still needs current server policy. */
-export function createStaffSessionController(port: StaffSessionPort, options: {
-  now?: () => number;
-  onConceal?: () => void;
-} = {}) {
+function createSessionController(port: AccountSessionPort, options: SessionControllerOptions, acceptClient: boolean) {
   const now = options.now ?? (() => performance.now());
   const listeners = new Set<() => void>();
   const changeListeners = new Set<() => void>();
@@ -49,15 +54,15 @@ export function createStaffSessionController(port: StaffSessionPort, options: {
   function stopPending() { epoch++; request?.abort(); request = undefined; }
   function hide(phase: StaffSessionPhase = 'concealed') {
     stopPending();
-    update({ phase, busy: false });
+    update({ phase, busy: false, sessionRequired: false });
     options.onConceal?.(); // Invalidate pending case results before any await.
   }
   function serverTime() { return anchor.server + Math.max(0, now() - anchor.local); }
   function apply(status: SessionPolicyStatus, requestedAt: number) {
     const value = Object.freeze({ ...status });
-    if (value.policy !== 'staff') {
+    if (!['admin', 'staff'].includes(value.policy) && !(acceptClient && value.policy === 'client')) {
       lockIntent = null; options.onConceal?.();
-      update({ status: value, phase: 'denied', busy: false }); return;
+      update({ status: value, phase: 'denied', busy: false, sessionRequired: false }); return;
     }
     const receivedAt = now();
     // Conservatively include the whole round trip. A delayed response must not
@@ -74,11 +79,12 @@ export function createStaffSessionController(port: StaffSessionPort, options: {
     else if (value.state === 'unavailable') phase = 'unavailable';
     else { lockIntent = null; phase = 'reauthenticate'; }
     if (!admitted(phase)) options.onConceal?.();
-    update({ status: value, phase, busy: false });
+    update({ status: value, phase, busy: false, sessionRequired: value.state === 'signed-out' && value.reason === 'SESSION_REQUIRED' });
   }
   function failed(error: unknown) {
     const code = (error as { statusCode?: number })?.statusCode;
-    update({ phase: lockIntent ? 'lock-unconfirmed' : code === 401 ? 'reauthenticate' : code === 403 ? 'denied' : 'unavailable', busy: false });
+    update({ phase: lockIntent ? 'lock-unconfirmed' : code === 401 ? 'reauthenticate' : code === 403 ? 'denied' : 'unavailable', busy: false,
+      sessionRequired: code === 401 });
     options.onConceal?.();
   }
   async function refresh() {
@@ -170,4 +176,17 @@ export function createStaffSessionController(port: StaffSessionPort, options: {
     nextCheckDelay, tick, dispose };
 }
 
+/** Staff consumers retain their strict policy requirement. */
+export function createStaffSessionController(port: StaffSessionPort, options: SessionControllerOptions = {}) {
+  return createSessionController(port, options, false);
+}
+
+/** Own-account consumers accept whichever current policy the server selected. */
+export function createAccountSessionController(port: AccountSessionPort, options: SessionControllerOptions = {}) {
+  return createSessionController(port, options, true);
+}
+
+export type AccountSessionController = ReturnType<typeof createAccountSessionController>;
+export type AccountSessionPhase = StaffSessionPhase;
+export type AccountSessionSnapshot = StaffSessionSnapshot;
 export type StaffSessionController = ReturnType<typeof createStaffSessionController>;

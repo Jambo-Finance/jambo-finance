@@ -24,6 +24,8 @@ const staffResource = { policy: 'staff', action: 'resource' };
 const founderExport = { policy: 'staff', action: 'founder-original-export' };
 const sourceNames = [
   'database/authentication', 'database/session-references', 'database/sign-in-policy',
+  'database/staff-access', 'database/staff-workspace', 'database/audit-events', 'database/tax-filing-cases',
+  'server/staff-session/policy-selection', 'server/staff-session/founder-evidence',
   'server/authentication/options', 'server/authentication/session-policy',
   'server/authentication/current-session', 'server/authentication/session-access',
 ];
@@ -86,12 +88,13 @@ async function loadRuntime(pool) {
     return first;
   }
   return { database, auth, person, hashes,
+    ...named('server/staff-session/policy-selection'),
     ...named('server/authentication/current-session'),
     ...named('server/authentication/session-access') };
 }
 
 test('resource session policy uses current proof, server deadlines and the caller transaction', { timeout: 120_000 }, async t => {
-  const fixture = await createFixture(), owner = fixture.pool;
+  const fixture = await createFixture({ workspace: true }), owner = fixture.pool;
   let pool, runtime, complete = false, expectedCases = 0;
   const cases = [], waits = [], requests = new AsyncLocalStorage();
   t.after(async () => {
@@ -116,6 +119,7 @@ test('resource session policy uses current proof, server deadlines and the calle
   for (const table of ['user', 'session', 'account', 'two_factor', 'passkey', 'rate_limit', 'verification', 'session_reference', 'sign_in_policy']) {
     await owner.query(`GRANT SELECT,INSERT,UPDATE,DELETE ON public."${table}" TO ${role}`);
   }
+  await owner.query(`GRANT SELECT ON public.staff_access,public.staff_workspace_membership,public.audit_event TO ${role}`);
   pool = new Pool({ ...owner.options, user: role, max: 4, statement_timeout: 10_000 });
   pool.on('connect', client => {
     const realQuery = client.query;
@@ -160,6 +164,9 @@ test('resource session policy uses current proof, server deadlines and the calle
     assert.equal(outcome.ok, false); assert.equal(outcome.error.statusCode, status); assert.equal(outcome.error.body.code, code);
   }
   async function policy(person, method = 'totp') {
+    // Most existing cases deliberately exercise ordinary staff timing. Retained
+    // presence is fixture data, not a claim of real staff admission.
+    await owner.query(`INSERT INTO staff_access(user_id,status) VALUES($1,'suspended') ON CONFLICT(user_id) DO NOTHING`, [person.id]);
     person.authenticatorVersion ??= randomUUID(); person.recoveryVersion ??= randomUUID();
     await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
       recovery_codes_acknowledged_version=$3 WHERE id=$1`, [person.id, person.authenticatorVersion, person.recoveryVersion]);
@@ -202,6 +209,15 @@ test('resource session policy uses current proof, server deadlines and the calle
       absolute_expires_at=clock.now+$3*interval '1 second',last_activity_at=clock.now-$4*interval '1 second' FROM clock WHERE sign_in_id=$1`,
     [person.signInId, signedInAgo, absoluteAfter, activityAgo]);
     await owner.query(`UPDATE session SET factor_verified_at=clock_timestamp()-$2*interval '1 second' WHERE id=$1`, [person.session.id, factorAgo]);
+  }
+  const selectedResource = { policy: (transaction, userId) => runtime.selectApplicationSessionPolicy(transaction, userId), action: 'resource' };
+  async function privileged({ founder = true, admin = true } = {}) {
+    const person = await ready();
+    if (founder) await owner.query(`UPDATE staff_access SET status='active',can_handle_support=true,can_manage_support=true WHERE user_id=$1`, [person.id]);
+    if (admin) await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state,revision) VALUES($1,'admin','active',1)`, [person.id]);
+    await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,staff_status,can_handle_support,can_manage_support)
+      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.id, randomUUID()]);
+    return person;
   }
 
   await check('restricted policy login has no schema or role administration powers', async () => {
@@ -309,6 +325,83 @@ test('resource session policy uses current proof, server deadlines and the calle
     assert(idleDuration>899_000&&idleDuration<=900_000);
     const locked=await runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId},'client');
     assert.equal(locked.policy,'client');assert.equal(locked.reason,'SESSION_LOCKED');
+  });
+  await check('current founder and independent active Workspace Admin each receive the30-minute policy across status and resources', async () => {
+    for (const roles of [{ founder: true, admin: false }, { founder: false, admin: true }]) {
+      const person = await privileged(roles);
+      await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+      const status = await runtime.readSessionPolicyStatus(person.headers);
+      assert.equal(status.policy, 'admin'); assert.equal(status.state, 'active');
+      assert.equal((await lockedOperation(person, selectedResource)).policy, 'admin');
+      const activity = (await owner.query('SELECT last_activity_at FROM sign_in_policy WHERE sign_in_id=$1', [person.signInId])).rows[0].last_activity_at;
+      assert.equal(Date.parse(status.idleExpiresAt) - activity.getTime(), 1_800_000);
+      assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 60_000);
+    }
+  });
+  await check('Admin warning starts at29minutes and expiry at30minutes cannot be revived by activity', async () => {
+    const person = await privileged();
+    await times(person, { signedInAgo: 3600, activityAgo: 1741, absoluteAfter: 25_200 });
+    assert.equal((await runtime.readSessionPolicyStatus(person.headers)).state, 'warning');
+    assert.equal((await lockedOperation(person, selectedResource)).state, 'warning');
+    await times(person, { signedInAgo: 3600, activityAgo: 1801, absoluteAfter: 25_200 });
+    const expired = await runtime.readSessionPolicyStatus(person.headers);
+    assert.equal(expired.policy, 'admin'); assert.equal(expired.reason, 'SESSION_IDLE_EXPIRED');
+    expectDenied(await observe(() => lockedOperation(person, selectedResource)).done, 'SESSION_IDLE_EXPIRED');
+    expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,
+      { signInId: person.signInId, revision: person.revision })).done, 'SESSION_IDLE_EXPIRED');
+  });
+  await check('Admin foreground activity uses the same30-minute SQL predicate without extending absolute lifetime', async () => {
+    const person = await privileged();
+    await times(person, { signedInAgo: 3600, activityAgo: 1741, absoluteAfter: 25_200 });
+    const before = await runtime.readSessionPolicyStatus(person.headers);
+    const after = await runtime.recordSessionActivity(person.headers, { signInId: person.signInId, revision: before.revision });
+    assert.equal(after.policy, 'admin'); assert.equal(after.state, 'active');
+    assert.equal(after.absoluteExpiresAt, before.absoluteExpiresAt);
+    const remaining = Date.parse(after.idleExpiresAt) - Date.parse(after.serverNow);
+    assert(remaining > 1_799_000 && remaining <= 1_800_000);
+    const locked = await runtime.lockCurrentSignIn(person.headers, { signInId: person.signInId });
+    assert.equal(locked.policy, 'admin'); assert.equal(locked.reason, 'SESSION_LOCKED');
+    expectDenied(await observe(() => lockedOperation(person, selectedResource)).done, 'SESSION_LOCKED');
+  });
+  await check('suspended case authority preserves independent active Admin timing but losing both immediately tightens to staff', async () => {
+    const person = await privileged();
+    await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+    await owner.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
+    assert.equal((await runtime.readSessionPolicyStatus(person.headers)).policy, 'admin');
+    await owner.query(`UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1`, [person.id]);
+    const tightened = await runtime.readSessionPolicyStatus(person.headers);
+    assert.equal(tightened.policy, 'staff'); assert.equal(tightened.reason, 'SESSION_IDLE_EXPIRED');
+    expectDenied(await observe(() => lockedOperation(person, selectedResource)).done, 'SESSION_IDLE_EXPIRED');
+    expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,
+      { signInId: person.signInId, revision: person.revision })).done, 'SESSION_IDLE_EXPIRED');
+  });
+  for (const operationKind of ['status', 'activity', 'resource']) await check(`role removal winning the user-lock wait selects current staff timing for ${operationKind}`, async () => {
+    const person = await privileged(), gate = await owner.connect(); let operation;
+    await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+    try {
+      await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [person.id]);
+      operation = observe(() => operationKind === 'status' ? runtime.readSessionPolicyStatus(person.headers)
+        : operationKind === 'activity' ? runtime.recordSessionActivity(person.headers, { signInId: person.signInId, revision: person.revision })
+          : lockedOperation(person, selectedResource));
+      await waitForBlock(operation, gate.processID);
+      await gate.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
+      await gate.query(`UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1`, [person.id]);
+      await gate.query('COMMIT');
+      const result = await operation.done;
+      if (operationKind === 'status') {
+        assert.equal(result.ok, true); assert.equal(result.value.policy, 'staff'); assert.equal(result.value.reason, 'SESSION_IDLE_EXPIRED');
+      } else expectDenied(result, 'SESSION_IDLE_EXPIRED');
+    } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
+  });
+  await check('Admin idle policy preserves five-minute founder-export assurance and the eight-hour maximum', async () => {
+    const person = await privileged();
+    await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200, factorAgo: 301 });
+    assert.equal((await lockedOperation(person, selectedResource)).state, 'active');
+    expectDenied(await observe(() => lockedOperation(person,
+      { ...selectedResource, action: 'founder-original-export' })).done, 'STEP_UP_REQUIRED');
+    await times(person, { signedInAgo: 28_801, activityAgo: 2, absoluteAfter: -1 });
+    const expired = await runtime.readSessionPolicyStatus(person.headers);
+    assert.equal(expired.policy, 'admin'); assert.equal(expired.reason, 'SESSION_ABSOLUTE_EXPIRED');
   });
   await check('status polling never changes activity, revision or absolute lifetime', async () => {
     const person = await ready();

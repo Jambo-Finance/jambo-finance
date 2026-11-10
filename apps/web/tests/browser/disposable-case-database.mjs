@@ -173,11 +173,14 @@ export async function createDisposableCaseDatabase(...args) {
 
 /** Fresh role, exact proposed runtime grants. No existing target is accepted. */
 export async function createDisposableRestrictedCaseDatabase(...args) {
-  requireThat(args.length === 0, 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED');
-  return createDatabase('restricted');
+  const options = args[0];
+  requireThat(args.length === 0 || (args.length === 1 && options
+    && Object.getPrototypeOf(options) === Object.prototype && Object.keys(options).length === 1
+    && options.workspace === true), 'DISPOSABLE_CASE_OPTIONS_NOT_SUPPORTED');
+  return createDatabase('restricted', options?.workspace === true);
 }
 
-async function createDatabase(runtimeProfile) {
+async function createDatabase(runtimeProfile, workspacePolicy = false) {
   const composition = await reviewedComposition();
   await unchanged(composition);
   const fixture = await createFixture({ schema: 'empty' });
@@ -230,6 +233,7 @@ async function createDatabase(runtimeProfile) {
       // The role is fresh: no earlier broad fixture grants can conceal a missing
       // permission. This branch never changes credentials or permissions in Neon.
       for (const statement of buildNeonRuntimeGrantStatements(roles.runtime)) await owner.query(statement);
+      if (workspacePolicy) await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${quote(roles.runtime)}`);
     } else {
       // Legacy fixture lifecycle permissions remain available for unrelated
       // browser tests. They are not the release or restricted-acceptance profile.
@@ -278,6 +282,7 @@ async function createDatabase(runtimeProfile) {
       port: fixture.pool.options.port, database: 'postgres', runtimeRole: roles.runtime,
       migrationOwner: roles.migration, operatorRole: roles.operator });
     const metadata = Object.freeze({ runtimeProfile, serverVersionNum: identity.serverVersionNum,
+      ...(workspacePolicy ? { workspacePolicy: true } : {}),
       history: Object.freeze(history.map(Object.freeze)),
       tables: Object.freeze(tables.map(Object.freeze)), runtimeRole: roles.runtime,
       migrationOwner: roles.migration, operatorRole: roles.operator });

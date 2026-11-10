@@ -12,6 +12,9 @@ const source = await readFile(new URL('../../src/server/staff-session/http-handl
 const compiled = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
 } }).outputText;
+const transportSource = ts.transpileModule(await readFile(new URL('../../src/server/authentication/session-policy-handler.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText;
 const { Headers, Request, Response, ReadableStream, TextDecoder, TextEncoder,
   Uint8Array, AbortController, setTimeout, clearTimeout } = globalThis;
 const origin = 'http://localhost:59000';
@@ -30,6 +33,12 @@ function fixture({ authorize, service } = {}) {
     }]));
   const dependencies = { 'server-only': {}, 'better-auth/api': { isAPIError },
     '../authentication/session-access': operations };
+  const transport = { exports: {} };
+  new Function('module', 'exports', 'require', transportSource)(transport, transport.exports, name => {
+    assert(Object.hasOwn(dependencies, name), `Unexpected transport import ${name}`);
+    return dependencies[name];
+  });
+  dependencies['../authentication/session-policy-handler'] = transport.exports;
   const loadedModule = { exports: {} };
   const load = name => { assert.ok(Object.hasOwn(dependencies, name), `Unexpected import ${name}`); return dependencies[name]; };
   new Function('module', 'exports', 'require', 'Response', 'Headers', 'TextDecoder', 'Uint8Array',

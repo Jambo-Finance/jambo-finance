@@ -124,18 +124,8 @@ function createAuthentication() {
             plugin, runAuthenticationTransaction, async (headers) => {
               // Resolve outside the native transaction and avoid a module
               // initialization cycle through current-session → this server.
-              const [{ resolveCurrentSession }, { recheckSessionAccess }, { selectApplicationSessionPolicy }] = await Promise.all([
-                import('./current-session'), import('./session-access'),
-                import('../staff-session/policy-selection'),
-              ]);
-              const binding = await resolveCurrentSession(headers);
-              return {
-                userId: binding.userId,
-                async recheck(transaction) {
-                  const policy = await selectApplicationSessionPolicy(transaction, binding.userId);
-                  await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
-                },
-              };
+              const { preparePasskeyEnrollment } = await import('./passkey-enrollment-access');
+              return preparePasskeyEnrollment(headers);
             },
           ) : plugin,
       ),

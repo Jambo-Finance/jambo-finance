@@ -9,7 +9,8 @@ import { VerificationCodeField } from '@/components/controls/verification-code-f
 import { Link, useRouter } from '@/localization/navigation';
 import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
 import type { AuthenticationScreen } from './contracts';
-import { inspectPasskeyAvailability, type PasskeyAvailability } from './passkey-capability';
+import type { PasskeyAvailability } from './passkey-capability';
+import { usePasskeyAvailability } from './use-passkey-availability';
 import { canOpenAccountSetupScreen, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
 
 function useOnboardingNavigation() {
@@ -75,16 +76,6 @@ function Messages({ error, notice }: { error:string; notice:string }) {
 }
 function Actions({ children }: { children:ReactNode }) { return <div className='authentication-actions'>{children}</div>; }
 function readFormText(form:HTMLFormElement, name:string) { return String(new FormData(form).get(name) ?? ''); }
-
-function usePasskeyAvailability() {
-  const [availability, setAvailability] = useState<PasskeyAvailability | 'checking'>('checking');
-  useEffect(()=>{
-    let current = true;
-    void inspectPasskeyAvailability().then(value=>{ if (current) setAvailability(value); });
-    return ()=>{ current = false; };
-  },[]);
-  return availability;
-}
 
 function PasskeyAvailabilityNotice({ availability }: { availability:PasskeyAvailability | 'checking' }) {
   const common = useTranslations('Common');
@@ -376,7 +367,7 @@ function SetupCompletePanel() {
   </div>;
 }
 
-function SignInPanel() {
+function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
@@ -384,8 +375,16 @@ function SignInPanel() {
   const common = useTranslations('Common');
   const availability = usePasskeyAvailability();
   if (!native) return null;
+  const prioritizePasskey = preferPasskey && availability !== 'unsupported';
+  const passkeyAction = <>
+    <PasskeyAvailabilityNotice availability={availability} />
+    {availability !== 'unsupported' && <Actions><Button variant={prioritizePasskey ? 'primary' : 'secondary'}
+      disabled={action.pending || native.busy || availability === 'checking'} data-sign-in-method='passkey'
+      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>}
+  </>;
   return <div className='authentication-form'>
     {native.emailVerification === 'verified' && <p className='authentication-status' data-tone='success' role='status'>{common('native.emailVerified')}</p>}
+    {preferPasskey && <><Messages error={action.error} notice={action.notice} />{passkeyAction}</>}
     <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
       event.preventDefault();
       const form = event.currentTarget;
@@ -398,12 +397,11 @@ function SignInPanel() {
         autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254}
         disabled={action.pending || native.busy} />
       <CurrentPasswordField signIn disabled={action.pending || native.busy} />
-      <Messages error={action.error} notice={action.notice} />
-      <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
+      {!preferPasskey && <Messages error={action.error} notice={action.notice} />}
+      <Actions><Button type='submit' variant={prioritizePasskey ? 'secondary' : 'primary'}
+        disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
     </form>
-    <PasskeyAvailabilityNotice availability={availability} />
-    {availability !== 'unsupported' && <Actions><Button variant='secondary' disabled={action.pending || native.busy || availability === 'checking'}
-      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>}
+    {!preferPasskey && passkeyAction}
     <Link href='/forgot-password' className='authentication-secondary-link'>{t('forgotPassword')}</Link>
     <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
       onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
@@ -448,12 +446,16 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen }: { screen:AuthenticationScreen }) {
+export function OnboardingScreenContent({ screen, presentation = 'page' }: {
+  screen: AuthenticationScreen;
+  presentation?: 'page' | 'dialog';
+}) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
   const controller = useAuthenticationFlow();
   const Panel = panels[screen];
   const native = controller.native;
+  const compactSignIn = presentation === 'dialog' && screen === 'sign-in';
   const nativeAccount = native?.status.state === 'authenticated' ? native.status : undefined;
   const nativeScreenAllowed = ['registration','email-verification','sign-in','challenge'].includes(screen)
     || (nativeAccount?.account.emailVerified === true && (
@@ -468,9 +470,9 @@ export function OnboardingScreenContent({ screen }: { screen:AuthenticationScree
     : screen in onboardingRoutes && canOpenAccountSetupScreen(screen as AccountSetupScreen,controller.progress);
   return <>
     {screen in onboardingRoutes && <p className='authentication-step'>{common('step',{current:onboardingScreens.indexOf(screen as AccountSetupScreen)+1,total:onboardingScreens.length})}</p>}
-    <h1 tabIndex={-1} className='authentication-heading'>{t('heading')}</h1>
-    <p className='authentication-description'>{t('description')}</p>
-    {screenAllowed ? <Panel /> : <div className='authentication-form'>
+    <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
+    {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
+    {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>
         : <Button asChild><Link href='/register'>{common('start')}</Link></Button>}</Actions>

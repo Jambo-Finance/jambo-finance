@@ -1,5 +1,18 @@
 {
   "skipToContent": "Skip to main content",
+  "Reauthentication": {
+    "title": "Sign in again",
+    "description": "This page is hidden. Sign in again to continue.",
+    "close": "Close sign-in",
+    "reopen": "Reopen sign-in",
+    "fullSignIn": "Open sign-in page",
+    "checking": "Checking your access…",
+    "unavailable": "We could not confirm your access. Try again.",
+    "retry": "Try again",
+    "setupRequired": "Finish setting up your account on the sign-in page.",
+    "recoveryRestricted": "Signing in with a recovery code cannot reopen this page. Use a passkey, or your password and authenticator code.",
+    "accessDenied": "You do not currently have access to this page."
+  },
   "Slideshow": {
     "pause": "Pause landscape slideshow",
     "play": "Play landscape slideshow"

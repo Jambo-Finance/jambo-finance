@@ -8,6 +8,7 @@ import { getNeonRuntimeProfile, buildNeonRuntimeGrantStatements } from '../../sc
 import { createDisposableRestrictedCaseDatabase, getDisposableCaseDatabase,
   closeDisposableCaseDatabase, assertDisposableCaseDatabaseClosed } from '../browser/disposable-case-database.mjs';
 import { createLocalAuthRuntime } from '../browser/local-auth-runtime.mjs';
+import { findCapturedVerificationCode } from '../browser/captured-verification.mjs';
 import { createSoftwareAuthenticator } from './passkey-authenticator.mjs';
 
 const require = createRequire(import.meta.url);
@@ -73,7 +74,7 @@ async function observeSqlErrors(pool) {
 
 test('actual native Auth accepts the shared restricted runtime profile and exposes missing grants',
   { timeout: 120_000 }, async t => {
-    const handle = await createDisposableRestrictedCaseDatabase();
+    const handle = await createDisposableRestrictedCaseDatabase({ workspace: true });
     const target = getDisposableCaseDatabase(handle), owner = target.ownerPool;
     let local, externalAttempts = 0;
     t.after(async () => {
@@ -123,12 +124,14 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       await local.settle();
       const message = local.messages.find(value => value.to === recipient);
       assert.ok(message, 'The configured email transport must capture the actual native verification message.');
-      const link = message.text.match(/https?:\/\/[^\s<>"']+/)?.[0];
-      const location = new URL(link);
-      assert.equal(location.origin, origin); assert.equal(location.pathname, '/api/auth/verify-email');
-      assert.ok(location.searchParams.get('token'));
-      const verified = await call('', undefined, new CookieJar(), { url: location.href });
-      assert.ok([200, 302].includes(verified.status));
+      const otp = findCapturedVerificationCode(message);
+      const verified = await call('/email-otp/verify-email', { email: recipient, otp });
+      successful(verified);
+      assert.equal(verified.data.status, true);
+      assert.equal(verified.data.token, null);
+      assert.equal(verified.data.user.email, recipient);
+      assert.equal(verified.data.user.emailVerified, true);
+      assert.equal(verified.response.headers.getSetCookie().length, 0);
     }
     async function signInWithTotp(jar = new CookieJar()) {
       const pending = await call('/sign-in/email', { email, password }, jar);
@@ -190,7 +193,9 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       let result;
       try { result = await call('/sign-in/email', { email, password }); }
       finally { await owner.query(`GRANT INSERT ON public.session_reference TO "${target.settings.runtimeRole}"`); }
-      assert.equal(result.status, 500);
+      assert.equal(result.status, 503);
+      assert.equal(result.data.code, 'PASSWORD_OPERATION_UNAVAILABLE');
+      assert.equal(result.response.headers.getSetCookie().length, 0);
       assert.ok(errors.slice(start).some(error => error.code === '42501' && error.table === 'session_reference'));
       assert.deepEqual(await ownedState(), before);
       assert.equal((await call('/get-session', undefined, result.jar)).data, null);
