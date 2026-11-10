@@ -1,0 +1,254 @@
+import type { AccountProfile } from '../authentication/account-contract';
+import { createAuthenticationClient, type AuthenticationRequestResult } from '../authentication/authentication-client';
+import { notifySessionChange } from '../authentication/session-change';
+import type { AccountSetupStatus } from '../authentication/contracts';
+import { reauthenticationProof, type ReauthenticationBinding, type ReauthenticationResult } from '../authentication/reauthentication-state';
+import { createAccountSessionController, type AccountSessionPort } from '../staff-session/controller';
+import { createAccountSessionHttpPort } from '../staff-session/http-client';
+import { createAccountClient, AccountRequestError, type AccountClient } from './account-client';
+import { createIntakeClient, type IntakeClient } from './intake-client';
+import { createIntakeController } from './intake-controller';
+
+type Snapshot = Readonly<{
+  phase: 'checking' | 'active' | 'concealed' | 'unavailable' | 'signing-out' | 'logout-unconfirmed' | 'signed-out';
+  profile: AccountProfile | null;
+  error: string | null;
+  refreshing: boolean;
+  reauthenticationKey: number | null;
+  reauthenticationMode: 'inline' | 'dialog' | null;
+  reauthenticationOpen: boolean;
+}>;
+const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, error: null, refreshing: false,
+  reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
+const allowed = (phase: string) => phase === 'ready' || phase === 'warning';
+
+/** In-memory account boundary. Services still authorize every protected action. */
+export function createClientAccountController(options: {
+  origin: string;
+  account?: AccountClient;
+  intake?: IntakeClient;
+  session?: AccountSessionPort;
+  signOut?: () => Promise<AuthenticationRequestResult>;
+}) {
+  const account = options.account ?? createAccountClient();
+  const logout = options.signOut ?? (() => createAuthenticationClient(options.origin).signOut());
+  let snapshot = initial, epoch = 0, reauthenticationSequence = 0, disposed = false;
+  let request: AbortController | undefined;
+  let viewer: string | null = null;
+  let lastAdmission: ReauthenticationBinding | null = null;
+  let reauthenticationBinding: ReauthenticationBinding | null = null;
+  let announcedSession: string | null = null;
+  let logoutPromise: Promise<boolean> | undefined;
+  let sessionRecheck: Promise<void> | undefined;
+  const listeners = new Set<() => void>();
+  const intake = createIntakeController(options.intake ?? createIntakeClient(), { onViewerChanged: () => deny() });
+  const logoutState = () => snapshot.phase === 'signing-out' || snapshot.phase === 'logout-unconfirmed' || snapshot.phase === 'signed-out';
+  function update(patch: Partial<Snapshot>) {
+    if (disposed) return;
+    snapshot = Object.freeze({ ...snapshot, ...patch });
+    listeners.forEach(listener => listener());
+  }
+  function conceal() {
+    epoch++; request?.abort(); request = undefined;
+    intake.conceal();
+    // Session-panel cleanup also conceals. It cannot erase the native logout
+    // outcome or remount an admission path after an uncertain/confirmed logout.
+    update({ phase: logoutState() ? snapshot.phase : 'concealed', profile: null, error: null, refreshing: false });
+  }
+  function invalidate() { conceal(); viewer = null; lastAdmission = null; intake.invalidate(); }
+  function deny() { invalidate(); update({ phase: 'unavailable', error: 'SESSION_REQUIRED' }); }
+  const session = createAccountSessionController(options.session ?? createAccountSessionHttpPort(), {
+    onConceal() {
+      conceal();
+      // The initial constructor invokes no callback before session is assigned.
+      const phase = session.getSnapshot().phase;
+      if (!logoutState() && (phase === 'denied' || phase === 'unavailable')) update({ phase: 'unavailable', error: 'ACCOUNT_UNAVAILABLE' });
+    },
+  });
+  function recheckSession() {
+    if (sessionRecheck) return sessionRecheck;
+    conceal();
+    sessionRecheck = Promise.resolve().then(async () => {
+      try {
+        await session.refresh();
+        // Conflicting server responses are not permission to retry forever.
+        // Leave the concealed account recoverable through an explicit Retry.
+        if (!disposed && snapshot.phase === 'concealed' && !logoutState()
+          && snapshot.reauthenticationKey === null && allowed(session.getSnapshot().phase)) {
+          update({ phase: 'unavailable', error: 'ACCOUNT_UNAVAILABLE' });
+        }
+      } finally { sessionRecheck = undefined; }
+    });
+    return sessionRecheck;
+  }
+  async function admit() {
+    if (disposed || logoutPromise || logoutState() || snapshot.reauthenticationKey !== null || !allowed(session.getSnapshot().phase)) return;
+    request?.abort(); const active = request = new AbortController(), started = ++epoch;
+    update({ phase: 'checking', profile: null, error: null, refreshing: false });
+    try {
+      const profile = await account.profile(active.signal);
+      if (disposed || active.signal.aborted || started !== epoch || !allowed(session.getSnapshot().phase)) return;
+      if (profile.session.signInId !== session.getSnapshot().status?.signInId
+        || profile.session.policy !== session.getSnapshot().status?.policy) {
+        // A native cookie changed between the policy read and profile read.
+        // Rebind timing and identity together before revealing either account.
+        session.invalidate(); await session.resume(); return;
+      }
+      if (viewer !== null && viewer !== profile.viewer.userId) intake.invalidate();
+      viewer = profile.viewer.userId;
+      lastAdmission = { userId: profile.viewer.userId, sessionId: profile.viewer.sessionId, signInId: profile.session.signInId! };
+      update({ phase: 'active', profile, error: null });
+      if (disposed || started !== epoch || snapshot.phase !== 'active') return;
+      await intake.open(profile.viewer.userId);
+    } catch (error) {
+      if (disposed || active.signal.aborted || started !== epoch) return;
+      intake.conceal();
+      if (error instanceof AccountRequestError && error.statusCode === 401) {
+        void recheckSession(); return;
+      }
+      update({ phase: 'unavailable', profile: null, error: error instanceof AccountRequestError ? error.code : 'ACCOUNT_UNAVAILABLE' });
+    }
+  }
+  let wasAllowed = false;
+  const stopSession = session.subscribe(() => {
+    const active = allowed(session.getSnapshot().phase);
+    if (active && !wasAllowed) { wasAllowed = true; if (!sessionRecheck) void admit(); }
+    else if (!active) wasAllowed = false;
+  });
+  const stopIntake = intake.subscribe(() => {
+    const value = intake.getSnapshot();
+    if (snapshot.phase === 'active' && value.phase === 'unavailable'
+      && (value.error === 'UNAUTHORIZED' || value.error === 'FORBIDDEN')) {
+      // Recheck account access after a private operation loses access. A case
+      // revocation may leave the own account usable; a session lock must conceal it.
+      void recheckSession();
+    }
+  });
+  async function refreshProfile(): Promise<AccountProfile | null> {
+    const previous = snapshot.profile;
+    if (disposed || snapshot.phase !== 'active' || !previous || logoutPromise || !allowed(session.getSnapshot().phase)) return null;
+    request?.abort(); const active = request = new AbortController(), started = ++epoch;
+    update({ refreshing: true });
+    try {
+      const profile = await account.profile(active.signal);
+      if (disposed || active.signal.aborted || started !== epoch || !allowed(session.getSnapshot().phase)) return null;
+      if (profile.viewer.userId !== previous.viewer.userId || profile.viewer.sessionId !== previous.viewer.sessionId) {
+        deny(); return null;
+      }
+      if (profile.session.signInId !== session.getSnapshot().status?.signInId
+        || profile.session.policy !== session.getSnapshot().status?.policy) {
+        session.invalidate(); await session.resume(); return null;
+      }
+      update({ profile, refreshing: false });
+      return profile;
+    } catch (error) {
+      if (!disposed && !active.signal.aborted && started === epoch) {
+        conceal();
+        if (error instanceof AccountRequestError && error.statusCode === 401) void recheckSession();
+        else update({ phase: 'unavailable', error: 'ACCOUNT_UNAVAILABLE' });
+      }
+      return null;
+    }
+  }
+  async function signOut(): Promise<boolean> {
+    if (disposed) return false;
+    if (logoutPromise) return logoutPromise;
+    invalidate(); session.invalidate(); update({ phase: 'signing-out' });
+    logoutPromise = Promise.resolve().then(async () => {
+      try {
+        const result = await logout();
+        if (disposed) return false;
+        if (result.error || !result.data || typeof result.data !== 'object'
+          || !('success' in result.data) || result.data.success !== true) {
+          update({ phase: 'logout-unconfirmed', profile: null }); return false;
+        }
+        notifySessionChange();
+        invalidate(); session.invalidate(); update({ phase: 'signed-out', reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
+        return true;
+      } catch {
+        if (!disposed) update({ phase: 'logout-unconfirmed', profile: null });
+        return false;
+      } finally { logoutPromise = undefined; }
+    });
+    return logoutPromise;
+  }
+  function exitReauthentication() {
+    reauthenticationBinding = null;
+    invalidate(); session.conceal();
+    // Keep the private render gate closed until the fixed own-account document
+    // navigation destroys this controller, even if that URL is already current.
+    update({ reauthenticationOpen: false });
+  }
+  async function resumeAfterReauthentication(status: AccountSetupStatus): Promise<ReauthenticationResult> {
+    const proof = reauthenticationProof(status), key = snapshot.reauthenticationKey;
+    if (disposed || !proof || key === null || snapshot.reauthenticationMode !== 'dialog' || !snapshot.reauthenticationOpen) return 'ignored';
+    const previous = reauthenticationBinding;
+    if (previous?.userId === proof.userId && proof.sessionId === previous.sessionId) return 'unavailable';
+    if (announcedSession !== proof.sessionId) { announcedSession = proof.sessionId; notifySessionChange(); }
+    if (!previous || proof.userId !== previous.userId) {
+      // This deliberately signed-in account gets its own landing page. It must
+      // not inherit the old account's case, draft or continuation intent.
+      exitReauthentication(); return 'account-changed';
+    }
+    await session.resume();
+    if (disposed || snapshot.reauthenticationKey !== key || !snapshot.reauthenticationOpen) return 'ignored';
+    const current = session.getSnapshot();
+    if (!allowed(current.phase)) return current.phase === 'denied' ? 'forbidden' : 'unavailable';
+    request?.abort(); const active = request = new AbortController(), started = ++epoch;
+    try {
+      const profile = await account.profile(active.signal);
+      if (disposed || active.signal.aborted || started !== epoch || snapshot.reauthenticationKey !== key || !snapshot.reauthenticationOpen) return 'ignored';
+      const policy = session.getSnapshot();
+      // A native rotation may change a session ID inside one sign-in group.
+      // Requiring a new retained group proves this is a full new sign-in.
+      if (!allowed(policy.phase) || profile.viewer.userId !== proof.userId || profile.viewer.sessionId !== proof.sessionId
+        || profile.session.signInId === previous.signInId || profile.session.signInId !== policy.status?.signInId
+        || profile.session.policy !== policy.status?.policy) return 'unavailable';
+      viewer = proof.userId;
+      lastAdmission = { userId: proof.userId, sessionId: proof.sessionId, signInId: profile.session.signInId! };
+      reauthenticationBinding = null;
+      update({ phase: 'active', profile, error: null, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
+      if (!disposed && started === epoch && snapshot.phase === 'active') await intake.open(proof.userId);
+      return 'resumed';
+    } catch (error) {
+      if (disposed || active.signal.aborted || started !== epoch || snapshot.reauthenticationKey !== key || !snapshot.reauthenticationOpen) return 'ignored';
+      return error instanceof AccountRequestError && error.statusCode === 403 ? 'forbidden' : 'unavailable';
+    }
+  }
+  return {
+    session, intake,
+    getSnapshot: () => snapshot,
+    getServerSnapshot: () => initial,
+    subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    conceal, invalidate, deny, refreshProfile, signOut,
+    reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
+      if (disposed || logoutPromise || logoutState()) return;
+      reauthenticationBinding = lastAdmission;
+      conceal(); session.invalidate();
+      update({ reauthenticationKey: ++reauthenticationSequence, reauthenticationMode: mode, reauthenticationOpen: mode === 'dialog' });
+    },
+    closeReauthentication() {
+      if (snapshot.reauthenticationMode !== 'dialog') return;
+      conceal(); session.conceal(); update({ reauthenticationOpen: false });
+    },
+    reopenReauthentication() {
+      if (snapshot.reauthenticationMode !== 'dialog' || disposed) return;
+      conceal(); session.invalidate(); update({ reauthenticationKey: ++reauthenticationSequence, reauthenticationOpen: true });
+    },
+    resumeAfterReauthentication, exitReauthentication,
+    completeReauthentication() {
+      notifySessionChange();
+      session.invalidate();
+      update({ reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
+    },
+    async refresh() {
+      if (sessionRecheck) await sessionRecheck;
+      if (!disposed && !logoutPromise && snapshot.phase !== 'logout-unconfirmed') await session.resume();
+    },
+    dispose() {
+      if (disposed) return;
+      invalidate(); stopSession(); stopIntake(); session.dispose(); intake.dispose(); disposed = true; listeners.clear();
+    },
+  };
+}
+export type ClientAccountController = ReturnType<typeof createClientAccountController>;

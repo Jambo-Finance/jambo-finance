@@ -1,0 +1,52 @@
+{
+  "Metadata": {
+    "title": "My account | Jambo Finance",
+    "description": "Your Jambo Finance account, sign-in security and basic intake draft."
+  },
+  "title": "My account",
+  "description": "Check your account details and start or resume your basic intake draft.",
+  "skipToContent": "Skip to account content",
+  "sections": {
+    "profile": "Profile",
+    "security": "Account security",
+    "intake": "Basic intake"
+  },
+  "intake": {
+    "title": "Basic intake draft",
+    "description": "Save your basic answers and return to them later. Saving a draft does not submit it for tax preparation.",
+    "open": "Start basic intake",
+    "continue": "Continue basic intake",
+    "empty": "You have no basic intake draft yet."
+  },
+  "access": {
+    "checking": "Checking account access…",
+    "signInRequired": "Sign in to view your account.",
+    "continueSignIn": "Sign in",
+    "setupRequired": "Finish account setup to continue.",
+    "continueSetup": "Continue account setup",
+    "unavailable": "We could not load your account. Try again.",
+    "retry": "Try again",
+    "signOutPending": "Signing out…",
+    "logoutUnconfirmed": "We could not confirm that you signed out. Try again.",
+    "retryLogout": "Try signing out again"
+  },
+  "session": {
+    "checking": "Checking your access…",
+    "warningTitle": "Your session will lock soon",
+    "warningBody": "If you are still using your account, choose Keep working.",
+    "keepWorking": "Keep working",
+    "lockNow": "Lock now",
+    "lockedTitle": "Session locked",
+    "lockedBody": "Sign in again to continue.",
+    "signIn": "Sign in again",
+    "checkAgain": "Check access again",
+    "unavailable": "We could not confirm your access. Try again.",
+    "locking": "Locking session…",
+    "lockUnconfirmedTitle": "Lock not confirmed",
+    "lockUnconfirmedBody": "We could not confirm the lock. Try again.",
+    "retryLock": "Try locking again",
+    "deniedTitle": "Account access is unavailable",
+    "deniedBody": "You cannot access this account right now.",
+    "hidden": "Account content hidden"
+  }
+}

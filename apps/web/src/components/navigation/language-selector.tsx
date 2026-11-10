@@ -9,6 +9,7 @@ type LanguageSelectorProps = {
   label: string;
   className: string;
   preserveSearchParams?: boolean;
+  beforeChange?: () => boolean;
 };
 
 export function LanguageSelector({
@@ -16,6 +17,7 @@ export function LanguageSelector({
   label,
   className,
   preserveSearchParams = false,
+  beforeChange,
 }: LanguageSelectorProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -32,6 +34,7 @@ export function LanguageSelector({
             hasLocale(routing.locales, nextLocale) &&
             nextLocale !== currentLocale
           ) {
+            if (beforeChange && !beforeChange()) return;
             // next-intl owns locale prefixes and the configured preference cookie.
             // Auth link parameters belong to the current URL; retain duplicates
             // so the receiving page can reject ambiguous token/error values.

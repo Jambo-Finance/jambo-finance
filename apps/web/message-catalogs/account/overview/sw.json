@@ -1,0 +1,52 @@
+{
+  "Metadata": {
+    "title": "Akaunti yangu | Jambo Finance",
+    "description": "Akaunti yako ya Jambo Finance, usalama wa kuingia na rasimu ya taarifa za awali."
+  },
+  "title": "Akaunti yangu",
+  "description": "Angalia taarifa za akaunti yako na uanze au uendelee na rasimu ya taarifa za awali.",
+  "skipToContent": "Nenda kwenye taarifa za akaunti",
+  "sections": {
+    "profile": "Wasifu",
+    "security": "Usalama wa akaunti",
+    "intake": "Taarifa za awali"
+  },
+  "intake": {
+    "title": "Rasimu ya taarifa za awali",
+    "description": "Hifadhi majibu yako ya awali ili uweze kuyarudia baadaye. Kuhifadhi rasimu si kuiwasilisha kwa ajili ya kuandaa taarifa ya kodi.",
+    "open": "Anza kujaza taarifa za awali",
+    "continue": "Endelea kujaza taarifa za awali",
+    "empty": "Bado huna rasimu ya taarifa za awali."
+  },
+  "access": {
+    "checking": "Tunakagua ufikiaji wa akaunti…",
+    "signInRequired": "Ingia ili kuona akaunti yako.",
+    "continueSignIn": "Ingia kwenye akaunti",
+    "setupRequired": "Kamilisha maandalizi ya akaunti ili kuendelea.",
+    "continueSetup": "Endelea na maandalizi ya akaunti",
+    "unavailable": "Hatukuweza kufungua taarifa za akaunti yako. Jaribu tena.",
+    "retry": "Jaribu tena",
+    "signOutPending": "Tunatoka kwenye akaunti…",
+    "logoutUnconfirmed": "Hatukuweza kuthibitisha kuwa umetoka kwenye akaunti. Jaribu tena.",
+    "retryLogout": "Jaribu kutoka kwenye akaunti tena"
+  },
+  "session": {
+    "checking": "Tunakagua kama unaweza kufikia akaunti…",
+    "warningTitle": "Kipindi chako kitafungwa hivi karibuni",
+    "warningBody": "Ikiwa bado unatumia akaunti yako, chagua Endelea.",
+    "keepWorking": "Endelea",
+    "lockNow": "Funga sasa",
+    "lockedTitle": "Kipindi kimefungwa",
+    "lockedBody": "Ingia tena kwenye akaunti ili kuendelea.",
+    "signIn": "Ingia tena kwenye akaunti",
+    "checkAgain": "Kagua ufikiaji tena",
+    "unavailable": "Hatukuweza kuthibitisha kama unaweza kufikia akaunti. Jaribu tena.",
+    "locking": "Tunafunga kipindi…",
+    "lockUnconfirmedTitle": "Kufungwa hakujathibitishwa",
+    "lockUnconfirmedBody": "Hatukuweza kuthibitisha kuwa kipindi kimefungwa. Jaribu tena.",
+    "retryLock": "Jaribu kufunga tena",
+    "deniedTitle": "Ufikiaji wa akaunti haupatikani",
+    "deniedBody": "Huwezi kufikia akaunti hii kwa sasa.",
+    "hidden": "Taarifa za akaunti zimefichwa"
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "Metadata": {
+    "title": "Basic intake draft | Jambo Finance",
+    "description": "Save and resume your basic intake answers in Jambo Finance."
+  },
+  "title": "Basic intake draft",
+  "description": "Start with your basic information. You can save your answers and return to them later.",
+  "backToAccount": "Back to my account",
+  "fields": {
+    "taxYear": "Tax year",
+    "filingStatus": "Filing status",
+    "residenceState": "State of residence",
+    "dependentCount": "Number of dependents"
+  },
+  "filingStatuses": {
+    "single": "Single",
+    "marriedFilingJointly": "Married filing jointly",
+    "marriedFilingSeparately": "Married filing separately",
+    "headOfHousehold": "Head of household",
+    "qualifyingSurvivingSpouse": "Qualifying surviving spouse"
+  },
+  "unanswered": "Not answered",
+  "loading": "Loading your draft…",
+  "save": "Save draft",
+  "saving": "Saving draft…",
+  "saved": "Draft saved.",
+  "unsaved": "You have unsaved changes.",
+  "saveUnconfirmed": "We could not confirm that your draft was saved. Keep this page open and try again.",
+  "invalidAnswers": "Check your answers and try again.",
+  "conflict": "This draft has changed since you opened it. Reload the saved draft before making further changes.",
+  "reload": "Reload saved draft",
+  "leaveWarning": "Leave without saving? Your unsaved changes will be lost.",
+  "unavailable": "We could not load your draft. Try again.",
+  "retry": "Try again",
+  "createDraft": "Create draft",
+  "selectDraft": "Choose the draft you want to continue.",
+  "updatedOn": "Updated",
+  "draftTitle": "Basic intake draft",
+  "noDraft": "No draft is available yet.",
+  "draftOnly": "These answers are a draft. Saving does not submit them for tax preparation or confirm eligibility for your chosen filing status.",
+  "documentsUnavailable": "You cannot submit identity evidence or upload tax documents here yet."
+}

@@ -1,0 +1,29 @@
+{
+  "profile": {
+    "title": "Profile",
+    "fullName": "Full name",
+    "email": "Email address",
+    "verified": "Email verified",
+    "missingName": "No name saved",
+    "nameReadOnly": "Your name and email address cannot be changed here."
+  },
+  "security": {
+    "title": "Account security",
+    "passwordTitle": "Password",
+    "passwordDescription": "Request a link to reset your password.",
+    "resetPassword": "Reset password",
+    "authenticatorTitle": "Authenticator app",
+    "authenticatorVerified": "Set up and verified",
+    "recoveryAcknowledged": "You confirmed saving your current recovery codes.",
+    "passkeysTitle": "Passkeys",
+    "passkeyPresent": "A passkey is set up for this account.",
+    "passkeyAbsent": "No passkey is set up.",
+    "addPasskey": "Add a passkey",
+    "cancelPasskey": "Cancel",
+    "passkeyFreshSignIn": "Sign in again to add a passkey.",
+    "sessionTitle": "Current session",
+    "sessionDescription": "Lock this session when you step away.",
+    "lockNow": "Lock now",
+    "signOut": "Sign out"
+  }
+}

@@ -1,0 +1,74 @@
+'use client';
+
+import { useId, useRef, useState, useSyncExternalStore } from 'react';
+import { Button } from '@/components/controls/button';
+import { Link } from '@/localization/navigation';
+import { AccountProfile, AccountSecurity } from '../account-settings/sections';
+import { PasskeyEnrollment, type PasskeyEnrollmentLabels } from '../authentication/passkey-enrollment';
+import type { AuthenticationMessage } from '../authentication/contracts';
+import { useClientAccount } from './context';
+
+function dictionary(value: unknown): Record<string, string> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
+export function ClientAccountHome() {
+  const { state, controller, labels, settingsLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
+  const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
+  const [passkeyOwner, setPasskeyOwner] = useState<string | null>(null);
+  const passkeyButton = useRef<HTMLButtonElement>(null);
+  const passkeyPanelId = useId();
+  const profile = state.profile;
+  if (state.phase !== 'active' || !profile) return null;
+  const confirmLeaving = () => !intake.hasUnsavedWork || window.confirm(intakeLabels.leaveWarning);
+  const native = dictionary(authenticationMessages.common.native);
+  const passkey = dictionary(authenticationMessages.pages['passkey-setup']);
+  const enrollmentLabels: PasskeyEnrollmentLabels = {
+    nameLabel: passkey.nameLabel, nameHint: passkey.nameHint, add: passkey.add, adding: passkey.adding, added: passkey.added,
+    checking: native.passkeyChecking, unsupported: native.passkeyUnsupported, noPlatform: native.passkeyPlatformUnavailable,
+    addOtherDevice: passkey.addOtherDevice, reauthenticate: settingsLabels.security.passkeyFreshSignIn,
+  };
+  const enrollmentMessages = {
+    ...Object.fromEntries(Object.entries(native).map(([key, value]) => [`native.${key}`, value])),
+    'native.requestError': native.requestError,
+    'native.requestUnconfirmed': native.requestUnconfirmed,
+    'native.signInRequired': settingsLabels.security.passkeyFreshSignIn,
+  } as Partial<Record<AuthenticationMessage, string>> & { 'native.requestError': string; 'native.requestUnconfirmed': string };
+
+  return <>
+    <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
+    <nav className='account-local-nav' aria-label={labels.title}>
+      <a href='#profile'>{labels.sections.profile}</a><a href='#security'>{labels.sections.security}</a>
+      <Link href='/account/intake'>{labels.sections.intake}</Link>
+    </nav>
+    <div className='account-sheet'>
+      <AccountProfile account={{ fullName: profile.account.name, email: profile.account.email, emailVerified: profile.account.emailVerified }} labels={settingsLabels.profile} />
+      <AccountSecurity labels={settingsLabels.security} security={{ authenticatorVerified: profile.security.authenticator === 'verified',
+        recoveryAcknowledged: profile.security.recoveryCodesSaved, hasPasskey: profile.security.hasPasskey }}
+        onAddPasskey={() => setPasskeyOwner(passkeyOwner === profile.viewer.userId ? null : profile.viewer.userId)}
+        passkeyDisclosure={{ panelId: passkeyPanelId, expanded: passkeyOwner === profile.viewer.userId, buttonRef: passkeyButton }}
+        onBeforeNavigate={confirmLeaving}
+        onLock={() => void controller.session.lockNow()}
+        onSignOut={() => {
+          if (!confirmLeaving()) return;
+          void controller.signOut();
+        }} busy={state.refreshing}>
+        {passkeyOwner === profile.viewer.userId && <div className='account-auth'>
+          <PasskeyEnrollment key={`${profile.viewer.userId}:${profile.viewer.sessionId}`} origin={origin} expectedViewer={profile.viewer}
+            labels={enrollmentLabels} messages={enrollmentMessages} onEnrolled={async () => {
+              const current = await controller.refreshProfile();
+              return current?.viewer.userId === profile.viewer.userId && current.viewer.sessionId === profile.viewer.sessionId && current.security.hasPasskey;
+            }} onReauthenticate={() => controller.reauthenticate()} />
+          <div className='account-settings-actions'><Button variant='secondary' onClick={() => {
+            setPasskeyOwner(null); passkeyButton.current?.focus();
+          }}>{settingsLabels.security.cancelPasskey}</Button></div>
+        </div>}
+      </AccountSecurity>
+      <section id='intake' className='account-settings-section account-intake-entry'>
+        <h2>{labels.intake.title}</h2><p>{labels.intake.description}</p>
+        <Button asChild><Link href='/account/intake'>{intake.intake || intake.drafts.length > 0 ? labels.intake.continue : labels.intake.open}</Link></Button>
+      </section>
+    </div>
+  </>;
+}

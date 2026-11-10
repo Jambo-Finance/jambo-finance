@@ -1,0 +1,29 @@
+{
+  "profile": {
+    "title": "Wasifu",
+    "fullName": "Jina kamili",
+    "email": "Anwani ya barua pepe",
+    "verified": "Barua pepe imethibitishwa",
+    "missingName": "Jina halijahifadhiwa",
+    "nameReadOnly": "Huwezi kubadilisha jina na anwani ya barua pepe hapa."
+  },
+  "security": {
+    "title": "Usalama wa akaunti",
+    "passwordTitle": "Nenosiri",
+    "passwordDescription": "Omba kiungo cha kuweka nenosiri jipya.",
+    "resetPassword": "Weka nenosiri jipya",
+    "authenticatorTitle": "Programu ya uthibitishaji",
+    "authenticatorVerified": "Imewekwa na kuthibitishwa",
+    "recoveryAcknowledged": "Ulithibitisha kuwa umehifadhi seti yako ya sasa ya misimbo ya kurejesha.",
+    "passkeysTitle": "Passkey",
+    "passkeyPresent": "Passkey imewekwa kwa akaunti hii.",
+    "passkeyAbsent": "Hakuna passkey iliyowekwa.",
+    "addPasskey": "Ongeza passkey",
+    "cancelPasskey": "Ghairi",
+    "passkeyFreshSignIn": "Ingia tena kwenye akaunti ili kuongeza passkey.",
+    "sessionTitle": "Kipindi cha sasa",
+    "sessionDescription": "Funga kipindi hiki unapoondoka kwa muda.",
+    "lockNow": "Funga sasa",
+    "signOut": "Toka kwenye akaunti"
+  }
+}

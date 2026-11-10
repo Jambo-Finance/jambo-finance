@@ -1,0 +1,42 @@
+{
+  "Metadata": {
+    "title": "Rasimu ya taarifa za awali | Jambo Finance",
+    "description": "Hifadhi na uendelee na majibu yako ya taarifa za awali katika Jambo Finance."
+  },
+  "title": "Rasimu ya taarifa za awali",
+  "description": "Anza kwa kujaza taarifa zako za msingi. Unaweza kuhifadhi majibu yako na kuyarudia baadaye.",
+  "backToAccount": "Rudi kwenye akaunti yangu",
+  "fields": {
+    "taxYear": "Mwaka wa kodi",
+    "filingStatus": "Kundi katika taarifa ya kodi (filing status)",
+    "residenceState": "Jimbo unaloishi",
+    "dependentCount": "Idadi ya wategemezi"
+  },
+  "filingStatuses": {
+    "single": "Asiye na ndoa",
+    "marriedFilingJointly": "Waliooana wanaowasilisha pamoja",
+    "marriedFilingSeparately": "Waliooana wanaowasilisha kila mmoja kivyake",
+    "headOfHousehold": "Mkuu wa kaya",
+    "qualifyingSurvivingSpouse": "Mwenzi aliyefiwa anayekidhi masharti"
+  },
+  "unanswered": "Haijajibiwa",
+  "loading": "Tunafungua rasimu yako…",
+  "save": "Hifadhi rasimu",
+  "saving": "Tunahifadhi rasimu…",
+  "saved": "Rasimu imehifadhiwa.",
+  "unsaved": "Una mabadiliko ambayo hayajahifadhiwa.",
+  "saveUnconfirmed": "Hatukuweza kuthibitisha kuwa rasimu yako imehifadhiwa. Acha ukurasa huu wazi kisha ujaribu tena.",
+  "invalidAnswers": "Angalia majibu yako kisha ujaribu tena.",
+  "conflict": "Rasimu hii imebadilika tangu ulipoifungua. Pakia upya rasimu iliyohifadhiwa kabla ya kufanya mabadiliko mengine.",
+  "reload": "Pakia upya rasimu iliyohifadhiwa",
+  "leaveWarning": "Uondoke bila kuhifadhi? Mabadiliko ambayo hujahifadhi yatapotea.",
+  "unavailable": "Hatukuweza kufungua rasimu yako. Jaribu tena.",
+  "retry": "Jaribu tena",
+  "createDraft": "Tengeneza rasimu",
+  "selectDraft": "Chagua rasimu unayotaka kuendelea nayo.",
+  "updatedOn": "Imesasishwa",
+  "draftTitle": "Rasimu ya taarifa za awali",
+  "noDraft": "Bado hakuna rasimu inayopatikana.",
+  "draftOnly": "Majibu haya ni rasimu. Kuyahifadhi si kuyawasilisha kwa ajili ya kuandaa taarifa ya kodi wala kuthibitisha kuwa unastahili kundi ulilochagua.",
+  "documentsUnavailable": "Bado huwezi kuwasilisha ushahidi wa utambulisho au kupakia nyaraka za kodi hapa."
+}
