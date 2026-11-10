@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { Button } from '@/components/controls/button';
 import { createConversationController } from '@/features/tax-filing-cases/conversation-controller';
 import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
-import { CaseConversationWorkspace } from '@/features/tax-filing-cases/conversation-workspace';
-import { CaseConversationList } from '@/features/tax-filing-cases/conversation-list';
+import { CaseConversationInbox } from '@/features/tax-filing-cases/conversation-inbox';
 import { createConversationListController } from '@/features/tax-filing-cases/list-controller';
 import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import type { ConversationListOperations } from '@/features/tax-filing-cases/list-contracts';
@@ -62,6 +62,7 @@ function createSyntheticEngine() {
   const assignmentRetries = new Map<string, { input: SupportAssignmentInput; receipt: SupportAssignmentReceipt }>();
   const revocationRetries = new Map<string, { input: SupportRevocationInput; receipt: SupportAssignmentReceipt }>();
   const replyRetries = new Map<string, { input: StaffReplyInput; receipt: ConversationMessage }>();
+  const counts = { conversationReads: 0, listReads: 0 };
   const engine = {
     viewer: 'founder' as Viewer, delayMs: 180, nextFailure: null as Failure,
     revoked: false, sessionExpired: false, loseReplyReceipt: false, loseAssignmentReceipt: false,
@@ -120,6 +121,7 @@ function createSyntheticEngine() {
 
   const port: ConversationOperations = {
     async read(input, signal): Promise<ConversationResponse> {
+      counts.conversationReads++;
       await before(signal, true);
       const record = getCase(input.taxFilingCaseId);
       const client = engine.viewer === 'client';
@@ -224,10 +226,19 @@ function createSyntheticEngine() {
     },
   };
   const listPort: ConversationListOperations = { async list(input, signal) {
+    counts.listReads++;
     await before(signal);
     if (engine.viewer === 'client' || (input.scope === 'manager' && engine.viewer !== 'founder')) throw failure(403, 'FORBIDDEN');
-    const rows = [...cases.values()].filter(record => input.scope === 'manager' || !!currentGrant(record));
-    return { viewerUserId: viewerIds[engine.viewer], scope: input.scope, nextCursor: null,
+    // Two real fixture records, bounded to one per page, exercise the selected
+    // route being absent from the current page without implying lost access.
+    const candidates = [...cases.values()]
+      .filter(record => input.scope === 'manager' || !!currentGrant(record))
+      .filter(record => !input.cursor || record.id > input.cursor.id)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const rows = candidates.slice(0, 1);
+    const last = rows.at(-1);
+    return { viewerUserId: viewerIds[engine.viewer], scope: input.scope,
+      nextCursor: candidates.length > 1 && last ? { createdAt: '2026-11-08T00:00:00.000000Z', id: last.id } : null,
       taxFilingCases: rows.map(record => {
         const primary = record.grants.find(grant => grant.member.supportRole === 'primary')?.member;
         return { id: record.id, taxYear: record.taxYear, revision: record.revision,
@@ -236,7 +247,10 @@ function createSyntheticEngine() {
             role: primary.role, supportRole: 'primary' as const } : null };
       }) };
   } };
-  return { controls: { configure(patch: Partial<typeof engine>) { Object.assign(engine, patch); } }, port, listPort };
+  return { controls: {
+    configure(patch: Partial<typeof engine>) { Object.assign(engine, patch); },
+    inspect: () => ({ ...counts, savedReplies: replyRetries.size }),
+  }, port, listPort };
 }
 
 const reviewStyle = {
@@ -246,7 +260,7 @@ const reviewStyle = {
 export default function TaxFilingWorkspaceFixture() {
   const engine = useMemo(() => createSyntheticEngine(), []);
   const [viewer, setViewer] = useState<Viewer>('founder');
-  const [caseId, setCaseId] = useState(caseIds[0]);
+  const [caseId, setCaseId] = useState<string | undefined>(caseIds[0]);
   const [locale, setLocale] = useState<'en' | 'sw'>('en');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [slow, setSlow] = useState(false);
@@ -255,20 +269,32 @@ export default function TaxFilingWorkspaceFixture() {
   const listController = useMemo(() => createConversationListController(engine.listPort, {
     onConceal: () => controller.conceal(), onViewerChanged: () => controller.invalidate(),
   }), [controller, engine]);
+  // Subscribe only to keep the visible fixture counters current. These do not
+  // confer admission or replace the real stores used by the inbox.
+  useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
+  useSyncExternalStore(listController.subscribe, listController.getSnapshot, listController.getSnapshot);
+  const counts = engine.controls.inspect();
+  const openConversation = useCallback(async (id: string) => {
+    if (controller.getSnapshot().taxFilingCaseId === id) await controller.refresh();
+    else await controller.open(id);
+  }, [controller]);
 
   useEffect(() => {
+    controller.invalidate();
     engine.controls.configure({ viewer, revoked: false, sessionExpired: false });
-    void controller.open(caseId);
+    void listController.open(viewer === 'founder' ? 'manager' : 'staff');
+    function visibility() {
+      if (document.visibilityState === 'hidden') listController.conceal();
+      else void listController.refresh();
+    }
+    document.addEventListener('visibilitychange', visibility);
     // Conceal aborts pending work and permits Strict Mode's setup/cleanup replay.
     // No permanent dispose is used for that development-only lifecycle replay.
-    return () => controller.conceal();
-  }, [caseId, controller, engine, viewer]);
-  useEffect(() => {
-    void listController.open(viewer === 'founder' ? 'manager' : 'staff');
-    function visibility() { if (document.visibilityState === 'hidden') listController.conceal(); }
-    document.addEventListener('visibilitychange', visibility);
-    return () => { document.removeEventListener('visibilitychange', visibility); listController.conceal(); };
-  }, [listController, viewer]);
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      listController.conceal(); controller.conceal();
+    };
+  }, [controller, engine, listController, viewer]);
   useEffect(() => { document.documentElement.lang = locale === 'sw' ? 'sw-TZ' : 'en'; }, [locale]);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { engine.controls.configure({ delayMs: slow ? 1800 : 180 }); }, [engine, slow]);
@@ -292,7 +318,8 @@ export default function TaxFilingWorkspaceFixture() {
           <option value='staff'>Assigned staff — Amina Wanjiku</option>
           <option value='client'>Client-only access — rejected by staff UI</option>
         </select></label>
-        <label>Tax filing case <select value={caseId} onChange={(event) => setCaseId(event.target.value)}>
+        <label>Tax filing case <select value={caseId ?? ''} onChange={(event) => setCaseId(event.target.value || undefined)}>
+          <option value=''>Case list</option>
           <option value={caseIds[0]}>2026 · populated synthetic case</option>
           <option value={caseIds[1]}>2025 · empty, unassigned synthetic case</option>
         </select></label>
@@ -315,21 +342,27 @@ export default function TaxFilingWorkspaceFixture() {
             setReviewNotice('The next assignment will save, but its first response will be lost. Retry must reuse the same request.'); }}>Lose next assignment receipt</button>
           <button type='button' onClick={() => { engine.controls.configure({ failAssignmentRefresh: true });
             setReviewNotice('The next assignment will succeed, then its read-after refresh will fail.'); }}>Fail assignment refresh</button>
-          <button type='button' onClick={() => { engine.controls.configure({ revoked: true }); controller.invalidate();
+          <button type='button' onClick={() => { engine.controls.configure({ revoked: true }); listController.invalidate(); controller.invalidate();
             setReviewNotice('Current synthetic case access is revoked.'); }}>Revoke current access</button>
           <button type='button' onClick={() => { engine.controls.configure({ sessionExpired: true });
-            void controller.refresh(); setReviewNotice('The next read is denied as an expired synthetic session.'); }}>Expire session</button>
+            void listController.refresh(); setReviewNotice('The next read is denied as an expired synthetic session.'); }}>Expire session</button>
           <button type='button' onClick={() => { engine.controls.configure({ revoked: false, sessionExpired: false, nextFailure: null });
-            void controller.open(caseId); setReviewNotice('Synthetic current access restored.'); }}>Restore review access</button>
+            void listController.firstPage(); setReviewNotice('Synthetic current access restored.'); }}>Restore review access</button>
         </div>
       </details>
       <p role='status' style={{ margin: '12px 0 0', fontSize: 14 }}>{reviewNotice}</p>
+      <output data-testid='review-engine-counts' data-conversation-reads={counts.conversationReads}
+        data-list-reads={counts.listReads} data-saved-replies={counts.savedReplies} style={{ fontSize: 12 }}>
+        Fixture reads: {counts.conversationReads} conversation / {counts.listReads} list · Saved replies: {counts.savedReplies}
+      </output>
     </aside>
     <div style={reviewStyle}>
-      <CaseConversationList controller={listController} labels={conversationListLabels[locale]}
-        workflowStates={conversationLabels[locale].workflowStates} unknownStatus={conversationLabels[locale].unknownStatus}
-        onSelect={(id) => { setCaseId(id); void controller.open(id); }} />
+      <CaseConversationInbox conversations={listController} conversation={controller}
+        labels={conversationLabels[locale]} listLabels={conversationListLabels[locale]} locale={locale}
+        selectedId={caseId} viewerUserId={viewerIds[viewer]} admissionEpoch={viewer === 'founder' ? 1 : viewer === 'staff' ? 2 : 3}
+        active={viewer !== 'client'} onOpen={openConversation} onSelect={setCaseId}
+        backNavigation={blocked => <Button className='conversation-inbox-back' variant='secondary' disabled={blocked}
+          onClick={() => setCaseId(undefined)}>{locale === 'sw' ? 'Rudi' : 'Back'}</Button>} />
     </div>
-    <CaseConversationWorkspace controller={controller} labels={conversationLabels[locale]} locale={locale} />
   </>;
 }

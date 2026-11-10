@@ -33,7 +33,7 @@
 }
 
 .filing-workspace h1 {
-  font-size: 1.75rem;
+  font-size: 1.5rem;
   font-weight: 650;
   line-height: 1.22;
   letter-spacing: -.025em;
@@ -54,12 +54,73 @@
 }
 
 .filing-workspace-header {
-  display: flex;
-  align-items: start;
-  justify-content: space-between;
-  gap: 1.5rem;
-  padding-block-end: 1.75rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .875rem;
+  padding-block-end: 1rem;
   border-block-end: 1px solid var(--filing-workspace-line);
+}
+
+.filing-workspace-embedded {
+  background: transparent;
+}
+
+.filing-workspace-embedded .filing-workspace-content {
+  max-inline-size: none;
+  padding: 0;
+}
+
+.filing-workspace-toolbar,
+.filing-workspace-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem .75rem;
+  min-inline-size: 0;
+}
+
+.filing-workspace-toolbar {
+  margin-block-end: .125rem;
+}
+
+.filing-workspace-toolbar > button {
+  margin-inline-start: auto;
+}
+
+.filing-workspace-back {
+  min-inline-size: 0;
+}
+
+.filing-workspace-back a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+}
+
+.filing-workspace-status {
+  padding: .1875rem .625rem;
+  border-radius: 1rem;
+  background: var(--muted, var(--filing-workspace-surface));
+  color: var(--filing-workspace-muted);
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.filing-workspace-primary {
+  margin-block-start: .5rem !important;
+  color: var(--filing-workspace-muted);
+  font-size: .875rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.filing-workspace-primary strong {
+  color: var(--filing-workspace-ink);
+  font-weight: 600;
 }
 
 .filing-workspace-header > div,
@@ -71,8 +132,15 @@
 .filing-workspace-metadata {
   display: flex;
   flex-wrap: wrap;
-  gap: .75rem 2rem;
-  margin-block-start: 1.25rem !important;
+  align-items: baseline;
+  gap: .5rem .875rem;
+}
+
+.filing-workspace-metadata > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .375rem;
 }
 
 .filing-workspace-metadata dt,
@@ -85,7 +153,8 @@
 }
 
 .filing-workspace-metadata dd {
-  font-size: 1rem;
+  color: var(--filing-workspace-muted);
+  font-size: .875rem;
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
@@ -96,21 +165,11 @@
 }
 
 .filing-workspace-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(17rem, 21rem);
-  align-items: start;
-  gap: clamp(1.5rem, 4cqi, 3.5rem);
-  padding-block-start: 2rem;
-}
-
-.filing-workspace-support {
-  grid-column: 2;
-  grid-row: 1;
+  padding-block-start: 1.25rem;
 }
 
 .filing-workspace-conversation {
-  grid-column: 1;
-  grid-row: 1;
+  min-inline-size: 0;
 }
 
 .filing-workspace-team {
@@ -240,7 +299,7 @@
   opacity: 1;
 }
 
-.filing-workspace :is(select, textarea, input, button, [data-scroll-region]):focus-visible {
+.filing-workspace :is(select, textarea, input, button, h1, h2, h3, [data-scroll-region]):focus-visible {
   outline: 3px solid var(--ring, var(--filing-workspace-accent));
   outline-offset: 3px;
 }
@@ -292,12 +351,7 @@
 }
 
 .filing-workspace-message-scroll {
-  max-block-size: min(26.25rem, 60svh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  margin-block: 1.5rem;
-  padding-inline-end: 1rem;
+  margin-block: 0 1.25rem;
 }
 
 .filing-workspace-messages li + li {
@@ -332,13 +386,13 @@
 }
 
 .filing-workspace-composer {
-  margin-block-start: 2rem;
-  padding-block-start: 1.5rem;
+  margin-block-start: 1.25rem;
+  padding-block-start: 1.25rem;
   border-block-start: 1px solid var(--filing-workspace-line);
 }
 
 .filing-workspace-composer textarea {
-  min-block-size: 8.5rem;
+  min-block-size: 7rem;
 }
 
 .filing-workspace-actions {
@@ -347,6 +401,10 @@
   align-items: center;
   gap: .75rem;
   margin-block-start: .5rem;
+}
+
+.filing-workspace-composer > .filing-workspace-actions {
+  justify-content: flex-end;
 }
 
 .filing-workspace-muted {
@@ -390,25 +448,6 @@
 }
 
 @container filing-workspace (max-width: 54rem) {
-  .filing-workspace-body {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 2rem;
-  }
-
-  .filing-workspace-support,
-  .filing-workspace-conversation {
-    grid-column: auto;
-    grid-row: auto;
-  }
-
-  .filing-workspace-header {
-    flex-wrap: wrap;
-  }
-
-  .filing-workspace-metadata {
-    gap: .75rem 1.25rem;
-  }
-
   .filing-workspace-team {
     padding: 1.25rem;
   }
@@ -421,9 +460,6 @@
     max-block-size: min(13.75rem, 40svh);
   }
 
-  .filing-workspace-message-scroll {
-    max-block-size: 50svh;
-  }
 }
 
 @container filing-workspace (max-width: 24rem) {
@@ -436,14 +472,94 @@
     line-height: 1.33;
   }
 
-  .filing-workspace-metadata {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .filing-workspace-messages {
     gap: 1.5rem;
   }
+}
+
+.filing-workspace-dialog {
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  padding: 0;
+  inline-size: min(28rem, 100%);
+  max-inline-size: 100%;
+  block-size: 100dvh;
+  max-block-size: 100dvh;
+  color: var(--filing-workspace-ink);
+  background: var(--filing-workspace-surface);
+  border: 0;
+  border-inline-start: 1px solid var(--filing-workspace-line);
+}
+
+.filing-workspace-dialog::backdrop {
+  background: color-mix(in srgb, var(--filing-workspace-ink) 45%, transparent);
+}
+
+.filing-workspace-dialog-shell {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  block-size: 100%;
+  min-block-size: 0;
+}
+
+.filing-workspace-dialog-header {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: calc(1rem + env(safe-area-inset-top, 0px)) 1rem 1rem;
+  border-block-end: 1px solid var(--filing-workspace-line);
+}
+
+.filing-workspace-dialog-header h2 {
+  min-inline-size: 0;
+}
+
+.filing-workspace-dialog-body {
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 1.25rem 1rem;
+}
+
+.filing-workspace-dialog .filing-workspace-team {
+  padding: 0;
+  background: transparent;
+}
+
+.filing-workspace-dialog .filing-workspace-team-scroll {
+  max-block-size: none;
+  overflow: visible;
+  padding-inline-end: 0;
+}
+
+.filing-workspace-dialog-facts {
+  display: grid;
+  gap: .875rem;
+  margin-block-start: 1.5rem !important;
+  padding-block-start: 1.25rem;
+  border-block-start: 1px solid var(--filing-workspace-line);
+  font-size: .875rem;
+  line-height: 1.5;
+}
+
+.filing-workspace-dialog-facts dt {
+  color: var(--filing-workspace-muted);
+}
+
+.filing-workspace-dialog-facts dd {
+  overflow-wrap: anywhere;
+}
+
+.filing-workspace-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: .75rem;
+  border-block-start: 1px solid var(--filing-workspace-line);
+  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
 }
 
 @media (prefers-reduced-motion: reduce) {

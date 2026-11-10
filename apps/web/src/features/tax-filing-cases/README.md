@@ -20,10 +20,24 @@ workspace adapter against an owned disposable PostgreSQL cluster. That launcher
 uses the current saved migration chain; its older receipts describe their tested
 snapshots, not the current real database. The separate owner-local `0007` path
 requires an explicitly authorized upgrade and refreshed review. Neither mode sends email.
-This remains a review candidate, not a visual
-selection or live-intake release.
+The owner selected the responsive **Conversation inbox** composition. This visual
+selection does not authorize live intake, preparation assignments or email delivery.
 
 ## How the code connects
+
+`conversation-inbox.tsx` composes the existing list and conversation stores. A
+42.5rem **content-container** breakpoint shows the permitted queue beside a selected
+conversation; narrower tablet panes and phones use the same list/detail routes.
+The shared Staff navigation is not replaced. `case-reference.tsx` shortens only
+the visible UUID, retaining its distinguishing suffix and full accessible value.
+
+List refresh/pagination first conceals the conversation. Each successful list
+snapshot for the current admitted viewer then triggers a fresh selected-case read,
+including when that case is absent from the bounded page. Failure, concealment,
+another viewer or an obsolete route cannot reveal the previous detail. The parent
+supplies current admission/epoch and its stable selection callback. The embedded
+workspace does not start a competing visibility-restoration read. Navigation
+controls recheck live store state and pause during unresolved writes.
 
 `conversation-contracts.ts` derives JSON result types from the existing server services using
 type-only imports. Those imports disappear from the browser build: no database,
@@ -52,8 +66,9 @@ identity. Times carry an explicit UTC label and localized date formatting.
 
 `support-team.tsx` renders readable full display names and independent support and
 founder/staff labels. Null names stay explicit. Primary support remains first;
-other collaborators are not silently replaced. Lists use labelled, focusable
-native vertical scrolling and cursor continuation, with no horizontal overflow
+other collaborators are not silently replaced. The on-demand native team dialog
+has a scrollable body and reachable header/footer; the conversation follows natural
+page scrolling. Cursor continuation remains bounded, with no horizontal overflow
 workaround hiding content. Conversation paging retains an independently expanded
 team instead of collapsing it to the workspace endpoint's first25 rows. Team
 names remain last-read display facts, not permission evidence; explicit workspace
@@ -203,6 +218,7 @@ From `apps/web` with existing packages:
 
 ```sh
 pnpm exec node --test tests/browser/case-conversation-controller.test.mjs tests/browser/case-conversation-client.test.mjs tests/browser/case-conversation-handler.test.mjs
+pnpm exec node --test tests/browser/case-conversation-inbox.test.mjs tests/browser/case-list-controller.test.mjs
 ```
 
 Controller, browser HTTP client and server handler tests cover different layers;

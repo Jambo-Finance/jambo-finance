@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useId, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { Button } from '@/components/controls/button';
 import type { ConversationController } from './conversation-controller';
-import type { ConversationLabels } from './conversation-contracts';
+import type { ConversationLabels, ConversationState, SupportTeamPage } from './conversation-contracts';
+import { CaseReference } from './case-reference';
 import { SupportTeam } from './support-team';
 import { SupportStaffPicker } from './support-staff-picker';
 import './conversation-workspace.css';
@@ -12,30 +13,43 @@ type CaseConversationWorkspaceProps = {
   controller: ConversationController;
   labels: ConversationLabels;
   locale?: string;
+  embedded?: boolean;
+  backNavigation?: ReactNode;
 };
 
-export function CaseConversationWorkspace({ controller, labels, locale = 'en' }: CaseConversationWorkspaceProps) {
+export function CaseConversationWorkspace({ controller, labels, locale = 'en', embedded = false, backNavigation }: CaseConversationWorkspaceProps) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
   const id = useId();
-  const pickerTrigger = useRef<HTMLButtonElement>(null);
-  const previousPicker = useRef({ open: false, taxFilingCaseId: null as string | null });
+  const teamTrigger = useRef<HTMLButtonElement>(null);
+  const replyHeading = useRef<HTMLHeadingElement>(null);
+  const retryReply = useRef<HTMLButtonElement>(null);
+  const previousReply = useRef({ sending: false, caseId: null as string | null, viewerId: null as string | null });
+  const previousNotice = useRef(state.notice);
 
   useEffect(() => {
-    if (previousPicker.current.open && !state.picker.open && state.phase === 'ready'
-      && previousPicker.current.taxFilingCaseId === state.taxFilingCaseId) pickerTrigger.current?.focus();
-    previousPicker.current = { open: state.picker.open, taxFilingCaseId: state.taxFilingCaseId };
-  }, [state.picker.open, state.phase, state.taxFilingCaseId]);
+    const previous = previousReply.current;
+    if (state.phase === 'ready' && previous.sending && !state.sending
+      && previous.caseId === state.taxFilingCaseId && previous.viewerId === state.viewerUserId) {
+      (state.replyUncertain ? retryReply.current : replyHeading.current)?.focus();
+    }
+    if (state.phase === 'ready' && previousNotice.current !== state.notice
+      && (state.notice === 'assigned' || state.notice === 'revoked')) teamTrigger.current?.focus();
+    previousNotice.current = state.notice;
+    previousReply.current = { sending: state.sending, caseId: state.taxFilingCaseId, viewerId: state.viewerUserId };
+  }, [state.sending, state.replyUncertain, state.phase, state.taxFilingCaseId, state.viewerUserId, state.notice]);
 
   useEffect(() => {
     function onVisibilityChange() {
       const phase = controller.getSnapshot().phase;
       if (document.visibilityState === 'hidden' && (phase === 'ready' || phase === 'loading')) controller.conceal();
-      else if (document.visibilityState !== 'hidden' && phase === 'concealed') void controller.refresh();
+      // The embedded inbox restores only after its current list/admission read.
+      // A second mount-time refresh would race that parent-owned restoration.
+      else if (!embedded && document.visibilityState !== 'hidden' && phase === 'concealed') void controller.refresh();
     }
     document.addEventListener('visibilitychange', onVisibilityChange);
     onVisibilityChange();
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [controller]);
+  }, [controller, embedded]);
 
   useEffect(() => {
     if (document.visibilityState === 'hidden' && (state.phase === 'ready' || state.phase === 'loading')) controller.conceal();
@@ -49,8 +63,9 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
     const message = loading ? labels.loading : concealed ? labels.concealed
       : unavailable ? labels.unavailable : labels.notices[state.notice ?? 'loadFailed'];
     return (
-      <section className='filing-workspace' lang={locale} data-phase={state.phase} data-testid='workspace'>
+      <section className={'filing-workspace' + (embedded ? ' filing-workspace-embedded' : '')} lang={locale} data-phase={state.phase} data-testid='workspace'>
         <div className='filing-workspace-closed'>
+          {backNavigation && <div className='filing-workspace-back'>{backNavigation}</div>}
           <h1>{labels.workspace}</h1>
           <p role={unavailable || state.phase === 'error' ? 'alert' : 'status'}>{message}</p>
           {unavailable && state.notice && <p>{labels.notices[state.notice]}</p>}
@@ -84,18 +99,26 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
   };
 
   return (
-    <section className='filing-workspace' lang={locale} data-phase='ready' data-testid='workspace'>
+    <section className={'filing-workspace' + (embedded ? ' filing-workspace-embedded' : '')} lang={locale} data-phase='ready' data-testid='workspace'>
       <div className='filing-workspace-content' data-testid='workspace-content'>
         <header className='filing-workspace-header'>
-          <div>
-            <h1>{labels.workspace}</h1>
-            <dl className='filing-workspace-metadata'>
-              <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
-              <div><dt>{labels.status}</dt><dd>{labels.workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus}</dd></div>
-              <div className='filing-workspace-reference'><dt>{labels.caseReference}</dt><dd>{workspace.taxFilingCase.id}</dd></div>
-            </dl>
+          <div className='filing-workspace-toolbar'>
+            {backNavigation && <div className='filing-workspace-back'>{backNavigation}</div>}
+            {team && <SupportTeamPanel key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
+              id={id + '-support'} controller={controller} state={state} team={team} labels={labels}
+              trigger={teamTrigger} />}
           </div>
-          <Button variant='secondary' onClick={refresh} data-testid='refresh-workspace'>{labels.refresh}</Button>
+          <div className='filing-workspace-title'>
+            <h1>{labels.caseReference}</h1>
+            <span className='filing-workspace-status'>{labels.workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus}</span>
+          </div>
+          <dl className='filing-workspace-metadata'>
+            <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
+            <div className='filing-workspace-reference'><dt className='filing-case-visually-hidden'>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
+          </dl>
+          {team?.members.some(member => member.supportRole === 'primary') && <p className='filing-workspace-primary'>
+            <span>{labels.primary}: </span><strong>{team.members.find(member => member.supportRole === 'primary')!.fullName ?? labels.missingName}</strong>
+          </p>}
         </header>
 
         {state.notice && (
@@ -108,34 +131,10 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
         )}
 
         <div className='filing-workspace-body'>
-          {team && (
-            <aside className='filing-workspace-support' aria-label={labels.team}>
-              {workspace.permissions.pickSupportStaff && (
-                <div className='filing-workspace-assignment'>
-                  <Button ref={pickerTrigger} variant='secondary' aria-expanded={state.picker.open}
-                    aria-controls={id + '-picker'} disabled={state.picker.open || state.sending || state.loadingMessages || state.replyUncertain || Boolean(state.revocation.target)}
-                    onClick={() => void controller.openPicker()} data-testid='open-picker'>
-                    {labels.chooseStaff}
-                  </Button>
-                  <SupportStaffPicker id={id + '-picker'} controller={controller} picker={state.picker} team={team}
-                    labels={labels} blocked={state.sending || state.loadingMessages || state.replyUncertain || Boolean(state.revocation.target)} onClose={() => {
-                      controller.closePicker();
-                    }} />
-                </div>
-              )}
-              <SupportTeam id={id + '-team'} page={team} labels={labels} loading={state.loadingTeam}
-                onLoadMore={() => void controller.loadMoreTeam()}
-                removal={workspace.permissions.pickSupportStaff ? { state: state.revocation,
-                  blocked: state.sending || state.replyUncertain || state.loadingMessages || state.picker.open,
-                  onChoose: controller.chooseRevocation, onReason: controller.setRevocationReason, onCancel: controller.cancelRevocation,
-                  onConfirm: () => void controller.revokeSupportAssignment(), onRetry: () => void controller.retryRevocation() } : undefined} />
-            </aside>
-          )}
-
           <section className='filing-workspace-conversation' aria-labelledby={id + '-conversation'} data-testid='conversation'>
-            <h2 id={id + '-conversation'}>{labels.conversation}</h2>
+            <h2 className='filing-case-visually-hidden' id={id + '-conversation'}>{labels.conversation}</h2>
             {workspace.messages.length ? (
-              <div className='filing-workspace-message-scroll' tabIndex={0} role='region'
+              <div className='filing-workspace-message-scroll' role='region'
                 aria-labelledby={id + '-conversation'} data-scroll-region='conversation'>
                 <ol className='filing-workspace-messages'>
                 {workspace.messages.map((message) => (
@@ -163,7 +162,8 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
               event.preventDefault();
               if (canReply && validDraft && !frozenReply && !state.loadingMessages && !state.picker.submitting && !state.revocation.target && !state.picker.uncertain) void controller.sendReply();
             }}>
-              <label htmlFor={id + '-reply'}>{labels.reply}</label>
+              <h2 ref={replyHeading} tabIndex={-1}>{labels.reply}</h2>
+              <label className='filing-case-visually-hidden' htmlFor={id + '-reply'}>{labels.reply}</label>
               <textarea id={id + '-reply'} value={state.draft} rows={4} placeholder={labels.replyPlaceholder}
                 disabled={!canReply || frozenReply || Boolean(state.revocation.target) || state.picker.uncertain} required aria-invalid={Boolean(draftError)}
                 aria-describedby={draftError ? id + '-reply-error' : undefined}
@@ -173,7 +173,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
               {state.replyUncertain ? (
                 <div className='filing-workspace-notice' role='status'>
                   <p>{labels.retryReplyHint}</p>
-                  <Button disabled={state.sending || state.loadingMessages || state.picker.submitting || state.picker.uncertain || Boolean(state.revocation.target)}
+                  <Button ref={retryReply} disabled={state.sending || state.loadingMessages || state.picker.submitting || state.picker.uncertain || Boolean(state.revocation.target)}
                     onClick={() => void controller.retryReply()} data-testid='retry-reply'>{labels.retryReply}</Button>
                 </div>
               ) : (
@@ -189,4 +189,77 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en' }:
       </div>
     </section>
   );
+}
+
+/** Native modal containment makes the off-canvas team inaccessible when closed. */
+function SupportTeamPanel({ id, controller, state, team, labels, trigger }: {
+  id: string; controller: ConversationController; state: ConversationState; team: SupportTeamPage;
+  labels: ConversationLabels; trigger: RefObject<HTMLButtonElement | null>;
+}) {
+  const [open, setOpen] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pickerTrigger = useRef<HTMLButtonElement>(null);
+  const previousPicker = useRef(false);
+  const mutationLocked = state.picker.submitting || state.picker.uncertain || state.revocation.submitting || state.revocation.uncertain;
+  const replyLocked = state.sending || state.replyUncertain;
+  const caseRecord = state.workspace!.taxFilingCase;
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (open) element?.showModal();
+    return () => element?.close();
+  }, [open]);
+
+  useEffect(() => {
+    if (previousPicker.current && !state.picker.open && state.phase === 'ready') pickerTrigger.current?.focus();
+    previousPicker.current = state.picker.open;
+  }, [state.picker.open, state.phase]);
+
+  function close() {
+    if (mutationLocked) return;
+    controller.closePicker();
+    controller.cancelRevocation();
+    dialog.current?.close();
+    setOpen(false);
+    trigger.current?.focus();
+  }
+
+  return <>
+    <Button ref={trigger} variant='secondary' aria-expanded={open} aria-controls={id}
+      onClick={() => setOpen(true)} data-testid='open-support-team'>{labels.team}</Button>
+    <dialog ref={dialog} id={id} className='filing-workspace-dialog' aria-labelledby={id + '-title'}
+      onCancel={event => { event.preventDefault(); close(); }} onClose={() => setOpen(false)}>
+      <div className='filing-workspace-dialog-shell'>
+        <header className='filing-workspace-dialog-header'>
+          <h2 id={id + '-title'}>{labels.team}</h2>
+          <Button variant='secondary' disabled={mutationLocked} onClick={close}>{labels.close}</Button>
+        </header>
+        <div className='filing-workspace-dialog-body'>
+          {state.workspace!.permissions.pickSupportStaff && <div className='filing-workspace-assignment'>
+            <Button ref={pickerTrigger} variant='secondary' aria-expanded={state.picker.open}
+              aria-controls={id + '-picker'} disabled={state.picker.open || replyLocked || state.loadingMessages || Boolean(state.revocation.target)}
+              onClick={() => void controller.openPicker()} data-testid='open-picker'>{labels.chooseStaff}</Button>
+            <SupportStaffPicker id={id + '-picker'} controller={controller} picker={state.picker} team={team} labels={labels}
+              blocked={replyLocked || state.loadingMessages || Boolean(state.revocation.target)} onClose={controller.closePicker} />
+          </div>}
+          <SupportTeam id={id + '-members'} page={team} labels={labels} loading={state.loadingTeam} hideHeading
+            onLoadMore={() => void controller.loadMoreTeam()}
+            removal={state.workspace!.permissions.pickSupportStaff ? { state: state.revocation,
+              blocked: replyLocked || state.loadingMessages || state.picker.open,
+              onChoose: controller.chooseRevocation, onReason: controller.setRevocationReason, onCancel: controller.cancelRevocation,
+              onConfirm: () => void controller.revokeSupportAssignment(), onRetry: () => void controller.retryRevocation() } : undefined} />
+          <dl className='filing-workspace-dialog-facts'>
+            <div><dt>{labels.caseReference}</dt><dd>{caseRecord.id}</dd></div>
+            <div><dt>{labels.taxYear}</dt><dd>{caseRecord.taxYear}</dd></div>
+            <div><dt>{labels.status}</dt><dd>{labels.workflowStates[caseRecord.workflowState] ?? labels.unknownStatus}</dd></div>
+          </dl>
+        </div>
+        <footer className='filing-workspace-dialog-footer'>
+          <Button variant='secondary' disabled={replyLocked || mutationLocked || state.picker.open || Boolean(state.revocation.target)}
+            onClick={() => { close(); void controller.refresh(); }} data-testid='refresh-workspace'>{labels.refresh}</Button>
+          <Button variant='secondary' disabled={mutationLocked} onClick={close}>{labels.close}</Button>
+        </footer>
+      </div>
+    </dialog>
+  </>;
 }

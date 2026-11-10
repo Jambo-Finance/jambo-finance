@@ -77,6 +77,17 @@ list client/controller suites check projected requests, DTOs, cancellation,
 account-switch/reentrant callbacks and bounded page replacement. These use no
 real database, email or application env files.
 
-The synthetic conversation preview now includes the list and explicit founder
-removal controls. Its in-memory UI is distinct from the real-route PostgreSQL
-integration suite. Final Staff Workspace composition remains separately owned.
+The synthetic preview mounts the actual responsive `CaseConversationInbox`, list,
+team dialog, picker and founder removal controls. Its founder list deliberately
+pages the selected case off-page; the conversation must fresh-read and remain
+available only when its own read permits it. DOM review counters expose list/read
+calls and saved replies, including exact retry after a lost response. They are
+fixture evidence, not production telemetry or backend authorization.
+
+`case-conversation-inbox.test.mjs` executes the saved component using controlled
+hooks to check restoration dependencies, render guards, current-store navigation
+and lifecycle cleanup. It is not a real React scheduler or browser test. Rendered
+checks use the maintained preview, while the separate real-route PostgreSQL suites
+check actual permissions, transactions and revocation. Shared Staff composition
+uses the same module with current admission/viewer/epoch; its shell remains owned
+by Staff Workspace.

@@ -10,11 +10,12 @@ type SupportTeamProps = {
   labels: ConversationLabels;
   loading: boolean;
   onLoadMore: () => void;
+  hideHeading?: boolean;
   removal?: { state: SupportRevocationState; blocked: boolean; onChoose: (grantId: string) => void;
     onReason: (reason: string) => void; onCancel: () => void; onConfirm: () => void; onRetry: () => void };
 };
 
-export function SupportTeam({ id, page, labels, loading, onLoadMore, removal }: SupportTeamProps) {
+export function SupportTeam({ id, page, labels, loading, onLoadMore, removal, hideHeading = false }: SupportTeamProps) {
   const reasonField = useRef<HTMLTextAreaElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const triggers = useRef(new Map<string, HTMLButtonElement>());
@@ -33,7 +34,7 @@ export function SupportTeam({ id, page, labels, loading, onLoadMore, removal }: 
   return (
     <section className='filing-workspace-team' aria-labelledby={id} data-testid='support-team' aria-busy={loading}>
       <div className='filing-workspace-section-heading'>
-        <h2 ref={heading} tabIndex={-1} id={id}>{labels.team}</h2>
+        <h2 ref={heading} tabIndex={-1} id={id} className={hideHeading ? 'filing-case-visually-hidden' : undefined}>{labels.team}</h2>
         <p className='filing-workspace-count'>{page.members.length} {labels.countLabel}</p>
       </div>
       {page.members.length ? (
