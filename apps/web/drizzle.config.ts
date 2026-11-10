@@ -10,6 +10,7 @@ export default defineConfig({
     './src/database/tax-filing-cases.ts',
     './src/database/tax-filing-case-messages.ts',
     './src/database/audit-events.ts',
+    './src/database/staff-workspace.ts',
   ],
   out: './migrations',
 });

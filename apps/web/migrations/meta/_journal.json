@@ -64,6 +64,13 @@
       "when": 1794112164162,
       "tag": "0008_session_access_policy",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1794211750493,
+      "tag": "0009_staff_workspace",
+      "breakpoints": true
     }
   ]
 }
