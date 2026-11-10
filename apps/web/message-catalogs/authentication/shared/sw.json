@@ -40,15 +40,15 @@
       "passwordRequired": "Weka nenosiri lako la sasa ili kuendelea.",
       "passwordInvalid": "Nenosiri hilo halikukubaliwa. Angalia nenosiri lako la sasa, kisha ujaribu tena.",
       "signInRequired": "Ingia tena ili kuendelea kuandaa akaunti yako.",
-      "emailUnverified": "Fungua kiungo cha uthibitishaji kwenye barua pepe yako, kisha uingie kwenye akaunti.",
+      "emailUnverified": "Thibitisha barua pepe kwa msimbo, kisha uingie kwenye akaunti.",
       "codeInvalid": "Hatukuweza kuthibitisha msimbo huo. Uangalie kisha ujaribu tena.",
       "codeExpired": "Muda wa jaribio hili la uthibitishaji umeisha. Ingia tena ili kuendelea.",
       "rateLimited": "Umejaribu mara nyingi sana. Subiri kidogo kabla ya kujaribu tena.",
       "setupChanged": "Maandalizi ya akaunti yako yamebadilika. Angalia hali yake ya sasa kabla ya kuendelea.",
       "requestUnconfirmed": "Hatukuweza kuthibitisha kama ombi limekamilika. Angalia hali ya maandalizi ya akaunti yako kabla ya kujaribu tena.",
       "unavailable": "Hatukuweza kuangalia hali ya maandalizi ya akaunti yako. Jaribu tena.",
-      "passkeyCancelled": "Hatukuweza kuthibitisha kama ombi la passkey limekamilika. Jaribu tena au tumia chaguo jingine linalopatikana.",
-      "passkeyUnavailable": "Hatukuweza kukamilisha ombi hili la passkey. Tumia chaguo jingine linalopatikana.",
+      "passkeyCancelled": "Ombi la passkey halijakamilika. Jaribu tena au chagua njia nyingine inayopatikana.",
+      "passkeyUnavailable": "Passkey haipatikani kwa ombi hili. Jaribu kifaa kingine au tumia njia nyingine inayopatikana.",
       "passkeyDuplicate": "Passkey hii imesajiliwa tayari. Tumia passkey nyingine au endelea na maandalizi ya akaunti yako.",
       "logoutUnconfirmed": "Kutoka kwenye akaunti hakujathibitishwa. Jaribu tena kabla ya kuondoka kwenye kifaa hiki.",
       "passwordLabel": "Nenosiri",
@@ -75,7 +75,15 @@
       "retryLogout": "Jaribu kutoka kwenye akaunti tena",
       "challengeEnded": "Umejaribu kuthibitisha mara nyingi sana. Rudi kwenye ukurasa wa kuingia ili kuanza jaribio jipya.",
       "signInAttemptUnavailable": "Jaribio hili la kuingia halipatikani tena. Rudi kwenye ukurasa wa kuingia ili kuanza lingine.",
-      "passkeyRequestUnconfirmed": "Hatukuweza kuthibitisha kama ombi la passkey limekamilika. Jaribu tena au tumia chaguo jingine linalopatikana."
+      "passkeyRequestUnconfirmed": "Hatukuweza kuthibitisha kama ombi la passkey limekamilika. Jaribu tena au tumia chaguo jingine linalopatikana.",
+      "emailVerified": "Barua pepe imethibitishwa. Ingia ili kuendelea kuandaa akaunti yako.",
+      "emailCodeInvalid": "Msimbo huo haukukubaliwa. Angalia barua pepe mpya zaidi, kisha ujaribu tena.",
+      "emailCodeExpired": "Muda wa kutumia msimbo huu umeisha au msimbo haupatikani tena. Omba msimbo mpya.",
+      "emailCodeRequired": "Weka msimbo wenye tarakimu sita kutoka kwenye barua pepe yako.",
+      "emailCodeUnconfirmed": "Hatukuweza kuthibitisha ombi la msimbo. Angalia barua pepe yako kabla ya kuomba msimbo mwingine.",
+      "passkeyUnsupported": "Passkey haitumiki kwenye kivinjari au muunganisho huu. Tumia njia nyingine inayopatikana.",
+      "passkeyPlatformUnavailable": "Uthibitishaji wa passkey wa kifaa hiki haupatikani kwenye kivinjari hiki. Unaweza kujaribu kifaa kingine au ufunguo wa usalama unaooana.",
+      "passkeyChecking": "Tunaangalia upatikanaji wa passkey…"
     }
   }
 }

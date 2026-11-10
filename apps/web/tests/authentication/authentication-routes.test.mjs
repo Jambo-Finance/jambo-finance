@@ -145,6 +145,29 @@ test('admitted native requests reach the maintained handler without changing coo
   assert.equal(routes.dynamic, 'force-dynamic');
 });
 
+test('OTP verification uses existing ingress checks while other OTP purposes stay unmounted', async () => {
+  for (const settings of [{}, ngrokSettings, deployedSettings]) {
+    const { routes, state } = loadRoute('native', settings);
+    const makeRequest = settings === deployedSettings ? deployedRequest : settings === ngrokSettings ? ngrokRequest : request;
+    for (const pathname of ['send-verification-email', 'sign-in/email-otp', 'email-otp/reset-password',
+      'forget-password/email-otp', 'email-otp/change-email', 'email-otp/check-verification-otp',
+      'email-otp/create-verification-otp', 'email-otp/get-verification-otp']) {
+      assert.equal((await routes.POST(makeRequest(`/api/auth/${pathname}`, 'POST'))).status, 404);
+    }
+    for (const pathname of ['email-otp/send-verification-otp', 'email-otp/verify-email']) {
+      assert.equal((await routes.GET(makeRequest(`/api/auth/${pathname}`))).status, 404);
+      assert.equal((await routes.POST(makeRequest(`/api/auth/${pathname}`, 'POST', { origin: 'https://evil.test' }))).status, 404);
+    }
+    assert.equal(state.runtimeImports, 0, 'Denied OTP paths/methods/origins must not load credentials or connect.');
+    for (const pathname of ['email-otp/send-verification-otp', 'email-otp/verify-email']) {
+      const response = await routes.POST(makeRequest(`/api/auth/${pathname}`, 'POST'));
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    }
+    assert.equal(state.runtimeImports, 2);
+  }
+});
+
 test('onboarding allows only its exact path-method pairs before runtime import', async () => {
   const { routes, state } = loadRoute('onboarding');
   for (const [method, pathname] of [

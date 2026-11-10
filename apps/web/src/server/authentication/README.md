@@ -9,6 +9,34 @@ enforces the selected exact development signup list before native account creati
 This access change applies no SQL; the current learning checkpoint owns database
 migration and live-deployment status.
 
+## Signup email verification
+
+`email-verification-otp.ts` consumes Better Auth's email-OTP plugin without
+reimplementing generation, hashing, comparison or one-use consumption. Only
+send-verification and verify-email endpoints are registered. The purpose guard
+rejects OTP sign-in/reset/change-email; the public ingress allowlist also keeps
+those operations closed. Password reset retains its own link flow.
+
+The native signup transaction finishes before code issuance. Under the shared
+normalized-email advisory lock, pure SQL discovers and locks the current user
+before native lookup can clean expired verification rows. This follows the
+user-first lock order used by authenticator operations. Native account lookup
+is then bound to that locked ID. A neutral duplicate-signup response's synthetic
+ID cannot rotate or send an existing account's code.
+
+Resend removes old identifier rows inside that same transaction before native
+issuance. Failure restores the old batch. Native wrong-code/expired/exhausted
+rejections commit their defensive counter/cleanup writes before returning an
+error; unexpected failures roll back. Delivery intent stays in request memory
+until the outer commit, then uses the existing background mail scheduling.
+
+Signup returns a code-request receipt: `requested` or `unconfirmed`. A failed
+code request does not undo an already-created account. These receipts never
+confirm inbox delivery or grant a session. Codes expire after five minutes,
+allow three wrong guesses, are hashed at rest and use database-backed native
+endpoint limits. Verification explicitly does not sign in automatically; the
+normal password/authenticator or verified-passkey requirements remain.
+
 ## Follow a sign-in through the code
 
 `server.ts` composes the maintained library with the transaction/guard modules.

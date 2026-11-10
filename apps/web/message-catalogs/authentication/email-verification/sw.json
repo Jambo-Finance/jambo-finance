@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Thibitisha barua pepe yako | Jambo Finance",
-    "description": "Thibitisha anwani yako ya barua pepe, kisha uendelee kuandaa akaunti yako ya Jambo Finance.",
+    "description": "Weka msimbo uliotumwa kwa barua pepe ili kuthibitisha anwani yako na kuendelea kuandaa akaunti yako ya Jambo Finance.",
     "imageAlt": "Jambo Finance: barua inayotoka kwenye bahasha iliyo wazi pamoja na utepe wa zambarau."
   },
   "introduction": {
@@ -9,19 +9,31 @@
     "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
   },
   "heading": "Angalia barua pepe yako",
-  "description": "Fungua kiungo cha uthibitishaji kwenye barua pepe yako, kisha ufuate maelekezo ya kuendelea.",
-  "sentTo": "Kiungo cha uthibitishaji kimetumwa kwa {email}.",
+  "description": "Weka msimbo wenye tarakimu sita kutoka kwenye barua pepe yako. Baada ya kuthibitisha anwani yako, ingia ili kuendelea kuandaa akaunti.",
+  "sentTo": "Msimbo wa uthibitishaji umeombwa kwa {email}.",
   "checkStatus": "Nimethibitisha barua pepe yangu",
   "checking": "Tunakagua hali ya uthibitishaji…",
-  "unconfirmed": "Barua pepe bado haijathibitishwa. Fungua ujumbe mpya zaidi, kisha ukague tena.",
-  "resend": "Tuma barua pepe tena",
-  "resent": "Kiungo kipya kimeombwa. Angalia barua pepe yako.",
-  "cooldown": "Unaweza kuomba kiungo kingine baada ya sekunde {seconds}.",
+  "unconfirmed": "Barua pepe yako bado haijathibitishwa. Weka msimbo kutoka kwenye barua pepe mpya zaidi.",
+  "resend": "Omba msimbo mpya",
+  "resent": "Msimbo wa uthibitishaji umeombwa. Angalia barua pepe yako.",
+  "cooldown": "Unaweza kuomba msimbo mwingine baada ya {seconds, plural, one {sekunde #} other {sekunde #}}.",
   "sendError": "Hatukuweza kukamilisha ombi lako. Jaribu tena.",
-  "invalidLink": "Kiungo hiki si halali. Omba kingine.",
-  "expiredLink": "Muda wa kutumia kiungo hiki umeisha. Omba kingine.",
+  "invalidLink": "Kiungo hiki si halali. Omba msimbo mpya.",
+  "expiredLink": "Muda wa kutumia kiungo hiki umeisha. Omba msimbo mpya.",
   "consumedLink": "Kiungo hiki tayari kimetumika. Kagua hali ya uthibitishaji ili kuendelea.",
   "verified": "Barua pepe imethibitishwa. Bado unahitaji kuunganisha programu ya uthibitishaji.",
   "continue": "Unganisha programu ya uthibitishaji",
-  "changeEmail": "Tumia anwani nyingine ya barua pepe"
+  "changeEmail": "Tumia anwani nyingine ya barua pepe",
+  "codeLabel": "Msimbo wa kuthibitisha barua pepe",
+  "codeHint": "Tumia msimbo mpya zaidi wenye tarakimu sita ndani ya dakika tano tangu ulipouomba.",
+  "verifyCode": "Thibitisha barua pepe",
+  "verifyingCode": "Tunathibitisha barua pepe yako…",
+  "codeRequired": "Weka msimbo wenye tarakimu sita kutoka kwenye barua pepe yako.",
+  "codeInvalid": "Weka msimbo wenye tarakimu sita kutoka kwenye barua pepe mpya zaidi.",
+  "codeExpired": "Muda wa kutumia msimbo huu umeisha au msimbo haupatikani tena. Omba msimbo mpya.",
+  "codeRequested": "Angalia kama umepokea msimbo kwenye barua pepe. Usipopokea msimbo, omba mwingine au uingie kwenye akaunti.",
+  "codeSent": "Msimbo wa uthibitishaji umeombwa. Angalia barua pepe yako.",
+  "codeUnconfirmed": "Hatukuweza kuthibitisha ombi la msimbo. Angalia barua pepe yako kabla ya kuomba msimbo mwingine.",
+  "sendCode": "Omba msimbo wa uthibitishaji",
+  "continueToSignIn": "Endelea kuingia kwenye akaunti"
 }

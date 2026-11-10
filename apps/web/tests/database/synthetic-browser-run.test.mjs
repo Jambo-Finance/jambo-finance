@@ -23,6 +23,7 @@ test('browser inventory accepts exact local origins and rejects normalized alias
 
 test('native request ledger canonicalizes only installed, explicitly supported Auth paths', () => {
   const paths = ['/sign-up/email', '/sign-in/email', '/send-verification-email', '/verify-email', '/sign-out',
+    '/email-otp/send-verification-otp', '/email-otp/verify-email',
     '/get-session', '/two-factor/enable', '/two-factor/get-totp-uri', '/two-factor/verify-totp',
     '/two-factor/generate-backup-codes', '/two-factor/verify-backup-code', '/passkey/generate-register-options',
     '/passkey/verify-registration', '/passkey/generate-authenticate-options', '/passkey/verify-authentication'];

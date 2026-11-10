@@ -5,6 +5,15 @@ import { URL, URLSearchParams } from 'node:url';
 
 const { Headers, Request, Response } = globalThis;
 
+// Codes are read only from a captured synthetic message, never a mailbox or a
+// product API. The typed email renderer puts the code on its own text line.
+export function findCapturedVerificationCode(message) {
+  assert.equal(typeof message?.text, 'string', 'CAPTURED_NATIVE_MESSAGE_REQUIRED');
+  const matches = [...message.text.matchAll(/^\s*(\d{6})\s*$/gm)];
+  assert.equal(matches.length, 1, 'ONE_CAPTURED_NATIVE_VERIFICATION_CODE_REQUIRED');
+  return matches[0][1];
+}
+
 export function validateCapturedVerificationUrl(value, origin) {
   const url = new URL(value);
   const keys = [...url.searchParams.keys()];

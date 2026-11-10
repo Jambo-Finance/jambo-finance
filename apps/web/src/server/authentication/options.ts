@@ -4,6 +4,18 @@ import { APIError } from 'better-auth/api';
 import { twoFactor } from 'better-auth/plugins/two-factor';
 import { sessionLifetimeSeconds } from './session-policy';
 
+export const emailVerificationOTPOptions = {
+  otpLength: 6,
+  expiresIn: 300,
+  allowedAttempts: 3,
+  storeOTP: 'hashed',
+  resendStrategy: 'rotate',
+  disableSignUp: true,
+  sendVerificationOnSignUp: true,
+  overrideDefaultEmailVerification: false,
+  rateLimit: { window: 60, max: 3 },
+} as const;
+
 function requireVerifiedPasskey(userVerified: boolean | undefined): void {
   if (userVerified !== true) {
     throw new APIError('FORBIDDEN', {
@@ -44,7 +56,10 @@ export const authenticationOptions = {
   },
 
   emailVerification: {
-    sendOnSignUp: true,
+    // The OTP plugin issues its code after the native signup transaction.
+    // Existing verification links remain valid until their normal expiry.
+    sendOnSignUp: false,
+    autoSignInAfterVerification: false,
   },
 
   session: {

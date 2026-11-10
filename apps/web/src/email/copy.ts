@@ -3,6 +3,8 @@ import verificationEnglish from '../../message-catalogs/authentication/verificat
 import verificationSwahili from '../../message-catalogs/authentication/verification-email/sw.json';
 import verifyEmailEnglish from '../../message-catalogs/emails/verify-email/en.json';
 import verifyEmailSwahili from '../../message-catalogs/emails/verify-email/sw.json';
+import verificationCodeEnglish from '../../message-catalogs/emails/verification-code/en.json';
+import verificationCodeSwahili from '../../message-catalogs/emails/verification-code/sw.json';
 import resetPasswordEnglish from '../../message-catalogs/emails/reset-password/en.json';
 import resetPasswordSwahili from '../../message-catalogs/emails/reset-password/sw.json';
 import securityUpdateEnglish from '../../message-catalogs/emails/security-update/en.json';
@@ -32,6 +34,7 @@ import type {
   EmailLocale,
   EmailTemplateData,
   EmailTemplateId,
+  EmailVerificationCodeContent,
 } from './types';
 
 const messages = {
@@ -51,6 +54,7 @@ const messages = {
 
 const sharedMessages = { en: sharedEnglish, sw: sharedSwahili };
 const verificationMessages = { en: verificationEnglish, sw: verificationSwahili };
+const verificationCodeMessages = { en: verificationCodeEnglish, sw: verificationCodeSwahili };
 
 type EmailCatalog = {
   subject?: string;
@@ -147,6 +151,29 @@ function verificationContent(locale: EmailLocale) {
     subject: translate('subject'),
     intro: body[0].slice(0, -2),
     advisory: body[1].slice(2),
+  };
+}
+
+/** Signup email proof only; no account/session permission is inferred from this copy. */
+export function getEmailVerificationCodeContent(locale: EmailLocale): EmailVerificationCodeContent {
+  if (locale !== 'en' && locale !== 'sw') throw new RangeError('Unknown email locale.');
+  const translate = translator(locale, verificationCodeMessages[locale]);
+  const shared = translator(locale, sharedMessages[locale]);
+  const copyright: unknown = shared.raw('copyright');
+  if (typeof copyright !== 'string') throw new Error('Email copyright must be text.');
+  return {
+    subject: translate('subject'),
+    preheader: translate('preheader'),
+    category: translate('category'),
+    heading: translate('heading'),
+    intro: translate('intro'),
+    codeLabel: translate('codeLabel'),
+    // Keep this presentation duration aligned with the native five-minute policy.
+    expiry: translate('expiry', { minutes: 5 }),
+    advisory: translate('advisory'),
+    footer: shared('accountFooter'),
+    copyright,
+    details: [],
   };
 }
 

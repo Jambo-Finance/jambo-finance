@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Verify your email | Jambo Finance",
-    "description": "Verify your email address and continue setting up your Jambo Finance account.",
+    "description": "Enter the code from your email to verify your address and continue setting up your Jambo Finance account.",
     "imageAlt": "Jambo Finance: a letter emerging from an open envelope with a violet ribbon."
   },
   "introduction": {
@@ -9,19 +9,31 @@
     "description": "Your documents, questions and next steps—with human care along the way."
   },
   "heading": "Check your email",
-  "description": "Open the verification link in your email, then follow the instructions to continue.",
-  "sentTo": "Verification link sent to {email}.",
+  "description": "Enter the six-digit code from your email. After verification, sign in to continue setting up your account.",
+  "sentTo": "Verification code requested for {email}.",
   "checkStatus": "I have verified my email",
   "checking": "Checking your verification status…",
-  "unconfirmed": "Your email is not verified yet. Open the newest message, then check again.",
-  "resend": "Resend email",
-  "resent": "A new verification link was requested. Check your inbox.",
-  "cooldown": "You can request another link in {seconds, plural, one {# second} other {# seconds}}.",
+  "unconfirmed": "Your email is not verified yet. Enter the code from your newest email.",
+  "resend": "Request a new code",
+  "resent": "A verification code was requested. Check your inbox.",
+  "cooldown": "You can request another code in {seconds, plural, one {# second} other {# seconds}}.",
   "sendError": "We could not complete your request. Try again.",
-  "invalidLink": "This verification link is not valid. Request another link.",
-  "expiredLink": "This verification link has expired. Request another link.",
+  "invalidLink": "This verification link is not valid. Request a new code.",
+  "expiredLink": "This verification link has expired. Request a new code.",
   "consumedLink": "This link was already used. Check your verification status to continue.",
   "verified": "Email verified. Authenticator setup is still required.",
   "continue": "Set up authenticator",
-  "changeEmail": "Use a different email address"
+  "changeEmail": "Use a different email address",
+  "codeLabel": "Email verification code",
+  "codeHint": "Use the newest six-digit code within five minutes of requesting it.",
+  "verifyCode": "Verify email",
+  "verifyingCode": "Verifying your email…",
+  "codeRequired": "Enter the six-digit code from your email.",
+  "codeInvalid": "Enter the six-digit code from your newest email.",
+  "codeExpired": "This code has expired or is no longer available. Request a new code.",
+  "codeRequested": "Check your email for a code. If no code arrives, request a new one or sign in.",
+  "codeSent": "A verification code was requested. Check your inbox.",
+  "codeUnconfirmed": "We could not confirm the code request. Check your inbox before requesting another code.",
+  "sendCode": "Request verification code",
+  "continueToSignIn": "Continue to sign in"
 }

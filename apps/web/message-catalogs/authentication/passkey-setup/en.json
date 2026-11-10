@@ -9,17 +9,18 @@
     "description": "Your documents, questions and next steps—with human care along the way."
   },
   "heading": "Add a passkey?",
-  "description": "Optional: use your device PIN or biometrics on future visits. You can continue without a passkey.",
-  "deviceHint": "Your device controls the passkey prompt. A verified passkey signs you in directly; your authenticator remains available.",
+  "description": "Optional: use a device PIN, biometrics or a compatible security key to sign in on future visits. You can continue without a passkey.",
+  "deviceHint": "Your browser controls the passkey prompt. You can try another device or a compatible security key. A verified passkey signs you in directly; your authenticator remains available.",
   "nameLabel": "Passkey name",
   "nameHint": "Choose a name that helps you recognize this passkey.",
   "add": "Add passkey",
   "adding": "Waiting for your device…",
   "added": "Your device confirmed the passkey.",
-  "cancelled": "Passkey setup was cancelled. You can continue without it.",
-  "unavailable": "Passkeys are not available here. You can continue without one.",
+  "cancelled": "The passkey request did not finish. Try again or continue without a passkey.",
+  "unavailable": "Passkeys are not available in this browser or connection. You can continue without a passkey.",
   "requestError": "The passkey was not added. Retry or continue without it.",
   "alreadyRegistered": "This passkey is already registered. Choose another passkey or continue.",
-  "skip": "Not now",
-  "continue": "Continue"
+  "skip": "Continue without a passkey",
+  "continue": "Continue",
+  "addOtherDevice": "Try another device or security key"
 }

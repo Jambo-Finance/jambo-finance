@@ -39,10 +39,10 @@ type FixtureState = { registered: number; total: number; prepared: boolean; taxF
   canPrepare: boolean; showWorkspace: boolean; client?: boolean };
 const empty: FixtureState = { registered: 0, total: 4, prepared: false, taxFilingCaseId: null, canPrepare: false, showWorkspace: false };
 
-export default function ConnectedAuthCaseFixture({ origin, messages, plan, disposable = false, capturedLinkNavigation = false, capturedVerificationTickets }: {
+export default function ConnectedAuthCaseFixture({ origin, messages, plan, disposable = false }: {
   origin: string; messages: Record<'en' | 'sw', AuthenticationMessages>;
   plan: { key: string; name: string; email: string }[];
-  disposable?: boolean; capturedLinkNavigation?: boolean; capturedVerificationTickets?: Record<string, string>;
+  disposable?: boolean;
 }) {
   const controller = useMemo(() => createConversationController(createConversationHttpClient('/api/workspace')), []);
   const staffSession = useMemo(() => createStaffSessionController(createStaffSessionHttpPort('/api/session-policy'), {
@@ -130,11 +130,7 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
         <label>English / Kiswahili <select value={locale} onChange={(event) => setLocale(event.target.value as 'en' | 'sw')}>
           <option value='en'>English</option><option value='sw'>Kiswahili</option>
         </select></label>
-        {capturedLinkNavigation ? <form method='post' action='/api/fixture-verification'>
-          <input type='hidden' name='key' value={selected} />
-          <input type='hidden' name='ticket' value={capturedVerificationTickets?.[selected] ?? ''} />
-          <button disabled={busy} type='submit'>{labels.verify}</button>
-        </form> : <button disabled={busy} onClick={() => void action('verifyEmail', selected)}>{labels.verify}</button>}
+        <button disabled={busy} onClick={() => void action('verifyEmail', selected)}>{labels.verify}</button>
         <button disabled={busy} onClick={() => void action('adopt')}>{labels.check}</button>
         <button disabled={busy || !state.canPrepare || state.prepared} onClick={() => void action('prepare')}>{labels.prepare}</button>
         <button disabled={busy || !state.showWorkspace} onClick={() => void action('loseReplyResponse')}>{labels.lose}</button>

@@ -43,8 +43,9 @@ function fixture(initial = account(), initialScreen) {
   const state = { status: initial, calls: [], lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
   const call = name => { state.calls.push(name); };
   const client = {
-    async signUp() { call('signUp'); return { data: { token: 'NEVER-RETAIN-TOKEN' } }; },
-    async resendVerification() { call('resend'); return { data: { status: true } }; },
+    async signUp() { call('signUp'); return { data: { token: 'NEVER-RETAIN-TOKEN', emailVerification: 'requested' } }; },
+    async resendVerification() { call('resend'); return { data: { success: true } }; },
+    async verifyEmail() { call('verifyEmail'); return { data: { status: true, token: null } }; },
     async signIn() { call('signIn'); state.status = account(); return { data: { token: 'NEVER-RETAIN-TOKEN' } }; },
     async verifyTotp() {
       call('verifyTotp'); state.status = { ...state.status, authenticator: 'verified', session: { id: 'rotated-session', factorMethod: 'totp' } };
@@ -99,19 +100,130 @@ test('registration has no authenticated completion or retained password/token', 
   assert.equal(store.getSnapshot().screen, 'email-verification');
   assert.equal(store.getSnapshot().status.state, 'signed-out');
   assert(!JSON.stringify(store.getSnapshot()).includes('NEVER-RETAIN'));
+  assert.equal(store.getSnapshot().emailVerification, 'requested');
+});
+
+test('signup receipt distinguishes requested code from post-account issuance failure and missing acknowledgement', async () => {
+  for (const [data, expected] of [
+    [{ token: null, emailVerification: 'requested' }, 'requested'],
+    [{ token: null, emailVerification: 'unconfirmed' }, 'unconfirmed'],
+    [{ token: null }, 'unconfirmed'],
+    [undefined, 'unconfirmed'],
+  ]) {
+    const { store, client } = fixture({ state: 'signed-out' });
+    client.signUp = async () => ({ data });
+    assert.deepEqual(await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' }), { ok: true });
+    assert.equal(store.getSnapshot().screen, 'email-verification');
+    assert.equal(store.getSnapshot().emailVerification, expected);
+    assert.equal(store.getSnapshot().emailHint, 'fixture@example.invalid');
+    assert.equal(store.getSnapshot().status.state, 'signed-out');
+    assert.deepEqual(await store.resendEmail(), { ok: true }, 'explicit resend can recover after account creation without another signup');
+  }
+});
+
+test('unknown signup server failure does not infer account creation or manufacture a code request receipt', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  client.signUp = async () => ({ error: { code: 'UNKNOWN_ERROR', status: 500 } });
+  assert.deepEqual(await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' }), { ok: false, message: 'native.requestUnconfirmed' });
+  assert.equal(store.getSnapshot().screen, 'registration');
+  assert.equal(store.getSnapshot().emailVerification, 'not-requested');
+  assert.equal(store.getSnapshot().emailHint, '');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+});
+
+test('email OTP verifies ownership and resumes normal sign-in without a session, factor proof or retained code', async () => {
+  const { store, client, state } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  const requests = [];
+  client.verifyEmail = async (input, language) => {
+    requests.push({ input, language });
+    return { data: { status: true, token: null, user: { id: 'DO-NOT-RETAIN-NATIVE-USER' } } };
+  };
+  assert.deepEqual(await store.verifyEmailCode('456789', 'sw'), { ok: true });
+  assert.deepEqual(requests, [{ input: { email: 'fixture@example.invalid', otp: '456789' }, language: 'sw' }]);
+  assert.equal(store.getSnapshot().screen, 'sign-in');
+  assert.equal(store.getSnapshot().emailVerification, 'verified');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+  assert.equal(store.progress().emailVerified, false, 'email ownership is not an authenticated account DTO');
+  assert.equal(store.getSnapshot().challengePending, false);
+  assert.equal(store.getSnapshot().batch, null);
+  assert.equal(state.calls.includes('signIn'), false);
+  for (const secret of ['456789', 'DO-NOT-RETAIN-NATIVE-USER']) assert(!JSON.stringify(store.getSnapshot()).includes(secret));
+});
+
+test('email OTP rejects malformed input, expired/rejected codes and unconfirmed native acknowledgements', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  let calls = 0;
+  client.verifyEmail = async () => { calls++; return { data: { status: true, token: null } }; };
+  for (const code of ['', '12345', '1234567', '12 3456', '١٢٣٤٥٦']) assert.deepEqual(await store.verifyEmailCode(code), { ok: false, message: 'native.emailCodeInvalid' });
+  assert.equal(calls, 0);
+  for (const [code, message] of [['INVALID_OTP', 'native.emailCodeInvalid'], ['OTP_EXPIRED', 'native.emailCodeExpired'], ['TOO_MANY_ATTEMPTS', 'native.emailCodeRequired']]) {
+    client.verifyEmail = async () => ({ error: { code, status: 400 } });
+    assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message });
+    assert.equal(store.getSnapshot().screen, 'email-verification');
+    assert.equal(store.getSnapshot().status.state, 'signed-out');
+  }
+  for (const data of [null, {}, { status: true }, { status: true, token: 'unexpected-token' }, { status: false, token: null }]) {
+    client.verifyEmail = async () => ({ data });
+    assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+  }
+});
+
+test('email code requests require native acknowledgement and retain cooldown without claiming inbox delivery', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  client.resendVerification = async () => ({ data: { status: true } });
+  assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.emailCodeUnconfirmed' });
+  assert.equal(store.getSnapshot().emailVerification, 'unconfirmed');
+  client.resendVerification = async () => ({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 45 });
+  assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
+  assert(store.getSnapshot().resendAvailableAt >= Date.now() + 44_000);
+  client.resendVerification = async () => ({ data: { success: true } });
+  assert.deepEqual(await store.resendEmail(), { ok: true });
+  assert.equal(store.getSnapshot().emailVerification, 'sent', 'native acknowledgement describes the request, not mailbox delivery');
+  client.resendVerification = async () => ({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 45 });
+  assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
+  assert.equal(store.getSnapshot().emailVerification, 'sent', 'a rejected resend does not invalidate the prior code request');
+  client.resendVerification = async () => ({ error: { code: 'UNKNOWN_ERROR', status: 503 } });
+  assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.emailCodeUnconfirmed' });
+  assert.equal(store.getSnapshot().emailVerification, 'unconfirmed');
+});
+
+test('invalidated email verification cannot move a discarded signup flow or falsely complete sign-in', async () => {
+  const { store, client } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  let release;
+  client.verifyEmail = () => new Promise(resolve=>{ release = resolve; });
+  const pending = store.verifyEmailCode('123456');
+  store.invalidate();
+  release({ data: { status: true, token: null } });
+  assert.equal((await pending).ok, false);
+  assert.equal(store.getSnapshot().emailVerification, 'not-requested');
+  assert.equal(store.getSnapshot().emailHint, '');
+  assert.equal(store.getSnapshot().status.state, 'signed-out');
+});
+
+test('unavailable authoritative status after email verification cannot claim completion', async () => {
+  const { store, state } = fixture({ state: 'signed-out' });
+  await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+  state.readFailure = true;
+  assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+  assert.equal(store.getSnapshot().unavailable, true);
+  assert.notEqual(store.getSnapshot().emailVerification, 'verified');
 });
 
 test('registration and resend pass the current action language without storing it in account state', async () => {
   const { store, client } = fixture({ state: 'signed-out' });
   const requests = [];
   client.signUp = async (input, pageLanguage) => { requests.push({ operation: 'signup', input, pageLanguage }); return { data: {} }; };
-  client.resendVerification = async (input, pageLanguage) => { requests.push({ operation: 'resend', input, pageLanguage }); return { data: { status: true } }; };
+  client.resendVerification = async (input, pageLanguage) => { requests.push({ operation: 'resend', input, pageLanguage }); return { data: { success: true } }; };
   await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' }, 'sw');
   await store.resendEmail('en');
   assert.deepEqual(requests.map(({ operation, pageLanguage }) => ({ operation, pageLanguage })), [
     { operation: 'signup', pageLanguage: 'sw' }, { operation: 'resend', pageLanguage: 'en' },
   ]);
-  assert.equal(requests[0].input.callbackURL, requests[1].input.callbackURL);
+  assert.deepEqual(requests[1].input, { email: requests[0].input.email });
   assert.equal(Object.hasOwn(store.getSnapshot(), 'pageLanguage'), false);
 });
 

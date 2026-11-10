@@ -150,7 +150,8 @@ test('email-link GET navigation remains compatible while supplied foreign Origin
 test('native exposure is restricted to selected endpoint and method pairs', () => {
   const config = load();
   const getPaths = ['get-session', 'verify-email', 'reset-password/synthetic-token', 'passkey/generate-register-options', 'passkey/generate-authenticate-options'];
-  const postPaths = ['sign-up/email', 'sign-in/email', 'send-verification-email', 'sign-out',
+  const postPaths = ['sign-up/email', 'sign-in/email', 'sign-out',
+    'email-otp/send-verification-otp', 'email-otp/verify-email',
     'request-password-reset', 'reset-password',
     'two-factor/enable', 'two-factor/get-totp-uri', 'two-factor/verify-totp',
     'two-factor/generate-backup-codes', 'two-factor/verify-backup-code',
@@ -166,7 +167,10 @@ test('native exposure is restricted to selected endpoint and method pairs', () =
   for (const pathname of ['ok', 'admin/list-users', 'change-password', 'request-password-reset/',
     'reset-password/', 'reset-password/synthetic-token/extra',
     'delete-user', 'two-factor/disable', 'two-factor/send-otp', 'revoke-sessions',
-    'passkey/delete-passkey', 'sign-up/email/']) {
+    'passkey/delete-passkey', 'sign-up/email/', 'send-verification-email',
+    'sign-in/email-otp', 'email-otp/reset-password', 'forget-password/email-otp',
+    'email-otp/change-email', 'email-otp/check-verification-otp',
+    'email-otp/create-verification-otp', 'email-otp/get-verification-otp']) {
     assert.equal(config.isAllowedAuthenticationEndpoint(request(`/api/auth/${pathname}`, { method: 'POST' })), false, pathname);
   }
   for (const method of ['HEAD', 'OPTIONS', 'PUT', 'DELETE']) {

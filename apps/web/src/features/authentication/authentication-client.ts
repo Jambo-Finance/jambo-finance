@@ -1,7 +1,7 @@
 'use client';
 
 import { passkeyClient } from '@better-auth/passkey/client';
-import { twoFactorClient } from 'better-auth/client/plugins';
+import { emailOTPClient, twoFactorClient } from 'better-auth/client/plugins';
 import { createAuthClient } from 'better-auth/react';
 import type { AuthenticationMessage } from './contracts';
 
@@ -13,7 +13,8 @@ export interface AuthenticationRequestResult {
 
 export interface AuthenticationClient {
   signUp(input: { name: string; email: string; password: string; callbackURL: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
-  resendVerification(input: { email: string; callbackURL: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
+  resendVerification(input: { email: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
+  verifyEmail(input: { email: string; otp: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
   signIn(input: { email: string; password: string }): Promise<AuthenticationRequestResult>;
   verifyTotp(code: string): Promise<AuthenticationRequestResult>;
   verifyRecoveryCode(code: string): Promise<AuthenticationRequestResult>;
@@ -72,7 +73,7 @@ function safeAuthenticationError(value: unknown, responseStatus?: number): { cod
 function createMaintainedClient(origin: string, observeResponse: (response: Response) => void) {
   return createAuthClient({
     baseURL: origin,
-    plugins: [twoFactorClient(), passkeyClient()],
+    plugins: [twoFactorClient(), passkeyClient(), emailOTPClient()],
     fetchOptions: {
       credentials: 'include',
       cache: 'no-store',
@@ -123,7 +124,8 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
 
   return {
     signUp: (input, pageLanguage) => execute((client) => client.signUp.email(input, languageOptions(pageLanguage))),
-    resendVerification: (input, pageLanguage) => execute((client) => client.sendVerificationEmail(input, languageOptions(pageLanguage))),
+    resendVerification: (input, pageLanguage) => execute((client) => client.emailOtp.sendVerificationOtp({ email: input.email, type: 'email-verification' }, languageOptions(pageLanguage))),
+    verifyEmail: (input, pageLanguage) => execute((client) => client.emailOtp.verifyEmail(input, languageOptions(pageLanguage))),
     signIn: (input) => execute((client) => client.signIn.email(input)),
     verifyTotp: (code) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false })),
     verifyRecoveryCode: (code) => execute((client) => client.twoFactor.verifyBackupCode({ code, trustDevice: false })),
@@ -158,7 +160,7 @@ export function createPasswordResetClient(origin: string): PasswordResetClient {
 
 export function mapNativeAuthenticationError(
   result: AuthenticationRequestResult,
-  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'passkey' | 'logout',
+  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'email-verification' | 'passkey' | 'logout',
 ): AuthenticationMessage {
   if (operation === 'logout') return 'native.logoutUnconfirmed';
   const code = result.error?.code;
@@ -167,6 +169,12 @@ export function mapNativeAuthenticationError(
   // cannot turn it back into an attempt that can be resumed by waiting.
   if (code === 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE') return 'native.challengeEnded';
   if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
+  if (operation === 'email-verification') {
+    if (['INVALID_OTP', 'INVALID_CODE'].includes(code ?? '')) return 'native.emailCodeInvalid';
+    if (['OTP_EXPIRED', 'OTP_HAS_EXPIRED'].includes(code ?? '')) return 'native.emailCodeExpired';
+    if (['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS'].includes(code ?? '')) return 'native.emailCodeRequired';
+    if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(code ?? '')) return 'native.emailCodeUnconfirmed';
+  }
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
   if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
   if (code === 'INVALID_PASSWORD') {
@@ -184,6 +192,11 @@ export function mapNativeAuthenticationError(
   if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
   if (['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
   if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';
+  // The browser deliberately does not distinguish every cancellation, timeout
+  // or refusal. This local ceremony code is not a server/network failure, nor
+  // does it prove that a device lacks an authenticator.
+  if (operation === 'passkey' && code === 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY'
+    && (result.error?.status === undefined || result.error.status < 500)) return 'native.passkeyCancelled';
   if (['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT', 'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG'].includes(code ?? '')) return 'native.passkeyUnavailable';
   if (['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'].includes(code ?? '')) return 'native.passkeyDuplicate';
   if (code === 'UNAVAILABLE') return 'native.unavailable';

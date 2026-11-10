@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { URL, URLSearchParams } from 'node:url';
-import { createCapturedVerificationRelay, findCapturedVerificationUrl, validateCapturedVerificationUrl } from '../browser/captured-verification.mjs';
+import { createCapturedVerificationRelay, findCapturedVerificationCode, findCapturedVerificationUrl, validateCapturedVerificationUrl } from '../browser/captured-verification.mjs';
 
 const { Headers, Request, Response } = globalThis;
 const origin = 'http://localhost:43210';
 const link = `${origin}/api/auth/verify-email?token=synthetic-token&callbackURL=${encodeURIComponent(`${origin}/?onboarding=sign-in`)}`;
+
+test('OTP capture accepts one standalone six-digit code and rejects missing or ambiguous codes', () => {
+  assert.equal(findCapturedVerificationCode({ text: 'Jambo Finance\n\n012345\n\nExpires in five minutes.' }), '012345');
+  for (const message of [undefined, {}, { text: 'Code in URL https://example.invalid/123456' },
+    { text: '12345' }, { text: '1234567' }, { text: '123456\n234567' }]) {
+    assert.throws(() => findCapturedVerificationCode(message));
+  }
+});
 function fixture({ location = `${origin}/?onboarding=sign-in`, status = 302, gate } = {}) {
   let clock = 10_000, calls = 0, lastRequest;
   const message = { to: 'synthetic@example.invalid', text: `Verify: ${link}` };

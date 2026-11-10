@@ -32,6 +32,12 @@ export type EmailContent = Readonly<{
   message?: string;
 }>;
 
+/** Code emails share the paper shell without pretending there is a link action. */
+export type EmailVerificationCodeContent = Readonly<Omit<EmailContent, 'cta' | 'fallback'> & {
+  codeLabel: string;
+  expiry: string;
+}>;
+
 export type EmailTemplateData = {
   'verify-email': undefined;
   'reset-password': undefined;
@@ -67,13 +73,33 @@ export type EmailTemplateProps = Readonly<{
   copyrightText: string;
 }>;
 
-export type RenderEmailInput = Readonly<{
-  template: EmailTemplateId;
+export type EmailVerificationCodeTemplateProps = Readonly<{
   locale: EmailLocale;
-  content: EmailContent;
-  actionUrl: string;
+  content: EmailVerificationCodeContent;
+  verificationCode: string;
+  copyrightText: string;
+}>;
+
+type EmailRenderContext = Readonly<{
+  locale: EmailLocale;
   sentAt: Date;
 }>;
+
+export type RenderLinkEmailInput = EmailRenderContext & Readonly<{
+  template: EmailTemplateId;
+  content: EmailContent;
+  actionUrl: string;
+  verificationCode?: never;
+}>;
+
+export type RenderVerificationCodeEmailInput = EmailRenderContext & Readonly<{
+  template: 'verify-email';
+  content: EmailVerificationCodeContent;
+  verificationCode: string;
+  actionUrl?: never;
+}>;
+
+export type RenderEmailInput = RenderLinkEmailInput | RenderVerificationCodeEmailInput;
 
 export type RenderedEmail = Readonly<{
   subject: string;

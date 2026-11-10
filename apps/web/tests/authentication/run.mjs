@@ -16,6 +16,7 @@ const suites = {
   logout: '--logout-confirmation',
   passkeys: '--passkey-policy',
   'password-reset': '--password-reset',
+  'email-otp': '--email-verification-otp',
 };
 const [selection = 'all', ...extra] = process.argv.slice(2);
 assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || selection === 'policy' || Object.hasOwn(suites, selection)),
@@ -133,6 +134,10 @@ if (selection === 'all' || selection === 'onboarding') {
     'tests/authentication/password-reset-email.test.mjs',
     'tests/authentication/password-reset-ui.test.mjs',
     'tests/authentication/password-reset-rate-limit.test.mjs',
+    'tests/authentication/passkey-capability.test.mjs',
+    'tests/authentication/email-verification-code.test.mjs',
+    'tests/authentication/email-verification-transport.test.mjs',
+    'tests/authentication/captured-verification.test.mjs',
   ], {
     cwd: app, stdio: 'inherit', timeout: 120_000,
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',

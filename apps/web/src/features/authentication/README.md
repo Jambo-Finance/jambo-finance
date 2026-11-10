@@ -104,8 +104,28 @@ and social metadata does not contain its token. Existing social artwork is retai
 no reset artwork is invented. Browser fixtures are isolated transport/UI evidence,
 while disposable PostgreSQL tests cover actual password changes and races.
 
-Email OTP is under owner discussion, not enabled. Its sign-in/password-reset
-endpoints remain outside the selected public route list.
+## Signup email codes and optional passkeys
+
+Signup requests a six-digit verification code through the maintained email-OTP
+plugin. `EmailVerificationPanel` uses the shared single `VerificationCodeField`
+with numeric input mode, paste and one-time-code autocomplete. The code stays in
+the form; it is not persisted in Zustand or browser storage.
+
+`register()` distinguishes the server's `requested` and `unconfirmed` code-request
+receipts. A created account whose code request failed can continue with explicit
+resend. Neither receipt proves inbox delivery. `resendEmail()` requires the native
+`success:true`; `verifyEmailCode()` requires `status:true`, `token:null` and an
+authoritative signed-out reread before normal sign-in. Email ownership is not MFA.
+Legacy verification-link returns remain compatible; new resend uses a code.
+OTP sign-in/reset/change-email and auxiliary code APIs remain closed.
+
+`passkey-capability.ts` supplies presentation guidance, never authentication.
+Missing WebAuthn or an insecure context suppresses the ceremony; an unavailable
+built-in authenticator still permits a native other-device/security-key attempt.
+Continuing without a passkey becomes primary when appropriate. Cancellation is
+neutral, while an unknown server/network outcome remains an error. Lack of a
+fingerprint reader alone does not determine support. The server still requires
+verified user presence through its existing user-verification policy.
 
 ## Preview and controls
 

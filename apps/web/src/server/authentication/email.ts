@@ -1,7 +1,8 @@
 import 'server-only';
 
 import type { BetterAuthOptions } from 'better-auth';
-import { getEmailContent } from '../../email/copy';
+import type { EmailOTPOptions } from 'better-auth/plugins/email-otp';
+import { getEmailContent, getEmailVerificationCodeContent } from '../../email/copy';
 import { renderEmail } from '../../email/render';
 import { sendEmail } from '../email';
 
@@ -41,3 +42,25 @@ export const sendVerificationEmail: SendVerificationEmail = async (data, request
 export const sendPasswordResetEmail: SendPasswordResetEmail = async (data, request) => {
   await sendAuthenticationEmail('reset-password', data, request);
 };
+
+/** This transport is deliberately limited to signup email-address proof. */
+export async function sendEmailVerificationOTP(
+  data: Parameters<EmailOTPOptions['sendVerificationOTP']>[0],
+  request?: Request,
+): Promise<void> {
+  if (data.type !== 'email-verification') {
+    throw new Error('Only email-verification codes may use this sender.');
+  }
+  if (typeof data.otp !== 'string' || !/^[0-9]{6}$/.test(data.otp)) {
+    throw new Error('Email verification requires exactly six numeric digits.');
+  }
+  const locale = request?.headers.get('x-jambo-finance-locale') === 'sw' ? 'sw' : 'en';
+  const message = await renderEmail({
+    template: 'verify-email',
+    locale,
+    content: getEmailVerificationCodeContent(locale),
+    verificationCode: data.otp,
+    sentAt: new Date(),
+  });
+  await sendEmail({ to: data.email, ...message });
+}

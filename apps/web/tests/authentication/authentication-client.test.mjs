@@ -34,6 +34,7 @@ function fixture() {
         return {
           signUp: { email: call('signUp.email') },
           sendVerificationEmail: call('sendVerificationEmail'),
+          emailOtp: { sendVerificationOtp: call('emailOtp.sendVerificationOtp'), verifyEmail: call('emailOtp.verifyEmail') },
           signIn: { email: call('signIn.email'), passkey: call('signIn.passkey') },
           twoFactor: {
             verifyTotp: call('twoFactor.verifyTotp'), verifyBackupCode: call('twoFactor.verifyBackupCode'),
@@ -45,7 +46,7 @@ function fixture() {
         };
       },
     },
-    'better-auth/client/plugins': { twoFactorClient: () => ({ id: 'two-factor' }) },
+    'better-auth/client/plugins': { twoFactorClient: () => ({ id: 'two-factor' }), emailOTPClient: () => ({ id: 'email-otp' }) },
     '@better-auth/passkey/client': { passkeyClient: () => ({ id: 'passkey' }) },
   };
   const loaded = { exports: {} };
@@ -94,11 +95,12 @@ test('all operations use maintained methods and native cookie handling; code ver
   const f = fixture();
   const client = f.createAuthenticationClient('http://localhost:3000');
   const registration = { name: 'Synthetic example', email: 'fixture@example.invalid', password: 'transient-password', callbackURL: 'http://localhost:3000/en/verify-email' };
-  const resend = { email: registration.email, callbackURL: registration.callbackURL };
+  const resend = { email: registration.email };
   const credentials = { email: registration.email, password: registration.password };
   const cases = [
     [() => client.signUp(registration), 'signUp.email', [registration, { headers: { 'x-jambo-finance-locale': 'en' } }]],
-    [() => client.resendVerification(resend), 'sendVerificationEmail', [resend, { headers: { 'x-jambo-finance-locale': 'en' } }]],
+    [() => client.resendVerification(resend), 'emailOtp.sendVerificationOtp', [{ ...resend, type: 'email-verification' }, { headers: { 'x-jambo-finance-locale': 'en' } }]],
+    [() => client.verifyEmail({ email: registration.email, otp: '123456' }), 'emailOtp.verifyEmail', [{ email: registration.email, otp: '123456' }, { headers: { 'x-jambo-finance-locale': 'en' } }]],
     [() => client.signIn(credentials), 'signIn.email', [credentials]],
     [() => client.verifyTotp('123456'), 'twoFactor.verifyTotp', [{ code: '123456', trustDevice: false }]],
     [() => client.verifyRecoveryCode('synthetic-code'), 'twoFactor.verifyBackupCode', [{ code: 'synthetic-code', trustDevice: false }]],
@@ -114,7 +116,7 @@ test('all operations use maintained methods and native cookie handling; code ver
     assert.deepEqual(f.calls.at(-1), { operation, args });
     const configuration = f.configurations.at(-1);
     assert.equal(configuration.baseURL, 'http://localhost:3000');
-    assert.deepEqual(configuration.plugins.map((plugin) => plugin.id), ['two-factor', 'passkey']);
+    assert.deepEqual(configuration.plugins.map((plugin) => plugin.id), ['two-factor', 'passkey', 'email-otp']);
     assert.equal(configuration.fetchOptions.credentials, 'include');
     assert.equal(configuration.fetchOptions.cache, 'no-store');
     assert.equal(configuration.fetchOptions.throw, false);
@@ -131,6 +133,27 @@ test('verification language is supplied per signup/resend request without recrea
   assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'en' } });
   await client.resendVerification({ email: registration.email, callbackURL: registration.callbackURL }, 'unsupported');
   assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'en' } });
+  await client.verifyEmail({ email: registration.email, otp: '123456' }, 'sw');
+  assert.deepEqual(f.calls.at(-1).args[1], { headers: { 'x-jambo-finance-locale': 'sw' } });
+  assert.equal(f.calls.filter(call=>call.operation === 'sendVerificationEmail').length, 0);
+});
+
+test('email ownership codes use their own failure meanings without changing authenticator/reset semantics', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  for (const code of ['INVALID_OTP', 'INVALID_CODE']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeInvalid');
+  for (const code of ['OTP_EXPIRED', 'OTP_HAS_EXPIRED']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeExpired');
+  for (const code of ['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeRequired');
+  assert.equal(map({ error: { code: 'INVALID_CODE', status: 400 } }, 'challenge'), 'native.codeInvalid');
+  assert.equal(map({ error: { code: 'UNKNOWN_ERROR', status: 500 } }, 'email-verification'), 'native.emailCodeUnconfirmed');
+  assert.equal(map({ error: { code: 'UNKNOWN_ERROR', status: 500 } }, 'passkey'), 'native.requestUnconfirmed');
+});
+
+test('local passkey refusal is neutral without treating a server failure as device incompatibility', () => {
+  const { mapNativeAuthenticationError: map } = fixture();
+  assert.equal(map({ error: { code: 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY', status: 400 } }, 'passkey'), 'native.passkeyCancelled');
+  assert.equal(map({ error: { code: 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY', status: 503 } }, 'passkey'), 'native.requestUnconfirmed');
+  assert.equal(map({ error: { code: 'UNKNOWN_ERROR', status: 500 } }, 'passkey'), 'native.requestUnconfirmed');
+  assert.equal(map({ error: { code: 'REQUEST_UNCONFIRMED' } }, 'passkey'), 'native.requestUnconfirmed');
 });
 
 test('native errors expose only code/status and discard error messages, causes and error-side data', async () => {

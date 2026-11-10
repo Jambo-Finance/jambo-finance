@@ -40,15 +40,15 @@
       "passwordRequired": "Enter your current password to continue.",
       "passwordInvalid": "That password was not accepted. Check your current password and try again.",
       "signInRequired": "Sign in again to continue setting up your account.",
-      "emailUnverified": "Open the verification link in your email, then sign in.",
+      "emailUnverified": "Verify your email with the code, then sign in.",
       "codeInvalid": "We could not verify that code. Check it and try again.",
       "codeExpired": "This verification attempt has expired. Sign in again to continue.",
       "rateLimited": "Too many attempts. Wait a moment before trying again.",
       "setupChanged": "Your account setup changed. Check its current status before continuing.",
       "requestUnconfirmed": "We could not confirm whether the request completed. Check your account setup before trying again.",
       "unavailable": "We could not check your account setup. Try again.",
-      "passkeyCancelled": "We could not confirm whether the passkey request completed. Try again or use another available option.",
-      "passkeyUnavailable": "We could not complete this passkey request. Use another available option.",
+      "passkeyCancelled": "The passkey request did not finish. Try again or choose another available option.",
+      "passkeyUnavailable": "Passkeys are not available for this request. Try another device or use another available option.",
       "passkeyDuplicate": "This passkey is already registered. Use another passkey or continue with your current account setup.",
       "logoutUnconfirmed": "Sign-out is not confirmed. Try again before leaving this device.",
       "passwordLabel": "Password",
@@ -75,7 +75,15 @@
       "retryLogout": "Try signing out again",
       "challengeEnded": "Too many verification attempts. Return to sign-in to start a new attempt.",
       "signInAttemptUnavailable": "This sign-in attempt is no longer available. Return to sign-in to start a new one.",
-      "passkeyRequestUnconfirmed": "We could not confirm the passkey request. Try again or use another available option."
+      "passkeyRequestUnconfirmed": "We could not confirm the passkey request. Try again or use another available option.",
+      "emailVerified": "Email verified. Sign in to continue setting up your account.",
+      "emailCodeInvalid": "That code was not accepted. Check the newest email and try again.",
+      "emailCodeExpired": "This code has expired or is no longer available. Request a new code.",
+      "emailCodeRequired": "Enter the six-digit code from your email.",
+      "emailCodeUnconfirmed": "We could not confirm the code request. Check your inbox before requesting another code.",
+      "passkeyUnsupported": "Passkeys are not supported in this browser or connection. Use another available option.",
+      "passkeyPlatformUnavailable": "Built-in passkey verification is unavailable in this browser. You can try another device or a compatible security key.",
+      "passkeyChecking": "Checking passkey availability…"
     }
   }
 }

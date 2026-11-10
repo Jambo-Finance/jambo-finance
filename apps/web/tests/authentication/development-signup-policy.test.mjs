@@ -73,6 +73,12 @@ async function fixture(authenticationOrigin = origin) {
     if (name === '../../database/authentication') return {};
     if (name === '../database') return { getDatabase: () => rows };
     if (name === './development-signup-policy') return policy;
+    // This memory fixture isolates signup admission and retained link behavior;
+    // the real OTP transaction/hooks run in the disposable PostgreSQL suite.
+    if (name === './email-verification-otp') return {
+      createEmailVerificationOTP: plugin('offline-otp-boundary'),
+      requireEmailVerificationOTPPurpose() {},
+    };
     if (name === './options') return { authenticationOptions: {
       appName: 'Offline signup policy test',
       emailAndPassword: { enabled: true, requireEmailVerification: true },

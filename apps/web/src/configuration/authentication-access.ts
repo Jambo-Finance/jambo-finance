@@ -190,7 +190,8 @@ const nativeGetPaths = new Set([
   '/api/auth/passkey/generate-register-options', '/api/auth/passkey/generate-authenticate-options',
 ]);
 const nativePostPaths = new Set([
-  '/api/auth/sign-up/email', '/api/auth/sign-in/email', '/api/auth/send-verification-email', '/api/auth/sign-out',
+  '/api/auth/sign-up/email', '/api/auth/sign-in/email', '/api/auth/sign-out',
+  '/api/auth/email-otp/send-verification-otp', '/api/auth/email-otp/verify-email',
   '/api/auth/request-password-reset', '/api/auth/reset-password',
   '/api/auth/two-factor/enable', '/api/auth/two-factor/get-totp-uri', '/api/auth/two-factor/verify-totp',
   '/api/auth/two-factor/generate-backup-codes', '/api/auth/two-factor/verify-backup-code',

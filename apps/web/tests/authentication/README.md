@@ -16,10 +16,11 @@ pnpm --filter @jambo-finance/web test:auth logout
 pnpm --filter @jambo-finance/web test:auth onboarding
 pnpm --filter @jambo-finance/web test:auth policy
 pnpm --filter @jambo-finance/web test:auth password-reset
+pnpm --filter @jambo-finance/web test:auth email-otp
 ```
 
 Selections are `verification`, `cancellation`, `challenges`, `versions`, `session`,
-`recovery-codes`, `logout`, `passkeys`, `password-reset`, `onboarding`, `policy`, or default `all`.
+`recovery-codes`, `logout`, `passkeys`, `password-reset`, `email-otp`, `onboarding`, `policy`, or default `all`.
 The historical `onboarding` selection name remains a script compatibility string;
 its source now uses authentication/account-setup terminology.
 
@@ -47,6 +48,7 @@ not a certificate for later renamed/changed files.
 | Session policy | Current factor/generation, group deadlines/locks, recovery restrictions and post-wait rechecks on a real owned DB fixture | Not full client/staff dashboard integration, physical-device or all future resource consumers. |
 | SES sender | SDK doubles check From/Reply-To/feedback, tracking options, pending/confirmed submission and errors | Loads no real credential chain, contacts no AWS and proves no inbox delivery. |
 | Password reset | Native reset links/single-use/password hashing, all-session and old-challenge revocation, retained factors, stale sign-in snapshots, both lock orders and SQL rollback; offline email/UI/route/limiter checks join onboarding | Captured email is not live delivery. Browser response fixtures do not change credentials; the native PostgreSQL selection does. |
+| Signup email OTP | Native issue/hash/consume, committed wrong-attempt accounting, duplicate/signup/resend/verification contention, user-before-expired-cleanup locking, partial signup receipts and enabled database quotas under a restricted runtime login | Captured codes are not inbox delivery. Named races and separate quota cases do not establish load or physical-device/autofill acceptance. |
 
 Actual lock races use independent PostgreSQL backends and observed blockers rather
 than choosing winners with a sleep. SQL-error cases verify rollback/withheld receipts;

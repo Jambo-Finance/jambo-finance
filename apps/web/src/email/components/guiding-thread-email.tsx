@@ -1,6 +1,6 @@
 import { Fragment, type CSSProperties } from 'react';
 import { Body, Button, Head, Heading, Html, Link, Preview, Text } from 'react-email';
-import type { EmailTemplateProps } from '../types';
+import type { EmailTemplateProps, EmailVerificationCodeTemplateProps } from '../types';
 
 const fontFamily = "'Outfit',Arial,sans-serif";
 const colors = {
@@ -61,8 +61,10 @@ function Paragraphs({ value, muted = false, margin = '0 0 18px' }: {
   }}><Lines value={value} /></Text>;
 }
 
-export function GuidingThreadEmail({ locale, content, actionUrl, copyrightText,
-  attention = false }: EmailTemplateProps & { attention?: boolean }) {
+export function GuidingThreadEmail(props: (EmailTemplateProps | EmailVerificationCodeTemplateProps) & { attention?: boolean }) {
+  const { locale, content, copyrightText, attention = false } = props;
+  const codeMessage = 'verificationCode' in props ? props : undefined;
+  const linkMessage = 'actionUrl' in props ? props : undefined;
   return (
     <Html lang={locale === 'sw' ? 'sw-TZ' : 'en'} style={{ colorScheme: 'light dark' }}>
       <Head>
@@ -102,6 +104,15 @@ export function GuidingThreadEmail({ locale, content, actionUrl, copyrightText,
                     overflowWrap: 'break-word',
                   }}>{content.heading}</Heading>
                   <Paragraphs value={content.intro} />
+                  {codeMessage && <div className='mail-inset' style={insetStyle}>
+                    <Text className='mail-muted' style={{ ...paragraphStyle, margin: '0 0 8px',
+                      fontSize: '13px', color: colors.light.muted }}>{codeMessage.content.codeLabel}</Text>
+                    <Text className='mail-ink mail-verification-code' style={{ margin: '0 0 14px',
+                      fontFamily: 'ui-monospace,SFMono-Regular,Consolas,monospace', fontSize: '32px',
+                      lineHeight: '1.4', fontWeight: 700, letterSpacing: '4px', color: colors.light.ink,
+                      whiteSpace: 'nowrap' }}>{codeMessage.verificationCode}</Text>
+                    <Paragraphs value={codeMessage.content.expiry} muted margin='0' />
+                  </div>}
                   {content.details.length > 0 && <div className='mail-inset' style={insetStyle}>
                     {content.details.map((detail, index) => <Text key={index} className='mail-ink' style={{
                       ...paragraphStyle, margin: index === content.details.length - 1 ? '0' : '0 0 14px',
@@ -116,24 +127,26 @@ export function GuidingThreadEmail({ locale, content, actionUrl, copyrightText,
                     <Text className='mail-ink mail-message-body' style={{ ...paragraphStyle,
                       margin: 0, whiteSpace: 'pre-wrap' }}><Lines value={content.message} /></Text>
                   </div>}
+                  {linkMessage && <>
                   <Text style={{ margin: '26px 0 20px' }}>
-                    <Button className='mail-action' href={actionUrl} style={{
+                    <Button className='mail-action' href={linkMessage.actionUrl} style={{
                       boxSizing: 'border-box', maxWidth: '100%', minHeight: '48px',
                       padding: '14px 24px', border: `1px solid ${colors.light.action}`,
                       borderRadius: '9px', backgroundColor: colors.light.action,
                       fontFamily, fontSize: '16px', lineHeight: '1.5', fontWeight: 600,
                       textAlign: 'center', textDecoration: 'none', color: colors.light.actionInk,
                       overflowWrap: 'break-word',
-                    }}>{content.cta}</Button>
+                    }}>{linkMessage.content.cta}</Button>
                   </Text>
-                  <Paragraphs value={content.fallback} muted margin='0 0 6px' />
+                  <Paragraphs value={linkMessage.content.fallback} muted margin='0 0 6px' />
                   <Text style={{ margin: '0 0 24px', fontFamily, fontSize: '13px',
                     lineHeight: '1.65', overflowWrap: 'anywhere', wordBreak: 'break-all' }}>
-                    <Link className='mail-link' href={actionUrl} style={{
+                    <Link className='mail-link' href={linkMessage.actionUrl} style={{
                       color: colors.light.action, textDecoration: 'underline',
                       wordBreak: 'break-all', overflowWrap: 'anywhere',
-                    }}>{actionUrl}</Link>
+                    }}>{linkMessage.actionUrl}</Link>
                   </Text>
+                  </>}
                   <div className='mail-rule' style={{ paddingTop: '20px',
                     borderTop: `1px solid ${colors.light.divider}` }}>
                     <Paragraphs value={content.advisory} muted margin='0 0 20px' />

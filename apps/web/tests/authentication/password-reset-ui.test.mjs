@@ -89,7 +89,7 @@ function clientFixture() {
       };
       return { requestPasswordReset: call('requestPasswordReset'), resetPassword: call('resetPassword') };
     } },
-    'better-auth/client/plugins': { twoFactorClient: () => ({ id: 'two-factor' }) },
+    'better-auth/client/plugins': { twoFactorClient: () => ({ id: 'two-factor' }), emailOTPClient: () => ({ id: 'email-otp' }) },
     '@better-auth/passkey/client': { passkeyClient: () => ({ id: 'passkey' }) },
   });
   return { ...loaded, calls, configurations, setHandler(next) { handler = next; } };

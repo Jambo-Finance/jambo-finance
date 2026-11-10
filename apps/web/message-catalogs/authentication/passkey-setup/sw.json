@@ -9,17 +9,18 @@
     "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
   },
   "heading": "Ungependa kuongeza passkey?",
-  "description": "Si lazima: unaweza kutumia PIN au biometriki ya kifaa chako unapoingia tena. Unaweza kuendelea bila passkey.",
-  "deviceHint": "Kifaa chako hudhibiti dirisha la passkey. Passkey iliyothibitishwa hukuingiza moja kwa moja; programu yako ya uthibitishaji inaendelea kupatikana.",
+  "description": "Si lazima: unaweza kutumia PIN, biometriki au ufunguo wa usalama unaooana na kifaa chako unapoingia tena. Unaweza kuendelea bila passkey.",
+  "deviceHint": "Kivinjari chako hudhibiti dirisha la passkey. Unaweza kujaribu kifaa kingine au ufunguo wa usalama unaooana. Passkey iliyothibitishwa hukuingiza moja kwa moja; programu yako ya uthibitishaji inaendelea kupatikana.",
   "nameLabel": "Jina la passkey",
   "nameHint": "Chagua jina litakalokusaidia kuitambua passkey hii.",
   "add": "Ongeza passkey",
   "adding": "Tunasubiri kifaa chako…",
   "added": "Kifaa chako kimethibitisha passkey.",
-  "cancelled": "Ombi la kuongeza passkey limeghairiwa. Unaweza kuendelea bila hiyo.",
-  "unavailable": "Passkey haipatikani hapa. Unaweza kuendelea bila hiyo.",
+  "cancelled": "Ombi la passkey halijakamilika. Jaribu tena au endelea bila passkey.",
+  "unavailable": "Passkey haipatikani kwenye kivinjari au muunganisho huu. Unaweza kuendelea bila passkey.",
   "requestError": "Passkey haikuongezwa. Jaribu tena au endelea bila hiyo.",
   "alreadyRegistered": "Passkey hii tayari imesajiliwa. Chagua nyingine au endelea.",
-  "skip": "Si sasa",
-  "continue": "Endelea"
+  "skip": "Endelea bila passkey",
+  "continue": "Endelea",
+  "addOtherDevice": "Jaribu kifaa kingine au ufunguo wa usalama"
 }

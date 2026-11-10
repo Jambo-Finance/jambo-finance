@@ -1,10 +1,11 @@
 import { render, toPlainText } from 'react-email';
-import { emailTemplates } from './templates';
-import { emailTemplateIds, type EmailContent, type RenderEmailInput, type RenderedEmail } from './types';
+import { emailTemplates, VerifyEmailCode } from './templates';
+import { emailTemplateIds, type EmailContent, type EmailVerificationCodeContent,
+  type RenderEmailInput, type RenderedEmail, type RenderVerificationCodeEmailInput } from './types';
 
 const copyFields = [
-  'subject', 'preheader', 'category', 'heading', 'intro', 'cta',
-  'advisory', 'footer', 'copyright', 'fallback',
+  'subject', 'preheader', 'category', 'heading', 'intro',
+  'advisory', 'footer', 'copyright',
 ] as const;
 
 // The maintained converter supplies this builder to custom formatters. Describe
@@ -15,11 +16,21 @@ type PlainTextBlockBuilder = {
   closeBlock(options: { trailingLineBreaks: number }): void;
 };
 
-function validateContent(content: EmailContent): void {
-  if (!content || typeof content !== 'object' || Array.isArray(content)
-    || copyFields.some(field => typeof content[field] !== 'string' || content[field].trim() === '')) {
+function requireTextFields(content: object, fields: readonly string[]): void {
+  const values = content as Record<string, unknown>;
+  if (fields.some(field => {
+    const value = values[field];
+    return typeof value !== 'string' || value.trim() === '';
+  })) {
     throw new Error('Complete localized email content is required.');
   }
+}
+
+function validateContent(content: EmailContent | EmailVerificationCodeContent): void {
+  if (!content || typeof content !== 'object' || Array.isArray(content)) {
+    throw new Error('Complete localized email content is required.');
+  }
+  requireTextFields(content, copyFields);
   if (Array.from(content.subject).some(character => {
     const code = character.charCodeAt(0);
     return code <= 31 || code === 127;
@@ -36,6 +47,10 @@ function validateContent(content: EmailContent): void {
   if ((content.copyright.match(/\{year\}/g) ?? []).length !== 1) {
     throw new Error('Email copyright must contain exactly one {year} placeholder.');
   }
+}
+
+function isVerificationCodeEmail(input: RenderEmailInput): input is RenderVerificationCodeEmailInput {
+  return Object.hasOwn(input, 'verificationCode');
 }
 
 function validateActionUrl(value: string): void {
@@ -59,7 +74,8 @@ function validateActionUrl(value: string): void {
 }
 
 /** Rendering is pure delivery preparation: no transport, request or credentials. */
-export async function renderEmail({ template, locale, content, actionUrl, sentAt }: RenderEmailInput): Promise<RenderedEmail> {
+export async function renderEmail(input: RenderEmailInput): Promise<RenderedEmail> {
+  const { template, locale, content, sentAt } = input;
   if (!(emailTemplateIds as readonly unknown[]).includes(template)) {
     throw new Error('Unsupported email template.');
   }
@@ -68,7 +84,18 @@ export async function renderEmail({ template, locale, content, actionUrl, sentAt
     throw new Error('A valid render/send timestamp is required.');
   }
   validateContent(content);
-  validateActionUrl(actionUrl);
+  if (isVerificationCodeEmail(input)) {
+    if (template !== 'verify-email' || Object.hasOwn(input, 'actionUrl')) {
+      throw new Error('Email verification codes must not include an action URL or another template.');
+    }
+    if (typeof input.verificationCode !== 'string' || !/^[0-9]{6}$/.test(input.verificationCode)) {
+      throw new Error('Email verification requires exactly six numeric digits.');
+    }
+    requireTextFields(content, ['codeLabel', 'expiry']);
+  } else {
+    validateActionUrl(input.actionUrl);
+    requireTextFields(content, ['cta', 'fallback']);
+  }
   if (['case-reply', 'document-request', 'replacement-needed'].includes(template)
     && (typeof content.message !== 'string' || content.message.trim() === '')) {
     throw new Error('This template requires the complete public message.');
@@ -76,16 +103,25 @@ export async function renderEmail({ template, locale, content, actionUrl, sentAt
 
   const copyrightText = content.copyright.replace('{year}', String(sentAt.getUTCFullYear()));
   const Template = emailTemplates[template];
-  const html = await render(<Template locale={locale} content={content}
-    actionUrl={actionUrl} copyrightText={copyrightText} />);
+  const html = await render(isVerificationCodeEmail(input)
+    ? <VerifyEmailCode locale={locale} content={input.content}
+      verificationCode={input.verificationCode} copyrightText={copyrightText} />
+    : <Template locale={locale} content={input.content}
+      actionUrl={input.actionUrl} copyrightText={copyrightText} />);
   const text = toPlainText(html, {
     wordwrap: false,
     selectors: [
       { selector: 'h1', format: 'heading', options: { uppercase: false } },
       { selector: 'a.mail-action', format: 'anchor', options: { ignoreHref: true } },
+      { selector: '.mail-verification-code', format: 'verificationCode' },
       { selector: '.mail-message-body', format: 'completeMessage' },
     ],
     formatters: {
+      verificationCode(_element: unknown, _walk: unknown, builder: PlainTextBlockBuilder) {
+        builder.openBlock({ leadingLineBreaks: 2 });
+        builder.addLiteral(isVerificationCodeEmail(input) ? input.verificationCode : '');
+        builder.closeBlock({ trailingLineBreaks: 2 });
+      },
       completeMessage(_element: unknown, _walk: unknown, builder: PlainTextBlockBuilder) {
         builder.openBlock({ leadingLineBreaks: 2 });
         builder.addLiteral(content.message ?? '');

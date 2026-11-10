@@ -9,6 +9,7 @@ import { VerificationCodeField } from '@/components/controls/verification-code-f
 import { Link, useRouter } from '@/localization/navigation';
 import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
 import type { AuthenticationScreen } from './contracts';
+import { inspectPasskeyAvailability, type PasskeyAvailability } from './passkey-capability';
 import { canOpenAccountSetupScreen, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
 
 function useOnboardingNavigation() {
@@ -52,7 +53,13 @@ function useOnboardingAction(fallback = 'requestError') {
     try {
       const result = await work();
       if (!isCurrent()) return false;
-      if (!result.ok) { setError(result.message); return false; }
+      if (!result.ok) {
+        // A declined/timed-out ceremony or unavailable authenticator is an
+        // expected choice, not an account failure. Keep server uncertainty red.
+        if (['native.passkeyCancelled', 'native.passkeyUnavailable'].includes(result.message)) setNotice(result.message);
+        else setError(result.message);
+        return false;
+      }
       setNotice(successMessage); onSuccess?.(); return true;
     } catch { if (isCurrent()) setError(fallback); return false; }
     finally { if (isCurrent()) {inFlight.current = false; setPending(false);} }
@@ -63,11 +70,29 @@ function useOnboardingAction(fallback = 'requestError') {
 function Messages({ error, notice }: { error:string; notice:string }) {
   return <>
     {error && <p className={error === 'validationError' ? 'sr-only':'authentication-status'} data-tone='error' role='alert'><MessageText message={error} /></p>}
-    {notice && <p className='authentication-status' data-tone='success' role='status'><MessageText message={notice} /></p>}
+    {notice && <p className='authentication-status' data-tone={notice.startsWith('native.passkey') ? 'info' : 'success'} role='status'><MessageText message={notice} /></p>}
   </>;
 }
 function Actions({ children }: { children:ReactNode }) { return <div className='authentication-actions'>{children}</div>; }
 function readFormText(form:HTMLFormElement, name:string) { return String(new FormData(form).get(name) ?? ''); }
+
+function usePasskeyAvailability() {
+  const [availability, setAvailability] = useState<PasskeyAvailability | 'checking'>('checking');
+  useEffect(()=>{
+    let current = true;
+    void inspectPasskeyAvailability().then(value=>{ if (current) setAvailability(value); });
+    return ()=>{ current = false; };
+  },[]);
+  return availability;
+}
+
+function PasskeyAvailabilityNotice({ availability }: { availability:PasskeyAvailability | 'checking' }) {
+  const common = useTranslations('Common');
+  const message = availability === 'unsupported' ? 'native.passkeyUnsupported'
+    : availability === 'no-platform' ? 'native.passkeyPlatformUnavailable'
+    : availability === 'checking' ? 'native.passkeyChecking' : undefined;
+  return message ? <p className='authentication-status' data-tone='info' role='status'>{common(message)}</p> : null;
+}
 
 function RegistrationForm() {
   const t = useTranslations('Page');
@@ -126,17 +151,32 @@ function EmailVerificationPanel() {
     },500);
     return ()=>clearInterval(timer);
   },[controller.resendAvailableAt]);
-  if (controller.native) return <div className='authentication-form' aria-busy={action.pending}>
+  if (controller.native) return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
+    event.preventDefault();
+    const form = event.currentTarget;
+    const code = readFormText(form,'emailVerificationCode').trim();
+    if (!/^\d{6}$/.test(code)) {
+      action.setError('native.emailCodeInvalid');
+      const input = form.elements.namedItem('emailVerificationCode'); if (input instanceof HTMLElement) input.focus();
+      return;
+    }
+    void action.run(()=>controller.native!.verifyEmailCode(code),()=>form.reset());
+  }}>
     {controller.progress.email && <p className='authentication-hint'>{common('native.verificationAddress',{email:controller.progress.email})}</p>}
-    <p className='authentication-hint'>{common('native.verificationInstructions')}</p>
+    {['requested','sent'].includes(controller.native.emailVerification) && <p className='authentication-status' data-tone='info' role='status'>{t(controller.native.emailVerification === 'requested' ? 'codeRequested' : 'codeSent')}</p>}
+    {controller.native.emailVerification === 'unconfirmed' && <p className='authentication-status' data-tone='info' role='status'>{t('codeUnconfirmed')}</p>}
+    <VerificationCodeField name='emailVerificationCode' label={t('codeLabel')} hint={t('codeHint')}
+      required disabled={action.pending || !controller.progress.email}
+      error={['native.emailCodeInvalid','native.emailCodeExpired','native.emailCodeRequired'].includes(action.error) ? common(action.error) : undefined} />
     <Messages error={action.error} notice={action.notice} />
-    <Actions><Button disabled={action.pending} onClick={()=>navigate('sign-in')}>{common('native.continueToSignIn')}</Button></Actions>
-    <Actions><Button variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
-      onClick={()=>void action.run(()=>controller.resendEmail(),()=>setNow(Date.now()),'resent')}>
-      {remaining>0 ? t('cooldown',{seconds:remaining}) : t('resend')}
+    <Actions><Button type='submit' disabled={action.pending || !controller.progress.email}>{t(action.pending ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
+    <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
+      onClick={()=>void action.run(()=>controller.resendEmail(),()=>setNow(Date.now()))}>
+      {remaining>0 ? t('cooldown',{seconds:remaining}) : t(controller.native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
     </Button></Actions>
-    <button type='button' className='authentication-secondary-link' onClick={()=>navigate('registration')}>{t('changeEmail')}</button>
-  </div>;
+    <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('sign-in')}>{t('continueToSignIn')}</button>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('registration')}>{t('changeEmail')}</button>
+  </form>;
   return <div className='authentication-form' aria-busy={action.pending}>
     <p className='authentication-hint'>{t('sentTo',{email:controller.progress.email})}</p>
     <Messages error={action.error} notice={action.notice} />
@@ -291,8 +331,14 @@ function PasskeySetupPanel() {
   const controller = useAuthenticationFlow();
   const action = useOnboardingAction();
   const navigate = useOnboardingNavigation();
+  const availability = usePasskeyAvailability();
+  const unavailable = availability === 'unsupported';
+  const prioritizeContinue = unavailable || availability === 'no-platform';
+  const skip = ()=>{controller.skipPasskey();navigate('setup-complete');};
   return <form method='post' className='authentication-form' onSubmit={(event)=>{
-    event.preventDefault(); const name=readFormText(event.currentTarget,'passkeyName').trim();
+    event.preventDefault();
+    if (unavailable || availability === 'checking') return;
+    const name=readFormText(event.currentTarget,'passkeyName').trim();
     void action.run(()=>controller.addPasskey(name));
   }} aria-busy={action.pending}>
     <p className='authentication-hint'>{t('deviceHint')}</p>
@@ -302,10 +348,16 @@ function PasskeySetupPanel() {
       <Actions>{controller.native ? <Button onClick={()=>navigate('setup-complete')}>{t('continue')}<span aria-hidden='true'>→</span></Button>
         : <Button asChild><Link href='/setup-complete'>{t('continue')}<span aria-hidden='true'>→</span></Link></Button>}</Actions>
     </> : <>
-      <TextField name='passkeyName' label={t('nameLabel')} hint={t('nameHint')} maxLength={80} autoComplete='off' disabled={action.pending} />
+      <PasskeyAvailabilityNotice availability={availability} />
+      {!unavailable && <TextField name='passkeyName' label={t('nameLabel')} hint={t('nameHint')} maxLength={80} autoComplete='off' disabled={action.pending} />}
       <Messages error={action.error} notice={action.notice} />
-      <Actions><Button type='submit' disabled={action.pending}>{t(action.pending ? 'adding':'add')}<span aria-hidden='true'>→</span></Button></Actions>
-      <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>{controller.skipPasskey();navigate('setup-complete');}}>{t('skip')}</button>
+      <div className='authentication-passkey-actions'>
+        {prioritizeContinue && <Actions><Button type='button' disabled={action.pending} onClick={skip}>{t('skip')}<span aria-hidden='true'>→</span></Button></Actions>}
+        {!unavailable && <Actions><Button type='submit' variant={prioritizeContinue ? 'secondary' : 'primary'} disabled={action.pending || availability === 'checking'}>
+          {t(action.pending ? 'adding' : availability === 'no-platform' ? 'addOtherDevice' : 'add')}<span aria-hidden='true'>→</span>
+        </Button></Actions>}
+        {!prioritizeContinue && <Actions><Button type='button' variant='secondary' disabled={action.pending} onClick={skip}>{t('skip')}</Button></Actions>}
+      </div>
     </>}
   </form>;
 }
@@ -329,8 +381,11 @@ function SignInPanel() {
   const controller = useAuthenticationFlow();
   const native = controller.native;
   const action = useOnboardingAction('native.requestError');
+  const common = useTranslations('Common');
+  const availability = usePasskeyAvailability();
   if (!native) return null;
   return <div className='authentication-form'>
+    {native.emailVerification === 'verified' && <p className='authentication-status' data-tone='success' role='status'>{common('native.emailVerified')}</p>}
     <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
       event.preventDefault();
       const form = event.currentTarget;
@@ -346,8 +401,9 @@ function SignInPanel() {
       <Messages error={action.error} notice={action.notice} />
       <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
     </form>
-    <Actions><Button variant='secondary' disabled={action.pending || native.busy}
-      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>
+    <PasskeyAvailabilityNotice availability={availability} />
+    {availability !== 'unsupported' && <Actions><Button variant='secondary' disabled={action.pending || native.busy || availability === 'checking'}
+      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>}
     <Link href='/forgot-password' className='authentication-secondary-link'>{t('forgotPassword')}</Link>
     <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
       onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>

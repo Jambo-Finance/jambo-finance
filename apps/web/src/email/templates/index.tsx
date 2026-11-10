@@ -1,7 +1,11 @@
 import { GuidingThreadEmail } from '../components/guiding-thread-email';
-import type { EmailTemplateId, EmailTemplateProps } from '../types';
+import type { EmailTemplateId, EmailTemplateProps, EmailVerificationCodeTemplateProps } from '../types';
 
 export function VerifyEmail(props: EmailTemplateProps) {
+  return <GuidingThreadEmail {...props} />;
+}
+
+export function VerifyEmailCode(props: EmailVerificationCodeTemplateProps) {
   return <GuidingThreadEmail {...props} />;
 }
 

@@ -11,6 +11,7 @@ import { getDatabase } from '../database';
 import { serializeAuthenticatorOperations } from './authenticator';
 import { requireDevelopmentSignupEmail } from './development-signup-policy';
 import { sendPasswordResetEmail, sendVerificationEmail } from './email';
+import { createEmailVerificationOTP, requireEmailVerificationOTPPurpose } from './email-verification-otp';
 import { confirmLogout } from './logout';
 import { authenticationOptions } from './options';
 import { guardPasskeyCredentialWrites } from './passkey-credentials';
@@ -65,6 +66,7 @@ function createAuthentication() {
     hooks: {
       before: createAuthMiddleware(async (requestContext) => {
         requireDevelopmentSignupEmail(requestContext.path, requestContext.body);
+        requireEmailVerificationOTPPurpose(requestContext.path, requestContext.body);
 
         if (
           requestContext.path.startsWith('/two-factor/') &&
@@ -115,6 +117,7 @@ function createAuthentication() {
     plugins: [
       references.sessionReferenceTracking(),
       guardPasswordOperations(runAuthenticationTransaction),
+      createEmailVerificationOTP(runAuthenticationTransaction),
       ...authenticationOptions.plugins.map((plugin) =>
         plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin)
           : plugin.id === 'passkey' ? guardPasskeyOperations(

@@ -24,7 +24,9 @@ export type AuthenticationMessage =
   | 'native.codeExpired' | 'native.rateLimited' | 'native.setupChanged'
   | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'
   | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
-  | 'native.passkeyUnavailable' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed';
+  | 'native.passkeyUnavailable' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
+  | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailCodeRequired'
+  | 'native.emailCodeUnconfirmed';
 
 export type OnboardingHttpErrorCode =
   | 'UNAUTHORIZED' | 'FORBIDDEN' | 'INVALID_REQUEST'

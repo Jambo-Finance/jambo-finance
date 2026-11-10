@@ -13,10 +13,12 @@ export type AuthenticationFlowActions = {
   busy: boolean;
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'verified';
   hasEnrollment: boolean;
   navigate(screen: AuthenticationScreen): void;
   initializeAuthenticator(password: string): Promise<OnboardingResult>;
   signIn(email: string, password: string): Promise<OnboardingResult>;
+  verifyEmailCode(code: string): Promise<OnboardingResult>;
   verifyChallenge(code: string, method: 'totp' | 'recovery-code'): Promise<OnboardingResult>;
   signInWithPasskey(): Promise<OnboardingResult>;
   refresh(): Promise<OnboardingResult>;

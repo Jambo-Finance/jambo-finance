@@ -15,7 +15,7 @@ import { prepareLocalTaxFilingCases, beginSyntheticBrowserRun, getSyntheticBrows
   completeSyntheticBrowserRun, provisionSyntheticFounders, approveSyntheticStaff,
   cleanupSyntheticBrowserRun, validateSyntheticBrowserNativeRequests } from '../../scripts/prepare-local-tax-filing-cases.mjs';
 import { createLocalAuthRuntime } from './local-auth-runtime.mjs';
-import { createCapturedVerificationRelay } from './captured-verification.mjs';
+import { findCapturedVerificationCode } from './captured-verification.mjs';
 import { createClientConversationRequestHandler } from './client-conversation-request.mjs';
 import { readLocalBody } from './local-http.mjs';
 import { startWorkspaceHost } from './workspace-host.mjs';
@@ -54,12 +54,12 @@ const registered = new Map();
 const lostReceipts = new Set();
 const lostLockReceipts = new Set();
 const caseRequestId = randomUUID();
-let run, local, bridge, failure, verification, currentPlanKey = 'founder-1', prepared = false, preparing;
+let run, local, bridge, failure, currentPlanKey = 'founder-1', prepared = false, preparing;
 let testInputsPath;
 let disposableDatabase, disposableFlow, neonFlow;
 const activeRequests = new Set();
 let stopping = false;
-const testInputs = { password: `Synthetic-${randomBytes(24).toString('base64url')}-9!`, totpUris: {} };
+const testInputs = { password: `Synthetic-${randomBytes(24).toString('base64url')}-9!`, totpUris: {}, verificationCodes: {} };
 const json = (value, status = 200) => Response.json(value, { status, headers: {
   'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
 } });
@@ -97,7 +97,6 @@ try {
       export { assertCurrentSupportStaff } from './staff-session/support-eligibility';
     ` });
   const { runtime, auth } = local;
-  verification = neonFlow ? createCapturedVerificationRelay({ origin, plan, local, record }) : null;
   await manifest();
   const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
   const staffSession = runtime.createStaffSessionRequestHandler({ origin, assertStaff: runtime.assertCurrentSupportStaff });
@@ -114,9 +113,10 @@ try {
   async function nativeRequest(request) {
     const url = new URL(request.url);
     const endpoint = url.pathname.slice('/api/auth'.length);
-    if (endpoint === '/verify-email' || (!disposableMode
+    if (['/verify-email', '/send-verification-email'].includes(endpoint) || (!disposableMode
       && ['/passkey/generate-authenticate-options', '/passkey/verify-authentication'].includes(endpoint))) return json({}, 404);
-    // Captured JWT never enters browser URLs/logs. Anonymous passkey sign-in
+    // Old link issuance stays closed; current signup verifies a body-only code.
+    // Anonymous passkey sign-in
     // challenges are excluded because this bounded fixture cannot own them.
     try { validateSyntheticBrowserNativeRequests([{ key: currentPlanKey, path: endpoint }]); }
     catch { return json({}, 404); }
@@ -139,9 +139,13 @@ try {
     const response = await local.native(() => auth.handler(new Request(request, { headers })));
     await local.settle();
     await observe();
-    if (verification && response.ok && ['/sign-up/email', '/send-verification-email'].includes(endpoint)) {
+    if (response.ok && ['/sign-up/email', '/email-otp/send-verification-otp'].includes(endpoint)) {
       const person = plan.find(entry => entry.email === payload?.email);
-      if (person) verification.observe(person.key);
+      if (person) {
+        const message = [...local.messages].reverse().find(item => item.to === person.email);
+        testInputs.verificationCodes[person.email] = findCapturedVerificationCode(message);
+        await writeFile(testInputsPath, JSON.stringify(testInputs), { mode: 0o600 });
+      }
     }
     // Software-authenticator material belongs only to this private temporary
     // test file. Never expose a recovery/secret endpoint, props or log output.
@@ -185,18 +189,21 @@ try {
       currentPlanKey = input.key; return json({ selected: true }); // Request ledger only, never identity.
     }
     if (input.operation === 'verifyEmail') {
-      if (neonFlow) return json({}, 404); // Neon browser verification must exercise the one-use native redirect relay.
       const person = plan.find((entry) => entry.key === input.key);
       if (!person) return json({}, 400);
       const message = [...local.messages].reverse().find((item) => item.to === person.email);
       if (!message) return json({}, 404);
-      const link = new URL(message.text.match(/https?:\/\/[^\s]+/)?.[0]);
-      assert.ok(link.origin === origin && link.pathname === '/api/auth/verify-email' && link.searchParams.get('token'));
-      const ledger = await record(person.key, '/verify-email');
-      const headers = new Headers({ origin, host: new URL(origin).host, 'x-forwarded-for': ledger.ip });
-      const result = await local.native(() => auth.handler(new Request(link, { headers })));
+      const otp = findCapturedVerificationCode(message);
+      const ledger = await record(person.key, '/email-otp/verify-email');
+      const headers = new Headers({ origin, host: new URL(origin).host, 'x-forwarded-for': ledger.ip,
+        'content-type': 'application/json' });
+      const result = await local.native(() => auth.handler(new Request(`${origin}/api/auth/email-otp/verify-email`, {
+        method: 'POST', headers, body: JSON.stringify({ email: person.email, otp }),
+      })));
       await observe();
-      return json({ verified: [200, 302].includes(result.status) }, [200, 302].includes(result.status) ? 200 : 400);
+      const data = await result.json();
+      const verified = result.status === 200 && data.status === true && data.token === null;
+      return json({ verified }, verified ? 200 : 400);
     }
     if (input.operation === 'adopt') {
       const person = await adopt(request.headers); return json(safeState(person.key));
@@ -263,7 +270,6 @@ try {
           if (lostLockReceipts.delete(binding.sessionId)) result = json({ code: 'TEST_RESPONSE_WITHHELD' }, 503);
         }
       }
-      else if (url.pathname === '/api/fixture-verification') result = verification ? await verification.handle(request) : json({}, 404);
       else if (url.pathname === '/api/fixture') result = await local.native(() => fixture(request));
       else if (url.pathname === '/api/client-workspace') result = await local.native(() => clientWorkspace(request));
       else if (url.pathname === '/api/workspace') {
@@ -294,8 +300,7 @@ try {
   console.log(`Private software-authenticator inputs: ${testInputsPath} (deleted on stop; values never logged)`);
   await startWorkspaceHost({ port, hostname: 'localhost', nativeAuth: true,
     fixtureFile: path.join(app, 'tests/browser/connected-auth-case-fixture.tsx'),
-    pageProps: { plan: plan.map(({ key, email, name }) => ({ key, email, name })), disposable: disposableMode,
-      capturedLinkNavigation: Boolean(neonFlow), capturedVerificationTickets: verification?.tickets },
+    pageProps: { plan: plan.map(({ key, email, name }) => ({ key, email, name })), disposable: disposableMode },
     bridge: { origin: `http://127.0.0.1:${bridge.address().port}`, capability } });
 } catch (error) { failure = error; }
 finally {
@@ -317,7 +322,6 @@ finally {
   });
   // Never race cleanup or pool shutdown with a still-running native write.
   // A drain failure retains the private manifest/runtime for investigation.
-  if (drained && verification) console.log(JSON.stringify({ status: 'captured-browser-mail', ...verification.report() }));
   if (drained) await step('CONNECTED_BACKEND_SOURCE_CHANGED', async () => { if (local) await local.assertSourceUnchanged(); });
   if (drained) await step('CONNECTED_NATIVE_RUNTIME_CLOSE_FAILED', async () => { if (local) await local.close(); });
   if (drained) await step('CONNECTED_OWNED_FIXTURE_CLEANUP_FAILED', async () => {

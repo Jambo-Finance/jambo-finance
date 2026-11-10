@@ -34,6 +34,7 @@ export type AuthenticationFlowSnapshot = Readonly<{
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
   challengePending: boolean;
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'verified';
   emailHint: string;
   totpURI: string;
   batch: RecoveryBatch | null;
@@ -49,6 +50,7 @@ export const authenticationServerSnapshot: AuthenticationFlowSnapshot = Object.f
   logoutUnconfirmed: false,
   reauthenticating: false,
   challengePending: false,
+  emailVerification: 'not-requested',
   emailHint: '',
   totpURI: '',
   batch: null,
@@ -462,7 +464,7 @@ export function createAuthenticationFlowStore(options: {
           (screen === 'email-verification' && getSnapshot().emailHint) ||
           (screen === 'challenge' && getSnapshot().challengePending)
         )
-          update({ screen });
+          update({ screen, ...(screen === 'registration' ? { emailVerification: 'not-requested' as const } : {}) });
       } else if (
         (screen === 'passkey-setup' || screen === 'setup-complete') &&
         status.setupComplete
@@ -490,6 +492,10 @@ export function createAuthenticationFlowStore(options: {
           status: { state: 'signed-out' },
           challengePending: false,
           emailHint: values.email.trim(),
+          // The server's receipt covers code issuance after native account
+          // creation. Missing/failed issuance still allows explicit resend;
+          // neither receipt establishes delivery to the recipient's inbox.
+          emailVerification: record(result.data) && result.data.emailVerification === 'requested' ? 'requested' : 'unconfirmed',
           screen: 'email-verification',
           loading: false,
         });
@@ -502,12 +508,44 @@ export function createAuthenticationFlowStore(options: {
         const result = await awaitCurrent(
           epoch,
           options.client.resendVerification(
-            { email: getSnapshot().emailHint, callbackURL: options.callbackURL },
+            { email: getSnapshot().emailHint },
             pageLanguage,
           ),
         );
-        if (result.error) return nativeFailure(result);
-        update({ resendAvailableAt: Date.now() + 30_000 });
+        if (result.error) {
+          // A definite rejection (including throttling) does not revoke the
+          // previously requested code. Only ambiguous transport/server results
+          // lose confirmation of the new request.
+          if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(result.error.code)
+            || (result.error.status !== undefined && result.error.status >= 500)) {
+            update({ emailVerification: 'unconfirmed' });
+          }
+          return nativeFailure(result, 'email-verification');
+        }
+        if (!record(result.data) || result.data.success !== true) {
+          update({ emailVerification: 'unconfirmed' });
+          return failed('native.emailCodeUnconfirmed');
+        }
+        update({ emailVerification: 'sent', resendAvailableAt: Date.now() + 30_000 });
+        return success;
+      });
+    },
+    verifyEmailCode(code: string, pageLanguage?: string) {
+      return exclusively(async (epoch) => {
+        const email = getSnapshot().emailHint;
+        if (!email || getSnapshot().status.state !== 'signed-out') return failed('native.signInRequired');
+        if (!/^\d{6}$/.test(code)) return failed('native.emailCodeInvalid');
+        const result = await awaitCurrent(epoch, options.client.verifyEmail({ email, otp: code }, pageLanguage));
+        if (result.error) return nativeFailure(result, 'email-verification');
+        // Email ownership is not a sign-in factor or authenticated session. The
+        // selected native endpoint must acknowledge verification without a token.
+        if (!record(result.data) || result.data.status !== true || result.data.token !== null) {
+          return failed('native.requestUnconfirmed');
+        }
+        const status = await awaitCurrent(epoch, readCurrent(epoch));
+        if (status?.state !== 'signed-out') return failed('native.requestUnconfirmed');
+        clearSecrets();
+        update({ emailVerification: 'verified', challengePending: false, screen: 'sign-in' });
         return success;
       });
     },
@@ -515,7 +553,8 @@ export function createAuthenticationFlowStore(options: {
       return exclusively(
         async (epoch) => {
           clearSecrets();
-          update({ emailHint: email.trim(), challengePending: false });
+          update({ emailHint: email.trim(), challengePending: false,
+            ...(getSnapshot().emailHint !== email.trim() ? { emailVerification: 'not-requested' as const } : {}) });
           const result = await awaitCurrent(
             epoch,
             options.client.signIn({ email: email.trim(), password }),
@@ -530,7 +569,7 @@ export function createAuthenticationFlowStore(options: {
               getSnapshot().status.state === 'signed-out' &&
               !getSnapshot().reauthenticating
             )
-              update({ screen: 'email-verification' });
+              update({ screen: 'email-verification', emailVerification: 'not-requested' });
             return nativeFailure(result, 'credentials');
           }
           if (record(result.data) && result.data.twoFactorRedirect === true) {
