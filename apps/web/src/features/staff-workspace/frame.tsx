@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/components/controls/dialog';
 import { Logo } from '@/components/branding/logo';
 import { LanguageSelector } from '@/components/navigation/language-selector';
 import { ThemeSwitch } from '@/components/theme/theme-switch';
@@ -28,7 +29,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
 }) {
   const { controller, labels, locale, state, origin } = useWorkspace();
   const pathname = usePathname(), router = useRouter();
-  const drawer = useRef<HTMLDialogElement>(null);
+  const [drawerEpoch, setDrawerEpoch] = useState<number | null>(null);
+  const drawerOpenedEpoch = useRef<number | null>(null);
   const reopen = useRef<HTMLButtonElement>(null);
   const [logoutPending, setLogoutPending] = useState(false);
   const [logoutFailed, setLogoutFailed] = useState(false);
@@ -39,7 +41,6 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   useSessionRedirect({ controller: controller.session, disabled: logoutPending || reauthenticationKey !== null,
     onReauthenticate: () => controller.reauthenticate('dialog') });
   const admission = allowed ? state.admission : null;
-  useEffect(() => { if (!allowed) drawer.current?.close(); }, [allowed]);
   useEffect(() => { if (dialog && !state.reauthenticationOpen) reopen.current?.focus(); }, [dialog, state.reauthenticationOpen]);
 
   async function signOut() {
@@ -52,7 +53,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     notifySessionChange();
     router.replace('/sign-in');
   }
-  const close = () => drawer.current?.close();
+  const close = () => setDrawerEpoch(null);
   const reauthenticate = () => controller.reauthenticate();
   const link = (href: string, text: string) => <Link key={href} href={href} onClick={close}
     aria-current={pathname === href || href !== '/staff' && pathname.startsWith(href + '/') ? 'page' : undefined}
@@ -94,7 +95,9 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
       {admission && <Button variant='secondary' onClick={() => void signOut()}>{labels.common.signOut}</Button>}
     </div>;
   }
-  return <div className='staff-workspace' data-admitted={allowed}>
+  return <Dialog open={allowed && drawerEpoch === state.epoch}
+    onOpenChange={open => setDrawerEpoch(open && allowed ? state.epoch : null)}>
+    <div className='staff-workspace' data-admitted={allowed}>
     <a className='workspace-skip' href='#staff-content'>{labels.common.skipToContent}</a>
     <header className='workspace-desktop-header'><div className='workspace-desktop-masthead'>{brand()}
       {admission ? <details className='workspace-profile'><summary><strong>{admission.viewer.fullName ?? admission.viewer.email}</strong>
@@ -104,8 +107,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     {allowed && <aside className='workspace-sidebar'>{brand()}{navigation('side')}{account()}</aside>}
     <div className='workspace-content-column'>
       <header className='workspace-mobile-header'>
-        {allowed && <Button variant='secondary' aria-haspopup='dialog' aria-label={labels.common.menu}
-          onClick={() => drawer.current?.showModal()}>{labels.common.menu}</Button>}
+        {allowed && <DialogTrigger asChild><Button variant='secondary' aria-label={labels.common.menu}>
+          {labels.common.menu}</Button></DialogTrigger>}
         {brand()}
       </header>
       <div className='workspace-session'><StaffSessionPanel controller={controller.session} labels={staffSessionLabels[locale]}
@@ -136,10 +139,14 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
           </section>}
       </main>
     </div>
-    <dialog className='workspace-drawer' ref={drawer} aria-label={labels.common.menu}>
+    <DialogContent className='workspace-drawer' lang={locale} aria-describedby={undefined}
+      onOpenAutoFocus={() => { drawerOpenedEpoch.current = state.epoch; }} onCloseAutoFocus={event => {
+      if (controller.getSnapshot().phase !== 'active' || controller.getSnapshot().epoch !== drawerOpenedEpoch.current) event.preventDefault();
+    }}>
+      <DialogTitle className='sr-only'>{labels.common.menu}</DialogTitle>
       <div className='workspace-drawer-header'>{brand()}<Button variant='secondary' onClick={close}>{labels.common.closeMenu}</Button></div>
       {allowed && <>{navigation('side')}{account()}</>}
-    </dialog>
+    </DialogContent>
     {dialog && <ReauthenticationDialog key={reauthenticationKey} open={state.reauthenticationOpen} intentKey={reauthenticationKey} origin={origin} locale={locale}
       messages={authenticationMessages} fullSignInHref={fullSignInHref} onClose={() => controller.closeReauthentication()}
       onExit={() => controller.closeReauthentication()} onAuthenticated={async status => {
@@ -147,5 +154,6 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
         if (result === 'account-changed') window.location.assign(`/${locale}/account`);
         return result;
       }} />}
-  </div>;
+    </div>
+  </Dialog>;
 }

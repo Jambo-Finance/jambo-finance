@@ -30,6 +30,12 @@ const webSuites = {
       intake: 'Account intake',
       'case-conversation': 'Account case conversation',
     },
+    browserSections: {
+      browser: 'All rendered Account checks',
+      'browser-keep-working': 'Account Keep working in the browser',
+      'browser-session-retry': 'Account session retry in the browser',
+      'browser-mobile': 'Account mobile layout in the browser',
+    },
   },
   staff: {
     label: 'Staff pages',
@@ -52,7 +58,7 @@ const webSuites = {
 
 const webUsage = [
   'Usage: pnpm test [--menu | suite [section]]',
-  ...Object.entries(webSuites).map(([name, suite]) => `  ${name}: ${Object.keys(suite.sections).join(', ')}`),
+  ...Object.entries(webSuites).map(([name, suite]) => `  ${name}: ${Object.keys({ ...suite.sections, ...suite.browserSections }).join(', ')}`),
 ].join('\n');
 
 function usageError(message, usage) {
@@ -103,7 +109,8 @@ async function runWeb(args) {
       const selectedGroup = await choose('Test suites', names);
       if (!selectedGroup) return null;
       const suite = webSuites[selectedGroup];
-      const selectedSection = await choose(suite.label, { all: 'All sections', ...suite.sections });
+      const all = suite.browserSections ? 'All offline sections' : 'All sections';
+      const selectedSection = await choose(suite.label, { all, ...suite.sections, ...suite.browserSections });
       return selectedSection ? [selectedGroup, selectedSection] : null;
     });
     if (!selection) return;
@@ -113,6 +120,16 @@ async function runWeb(args) {
   }
 
   const suite = group ? webSuites[group] : null;
+  const browserSection = Object.entries(suite?.browserSections ?? {})
+    .find(([name, label]) => name === section || label === section)?.[0];
+  if (browserSection) {
+    const selection = browserSection === 'browser' ? 'all' : browserSection.slice('browser-'.length);
+    const result = spawnSync(process.execPath, ['tests/browser/client-account-browser.mjs', '--run', selection],
+      { cwd: app, stdio: 'inherit' });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
+    return;
+  }
   const pattern = section && section !== 'all'
     ? Object.entries(suite.sections).find(([name, label]) => name === section || label === section)?.[1]
     : null;

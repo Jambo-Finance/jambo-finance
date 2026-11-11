@@ -66,6 +66,15 @@ behavior belong in semantic wrappers, theme files and use-site classes. Use
 Tailwind's canonical exact equivalents in application-owned classes, keeping
 custom values when no exact equivalent exists. Explain rem/theme-spacing changes.
 
+Before building an interaction, inspect existing shared components and installed
+framework/library APIs. Extend a consumed semantic component over those primitives
+when behavior repeats; do not reimplement modal focus, dismissal, portals, keyboard
+navigation or library-owned state. Prefer native form controls for their native
+jobs. Keep application authorization, session concealment, revisions and exact
+retry policy in the owning feature/service. Document any necessary custom behavior
+and verify affected consumers. Follow the
+[reusable-component standard](docs/architecture/ARCHITECTURE.md#reusable-component-standard).
+
 ## Development data and transport
 
 D-065 selects the same in-scope implemented UI/functions locally, through the

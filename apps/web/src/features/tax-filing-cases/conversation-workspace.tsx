@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import type { ConversationController } from './conversation-controller';
 import type { ConversationLabels, ConversationState, SupportTeamPage } from './conversation-contracts';
 import { CaseReference } from './case-reference';
@@ -107,7 +108,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
           <div className='filing-workspace-toolbar'>
             {backNavigation && <div className='filing-workspace-back'>{backNavigation}</div>}
             {team && <SupportTeamPanel key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
-              id={id + '-support'} controller={controller} state={state} team={team} labels={labels}
+              id={id + '-support'} controller={controller} state={state} team={team} labels={labels} locale={locale}
               trigger={teamTrigger} />}
           </div>
           <div className='filing-workspace-title'>
@@ -195,24 +196,16 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
   );
 }
 
-/** Native modal containment makes the off-canvas team inaccessible when closed. */
-function SupportTeamPanel({ id, controller, state, team, labels, trigger }: {
+function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger }: {
   id: string; controller: ConversationController; state: ConversationState; team: SupportTeamPage;
-  labels: ConversationLabels; trigger: RefObject<HTMLButtonElement | null>;
+  labels: ConversationLabels; locale: string; trigger: RefObject<HTMLButtonElement | null>;
 }) {
   const [open, setOpen] = useState(false);
-  const dialog = useRef<HTMLDialogElement>(null);
   const pickerTrigger = useRef<HTMLButtonElement>(null);
   const previousPicker = useRef(false);
   const mutationLocked = state.picker.submitting || state.picker.uncertain || state.revocation.submitting || state.revocation.uncertain;
   const replyLocked = state.sending || state.replyUncertain;
   const caseRecord = state.workspace!.taxFilingCase;
-
-  useEffect(() => {
-    const element = dialog.current;
-    if (open) element?.showModal();
-    return () => element?.close();
-  }, [open]);
 
   useEffect(() => {
     if (previousPicker.current && !state.picker.open && state.phase === 'ready') pickerTrigger.current?.focus();
@@ -223,19 +216,19 @@ function SupportTeamPanel({ id, controller, state, team, labels, trigger }: {
     if (mutationLocked) return;
     controller.closePicker();
     controller.cancelRevocation();
-    dialog.current?.close();
     setOpen(false);
-    trigger.current?.focus();
   }
 
-  return <>
-    <Button ref={trigger} variant='secondary' aria-expanded={open} aria-controls={id}
-      onClick={() => setOpen(true)} data-testid='open-support-team'>{labels.team}</Button>
-    <dialog ref={dialog} id={id} className='filing-workspace-dialog' aria-labelledby={id + '-title'}
-      onCancel={event => { event.preventDefault(); close(); }} onClose={() => setOpen(false)}>
+  return <Dialog open={open} onOpenChange={next => { if (next) setOpen(true); else close(); }}>
+    <DialogTrigger asChild>
+      <Button ref={trigger} variant='secondary' aria-controls={id} data-testid='open-support-team'>{labels.team}</Button>
+    </DialogTrigger>
+    <DialogContent id={id} lang={locale} className='filing-workspace filing-workspace-dialog'
+      overlayClassName='filing-workspace-dialog-overlay' aria-labelledby={id + '-title'} aria-describedby={undefined}
+      onEscapeKeyDown={event => { if (mutationLocked) event.preventDefault(); }}>
       <div className='filing-workspace-dialog-shell'>
         <header className='filing-workspace-dialog-header'>
-          <h2 id={id + '-title'}>{labels.team}</h2>
+          <DialogTitle id={id + '-title'}>{labels.team}</DialogTitle>
           <Button variant='secondary' disabled={mutationLocked} onClick={close}>{labels.close}</Button>
         </header>
         <div className='filing-workspace-dialog-body'>
@@ -264,6 +257,6 @@ function SupportTeamPanel({ id, controller, state, team, labels, trigger }: {
           <Button variant='secondary' disabled={mutationLocked} onClick={close}>{labels.close}</Button>
         </footer>
       </div>
-    </dialog>
-  </>;
+    </DialogContent>
+  </Dialog>;
 }

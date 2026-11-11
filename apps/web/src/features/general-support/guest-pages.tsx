@@ -3,6 +3,8 @@
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
+import { Timestamp } from '@/components/formatting/timestamp';
+import { MessageField } from './message-field';
 import { PublicHeader } from '@/components/public/header';
 import { PublicFooter } from '@/components/public/footer';
 import type { getPublicLabels } from '@/components/public/labels';
@@ -138,7 +140,7 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
           <form name='general-support-guest-create' onSubmit={event => { event.preventDefault(); void created(() => controller.create()); }}>
             <TextField name='subject' label={labels.subject} required maxLength={512} autoComplete='off' data-guest-focus='subject'
               disabled={disabled} value={state.subject} onChange={event => controller.edit({ subject: event.target.value })} />
-            <MessageField label={labels.message} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
+            <MessageField data-guest-focus='composer' label={labels.message} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
             <p className='support-secondary'>{labels.privacy}</p><Button type='submit' disabled={disabled}>{labels.sendRequest}</Button>
           </form>
         </section>}
@@ -193,14 +195,6 @@ function CodeForm({ state, controller, labels, locale, disabled, perform, onChan
     <p className='support-secondary'>{labels.restartHint}</p>
   </section>;
 }
-function Timestamp({ value, locale }: { value: string; locale: Locale }) {
-  return <time dateTime={value}>{new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))}</time>;
-}
-function MessageField({ label, value, disabled, onChange }: { label: string; value: string; disabled: boolean; onChange(value: string): void }) {
-  const id = useId();
-  return <label className='support-field' htmlFor={id}>{label}<textarea id={id} name='body' required rows={5} maxLength={32768}
-    data-guest-focus='composer' disabled={disabled} value={value} onChange={event => onChange(event.target.value)} /></label>;
-}
 function Author({ message, labels }: { message: GuestMessage; labels: GuestSupportLabels }) {
   const role = message.author.role;
   return <><strong>{role === 'guest' ? labels.you : message.author.fullName ?? labels.nameUnavailable}</strong>
@@ -230,7 +224,7 @@ function GuestThread({ state, controller, labels, locale, disabled, perform }: {
     {view.ticket.status === 'resolved' && <><p className='support-secondary'>{labels.resolvedHint}</p>
       <Button disabled={disabled} onClick={() => void perform('heading', () => controller.reopen())}>{labels.reopen}</Button></>}
     <form name='general-support-guest-reply' className='guest-support-step' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
-      <MessageField label={labels.reply} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
+      <MessageField data-guest-focus='composer' label={labels.reply} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
       <p className='support-secondary'>{labels.privacy}</p><p className='support-secondary'>{labels.replyHere}</p>
       <Button type='submit' disabled={disabled}>{labels.sendReply}</Button>
     </form>

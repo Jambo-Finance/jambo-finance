@@ -1,14 +1,38 @@
-.reauthentication-overlay { position: fixed; inset: 0; z-index: 70; background: rgb(0 0 0 / .55); }
+.dialog-overlay.reauthentication-overlay { background: rgb(0 0 0 / .55); }
 .reauthentication-dialog {
-  position: fixed; z-index: 71; inset-block-start: 50%; inset-inline-start: 50%; transform: translate(-50%, -50%);
   display: flex; flex-direction: column;
   inline-size: min(36rem, calc(100vw - 2rem)); max-block-size: calc(100dvh - 2rem); overflow: hidden;
   padding: 1.5rem; border: 1px solid var(--border); border-radius: 1rem; background: var(--background); color: var(--foreground);
 }
-.reauthentication-dialog > h2 { flex-shrink: 0; margin: 0; font-size: 1.5rem; line-height: 1.3; }
+.reauthentication-heading { flex-shrink: 0; }
+.reauthentication-heading > h2 { margin: 0; font-size: 1.5rem; line-height: 1.3; }
 .reauthentication-dialog > p { flex-shrink: 0; margin-block: .75rem 1.25rem; }
 .reauthentication-body { min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; padding: .375rem; margin-inline: -.375rem; }
 .reauthentication-dialog .authentication-content { padding: 0; }
 .reauthentication-dialog .authentication-progress { display: none; }
 .reauthentication-actions { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; margin-block-start: 1.25rem; }
 .reauthentication-actions > a { display: inline-flex; align-items: center; min-block-size: 2.75rem; text-decoration: underline; text-underline-offset: .2em; }
+.reauthentication-compact-close { display: none; }
+.reauthentication-compact-close svg { inline-size: 1.125rem; block-size: 1.125rem; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+
+@media (max-height: 40rem) {
+  .dialog-content.reauthentication-dialog {
+    top: 1rem;
+    transform: translateX(-50%);
+    padding: 1rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block: 4rem 1rem;
+  }
+  .reauthentication-heading {
+    display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+    position: sticky; inset-block-start: 0; z-index: 1; background: var(--background);
+    box-shadow: 0 -1rem var(--background);
+  }
+  .reauthentication-heading > h2 { font-size: 1.25rem; }
+  .reauthentication-dialog > p { margin-block: .5rem .75rem; }
+  .reauthentication-compact-close { display: inline-flex; flex-shrink: 0; inline-size: 2.75rem; min-block-size: 2.75rem; padding: .5rem; }
+  .reauthentication-body { flex: none; overflow: visible; }
+  .reauthentication-actions { gap: .5rem .75rem; margin-block-start: .75rem; }
+  .reauthentication-actions > .reauthentication-footer-close { display: none; }
+}

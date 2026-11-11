@@ -2,6 +2,7 @@
 
 import { useId, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
+import { Timestamp as FormattedTimestamp } from '@/components/formatting/timestamp';
 import type { AdminRemoval, Invitation, WorkspaceMember } from '@/server/staff-workspace/contracts';
 import { useWorkspace } from './context';
 import { useWorkspaceList } from './data';
@@ -26,7 +27,7 @@ function Identity({ member }: { member: Pick<WorkspaceMember, 'fullName' | 'emai
 }
 function Timestamp({ value }: { value: string }) {
   const { locale } = useWorkspace();
-  return <time dateTime={value}>{new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))}</time>;
+  return <FormattedTimestamp value={value} locale={locale} />;
 }
 function Reason({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
   const id = useId();

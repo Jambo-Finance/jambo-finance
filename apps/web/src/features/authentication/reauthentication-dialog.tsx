@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Dialog } from 'radix-ui';
 import { NextIntlClientProvider } from 'next-intl';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } from '@/components/controls/dialog';
 import { Link } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import { AuthenticationFlowProvider } from './flow-provider';
@@ -55,10 +55,14 @@ export function ReauthenticationDialog({ open, intentKey, origin, locale, messag
     if (result === 'forbidden') setPhase('forbidden');
     else if (result !== 'resumed' && result !== 'account-changed') setPhase('unavailable');
   }
-  return <Dialog.Root open={open} onOpenChange={value => { if (!value) onClose(); }}>
-    <Dialog.Portal><Dialog.Overlay className='reauthentication-overlay' />
-      <Dialog.Content className='reauthentication-dialog' onCloseAutoFocus={event => event.preventDefault()}>
-        <Dialog.Title>{labels.title}</Dialog.Title><Dialog.Description>{labels.description}</Dialog.Description>
+  return <Dialog open={open} onOpenChange={value => { if (!value) onClose(); }}>
+      <DialogContent className='reauthentication-dialog' overlayClassName='reauthentication-overlay' dismissOnInteractOutside
+        onCloseAutoFocus={event => event.preventDefault()}>
+        <div className='reauthentication-heading'><DialogTitle>{labels.title}</DialogTitle>
+          <DialogClose asChild><Button variant='secondary' className='reauthentication-compact-close' aria-label={labels.close}>
+            <svg viewBox='0 0 24 24' aria-hidden='true' focusable='false'><path d='m6 6 12 12M18 6 6 18' /></svg>
+          </Button></DialogClose>
+        </div><DialogDescription>{labels.description}</DialogDescription>
         <div className='reauthentication-body'>{open && (phase === 'checking' ? <p role='status'>{labels.checking}</p>
           : phase === 'unavailable' || phase === 'forbidden' ? <div>
             <p role='alert'>{phase === 'forbidden' ? labels.accessDenied : labels.unavailable}</p>
@@ -69,9 +73,8 @@ export function ReauthenticationDialog({ open, intentKey, origin, locale, messag
               <SignInContent locale={locale} messages={messages} />
             </NextIntlClientProvider>
           </AuthenticationFlowProvider>)}</div>
-        <div className='reauthentication-actions'><Dialog.Close asChild><Button variant='secondary'>{labels.close}</Button></Dialog.Close>
+        <div className='reauthentication-actions'><DialogClose asChild><Button variant='secondary' className='reauthentication-footer-close'>{labels.close}</Button></DialogClose>
           <Link href={fullSignInHref} onClick={onExit}>{labels.fullSignIn}</Link></div>
-      </Dialog.Content>
-    </Dialog.Portal>
-  </Dialog.Root>;
+      </DialogContent>
+  </Dialog>;
 }

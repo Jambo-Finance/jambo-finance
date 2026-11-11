@@ -51,6 +51,6 @@
 .account-draft-label small{font-size:.875rem;color:var(--muted-foreground)}
 .account-skip{position:fixed;top:.5rem;left:.5rem;z-index:40;padding:.75rem;background:var(--muted);color:var(--foreground);transform:translateY(-200%)}
 .account-skip:focus{transform:none}
-@media(max-width:42rem){.account-masthead-inner{padding:1rem 1.25rem}.account-main{padding:1.5rem 1.25rem 2rem}.account-sheet{padding:0 1.25rem 1.25rem}.account-heading h1{font-size:1.875rem}.account-intake-entry{padding:1.5rem 0}}
-@media(max-width:22rem){.account-masthead-inner{padding:.875rem 1rem}.account-main{padding:1.5rem 1rem}.account-sheet{padding:0 1rem 1rem}}
+@media(max-width:42rem){.account-masthead-inner{padding:.75rem 1.25rem}.account-main{padding:.75rem 1.25rem 2rem}.account-session{margin-bottom:.75rem}.account-access{margin:1rem auto}.account-intake-form{padding-top:1rem}.account-sheet{padding:0 1.25rem 1.25rem}.account-heading h1{font-size:1.875rem}.account-intake-entry{padding:1.5rem 0}}
+@media(max-width:22rem){.account-masthead-inner{padding:.75rem 1rem}.account-main{padding:.75rem 1rem 2rem}.account-sheet{padding:0 1rem 1rem}}
 @media(prefers-reduced-motion:reduce){.client-account *{scroll-behavior:auto}}

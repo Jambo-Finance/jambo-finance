@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogContent, DialogTitle } from '@/components/controls/dialog';
 import { useWorkspace, workspaceError } from './context';
 import { WorkspaceRequestError } from './http-client';
 
@@ -12,7 +13,6 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
   onClose: () => void; onRefresh: () => void;
 }) {
   const { controller, state, locale, labels } = useWorkspace();
-  const titleId = useId(), dialog = useRef<HTMLDialogElement>(null);
   const activeRequest = useRef<AbortController | null>(null);
   const body = useRef<object | null>(null);
   const [phase, setPhase] = useState<'idle' | 'pending' | 'uncertain'>('idle');
@@ -20,9 +20,7 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
   const epoch = state.epoch, frozen = phase !== 'idle';
 
   useEffect(() => {
-    const element = dialog.current;
-    element?.showModal();
-    return () => { activeRequest.current?.abort(); element?.close(); };
+    return () => { activeRequest.current?.abort(); };
   }, []);
 
   async function submit(event?: FormEvent<HTMLFormElement>) {
@@ -49,10 +47,14 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
     if (current()) onSuccess(result);
   }
 
-  return <dialog ref={dialog} className="workspace-dialog" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); if (!frozen) onClose(); }}>
+  return <Dialog open onOpenChange={open => { if (!open && !frozen) onClose(); }}>
+    <DialogContent className="workspace-dialog overflow-y-auto" lang={locale} aria-describedby={undefined}
+      onCloseAutoFocus={event => {
+        const snapshot = controller.getSnapshot();
+        if (snapshot.phase !== 'active' || snapshot.epoch !== epoch) event.preventDefault();
+      }}>
     <form onSubmit={submit} className="workspace-form">
-      <h2 id={titleId}>{title}</h2>
+      <DialogTitle>{title}</DialogTitle>
       <fieldset disabled={frozen}>{children}</fieldset>
       {error && <p role="alert">{error}</p>}
       {phase === 'uncertain' ? <>
@@ -68,5 +70,6 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
         <Button type="button" variant="secondary" disabled={phase === 'pending'} onClick={onClose}>{labels.common.cancel}</Button>
       </div>}
     </form>
-  </dialog>;
+    </DialogContent>
+  </Dialog>;
 }

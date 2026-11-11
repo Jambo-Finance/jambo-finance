@@ -98,6 +98,33 @@ behavior. Pure/controller tests do not establish keyboard/assistive technology,
 physical passkeys, live mail, performance or production readiness. Preserve cleanup
 failures and exact recovery scope; never truncate an existing application database.
 
+### Account browser checks
+
+From the repository root with workspace dependencies, the local reference pack,
+and Chrome, Edge, or Chromium installed, select an Account browser section in
+`pnpm test --menu` or run it by name.
+
+```sh
+pnpm test account browser
+pnpm test account browser-keep-working
+pnpm test account browser-session-retry
+pnpm test account browser-mobile
+```
+
+The runner opens a disposable loopback app with actual Dashboard, Account and
+Intake components and fictional HTTP responses. The warning check activates
+Keep working and verifies the sign-in ID and revision in the renewal request.
+The retry check fails one session read, holds the Profile response during Retry,
+and verifies that the same visible profile returns. The mobile section checks
+Account and Intake in English and Swahili in both themes at 320×568 and 390×844.
+It opens a draft through the Dashboard and measures overflow, heading placement
+and the 44px Lock now target.
+
+Each run prints its own evidence directory under
+`docs/output/client-account-c1-2026-11-09/browser/`. The runner records the checks
+and source hashes in `review.json` and saves screenshots for layout runs. It
+closes its browser profile and removes its temporary app when the run ends.
+
 ### Shared notifications
 
 The locale layout mounts one shadcn Sonner host through the shared

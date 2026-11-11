@@ -3,6 +3,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
+import { Timestamp } from '@/components/formatting/timestamp';
+import { MessageField } from './message-field';
 import { Link, useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import { useWorkspace } from '../staff-workspace/context';
@@ -172,9 +174,6 @@ function SupportPage({ parent, locale, mode, ticketId }: {
   </section>;
 }
 
-function Timestamp({ value, locale }: { value: string; locale: Locale }) {
-  return <time dateTime={value}>{new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))}</time>;
-}
 function StaffName({ person, labels }: { person: StaffIdentity | null; labels: GeneralSupportLabels }) {
   // This is retained assignment responsibility, not proof of current staff authority.
   return person ? <>{person.fullName ?? labels.nameUnavailable}</> : <>{labels.unassigned}</>;
@@ -183,14 +182,6 @@ function MessageAuthor({ message, viewer, labels }: { message: Message; viewer: 
   const author = message.author;
   const role = author.role === 'admin' ? labels.admin : author.role === 'staff' ? labels.staff : labels.requester;
   return <><strong>{author.fullName ?? labels.nameUnavailable}</strong><span>{role}{author.userId === viewer ? ` · ${labels.you}` : ''}</span></>;
-}
-function MessageField({ label, value, disabled, onChange, focusTarget }: {
-  label: string; value: string; disabled: boolean; onChange(value: string): void; focusTarget?: boolean;
-}) {
-  const id = useId();
-  return <label className='support-field' htmlFor={id}>{label}<textarea id={id} name='body' required rows={5}
-    data-support-focus={focusTarget ? 'composer' : undefined}
-    maxLength={32768} disabled={disabled} value={value} onChange={event => onChange(event.target.value)} /></label>;
 }
 function CreateRequest({ state, controller, labels, base, disabled }: {
   state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; base: string; disabled: boolean;
@@ -242,7 +233,7 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform }: 
       {view.nextAfter && !hasGaps && <Button variant='secondary' disabled={disabled} onClick={() => void controller.moreMessages()}>{labels.earlierMessages}</Button>}
       {view.ticket.status === 'resolved' && <p className='support-secondary'>{labels.resolvedHint}</p>}
       <form name='general-support-reply' className='support-compose' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
-        <MessageField label={labels.reply} value={state.body} disabled={disabled} focusTarget onChange={body => controller.edit({ body })} />
+        <MessageField label={labels.reply} value={state.body} disabled={disabled} data-support-focus='composer' onChange={body => controller.edit({ body })} />
         <p className='support-secondary'>{labels.privacy}</p>
         <Button type='submit' disabled={disabled}>{state.busy ? labels.saving : labels.sendReply}</Button>
       </form>

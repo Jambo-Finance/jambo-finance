@@ -385,6 +385,7 @@ describe('Staff workspace', () => {
         react: { useEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
           useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
         '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
+        '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
         '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
         '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
         '@/localization/navigation': { Link: component, usePathname: () => '/staff', useRouter: () => router },
@@ -1714,6 +1715,7 @@ describe('Staff case detail', () => {
         },
       };
       const dependencies = { react, 'react/jsx-runtime': jsx,
+        '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
         '@/components/controls/button': { Button: component }, './case-reference': { CaseReference: component },
         './support-team': { SupportTeam: component }, './support-staff-picker': { SupportStaffPicker: component },
         './message-email-delivery': deliveryView.exports, './client-conversation-labels': { clientConversationLabels },

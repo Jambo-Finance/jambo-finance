@@ -1,20 +1,25 @@
+/* Authentication surfaces also scope their tokens across the dialog portal. */
+.authentication-layout,
+.authentication-dialog {
+  --authentication-ink: light-dark(#2e1a47, #f8f5fc);
+  --authentication-panel-border: light-dark(rgb(46 26 71 / .22), rgb(205 184 255 / .28));
+  --authentication-solid-surface: light-dark(#f8f5fc, #17141c);
+  --authentication-field: light-dark(#fff, #17141c);
+  --foreground: var(--authentication-ink);
+}
+
 /* Balanced canvas composition. These roles stay inside authentication. */
 .authentication-layout {
   --authentication-ground: light-dark(#f8f5fc, #050409);
-  --authentication-ink: light-dark(#2e1a47, #f8f5fc);
   --authentication-panel: light-dark(rgb(248 245 252 / .88), rgb(23 20 28 / .9));
-  --authentication-panel-border: light-dark(rgb(46 26 71 / .22), rgb(205 184 255 / .28));
   --authentication-panel-highlight: light-dark(rgb(255 255 255 / .8), rgb(248 245 252 / .07));
   --authentication-structural-glass: light-dark(rgb(248 245 252 / .84), rgb(23 20 28 / .86));
   --authentication-structural-highlight: light-dark(rgb(255 255 255 / .72), rgb(248 245 252 / .06));
   --authentication-shadow: light-dark(rgb(46 26 71 / .1), rgb(5 4 9 / .2));
   --authentication-control: light-dark(rgb(248 245 252 / .94), rgb(5 4 9 / .9));
-  --authentication-solid-surface: light-dark(#f8f5fc, #17141c);
-  --authentication-field: light-dark(#fff, #17141c);
   --authentication-photo-tint: light-dark(rgb(248 245 252 / .18), rgb(5 4 9 / .22));
   --authentication-photo-shade: light-dark(rgb(5 4 9 / .1), transparent);
   --authentication-photo-edge: light-dark(rgb(46 26 71 / .09), rgb(5 4 9 / .28));
-  --foreground: var(--authentication-ink);
   position: relative;
   isolation: isolate;
   display: grid;
@@ -30,7 +35,11 @@
 
 .authentication-layout *,
 .authentication-layout *::before,
-.authentication-layout *::after {
+.authentication-layout *::after,
+.authentication-dialog,
+.authentication-dialog *,
+.authentication-dialog *::before,
+.authentication-dialog *::after {
   box-sizing: border-box;
 }
 
@@ -276,8 +285,9 @@
   .authentication-header { padding: 1.375rem; }
   .authentication-main {
     grid-template-columns: minmax(0, 38rem);
+    align-items: start;
     min-block-size: 0;
-    padding: 1rem 1.375rem 1.5rem;
+    padding: .75rem 1.375rem 3.25rem;
   }
   .authentication-introduction { display: none; }
   .authentication-panel { padding: 1.6875rem 1.5625rem; }

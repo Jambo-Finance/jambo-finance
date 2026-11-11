@@ -22,3 +22,7 @@
 .staff-session-actions { display: flex; flex-wrap: wrap; gap: .625rem; margin-block-start: 1rem; }
 .staff-session-actions > button { min-inline-size: 0; flex: 1 1 10rem; overflow-wrap: anywhere; }
 .staff-session-actions:empty { display: none; }
+
+@media (max-width: 44rem) {
+  .staff-session-toolbar { padding: 0; }
+}

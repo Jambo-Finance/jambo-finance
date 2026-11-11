@@ -1,14 +1,14 @@
 .staff-workspace{min-height:100dvh;background:var(--background);color:var(--foreground);font-family:var(--font-jambo-finance-sans),sans-serif;display:flex;flex-direction:column}
-.staff-workspace *{box-sizing:border-box}
-.staff-workspace :is(h1,h2,h3,p){margin:0}
-.staff-workspace :is(h1,h2,h3){text-wrap:balance}
-.staff-workspace :is(button,a,summary,input,textarea,select):focus-visible{outline:3px solid var(--ring);outline-offset:3px}
+:is(.staff-workspace,.workspace-dialog,.workspace-drawer) *{box-sizing:border-box}
+:is(.staff-workspace,.workspace-dialog,.workspace-drawer) :is(h1,h2,h3,p){margin:0}
+:is(.staff-workspace,.workspace-dialog,.workspace-drawer) :is(h1,h2,h3){text-wrap:balance}
+:is(.staff-workspace,.workspace-dialog,.workspace-drawer) :is(button,a,summary,input,textarea,select):focus-visible{outline:3px solid var(--ring);outline-offset:3px}
 .workspace-desktop-header{background:var(--muted);border-bottom:1px solid var(--border)}
 .workspace-desktop-masthead{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.875rem 1.75rem}
 .workspace-brand{min-width:0}
-.staff-workspace .brand{gap:.55rem}
-.staff-workspace .brand img{width:auto;height:2rem}
-.staff-workspace .brand>span{font-size:1rem;line-height:1.3}
+:is(.staff-workspace,.workspace-drawer) .brand{gap:.55rem}
+:is(.staff-workspace,.workspace-drawer) .brand img{width:auto;height:2rem}
+:is(.staff-workspace,.workspace-drawer) .brand>span{font-size:1rem;line-height:1.3}
 .workspace-brand>p{font-size:.75rem;line-height:1.4;color:var(--muted-foreground);margin-top:.1rem;padding-inline-start:2.4rem}
 .workspace-nav-top{display:flex;align-items:stretch;gap:.25rem;padding:0 1.75rem}
 .workspace-nav-link{display:flex;align-items:center;min-height:2.75rem;padding:.7rem .875rem;font-size:.875rem;line-height:1.4;font-weight:500;border-radius:.45rem;text-decoration:none;color:inherit;overflow-wrap:anywhere}
@@ -17,7 +17,7 @@
 .workspace-nav-top>.workspace-nav-link[aria-current=page]{background:none;border-radius:0;border-bottom:3px solid var(--primary)}
 .workspace-nav-group{position:relative}
 .workspace-nav-group>summary{min-height:2.75rem;display:flex;align-items:center;justify-content:space-between;gap:1rem;cursor:pointer;list-style:none;font-size:.875rem;font-weight:550;padding:.7rem .875rem}
-.staff-workspace summary::-webkit-details-marker{display:none}
+:is(.staff-workspace,.workspace-drawer) summary::-webkit-details-marker{display:none}
 .workspace-nav-top .workspace-nav-group>div{position:absolute;z-index:5;top:100%;left:0;min-width:15rem;max-width:22rem;background:var(--muted);border:1px solid var(--border);border-radius:0 0 .6rem .6rem;padding:.5rem;box-shadow:0 .5rem 1.5rem #160d211a}
 .workspace-profile{position:relative}
 .workspace-profile>summary{display:grid;gap:.2rem;min-height:2.75rem;cursor:pointer;list-style:none;font-size:.875rem;padding:.25rem .6rem}
@@ -36,7 +36,7 @@
 .workspace-session .staff-session-panel{width:100%}
 .workspace-main{min-width:0;padding:1.5rem 1.875rem 2rem;max-width:90rem;margin:0 auto}
 .workspace-main h1{font-size:1.75rem;line-height:1.25;letter-spacing:-.025em;font-weight:650}
-.workspace-main h2{font-size:1.0625rem;line-height:1.5;font-weight:600}
+:is(.workspace-main,.workspace-dialog) h2{font-size:1.0625rem;line-height:1.5;font-weight:600}
 .workspace-main h3{font-size:1rem;line-height:1.5;font-weight:600}
 .workspace-heading{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:1rem;margin-bottom:1.5rem}
 .workspace-heading p{font-size:.8125rem;line-height:1.5;color:var(--muted-foreground);margin-bottom:.3rem}
@@ -88,7 +88,7 @@
 .workspace-check{display:flex;gap:.65rem;align-items:start;font-size:.875rem;line-height:1.6;min-height:2.75rem}
 .workspace-check input{margin-top:.35rem;width:1.1rem;height:1.1rem;accent-color:var(--primary)}
 .workspace-dialog{background:var(--muted);color:var(--foreground);width:min(34rem,calc(100vw - 2rem));max-height:calc(100dvh - 2rem);border:1px solid var(--border);border-radius:.75rem;padding:1.5rem}
-.workspace-dialog::backdrop{background:#160d2180}
+.workspace-dialog,.workspace-drawer{font-family:var(--font-jambo-finance-sans),sans-serif}
 .workspace-dialog-header{display:flex;justify-content:space-between;align-items:start;gap:1rem;margin-bottom:1.25rem}
 .workspace-dialog-header h2{font-size:1.35rem;font-weight:600;line-height:1.4}
 .workspace-dialog .workspace-form{max-width:none}
@@ -97,8 +97,7 @@
 .workspace-definition-list dt{color:var(--muted-foreground);font-size:.8125rem}
 .workspace-definition-list dd{margin:0;font-size:1rem;overflow-wrap:anywhere}
 .workspace-drawer{width:min(88vw,21rem);max-width:none;height:100dvh;max-height:100dvh;margin:0;inset:0 auto 0 0;border:0;border-inline-end:1px solid var(--border);border-radius:0;padding:1.1rem;background:var(--muted);color:var(--foreground)}
-.workspace-drawer[open]{display:flex;flex-direction:column;gap:1rem}
-.workspace-drawer::backdrop{background:#160d2180}
+.dialog-content.workspace-drawer{top:0;left:0;transform:none;display:flex;flex-direction:column;gap:1rem;overflow-y:auto}
 .workspace-drawer-header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:1rem}
 .workspace-drawer .workspace-account{margin-top:auto;padding-top:1rem;border-top:1px solid var(--border)}
 .workspace-nav-side{display:grid;gap:.2rem;align-content:start}
@@ -148,4 +147,4 @@
  .workspace-select{font-size:1rem}
  .workspace-dialog{padding:1.1rem}
 }
-@media(prefers-reduced-motion:reduce){.staff-workspace *{scroll-behavior:auto;transition:none!important}}
+@media(prefers-reduced-motion:reduce){:is(.staff-workspace,.workspace-dialog,.workspace-drawer) *{scroll-behavior:auto;transition:none!important}}

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useTranslations } from 'next-intl';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import { PasswordField } from '@/components/controls/password-field';
 import { TextField } from '@/components/controls/text-field';
 import { VerificationCodeField } from '@/components/controls/verification-code-field';
@@ -259,7 +260,8 @@ function RecoveryCodesPanel() {
   const navigate = useOnboardingNavigation();
   const action = useOnboardingAction();
   const [checkedVersion, setCheckedVersion] = useState<string|null>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
+  const [regenerationOpen, setRegenerationOpen] = useState(false);
+  const focusCodes = useRef(false);
   const codeList = useRef<HTMLUListElement>(null);
   const acknowledged = checkedVersion === controller.progress.recoveryVersion;
   const hasCodes = controller.recoveryCodes.length > 0;
@@ -297,26 +299,33 @@ function RecoveryCodesPanel() {
         onChange={(event)=>{setCheckedVersion(event.target.checked ? controller.progress.recoveryVersion:null);action.setError('');}} />{t('acknowledge')}</label>
       <Actions><Button type='submit' disabled={action.pending || !hasCodes}>{t(action.pending ? 'pending':'continue')}<span aria-hidden='true'>→</span></Button></Actions>
     </form>
-    <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>{action.setError('');action.setNotice('');dialog.current?.showModal();}}>{t('regenerate')}</button>
-    <dialog ref={dialog} className='authentication-dialog' aria-labelledby='regenerate-title' aria-describedby='regenerate-description'>
+    <Dialog open={regenerationOpen} onOpenChange={setRegenerationOpen}>
+      <DialogTrigger asChild><button type='button' className='authentication-secondary-link' disabled={action.pending}
+        onClick={()=>{focusCodes.current=false;action.setError('');action.setNotice('');}}>{t('regenerate')}</button></DialogTrigger>
+      <DialogContent className='authentication-dialog' overlayClassName='authentication-dialog-overlay'
+        onCloseAutoFocus={event=>{
+          if (!focusCodes.current) return;
+          event.preventDefault();focusCodes.current=false;codeList.current?.focus({preventScroll:true});
+        }}>
       <form method='post' className='authentication-form' noValidate onSubmit={(event)=>{
         event.preventDefault();
         const form = event.currentTarget;
         const password = controller.native ? readFormText(form,'currentPassword') : undefined;
         if (controller.native && !password) { action.setError('native.passwordRequired'); return; }
         void action.run(()=>controller.regenerateRecoveryCodes(password),()=>{
-          form.reset();setCheckedVersion(null);dialog.current?.close();codeList.current?.focus({preventScroll:true});
+          form.reset();setCheckedVersion(null);focusCodes.current=true;setRegenerationOpen(false);codeList.current?.focus({preventScroll:true});
         },'regenerated');
       }}>
-      <h2 id='regenerate-title'>{t('regenerate')}</h2><p id='regenerate-description'>{t('regenerateConfirm')}</p>
+      <DialogTitle>{t('regenerate')}</DialogTitle><DialogDescription>{t('regenerateConfirm')}</DialogDescription>
       {controller.native && <CurrentPasswordField disabled={action.pending || controller.native.busy} />}
       {action.error && <p role='alert' className='authentication-error'><MessageText message={action.error} /></p>}
       <Actions>
-        <Button variant='secondary' disabled={action.pending} onClick={()=>dialog.current?.close()}>{common('cancel')}</Button>
+        <DialogClose asChild><Button variant='secondary' disabled={action.pending}>{common('cancel')}</Button></DialogClose>
         <Button type='submit' disabled={action.pending}>{t(action.pending ? 'regenerating':'regenerate')}</Button>
       </Actions>
       </form>
-    </dialog>
+      </DialogContent>
+    </Dialog>
   </div>;
 }
 

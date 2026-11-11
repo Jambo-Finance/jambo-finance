@@ -28,11 +28,11 @@ const receipt = (method = 'totp', complete = true) => ({ state: 'authenticated',
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
 const component = () => null;
 const FlowProvider = () => null;
-const Dialog = Object.fromEntries(['Root', 'Portal', 'Overlay', 'Content', 'Title', 'Description', 'Close'].map(key => [key, () => null]));
-function find(element, type) {
+const dialogComponents = Object.fromEntries(['Dialog', 'DialogContent', 'DialogTitle', 'DialogDescription', 'DialogClose'].map(key => [key, () => null]));
+function find(element, type, predicate = () => true) {
   if (!element || typeof element !== 'object') return null;
-  if (element.type === type) return element;
-  for (const child of [element.props?.children].flat(Infinity)) { const result = find(child, type); if (result) return result; }
+  if (element.type === type && predicate(element.props)) return element;
+  for (const child of [element.props?.children].flat(Infinity)) { const result = find(child, type, predicate); if (result) return result; }
   return null;
 }
 function fixture(confirm = async () => 'unavailable') {
@@ -49,7 +49,7 @@ function fixture(confirm = async () => 'unavailable') {
     },
   };
   const { ReauthenticationDialog } = evaluate(dialogSource, {
-    'react/jsx-runtime': jsx, react, 'radix-ui': { Dialog }, 'next-intl': { NextIntlClientProvider: component },
+    'react/jsx-runtime': jsx, react, '@/components/controls/dialog': dialogComponents, 'next-intl': { NextIntlClientProvider: component },
     '@/components/controls/button': { Button: component }, '@/localization/navigation': { Link: component },
     './flow-provider': { AuthenticationFlowProvider: FlowProvider }, './authentication-flow': { AuthenticationContent: component },
     './flow-context': { useAuthenticationFlow: () => ({ native }) }, './reauthentication-state': state, './reauthentication-dialog.css': {},
@@ -72,7 +72,7 @@ test('modal reuses full native sign-in, has explicit close/exit and requires str
   tree.props.onOpenChange(false); assert.deepEqual(f.calls, ['close']);
   provider.props.onComplete(receipt('recovery-code')); provider.props.onComplete(receipt('totp', false));
   await Promise.resolve(); assert.deepEqual(f.calls, ['close']);
-  assert.equal(find(tree, Dialog.Content).props.onCloseAutoFocus !== undefined, true);
+  assert.equal(find(tree, dialogComponents.DialogContent).props.onCloseAutoFocus !== undefined, true);
   f.props.onExit(); assert.equal(f.calls.at(-1), 'exit');
   f.document.visibilityState = 'hidden'; f.document.visibility(); assert.equal(f.calls.at(-1), 'close');
 });
@@ -95,7 +95,7 @@ test('rejected or ignored current admission becomes recoverable unavailable rath
     f.provider().props.onComplete(receipt()); await setImmediate();
     const tree = f.render(); assert.equal(f.provider(), null);
     assert.ok(JSON.stringify(tree).includes('unavailable')); assert.ok(!JSON.stringify(tree).includes('PRIVATE_DETAIL'));
-    const retry = find(tree, component); assert.equal(typeof retry.props.onClick, 'function');
+    const retry = find(tree, component, props => props.children === labels.retry); assert.equal(typeof retry.props.onClick, 'function');
     retry.props.onClick(); await Promise.resolve();
     assert.equal(f.calls.filter(value => typeof value === 'object').length, 2, 'Retry rereads access using the receipt; no native form is remounted.');
   }

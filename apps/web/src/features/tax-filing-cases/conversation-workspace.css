@@ -477,9 +477,12 @@
   }
 }
 
-.filing-workspace-dialog {
+/* The portal reuses the workspace class for tokens, typography, resets and focus. */
+.dialog-content.filing-workspace-dialog {
   position: fixed;
   inset: 0 0 0 auto;
+  z-index: 71;
+  transform: none;
   margin: 0;
   padding: 0;
   inline-size: min(28rem, 100%);
@@ -492,8 +495,8 @@
   border-inline-start: 1px solid var(--filing-workspace-line);
 }
 
-.filing-workspace-dialog::backdrop {
-  background: color-mix(in srgb, var(--filing-workspace-ink) 45%, transparent);
+.dialog-overlay.filing-workspace-dialog-overlay {
+  background: color-mix(in srgb, var(--foreground, #2e1a47) 45%, transparent);
 }
 
 .filing-workspace-dialog-shell {
