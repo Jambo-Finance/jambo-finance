@@ -64,3 +64,9 @@ The saved migration rehearsal checks additive DDL rollback and preserved populat
 objects/rows/journal; a passing fixture is not activation on development Neon.
 Keys, current sender/quota/feedback acceptance, worker packaging and owner-controlled
 publication remain separately reviewed release dependencies.
+
+## Identity review
+
+The [Identity review SQL](identity-review.sql) is a draft. The Identity review
+service tests apply it to the reviewed 0010 baseline in a disposable database.
+Registration and deployment require a separate decision.

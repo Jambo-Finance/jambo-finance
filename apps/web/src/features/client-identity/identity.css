@@ -1,0 +1,17 @@
+.client-identity{min-width:0;padding-block:1.75rem;border-top:1px solid var(--border);color:var(--foreground)}
+.client-identity h2{margin:0;font-size:1.5rem;line-height:1.3;font-weight:600;letter-spacing:-.015em}
+.client-identity h3{margin:0;font-size:1.0625rem;line-height:1.5;font-weight:600}
+.client-identity p{margin:.625rem 0 0;max-width:62ch;font-size:1rem;line-height:1.6;overflow-wrap:anywhere}
+.client-identity .identity-note{color:var(--muted-foreground);font-size:.9375rem}
+.identity-status{margin-top:1.25rem}
+.identity-status:empty{margin:0}
+.client-identity .identity-error{color:var(--destructive)}
+.identity-facts{display:grid;gap:.625rem;margin:1rem 0}
+.identity-facts>div{display:flex;flex-wrap:wrap;gap:.25rem 1rem}
+.identity-facts dt{color:var(--muted-foreground)}
+.identity-facts dd{margin:0;font-variant-numeric:tabular-nums}
+.identity-corrections{margin-top:1rem;padding-inline-start:1rem;border-inline-start:3px solid var(--primary)}
+.identity-corrections p{white-space:pre-wrap}
+.identity-actions{display:flex;flex-wrap:wrap;gap:.625rem;margin-top:1.25rem}
+.client-identity :is(a,button):focus-visible{outline:3px solid var(--ring);outline-offset:3px}
+@media(max-width:42rem){.client-identity{padding-block:1.5rem}}

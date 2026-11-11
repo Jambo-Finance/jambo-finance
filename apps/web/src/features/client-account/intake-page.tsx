@@ -5,6 +5,7 @@ import { Button } from '@/components/controls/button';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
+import { ClientIdentityPanel } from '../client-identity/panel';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 
 const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
@@ -100,9 +101,14 @@ export function ClientIntakePage() {
         </div>
         <p>{labels.documentsUnavailable}</p>
       </form>}
-      {state.phase === 'editing' && state.intake && <ClientConversationLink
-        taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
-        onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />}
+      {state.phase === 'editing' && state.intake && <>
+        <ClientConversationLink taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
+          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
+        <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
+          viewerUserId={account.profile.viewer.userId} taxFilingCaseId={state.intake.taxFilingCaseId}
+          locale={locale} onAccessDenied={() => { void controller.refreshAccess(); }}
+          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
+      </>}
     </section>
   </>;
 }

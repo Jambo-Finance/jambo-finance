@@ -43,6 +43,7 @@ and revoked case access. The list makes no intake writes.
 | `general-support-schema.test.mjs` | `Base` and `Guest` verify the generated ticket schema and the isolated three-table guest schema. |
 | `general-support-delivery.test.mjs` | `Delivery`, `Notifications`, and `Supervised worker` exercise the durable queue and fake provider. Use the existing compiled mail and worker packages. |
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
+| `identity-review-services.test.mjs` | Checks basic Intake with identity tables absent, then the reviewed C2 draft on the disposable 0010 baseline. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
@@ -59,6 +60,15 @@ pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-wo
 Omit the name filter to run every check in that suite. Each PostgreSQL section
 creates and closes its own fixture. Select `Runtime profile definitions` in the
 Staff suite for the offline grant comparison.
+
+From `apps/web`, run Identity review with the PostgreSQL 18 server tools:
+
+```sh
+pnpm exec node --test --test-concurrency=1 tests/database/identity-review-services.test.mjs
+```
+
+The suite first checks Intake on the registered 0010 baseline. It applies the
+Identity review draft only inside the disposable fixture for the remaining checks.
 
 Run the consolidated Case, General Support, and Staff suites serially with the
 existing server tools and compiled mail and worker packages:

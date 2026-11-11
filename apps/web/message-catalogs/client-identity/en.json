@@ -1,0 +1,22 @@
+{
+  "title": "Identity review",
+  "description": "Identity review status for this tax filing case.",
+  "emailNote": "Verifying your email does not complete this review.",
+  "taxYear": "Tax year",
+  "loading": "Loading identity review status…",
+  "unavailable": "We could not load the identity review status. Try again.",
+  "retry": "Try again",
+  "refresh": "Refresh status",
+  "submittedOn": "Submitted",
+  "correctionReason": "Requested changes",
+  "collectionUnavailable": "Identity submission is not available here yet. You can still save your basic intake draft, manage account security and get help.",
+  "taxDocumentsUnavailable": "Tax-document uploads are not available in this panel.",
+  "scopeNote": "Identity review is separate from tax-return review and signing.",
+  "getHelp": "Get help",
+  "states": {
+    "not-submitted": { "title": "Not submitted", "description": "Your current identity details have not been submitted for review in this tax filing case." },
+    "pending": { "title": "Awaiting review", "description": "Your identity submission is awaiting a decision." },
+    "corrections-requested": { "title": "Changes requested", "description": "Your identity submission needs changes." },
+    "approved": { "title": "Submission approved", "description": "Your identity submission was approved for this tax filing case." }
+  }
+}

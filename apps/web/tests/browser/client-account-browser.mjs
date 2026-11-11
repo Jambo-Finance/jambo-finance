@@ -18,10 +18,10 @@ const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const requestRevision = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
 const sourceFolders = ['src/features/client-account', 'src/features/account-settings', 'src/features/staff-session',
-  'src/features/client-dashboard',
+  'src/features/client-dashboard', 'src/features/client-identity',
   'src/features/authentication', 'src/components/controls', 'src/components/branding', 'src/components/theme',
   'src/components/navigation', 'src/localization', 'message-catalogs/account', 'message-catalogs/authentication',
-  'message-catalogs/dashboard'];
+  'message-catalogs/dashboard', 'message-catalogs/client-identity'];
 const readJson = async name => JSON.parse(await readFile(path.join(app, name), 'utf8'));
 const catalog = {};
 for (const locale of ['en', 'sw']) catalog[locale] = {
@@ -29,6 +29,7 @@ for (const locale of ['en', 'sw']) catalog[locale] = {
   settings: await readJson(`message-catalogs/account/settings/${locale}.json`),
   intake: await readJson(`message-catalogs/account/intake/${locale}.json`),
   dashboard: await readJson(`message-catalogs/dashboard/${locale}.json`),
+  identity: await readJson(`message-catalogs/client-identity/${locale}.json`),
 };
 
 async function hashes() {
@@ -98,7 +99,7 @@ export default function Page(){return <SyntheticDestination destination=${JSON.s
 export default function Page(){return <SyntheticDestination destination='public-home' />;}
 `);
   const css = await readFile(path.join(appDirectory, 'review.css'), 'utf8');
-  const sources = ['client-account', 'account-settings', 'client-dashboard'];
+  const sources = ['client-account', 'account-settings', 'client-dashboard', 'client-identity'];
   await writeFile(path.join(appDirectory, 'review.css'), css + '\n' + sources.map(name =>
     `@source ${JSON.stringify(path.join(app, 'src/features', name))};\n`).join(''));
 }
@@ -107,7 +108,7 @@ function backend() {
   const started = Date.now();
   const state = { viewer: 'synthetic-client-a', policy: 'client', active: true, locked: false, lastActivity: started,
     policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
-    nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false,
+    nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, identitySchemaAvailable: true,
     dialogDecision: false, profileGate: null, draftListGate: null };
   const calls = [], activityBodies = [], saveBodies = [], receipts = new Map();
   const intake = (taxFilingCaseId = caseId) => ({ taxFilingCaseId, taxYear: 2026, revision: state.revision,
@@ -167,6 +168,13 @@ function backend() {
     if (url.pathname === '/api/account/passkeys' && request.method === 'GET') {
       return reply({ viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' }, nextCursor: null,
         passkeys: [{ id: 'synthetic-key', name: 'Example passkey', createdAt: null }] });
+    }
+    if (url.pathname === '/api/account/identity-review' && request.method === 'GET') {
+      const taxFilingCaseId = url.searchParams.get('taxFilingCaseId');
+      assert.ok(drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId));
+      if (!state.identitySchemaAvailable) return reply({ code: 'IDENTITY_UNAVAILABLE' }, 503);
+      return reply({ data: { viewerUserId: state.viewer, taxFilingCaseId, taxYear: 2026, subjectId: null, inputRevision: 0,
+        state: 'not-submitted', submission: null, collectionEnabled: false, taxDocumentUploadEnabled: false } });
     }
     if (url.pathname !== '/api/account/intake') return reply({ code: 'FIXTURE_CLOSED' }, 503);
     const envelope = (taxFilingCaseId = caseId) => ({ data: { viewerUserId: state.viewer, intake: intake(taxFilingCaseId) } });
@@ -435,6 +443,7 @@ async function run({ publicOrigin, child }, selection, Browser) {
     } finally { await selected.close(); }
 
     const saved = await scenario();
+    saved.model.state.identitySchemaAvailable = false;
     try {
       const intakeRequests = () => saved.model.calls.filter(call => call.path === '/api/account/intake').map(call => call.operation);
       await saved.goto('/en/account');
@@ -447,17 +456,22 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await click(saved.page, draft);
       await waitFor(saved.page, () => location.pathname === '/en/account/intake' && !!document.querySelector('#intake-dependents'));
       assert.deepEqual(intakeRequests(), ['read']);
+      await waitFor(saved.page, text => document.querySelector('.client-identity [role="alert"]')?.textContent === text,
+        catalog.en.identity.unavailable);
+      assert.equal(await saved.page.eval(() => document.querySelector('.client-identity input[type="file"]')), null);
       await choose(saved.page, '#intake-filing-status', 'single'); await choose(saved.page, '#intake-residence-state', 'CA');
       await typeNumber(saved.page, 2); saved.model.state.nextSave = 'commit-unconfirmed';
       await clickText(saved.page, catalog.en.intake.save);
       await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.intake.saveUnconfirmed);
       assert.equal(await saved.page.eval(() => document.querySelector('fieldset').disabled), true);
-      await clickText(saved.page, catalog.en.intake.retry);
+      await click(saved.page, '.account-intake-form .account-action-row button');
       await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.intake.saved);
       assert.equal(saved.model.saveBodies.length, 2); assert.equal(saved.model.saveBodies[0], saved.model.saveBodies[1]);
       await saved.page.send('Page.reload', { ignoreCache: true });
       await waitFor(saved.page, () => document.querySelector('#intake-dependents')?.value === '2');
-      receipt.flows.push({ name: 'Dashboard summary, one prepared Intake read, typed answers, exact retry after lost response and browser reload',
+      await waitFor(saved.page, text => document.querySelector('.client-identity [role="alert"]')?.textContent === text,
+        catalog.en.identity.unavailable);
+      receipt.flows.push({ name: 'Dashboard handoff, exact save retry and draft reload while identity status is unavailable',
         saveBodiesEqual: true, acknowledgedRevision: saved.model.state.revision });
 
       await typeNumber(saved.page, 3);

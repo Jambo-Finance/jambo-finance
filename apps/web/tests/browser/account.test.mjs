@@ -1279,6 +1279,8 @@ describe('Account home', async () => {
 });
 
 describe('Account intake', async () => {
+  const setImmediate = scheduleImmediate;
+
   const intakeClientSource = ts.transpileModule(
     await readFile(new URL('../../src/features/client-account/intake-client.ts', import.meta.url), 'utf8'),
     { compilerOptions },
@@ -1753,6 +1755,223 @@ describe('Account intake', async () => {
       for (const invalid of ['../other', ...['\n', '\r', '\u2028', '\u2029'].map(ending => caseId + ending)]) {
         assert.equal(ClientConversationLink({ taxFilingCaseId: invalid, locale: 'en' }), null);
       }
+    });
+  });
+
+  const modules = {};
+  for (const name of ['http-client', 'controller']) {
+    const source = await readFile(new URL(`../../src/features/client-identity/${name}.ts`, import.meta.url), 'utf8');
+    const compiled = ts.transpileModule(source, { compilerOptions }).outputText;
+    const loadedModule = { exports: {} };
+    new Function('module', 'exports', 'require', compiled)(loadedModule, loadedModule.exports, path => {
+      assert.equal(path, './http-client'); return modules['http-client'];
+    });
+    modules[name] = loadedModule.exports;
+  }
+  const caseA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const result = (overrides = {}) => ({ viewerUserId: 'synthetic-client-a', taxFilingCaseId: caseA,
+    taxYear: 2026, subjectId: null, inputRevision: 0, state: 'not-submitted', submission: null,
+    collectionEnabled: false, taxDocumentUploadEnabled: false, ...overrides });
+
+  describe('Identity status controller', () => {
+    const { createIdentityController } = modules.controller;
+    const { IdentityRequestError } = modules['http-client'];
+    const caseB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const submitted = state => result({ state, subjectId: 'synthetic-subject', inputRevision: 2,
+      submission: { id: 'synthetic-submission', revision: 2, submittedAt: '2026-11-09T12:00:00.000Z',
+        correctionReason: state === 'corrections-requested' ? 'Synthetic client-safe correction.' : null } });
+    function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+    const hidden = controller => assert.deepEqual(controller.getSnapshot(), { phase: 'concealed', status: null, error: null });
+
+    test('actual not-submitted and historical approved status remain distinct while collection is disabled', async () => {
+      let response = result(), reads = 0;
+      const controller = createIdentityController({ read: async () => { reads++; return response; } });
+      await controller.open('synthetic-client-a', caseA);
+      assert.equal(controller.getSnapshot().status.state, 'not-submitted');
+      response = submitted('approved'); await controller.refresh();
+      assert.equal(controller.getSnapshot().status.state, 'approved');
+      assert.equal(controller.getSnapshot().status.collectionEnabled, false);
+      assert.equal(controller.getSnapshot().status.taxDocumentUploadEnabled, false);
+      assert.equal(reads, 2); assert.ok(Object.isFrozen(controller.getSnapshot().status.submission));
+    });
+
+    test('a read failure is unknown, retains no old status and retries only on explicit refresh', async () => {
+      let reads = 0;
+      const controller = createIdentityController({ read: async () => {
+        if (++reads === 1) throw new Error('Synthetic transport detail must not appear.');
+        return result();
+      } });
+      await controller.open('synthetic-client-a', caseA);
+      assert.deepEqual(controller.getSnapshot(), { phase: 'unavailable', status: null, error: 'IDENTITY_UNAVAILABLE' });
+      await Promise.resolve(); assert.equal(reads, 1);
+      await controller.refresh(); assert.equal(controller.getSnapshot().phase, 'ready');
+    });
+
+    test('late old-viewer success or access denial cannot replace or close a newer viewer', async () => {
+      for (const denial of [false, true]) {
+        const gate = deferred(); let reads = 0, denied = 0, oldSignal;
+        const controller = createIdentityController({ read: async (_id, signal) => {
+          if (++reads === 1) { oldSignal = signal; return gate.promise; }
+          return result({ viewerUserId: 'synthetic-client-b' });
+        } }, { onAccessDenied: () => { denied++; } });
+        const old = controller.open('synthetic-client-a', caseA);
+        await controller.open('synthetic-client-b', caseA); assert.equal(oldSignal.aborted, true);
+        if (denial) gate.reject(new IdentityRequestError('FORBIDDEN', 403)); else gate.resolve(result());
+        await old;
+        assert.equal(controller.getSnapshot().status.viewerUserId, 'synthetic-client-b'); assert.equal(denied, 0);
+      }
+    });
+
+    test('late old-case status cannot replace the selected case even for the same viewer', async () => {
+      const gate = deferred();
+      const controller = createIdentityController({ read: async id => id === caseA ? gate.promise : result({ taxFilingCaseId: caseB }) });
+      const old = controller.open('synthetic-client-a', caseA);
+      await controller.open('synthetic-client-a', caseB); gate.resolve(submitted('approved')); await old;
+      assert.equal(controller.getSnapshot().status.taxFilingCaseId, caseB);
+      assert.equal(controller.getSnapshot().status.state, 'not-submitted');
+    });
+
+    test('mismatched current viewer or case clears private status before the parent callback', async () => {
+      for (const mismatch of [{ viewerUserId: 'synthetic-client-b' }, { taxFilingCaseId: caseB }]) {
+        let controller, denied = 0;
+        controller = createIdentityController({ read: async () => result(mismatch) }, { onAccessDenied() {
+          denied++; hidden(controller); controller.conceal();
+        } });
+        await controller.open('synthetic-client-a', caseA); hidden(controller); assert.equal(denied, 1);
+      }
+    });
+
+    test('current access denial clears status; stale refresh material is removed', async () => {
+      for (const status of [401, 403]) {
+        let reads = 0, denied = 0;
+        const controller = createIdentityController({ read: async () => {
+          reads++; throw new IdentityRequestError(status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN', status);
+        } }, { onAccessDenied: () => { denied++; } });
+        await controller.open('synthetic-client-a', caseA); hidden(controller);
+        await controller.refresh(); assert.equal(reads, 1); assert.equal(denied, 1);
+      }
+    });
+
+    test('access callback replacement and cleanup affect pending denial without retaining an old parent callback', async () => {
+      for (const clear of [false, true]) {
+        const gate = deferred(); let first = 0, replacement = 0;
+        const controller = createIdentityController({ read: async () => gate.promise }, { onAccessDenied: () => { first++; } });
+        const pending = controller.open('synthetic-client-a', caseA);
+        controller.setOnAccessDenied(() => { replacement++; hidden(controller); });
+        if (clear) controller.setOnAccessDenied(undefined);
+        gate.reject(new IdentityRequestError('FORBIDDEN', 403)); await pending;
+        hidden(controller); assert.equal(first, 0); assert.equal(replacement, clear ? 0 : 1);
+      }
+    });
+
+    test('conceal aborts and removes status; late completion stays concealed and reopening works', async () => {
+      const gate = deferred(); let reads = 0, signal;
+      const controller = createIdentityController({ read: async (_id, currentSignal) => {
+        signal = currentSignal; return ++reads === 1 ? gate.promise : result();
+      } });
+      const pending = controller.open('synthetic-client-a', caseA); controller.conceal();
+      assert.equal(signal.aborted, true); hidden(controller);
+      gate.resolve(submitted('approved')); await pending; hidden(controller);
+      await controller.open('synthetic-client-a', caseA); assert.equal(controller.getSnapshot().phase, 'ready');
+    });
+
+    test('malformed or contradictory results never become not-submitted', async () => {
+      for (const response of [result({ extraSensitiveField: 'must reject' }), result({ state: 'approved' }),
+        result({ taxDocumentUploadEnabled: true }), { ...submitted('pending'), subjectId: null }]) {
+        const controller = createIdentityController({ read: async () => response });
+        await controller.open('synthetic-client-a', caseA);
+        assert.equal(controller.getSnapshot().phase, 'unavailable'); assert.equal(controller.getSnapshot().status, null);
+      }
+    });
+
+    test('dispose permanently aborts and clears even when a subscriber tries to reopen', async () => {
+      let reads = 0, signal;
+      const gate = deferred(); const controller = createIdentityController({ read: async (_id, s) => { reads++; signal = s; return gate.promise; } });
+      const pending = controller.open('synthetic-client-a', caseA);
+      const unsubscribe = controller.subscribe(() => { void controller.open('synthetic-client-a', caseB); });
+      controller.dispose(); assert.equal(signal.aborted, true); assert.equal(reads, 1); hidden(controller);
+      gate.resolve(result()); await pending; await controller.open('synthetic-client-a', caseA); await controller.refresh();
+      assert.equal(reads, 1); unsubscribe();
+    });
+  });
+
+  describe('Identity status HTTP client', () => {
+    const { AbortController, ReadableStream, Response } = globalThis;
+    const { createIdentityClient, IdentityRequestError, validIdentityStatus } = modules['http-client'];
+    const response = (data = result(), init = {}) => Response.json({ data }, init);
+    const safeFailure = (error, status) => error instanceof IdentityRequestError
+      && error.code === 'IDENTITY_UNAVAILABLE' && (!status || error.statusCode === status)
+      && !error.message.includes('Synthetic private');
+    const read = client => client.read(caseA, new AbortController().signal);
+
+    test('reads only the fixed same-origin GET endpoint with no input or upload body', async () => {
+      let call;
+      const client = createIdentityClient({ fetch: async (...args) => { call = args; return response(); } });
+      assert.deepEqual(await read(client), result());
+      assert.equal(call[0], `/api/account/identity-review?taxFilingCaseId=${caseA}`);
+      assert.equal(call[1].method, 'GET'); assert.equal(call[1].body, undefined);
+      assert.equal(call[1].credentials, 'same-origin'); assert.equal(call[1].cache, 'no-store');
+      assert.equal(call[1].redirect, 'error'); assert.deepEqual(call[1].headers, { accept: 'application/json' });
+    });
+
+    test('invalid case IDs and already-aborted reads do not dispatch requests', async () => {
+      let calls = 0; const client = createIdentityClient({ fetch: async () => { calls++; return response(); } });
+      await assert.rejects(client.read('../other?private=1', new AbortController().signal), error => error.code === 'INVALID_REQUEST');
+      const aborted = new AbortController(); aborted.abort();
+      await assert.rejects(client.read(caseA, aborted.signal), error => error.name === 'AbortError'); assert.equal(calls, 0);
+    });
+
+    test('accepts historical approval while collection and tax-document uploads remain disabled', () => {
+      assert.equal(validIdentityStatus(result({ state: 'approved', subjectId: 'synthetic-subject', inputRevision: 3,
+        submission: { id: 'synthetic-submission', revision: 2, submittedAt: '2026-11-09T12:00:00.000Z', correctionReason: null } })), true);
+      for (const invalid of [result({ taxDocumentUploadEnabled: true }), result({ taxYear: 0 }), result({ inputRevision: -1 }),
+        result({ state: 'future-state' }), result({ legalName: 'Synthetic private name' })]) assert.equal(validIdentityStatus(invalid), false);
+    });
+
+    test('redirected, non-JSON, invalid-UTF8, malformed and extra-field envelopes fail without exposing body details', async () => {
+      const redirected = response(); Object.defineProperty(redirected, 'redirected', { value: true });
+      for (const item of [redirected, new Response('Synthetic private HTML', { headers: { 'content-type': 'text/html' } }),
+        new Response('{', { headers: { 'content-type': 'application/json' } }),
+        new Response(new Uint8Array([255]), { headers: { 'content-type': 'application/json' } }),
+        Response.json({ data: result(), private: 'Synthetic private detail' }), response(result({ private: 'Synthetic private detail' }))]) {
+        await assert.rejects(read(createIdentityClient({ fetch: async () => item })), error => safeFailure(error));
+      }
+    });
+
+    test('bounded response rejects oversized or malformed advertised length and streamed excess', async () => {
+      for (const item of [response(result(), { headers: { 'content-length': '32769' } }),
+        response(result(), { headers: { 'content-length': '-1' } }),
+        new Response(' '.repeat(32769), { headers: { 'content-type': 'application/json' } })]) {
+        await assert.rejects(read(createIdentityClient({ fetch: async () => item })), error => safeFailure(error));
+      }
+    });
+
+    test('current HTTP access failures expose only safe codes without parsing private bodies', async () => {
+      for (const status of [401, 403]) {
+        const client = createIdentityClient({ fetch: async () => new Response('Synthetic private HTML', { status }) });
+        await assert.rejects(read(client), error => error.statusCode === status && error.code === (status === 401 ? 'UNAUTHORIZED' : 'FORBIDDEN')
+          && !error.message.includes('Synthetic private'));
+      }
+      const conflict = createIdentityClient({ fetch: async () => Response.json({ code: 'IDENTITY_CHANGED' }, { status: 409 }) });
+      await assert.rejects(read(conflict), error => error.code === 'IDENTITY_CHANGED');
+      const unknown = createIdentityClient({ fetch: async () => Response.json({ code: 'Synthetic private error' }, { status: 500 }) });
+      await assert.rejects(read(unknown), error => safeFailure(error, 500));
+    });
+
+    test('network errors and bounded deadlines are generic; aborted late transports are cancelled', async () => {
+      await assert.rejects(read(createIdentityClient({ fetch: async () => { throw new Error('Synthetic private connection detail'); } })), error => safeFailure(error));
+      // Keep this isolated Node test alive while AbortSignal.timeout uses its unref timer.
+      const keepAlive = setTimeout(() => {}, 1000);
+      try {
+        await assert.rejects(read(createIdentityClient({ timeoutMilliseconds: 10, fetch: () => new Promise(() => {}) })), error => safeFailure(error, 503));
+      } finally { clearTimeout(keepAlive); }
+      let resolve, cancelled = false;
+      const parent = new AbortController();
+      const client = createIdentityClient({ fetch: () => new Promise(a => { resolve = a; }) });
+      const pending = client.read(caseA, parent.signal); parent.abort();
+      await assert.rejects(pending, error => error.name === 'AbortError');
+      resolve(new Response(new ReadableStream({ cancel() { cancelled = true; } }), { headers: { 'content-type': 'application/json' } }));
+      await new Promise(a => setImmediate(a)); assert.equal(cancelled, true);
     });
   });
 });
