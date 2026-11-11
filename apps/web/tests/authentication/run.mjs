@@ -4,7 +4,126 @@ import { constants, accessSync, existsSync, mkdirSync, mkdtempSync, realpathSync
 import path from 'node:path';
 import process from 'node:process';
 import console from 'node:console';
+import { createInterface } from 'node:readline/promises';
 import { fileURLToPath, URL } from 'node:url';
+
+const app = fileURLToPath(new URL('../../', import.meta.url));
+const webSuites = {
+  dashboard: {
+    label: 'Client Dashboard',
+    file: 'tests/browser/dashboard.test.mjs',
+    sections: {
+      entry: 'Dashboard entry',
+      drafts: 'Dashboard draft actions',
+      recovery: 'Dashboard session recovery',
+    },
+  },
+  account: {
+    label: 'Account pages',
+    file: 'tests/browser/account.test.mjs',
+    sections: {
+      home: 'Account home',
+      intake: 'Account intake',
+      'case-conversation': 'Account case conversation',
+    },
+  },
+  staff: {
+    label: 'Staff pages',
+    file: 'tests/browser/staff.test.mjs',
+    sections: {
+      workspace: 'Staff workspace',
+      'case-list': 'Staff case list',
+      'case-detail': 'Staff case detail',
+    },
+  },
+  support: {
+    label: 'Guest support pages',
+    file: 'tests/browser/support.test.mjs',
+    sections: {
+      'guest-controller': 'Guest controller',
+      'guest-http-client': 'Guest HTTP client',
+    },
+  },
+};
+
+const webUsage = [
+  'Usage: pnpm test [--menu | suite [section]]',
+  ...Object.entries(webSuites).map(([name, suite]) => `  ${name}: ${Object.keys(suite.sections).join(', ')}`),
+].join('\n');
+
+function usageError(message, usage) {
+  console.error(`${message}\n${usage}`);
+  process.exitCode = 2;
+  return null;
+}
+
+async function withMenu(usage, select) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return usageError('The menu needs an interactive terminal. Use a named command instead.', usage);
+  }
+  const input = createInterface({ input: process.stdin, output: process.stdout });
+  const canceled = new globalThis.AbortController();
+  const cancel = () => canceled.abort();
+  input.on('SIGINT', cancel);
+  input.once('close', cancel);
+  try {
+    return await select(async (title, choices) => {
+      const entries = Object.entries(choices);
+      console.log(title);
+      for (const [index, [, label]] of entries.entries()) console.log(`  ${index + 1}. ${label}`);
+      for (;;) {
+        const answer = (await input.question('Choose a number, or press Enter to cancel: ', { signal: canceled.signal })).trim();
+        if (!answer || answer.toLowerCase() === 'q') return null;
+        const index = Number(answer) - 1;
+        if (Number.isInteger(index) && entries[index]) return entries[index][0];
+        console.log('Choose one of the listed numbers.');
+      }
+    });
+  } catch (error) {
+    if (canceled.signal.aborted) return null;
+    throw error;
+  } finally {
+    input.close();
+  }
+}
+
+async function runWeb(args) {
+  if (args.length === 1 && args[0] === '--help') {
+    console.log(webUsage);
+    return;
+  }
+  let [group, section] = args;
+  if (args.length === 1 && group === '--menu') {
+    const selection = await withMenu(webUsage, async choose => {
+      const names = Object.fromEntries(Object.entries(webSuites).map(([name, suite]) => [name, suite.label]));
+      const selectedGroup = await choose('Test suites', names);
+      if (!selectedGroup) return null;
+      const suite = webSuites[selectedGroup];
+      const selectedSection = await choose(suite.label, { all: 'All sections', ...suite.sections });
+      return selectedSection ? [selectedGroup, selectedSection] : null;
+    });
+    if (!selection) return;
+    [group, section] = selection;
+  } else if (args.length > 2 || (group && !Object.hasOwn(webSuites, group))) {
+    return usageError('Unknown test suite or extra arguments.', webUsage);
+  }
+
+  const suite = group ? webSuites[group] : null;
+  const pattern = section && section !== 'all'
+    ? Object.entries(suite.sections).find(([name, label]) => name === section || label === section)?.[1]
+    : null;
+  if (section && section !== 'all' && !pattern) return usageError(`Unknown section for ${group}: ${section}`, webUsage);
+  const files = suite ? [suite.file] : [webSuites.dashboard.file, webSuites.account.file, webSuites.staff.file, webSuites.support.file];
+  const filter = pattern ? ['--test-name-pattern', pattern] : [];
+  const result = spawnSync(process.execPath, ['--test', ...filter, ...files], { cwd: app, stdio: 'inherit' });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+}
+
+if (process.argv[2] === '--web') {
+  await runWeb(process.argv.slice(3));
+  process.exit(process.exitCode ?? 0);
+}
 
 const suites = {
   verification: '--authenticator-race',
@@ -23,7 +142,6 @@ const [selection = 'all', ...extra] = process.argv.slice(2);
 assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || selection === 'policy' || Object.hasOwn(suites, selection)),
   `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}|onboarding|policy]`);
 
-const app = fileURLToPath(new URL('../../', import.meta.url));
 const runtime = fileURLToPath(new URL('./runtime.mjs', import.meta.url));
 const reports = path.join(app, 'test-results/authentication');
 mkdirSync(reports, { recursive: true });

@@ -14,11 +14,13 @@ export type ToastEntry = Readonly<ToastInput & {
   duration: number;
 }>;
 
+const defaultDuration = 6_000;
+
 /** Ephemeral, provider-owned queue. No global state or browser storage. */
 export function enqueueToast(current: readonly ToastEntry[], input: ToastInput, id: string, focusedId?: string): readonly ToastEntry[] {
   if (!input.title.trim() || current.some(toast => toast.id === id)) return current;
-  const duration = typeof input.duration === 'number' && Number.isFinite(input.duration) ? input.duration : 8_000;
-  const entry = Object.freeze({ ...input, id, variant: input.variant ?? 'info', duration: Math.max(6_000, Math.min(30_000, duration)) });
+  const duration = typeof input.duration === 'number' && Number.isFinite(input.duration) ? input.duration : defaultDuration;
+  const entry = Object.freeze({ ...input, id, variant: input.variant ?? 'info', duration: Math.max(defaultDuration, Math.min(30_000, duration)) });
   // Preserve the toast containing keyboard focus when a burst replaces an old
   // notice. Expired/dismissed IDs are released so future independent events work.
   const retained = current.length < 3 ? current : current.filter((_, index) => index !== current.findIndex(toast => toast.id !== focusedId));

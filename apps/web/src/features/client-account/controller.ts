@@ -18,6 +18,13 @@ type Snapshot = Readonly<{
   reauthenticationMode: 'inline' | 'dialog' | null;
   reauthenticationOpen: boolean;
 }>;
+type IntakeView = 'dashboard' | 'intake' | null;
+type DashboardIntakeNavigation = {
+  viewer: AccountProfile['viewer'];
+  sourceCaseId: string | null;
+  entered: boolean;
+  focusIntake: boolean;
+};
 const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, error: null, refreshing: false,
   reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
 const allowed = (phase: string) => phase === 'ready' || phase === 'warning';
@@ -35,6 +42,8 @@ export function createClientAccountController(options: {
   let snapshot = initial, epoch = 0, reauthenticationSequence = 0, disposed = false;
   let request: AbortController | undefined;
   let viewer: string | null = null;
+  let intakeView: IntakeView = null;
+  let dashboardIntakeNavigation: DashboardIntakeNavigation | null = null;
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
   let announcedSession: string | null = null;
@@ -50,6 +59,7 @@ export function createClientAccountController(options: {
   }
   function conceal() {
     epoch++; request?.abort(); request = undefined;
+    dashboardIntakeNavigation = null;
     intake.conceal();
     // Session-panel cleanup also conceals. It cannot erase the native logout
     // outcome or remount an admission path after an uncertain/confirmed logout.
@@ -81,6 +91,70 @@ export function createClientAccountController(options: {
     });
     return sessionRecheck;
   }
+  function loadIntake(userId: string) {
+    if (intakeView === 'dashboard') return intake.loadDashboard(userId);
+    if (intakeView === 'intake') return intake.open(userId);
+  }
+  function admittedIntakeViewer(): AccountProfile['viewer'] | null {
+    return !disposed && snapshot.phase === 'active' && allowed(session.getSnapshot().phase)
+      ? snapshot.profile?.viewer ?? null : null;
+  }
+  function currentIntakeViewer(expected: AccountProfile['viewer']) {
+    const current = admittedIntakeViewer();
+    return current?.userId === expected.userId && current.sessionId === expected.sessionId;
+  }
+  function setIntakeView(view: IntakeView) {
+    if (disposed || intakeView === view) return;
+    const previousView = intakeView;
+    intakeView = view;
+    const navigation = dashboardIntakeNavigation;
+    if (previousView === 'dashboard' && view === 'intake' && navigation && !navigation.entered
+      && currentIntakeViewer(navigation.viewer) && intake.usePreparedDashboardIntake(navigation.viewer.userId)) {
+      navigation.entered = true;
+      navigation.focusIntake = true;
+      return;
+    }
+    if (!(previousView === 'intake' && view === 'dashboard' && navigation?.entered)) dashboardIntakeNavigation = null;
+    intake.conceal();
+    const admitted = admittedIntakeViewer();
+    if (admitted) void loadIntake(admitted.userId);
+  }
+  async function openDashboardIntake(taxFilingCaseId?: string): Promise<boolean> {
+    const admitted = admittedIntakeViewer();
+    if (intakeView !== 'dashboard' || !admitted) return false;
+    const prepared = await intake.openDashboard(admitted.userId, taxFilingCaseId);
+    if (!prepared || intakeView !== 'dashboard' || !currentIntakeViewer(admitted)) return false;
+    dashboardIntakeNavigation = { viewer: admitted, sourceCaseId: taxFilingCaseId ?? null,
+      entered: false, focusIntake: false };
+    return true;
+  }
+  async function retryDashboardIntake(): Promise<boolean> {
+    const admitted = admittedIntakeViewer(), started = epoch;
+    if (intakeView !== 'dashboard' || !admitted || intake.getSnapshot().busy
+      || (dashboardIntakeNavigation && !dashboardIntakeNavigation.entered)) return false;
+    await intake.loadDashboard(admitted.userId);
+    return started === epoch && intakeView === 'dashboard' && currentIntakeViewer(admitted)
+      && intake.getSnapshot().phase === 'summary';
+  }
+  function dashboardPendingSaveCaseId(): string | null {
+    const admitted = admittedIntakeViewer();
+    return intakeView === 'dashboard' && admitted ? intake.dashboardPendingSaveCaseId(admitted.userId) : null;
+  }
+  function takeDashboardIntakeEntry(): boolean {
+    const navigation = dashboardIntakeNavigation;
+    if (intakeView !== 'intake' || !navigation?.focusIntake || !currentIntakeViewer(navigation.viewer)
+      || intake.getSnapshot().phase !== 'editing') return false;
+    navigation.focusIntake = false;
+    return true;
+  }
+  function takeDashboardIntakeReturn(): string | null {
+    const navigation = dashboardIntakeNavigation;
+    const drafts = intake.getSnapshot();
+    if (intakeView !== 'dashboard' || !navigation?.entered || !currentIntakeViewer(navigation.viewer)
+      || drafts.phase !== 'summary' || drafts.busy) return null;
+    dashboardIntakeNavigation = null;
+    return drafts.drafts.some(draft => draft.taxFilingCaseId === navigation.sourceCaseId) ? navigation.sourceCaseId : null;
+  }
   async function admit() {
     if (disposed || logoutPromise || logoutState() || snapshot.reauthenticationKey !== null || !allowed(session.getSnapshot().phase)) return;
     request?.abort(); const active = request = new AbortController(), started = ++epoch;
@@ -99,7 +173,7 @@ export function createClientAccountController(options: {
       lastAdmission = { userId: profile.viewer.userId, sessionId: profile.viewer.sessionId, signInId: profile.session.signInId! };
       update({ phase: 'active', profile, error: null });
       if (disposed || started !== epoch || snapshot.phase !== 'active') return;
-      await intake.open(profile.viewer.userId);
+      await loadIntake(profile.viewer.userId);
     } catch (error) {
       if (disposed || active.signal.aborted || started !== epoch) return;
       intake.conceal();
@@ -208,7 +282,7 @@ export function createClientAccountController(options: {
       lastAdmission = { userId: proof.userId, sessionId: proof.sessionId, signInId: profile.session.signInId! };
       reauthenticationBinding = null;
       update({ phase: 'active', profile, error: null, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
-      if (!disposed && started === epoch && snapshot.phase === 'active') await intake.open(proof.userId);
+      if (!disposed && started === epoch && snapshot.phase === 'active') await loadIntake(proof.userId);
       return 'resumed';
     } catch (error) {
       if (disposed || active.signal.aborted || started !== epoch || snapshot.reauthenticationKey !== key || !snapshot.reauthenticationOpen) return 'ignored';
@@ -216,7 +290,8 @@ export function createClientAccountController(options: {
     }
   }
   return {
-    session, intake,
+    session, intake, setIntakeView, openDashboardIntake, retryDashboardIntake, dashboardPendingSaveCaseId,
+    takeDashboardIntakeEntry, takeDashboardIntakeReturn,
     getSnapshot: () => snapshot,
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },

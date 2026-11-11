@@ -91,6 +91,7 @@ describe('Account home', async () => {
         return options.intakeList ? options.intakeList(input, signal, server) : { viewerUserId: server.viewer, drafts: [] };
       } };
       const controller = modules('client-account/controller').createClientAccountController({ origin: 'https://account.example.invalid', account, intake });
+      controller.setIntakeView('intake');
       return { controller, server, calls, events, AccountRequestError };
     }
     async function settle() { await setImmediate(); }

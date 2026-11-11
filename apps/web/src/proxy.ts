@@ -6,10 +6,13 @@ import { routing } from './localization/routing';
 const handleLocaleRouting = createMiddleware(routing);
 
 export default function proxy(request: NextRequest) {
+  // Bare root has a document-only entry handler. Explicit locale homes remain
+  // ordinary public routes under next-intl.
+  if (request.nextUrl.pathname === '/') return NextResponse.next();
   const staffPage = /^(?:\/(?:en|sw))?\/staff(?:\/|$)/.test(request.nextUrl.pathname);
   const staffInvitation = /^(?:\/(?:en|sw))?\/staff-invitation\/?$/.test(request.nextUrl.pathname);
-  const accountPage = /^(?:\/(?:en|sw))?\/account(?:\/|$)/.test(request.nextUrl.pathname);
-  if (isAuthenticationPagePath(request.nextUrl.pathname) || staffPage || staffInvitation || accountPage) {
+  const clientPage = /^(?:\/(?:en|sw))?\/(?:account|dashboard)(?:\/|$)/.test(request.nextUrl.pathname);
+  if (isAuthenticationPagePath(request.nextUrl.pathname) || staffPage || staffInvitation || clientPage) {
     if (!isAuthenticationRequest(request)) {
       return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
     }
@@ -26,7 +29,7 @@ export default function proxy(request: NextRequest) {
     response.headers.set('Referrer-Policy', 'no-referrer');
     response.headers.set('Cache-Control', 'private, no-store');
   }
-  if (staffPage || staffInvitation || accountPage) response.headers.set('Cache-Control', 'private, no-store');
+  if (staffPage || staffInvitation || clientPage) response.headers.set('Cache-Control', 'private, no-store');
   if (staffInvitation) response.headers.set('Referrer-Policy', 'no-referrer');
 
   // A shared cache must not reuse a visitor's language redirect or preference cookie.

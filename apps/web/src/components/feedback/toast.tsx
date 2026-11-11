@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useCallback, useContext, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Toast } from 'radix-ui';
 import { Button } from '@/components/controls/button';
 import { enqueueToast, removeToast, type ToastEntry, type ToastInput } from './toast-state';
@@ -15,6 +15,63 @@ function focusedToastId(): string | undefined {
     ? document.activeElement.closest<HTMLElement>('[data-toast-id]')?.dataset.toastId : undefined;
 }
 
+function useToastAutoDismiss(viewport: RefObject<HTMLOListElement | null>, entries: readonly ToastEntry[], dismiss: ToastController['dismiss']) {
+  const [paused, setPaused] = useState(false);
+  const remaining = useRef(new WeakMap<ToastEntry, number>());
+
+  useEffect(() => {
+    const node = viewport.current;
+    if (!node) return;
+    let hovered = node.matches(':hover');
+    let focused = node.contains(document.activeElement);
+    const update = () => setPaused(hovered || focused || document.hidden || !document.hasFocus());
+    const pointerChange = (event: PointerEvent) => {
+      if (event.pointerType === 'touch') return;
+      hovered = event.type === 'pointerenter';
+      update();
+    };
+    const focusIn = () => { focused = true; update(); };
+    const focusOut = (event: FocusEvent) => {
+      focused = event.relatedTarget instanceof Node && node.contains(event.relatedTarget);
+      update();
+    };
+    node.addEventListener('pointerenter', pointerChange);
+    node.addEventListener('pointerleave', pointerChange);
+    node.addEventListener('focusin', focusIn);
+    node.addEventListener('focusout', focusOut);
+    document.addEventListener('visibilitychange', update);
+    window.addEventListener('focus', update);
+    window.addEventListener('blur', update);
+    update();
+    return () => {
+      node.removeEventListener('pointerenter', pointerChange);
+      node.removeEventListener('pointerleave', pointerChange);
+      node.removeEventListener('focusin', focusIn);
+      node.removeEventListener('focusout', focusOut);
+      document.removeEventListener('visibilitychange', update);
+      window.removeEventListener('focus', update);
+      window.removeEventListener('blur', update);
+    };
+  }, [viewport]);
+
+  useEffect(() => {
+    if (paused || entries.length === 0) return;
+    const durations = remaining.current;
+    const start = performance.now();
+    const timers = entries.map(entry => {
+      const duration = durations.get(entry) ?? entry.duration;
+      return { entry, duration, timer: window.setTimeout(() => dismiss(entry.id), duration) };
+    });
+    return () => {
+      const elapsed = performance.now() - start;
+      for (const { entry, duration, timer } of timers) {
+        window.clearTimeout(timer);
+        durations.set(entry, Math.max(0, duration - elapsed));
+      }
+    };
+  }, [dismiss, entries, paused]);
+}
+
 function ToastStatusIcon({ variant }: { variant: ToastEntry['variant'] }) {
   return <svg className='toast-icon' viewBox='0 0 24 24' fill='none' stroke='currentColor' strokeWidth='1.8' aria-hidden='true'>
     <circle cx='12' cy='12' r='9' />
@@ -26,7 +83,8 @@ function ToastStatusIcon({ variant }: { variant: ToastEntry['variant'] }) {
 
 /** Mount once in the locale layout. Supply only safe localized product copy;
  * credentials, recovery material and sensitive case content do not belong here.
- * Radix owns announcements, timer pauses, swipe and keyboard dismissal. */
+ * Radix owns announcements, swipe and keyboard dismissal. The provider owns
+ * timing so leaving one interaction cannot resume while another still holds. */
 export function ToastProvider({ children, dismissLabel, viewportLabel }: {
   children: ReactNode;
   dismissLabel: string;
@@ -46,12 +104,13 @@ export function ToastProvider({ children, dismissLabel, viewportLabel }: {
     if (focusedToastId() === id) viewport.current?.focus({ preventScroll: true });
     setEntries(current => removeToast(current, id));
   }, []);
+  useToastAutoDismiss(viewport, entries, dismiss);
   const controller = useMemo(() => ({ toast, dismiss }), [toast, dismiss]);
   return <ToastContext value={controller}>
     <Toast.Provider label={viewportLabel} swipeDirection='right'>
       {children}
       {entries.map(entry => <Toast.Root key={entry.id} className='toast-notice' data-toast-id={entry.id} data-variant={entry.variant}
-        type={entry.variant === 'error' ? 'foreground' : 'background'} duration={entry.duration} open onOpenChange={open => { if (!open) dismiss(entry.id); }}>
+        type={entry.variant === 'error' ? 'foreground' : 'background'} duration={Infinity} open onOpenChange={open => { if (!open) dismiss(entry.id); }}>
         <ToastStatusIcon variant={entry.variant} />
         <div className='toast-content'>
           <Toast.Title className='toast-title'>{entry.title}</Toast.Title>

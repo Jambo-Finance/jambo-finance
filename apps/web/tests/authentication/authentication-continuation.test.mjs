@@ -29,8 +29,8 @@ const continuation = evaluate(await compile('src/features/authentication/continu
 describe('Continuation', () => {
   const { readAuthenticationContinuation, withAuthenticationContinuation, authenticationContinuationForPathname, hasSessionEndNotice } = continuation;
 
-  test('one exact implemented account or staff destination is accepted', () => {
-    for (const destination of ['/account', '/account/intake', '/account/support', '/staff', '/staff/account',
+  test('one exact implemented client or staff destination is accepted', () => {
+    for (const destination of ['/dashboard', '/account', '/account/intake', '/account/support', '/staff', '/staff/account',
       '/staff/administration/members', '/staff/administration/invitations',
       '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
       '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
@@ -161,10 +161,10 @@ describe('Legacy setup redirect', async () => {
     '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
   }).default;
 
-  test('old completion bookmarks redirect to the localized Account without rendering a summary', async () => {
+  test('old completion bookmarks redirect to the localized Dashboard without rendering a summary', async () => {
     for (const locale of ['en', 'sw']) {
       await assert.rejects(page({ params: Promise.resolve({ locale }), searchParams: Promise.resolve({}) }),
-        error => error.destination === `/${locale}/account`);
+        error => error.destination === `/${locale}/dashboard`);
     }
   });
 
@@ -179,7 +179,7 @@ describe('Legacy setup redirect', async () => {
       for (const next of [['/account', '/staff'], 'https://foreign.invalid', '//foreign.invalid',
         '/staff?role=admin', '%2Fstaff', '/staff\n']) {
         await assert.rejects(page({ params: Promise.resolve({ locale }), searchParams: Promise.resolve({ next }) }),
-          error => error.destination === `/${locale}/account`);
+          error => error.destination === `/${locale}/dashboard`);
       }
     }
   });

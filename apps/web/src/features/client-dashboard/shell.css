@@ -1,0 +1,279 @@
+.account-main[data-dashboard] {
+  max-inline-size: 72rem;
+}
+
+.client-dashboard-links,
+.client-dashboard-lock-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.125rem;
+}
+
+.client-dashboard-links {
+  margin-block-start: .75rem;
+}
+
+.client-dashboard-links a,
+.client-dashboard-lock-links :is(a, button) {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  color: var(--primary);
+  font-size: .9375rem;
+  font-weight: 550;
+  text-decoration: none;
+  text-underline-offset: .25rem;
+}
+
+.client-dashboard-lock-links button {
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.client-dashboard-links a:hover,
+.client-dashboard-lock-links :is(a, button):hover {
+  text-decoration: underline;
+}
+
+.client-account[data-dashboard-recovery] {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 100dvh;
+}
+
+.account-main[data-dashboard-recovery] {
+  display: grid;
+  flex: 1;
+  grid-template-rows: minmax(min-content, 1fr);
+  inline-size: 100%;
+  max-inline-size: none;
+  margin: 0;
+  padding: 0;
+}
+
+.client-dashboard-lock {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-content: center;
+  align-items: stretch;
+  gap: clamp(1rem, 3vw, 2.75rem);
+  padding: clamp(1rem, 4vw, 4rem) max(clamp(1rem, 4vw, 4rem), calc((100% - 72rem) / 2));
+}
+
+.client-dashboard-lock-backdrop {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: light-dark(#ede7f4, #1f1827);
+}
+
+.client-dashboard-lock-backdrop > div {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: clamp(.75rem, 2vw, 1.5rem);
+  max-inline-size: 72rem;
+  margin: clamp(2rem, 8vh, 6rem) auto 0;
+  padding-inline: 1.5rem;
+  filter: blur(5px);
+}
+
+.client-dashboard-lock-backdrop span {
+  block-size: clamp(4rem, 14vw, 9rem);
+  border: 1px solid light-dark(#cdbdde, #4a3a57);
+  border-radius: 1.25rem;
+  background: light-dark(#f8f4fc, #282030);
+}
+
+.client-dashboard-lock-backdrop span:first-child {
+  grid-column: 1 / -1;
+  block-size: clamp(12rem, 30vw, 25rem);
+  background: light-dark(#ded0ed, #35263e);
+}
+
+.client-dashboard-lock-message,
+.client-dashboard-lock-detail {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  gap: .875rem;
+  min-inline-size: 0;
+  padding: clamp(1.125rem, 3.25vw, 2.75rem);
+  border: 1px solid var(--border);
+  border-radius: 1.25rem;
+}
+
+.client-dashboard-lock-message {
+  min-block-size: 26rem;
+  background: var(--muted);
+  box-shadow: 0 1.25rem 3rem light-dark(#3c215312, #08040f3d);
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  .client-dashboard-lock-message {
+    background: color-mix(in oklab, var(--muted) 79%, transparent);
+    backdrop-filter: blur(16px);
+  }
+}
+
+.client-dashboard-lock-message h1 {
+  font-size: clamp(2rem, 4.7vw, 3.75rem);
+  font-weight: 630;
+  line-height: 1.05;
+  letter-spacing: -.045em;
+  text-wrap: pretty;
+}
+
+.client-dashboard-lock-message h1:focus {
+  /* Focus announces this static heading; the action controls keep their focus rings. */
+  outline: none;
+}
+
+.client-dashboard-lock-message p,
+.client-dashboard-lock-detail > p {
+  max-inline-size: 46ch;
+  color: var(--muted-foreground);
+  line-height: 1.55;
+}
+
+.client-dashboard-lock-detail {
+  background: var(--muted);
+}
+
+.client-dashboard-lock-detail h2 {
+  font-size: clamp(1.375rem, 2.4vw, 1.75rem);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -.02em;
+}
+
+.client-dashboard-lock-mark {
+  display: grid;
+  place-items: center;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  color: var(--primary);
+  background: var(--background);
+}
+
+.client-dashboard-lock-mark span {
+  position: relative;
+  inline-size: 1.0625rem;
+  block-size: .8125rem;
+  margin-block-start: .375rem;
+  border: 2px solid currentColor;
+  border-radius: .1875rem;
+}
+
+.client-dashboard-lock-mark span::before {
+  position: absolute;
+  inset-block-end: 100%;
+  inset-inline: 2px;
+  block-size: .5rem;
+  border: 2px solid currentColor;
+  border-block-end: 0;
+  border-radius: .375rem .375rem 0 0;
+  content: '';
+}
+
+.dashboard-lock-slideshow {
+  display: grid;
+  gap: .75rem;
+  inline-size: 100%;
+  min-inline-size: 0;
+  margin-block-start: .125rem;
+}
+
+.dashboard-lock-slideshow > [aria-live] {
+  grid-row: 1;
+}
+
+.dashboard-lock-slide {
+  display: grid;
+  gap: .75rem;
+  margin: 0;
+}
+
+.dashboard-lock-slide-picture {
+  position: relative;
+  overflow: hidden;
+  aspect-ratio: 16 / 10;
+  border-radius: .75rem;
+  background: light-dark(#e4d9ef, #382c42);
+}
+
+.dashboard-lock-slide-picture img {
+  object-fit: cover;
+  object-position: center 10%;
+}
+
+.dashboard-lock-slide-picture[data-scene='options'] img {
+  object-position: center 38%;
+}
+
+.dashboard-lock-slide figcaption {
+  min-block-size: 2.6em;
+  font-size: clamp(1rem, 2vw, 1.1875rem);
+  font-weight: 550;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+.dashboard-lock-slide-controls,
+.dashboard-lock-slide-steps {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+
+.dashboard-lock-slide-steps {
+  margin-inline-start: auto;
+}
+
+.dashboard-lock-slide-controls button {
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+}
+
+.dashboard-lock-slide-count {
+  min-inline-size: 2.375rem;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dashboard-lock-slide-picture img {
+    animation: dashboard-lock-photo-arrive 420ms ease-out both;
+  }
+}
+
+@keyframes dashboard-lock-photo-arrive {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .client-dashboard-lock-message {
+    background: var(--muted);
+    backdrop-filter: none;
+  }
+}
+
+@media (max-width: 44rem) {
+  .client-dashboard-lock {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+  }
+
+  .client-dashboard-lock-message {
+    min-block-size: 0;
+  }
+}

@@ -152,7 +152,9 @@ async function run<Result>(headers: Headers, write: boolean, policy: TaxFilingCa
 
 export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
   policy: TaxFilingCaseOperationPolicy = {}): Promise<IntakeListResult> {
-  fields(value, []);
+  const includeProgress = Boolean(value && typeof value === 'object' && Object.hasOwn(value, 'includeProgress'));
+  const input = fields(value, includeProgress ? ['includeProgress'] : []);
+  if (includeProgress && input.includeProgress !== true) invalid();
   return run(headers, false, policy, async actor => {
     const candidates = await actor.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
       .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51);
@@ -165,8 +167,10 @@ export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
     for (const id of candidates.map(row => row.id).sort()) contexts.push(await lockOwnDraft(actor, id, false));
     for (const context of contexts) {
       const intake = await readIntake(context, false);
-      const { taxFilingCaseId, taxYear, revision, updatedAt } = intake;
-      byId.set(taxFilingCaseId, { taxFilingCaseId, taxYear, revision, updatedAt });
+      const { taxFilingCaseId, taxYear, revision, updatedAt, answers } = intake;
+      const summary: IntakeDraftSummary = { taxFilingCaseId, taxYear, revision, updatedAt };
+      if (includeProgress) summary.answeredCount = Object.values(answers).filter(answer => answer !== null).length;
+      byId.set(taxFilingCaseId, summary);
     }
     for (const context of contexts) await assertOwnDraft(context);
     return { viewerUserId: actor.actor.userId, drafts: candidates.map(row => byId.get(row.id)!) };

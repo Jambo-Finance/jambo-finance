@@ -1,0 +1,94 @@
+{
+  "Metadata": {
+    "title": "Dashboard | Jambo Finance",
+    "description": "Start or resume your tax questions in Jambo Finance."
+  },
+  "title": "Dashboard",
+  "skipToContent": "Skip to main content",
+  "navigation": {
+    "dashboard": "Dashboard",
+    "account": "My account",
+    "help": "Get help",
+    "about": "About",
+    "blog": "Blog",
+    "staff": "Open Staff Workspace",
+    "home": "Public homepage",
+    "backToDashboard": "Back to dashboard",
+    "label": "Client navigation"
+  },
+  "greetings": {
+    "welcome": "Welcome",
+    "morning": "Good morning",
+    "afternoon": "Good afternoon",
+    "evening": "Good evening"
+  },
+  "filing": {
+    "title": "Your tax filing",
+    "taxYear": "Tax year",
+    "start": "Start your tax questions",
+    "finish": "Finish your tax questions",
+    "firstBody": "Start with your filing status, the state you live in, and how many dependents you have. Save your draft to return later.",
+    "resumeBody": "Open your draft to review your answers or keep working.",
+    "resumeTitle": "Tax questions in progress",
+    "reviewAnswers": "Review your tax answers",
+    "notStarted": "Not started",
+    "inProgress": "In progress",
+    "nextDependents": "Your next question is about dependents.",
+    "progress": {
+      "zero": "No answers saved yet",
+      "one": "1 of 3 answers saved",
+      "two": "2 of 3 answers saved",
+      "three": "All three answers saved"
+    }
+  },
+  "drafts": {
+    "title": "Your drafts",
+    "description": "Choose a draft to continue. Your saved answers stay with that draft.",
+    "choose": "Choose a draft",
+    "resume": "Resume draft",
+    "resumeNamed": "Resume draft {reference}",
+    "switch": "Switch drafts",
+    "number": "Draft {reference}",
+    "updated": "Last updated",
+    "count": "{count, plural, =0 {No drafts} one {# draft} other {# drafts}}"
+  },
+  "access": {
+    "checking": "Checking your access…",
+    "loading": "Loading your dashboard…",
+    "opening": "Opening your tax questions…",
+    "openFailed": "We could not open your tax questions.",
+    "openUnconfirmed": "We could not confirm that your draft opened.",
+    "saveUnconfirmed": "We could not confirm that your answers were saved. Open your draft and try saving again.",
+    "unavailable": "We could not load your drafts.",
+    "retry": "Try again"
+  },
+  "lock": {
+    "title": "Session locked",
+    "idle": "Your session locked after a period of inactivity.",
+    "manual": "You locked your session.",
+    "expired": "Your session has ended.",
+    "checking": "Checking your access…",
+    "signIn": "Sign in again",
+    "signOut": "Sign out",
+    "workTitle": "Pick up where you left off",
+    "workBody": "If you saved answers, you can return to them after you sign in.",
+    "uncertain": "We could not confirm that your session locked.",
+    "retry": "Try locking again",
+    "locking": "Locking session…",
+    "slideshow": {
+      "carouselRole": "slideshow",
+      "slideRole": "slide",
+      "pause": "Pause",
+      "play": "Play",
+      "pauseLabel": "Pause the slideshow",
+      "playLabel": "Play the slideshow",
+      "previous": "Previous slide",
+      "next": "Next slide",
+      "slides": {
+        "prepare": { "title": "Get ready for tax season", "alt": "Two people look over a notebook and calculator." },
+        "options": { "title": "See which tax breaks may apply", "alt": "One person points at a laptop as another looks on." },
+        "help": { "title": "Talk through your tax questions", "alt": "Two women talk across a table by a window." }
+      }
+    }
+  }
+}

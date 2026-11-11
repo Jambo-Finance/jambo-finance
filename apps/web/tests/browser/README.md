@@ -47,13 +47,18 @@ Child routes, locales, and dynamic record IDs share the same file.
 
 | URL family | Suite | Route sections |
 | --- | --- | --- |
+| `/dashboard` | `dashboard.test.mjs` | Dashboard entry, Dashboard draft actions, Dashboard session recovery |
 | `/account` | `account.test.mjs` | Account home, Account intake, Account case conversation |
 | `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail |
 | `/support` | `support.test.mjs` | Guest support, including ticket detail |
 
-Run `pnpm test` from the repository root to check all three URL families. From
-`apps/web`, choose a file and pass a section name as plain text. Omit the name
-filter to run the whole file.
+Run `pnpm test` from the repository root for all four page suites. Use
+`pnpm test --menu` to choose a suite or run `pnpm test dashboard` directly.
+`pnpm test dashboard drafts` runs the draft action section. The Dashboard
+checks use synthetic session and intake responses with no database setup.
+
+From `apps/web`, choose a file and pass a section name as plain text. Omit the
+name filter to run the whole file.
 
 ```sh
 pnpm exec node --test tests/browser/account.test.mjs
@@ -89,6 +94,18 @@ Record actual viewport, language/theme, source/build and native-versus-simulated
 behavior. Pure/controller tests do not establish keyboard/assistive technology,
 physical passkeys, live mail, performance or production readiness. Preserve cleanup
 failures and exact recovery scope; never truncate an existing application database.
+
+### Shared notifications
+
+From `apps/web`, check the Toast queue and routed sign-in notice with the
+installed workspace dependencies:
+
+```sh
+pnpm exec node --test tests/browser/toast.test.mjs tests/authentication/authentication-route-provider.test.mjs
+```
+
+The default lifetime is six seconds and pauses while the notice is hovered or
+has keyboard focus.
 
 ## Case API and list checks
 

@@ -2,8 +2,6 @@
 
 import { useId, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
-import { Link } from '@/localization/navigation';
-import { generalSupportLabels } from '@/features/general-support/labels';
 import { AccountProfile, AccountSecurity } from '../account-settings/sections';
 import { PasskeyEnrollment, type PasskeyEnrollmentLabels } from '../authentication/passkey-enrollment';
 import type { AuthenticationMessage } from '../authentication/contracts';
@@ -15,7 +13,7 @@ function dictionary(value: unknown): Record<string, string> {
 }
 
 export function ClientAccountHome() {
-  const { state, controller, labels, settingsLabels, origin, authenticationMessages, intakeLabels, locale } = useClientAccount();
+  const { state, controller, labels, settingsLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const [passkeyOwner, setPasskeyOwner] = useState<string | null>(null);
   const passkeyButton = useRef<HTMLButtonElement>(null);
@@ -41,8 +39,6 @@ export function ClientAccountHome() {
     <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
     <nav className='account-local-nav' aria-label={labels.title}>
       <a href='#profile'>{labels.sections.profile}</a><a href='#security'>{labels.sections.security}</a>
-      <Link href='/account/intake'>{labels.sections.intake}</Link>
-      <Link href='/account/support'>{generalSupportLabels[locale].nav.customer}</Link>
     </nav>
     <div className='account-sheet'>
       <AccountProfile account={{ fullName: profile.account.name, email: profile.account.email, emailVerified: profile.account.emailVerified }} labels={settingsLabels.profile} />
@@ -67,14 +63,6 @@ export function ClientAccountHome() {
           }}>{settingsLabels.security.cancelPasskey}</Button></div>
         </div>}
       </AccountSecurity>
-      <section id='intake' className='account-settings-section account-intake-entry'>
-        <h2>{labels.intake.title}</h2><p>{labels.intake.description}</p>
-        <Button asChild><Link href='/account/intake'>{intake.intake || intake.drafts.length > 0 ? labels.intake.continue : labels.intake.open}</Link></Button>
-      </section>
-      <section className='account-settings-section'>
-        <h2>{generalSupportLabels[locale].nav.customer}</h2>
-        <Button asChild><Link href='/account/support'>{generalSupportLabels[locale].nav.history}</Link></Button>
-      </section>
     </div>
   </>;
 }

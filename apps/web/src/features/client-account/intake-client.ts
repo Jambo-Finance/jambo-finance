@@ -1,5 +1,5 @@
 import type {
-  IntakeAnswers, IntakeListResult, IntakeResult,
+  IntakeAnswers, IntakeListInput, IntakeListResult, IntakeResult,
 } from './intake-contracts';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -20,7 +20,7 @@ export class IntakeRequestError extends Error {
 }
 
 export type IntakeClient = {
-  list(input: Record<string, never>, signal: AbortSignal): Promise<IntakeListResult>;
+  list(input: IntakeListInput, signal: AbortSignal): Promise<IntakeListResult>;
   read(input: { taxFilingCaseId: string }, signal: AbortSignal): Promise<IntakeResult>;
   createOrResume(input: { taxYear: 2026; requestId: string }, signal: AbortSignal): Promise<IntakeResult>;
   save(input: { taxFilingCaseId: string; expectedRevision: number; requestId: string; answers: IntakeAnswers }, signal: AbortSignal): Promise<IntakeResult>;
@@ -40,16 +40,19 @@ function answers(value: unknown): value is IntakeAnswers {
     && (value.dependentCount === null || typeof value.dependentCount === 'number'
       && Number.isInteger(value.dependentCount) && value.dependentCount >= 0 && value.dependentCount <= 99);
 }
-function validResult(value: unknown, list: boolean): boolean {
+function validResult(value: unknown, list: boolean, includeProgress: boolean): boolean {
   if (!exact(value, list ? ['viewerUserId', 'drafts'] : ['viewerUserId', 'intake'])
     || typeof value.viewerUserId !== 'string' || !value.viewerUserId.trim() || value.viewerUserId.length > 256) return false;
-  const row = (entry: unknown, draft: boolean) => exact(entry, draft
-    ? ['taxFilingCaseId', 'taxYear', 'revision', 'updatedAt']
-    : ['taxFilingCaseId', 'taxYear', 'revision', 'answers', 'updatedAt'])
+  const keys = ['taxFilingCaseId', 'taxYear', 'revision', 'updatedAt'];
+  if (!list) keys.push('answers');
+  if (includeProgress) keys.push('answeredCount');
+  const row = (entry: unknown) => exact(entry, keys)
     && identifier(entry.taxFilingCaseId) && entry.taxYear === 2026 && revision(entry.revision)
-    && instant(entry.updatedAt) && (draft || answers(entry.answers));
-  if (!list) return row(value.intake, false);
-  return Array.isArray(value.drafts) && value.drafts.length <= 50 && value.drafts.every(entry => row(entry, true))
+    && instant(entry.updatedAt) && (list || answers(entry.answers))
+    && (!includeProgress || typeof entry.answeredCount === 'number'
+      && Number.isInteger(entry.answeredCount) && entry.answeredCount >= 0 && entry.answeredCount <= 3);
+  if (!list) return row(value.intake);
+  return Array.isArray(value.drafts) && value.drafts.length <= 50 && value.drafts.every(row)
     && new Set(value.drafts.map(entry => entry.taxFilingCaseId)).size === value.drafts.length;
 }
 function fallback(status: number) {
@@ -128,12 +131,17 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
       const code = record(value) && typeof value.code === 'string' && codes.has(value.code) ? value.code : fallback(response.status);
       throw new IntakeRequestError(code, response.status);
     }
-    if (!exact(value, ['data']) || !validResult(value.data, operation === 'list')) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    const list = operation === 'list';
+    const includeProgress = list && 'includeProgress' in input;
+    if (!exact(value, ['data']) || !validResult(value.data, list, includeProgress)) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
     return value.data as T;
   }
   function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
   return {
-    list: (_input, signal) => request('list', {}, signal),
+    list: (input, signal) => {
+      requireInput(input.includeProgress === undefined || input.includeProgress === true);
+      return request('list', input.includeProgress === true ? { includeProgress: true } : {}, signal);
+    },
     read: (input, signal) => { requireInput(identifier(input.taxFilingCaseId)); return request('read', { taxFilingCaseId: input.taxFilingCaseId }, signal); },
     createOrResume: (input, signal) => { requireInput(input.taxYear === 2026 && identifier(input.requestId));
       return request('create-or-resume', { taxYear: 2026, requestId: input.requestId }, signal); },

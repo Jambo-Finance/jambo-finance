@@ -32,6 +32,18 @@ commands change caches/build files and may start a listener. Coordinate shared
 runtime/build ownership before execution. A build is not a database migration.
 See [package.json](package.json) and the root lockfile for actual versions.
 
+## Client Dashboard and public entry
+
+The client Dashboard and public homepage are available in English and Swahili.
+
+- `/dashboard` opens the client Dashboard with the welcome, tax-question progress,
+  draft selection and session recovery.
+- Bare `/` directs an active verified session to its localized Dashboard and
+  otherwise opens the public homepage. `/home` explicitly opens the public homepage.
+
+See the [Dashboard route](src/app/%5Blocale%5D/%28client%29/dashboard) and
+[Dashboard checks](tests/browser/README.md#focused-automated-checks).
+
 ## Find the behavior
 
 ```text

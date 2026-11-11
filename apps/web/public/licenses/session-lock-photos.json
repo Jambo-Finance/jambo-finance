@@ -1,0 +1,99 @@
+{
+  "title": "Jambo Finance Dashboard session-lock photos",
+  "recordedOn": "2026-11-10",
+  "licenses": {
+    "Pexels": {
+      "name": "Pexels License",
+      "licenseUrl": "https://www.pexels.com/license/",
+      "termsUrl": "https://www.pexels.com/terms-of-service/",
+      "termsLastUpdated": "2026-10-20",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "conditions": "Use as contextual stock imagery, subject to third-party rights and the Pexels restrictions on implied endorsement, standalone distribution and use as a mark."
+    },
+    "Unsplash": {
+      "name": "Unsplash License",
+      "licenseUrl": "https://unsplash.com/license",
+      "termsUrl": "https://unsplash.com/terms",
+      "commercialUse": true,
+      "attributionRequired": false,
+      "conditions": "The copyright license permits commercial use. Recognizable likenesses, trademarks and artwork are outside the license. Resale without significant modification and competing image services are excluded."
+    }
+  },
+  "usage": "Contextual photos accompany general guidance. People pictured are illustrative and should not be identified as clients, staff or endorsers. Individual model releases were not independently verified.",
+  "preparation": {
+    "method": "Provider-resized lossy JPEG, converted to lossy WebP with cwebp 1.6.0, quality 83, method 6, metadata omitted. Source framing and dimensions are preserved in the delivered WebP.",
+    "inspection": "Reviewed decoded source and WebP pixels for composition, recognizable branding and legible sensitive information. Inspected 16:9 cover crops with vertical positions 10%, 38%, and 10% in slide order."
+  },
+  "photos": [
+    {
+      "title": "Happy Couple Looking at Paperwork",
+      "creator": "Ketut Subiyanto",
+      "provider": "Pexels",
+      "photoId": "4308013",
+      "sourcePage": "https://www.pexels.com/photo/happy-couple-looking-at-paperwork-4308013/",
+      "sourceDownload": "https://images.pexels.com/photos/4308013/pexels-photo-4308013.jpeg?auto=compress&cs=tinysrgb&w=1120",
+      "source": {
+        "width": 1120,
+        "height": 747,
+        "format": "JPEG",
+        "bytes": 99674,
+        "sha256": "fb39482a4c79bbf9aaf99b4329a2972827aafdee50d9688d0f10267b8660b4ab"
+      },
+      "file": {
+        "path": "/images/client-dashboard/session-lock/prepare-together.webp",
+        "width": 1120,
+        "height": 747,
+        "format": "WebP",
+        "bytes": 65128,
+        "sha256": "87998a5403a4bec2ca79659820d637d7c099e0a8b91691e015cc107ab2352d1d"
+      }
+    },
+    {
+      "title": "People in Office Working on Laptop",
+      "creator": "Ketut Subiyanto",
+      "provider": "Pexels",
+      "photoId": "4623351",
+      "sourcePage": "https://www.pexels.com/photo/people-in-office-working-on-laptop-4623351/",
+      "sourceDownload": "https://images.pexels.com/photos/4623351/pexels-photo-4623351.jpeg?auto=compress&cs=tinysrgb&w=1120",
+      "source": {
+        "width": 1120,
+        "height": 745,
+        "format": "JPEG",
+        "bytes": 114680,
+        "sha256": "a2612792e4da44eaa6afa6d6f56f2002ad0e8c16096f75230cf380f7b06d3f54"
+      },
+      "file": {
+        "path": "/images/client-dashboard/session-lock/work-through-questions.webp",
+        "width": 1120,
+        "height": 745,
+        "format": "WebP",
+        "bytes": 80730,
+        "sha256": "f9bd7492d4377656c25503f2ccf3c5ed79b310a858c44221b7d466cb29e37463"
+      }
+    },
+    {
+      "title": "Two women sitting beside table and talking",
+      "creator": "Christina @ wocintechchat.com M",
+      "provider": "Unsplash",
+      "photoId": "LQ1t-8Ms5PY",
+      "sourcePage": "https://unsplash.com/photos/two-women-sitting-beside-table-and-talking-LQ1t-8Ms5PY",
+      "sourceDownload": "https://images.unsplash.com/photo-1573497491208-6b1acb260507?fit=max&fm=jpg&q=90&w=1120",
+      "source": {
+        "width": 1120,
+        "height": 747,
+        "format": "JPEG",
+        "bytes": 115472,
+        "sha256": "e53c7cebc6e6623db67bd0c30d1a23988ed84482c1a3399bc6843f835149c9fa"
+      },
+      "file": {
+        "path": "/images/client-dashboard/session-lock/ask-for-help.webp",
+        "width": 1120,
+        "height": 747,
+        "format": "WebP",
+        "bytes": 51954,
+        "sha256": "8d47441f2f88b083fcae5d25369f84ff7c153a41af4ec52cad752cc55e548992"
+      }
+    }
+  ]
+}

@@ -1,20 +1,21 @@
 'use client';
 
-import { useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
 import { Button } from '@/components/controls/button';
-import { Logo } from '@/components/branding/logo';
-import { LanguageSelector } from '@/components/navigation/language-selector';
-import { ThemeSwitch } from '@/components/theme/theme-switch';
 import { Link, usePathname, useRouter } from '@/localization/navigation';
 import { AuthenticationFlowProvider } from '../authentication/flow-provider';
 import { AuthenticationContent } from '../authentication/authentication-flow';
 import { useSessionRedirect } from '../authentication/use-session-redirect';
 import { ReauthenticationDialog } from '../authentication/reauthentication-dialog';
 import { authenticationContinuationForPathname, withAuthenticationContinuation } from '../authentication/continuation';
+import { dashboardLabels } from '../client-dashboard/labels';
+import { ClientAccountNavigation, ClientDashboardLinks } from '../client-dashboard/navigation';
+import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-dashboard/session-lock';
 import { StaffSessionPanel } from '../staff-session/session-panel';
 import { useClientAccount } from './context';
 import './account.css';
+import '../client-dashboard/shell.css';
 import '../authentication/screens.css';
 
 export function ClientAccountFrame({ children }: { children: ReactNode }) {
@@ -24,11 +25,16 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const reauthenticationKey = state.reauthenticationKey;
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
+  const dashboardPage = pathname === '/dashboard';
+  const intakePage = pathname === '/account/intake';
+  const dashboard = dashboardLabels[locale];
   const signingOut = state.phase === 'signing-out' || state.phase === 'logout-unconfirmed' || state.phase === 'signed-out';
-  const active = state.phase === 'active' && state.profile !== null && !signingOut && reauthenticationKey === null;
+  const recoveringDashboard = dashboardPage && !signingOut && reauthenticationKey === null && dashboardSessionRecovery(session);
+  const active = state.phase === 'active' && state.profile !== null && !signingOut && reauthenticationKey === null
+    && (!dashboardPage || session.phase === 'ready' || session.phase === 'warning');
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
   const fullSignInHref = withAuthenticationContinuation('/sign-in?notice=session-ended', authenticationContinuationForPathname(pathname));
-  useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null,
+  useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null || recoveringDashboard,
     onReauthenticate: () => controller.reauthenticate('dialog') });
 
   useEffect(() => {
@@ -36,6 +42,10 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   }, [dialog, state.reauthenticationOpen]);
 
   useEffect(() => { if (state.phase === 'signed-out') router.replace('/sign-in'); }, [state.phase, router]);
+
+  useLayoutEffect(() => {
+    controller.setIntakeView(dashboardPage ? 'dashboard' : intakePage ? 'intake' : null);
+  }, [controller, dashboardPage, intakePage]);
 
   useEffect(() => {
     if (!intake.hasUnsavedWork) return;
@@ -55,22 +65,20 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     await controller.signOut();
   }
 
-  return <div className='client-account'>
-    <a className='account-skip' href='#account-content'>{labels.skipToContent}</a>
-    <header className='account-masthead'><div className='account-masthead-inner'>
-      <Logo locale={locale} homeLabel={navigationLabels.home} />
-      <div className='account-preferences'>
-        <LanguageSelector currentLocale={locale} label={navigationLabels.language} className='account-locale-select'
-          beforeChange={confirmLeaving} />
-        <ThemeSwitch labels={navigationLabels} className='account-theme-button' />
-      </div>
-    </div></header>
-    <main id='account-content' tabIndex={-1} className='account-main'>
-      {!signingOut && reauthenticationKey === null && <div className='account-session'>
+  return <div className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}>
+    <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
+    <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
+      beforeNavigate={confirmLeaving} />
+    <main id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
+      data-dashboard-recovery={recoveringDashboard || undefined}>
+      {!signingOut && reauthenticationKey === null && <div className='account-session' hidden={recoveringDashboard}>
         <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticate} />
       </div>}
-      {signingOut ? <section className='account-access' aria-busy={state.phase === 'signing-out'}>
-        <h1>{labels.title}</h1>
+      {recoveringDashboard ? <ClientDashboardSessionLock session={session} labels={dashboard} sessionLabels={labels.session}
+        signInHref={fullSignInHref} signOut={() => void signOut()} retryLock={() => void controller.session.lockNow()}
+        retryAccess={() => void controller.session.resume()} />
+      : signingOut ? <section className='account-access' aria-busy={state.phase === 'signing-out'}>
+        <h1>{dashboardPage ? dashboard.title : labels.title}</h1>
         {state.phase === 'logout-unconfirmed' ? <><p role='alert'>{labels.access.logoutUnconfirmed}</p>
           <Button onClick={() => void signOut()}>{labels.access.retryLogout}</Button></>
           : <p role='status'>{labels.access.signOutPending}</p>}
@@ -90,9 +98,14 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
             <AuthenticationContent locale={locale} messages={authenticationMessages} />
           </NextIntlClientProvider>
         </AuthenticationFlowProvider>
-      </section> : active ? children : <section className='account-access' aria-busy={state.phase === 'checking'}>
-        <h1>{labels.title}</h1>
-        {state.phase === 'checking' && <p role='status'>{labels.access.checking}</p>}
+      </section> : active ? <>
+        {children}
+        {dashboardPage && state.profile && <ClientDashboardLinks
+          key={JSON.stringify([state.profile.viewer.userId, state.profile.viewer.sessionId, state.profile.session.signInId, state.profile.session.policy])}
+          labels={dashboard.navigation} viewer={state.profile.viewer} signInId={state.profile.session.signInId} policy={state.profile.session.policy} />}
+      </> : <section className='account-access' aria-busy={state.phase === 'checking'}>
+        <h1>{dashboardPage ? dashboard.title : labels.title}</h1>
+        {state.phase === 'checking' && <p role='status'>{dashboardPage ? dashboard.access.checking : labels.access.checking}</p>}
         {state.phase === 'unavailable' && <>
           <p role='alert'>{state.error === 'SESSION_REQUIRED' ? labels.access.signInRequired : labels.access.unavailable}</p>
           <div className='account-action-row'><Button variant='secondary' onClick={() => void controller.refresh()}>{labels.access.retry}</Button>

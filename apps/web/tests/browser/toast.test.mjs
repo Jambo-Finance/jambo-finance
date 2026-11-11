@@ -44,18 +44,20 @@ test('queue pressure preserves the notice containing keyboard focus', () => {
 test('durations are finite and readable, empty notices are ignored and input state is not mutated', () => {
   const previous = Object.freeze([]);
   assert.equal(state.enqueueToast(previous, { title: '  ' }, 'empty'), previous);
-  for (const duration of [undefined, NaN, Infinity, -1, 0, 1, 8_000, 99_000]) {
+  for (const [duration, expected] of [
+    [undefined, 6_000], [NaN, 6_000], [Infinity, 6_000], [-1, 6_000], [0, 6_000], [1, 6_000], [8_000, 8_000], [99_000, 30_000],
+  ]) {
     const input = Object.freeze({ title: 'Safe notice', duration });
     const queue = state.enqueueToast(previous, input, 'notice');
-    assert(Number.isFinite(queue[0].duration) && queue[0].duration >= 6_000 && queue[0].duration <= 30_000);
+    assert.equal(queue[0].duration, expected);
     assert.equal(previous.length, 0); assert.equal(input.duration, duration);
   }
   assert.equal(state.removeToast(previous, 'absent'), previous);
 });
 
 // Browser-facing component contract without a browser/server: a tiny hook host
-// supplies only React's local state boundaries. Radix itself owns actual DOM,
-// announcements, pause timers and gestures, checked later in a real browser.
+// supplies only React's local state boundaries. The real browser fixture checks
+// the lifetime, actual DOM, keyboard behavior and gestures.
 function componentFixture() {
   let cursor = 0, focused = 0;
   const slots = [];
@@ -66,7 +68,7 @@ function componentFixture() {
     useContext: context => context.current,
     useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = initial; return [slots[index], update => { slots[index] = typeof update === 'function' ? update(slots[index]) : update; }]; },
     useRef(initial) { const index = cursor++; if (!(index in slots)) slots[index] = { current: initial }; return slots[index]; },
-    useId: () => ':toast-fixture:', useCallback: value => value, useMemo: fn => fn(),
+    useId: () => ':toast-fixture:', useCallback: value => value, useMemo: fn => fn(), useEffect() {},
   };
   const primitive = name => Object.assign(function Primitive() {}, { displayName: name });
   const RadixToast = Object.fromEntries(['Provider', 'Root', 'Title', 'Description', 'Action', 'Close', 'Viewport'].map(name => [name, primitive(name)]));
@@ -90,7 +92,8 @@ test('provider is isolated, retains messages across route children and exposes v
   rendered = f.render('Sign-in page');
   assert.equal(rendered.page, 'Sign-in page'); assert.equal(rendered.entries.length, 1);
   const notice = rendered.entries[0];
-  assert.equal(notice.props.type, 'background'); assert.equal(notice.props.duration, 8_000);
+  assert.equal(notice.props.type, 'background');
+  assert.equal(notice.props.duration, Infinity, 'Only the provider owns the auto-dismiss timer');
   const close = notice.props.children[1].props.children[2].props.children[1];
   assert.equal(close.props.children.props.children, 'Dismiss notice');
   assert.equal(rendered.viewport.props.label, 'Notifications (F8)');

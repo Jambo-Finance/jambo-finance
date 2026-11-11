@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 340" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="arrival-sky" x1="0" x2="0" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#bba6dd"/>
+      <stop offset="1" stop-color="#fff0ce"/>
+    </linearGradient>
+    <radialGradient id="arrival-halo">
+      <stop stop-color="#bba6dd" stop-opacity=".38"/>
+      <stop offset=".65" stop-color="#bba6dd" stop-opacity=".18"/>
+      <stop offset="1" stop-color="#bba6dd" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="arrival-shadow">
+      <stop stop-color="#4c3154" stop-opacity=".31"/>
+      <stop offset="1" stop-color="#4c3154" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="arrival-stone" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#fff0d5"/>
+      <stop offset=".55" stop-color="#edd0b4"/>
+      <stop offset="1" stop-color="#c69994"/>
+    </linearGradient>
+    <linearGradient id="arrival-door" x1="0" x2="1" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#8d718a"/>
+      <stop offset="1" stop-color="#60445e"/>
+    </linearGradient>
+    <linearGradient id="arrival-ray" x1="0" x2="0" y1="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#fff0ce" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#fff0ce" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="arrival-arch">
+      <path d="M150 255V149a85 85 0 0 1 170 0v106Z"/>
+    </clipPath>
+    <clipPath id="arrival-mat">
+      <path d="m183 279 104 1 28 22c4 4 0 6-7 6H159c-8 0-12-3-7-7Z"/>
+    </clipPath>
+  </defs>
+
+  <ellipse cx="244" cy="150" rx="194" ry="119" fill="url(#arrival-halo)"/>
+  <ellipse cx="245" cy="280" rx="181" ry="33" fill="url(#arrival-shadow)"/>
+  <path d="M160 249h161l101 59H59Z" fill="url(#arrival-ray)"/>
+
+  <!-- Garden, visible inside the arch. -->
+  <g clip-path="url(#arrival-arch)">
+    <path fill="url(#arrival-sky)" d="M149 63h172v194H149z"/>
+    <circle cx="267" cy="125" r="24" fill="#f9e1a2"/>
+    <circle cx="267" cy="125" r="30" fill="none" stroke="#fff0ce" stroke-width="1" opacity=".64"/>
+    <path d="M146 154c22 4 37-14 61-10 23 4 40 14 65 11 17-2 33-7 51-5v40H146Z" fill="#bb9194"/>
+    <path d="M146 169c29-10 45-9 73-2 40 11 71-15 106 1v45H146Z" fill="#b7a686"/>
+    <path d="M145 190c31-15 63-12 94-6 35 7 56-8 84-3v79H145Z" fill="#b5ad81"/>
+    <path d="M148 214c28-14 59-15 78-11 41 7 64-5 99-16v72H145Z" fill="#909465"/>
+    <path d="M242 192c12 12-18 15-14 28 4 10 28 17 41 37h-74c13-16 4-25 5-33 1-13 33-19 36-29Z" fill="#dfc49b"/>
+    <path d="M241 197c0 13-31 17-27 27 3 8 18 17 21 28" fill="none" stroke="#f0d6af" stroke-width="2" stroke-linecap="round"/>
+    <g fill="#687453" stroke="#687453" stroke-linecap="round">
+      <path d="M190 185c0-9-1-20-4-32m4 20c4-6 8-9 15-12m-17 6c-5-7-9-9-15-10" fill="none" stroke-width="2.5"/>
+      <path d="M159 160c-4-3 5-8 14-8 0-5 6-7 11-6 5-4 12-3 16 0 9-1 17 2 18 7 8 1 10 4 6 6-5 3-13 2-20 2-9 2-15-3-21-1-8 3-16 4-24 0Z" stroke-width=".5"/>
+    </g>
+    <g fill="#6f774f">
+      <path d="M267 216q-2-10-10-14 6 2 10 6 2-7 6-9-1 6-3 17Zm18-10q-3-10-8-12 5 0 9 6 1-5 6-8-3 7-4 14Z"/>
+      <path d="M169 239q-3-15-10-19 8 1 11 11 1-9 8-14-5 12-5 22Zm16-5q-1-10-7-13 5 1 8 6 3-7 7-8-4 6-5 15Z"/>
+    </g>
+    <g fill="#eee2bc" opacity=".67">
+      <circle cx="181" cy="210" r="1"/><circle cx="185" cy="206" r=".9"/><circle cx="192" cy="212" r="1.3"/><circle cx="278" cy="232" r="1"/><circle cx="282" cy="224" r="1.4"/><circle cx="295" cy="224" r="1"/><circle cx="177" cy="246" r="1.2"/>
+    </g>
+  </g>
+
+  <!-- Plaster surround, lit on the left and in shade inside the opening. -->
+  <path d="M123 260V149c0-63 49-112 112-112s112 49 112 112v111h-27V149c0-47-38-85-85-85s-85 38-85 85v111Z" fill="url(#arrival-stone)" stroke="#624b61" stroke-width="1.4"/>
+  <path d="M130 251V149c0-58 47-105 105-105s105 47 105 105v103" fill="none" stroke="#fff1d4" stroke-width="2.4" stroke-linecap="round" opacity=".79"/>
+  <path d="M140 255V149a95 95 0 0 1 190 0v108h-10V149a85 85 0 0 0-170 0v108Z" fill="#a57683" opacity=".78"/>
+  <path d="M150 255V149a85 85 0 0 1 170 0v106" fill="none" stroke="#624b61" stroke-width="1.3"/>
+  <g fill="#b88683" opacity=".53">
+    <path d="m134 157 3-2 1 4-3 1Zm-5 26 3-1v3l-2 1Zm3 35 4-2-1 4h-3Zm16-122 3-3 2 1-2 4Zm23-24 4-2 1 3-5 1Zm25-15 3-3 3 2-4 2Zm30-8 2-2 2 1-1 3Zm48 7 5 2-1 2-5-2Zm31 18 3 2-1 2-3-1Zm24 30 2 2-1 3-2-3Z"/>
+  </g>
+
+  <!-- The open shutter casts a shaded frame beside the lit garden. -->
+  <path d="M313 106c26 2 43 13 54 30 7 11 11 23 12 36v78l-61 12V148c0-14-2-29-5-42Z" fill="url(#arrival-door)" stroke="#533b59" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M323 118c20 4 32 13 40 27 5 10 7 20 7 30v64l-43 9v-98c0-12-1-22-4-32Z" fill="#9b7b97" fill-opacity=".47" stroke="#bea4b6" stroke-width="1.1"/>
+  <path d="M327 184c15 0 30-2 43-5m-32-55c4 12 7 23 7 34v87m12-108c3 10 4 19 4 31v73" fill="none" stroke="#5c435e" stroke-opacity=".67"/>
+  <path d="m353 199 11-2" stroke="#dbad7a" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="353" cy="199" r="2.9" fill="#eac995" stroke="#705164" stroke-width=".8"/>
+
+  <!-- Threshold and a small woven striped mat. -->
+  <path d="M128 255h192l28 13H107Z" fill="#e9ccaa" stroke="#755666" stroke-width="1.2" stroke-linejoin="round"/>
+  <path d="M107 268h241v9H107Z" fill="#b68f8c" stroke="#755666" stroke-width="1.2" stroke-linejoin="round"/>
+  <path d="M121 271h212" stroke="#f0d2b6" stroke-width="1" opacity=".69"/>
+  <path d="m183 279 104 1 28 22c4 4 0 6-7 6H159c-8 0-12-3-7-7Z" fill="#d0a887" stroke="#664759" stroke-width="1.5"/>
+  <g clip-path="url(#arrival-mat)" fill="none">
+    <path d="M161 283h150m-153 4h157m-163 5h168m-170 5h174m-180 6h182" stroke="#80545e" stroke-width="2.4"/>
+    <path d="M168 282h136m-142 8h148m-155 10h163" stroke="#f5dfbb" stroke-width="1.2"/>
+    <path d="m171 281-27 23m49-24-16 30m39-30-6 30m25-30v30m22-31 9 30m14-30 19 30m2-29 31 28" stroke="#f6e6c3" stroke-opacity=".28" stroke-width="1"/>
+  </g>
+  <path d="m162 308-2 3m12-3-2 3m12-3-1 3m11-3-1 3m11-3-1 3m11-3v3m10-3v3m10-3v3m10-3 1 3m9-3 1 3m9-3 1 3m9-3 1 3m9-3 2 3m8-3 2 3m8-3 2 3" fill="none" stroke="#9a6d6b" stroke-width="1.15" stroke-linecap="round"/>
+
+  <!-- Two different garden plants keep the frame asymmetrical. -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <path d="M106 253c0-20-7-40-19-53m20 49c3-18 11-34 18-43m-18 41c-7-13-16-20-27-21" fill="none" stroke="#566747" stroke-width="2"/>
+    <path d="M91 209c-18-4-23-14-27-28 15 4 26 12 27 28Z" fill="#849063" stroke="#566747" stroke-width="1"/>
+    <path d="M103 230c-17-6-25-13-27-27 14 5 23 14 27 27Z" fill="#a1a177" stroke="#566747" stroke-width="1"/>
+    <path d="M115 226c-2-16 6-28 18-35 0 15-5 27-18 35Z" fill="#879267" stroke="#566747" stroke-width="1"/>
+    <path d="M93 235c-15 3-26-1-34-13 15-2 27 2 34 13Z" fill="#a4a477" stroke="#566747" stroke-width="1"/>
+    <path d="M89 246h35l-4 22c-1 4-5 6-13 6s-12-2-13-6Z" fill="#b88676" stroke="#644659" stroke-width="1.2"/>
+    <ellipse cx="106.5" cy="246" rx="18.5" ry="3.5" fill="#846357" stroke="#644659" stroke-width="1.2"/>
+    <path d="M101 250c-1 6 1 14 4 18m8-18c0 6-1 12-3 18" fill="none" stroke="#e6ba9b" stroke-width="1" opacity=".84"/>
+
+    <path d="M394 273c-3-17-2-32 5-49m-4 47c1-11 7-22 13-28m-13 28c-4-11-12-19-18-22" fill="none" stroke="#697453" stroke-width="1.9"/>
+    <path d="M397 239c-3-10 1-17 8-22 1 9-1 16-8 22Zm3 16c6-12 14-12 19-12-3 8-8 12-19 12Zm-8 9c-8-2-14-7-16-15 9 1 14 7 16 15Z" fill="#9da075" stroke="#697453" stroke-width=".9"/>
+    <path d="M382 269h24l-3 14c-.6 3-4 4-9 4s-8-1-9-4Z" fill="#bc9aad" stroke="#694e6b" stroke-width="1.1"/>
+    <ellipse cx="394" cy="269" rx="12.5" ry="2.4" fill="#77596e" stroke="#694e6b" stroke-width="1.1"/>
+  </g>
+</svg>

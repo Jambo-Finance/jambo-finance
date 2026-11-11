@@ -17,15 +17,18 @@ export type IntakeDraftSummary = {
   revision: number;
   /** ISO timestamp; revision zero uses the existing case's updatedAt. */
   updatedAt: string;
+  /** Only returned by the Dashboard list projection. Zero is a valid count. */
+  answeredCount?: number;
 };
 
-export type IntakeRecord = IntakeDraftSummary & { answers: IntakeAnswers };
+export type IntakeRecord = Omit<IntakeDraftSummary, 'answeredCount'> & { answers: IntakeAnswers };
+export type IntakeListInput = Record<string, never> | { includeProgress: true };
 export type IntakeListResult = { viewerUserId: string; drafts: IntakeDraftSummary[] };
 export type IntakeResult = { viewerUserId: string; intake: IntakeRecord };
 
 /** Types describe input only. Native identity and authority are always server-derived. */
 export type IntakeRequest =
-  | { operation: 'list'; input: Record<string, never> }
+  | { operation: 'list'; input: IntakeListInput }
   | { operation: 'read'; input: { taxFilingCaseId: string } }
   | { operation: 'create-or-resume'; input: { taxYear: 2026; requestId: string } }
   | { operation: 'save'; input: {

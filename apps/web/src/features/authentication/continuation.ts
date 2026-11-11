@@ -1,5 +1,6 @@
+export const defaultAuthenticationContinuation = '/dashboard';
 const authenticationDestinations = [
-  '/account', '/account/intake', '/account/support', '/staff', '/staff/account',
+  defaultAuthenticationContinuation, '/account', '/account/intake', '/account/support', '/staff', '/staff/account',
   '/staff/administration/members', '/staff/administration/invitations',
   '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
 ] as const;

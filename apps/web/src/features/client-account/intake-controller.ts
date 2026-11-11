@@ -3,7 +3,7 @@ import { IntakeRequestError, type IntakeClient } from './intake-client';
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'unconfirmed' | 'conflict' | 'error';
 export type IntakeSnapshot = Readonly<{
-  phase: 'checking' | 'selecting' | 'editing' | 'unavailable' | 'concealed';
+  phase: 'checking' | 'summary' | 'selecting' | 'editing' | 'unavailable' | 'concealed';
   viewerUserId: string | null;
   drafts: readonly IntakeDraftSummary[];
   intake: IntakeRecord | null;
@@ -26,6 +26,7 @@ const same = (first: IntakeAnswers, second: IntakeAnswers) => first.filingStatus
 type SaveIntent = Readonly<{ viewerUserId: string; taxFilingCaseId: string; expectedRevision: number;
   requestId: string; answers: Readonly<IntakeAnswers> }>;
 type RetainedDraft = { viewerUserId: string; taxFilingCaseId: string; revision: number; answers: IntakeAnswers; dirty: boolean };
+type IntakeView = 'dashboard' | 'intake';
 
 /** Memory-only presentation state. Every operation still authorizes native identity on the server. */
 export function createIntakeController(client: IntakeClient, options: {
@@ -38,6 +39,7 @@ export function createIntakeController(client: IntakeClient, options: {
   let retained: RetainedDraft | null = null;
   let saveIntent: SaveIntent | null = null;
   let createIntent: { viewerUserId: string; requestId: string } | null = null;
+  let preparedIntake: IntakeResult | null = null;
   const listeners = new Set<() => void>();
   const newRequestId = options.newRequestId ?? (() => crypto.randomUUID());
   function update(patch: Partial<IntakeSnapshot>) {
@@ -50,7 +52,7 @@ export function createIntakeController(client: IntakeClient, options: {
     state = Object.freeze({ ...next, hasUnsavedWork: Boolean(next.dirty || retainedDirty || saveIntent || createIntent) });
     for (const listener of listeners) listener();
   }
-  function stop() { generation++; pending?.abort(); pending = undefined; }
+  function stop() { generation++; pending?.abort(); pending = undefined; preparedIntake = null; }
   function current(epoch: number, actor: string) { return !disposed && epoch === generation && actor === viewer; }
   function remember() {
     if (viewer && state.intake && state.answers) retained = { viewerUserId: viewer,
@@ -78,10 +80,10 @@ export function createIntakeController(client: IntakeClient, options: {
     if (value.viewerUserId !== actor) { changedViewer(); return false; }
     return true;
   }
-  function begin(actor: string, phase: IntakeSnapshot['phase']) {
+  function begin(actor: string, phase: IntakeSnapshot['phase'], drafts: IntakeSnapshot['drafts'] = []) {
     stop(); const epoch = generation;
     pending = new AbortController(); const signal = pending.signal;
-    update({ phase, viewerUserId: actor, drafts: [], intake: null, answers: null, dirty: false,
+    update({ phase, viewerUserId: actor, drafts, intake: null, answers: null, dirty: false,
       busy: true, error: null, saveState: saveIntent || createIntent ? 'unconfirmed' : 'idle',
       pendingOperation: saveIntent ? 'save' : createIntent ? 'create' : null });
     return { epoch, signal };
@@ -92,9 +94,12 @@ export function createIntakeController(client: IntakeClient, options: {
   function denied(error: unknown) {
     return error instanceof IntakeRequestError && [401, 403].includes(error.statusCode);
   }
-  function failRead(error: unknown) {
-    if (denied(error)) { retained = null; saveIntent = null; createIntent = null; }
-    update({ phase: 'unavailable', intake: null, answers: null, drafts: [], dirty: false,
+  function failRead(error: unknown, dashboardDrafts?: IntakeSnapshot['drafts']) {
+    const accessDenied = denied(error);
+    if (accessDenied) { retained = null; saveIntent = null; createIntent = null; }
+    const visibleDrafts = accessDenied ? undefined : dashboardDrafts;
+    update({ phase: visibleDrafts ? 'summary' : 'unavailable',
+      intake: null, answers: null, drafts: visibleDrafts ?? [], dirty: false,
       busy: false, error: safeError(error), saveState: saveIntent || createIntent ? 'unconfirmed' : 'idle',
       pendingOperation: saveIntent ? 'save' : createIntent ? 'create' : null });
   }
@@ -117,13 +122,32 @@ export function createIntakeController(client: IntakeClient, options: {
     retained = { viewerUserId: actor, taxFilingCaseId: value.intake.taxFilingCaseId,
       revision: previous?.dirty ? previous.revision : value.intake.revision, answers: draft, dirty: state.dirty };
   }
-  async function read(taxFilingCaseId: string, actor: string) {
-    const { epoch, signal } = begin(actor, 'checking');
-    if (!current(epoch, actor)) return;
-    try { accept(await client.read({ taxFilingCaseId }, signal), actor, epoch, taxFilingCaseId); }
-    catch (error) { if (current(epoch, actor)) failRead(error); }
+  /** Hold the authorized result until the shared layout enters the questions.
+   * The Dashboard snapshot continues to expose only the list projection. */
+  function prepareDashboardIntake(value: IntakeResult, actor: string, epoch: number, expectedCase?: string): boolean {
+    if (!resultViewer(value, epoch, actor)) return false;
+    if (value.intake.taxYear !== 2026 || expectedCase && value.intake.taxFilingCaseId !== expectedCase) {
+      failRead(new IntakeRequestError('INTAKE_UNAVAILABLE', 502), state.drafts);
+      return false;
+    }
+    createIntent = null;
+    preparedIntake = value;
+    update({ busy: false, error: null, saveState: saveIntent ? 'unconfirmed' : 'idle',
+      pendingOperation: saveIntent ? 'save' : null });
+    return current(epoch, actor) && preparedIntake === value;
   }
-  async function open(expectedViewerUserId: string) {
+  async function read(taxFilingCaseId: string, actor: string, dashboard = false) {
+    const drafts = dashboard ? state.drafts : undefined;
+    const { epoch, signal } = begin(actor, dashboard ? 'summary' : 'checking', drafts);
+    if (!current(epoch, actor)) return false;
+    try {
+      const value = await client.read({ taxFilingCaseId }, signal);
+      if (dashboard) return prepareDashboardIntake(value, actor, epoch, taxFilingCaseId);
+      accept(value, actor, epoch, taxFilingCaseId);
+    } catch (error) { if (current(epoch, actor)) failRead(error, drafts); }
+    return false;
+  }
+  async function loadDrafts(expectedViewerUserId: string, view: IntakeView) {
     if (disposed) return;
     if (!expectedViewerUserId.trim()) { invalidate(); return; }
     remember();
@@ -132,8 +156,12 @@ export function createIntakeController(client: IntakeClient, options: {
     const actor = viewer, { epoch, signal } = begin(actor, 'checking');
     if (!current(epoch, actor)) return;
     try {
-      const result = await client.list({}, signal);
+      const result = await client.list(view === 'dashboard' ? { includeProgress: true } : {}, signal);
       if (!resultViewer(result, epoch, actor)) return;
+      if (view === 'dashboard') {
+        update({ phase: 'summary', drafts: result.drafts, busy: false });
+        return;
+      }
       const selected = retained?.viewerUserId === actor
         ? result.drafts.find(draft => draft.taxFilingCaseId === retained?.taxFilingCaseId) : undefined;
       // A list may change after an uncertain write. The exact resource read
@@ -145,40 +173,74 @@ export function createIntakeController(client: IntakeClient, options: {
       if (resumeCase) await read(resumeCase, actor);
     } catch (error) { if (current(epoch, actor)) failRead(error); }
   }
+  function open(expectedViewerUserId: string) { return loadDrafts(expectedViewerUserId, 'intake'); }
   async function select(taxFilingCaseId: string) {
-    if (disposed || !viewer || state.busy || saveIntent || createIntent
+    if (disposed || !viewer || state.phase !== 'selecting' || state.busy || saveIntent || createIntent
       || !state.drafts.some(draft => draft.taxFilingCaseId === taxFilingCaseId)) return;
     retained = null;
     await read(taxFilingCaseId, viewer);
   }
-  async function createOrResume() {
-    if (disposed || !viewer || state.busy || saveIntent
-      || state.phase !== 'selecting' && !(state.phase === 'editing' && createIntent)) return;
+  async function requestCreateOrResume(dashboard: boolean) {
+    const phase = state.phase;
+    const canCreate = dashboard ? phase === 'summary' : phase === 'selecting' || phase === 'editing' && createIntent;
+    if (disposed || !viewer || state.busy || saveIntent || !canCreate) return false;
     const actor = viewer;
     if (!createIntent) {
       const requestId = newRequestId();
-      if (!uuid.test(requestId)) { update({ error: 'INVALID_REQUEST' }); return; }
+      if (!uuid.test(requestId)) { update({ error: 'INVALID_REQUEST' }); return false; }
       createIntent = Object.freeze({ viewerUserId: actor, requestId });
     }
     const intent = createIntent;
-    if (intent.viewerUserId !== actor) { invalidate(); return; }
-    const { epoch, signal } = begin(actor, 'checking');
-    if (!current(epoch, actor)) return;
+    if (intent.viewerUserId !== actor) { invalidate(); return false; }
+    const drafts = dashboard ? state.drafts : undefined;
+    const { epoch, signal } = begin(actor, dashboard ? 'summary' : 'checking', drafts);
+    if (!current(epoch, actor)) return false;
     try {
       const value = await client.createOrResume({ taxYear: 2026, requestId: intent.requestId }, signal);
-      if (!resultViewer(value, epoch, actor)) return;
+      if (dashboard) return prepareDashboardIntake(value, actor, epoch);
+      if (!resultViewer(value, epoch, actor)) return false;
       createIntent = null; retained = null; accept(value, actor, epoch);
     } catch (error) {
-      if (!current(epoch, actor)) return;
+      if (!current(epoch, actor)) return false;
       if (error instanceof IntakeRequestError && error.code === 'INTAKE_SELECTION_REQUIRED') {
-        createIntent = null; await open(actor); return;
+        createIntent = null;
+        await loadDrafts(actor, dashboard ? 'dashboard' : 'intake');
+        return false;
       }
-      if (denied(error)) { createIntent = null; failRead(error); return; }
+      if (denied(error)) { createIntent = null; failRead(error); return false; }
       const uncertain = !(error instanceof IntakeRequestError) || error.statusCode >= 500;
       if (!uncertain) createIntent = null;
-      update({ phase: 'selecting', busy: false, error: safeError(error), saveState: uncertain ? 'unconfirmed' : 'error',
+      update({ phase: dashboard ? 'summary' : 'selecting', busy: false, error: safeError(error),
+        saveState: uncertain ? 'unconfirmed' : 'error',
         pendingOperation: uncertain ? 'create' : null });
     }
+    return false;
+  }
+  async function createOrResume() { await requestCreateOrResume(false); }
+  async function openDashboard(expectedViewerUserId: string, taxFilingCaseId?: string): Promise<boolean> {
+    if (disposed || !viewer || viewer !== expectedViewerUserId || state.phase !== 'summary'
+      || state.busy || preparedIntake) return false;
+    if (taxFilingCaseId === undefined) {
+      if (state.drafts.length && !createIntent) return false;
+      return requestCreateOrResume(true);
+    }
+    if (createIntent || saveIntent && saveIntent.taxFilingCaseId !== taxFilingCaseId
+      || !state.drafts.some(draft => draft.taxFilingCaseId === taxFilingCaseId)) return false;
+    return read(taxFilingCaseId, viewer, true);
+  }
+  function usePreparedDashboardIntake(expectedViewerUserId: string): boolean {
+    const value = preparedIntake;
+    if (disposed || !viewer || viewer !== expectedViewerUserId || !value || state.phase !== 'summary') return false;
+    preparedIntake = null;
+    accept(value, viewer, generation);
+    return state.intake?.taxFilingCaseId === value.intake.taxFilingCaseId;
+  }
+  function dashboardPendingSaveCaseId(expectedViewerUserId: string): string | null {
+    const intent = saveIntent;
+    if (viewer !== expectedViewerUserId || intent?.viewerUserId !== expectedViewerUserId
+      || state.phase !== 'summary') return null;
+    return state.drafts.some(draft => draft.taxFilingCaseId === intent.taxFilingCaseId)
+      ? intent.taxFilingCaseId : null;
   }
   function edit(patch: Partial<IntakeAnswers>) {
     if (disposed || state.phase !== 'editing' || state.busy || saveIntent || createIntent || !state.answers || !state.intake) return;
@@ -188,6 +250,14 @@ export function createIntakeController(client: IntakeClient, options: {
     }
     update({ answers: Object.freeze(next), dirty: !same(next, state.intake.answers),
       saveState: state.saveState === 'conflict' ? 'conflict' : 'idle', error: state.saveState === 'conflict' ? state.error : null });
+    remember();
+  }
+  function discardUnsavedAnswers() {
+    if (disposed || state.phase !== 'editing' || !state.intake || !state.dirty
+      || state.busy || saveIntent || createIntent) return;
+    const answers = Object.freeze(copy(state.intake.answers));
+    retained = null;
+    update({ answers, dirty: false, saveState: 'idle', error: null });
     remember();
   }
   async function sendSave(intent: SaveIntent) {
@@ -234,10 +304,9 @@ export function createIntakeController(client: IntakeClient, options: {
   }
   /** Explicitly replace a conflicted local draft. Uncertain writes must first be retried/reconciled. */
   async function reload() {
-    if (disposed || !viewer || state.busy || saveIntent || createIntent) return;
-    const caseId = state.intake?.taxFilingCaseId ?? retained?.taxFilingCaseId;
+    if (disposed || !viewer || state.phase !== 'editing' || !state.intake || state.busy || saveIntent || createIntent) return;
     retained = null;
-    if (caseId) await read(caseId, viewer); else await open(viewer);
+    await read(state.intake.taxFilingCaseId, viewer);
   }
   function dispose() {
     if (disposed) return;
@@ -245,6 +314,8 @@ export function createIntakeController(client: IntakeClient, options: {
   }
   return { getSnapshot: () => state, getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    open, select, createOrResume, edit, save, retrySave, reload, conceal, invalidate, dispose };
+    loadDashboard: (expectedViewerUserId: string) => loadDrafts(expectedViewerUserId, 'dashboard'),
+    openDashboard, usePreparedDashboardIntake, dashboardPendingSaveCaseId,
+    open, select, createOrResume, edit, discardUnsavedAnswers, save, retrySave, reload, conceal, invalidate, dispose };
 }
 export type IntakeController = ReturnType<typeof createIntakeController>;

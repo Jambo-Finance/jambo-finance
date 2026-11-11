@@ -3,6 +3,7 @@
 import { useEffect, useRef, useSyncExternalStore, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
 import { Link } from '@/localization/navigation';
+import { dashboardLabels } from '../client-dashboard/labels';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
@@ -17,13 +18,13 @@ export function ClientIntakePage() {
   const firstAnswer = useRef<HTMLSelectElement>(null);
   const focusRequested = useRef(false);
   useEffect(() => {
-    if (state.phase === 'editing' && focusRequested.current) {
+    if (state.phase === 'editing' && (controller.takeDashboardIntakeEntry() || focusRequested.current)) {
       focusRequested.current = false;
       firstAnswer.current?.focus();
     } else if (!state.busy && (state.phase === 'selecting' || state.phase === 'unavailable')) {
       focusRequested.current = false;
     }
-  }, [state.phase, state.busy]);
+  }, [controller, state.phase, state.busy]);
   if (account.phase !== 'active' || !account.profile) return null;
   const uncertain = state.saveState === 'unconfirmed';
   const saving = state.saveState === 'saving';
@@ -45,7 +46,12 @@ export function ClientIntakePage() {
         : state.dirty ? labels.unsaved : '';
 
   return <>
-    <Link href='/account' className='account-back-link'>{labels.backToAccount}</Link>
+    <Link href='/dashboard' className='account-back-link' onNavigate={event => {
+      if (state.pendingOperation) {
+        if (!window.confirm(labels.saveUnconfirmed)) event.preventDefault();
+      } else if (state.hasUnsavedWork && !window.confirm(labels.leaveWarning)) event.preventDefault();
+      else current.discardUnsavedAnswers();
+    }}>{dashboardLabels[locale].navigation.backToDashboard}</Link>
     <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
     <section className='account-sheet' aria-busy={state.busy}>
       {state.phase === 'checking' && <p className='account-status account-settings-section' role='status'>{labels.loading}</p>}

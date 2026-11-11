@@ -1,6 +1,6 @@
 import { hasLocale } from 'next-intl';
 import { notFound, redirect } from 'next/navigation';
-import { readAuthenticationContinuation } from '@/features/authentication/continuation';
+import { defaultAuthenticationContinuation, readAuthenticationContinuation } from '@/features/authentication/continuation';
 import { routing } from '@/localization/routing';
 
 type PageProps = {
@@ -17,5 +17,5 @@ export default async function SetupCompletePage({ params, searchParams }: PagePr
     const value = values[key];
     return typeof value === 'string' ? [value] : value ?? [];
   } });
-  redirect(`/${locale}${continuation ?? '/account'}`);
+  redirect(`/${locale}${continuation ?? defaultAuthenticationContinuation}`);
 }

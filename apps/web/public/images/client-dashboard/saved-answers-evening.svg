@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 340" aria-hidden="true" focusable="false">
+  <defs>
+    <radialGradient id="resume-ambient">
+      <stop stop-color="#80679d" stop-opacity=".68"/>
+      <stop offset=".58" stop-color="#80679d" stop-opacity=".29"/>
+      <stop offset="1" stop-color="#80679d" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="resume-shadow">
+      <stop stop-color="#4d345c" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#4d345c" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="resume-print" width="6" height="6" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="2" r=".48" fill="#694c79" opacity=".15"/>
+      <circle cx="4" cy="5" r=".4" fill="#694c79" opacity=".11"/>
+    </pattern>
+    <rect id="resume-key" width="13" height="7" rx="1.2" fill="#796287" stroke="#463250" stroke-width=".65"/>
+    <rect id="resume-key-wide" width="19" height="7" rx="1.2" fill="#796287" stroke="#463250" stroke-width=".65"/>
+  </defs>
+
+  <ellipse cx="242" cy="180" rx="198" ry="145" fill="url(#resume-ambient)"/>
+  <ellipse cx="225" cy="253" rx="163" ry="53" fill="url(#resume-shadow)"/>
+  <ellipse cx="356" cy="279" rx="77" ry="24" fill="url(#resume-shadow)"/>
+
+  <!-- A tabbed sage file and two ivory sheets, slightly offset. -->
+  <g transform="rotate(11 352 212)" stroke-linejoin="round">
+    <path d="M299 157h35l10 10h53a5 5 0 0 1 5 5v105a5 5 0 0 1-5 5h-98a6 6 0 0 1-6-6V163a6 6 0 0 1 6-6Z" fill="#879777" stroke="#465740" stroke-width="1.6"/>
+    <path d="M298 173h103v101a5 5 0 0 1-5 5H299a4 4 0 0 1-4-4V176a3 3 0 0 1 3-3Z" fill="#a6af91"/>
+    <path d="M305 175h88v92h-88z" fill="#c7b79c" stroke="#77627d" stroke-width="1"/>
+    <path d="M310 165h76l10 10v86h-86z" fill="#e4d6bf" stroke="#77627d" stroke-width="1"/>
+    <path d="M311 156h67l14 13v86h-81z" fill="#fbedd5" stroke="#6c556c" stroke-width="1.2"/>
+    <path d="M378 156v13h14" fill="#e4cdb8" stroke="#6c556c" stroke-width="1.2"/>
+    <path d="M320 180h29m-29 11h51m-51 9h55m-55 9h44m-44 17h51m-51 9h27" fill="none" stroke="#a68c99" stroke-width="1.3" stroke-linecap="round"/>
+    <path d="M372 241c3-5 8-5 11-2m-14 6c4 1 9 1 13 0" fill="none" stroke="#8d9976" stroke-width="1.2" stroke-linecap="round"/>
+    <path d="M311 156h67l14 13v86h-81z" fill="url(#resume-print)" opacity=".55"/>
+  </g>
+
+  <!-- Open laptop, shown directly above the desk. -->
+  <g transform="rotate(-8 200 180)" stroke-linejoin="round">
+    <path d="M75 69c0-6 5-11 11-11h222c6 0 11 5 11 11v99H75Z" fill="#392742" stroke="#35243f" stroke-width="2"/>
+    <path d="M79 69c0-4 3-7 7-7h222c4 0 7 3 7 7v95H79Z" fill="#654b74" stroke="#9e85ae" stroke-width="1"/>
+    <path d="M87 72h220v88H87Z" fill="#e4d5ed" stroke="#332142" stroke-width="1.5"/>
+    <path d="M87 72h220v88H87Z" fill="url(#resume-print)"/>
+    <path d="m88 73 88 0-67 86H88Zm99 0h18l-66 86h-18Z" fill="#f8ecf8" opacity=".55"/>
+    <path d="M175 93h44a5 5 0 0 1 5 5v37a5 5 0 0 1-5 5h-44a5 5 0 0 1-5-5V98a5 5 0 0 1 5-5Z" fill="#f6edf8" stroke="#8f759d" stroke-width="1.05"/>
+    <circle cx="197" cy="114" r="13" fill="#b4c0a1" stroke="#748464" stroke-width="1.1"/>
+    <path d="m192 114 3.5 3.5 7-7" fill="none" stroke="#405939" stroke-width="2" stroke-linecap="round"/>
+    <path d="M187 132h20" stroke="#a98fb3" stroke-width="1.2" stroke-linecap="round"/>
+    <circle cx="197" cy="66.5" r="1.5" fill="#c4abcd" stroke="#3f294d" stroke-width=".55"/>
+    <path d="M74 168h246l12 87c.7 6-4 11-10 11H72c-6 0-11-5-10-11Z" fill="#a88eb9" stroke="#46314f" stroke-width="1.8"/>
+    <path d="M74 168h246l1 6H73Z" fill="#634b70" stroke="#493354" stroke-width="1"/>
+    <path d="M79 177h237l8 76H70Z" fill="#baa4c7"/>
+    <path d="M79 177h237l8 76H70Z" fill="url(#resume-print)"/>
+    <path d="M92 180h210l4 43H88Z" fill="#947da4" stroke="#634b74" stroke-width="1.1"/>
+    <path d="M166 229h62l2 19h-66Z" fill="#cdb8d9" stroke="#80648e" stroke-width="1.1"/>
+    <path d="M70 255h254c0 3-2 5-5 5H75c-3 0-5-2-5-5Z" fill="#ddcae6"/>
+    <path d="M182 255h29l-3 3h-23Z" fill="#8a729a"/>
+
+    <g aria-hidden="true">
+      <use href="#resume-key" x="96" y="184"/><use href="#resume-key" x="113" y="184"/><use href="#resume-key" x="130" y="184"/><use href="#resume-key" x="147" y="184"/><use href="#resume-key" x="164" y="184"/><use href="#resume-key" x="181" y="184"/><use href="#resume-key" x="198" y="184"/><use href="#resume-key" x="215" y="184"/><use href="#resume-key" x="232" y="184"/><use href="#resume-key" x="249" y="184"/><use href="#resume-key" x="266" y="184"/><use href="#resume-key" x="283" y="184"/>
+      <use href="#resume-key-wide" x="95" y="194"/><use href="#resume-key" x="118" y="194"/><use href="#resume-key" x="135" y="194"/><use href="#resume-key" x="152" y="194"/><use href="#resume-key" x="169" y="194"/><use href="#resume-key" x="186" y="194"/><use href="#resume-key" x="203" y="194"/><use href="#resume-key" x="220" y="194"/><use href="#resume-key" x="237" y="194"/><use href="#resume-key" x="254" y="194"/><use href="#resume-key" x="271" y="194"/><use href="#resume-key" x="288" y="194"/>
+      <use href="#resume-key-wide" x="94" y="204"/><use href="#resume-key" x="117" y="204"/><use href="#resume-key" x="134" y="204"/><use href="#resume-key" x="151" y="204"/><use href="#resume-key" x="168" y="204"/><use href="#resume-key" x="185" y="204"/><use href="#resume-key" x="202" y="204"/><use href="#resume-key" x="219" y="204"/><use href="#resume-key" x="236" y="204"/><use href="#resume-key" x="253" y="204"/><use href="#resume-key" x="270" y="204"/><use href="#resume-key-wide" x="284" y="204"/>
+      <use href="#resume-key-wide" x="93" y="214"/><use href="#resume-key" x="116" y="214"/><use href="#resume-key" x="133" y="214"/><use href="#resume-key" x="150" y="214"/><rect x="167" y="214" width="61" height="7" rx="1.2" fill="#796287" stroke="#463250" stroke-width=".65"/><use href="#resume-key" x="232" y="214"/><use href="#resume-key" x="249" y="214"/><use href="#resume-key" x="266" y="214"/><use href="#resume-key-wide" x="284" y="214"/>
+    </g>
+  </g>
+
+  <!-- Pencil and a small loose paper clip set on the desk. -->
+  <g transform="rotate(15 407 232)" stroke-linejoin="round">
+    <path d="M403 199h7v65l-3.5 9-3.5-9Z" fill="#c2a375" stroke="#68516b" stroke-width="1.15"/>
+    <path d="M407 201v62" stroke="#f3ddad" stroke-width="1.2"/>
+    <path d="m403 264 3.5 9 3.5-9Z" fill="#ecd1ab" stroke="#68516b" stroke-width="1.05"/>
+    <path d="m405.25 269.5 1.25 3.5 1.25-3.5Z" fill="#59415b"/>
+    <path d="M403 197a3.5 3.5 0 0 1 7 0v8h-7Z" fill="#aa8398" stroke="#68516b" stroke-width="1.05"/>
+    <path d="M403 204h7v4h-7Z" fill="#dfc49a" stroke="#68516b" stroke-width=".8"/>
+  </g>
+  <path d="m342 128 13 3a4.5 4.5 0 0 0 2-9l-18-4a5.5 5.5 0 0 0-2 11l15 3" fill="none" stroke="#7d5a7f" stroke-width="1.65" stroke-linecap="round"/>
+</svg>

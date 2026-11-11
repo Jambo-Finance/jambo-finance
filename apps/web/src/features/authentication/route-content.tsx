@@ -11,10 +11,9 @@ import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { authenticationRoutes, authenticationScreenForPathname } from './routes';
 import { isPasswordResetPathname } from './password-reset-state';
-import { readAuthenticationContinuation, withAuthenticationContinuation } from './continuation';
+import { defaultAuthenticationContinuation, hasSessionEndNotice, readAuthenticationContinuation, withAuthenticationContinuation } from './continuation';
 import { notifySessionChange } from './session-change';
 import { useToast } from '@/components/feedback/toast';
-import { hasSessionEndNotice } from './continuation';
 import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';
 
 /** The route layout owns this provider so page transitions retain current codes. */
@@ -51,7 +50,7 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
     verificationReturnPath={withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation)}
     onComplete={() => {
       notifySessionChange();
-      router.push(continuation ?? '/account');
+      router.push(continuation ?? defaultAuthenticationContinuation);
     }}>
     {children}
   </AuthenticationFlowProvider>;

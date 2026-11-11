@@ -149,13 +149,13 @@ describe('Route provider', async () => {
     }
   });
 
-  test('routed Auth completion uses the locale-aware account landing by default', () => {
+  test('routed Auth completion uses the locale-aware Dashboard by default', () => {
     for (const locale of ['en', 'sw']) {
       const f = fixture({ locale });
       const provider = f.provider();
       assert.equal(provider.type, f.FlowProvider);
       provider.props.onComplete({ state: 'authenticated' });
-      assert.deepEqual(f.calls, [{ method: 'push', destination: '/account', locale }]);
+      assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard', locale }]);
     }
   });
 
@@ -184,7 +184,7 @@ describe('Route provider', async () => {
     for (const broadcast of ['missing', 'constructor-error', 'post-error', 'close-error']) {
       const f = fixture({ broadcast });
       f.provider().props.onComplete({ state: 'authenticated' });
-      assert.deepEqual(f.calls, [{ method: 'push', destination: '/account', locale: 'en' }], broadcast);
+      assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard', locale: 'en' }], broadcast);
       if (broadcast === 'post-error') assert.equal(f.channels[0].closed, true);
     }
   });
@@ -201,13 +201,13 @@ describe('Route provider', async () => {
     }
   });
 
-  test('invalid or duplicate continuation input falls back to account without copying other query values', () => {
+  test('invalid or duplicate continuation input falls back to Dashboard without copying other query values', () => {
     for (const search of ['next=https://foreign.invalid', 'next=/staff&next=/account',
       'next=%252Fstaff', 'next=/staff?role=admin', 'token=reset-private&invitation=invite-private']) {
       const f = fixture({ search });
       const provider = f.provider();
       provider.props.onComplete({ state: 'authenticated' });
-      assert.equal(f.calls[0].destination, '/account');
+      assert.equal(f.calls[0].destination, '/dashboard');
       assert.equal(provider.props.verificationReturnPath, '/en/verify-email?onboarding=sign-in');
     }
   });
@@ -252,7 +252,7 @@ describe('Route provider', async () => {
     assert.deepEqual(new URLSearchParams(f.state.search).getAll('next'), ['/staff', '/account']);
     const provider = f.provider();
     provider.props.onComplete({ state: 'authenticated' });
-    assert.deepEqual(f.calls.at(-1), { method: 'push', destination: '/account', locale: 'sw' });
+    assert.deepEqual(f.calls.at(-1), { method: 'push', destination: '/dashboard', locale: 'sw' });
     assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in');
   });
 

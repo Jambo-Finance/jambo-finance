@@ -1,0 +1,94 @@
+{
+  "Metadata": {
+    "title": "Muhtasari | Jambo Finance",
+    "description": "Anza kujibu maswali kuhusu kodi yako au endelea ulipoishia katika Jambo Finance."
+  },
+  "title": "Muhtasari",
+  "skipToContent": "Ruka hadi maudhui makuu",
+  "navigation": {
+    "dashboard": "Muhtasari",
+    "account": "Akaunti yangu",
+    "help": "Pata msaada",
+    "about": "Kuhusu sisi",
+    "blog": "Makala",
+    "staff": "Fungua sehemu ya kazi ya wafanyakazi",
+    "home": "Ukurasa wa mwanzo",
+    "backToDashboard": "Rudi kwenye muhtasari",
+    "label": "Urambazaji wa mteja"
+  },
+  "greetings": {
+    "welcome": "Karibu",
+    "morning": "Habari za asubuhi",
+    "afternoon": "Habari za mchana",
+    "evening": "Habari za jioni"
+  },
+  "filing": {
+    "title": "Uwasilishaji wa kodi yako",
+    "taxYear": "Mwaka wa kodi",
+    "start": "Anza kujibu maswali kuhusu kodi yako",
+    "finish": "Kamilisha kujibu maswali kuhusu kodi yako",
+    "firstBody": "Anza kwa kujibu maswali kuhusu kundi lako katika taarifa ya kodi, jimbo unaloishi na idadi ya wategemezi. Hifadhi rasimu ili uendelee baadaye.",
+    "resumeBody": "Fungua rasimu ili upitie majibu yako au uendelee kujibu.",
+    "resumeTitle": "Unaendelea kujibu maswali kuhusu kodi yako",
+    "reviewAnswers": "Pitia majibu yako kuhusu kodi",
+    "notStarted": "Bado hujaanza",
+    "inProgress": "Unaendelea",
+    "nextDependents": "Swali linalofuata linahusu wategemezi.",
+    "progress": {
+      "zero": "Bado hakuna jibu lililohifadhiwa",
+      "one": "Jibu 1 kati ya 3 limehifadhiwa",
+      "two": "Majibu 2 kati ya 3 yamehifadhiwa",
+      "three": "Majibu yote matatu yamehifadhiwa"
+    }
+  },
+  "drafts": {
+    "title": "Rasimu zako",
+    "description": "Chagua rasimu unayotaka kuendelea nayo. Majibu uliyohifadhi yanabaki kwenye rasimu hiyo.",
+    "choose": "Chagua rasimu",
+    "resume": "Endelea na rasimu",
+    "resumeNamed": "Endelea na rasimu {reference}",
+    "switch": "Chagua rasimu nyingine",
+    "number": "Rasimu {reference}",
+    "updated": "Ilisasishwa mara ya mwisho",
+    "count": "{count, plural, =0 {Hakuna rasimu} one {Rasimu moja} other {Rasimu #}}"
+  },
+  "access": {
+    "checking": "Tunakagua kama unaweza kufikia sehemu hii…",
+    "loading": "Tunafungua muhtasari wako…",
+    "opening": "Tunafungua maswali kuhusu kodi yako…",
+    "openFailed": "Hatukuweza kufungua maswali kuhusu kodi yako.",
+    "openUnconfirmed": "Hatukuweza kuthibitisha kuwa rasimu yako imefunguliwa.",
+    "saveUnconfirmed": "Hatukuweza kuthibitisha kuwa majibu yako yamehifadhiwa. Fungua rasimu yako kisha ujaribu kuhifadhi tena.",
+    "unavailable": "Hatukuweza kufungua rasimu zako.",
+    "retry": "Jaribu tena"
+  },
+  "lock": {
+    "title": "Kipindi kimefungwa",
+    "idle": "Kipindi chako kimefungwa kwa sababu hakijatumika kwa muda.",
+    "manual": "Umefunga kipindi chako.",
+    "expired": "Kipindi chako kimeisha.",
+    "checking": "Tunakagua kama unaweza kufikia sehemu hii…",
+    "signIn": "Ingia tena kwenye akaunti",
+    "signOut": "Toka kwenye akaunti",
+    "workTitle": "Endelea ulipoishia",
+    "workBody": "Ikiwa ulihifadhi majibu, unaweza kuyafungua ukiingia tena kwenye akaunti.",
+    "uncertain": "Hatukuweza kuthibitisha kuwa kipindi kimefungwa.",
+    "retry": "Jaribu kufunga tena",
+    "locking": "Tunafunga kipindi…",
+    "slideshow": {
+      "carouselRole": "mfululizo wa picha",
+      "slideRole": "picha",
+      "pause": "Sitisha",
+      "play": "Endeleza",
+      "pauseLabel": "Sitisha mfululizo wa picha",
+      "playLabel": "Endeleza mfululizo wa picha",
+      "previous": "Picha iliyotangulia",
+      "next": "Picha inayofuata",
+      "slides": {
+        "prepare": { "title": "Jiandae kwa msimu wa kuwasilisha kodi", "alt": "Watu wawili wanaangalia daftari na kikokotoo." },
+        "options": { "title": "Tambua nafuu za kodi zinazoweza kukuhusu", "alt": "Mtu mmoja anaonyesha jambo kwenye kompyuta mpakato huku mwingine akiangalia." },
+        "help": { "title": "Jadili maswali yako kuhusu kodi", "alt": "Wanawake wawili wanazungumza wakiwa wameketi kwenye meza karibu na dirisha." }
+      }
+    }
+  }
+}

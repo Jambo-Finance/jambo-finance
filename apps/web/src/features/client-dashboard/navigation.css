@@ -1,0 +1,65 @@
+.client-account-masthead-inner .account-preferences {
+  margin-inline-start: auto;
+}
+
+.client-account-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-inline-size: 0;
+  gap: 0 1rem;
+}
+
+.client-account-navigation a {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  color: var(--foreground);
+  font-size: .9375rem;
+  font-weight: 530;
+  text-decoration: none;
+  text-underline-offset: .25rem;
+}
+
+.client-account-navigation a:is([aria-current], :hover) {
+  color: var(--primary);
+  text-decoration: underline;
+}
+
+@media (max-width: 54rem) {
+  .client-account .client-account-masthead-inner {
+    row-gap: 0;
+  }
+
+  .client-account-navigation {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+
+@media (max-width: 22rem) {
+  .client-account .client-account-masthead-inner {
+    column-gap: .5rem;
+  }
+
+  .client-account .client-account-masthead-inner .brand {
+    gap: .375rem;
+  }
+
+  .client-account .client-account-masthead-inner .brand img {
+    height: 1.75rem;
+  }
+
+  .client-account .client-account-masthead-inner .brand > span {
+    font-size: .875rem;
+  }
+
+  .client-account-masthead-inner .account-locale-select {
+    padding-inline: .5rem 1.625rem;
+  }
+
+  .client-account-masthead-inner .account-locale-select + svg {
+    inset-inline-end: .5rem;
+  }
+}

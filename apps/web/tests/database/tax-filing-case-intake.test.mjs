@@ -255,6 +255,9 @@ test('C1 actual account intake route uses native sessions, restricted services a
     assert.equal(result.intake.taxYear, 2026);
     assert.equal(result.intake.updatedAt, (await owner.query('SELECT updated_at FROM tax_filing_case WHERE id=$1', [id])).rows[0].updated_at.toISOString());
     assert.deepEqual((await api(actor, 'list', {})).drafts, [{ taxFilingCaseId: id, taxYear: 2026, revision: 0, updatedAt: result.intake.updatedAt }]);
+    assert.deepEqual((await api(actor, 'list', { includeProgress: true })).drafts, [
+      { taxFilingCaseId: id, taxYear: 2026, revision: 0, updatedAt: result.intake.updatedAt, answeredCount: 0 },
+    ]);
     assert.deepEqual(await state(id), before, 'Read/list cannot create intake or receipt rows');
   });
   await t.test('new draft creates case, self membership, null intake and atomic viewer-bound receipt', async () => {
@@ -320,6 +323,7 @@ test('C1 actual account intake route uses native sessions, restricted services a
       await api(actor, 'save', saveInput(id, 1), 403, 'FORBIDDEN');
       await api(actor, 'create-or-resume', { taxYear: 2026, requestId: commandId }, 403, 'FORBIDDEN');
       assert.deepEqual((await api(actor, 'list', {})).drafts, []);
+      assert.deepEqual((await api(actor, 'list', { includeProgress: true })).drafts, []);
       assert.deepEqual(await state(id), before);
     }
   });
@@ -328,6 +332,10 @@ test('C1 actual account intake route uses native sessions, restricted services a
     const caseBefore = (await owner.query('SELECT revision,last_message_number FROM tax_filing_case WHERE id=$1', [id])).rows[0];
     const first = await api(actor, 'save', saveInput(id, 0));
     assert.equal(first.intake.revision, 1); assert.deepEqual(first.intake.answers, answers);
+    assert.equal(first.intake.answers.dependentCount, 0);
+    assert.deepEqual((await api(actor, 'list', { includeProgress: true })).drafts, [
+      { taxFilingCaseId: id, taxYear: 2026, revision: 1, updatedAt: first.intake.updatedAt, answeredCount: 3 },
+    ]);
     const second = await api(actor, 'save', saveInput(id, 1, { filingStatus: 'headOfHousehold', residenceState: 'DC', dependentCount: 99 }));
     assert.equal(second.intake.revision, 2); assert.equal(second.intake.answers.dependentCount, 99);
     assert.deepEqual((await owner.query('SELECT revision,last_message_number FROM tax_filing_case WHERE id=$1', [id])).rows[0], caseBefore);
@@ -375,7 +383,8 @@ test('C1 actual account intake route uses native sessions, restricted services a
       ...[{ filingStatus: 'married' }, { residenceState: 'ZZ' }, { residenceState: 'ca' }, { residenceState: 'PR' },
         { dependentCount: -1 }, { dependentCount: 100 }, { dependentCount: 1.5 }, { dependentCount: '1' },
         { ssn: 'synthetic-forbidden-profile-field' }].map(patch => ['save', { ...command, answers: { ...answers, ...patch } }]),
-      ['list', { userId: actor.userId }], ['read', { taxFilingCaseId: id, role: 'founder' }],
+      ['list', { userId: actor.userId }], ['list', { includeProgress: false }],
+      ['list', { includeProgress: true, userId: actor.userId }], ['read', { taxFilingCaseId: id, role: 'founder' }],
       ['create-or-resume', { taxYear: 2025, requestId: randomUUID() }],
       ['create-or-resume', { taxYear: 2026, requestId: randomUUID(), createdByUserId: actor.userId }],
       ['unknown', {}],

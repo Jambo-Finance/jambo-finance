@@ -1,0 +1,79 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { Logo } from '@/components/branding/logo';
+import { LanguageSelector } from '@/components/navigation/language-selector';
+import { ThemeSwitch } from '@/components/theme/theme-switch';
+import { Link, usePathname } from '@/localization/navigation';
+import type { Locale } from '@/localization/routing';
+import type { AccountProfile } from '../authentication/account-contract';
+import { createWorkspaceClient } from '../staff-workspace/http-client';
+import type { DashboardLabels } from './labels';
+import './navigation.css';
+
+export function ClientAccountNavigation({ locale, labels, preferences, beforeNavigate }: {
+  locale: Locale;
+  labels: DashboardLabels['navigation'];
+  preferences: { home: string; language: string; toNight: string; toDay: string };
+  beforeNavigate: () => boolean;
+}) {
+  const pathname = usePathname();
+  const intake = pathname === '/account/intake' || pathname.startsWith('/account/tax-filing-cases/');
+  const help = pathname === '/account/support' || pathname.startsWith('/account/support/');
+  const section = intake ? '/dashboard' : help ? '/account/support' : pathname.startsWith('/account/') ? '/account' : pathname;
+  const links = [
+    { href: '/dashboard', label: labels.dashboard },
+    { href: '/account', label: labels.account },
+    { href: '/account/support', label: labels.help },
+    { href: '/about', label: labels.about },
+    { href: '/blog', label: labels.blog },
+  ];
+
+  return <header className='account-masthead'>
+    <div className='account-masthead-inner client-account-masthead-inner'>
+      <Logo locale={locale} homeLabel={preferences.home} />
+      <nav className='client-account-navigation' aria-label={labels.label}>
+        {links.map(({ href, label }) => <Link key={href} href={href} prefetch={false}
+          aria-current={pathname === href ? 'page' : section === href ? 'location' : undefined}
+          onNavigate={event => { if (pathname !== href && !beforeNavigate()) event.preventDefault(); }}>
+          {label}
+        </Link>)}
+      </nav>
+      <div className='account-preferences'>
+        <LanguageSelector currentLocale={locale} label={preferences.language} className='account-locale-select'
+          beforeChange={beforeNavigate} />
+        <ThemeSwitch labels={preferences} className='account-theme-button' />
+      </div>
+    </div>
+  </header>;
+}
+
+export function ClientDashboardLinks({ labels, viewer, signInId, policy }: {
+  labels: DashboardLabels['navigation'];
+  viewer: AccountProfile['viewer'];
+  signInId: AccountProfile['session']['signInId'];
+  policy: AccountProfile['session']['policy'];
+}) {
+  const { userId, sessionId } = viewer;
+  const [staffAdmission, setStaffAdmission] = useState(false);
+  useEffect(() => {
+    // Timing narrows when to ask; only the current Staff service admission
+    // can show this affordance. The Staff route rechecks its own access.
+    if (policy === 'client' || !signInId) return;
+    const request = new AbortController();
+    void createWorkspaceClient().admission(request.signal).then(admission => {
+      if (!request.signal.aborted && admission.viewer.userId === userId
+        && admission.viewer.sessionId === sessionId && admission.sessionPolicy.signInId === signInId) {
+        setStaffAdmission(true);
+      }
+    }).catch(() => {
+      // Staff access is independent of the client's own Dashboard.
+    });
+    return () => request.abort();
+  }, [userId, sessionId, signInId, policy]);
+
+  return <div className='client-dashboard-links'>
+    <Link href='/home' prefetch={false}>{labels.home}</Link>
+    {staffAdmission && <Link href='/staff' prefetch={false}>{labels.staff}</Link>}
+  </div>;
+}

@@ -21,6 +21,16 @@ role/database/data directory before DDL, and stops its own server before removal
 A failed shutdown retains the directory. Abrupt termination may require inspecting
 the reported fixture; never delete an uncertain live cluster.
 
+The Dashboard progress assertions extend the intake suite. With matching
+PostgreSQL 18 server tools configured, run this from `apps/web`:
+
+```sh
+pnpm exec node --test --test-concurrency=1 tests/database/tax-filing-case-intake.test.mjs
+```
+
+The suite checks the opt-in count with the legacy list, saved zero dependents
+and revoked case access. The list makes no intake writes.
+
 | Suite/family | Distinct purpose |
 |---|---|
 | `tax-filing-case-schema.test.mjs` | Current generated schema constraints and integrity; not proof that migrations reproduce that schema. |
