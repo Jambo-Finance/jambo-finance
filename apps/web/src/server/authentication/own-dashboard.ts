@@ -36,11 +36,13 @@ async function readDashboard(binding: CurrentSessionBinding, retryOnLockTimeout:
       .then(() => true, () => false);
 
     // A valid account can still see the draft retry state after a failed read.
-    const drafts = await transaction.transaction(savepoint => listOwnDashboardDrafts(savepoint, binding, assertCurrent)).catch(error => {
-      if (retryOnLockTimeout && lockTimedOut(error)) throw error;
-      return null;
-    });
-    const profile = await readOwnAccountProfileInTransaction(transaction, binding);
+    const drafts = await transaction
+      .transaction(savepoint => listOwnDashboardDrafts(savepoint, binding, async () => { await assertCurrent(); }))
+      .catch(error => {
+        if (retryOnLockTimeout && lockTimedOut(error)) throw error;
+        return null;
+      });
+    const profile = await readOwnAccountProfileInTransaction(transaction, binding, assertCurrent);
     return { session: profile.session, profile, drafts, staffAccess };
   }, { isolationLevel: 'read committed' });
 }

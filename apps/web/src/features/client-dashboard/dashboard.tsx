@@ -1,7 +1,7 @@
 'use client';
 
 import Image from 'next/image';
-import { useLayoutEffect, useRef, useSyncExternalStore, useTransition } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, useTransition } from 'react';
 import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
@@ -50,6 +50,7 @@ export function ClientDashboard() {
   const { access, drafts: draftLabels, filing } = labels;
   const router = useRouter();
   const [navigating, startNavigation] = useTransition();
+  const [openingAction, setOpeningAction] = useState<{ taxFilingCaseId?: string; retry: boolean } | null>(null);
   const period = useDashboardGreeting();
   const heading = useRef<HTMLHeadingElement>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -75,9 +76,14 @@ export function ClientDashboard() {
     (action ?? heading.current)?.focus();
   }, [busy, controller, ready, retryCreate]);
 
-  async function openIntake(taxFilingCaseId?: string) {
+  async function openIntake(taxFilingCaseId?: string, isRetry = false) {
+    if (busy || controller.intake.getSnapshot().busy) return;
+    const action = { taxFilingCaseId, retry: isRetry };
+    setOpeningAction(action);
     if (await controller.openDashboardIntake(taxFilingCaseId)) {
       startNavigation(() => router.push('/account/intake'));
+    } else {
+      setOpeningAction(current => current === action ? null : current);
     }
   }
 
@@ -110,6 +116,9 @@ export function ClientDashboard() {
     Date.parse(second.updatedAt) - Date.parse(first.updatedAt)) : drafts;
   const pendingSaveCase = pendingSave ? controller.dashboardPendingSaveCaseId() : null;
   const actionDisabled = (id?: string) => busy || retryCreate || pendingSave && id !== pendingSaveCase;
+  const openingMessage = (id?: string, isRetry = false) => busy && openingAction?.retry === isRetry
+    && openingAction.taxFilingCaseId === id ? access.opening : '';
+  const retryOpeningMessage = openingMessage(undefined, true);
   const arrow = <span aria-hidden='true' className='dashboard-arrow'>→</span>;
 
   return <div className='client-dashboard' ref={surface}>
@@ -137,11 +146,14 @@ export function ClientDashboard() {
               {item.answeredCount !== undefined && <p className='dashboard-draft-progress'>{progressLabels[item.answeredCount]}</p>}
               <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={item.updatedAt}>{date.format(new Date(item.updatedAt))}</time></p>
             </div>
-            <Button variant='secondary' className='dashboard-action'
-              aria-label={draftLabels.resumeNamed.replace('{reference}', id)} data-dashboard-draft={id}
-              disabled={actionDisabled(id)} onClick={() => void openIntake(id)}>
-              {draftLabels.resume}{arrow}
-            </Button>
+            <div className='dashboard-action-group'>
+              <Button variant='secondary' className='dashboard-action'
+                aria-label={draftLabels.resumeNamed.replace('{reference}', id)} data-dashboard-draft={id}
+                disabled={actionDisabled(id)} onClick={() => void openIntake(id)}>
+                {draftLabels.resume}{arrow}
+              </Button>
+              <p className='dashboard-action-status' role='status'>{openingMessage(id)}</p>
+            </div>
           </li>;
         })}
       </ul>
@@ -158,10 +170,13 @@ export function ClientDashboard() {
           </div>}
           {!returning && <p className='dashboard-hero-description'>{filing.firstBody}</p>}
           {returning && count === undefined && <p className='dashboard-hero-description'>{filing.resumeBody}</p>}
-          <Button className='dashboard-action' disabled={actionDisabled(draft?.taxFilingCaseId)} data-dashboard-draft={draft?.taxFilingCaseId}
-            onClick={() => void openIntake(draft?.taxFilingCaseId)}>
-            {pendingSave ? draftLabels.resume : count === 3 ? filing.reviewAnswers : returning ? filing.finish : filing.start}{arrow}
-          </Button>
+          <div className='dashboard-action-group'>
+            <Button className='dashboard-action' disabled={actionDisabled(draft?.taxFilingCaseId)} data-dashboard-draft={draft?.taxFilingCaseId}
+              onClick={() => void openIntake(draft?.taxFilingCaseId)}>
+              {pendingSave ? draftLabels.resume : count === 3 ? filing.reviewAnswers : returning ? filing.finish : filing.start}{arrow}
+            </Button>
+            <p className='dashboard-action-status' role='status'>{openingMessage(draft?.taxFilingCaseId)}</p>
+          </div>
         </div>
         <div className='dashboard-art' aria-hidden='true'>
           {art && <Image key={art} src={art} alt='' width={480} height={340} loading='eager' unoptimized />}
@@ -179,10 +194,12 @@ export function ClientDashboard() {
       </div>
     </>}
     <div className='dashboard-feedback'>
-      {busy && <p role='status'>{access.opening}</p>}
-      {!busy && retryCreate && <>
-        <p role='alert'>{access.openUnconfirmed}</p>
-        <Button ref={retry} variant='secondary' onClick={() => void openIntake()}>{access.retry}</Button>
+      {(!busy && retryCreate || retryOpeningMessage) && <>
+        {!busy && <p role='alert'>{access.openUnconfirmed}</p>}
+        <div className='dashboard-action-group'>
+          <Button ref={retry} variant='secondary' disabled={busy} onClick={() => void openIntake(undefined, true)}>{access.retry}</Button>
+          <p className='dashboard-action-status' role='status'>{retryOpeningMessage}</p>
+        </div>
       </>}
       {!busy && !retryCreate && intake.error && <p role='alert'>{access.openFailed}</p>}
     </div>

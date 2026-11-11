@@ -200,7 +200,6 @@ export async function readOwnIntake(headers: Headers, value: unknown,
   return run(headers, false, policy, async actor => {
     const context = await lockOwnDraft(actor, taxFilingCaseId, false);
     const intake = await readIntake(context, false);
-    await assertOwnDraft(context);
     return { viewerUserId: actor.actor.userId, intake };
   });
 }

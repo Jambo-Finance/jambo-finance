@@ -147,8 +147,9 @@ export async function lockDashboardSessionAccess(transaction: AuthenticationTran
   const status = await readStatus();
   if (status.reason !== null) return { status, assertCurrent: null };
   return { status, async assertCurrent() {
-    const { reason } = await readStatus();
-    if (reason !== null) throw denial(reason);
+    const currentStatus = await readStatus();
+    if (currentStatus.reason !== null) throw denial(currentStatus.reason);
+    return currentStatus;
   } };
 }
 

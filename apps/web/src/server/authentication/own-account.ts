@@ -20,6 +20,10 @@ function unavailable(): APIError {
 export async function readOwnAccountProfileInTransaction(
   transaction: AuthenticationTransaction,
   binding: CurrentSessionBinding,
+  assertSessionAccess = async () => {
+    const policy = await selectAccountSessionPolicy(transaction, binding.userId);
+    return recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
+  },
 ): Promise<AccountProfile> {
   const [account] = await transaction.select({
     id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified,
@@ -30,9 +34,8 @@ export async function readOwnAccountProfileInTransaction(
   }).from(user).where(eq(user.id, binding.userId));
   if (!account || account.emailVerified !== true) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
 
-  // Final check after any resource-lock wait on this connection.
-  const policy = await selectAccountSessionPolicy(transaction, binding.userId);
-  const session = await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
+  // Final check after any resource-lock wait, including the profile read above.
+  const session = await assertSessionAccess();
   return {
     viewer: { userId: binding.userId, sessionId: binding.sessionId },
     account: { id: account.id, name: account.name, email: account.email, emailVerified: true },

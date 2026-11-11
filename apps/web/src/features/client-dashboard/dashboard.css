@@ -66,12 +66,33 @@
   text-wrap: pretty;
 }
 
-.client-dashboard .dashboard-hero-copy > .dashboard-action {
+.client-dashboard .dashboard-hero-copy > .dashboard-action-group {
   margin-block-start: .25rem;
+}
+
+.client-dashboard .dashboard-action-group {
+  display: grid;
+  justify-items: start;
+  min-inline-size: 0;
 }
 
 .client-dashboard .dashboard-action {
   text-align: start;
+}
+
+.client-dashboard .dashboard-action-group > .dashboard-action-status {
+  margin: 0;
+  color: var(--foreground);
+  font-size: .875rem;
+  line-height: 1.4;
+}
+
+.client-dashboard .dashboard-action-group > .dashboard-action-status:not(:empty) {
+  margin-block-start: .3125rem;
+}
+
+.client-dashboard .dashboard-draft-row .dashboard-action-status {
+  max-inline-size: 18ch;
 }
 
 .client-dashboard .dashboard-arrow {
