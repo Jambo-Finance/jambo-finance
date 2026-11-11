@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { URL } from 'node:url';
 
 async function compileSource(file) {
   const ts = createRequire(import.meta.url)('typescript');
@@ -25,9 +26,16 @@ async function compileSource(file) {
   };
 }
 
-describe('Dashboard session recovery', async () => {
-  const load = await compileSource('features/client-dashboard/session-lock.tsx');
-  const { dashboardSessionRecovery } = load({
+const [loadSessionLock, loadDashboardService, loadDashboardHandler, loadSessionHandler, fixtures] = await Promise.all([
+  compileSource('features/client-dashboard/session-lock.tsx'),
+  compileSource('server/authentication/own-dashboard.ts'),
+  compileSource('server/authentication/dashboard-handler.ts'),
+  compileSource('server/authentication/session-policy-handler.ts'),
+  dashboardFixtures(),
+]);
+
+describe('Dashboard session recovery', () => {
+  const { dashboardSessionRecovery } = loadSessionLock({
     react: {}, 'react/jsx-runtime': {}, '@/components/controls/button': {}, '@/localization/navigation': {},
     './lock-slideshow': {},
   });
@@ -47,16 +55,279 @@ describe('Dashboard session recovery', async () => {
       assert.equal(dashboardSessionRecovery({ phase, status: null }), false);
     }
   });
+
+  const { loadClient, fixture, ready, confirmed, draft, caseA, caseB, sessionPolicy } = fixtures;
+
+  test('the Dashboard server returns no private fields on an initial or late lock', async () => {
+    const admitted = confirmed([draft(caseA, 2)]);
+    const locked = { ...sessionPolicy, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' };
+    const expected = { session: locked, profile: null, drafts: null, staffAccess: false };
+    const initial = dashboardServerFixture(admitted, { initialLock: locked });
+    assert.deepEqual(await initial.read(), expected);
+    assert.deepEqual(initial.projections, []);
+
+    for (const draftFailure of [false, true]) {
+      const late = dashboardServerFixture(admitted, { finalLock: locked, draftFailure });
+      assert.deepEqual(await late.read(), expected);
+      assert.ok(late.projections.includes('drafts'), 'The draft read was attempted before the final session check.');
+    }
+  });
+
+  test('the Dashboard server keeps the profile on a failed draft read after confirming access again', async () => {
+    const admitted = confirmed([draft(caseA, 2)]);
+    const server = dashboardServerFixture(admitted, { draftFailure: true });
+    assert.deepEqual(await server.read(), { ...admitted, drafts: null });
+    assert.equal(server.attempts, 1);
+  });
+
+  test('a draft lock timeout retries once in a fresh Dashboard transaction', async () => {
+    const admitted = confirmed([draft(caseA, 2)]);
+    const transient = dashboardServerFixture(admitted, { draftLockTimeouts: 1 });
+    assert.deepEqual(await transient.read(), admitted);
+    assert.equal(transient.attempts, 2);
+
+    const persistent = dashboardServerFixture(admitted, { draftLockTimeouts: 2 });
+    assert.deepEqual(await persistent.read(), { ...admitted, drafts: null });
+    assert.equal(persistent.attempts, 2);
+  });
+
+  test('a lock confirmed before the retry keeps drafts concealed', async () => {
+    const admitted = confirmed([draft(caseA, 2)]);
+    const locked = { ...sessionPolicy, state: 'locked', reason: 'SESSION_LOCKED' };
+    const server = dashboardServerFixture(admitted, { draftLockTimeouts: 1, retryLock: locked });
+    assert.deepEqual(await server.read(), { session: locked, profile: null, drafts: null, staffAccess: false });
+    assert.equal(server.attempts, 2);
+    assert.deepEqual(server.projections, ['drafts']);
+  });
+
+  test('entry and visible return each confirm access and drafts with one Dashboard read', async t => {
+    const foreground = Promise.withResolvers();
+    const { controller, calls, requests, server } = fixture(t, {
+      drafts: [draft(caseA, 0)],
+      dashboard({ requestNumber, confirmed }) {
+        return requestNumber === 2 ? foreground.promise : confirmed();
+      },
+    });
+    assertDashboardHidden(controller);
+    await ready(controller);
+    assert.equal(requests.dashboard.length, 1);
+    assert.equal(controller.intake.getSnapshot().drafts[0].taxFilingCaseId, caseA);
+
+    controller.session.conceal();
+    assertDashboardHidden(controller);
+    assert.equal(controller.getSnapshot().staffAccess, null);
+    const restoring = controller.session.resume();
+    await setImmediate();
+    assert.equal(requests.dashboard.length, 2);
+    assertDashboardHidden(controller);
+    server.drafts = [draft(caseB, 3)];
+    foreground.resolve(server.confirmed());
+    await restoring;
+    assert.equal(controller.getSnapshot().phase, 'active');
+    assert.deepEqual(controller.intake.getSnapshot().drafts, server.drafts);
+    assert.equal(controller.intake.getSnapshot().answers, null);
+    assert.deepEqual(calls, { list: [], read: [], create: [], save: [] });
+    assert.deepEqual([requests.status, requests.profile, requests.lock], [[], [], []]);
+  });
+
+  test('concealing a pending Dashboard check prevents an ignored abort from restoring private content', async t => {
+    const gate = Promise.withResolvers();
+    const { controller, requests, server } = fixture(t, { dashboard: () => gate.promise });
+    const refreshing = controller.refresh();
+    await setImmediate();
+    assert.equal(requests.dashboard.length, 1);
+    assertDashboardHidden(controller);
+    controller.session.conceal();
+    assert.equal(requests.dashboard[0].aborted, true);
+    gate.resolve(server.confirmed());
+    await refreshing;
+    assertDashboardHidden(controller);
+    assert.equal(controller.session.getSnapshot().phase, 'concealed');
+  });
+
+  test('a lock overtakes a delayed Dashboard response and never restores the draft list', async t => {
+    const foreground = Promise.withResolvers(), locking = Promise.withResolvers();
+    const { controller, requests, server } = fixture(t, {
+      dashboard({ requestNumber, confirmed }) { return requestNumber === 2 ? foreground.promise : confirmed(); },
+      lock: () => locking.promise,
+    });
+    await ready(controller);
+    controller.session.conceal();
+    const restoring = controller.session.resume();
+    await setImmediate();
+    const lock = controller.session.lockNow();
+    await setImmediate();
+    assert.equal(requests.dashboard[1].aborted, true);
+    assert.deepEqual(requests.lock.map(call => call.input), [{ signInId: sessionPolicy.signInId }]);
+    assert.equal(controller.session.getSnapshot().phase, 'locking');
+    assertDashboardHidden(controller);
+    foreground.resolve(server.confirmed());
+    await restoring;
+    assertDashboardHidden(controller);
+    locking.resolve({ ...sessionPolicy, state: 'locked', reason: 'SESSION_LOCKED' });
+    await lock;
+    assert.equal(controller.session.getSnapshot().phase, 'locked');
+    assert.equal(dashboardSessionRecovery(controller.session.getSnapshot()), true);
+    assertDashboardHidden(controller);
+  });
+
+  test('server-confirmed lock is shown directly from a Dashboard response', async t => {
+    const { controller, requests, calls } = fixture(t, { dashboard: () => ({
+      session: { ...sessionPolicy, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' }, profile: null, drafts: null,
+      staffAccess: false,
+    }) });
+    await controller.refresh();
+    assert.equal(requests.dashboard.length, 1);
+    assert.deepEqual([requests.status, requests.profile, calls.list], [[], [], []]);
+    assert.equal(controller.session.getSnapshot().phase, 'locked');
+    assert.equal(dashboardSessionRecovery(controller.session.getSnapshot()), true);
+    assertDashboardHidden(controller);
+  });
+
+  test('a foreground read confirms current Staff access again for the admitted viewer', async t => {
+    const { controller, requests, calls } = fixture(t, { dashboard({ requestNumber, confirmed }) {
+      const response = confirmed();
+      const session = { ...response.session, policy: 'admin' };
+      return { ...response, session, profile: { ...response.profile, session }, staffAccess: requestNumber === 1 };
+    } });
+    await ready(controller);
+    assert.equal(controller.getSnapshot().staffAccess, true);
+    controller.session.conceal();
+    assertDashboardHidden(controller);
+    await controller.session.resume();
+    assert.equal(controller.getSnapshot().staffAccess, false);
+    assert.equal(requests.dashboard.length, 2);
+    assert.deepEqual([requests.status, requests.profile, calls.list], [[], [], []]);
+  });
+
+  test('Dashboard transport makes one private read and checks the viewer, policy and draft projection together', async () => {
+    const expected = confirmed([draft(caseA, 0)]);
+    let response = expected;
+    const requests = [];
+    const client = loadClient(async (endpoint, init) => {
+      requests.push({ endpoint, init });
+      return globalThis.Response.json(response);
+    });
+    const signal = new globalThis.AbortController().signal;
+    assert.deepEqual(await client.read(signal), expected);
+    assert.equal(requests.length, 1);
+    const [{ endpoint, init }] = requests;
+    assert.equal(endpoint, '/api/account/dashboard');
+    assert.equal(init.method ?? 'GET', 'GET');
+    assert.equal(init.credentials, 'same-origin');
+    assert.equal(init.cache, 'no-store');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.body, undefined);
+
+    const locked = { ...expected, session: { ...sessionPolicy, state: 'locked', reason: 'SESSION_LOCKED' },
+      profile: null, drafts: null };
+    for (response of [locked, { ...expected, drafts: null }]) {
+      assert.deepEqual(await client.read(signal), response);
+    }
+    const otherSignIn = { ...sessionPolicy, signInId: '33333333-3333-4333-8333-333333333333' };
+    for (response of [
+      { ...locked, profile: expected.profile },
+      { ...locked, drafts: expected.drafts },
+      { ...locked, staffAccess: true },
+      { ...expected, staffAccess: true },
+      { ...expected, profile: { ...expected.profile, session: otherSignIn } },
+      { ...expected, drafts: { viewerUserId: 'different-viewer', drafts: expected.drafts.drafts } },
+      { ...expected, drafts: { ...expected.drafts, drafts: [draft(caseA, 4)] } },
+      { ...expected, profile: null },
+      { ...expected, nativeSessionToken: 'synthetic-unsupported-field' },
+    ]) {
+      await assert.rejects(client.read(signal));
+    }
+  });
 });
 
-describe('Dashboard draft actions', async () => {
+function dashboardServerFixture(admitted, { initialLock, finalLock, draftFailure, draftLockTimeouts = 0, retryLock } = {}) {
+  const require = createRequire(import.meta.url);
+  const { APIError, isAPIError } = require('better-auth/api');
+  const auth = { isAPIError };
+  const projections = [];
+  let aborted = false;
+  let attempts = 0, open = false;
+  const userQuery = { from: () => userQuery, where: () => userQuery,
+    for: async () => [{ id: admitted.profile.viewer.userId }] };
+  const transaction = {
+    execute: async () => {},
+    select: () => userQuery,
+    async transaction(work) {
+      try { return await work(transaction); }
+      catch (error) { aborted = false; throw error; }
+    },
+  };
+  const { readOwnDashboard } = loadDashboardService({
+    'server-only': {}, 'better-auth/api': auth, 'drizzle-orm': require('drizzle-orm'),
+    '../../database/authentication': { user: { id: 'id' } },
+    '../database': { getDatabase: () => ({ async transaction(work) {
+      assert.equal(open, false, 'The prior Dashboard transaction must finish before retrying.');
+      open = true;
+      attempts++;
+      try { return await work(transaction); }
+      finally { open = false; }
+    } }) },
+    '../staff-workspace/access': {},
+    '../tax-filing-cases/intake': { async listOwnDashboardDrafts() {
+      projections.push('drafts');
+      if (attempts <= draftLockTimeouts) {
+        aborted = true;
+        throw new Error('Draft query timed out waiting for a lock.', { cause: { code: '55P03' } });
+      }
+      if (draftFailure) { aborted = true; throw new Error('Draft query failed.'); }
+      return admitted.drafts;
+    } },
+    './account-session-policy': {},
+    './current-session': { resolveCurrentSession: async () => admitted.profile.viewer },
+    './own-account': {
+      readAccountSessionStatus: async () => finalLock,
+      async readOwnAccountProfileInTransaction() {
+        projections.push('profile');
+        if (aborted) throw new Error('The failed draft transaction was not rolled back.');
+        if (finalLock) throw new APIError('FORBIDDEN', { code: finalLock.reason });
+        return admitted.profile;
+      },
+    },
+    './session-access': { inspectSessionAccessWithProof: async () => ({
+      status: (attempts > 1 ? retryLock : initialLock) ?? admitted.session,
+    }) },
+  });
+  const { handleDashboardRequest } = loadDashboardHandler({
+    'server-only': {}, './own-dashboard': { readOwnDashboard },
+    './session-policy-handler': loadSessionHandler({ 'server-only': {}, 'better-auth/api': auth }),
+  });
+  return { projections, get attempts() { return attempts; }, async read() {
+    const origin = 'https://dashboard.example.invalid';
+    const response = await handleDashboardRequest(new globalThis.Request(`${origin}/api/account/dashboard`, {
+      headers: { host: new URL(origin).host, 'sec-fetch-site': 'same-origin' },
+    }), { origin });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    return response.json();
+  } };
+}
+
+function assertDashboardHidden(controller) {
+  assert.notEqual(controller.getSnapshot().phase, 'active');
+  assert.equal(controller.getSnapshot().profile, null);
+  assert.notEqual(controller.getSnapshot().staffAccess, true);
+  const intake = controller.intake.getSnapshot();
+  assert.deepEqual(intake.drafts, []);
+  assert.equal(intake.intake, null);
+  assert.equal(intake.answers, null);
+}
+
+async function dashboardFixtures() {
   const ts = createRequire(import.meta.url)('typescript');
   const modules = await Promise.all([
     'client-account/controller',
     'client-account/account-client',
     'client-account/intake-client',
     'client-account/intake-controller',
+    'client-dashboard/dashboard-client',
     'staff-session/controller',
+    'staff-session/http-client',
     'authentication/reauthentication-state',
   ].map(async name => {
     const source = await readFile(new URL(`../../src/features/${name}.ts`, import.meta.url), 'utf8');
@@ -78,7 +349,6 @@ describe('Dashboard draft actions', async () => {
         const dependency = path.posix.join(path.posix.dirname(name), request);
         if (dependency === 'authentication/authentication-client') return {};
         if (dependency === 'authentication/session-change') return {};
-        if (dependency === 'staff-session/http-client') return {};
         return get(dependency);
       }, fetch);
       return entry.exports;
@@ -106,28 +376,45 @@ describe('Dashboard draft actions', async () => {
     return { taxFilingCaseId, taxYear: 2026, revision: 2, updatedAt: timestamp(),
       answers: { filingStatus: 'single', residenceState: null, dependentCount: 0 } };
   }
+  function confirmed(drafts) {
+    const profile = { viewer, session: sessionPolicy,
+      account: { id: userId, name: 'Synthetic dashboard user', email: 'dashboard@example.invalid', emailVerified: true },
+      security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
+    return { session: sessionPolicy, profile, drafts: { viewerUserId: userId, drafts: globalThis.structuredClone(drafts) }, staffAccess: false };
+  }
   function fixture(t, options = {}) {
     const get = load();
     const { createClientAccountController } = get('client-account/controller');
     const { IntakeRequestError } = get('client-account/intake-client');
     const calls = { list: [], read: [], create: [], save: [] };
-    const server = { drafts: options.drafts ?? [draft(caseA, 1), draft(caseB, 2)] };
+    const requests = { dashboard: [], profile: [], status: [], lock: [] };
+    const server = { drafts: options.drafts ?? [draft(caseA, 1), draft(caseB, 2)],
+      confirmed: () => confirmed(server.drafts),
+    };
     const controller = createClientAccountController({
       origin: 'https://dashboard.example.invalid',
-      account: { async profile() {
-        return { viewer, session: sessionPolicy, account: { id: userId, emailVerified: true },
-          security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
+      account: { async profile(signal) {
+        requests.profile.push(signal);
+        return server.confirmed().profile;
       } },
+      ...(options.dashboard && { dashboard: { async read(signal) {
+        requests.dashboard.push(signal);
+        return options.dashboard({ requestNumber: requests.dashboard.length, signal, confirmed: server.confirmed });
+      } } }),
       session: {
-        async status() { return sessionPolicy; },
+        async status(signal) { requests.status.push(signal); return options.status ? options.status(signal) : sessionPolicy; },
         async activity() { return sessionPolicy; },
-        async lock() { assert.fail('Unexpected session lock'); },
+        async lock(input, signal) {
+          requests.lock.push({ input, signal });
+          assert.ok(options.lock, 'Unexpected session lock');
+          return options.lock(input, signal);
+        },
       },
       async signOut() { assert.fail('Unexpected sign-out'); },
       intake: {
         async list(input) {
           calls.list.push(input);
-          return { viewerUserId: userId, drafts: structuredClone(server.drafts) };
+          return { viewerUserId: userId, drafts: globalThis.structuredClone(server.drafts) };
         },
         async read(input, signal) {
           calls.read.push({ input, signal });
@@ -147,14 +434,55 @@ describe('Dashboard draft actions', async () => {
       },
     });
     t.after(() => controller.dispose());
-    controller.setIntakeView('dashboard');
-    return { controller, calls };
+    controller.setIntakeView(options.initialView === undefined ? 'dashboard' : options.initialView);
+    return { controller, calls, requests, server };
   }
   async function ready(controller) {
     await controller.refresh();
     await setImmediate();
     assert.equal(controller.getSnapshot().phase, 'active');
   }
+  function loadClient(fetch) { return load(fetch)('client-dashboard/dashboard-client').createDashboardClient(); }
+  return { load, loadClient, confirmed, draft, caseA, caseB, userId, fixture, ready, intake, sessionPolicy };
+}
+
+describe('Dashboard draft actions', () => {
+  const { load, draft, caseA, caseB, userId, fixture, ready, intake } = fixtures;
+
+  test('Navigating to the Dashboard supersedes an in-flight access read from Account', async t => {
+    const previous = Promise.withResolvers();
+    const { controller, calls, requests } = fixture(t, {
+      initialView: null,
+      status: () => previous.promise,
+      dashboard: ({ confirmed }) => confirmed(),
+    });
+    const accountCheck = controller.refresh();
+    assert.equal(requests.status.length, 1);
+    controller.setIntakeView('dashboard');
+    assert.equal(requests.status[0].aborted, true);
+    await setImmediate();
+    assert.equal(requests.dashboard.length, 1);
+    previous.resolve(fixtures.sessionPolicy);
+    await accountCheck;
+    assert.deepEqual([requests.profile, calls.list], [[], []]);
+    assert.equal(controller.intake.getSnapshot().phase, 'summary');
+  });
+
+  test('confirmed access keeps a failed draft projection recoverable through the current list action', async t => {
+    const { controller, calls, requests, server } = fixture(t, {
+      dashboard: ({ confirmed }) => ({ ...confirmed(), drafts: null }),
+    });
+    await ready(controller);
+    assert.equal(controller.intake.getSnapshot().phase, 'unavailable');
+    assert.equal(controller.intake.getSnapshot().answers, null);
+    assert.deepEqual(calls.list, []);
+    assert.equal(await controller.retryDashboardIntake(), true);
+    assert.equal(controller.intake.getSnapshot().phase, 'summary');
+    assert.deepEqual(controller.intake.getSnapshot().drafts, server.drafts);
+    assert.deepEqual(calls, { list: [{ includeProgress: true }], read: [], create: [], save: [] });
+    assert.equal(requests.dashboard.length, 1);
+    assert.deepEqual([requests.status, requests.profile], [[], []]);
+  });
 
   test('Dashboard asks for progress and does not open or create the only listed draft', async t => {
     const { controller, calls } = fixture(t, { drafts: [draft(caseA, 0)] });
@@ -195,6 +523,22 @@ describe('Dashboard draft actions', async () => {
     assert.equal(controller.takeDashboardIntakeReturn(), null);
     assert.deepEqual(calls.list, [{ includeProgress: true }, { includeProgress: true }]);
     assert.equal(calls.save.length, 0);
+  });
+
+  test('Returning from questions uses one fresh Dashboard read and restores focus to the chosen draft', async t => {
+    const { controller, calls, requests, server } = fixture(t, { dashboard: ({ confirmed }) => confirmed() });
+    await ready(controller);
+    assert.equal(await controller.openDashboardIntake(caseB), true);
+    controller.setIntakeView('intake');
+    server.drafts = [draft(caseA, 1), draft(caseB, 3)];
+
+    controller.setIntakeView('dashboard');
+    assert.equal(controller.takeDashboardIntakeReturn(), null);
+    await setImmediate();
+    assert.equal(requests.dashboard.length, 2);
+    assert.deepEqual([requests.status, requests.profile, calls.list], [[], [], []]);
+    assert.deepEqual(controller.intake.getSnapshot().drafts, server.drafts);
+    assert.equal(controller.takeDashboardIntakeReturn(), caseB);
   });
 
   test('a lost Start response keeps the exact key when a later read sees the created draft', async t => {
@@ -267,12 +611,15 @@ describe('Dashboard draft actions', async () => {
     assert.equal(controller.takeDashboardIntakeReturn(), null);
   });
 
-  test('ordinary discard preserves an unconfirmed save and binds Dashboard recovery to its case', async t => {
+  test('ordinary discard and Dashboard foreground confirmation preserve an unconfirmed save for its case', async t => {
     let attempts = 0;
-    const { controller, calls } = fixture(t, { save(input, IntakeRequestError) {
-      if (++attempts === 1) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 503);
-      return { viewerUserId: userId, intake: { ...intake(caseB), revision: 3, answers: input.answers } };
-    } });
+    const { controller, calls, requests } = fixture(t, {
+      dashboard: ({ confirmed }) => confirmed(),
+      save(input, IntakeRequestError) {
+        if (++attempts === 1) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 503);
+        return { viewerUserId: userId, intake: { ...intake(caseB), revision: 3, answers: input.answers } };
+      },
+    });
     await ready(controller);
     assert.equal(await controller.openDashboardIntake(caseB), true);
     controller.setIntakeView('intake');
@@ -282,6 +629,12 @@ describe('Dashboard draft actions', async () => {
     assert.equal(controller.intake.getSnapshot().pendingOperation, 'save');
     controller.setIntakeView('dashboard');
     await setImmediate();
+    assert.equal(requests.dashboard.length, 2);
+    controller.session.conceal();
+    assertDashboardHidden(controller);
+    await controller.session.resume();
+    assert.equal(requests.dashboard.length, 3);
+    assert.equal(calls.save.length, 1);
     assert.equal(controller.dashboardPendingSaveCaseId(), caseB);
     assert.equal(await controller.openDashboardIntake(caseA), false);
     assert.equal(await controller.openDashboardIntake(caseB), true);
@@ -300,10 +653,10 @@ describe('Dashboard draft actions', async () => {
       assert.equal(endpoint, '/api/account/intake');
       assert.equal(init.credentials, 'same-origin');
       requests.push(JSON.parse(init.body));
-      return Response.json({ data: { viewerUserId: userId, drafts: [row] } });
+      return globalThis.Response.json({ data: { viewerUserId: userId, drafts: [row] } });
     })('client-account/intake-client');
     const client = createIntakeClient();
-    const signal = new AbortController().signal;
+    const signal = new globalThis.AbortController().signal;
     assert.deepEqual((await client.list({}, signal)).drafts, [legacy]);
     row = { ...legacy, answeredCount: zero };
     assert.deepEqual((await client.list({ includeProgress: true }, signal)).drafts, [row]);

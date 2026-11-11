@@ -12,6 +12,36 @@ import './dashboard.css';
 
 const intakeTaxYear = 2026;
 
+export function ClientDashboardSkeleton({ title }: { title: string }) {
+  return <div className='client-dashboard dashboard-skeleton'>
+    <h1 className='sr-only'>{title}</h1>
+    <div className='dashboard-hero' data-scene='welcome' aria-hidden='true'>
+      <div className='dashboard-hero-copy'>
+        <span className='dashboard-skeleton-fill h-4 w-24 rounded-md' />
+        <span className='dashboard-skeleton-fill dashboard-title h-lh w-full max-w-72 rounded-md' />
+        <span className='dashboard-skeleton-fill h-4 w-36 rounded-md' />
+        <span className='grid w-full max-w-80 gap-2 py-1'>
+          <span className='dashboard-skeleton-fill h-3.5 rounded-md' />
+          <span className='dashboard-skeleton-fill h-3.5 rounded-md' />
+          <span className='dashboard-skeleton-fill h-3.5 w-3/4 rounded-md' />
+        </span>
+        <span className='dashboard-skeleton-fill mt-1 h-11 w-48 max-w-full rounded-lg' />
+      </div>
+      <div className='dashboard-art'>
+        <span className='dashboard-skeleton-fill absolute inset-x-[13%] inset-y-[14%] rounded-2xl' />
+      </div>
+    </div>
+    <div className='dashboard-case-meta' aria-hidden='true'>
+      <span className='grid gap-1.5'>
+        <span className='dashboard-skeleton-fill h-3.5 w-14 rounded-md' />
+        <span className='dashboard-skeleton-fill h-4 w-10 rounded-md' />
+      </span>
+      <span className='dashboard-skeleton-fill h-6 w-24 rounded-md' />
+      <span className='dashboard-skeleton-fill h-3.5 w-32 rounded-md' />
+    </div>
+  </div>;
+}
+
 export function ClientDashboard() {
   const { controller, locale, state } = useClientAccount();
   const intake = useSyncExternalStore(controller.intake.subscribe,
@@ -70,8 +100,8 @@ export function ClientDashboard() {
   const taxYear = drafts[0]?.taxYear ?? intakeTaxYear;
   const count = draft?.answeredCount;
   const returning = draft !== undefined && (count === undefined ? draft.revision > 0 : count > 0);
-  const scene = !draft ? 'welcome' : (count ?? 0) > 0 ? 'saved-answers' : null;
-  const art = scene && period ? `/images/client-dashboard/${scene}-${period}.svg` : null;
+  const scene = (count ?? 0) > 0 ? 'saved-answers' : 'welcome';
+  const art = period ? `/images/client-dashboard/${scene}-${period}.svg` : null;
   const progressLabels = [filing.progress.zero, filing.progress.one, filing.progress.two, filing.progress.three];
   const date = new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
     day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
@@ -116,7 +146,7 @@ export function ClientDashboard() {
         })}
       </ul>
     </section> : <>
-      <section className='dashboard-hero' data-scene={scene ?? undefined} data-returning={returning || undefined}>
+      <section className='dashboard-hero' data-scene={scene} data-returning={returning || undefined}>
         <div className='dashboard-hero-copy'>
           <p className='dashboard-kicker'>{returning ? greeting : filing.title}</p>
           <h1 ref={heading} className='dashboard-title' tabIndex={-1}>{returning ? filing.resumeTitle : greeting}</h1>
@@ -133,9 +163,9 @@ export function ClientDashboard() {
             {pendingSave ? draftLabels.resume : count === 3 ? filing.reviewAnswers : returning ? filing.finish : filing.start}{arrow}
           </Button>
         </div>
-        {scene && <div className='dashboard-art' aria-hidden='true'>
+        <div className='dashboard-art' aria-hidden='true'>
           {art && <Image key={art} src={art} alt='' width={480} height={340} loading='eager' unoptimized />}
-        </div>}
+        </div>
       </section>
       <div className='dashboard-case-meta'>
         <dl>

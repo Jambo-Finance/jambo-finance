@@ -55,6 +55,9 @@ function validResult(value: unknown, list: boolean, includeProgress: boolean): b
   return Array.isArray(value.drafts) && value.drafts.length <= 50 && value.drafts.every(row)
     && new Set(value.drafts.map(entry => entry.taxFilingCaseId)).size === value.drafts.length;
 }
+export function isIntakeListResult(value: unknown, includeProgress: boolean): value is IntakeListResult {
+  return validResult(value, true, includeProgress);
+}
 function fallback(status: number) {
   return status === 401 ? 'UNAUTHORIZED' : status === 403 ? 'FORBIDDEN'
     : status === 409 ? 'INTAKE_CHANGED'

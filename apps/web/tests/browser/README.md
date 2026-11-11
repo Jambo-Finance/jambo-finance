@@ -55,8 +55,10 @@ Child routes, locales, and dynamic record IDs share the same file.
 
 Run `pnpm test` from the repository root for all five page suites. Use
 `pnpm test --menu` to choose a suite. Run `pnpm test home entry` for
-homepage button and session checks, or `pnpm test dashboard drafts` for
-draft actions. Both use synthetic responses and require no database setup.
+homepage button and session checks. Use `pnpm test dashboard recovery` for the
+single authorized read, concealment and lock checks, or `pnpm test dashboard drafts`
+for draft retries and navigation checks. These checks use synthetic responses and
+require no database setup.
 
 From `apps/web`, choose a file and pass a section name as plain text. Omit the
 name filter to run the whole file.

@@ -150,31 +150,42 @@ async function run<Result>(headers: Headers, write: boolean, policy: TaxFilingCa
   }
 }
 
+async function listDrafts(actor: ActorContext, includeProgress: boolean): Promise<IntakeListResult> {
+  const candidates = await actor.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+    .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51);
+  // This contract has no pagination. Fail explicitly instead of omitting an
+  // eligible draft from the client's bounded selection list.
+  if (candidates.length > 50) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  const byId = new Map<string, IntakeDraftSummary>();
+  // Stable domain lock order preserves compatibility with other case readers.
+  const contexts: IntakeContext[] = [];
+  for (const id of candidates.map(row => row.id).sort()) contexts.push(await lockOwnDraft(actor, id, false));
+  for (const context of contexts) {
+    const intake = await readIntake(context, false);
+    const { taxFilingCaseId, taxYear, revision, updatedAt, answers } = intake;
+    const summary: IntakeDraftSummary = { taxFilingCaseId, taxYear, revision, updatedAt };
+    if (includeProgress) summary.answeredCount = Object.values(answers).filter(answer => answer !== null).length;
+    byId.set(taxFilingCaseId, summary);
+  }
+  for (const context of contexts) await assertOwnDraft(context);
+  return { viewerUserId: actor.actor.userId, drafts: candidates.map(row => byId.get(row.id)!) };
+}
+
 export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
   policy: TaxFilingCaseOperationPolicy = {}): Promise<IntakeListResult> {
   const includeProgress = Boolean(value && typeof value === 'object' && Object.hasOwn(value, 'includeProgress'));
   const input = fields(value, includeProgress ? ['includeProgress'] : []);
   if (includeProgress && input.includeProgress !== true) invalid();
-  return run(headers, false, policy, async actor => {
-    const candidates = await actor.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
-      .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51);
-    // This contract has no pagination. Fail explicitly instead of omitting an
-    // eligible draft from the client's bounded selection list.
-    if (candidates.length > 50) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
-    const byId = new Map<string, IntakeDraftSummary>();
-    // Stable domain lock order preserves compatibility with other case readers.
-    const contexts: IntakeContext[] = [];
-    for (const id of candidates.map(row => row.id).sort()) contexts.push(await lockOwnDraft(actor, id, false));
-    for (const context of contexts) {
-      const intake = await readIntake(context, false);
-      const { taxFilingCaseId, taxYear, revision, updatedAt, answers } = intake;
-      const summary: IntakeDraftSummary = { taxFilingCaseId, taxYear, revision, updatedAt };
-      if (includeProgress) summary.answeredCount = Object.values(answers).filter(answer => answer !== null).length;
-      byId.set(taxFilingCaseId, summary);
-    }
-    for (const context of contexts) await assertOwnDraft(context);
-    return { viewerUserId: actor.actor.userId, drafts: candidates.map(row => byId.get(row.id)!) };
-  });
+  return run(headers, false, policy, actor => listDrafts(actor, includeProgress));
+}
+
+/** The Dashboard passes its request binding and keeps this service's case locks on its connection. */
+export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransaction,
+  binding: CurrentSessionBinding): Promise<IntakeListResult> {
+  const actor = await intakeActor(transaction, binding, false, {});
+  const drafts = await listDrafts(actor, true);
+  await actor.assertSessionAccess();
+  return drafts;
 }
 
 export async function readOwnIntake(headers: Headers, value: unknown,

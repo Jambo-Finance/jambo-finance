@@ -36,44 +36,48 @@ export function readAccountProfile(value: unknown): AccountProfile {
     security: Object.freeze(security), session: Object.freeze(session) }) as AccountProfile;
 }
 
+export async function readAccountJson(endpoint: string, signal?: AbortSignal, maximumBytes = 16_384): Promise<unknown> {
+  const deadline = AbortSignal.timeout(15_000);
+  const current = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  try {
+    const response = await fetch(endpoint, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: current,
+      headers: { accept: 'application/json' } });
+    if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
+      throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
+    }
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = []; let length = 0;
+    try {
+      while (true) {
+        current.throwIfAborted();
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        length += chunk.value.byteLength;
+        if (length > maximumBytes) throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
+        chunks.push(chunk.value);
+      }
+    } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+    const bytes = new Uint8Array(length); let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    current.throwIfAborted();
+    if (!response.ok) {
+      const code = record(value) && typeof value.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.code)
+        ? value.code : 'ACCOUNT_UNAVAILABLE';
+      throw new AccountRequestError(code, response.status);
+    }
+    return value;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof AccountRequestError) throw error;
+    throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 503);
+  }
+}
+
 export function createAccountClient(endpoint = '/api/account/profile') {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) throw new Error('An exact same-origin account endpoint is required.');
   return { async profile(signal?: AbortSignal): Promise<AccountProfile> {
-    const deadline = AbortSignal.timeout(15_000);
-    const current = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    try {
-      const response = await fetch(endpoint, { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: current,
-        headers: { accept: 'application/json' } });
-      if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
-        throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
-      }
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = []; let length = 0;
-      try {
-        while (true) {
-          current.throwIfAborted();
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          length += chunk.value.byteLength;
-          if (length > 16_384) throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
-          chunks.push(chunk.value);
-        }
-      } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
-      const bytes = new Uint8Array(length); let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-      const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-      current.throwIfAborted();
-      if (!response.ok) {
-        const code = record(value) && typeof value.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.code)
-          ? value.code : 'ACCOUNT_UNAVAILABLE';
-        throw new AccountRequestError(code, response.status);
-      }
-      return readAccountProfile(value);
-    } catch (error) {
-      signal?.throwIfAborted();
-      if (error instanceof AccountRequestError) throw error;
-      throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 503);
-    }
+    return readAccountProfile(await readAccountJson(endpoint, signal));
   } };
 }
 export type AccountClient = ReturnType<typeof createAccountClient>;

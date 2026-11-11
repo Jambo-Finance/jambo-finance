@@ -38,6 +38,9 @@ The client Dashboard and public homepage are available in English and Swahili.
 
 - `/dashboard` opens the client Dashboard with the welcome, tax-question progress,
   draft selection and session recovery.
+- Opening the Dashboard or returning after the browser hid it makes one private
+  `GET /api/account/dashboard` request. The response contains current session access
+  and the authorized draft summary. Window focus alone triggers no request.
 - Bare `/` follows next-intl's locale routing. The localized public homepage and
   its `/home` alias link to Dashboard once the current session is admitted.
 

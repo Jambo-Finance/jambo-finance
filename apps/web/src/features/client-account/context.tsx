@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useState, useSyncExternalStore, t
 import type { Locale } from '@/localization/routing';
 import type { AccountSettingsLabels } from '../account-settings/sections';
 import type { AuthenticationMessages } from '../authentication/messages';
+import { createDashboardClient } from '../client-dashboard/dashboard-client';
 import { createClientAccountController, type ClientAccountController } from './controller';
 import type { ClientAccountLabels, IntakeLabels } from './labels';
 
@@ -20,7 +21,7 @@ type AccountContext = {
 const Context = createContext<AccountContext | null>(null);
 
 export function ClientAccountProvider({ children, ...options }: Omit<AccountContext, 'controller'> & { children: ReactNode }) {
-  const [controller] = useState(() => createClientAccountController({ origin: options.origin }));
+  const [controller] = useState(() => createClientAccountController({ origin: options.origin, dashboard: createDashboardClient() }));
   useEffect(() => () => {
     // Conceal rather than permanently disposing a retained Strict Mode instance.
     // Browser listeners belong to the session panel and are removed by it.

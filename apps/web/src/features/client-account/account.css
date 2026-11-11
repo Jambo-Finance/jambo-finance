@@ -23,6 +23,11 @@
 .account-settings-section.account-intake-entry p{margin:.625rem 0 1rem;font-size:1rem;line-height:1.6;color:var(--muted-foreground);max-width:62ch}
 .account-session{margin-bottom:1.25rem}
 .account-session .staff-session-panel{max-width:none}
+.account-session[data-checking]{position:sticky;inset-block-start:0;z-index:1;background:var(--background)}
+.account-access-check{color:var(--muted-foreground);font-size:.875rem;line-height:1.25rem;text-align:end}
+.account-access-check p{display:grid;align-items:center;min-block-size:2.75rem}
+.account-content{display:flow-root;position:relative}
+.account-content[data-reserve-height]{min-block-size:var(--account-content-height,0px)}
 .account-access{display:grid;gap:1rem;min-width:0;max-width:38rem;margin:2rem auto}
 .account-access p{font-size:1rem;line-height:1.6}
 .account-action-row{display:flex;flex-wrap:wrap;gap:.625rem}

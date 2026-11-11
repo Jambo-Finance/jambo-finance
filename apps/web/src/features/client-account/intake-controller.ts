@@ -1,4 +1,4 @@
-import type { IntakeAnswers, IntakeDraftSummary, IntakeRecord, IntakeResult } from './intake-contracts';
+import type { IntakeAnswers, IntakeDraftSummary, IntakeListResult, IntakeRecord, IntakeResult } from './intake-contracts';
 import { IntakeRequestError, type IntakeClient } from './intake-client';
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'unconfirmed' | 'conflict' | 'error';
@@ -147,7 +147,7 @@ export function createIntakeController(client: IntakeClient, options: {
     } catch (error) { if (current(epoch, actor)) failRead(error, drafts); }
     return false;
   }
-  async function loadDrafts(expectedViewerUserId: string, view: IntakeView) {
+  async function loadDrafts(expectedViewerUserId: string, view: IntakeView, admission?: IntakeListResult | null) {
     if (disposed) return;
     if (!expectedViewerUserId.trim()) { invalidate(); return; }
     remember();
@@ -156,7 +156,9 @@ export function createIntakeController(client: IntakeClient, options: {
     const actor = viewer, { epoch, signal } = begin(actor, 'checking');
     if (!current(epoch, actor)) return;
     try {
-      const result = await client.list(view === 'dashboard' ? { includeProgress: true } : {}, signal);
+      const result = admission === undefined
+        ? await client.list(view === 'dashboard' ? { includeProgress: true } : {}, signal) : admission;
+      if (result === null) { failRead(new IntakeRequestError('INTAKE_UNAVAILABLE', 503)); return; }
       if (!resultViewer(result, epoch, actor)) return;
       if (view === 'dashboard') {
         update({ phase: 'summary', drafts: result.drafts, busy: false });
@@ -314,7 +316,7 @@ export function createIntakeController(client: IntakeClient, options: {
   }
   return { getSnapshot: () => state, getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    loadDashboard: (expectedViewerUserId: string) => loadDrafts(expectedViewerUserId, 'dashboard'),
+    loadDashboard: (expectedViewerUserId: string, admission?: IntakeListResult | null) => loadDrafts(expectedViewerUserId, 'dashboard', admission),
     openDashboard, usePreparedDashboardIntake, dashboardPendingSaveCaseId,
     open, select, createOrResume, edit, discardUnsavedAnswers, save, retrySave, reload, conceal, invalidate, dispose };
 }

@@ -7,12 +7,38 @@ import type { AccountProfile } from '../../features/authentication/account-contr
 import type { SessionLockInput } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
-import { recheckCurrentSession, resolveCurrentSession } from './current-session';
+import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { lockCurrentSignIn, readSessionPolicyStatus, recheckSessionAccess } from './session-access';
+import type { AuthenticationTransaction } from './transaction-scope';
 export { recordAccountSessionActivity } from './session-access';
 
 function unavailable(): APIError {
   return new APIError('SERVICE_UNAVAILABLE', { code: 'ACCOUNT_UNAVAILABLE' });
+}
+
+/** The caller already holds the user lock and has admitted this request binding. */
+export async function readOwnAccountProfileInTransaction(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+): Promise<AccountProfile> {
+  const [account] = await transaction.select({
+    id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified,
+    // Bind the authenticated ID explicitly: Drizzle's select projection
+    // unqualifies column references inside SQL, so an inner "id" would
+    // otherwise resolve to passkey.id rather than the outer user.id.
+    hasPasskey: sql<boolean>`EXISTS (SELECT 1 FROM ${passkey} WHERE ${passkey.userId} = ${binding.userId})`,
+  }).from(user).where(eq(user.id, binding.userId));
+  if (!account || account.emailVerified !== true) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+
+  // Final check after any resource-lock wait on this connection.
+  const policy = await selectAccountSessionPolicy(transaction, binding.userId);
+  const session = await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
+  return {
+    viewer: { userId: binding.userId, sessionId: binding.sessionId },
+    account: { id: account.id, name: account.name, email: account.email, emailVerified: true },
+    security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: account.hasPasskey },
+    session,
+  };
 }
 
 /** Read-only own-account projection; no roles, credentials or identity decisions. */
@@ -27,27 +53,7 @@ export async function readOwnAccountProfile(headers: Headers): Promise<AccountPr
       await recheckCurrentSession(transaction, binding);
       const policy = await selectAccountSessionPolicy(transaction, binding.userId);
       await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
-
-      const [account] = await transaction.select({
-        id: user.id, name: user.name, email: user.email, emailVerified: user.emailVerified,
-        // Bind the authenticated ID explicitly: Drizzle's select projection
-        // unqualifies column references inside SQL, so an inner "id" would
-        // otherwise resolve to passkey.id rather than the outer user.id.
-        hasPasskey: sql<boolean>`EXISTS (SELECT 1 FROM ${passkey} WHERE ${passkey.userId} = ${binding.userId})`,
-      }).from(user).where(eq(user.id, binding.userId));
-      if (!account || account.emailVerified !== true) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
-
-      // Read and return only after a final current-session/proof/deadline check.
-      // The user lock preserves membership, factor and recovery acknowledgement
-      // writers; application policy is selected again on this same connection.
-      const currentPolicy = await selectAccountSessionPolicy(transaction, binding.userId);
-      const session = await recheckSessionAccess(transaction, binding, { policy: currentPolicy, action: 'resource' });
-      return {
-        viewer: { userId: binding.userId, sessionId: binding.sessionId },
-        account: { id: account.id, name: account.name, email: account.email, emailVerified: true },
-        security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: account.hasPasskey },
-        session,
-      };
+      return readOwnAccountProfileInTransaction(transaction, binding);
     }, { isolationLevel: 'read committed' });
   } catch (error) {
     if (isAPIError(error) && (error.statusCode === 401 || error.statusCode === 403)) {

@@ -32,6 +32,10 @@ function safeStatus(value: unknown, acceptClient: boolean): SessionPolicyStatus 
   return Object.freeze({ ...value }) as SessionPolicyStatus;
 }
 
+export function readAccountSessionStatus(value: unknown): SessionPolicyStatus {
+  return safeStatus(value, true);
+}
+
 /** Same-origin browser transport. The cookie is the caller identity. */
 function createSessionHttpPort(base: string, acceptClient: boolean): AccountSessionPort {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(base)) throw new Error('The session policy endpoint must be a same-origin absolute path.');

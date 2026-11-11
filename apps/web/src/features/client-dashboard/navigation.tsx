@@ -48,18 +48,19 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
   </header>;
 }
 
-export function ClientDashboardLinks({ labels, viewer, signInId, policy }: {
+export function ClientDashboardLinks({ labels, viewer, signInId, policy, admittedStaff }: {
   labels: DashboardLabels['navigation'];
   viewer: AccountProfile['viewer'];
   signInId: AccountProfile['session']['signInId'];
   policy: AccountProfile['session']['policy'];
+  admittedStaff: boolean | null;
 }) {
   const { userId, sessionId } = viewer;
   const [staffAdmission, setStaffAdmission] = useState(false);
   useEffect(() => {
     // Timing narrows when to ask; only the current Staff service admission
     // can show this affordance. The Staff route rechecks its own access.
-    if (policy === 'client' || !signInId) return;
+    if (admittedStaff !== null || policy === 'client' || !signInId) return;
     const request = new AbortController();
     void createWorkspaceClient().admission(request.signal).then(admission => {
       if (!request.signal.aborted && admission.viewer.userId === userId
@@ -70,10 +71,10 @@ export function ClientDashboardLinks({ labels, viewer, signInId, policy }: {
       // Staff access is independent of the client's own Dashboard.
     });
     return () => request.abort();
-  }, [userId, sessionId, signInId, policy]);
+  }, [admittedStaff, userId, sessionId, signInId, policy]);
 
   return <div className='client-dashboard-links'>
     <Link href='/home' prefetch={false}>{labels.home}</Link>
-    {staffAdmission && <Link href='/staff' prefetch={false}>{labels.staff}</Link>}
+    {(admittedStaff ?? staffAdmission) && <Link href='/staff' prefetch={false}>{labels.staff}</Link>}
   </div>;
 }

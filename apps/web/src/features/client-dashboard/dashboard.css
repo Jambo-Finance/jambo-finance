@@ -107,6 +107,28 @@
   to { opacity: 1; }
 }
 
+.client-dashboard.dashboard-skeleton {
+  max-block-size: var(--account-content-height, none);
+  overflow: clip;
+}
+
+.dashboard-skeleton-fill {
+  background: var(--border);
+}
+
+.account-main[data-dashboard] .account-access-check p {
+  inline-size: 100%;
+  justify-items: end;
+}
+
+.account-main[data-dashboard] .account-access-check p:empty::before {
+  inline-size: 5.625rem;
+  block-size: 2.75rem;
+  border-radius: .5rem;
+  background: var(--border);
+  content: '';
+}
+
 .client-dashboard .dashboard-progress {
   display: grid;
   justify-items: start;

@@ -1,29 +1,41 @@
 'use client';
 
-import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import { sessionChangeChannel, type StaffSessionController } from './controller';
 import type { StaffSessionLabels } from './labels';
 import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */
-export function StaffSessionPanel({ controller, labels, onReauthenticate, enabled = true }: {
+export function StaffSessionPanel({ controller, labels, onReauthenticate, enabled = true, checkOnWindowFocus = true }: {
   controller: StaffSessionController;
   labels: StaffSessionLabels;
   onReauthenticate: () => void;
   enabled?: boolean;
+  checkOnWindowFocus?: boolean;
 }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const heading = useRef<HTMLHeadingElement>(null);
   const channel = useRef<BroadcastChannel | null>(null);
+  const needsForegroundCheck = useRef(true);
+  const checkOnReturn = useCallback(() => {
+    if (document.visibilityState !== 'visible' || !needsForegroundCheck.current) return;
+    needsForegroundCheck.current = false;
+    void controller.resume();
+  }, [controller]);
   useEffect(() => {
     if (!enabled) { controller.conceal(); return; }
     const visible = () => document.visibilityState === 'visible';
-    const visibility = () => { if (visible()) void controller.resume(); else controller.conceal(); };
-    const focus = () => { if (visible()) void controller.resume(); };
+    needsForegroundCheck.current = true;
+    const visibility = () => {
+      if (visible()) checkOnReturn();
+      else {
+        needsForegroundCheck.current = true;
+        controller.conceal();
+      }
+    };
     const activity = (event: Event) => { if (visible() && event.isTrusted) void controller.activity(); };
     document.addEventListener('visibilitychange', visibility);
-    window.addEventListener('focus', focus);
     for (const name of ['keydown', 'pointerdown', 'submit']) document.addEventListener(name, activity, { capture: true });
     let stopChanges = () => {};
     if (typeof BroadcastChannel !== 'undefined') {
@@ -39,14 +51,23 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
         stopChanges = controller.subscribeChanges(() => activeChannel.postMessage('changed'));
       } catch { channel.current = null; }
     }
-    if (visible()) void controller.resume(); else controller.conceal();
+    // Wait out React's development effect replay before dispatching the first request.
+    let mounted = true;
+    if (visible()) queueMicrotask(() => { if (mounted) checkOnReturn(); });
+    else visibility();
     return () => {
+      mounted = false;
       document.removeEventListener('visibilitychange', visibility);
-      window.removeEventListener('focus', focus);
       for (const name of ['keydown', 'pointerdown', 'submit']) document.removeEventListener(name, activity, { capture: true });
       stopChanges(); channel.current?.close(); channel.current = null; controller.conceal();
     };
-  }, [controller, enabled]);
+  }, [checkOnReturn, controller, enabled]);
+  useEffect(() => {
+    if (!enabled || !checkOnWindowFocus) return;
+    const focus = () => { if (document.visibilityState === 'visible') void controller.resume(); };
+    window.addEventListener('focus', focus);
+    return () => window.removeEventListener('focus', focus);
+  }, [checkOnWindowFocus, controller, enabled]);
   useEffect(() => {
     const delay = controller.nextCheckDelay();
     if (delay === null) return;
