@@ -11,6 +11,7 @@ import { checkAuthenticatorRaces } from './authenticator-race-cases.mjs';
 import { checkAuthenticatorDisable } from './authenticator-disable-cases.mjs';
 import { checkPendingChallenges } from './pending-challenge-cases.mjs';
 import { checkAuthenticatorVersions } from './authenticator-version-cases.mjs';
+import { checkAuthenticatorReplacement } from './authenticator-replacement-cases.mjs';
 import { checkCurrentSessions } from './current-session-cases.mjs';
 import { checkLogoutConfirmation } from './logout-cases.mjs';
 import { checkLogoutRotations } from './logout-rotation-cases.mjs';
@@ -43,11 +44,12 @@ const { symmetricDecrypt } = await import(pathToFileURL(appRequire.resolve('bett
 const { createOTP } = authRequire('@better-auth/utils/otp');
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(appRequire.resolve('better-auth')), '../package.json'), 'utf8')).version;
 assert.equal(packageVersion, '1.7.19');
-const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset', '--email-verification-otp', '--account-access'];
+const modes = ['--authenticator-race', '--authenticator-disable', '--authenticator-replacement', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset', '--email-verification-otp', '--account-access'];
 const [mode, ...extraArguments] = process.argv.slice(2);
 assert(modes.includes(mode) && extraArguments.length === 0, 'Choose one supported suite through the authentication test runner');
 const authenticatorRace = mode === '--authenticator-race';
 const authenticatorDisable = mode === '--authenticator-disable';
+const authenticatorReplacement = mode === '--authenticator-replacement';
 const pendingChallenge = mode === '--pending-challenge';
 const authenticatorVersion = mode === '--authenticator-version';
 const currentSession = mode === '--current-session';
@@ -58,7 +60,7 @@ const emailVerificationOTP = mode === '--email-verification-otp';
 const accountAccess = mode === '--account-access';
 const recoveryCodes = mode === '--exact-batch-disposable';
 const concurrentFixture = !recoveryCodes;
-const usesApplicationGrants = emailVerificationOTP || accountAccess || recoveryCodes;
+const usesApplicationGrants = emailVerificationOTP || accountAccess || recoveryCodes || authenticatorReplacement;
 const usesRestrictedRuntime = passkeyPolicy || usesApplicationGrants;
 const raceDirectory = process.env.AUTH_RACE_DATA_DIRECTORY;
 const raceSocket = process.env.AUTH_RACE_SOCKET_DIRECTORY;
@@ -102,7 +104,7 @@ const beforeHashes = await hashes();
 const testFiles = (await fs.readdir(testDirectory)).filter((name) => name.endsWith('.mjs')).sort().map((name) => path.relative(root, path.join(testDirectory, name)).split(path.sep).join('/'));
 const testHashes = async () => Object.fromEntries(await Promise.all(testFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
 const beforeTestHashes = await testHashes();
-const fixtureName = accountAccess ? 'account-access-library-postgresql-probe' : emailVerificationOTP ? 'email-verification-otp-library-postgresql-probe' : passwordReset ? 'password-reset-library-postgresql-probe' : passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
+const fixtureName = authenticatorReplacement ? 'authenticator-replacement-library-postgresql-probe' : accountAccess ? 'account-access-library-postgresql-probe' : emailVerificationOTP ? 'email-verification-otp-library-postgresql-probe' : passwordReset ? 'password-reset-library-postgresql-probe' : passkeyPolicy ? 'passkey-policy-library-postgresql-probe' : logoutConfirmation ? 'logout-confirmation-library-postgresql-probe' : currentSession ? 'current-session-library-postgresql-probe' : authenticatorVersion ? 'authenticator-version-library-postgresql-probe' : pendingChallenge ? 'pending-challenge-library-postgresql-probe' : authenticatorDisable ? 'authenticator-disable-library-postgresql-probe' : authenticatorRace ? 'authenticator-race-library-postgresql-probe' : 'disposable-exact-batch-library-postgresql-probe';
 const key = '__jamboAuthenticationTest';
 const state = globalThis[key] = { captured: null, auth: null, emailAttempts: 0, networkAttempts: 0, failMetadata: false, failCiphertext: false, failAcknowledgement: false, metadataWrites: 0, ciphertextWrites: 0, generationBarrier: null, acknowledgementBarrier: null };
 state.resetEmails = [];
@@ -379,7 +381,8 @@ try {
   const authDirectory = path.join(app, 'src/server/authentication');
   await build({
     stdin: {
-      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { handlePasskeyManagementRequest } from './passkey-management-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';",
+      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { handlePasskeyManagementRequest } from './passkey-management-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';"
+        + (authenticatorReplacement ? "export { beginAuthenticatorReplacement, confirmAuthenticatorReplacement, cancelAuthenticatorReplacement } from './authenticator-replacement';" : ''),
       resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
     }, outfile: runtimePath,
     bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
@@ -403,7 +406,7 @@ try {
       }
       builder.onLoad({ filter: /.*/, namespace: 'probe' }, ({ path: module }) => ({ contents: {
         'server-only': '',
-        'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;},handler(request){return globalThis.${key}.auth.handler(request);}};}`,
+        'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;},get $context(){return globalThis.${key}.auth.$context;},handler(request){return globalThis.${key}.auth.handler(request);}};}`,
         'next-server': 'export function after(promise){return promise;}',
         database: `export function getDatabase(){return globalThis.${key}.database;}`,
         email: `export async function sendVerificationEmail(){globalThis.${key}.emailAttempts++;throw new Error('Email forbidden');}
@@ -470,7 +473,29 @@ try {
   state.auth = auth;
   context = await auth.$context;
 
-  if (accountAccess) {
+  if (authenticatorReplacement) {
+    await checkAuthenticatorReplacement({ check, client, context, request, seed, enable, verifyEnrollment, acknowledge,
+      headersFor, runtime, CookieJar, origin, password, createOTP, raceRequest,
+      async expireReplacement(id) {
+        const result = await client.query("UPDATE public.verification SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [id]);
+        assert.equal(result.rowCount, 1);
+      },
+      async failRevocation(work) {
+        let injected = false;
+        try {
+          return await raceRequest.run({ async query({ sql }, run) {
+            if (/^delete from "session".*"user_id"/i.test(sql)) {
+              injected = true;
+              throw new Error('Synthetic replacement session revocation failure');
+            }
+            return run();
+          } }, work);
+        } finally {
+          assert.equal(injected, true, 'The failure must reach the attempted session revocation.');
+        }
+      },
+    });
+  } else if (accountAccess) {
     await checkAccountAccess({ check, client, context, raceRequest, request, seed, enable, verifyEnrollment,
       runtime, headersFor, CookieJar, auth, origin, password, createOTP, symmetricDecrypt, nativeRuntimeIdentity });
     await checkPasskeyManagement({ check, client, context, raceRequest, request, seed, enable, verifyEnrollment,

@@ -132,6 +132,7 @@ if (process.argv[2] === '--web') {
 const suites = {
   verification: '--authenticator-race',
   cancellation: '--authenticator-disable',
+  replacement: '--authenticator-replacement',
   challenges: '--pending-challenge',
   versions: '--authenticator-version',
   session: '--current-session',

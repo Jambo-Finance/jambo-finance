@@ -121,6 +121,16 @@ unacknowledged batch can use this operation, while protected resources still
 require acknowledgement of the current batch. The existing response hook
 returns the committed version with the codes and marks the response no-store.
 
+The server-only authenticator replacement service stages an encrypted TOTP
+candidate in the existing verification table. The attempt belongs to the
+initiating session and active authenticator version. It expires at the first
+applicable proof or session deadline and accepts at most five incorrect codes.
+The service checks the current password and recent authenticator or passkey
+proof at start. Successful confirmation verifies the candidate, installs it,
+advances the authenticator version and revokes all native sessions in one
+transaction. The recovery batch and registered passkeys carry over. This
+service is exercised in the disposable fixture and has no mounted route.
+
 ## Why passkeys have a transaction wrapper
 
 `passkey-operations.ts` calls the maintained endpoints; it does not implement

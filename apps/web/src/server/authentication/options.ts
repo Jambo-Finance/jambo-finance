@@ -4,6 +4,11 @@ import { APIError } from 'better-auth/api';
 import { twoFactor } from 'better-auth/plugins/two-factor';
 import { sessionLifetimeSeconds } from './session-policy';
 
+export const authenticatorOptions = {
+  issuer: 'JamboFinance',
+  totpOptions: { digits: 6, period: 30 },
+} as const;
+
 export const emailVerificationOTPOptions = {
   otpLength: 6,
   expiresIn: 300,
@@ -123,9 +128,7 @@ export const authenticationOptions = {
       },
     },
 
-    twoFactor({
-      issuer: 'JamboFinance',
-    }),
+    twoFactor(authenticatorOptions),
 
     passkey({
       authenticatorSelection: {
