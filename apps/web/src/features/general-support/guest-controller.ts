@@ -83,16 +83,16 @@ export function createGuestSupportController(port: GuestClient, options: {
   function currentBinding(binding: GuestBinding) {
     return sameGuestBinding(state.binding, binding) && proofDeadline !== null && now() < proofDeadline;
   }
-  function installClock(status: GuestStatus, request: Request) {
+  function installClock(status: GuestStatus, started: number) {
     if (status.state === 'active' && status.binding) {
-      const deadline = request.started + Math.max(0, Math.min(1_800_000, Date.parse(status.binding.expiresAt) - Date.parse(status.serverNow)));
+      const deadline = started + Math.max(0, Math.min(1_800_000, Date.parse(status.binding.expiresAt) - Date.parse(status.serverNow)));
       proofDeadline = sameGuestBinding(state.binding, status.binding) && proofDeadline !== null ? Math.min(proofDeadline, deadline) : deadline;
       if (now() >= proofDeadline) { expire(); return false; }
     }
     if (status.state === 'challenge' && status.challenge) {
       if (state.challenge?.id !== status.challenge.id) challengeBlocked = false;
-      codeDeadline = request.started + Math.max(0, Math.min(600_000, Date.parse(status.challenge.expiresAt) - Date.parse(status.serverNow)));
-      resendDeadline = request.started + Math.max(0, Date.parse(status.challenge.resendAt) - Date.parse(status.serverNow));
+      codeDeadline = started + Math.max(0, Math.min(600_000, Date.parse(status.challenge.expiresAt) - Date.parse(status.serverNow)));
+      resendDeadline = started + Math.max(0, Date.parse(status.challenge.resendAt) - Date.parse(status.serverNow));
     }
     update({ clockRevision: state.clockRevision + 1 }); return true;
   }
@@ -144,14 +144,14 @@ export function createGuestSupportController(port: GuestClient, options: {
       const value = await port.request('read', { ticketId: bound.ticketId, after }, request.abort.signal);
       if (!active('read', request)) return;
       if (!sameGuestBinding(value.binding, bound) || value.ticket.id !== bound.ticketId) { denied('bindingChanged'); return; }
-      if (!installClock(value, request) || !active('read', request) || !currentBinding(bound)) return;
+      if (!installClock(value, request.started) || !active('read', request) || !currentBinding(bound)) return;
       if (value.nextAfter !== null && BigInt(value.nextAfter) <= BigInt(after)) { clear('unavailable', 'unavailable'); return; }
       const messages = more || acknowledged ? ordered([...(previous?.messages ?? []), ...value.messages, ...(acknowledged ? [acknowledged] : [])]) : value.messages;
       update({ phase: 'ticket', view: { ...value, messages }, loadingMore: false, refreshRequired: false });
     } catch (error) { if (active('read', request)) failure(error); }
   }
-  async function adopt(value: GuestStatus, request: Request) {
-    if (!installClock(value, request)) return;
+  async function adopt(value: GuestStatus, started: number) {
+    if (!installClock(value, started)) return;
     if (value.state === 'required') { update({ phase: 'required', binding: null, challenge: null, ticketCreated: false }); return; }
     if (value.state === 'challenge') {
       update({ phase: 'challenge', binding: null, challenge: value.challenge, ticketCreated: false,
@@ -173,9 +173,35 @@ export function createGuestSupportController(port: GuestClient, options: {
     try {
       const value = await port.request('status', targetTicketId ? { ticketId: targetTicketId } : {}, request.abort.signal);
       if (!active('status', request)) return null;
-      await adopt(value, request);
+      await adopt(value, request.started);
       return active('status', request) && state.phase !== 'checking' ? outcome('status') : null;
     } catch (error) { if (active('status', request)) failure(error); return null; }
+  }
+  async function acceptChallenge(value: GuestStatus, write: Request, started = write.started): Promise<GuestOutcome | null> {
+    pending = null;
+    update({ busy: false, uncertain: false, pendingOperation: null, code: '', notice: 'codeNotice' });
+    if (!active('write', write)) return null;
+    await adopt(value, started);
+    if (active('write', write)) contextChanged();
+    return active('write', write) ? outcome('challenge') : null;
+  }
+  async function recoverChallenge(input: GuestInput['challenge'], write: Request): Promise<GuestOutcome | null> {
+    const { ticketId, requestId: challengeRequestId } = input;
+    for (const delayMs of [0, 250, 750, 1500]) {
+      if (delayMs) await new Promise<void>(resolve => setTimeout(resolve, delayMs));
+      if (!active('write', write)) return null;
+      const started = now();
+      const signal = AbortSignal.any([write.abort.signal, AbortSignal.timeout(1500)]);
+      let value: GuestStatus;
+      try {
+        value = await port.request('status', { ...(ticketId ? { ticketId } : {}), challengeRequestId }, signal);
+      } catch {
+        continue;
+      }
+      if (!active('write', write)) return null;
+      if (!signal.aborted && value.state === 'challenge' && value.challenge) return acceptChallenge(value, write, started);
+    }
+    return null;
   }
   async function execute(command: Command): Promise<GuestOutcome | null> {
     if (state.busy) return null;
@@ -199,10 +225,10 @@ export function createGuestSupportController(port: GuestClient, options: {
           const status = await port.request('status', targetTicketId ? { ticketId: targetTicketId } : {}, bootstrap.abort.signal);
           if (!active('write', request) || !active('status', bootstrap)) return null;
           if (status.state === 'active' && status.binding) {
-            if (!installClock(status, bootstrap)) return null;
+            if (!installClock(status, bootstrap.started)) return null;
             update({ phase: 'mismatch', binding: status.binding, ticketCreated: status.ticketCreated, notice: 'bindingChanged' });
           } else {
-            await adopt(status, bootstrap);
+            await adopt(status, bootstrap.started);
             if (active('status', bootstrap) && status.state === 'required') update({ notice: 'closed' });
           }
         } catch {
@@ -212,14 +238,11 @@ export function createGuestSupportController(port: GuestClient, options: {
         return active('write', request) ? outcome('close') : null;
       }
       if (command.operation === 'challenge') {
-        pending = null; update({ busy: false, uncertain: false, pendingOperation: null, code: '', notice: 'codeNotice' });
-        await adopt(value, request);
-        if (active('write', request)) contextChanged();
-        return active('write', request) ? outcome('challenge') : null;
+        return acceptChallenge(value, request);
       }
       if (command.operation === 'verify') {
         pending = null; update({ busy: false, uncertain: false, pendingOperation: null, code: '', email: '', notice: null });
-        await adopt(value, request);
+        await adopt(value, request.started);
         if (active('write', request)) contextChanged();
         return active('write', request) && state.phase !== 'mismatch' ? outcome('verify') : null;
       }
@@ -229,14 +252,23 @@ export function createGuestSupportController(port: GuestClient, options: {
           && (!receipt.message || receipt.message.body !== command.input.body || receipt.message.author.role !== 'guest'))) {
         denied('bindingChanged'); return null;
       }
-      if (!installClock(receipt, request) || !active('write', request)) return null;
+      if (!installClock(receipt, request.started) || !active('write', request)) return null;
       pending = null;
       update({ busy: false, uncertain: false, pendingOperation: null, code: '', subject: '', body: '', ticketCreated: true,
         notice: command.operation === 'create' ? 'savedRequest' : command.operation === 'reply' ? 'savedReply' : 'savedReopen', refreshRequired: true });
       if (command.operation === 'reply' && receipt.message) await read(false, receipt.message); else await read();
       if (!active('write', request) || !currentBinding(expected)) return null;
       return outcome(command.operation, receipt.ticketId);
-    } catch (error) { if (active('write', request)) failure(error, true); return null; }
+    } catch (error) {
+      if (!active('write', request)) return null;
+      if (command.operation === 'challenge'
+        && (!(error instanceof GuestSupportRequestError) || error.statusCode === 0 || error.statusCode === 408 || error.statusCode >= 500)) {
+        const recovered = await recoverChallenge(command.input, request);
+        if (recovered || !active('write', request)) return recovered;
+      }
+      failure(error, true);
+      return null;
+    }
   }
   const command = <Operation extends WriteOperation>(operation: Operation, input: GuestInput[Operation]) =>
     execute(Object.freeze({ operation, input: Object.freeze({ ...input }) }) as Command);

@@ -26,6 +26,7 @@ test-results/
 
 # Environment values stay local; sanitized templates remain versioned
 **/web.env
+**/worker.env
 .env
 .env.*
 !.env.example

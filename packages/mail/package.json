@@ -52,6 +52,11 @@
       "import": "./dist/migrations.js",
       "default": "./dist/migrations.js"
     },
+    "./wake": {
+      "types": "./dist/wake.d.ts",
+      "import": "./dist/wake.js",
+      "default": "./dist/wake.js"
+    },
     "./render": {
       "types": "./dist/render.d.ts",
       "import": "./dist/render.js",

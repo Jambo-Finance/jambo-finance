@@ -1,29 +1,45 @@
 # Application mail worker
 
-Node24 standalone compiled TypeScript consumes `@jambo-finance/mail`, `pg` and
-pg-boss12.38.1. One supervised process uses concurrency1, a two-connection pg-boss
-pool and a separate two-connection bounded business-read/receipt pool. No Next
-module is imported. No web request launches this worker.
+The standalone TypeScript worker uses Node 24, `@jambo-finance/mail`, `pg` and
+pg-boss 12.38.1. One supervised process waits on a private Unix socket. Startup,
+acknowledged mail work, and known retry or expiry deadlines start a drain.
+During a drain, pg-boss and the delivery repository each use a pool capped at two
+connections. The worker stops pg-boss and closes both pools before reporting
+idle. The socket stays available, and reading its status performs zero SQL.
 
-Configuration is private process environment: existing `DATABASE_URL` and SES
-settings, independent base64 `MAIL_DELIVERY_KEY`, canonical `PUBLIC_APP_ORIGIN`,
-and an **explicit** `MAIL_POLL_SECONDS` integer1–300. All local, configured ngrok
-and main-site web instances sharing the development queue use that same
-`PUBLIC_APP_ORIGIN` for outbound links, matching this worker. Their per-instance
-`BETTER_AUTH_URL` continues to own request transport, cookies and origin checks;
-it does not select outbound links. A mismatching saved mail origin is skipped.
-There is no silently selected
-latency/cost setting. LISTEN/NOTIFY is disabled. Polling/queue maintenance can keep
-Neon active, so delayed pickup and active-compute cost must be accepted together.
-Source is not a provider configuration or permission to run against a retained DB.
+Configure `DATABASE_URL`, SES settings, the independent base64
+`MAIL_DELIVERY_KEY`, canonical `PUBLIC_APP_ORIGIN`, and these private process
+settings before running `pnpm --filter @jambo-finance/worker start`:
+
+| Setting | Accepted values and use |
+| --- | --- |
+| `MAIL_WAKE_SOCKET_PATH` | Absolute normalized Unix socket path, at most 100 bytes. The containing directory belongs to the worker and has mode 0700. The socket has mode 0600. Share the worker UID and socket directory with the deployed web process. |
+| `MAIL_POLL_SECONDS` | Explicit integer 1–300. Used for a due row that cannot yet be claimed, and as the basis for failure backoff. An empty queue schedules no poll. |
+| `MAIL_WORKER_CONCURRENCY` | Integer 1–32, default 1. Limits concurrent queue jobs in the one process. |
+| `MAIL_SEND_STARTS_PER_SECOND` | Integer 1–100, default 1. Spaces all SES submission starts across jobs and drains. |
+
+All configured local, ngrok and deployed producers use the same outbound
+`PUBLIC_APP_ORIGIN`. The deployed producer and operator replay use the private
+socket. Remote producers use the dedicated 32-byte canonical base64
+`MAIL_WAKE_RELAY_SECRET` and a signed empty POST to the configured origin's
+`/api/mail-worker/wake` endpoint. The deployed relay uses its local socket.
+The shared transaction advisory lock covers producer commit or rollback. An
+acknowledged wake survives a web process crash because the separate worker waits
+for the transaction before scanning the queue. A worker restart also reconciles
+the queue through the same lock. A failed wake acknowledgement rolls back the
+configured producer's mail transaction.
 
 Before activation, the deployment/migrator owner must separately install the
 reviewed queue schema/version, standard `application-mail` queue, delivery/guest
 tables and narrow roles against the explicit target. Worker startup
 uses `migrate:false`/`createSchema:false`; it does not create tables or grants.
-Exactly one replica is required for the initial1submission/second process-local
-pace. The source does not establish aggregate quotas across replicas or unrelated
-Auth senders. Current sandbox recipient/quota restrictions remain real gates.
+Run one sender replica and set the rate within the verified SES allocation after
+allowing capacity for Auth mail. The worker reads tuning at startup. To apply
+new values, use the owner-controlled worker runtime environment and a supervised
+restart. The private status snapshot exposes effective values, phase, the last
+observed queue size and age, and the last recorded outcome. Staff Workspace
+allows both current Admins to read this snapshot. Keep the dated queue
+observation separate from current process liveness.
 
 Processing commits a short delivery-row claim/token/60second lease, performs
 bounded current source/contact/proof reads, renders, rechecks and invokes SES
@@ -33,10 +49,11 @@ attempt token, so a stale worker cannot replace a newer outcome. The network cal
 cannot be atomic with revocation; a code sent just before expiry/revocation still
 must pass the independent live proof checks and grants no account authority.
 
-Queue expiry120seconds, six total automatic attempts, exponential retry30seconds
-capped900seconds and bounded row leases provide recovery. SIGTERM/SIGINT stops
-fetching and asks pg-boss to drain; a killed process recovers through queue/row
-expiry. A successful saved acceptance makes a lost queue acknowledgement harmless.
+Queue expiry of 120 seconds, six total automatic attempts, exponential retry
+starting at 30 seconds and capped at 900 seconds, and bounded row leases provide
+recovery. SIGTERM/SIGINT stops wake admission and fetching, aborts current attempts
+and closes the socket and pools. A killed worker recovers through queue and row
+expiry. A saved acceptance makes a lost queue acknowledgement harmless.
 Acceptance without a saved receipt is **ambiguous** and may duplicate on retry.
 No claim of inbox delivery or exactly-once email is made.
 

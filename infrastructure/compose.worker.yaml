@@ -1,0 +1,44 @@
+name: jambo-finance-worker
+
+services:
+  worker:
+    container_name: jambo-finance-worker
+    image: '${WORKER_IMAGE:?Set WORKER_IMAGE to the reviewed worker image}'
+    platform: linux/amd64
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    read_only: true
+
+    env_file:
+      - path: ./worker.env
+        required: true
+        format: raw
+    environment:
+      AWS_EC2_METADATA_DISABLED: 'true'
+      MAIL_WAKE_SOCKET_PATH: /run/jambo-finance-mail/worker.sock
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    healthcheck:
+      test: ['CMD', 'node', '/app/check-mail-worker.mjs']
+      interval: 10s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+    logging:
+      driver: local
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+    volumes:
+      - mail-socket:/run/jambo-finance-mail
+
+volumes:
+  mail-socket:
+    name: jambo-finance-mail-socket

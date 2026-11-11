@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Build, test, and publish both images (main only)
+        description: Build, test, and publish the release images (main only)
         type: boolean
         default: false
       deploy:
-        description: Build, test, publish, and deploy both images (main only)
+        description: Build, test, publish, and deploy the release images (main only)
         type: boolean
         default: false
       ssh_check:
@@ -37,7 +37,7 @@ defaults:
 
 jobs:
   validate:
-    name: Validate web and Nginx
+    name: Validate web, Nginx and mail worker
     if: github.event_name != 'workflow_dispatch' || !inputs.ssh_check
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -79,21 +79,33 @@ jobs:
       - name: Check web types
         run: pnpm --filter @jambo-finance/web typecheck
 
+      - name: Compile and test the mail worker
+        run: |
+          pnpm --filter @jambo-finance/mail test
+          pnpm --filter @jambo-finance/worker build
+          pnpm --filter @jambo-finance/worker test
+
       - name: Validate the production Compose definitions
         env:
           WEB_IMAGE: jambo-finance-web:ci
           PROXY_IMAGE: jambo-finance-nginx:ci
+          WORKER_IMAGE: jambo-finance-worker:ci
           TLS_GID: '65534'
         run: |
           # Structural validation must not require or render private host settings.
           # Some Compose versions still check env-file existence before resolution.
           docker compose version
-          test ! -e infrastructure/web.env
-          test ! -L infrastructure/web.env
-          (umask 077; set -C; : > infrastructure/web.env)
-          trap 'rm -f -- infrastructure/web.env' EXIT
+          for env_file in infrastructure/web.env infrastructure/worker.env; do
+            test ! -e "$env_file"
+            test ! -L "$env_file"
+          done
+          trap 'rm -f -- infrastructure/web.env infrastructure/worker.env' EXIT
+          (umask 077; set -C; : > infrastructure/web.env; : > infrastructure/worker.env)
           docker compose --file infrastructure/compose.web.yaml config --quiet --no-env-resolution
+          docker compose --file infrastructure/compose.web.yaml --file infrastructure/compose.web-mail.yaml \
+            config --quiet --no-env-resolution
           docker compose --file infrastructure/compose.nginx.yaml config --quiet
+          docker compose --file infrastructure/compose.worker.yaml config --quiet --no-env-resolution
 
       # Main image builds/tests belong to the publish job. PRs and manual branch
       # checks retain packaging feedback without building a main release twice.
@@ -107,6 +119,11 @@ jobs:
         timeout-minutes: 10
         run: docker build --platform linux/amd64 --tag jambo-finance-nginx:ci apps/nginx
 
+      - name: Build the mail worker runtime image
+        if: github.ref != 'refs/heads/main'
+        timeout-minutes: 10
+        run: docker build --platform linux/amd64 --tag jambo-finance-worker:ci --file apps/worker/Dockerfile .
+
       - name: Check Nginx access and error log privacy
         if: github.ref != 'refs/heads/main'
         timeout-minutes: 3
@@ -119,8 +136,13 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/smoke-containers.sh jambo-finance-web:ci jambo-finance-nginx:ci
 
+      - name: Verify mail worker health and its private wake socket
+        if: github.ref != 'refs/heads/main'
+        timeout-minutes: 5
+        run: bash scripts/ci/smoke-mail-worker.sh jambo-finance-worker:ci jambo-finance-web:ci
+
   publish:
-    name: Publish tested web and Nginx images
+    name: Publish tested web, Nginx and mail worker images
     needs: validate
     if: >-
       github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
@@ -136,6 +158,7 @@ jobs:
     outputs:
       web_image: ${{ steps.release.outputs.web_image }}
       proxy_image: ${{ steps.release.outputs.proxy_image }}
+      worker_image: ${{ steps.release.outputs.worker_image }}
       source_revision: ${{ steps.release.outputs.source_revision }}
 
     steps:
@@ -154,6 +177,7 @@ jobs:
           tag="sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           printf 'WEB_IMAGE=ghcr.io/jambo-finance/web:%s\n' "$tag" >> "$GITHUB_ENV"
           printf 'PROXY_IMAGE=ghcr.io/jambo-finance/nginx:%s\n' "$tag" >> "$GITHUB_ENV"
+          printf 'WORKER_IMAGE=ghcr.io/jambo-finance/worker:%s\n' "$tag" >> "$GITHUB_ENV"
 
       - name: Check private package destinations
         env:
@@ -166,12 +190,11 @@ jobs:
             Authorization: `Bearer ${GH_TOKEN}`,
             'X-GitHub-Api-Version': '2026-03-10'
           };
-          // New packages default to private. Refuse to update an existing public package.
-          for (const name of ['web', 'nginx']) {
+          // The owner provisions new packages separately. An inaccessible package can also return 404.
+          for (const name of ['web', 'nginx', 'worker']) {
             const url = `${GITHUB_API_URL}/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${name}`;
             const response = await fetch(url, {headers, signal: AbortSignal.timeout(15000)});
-            if (response.status === 404) continue;
-            if (!response.ok) throw new Error(`Cannot verify ${name} package privacy: HTTP ${response.status}`);
+            if (response.status !== 200) throw new Error(`Cannot verify ${name} package privacy: HTTP ${response.status}`);
             const metadata = await response.json();
             if (metadata.visibility !== 'private') throw new Error(`The existing ${name} package must be private before publication.`);
           }
@@ -211,6 +234,16 @@ jobs:
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             apps/nginx
 
+      - name: Build the mail worker runtime image with Docker cache
+        timeout-minutes: 10
+        run: |
+          docker buildx build --load --platform linux/amd64 --tag "$WORKER_IMAGE" \
+            --cache-from type=registry,ref=ghcr.io/jambo-finance/worker:buildcache \
+            --cache-to type=registry,ref=ghcr.io/jambo-finance/worker:buildcache,mode=max,ignore-error=true \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --file apps/worker/Dockerfile .
+
       - name: Verify the finished containers together
         timeout-minutes: 3
         run: bash scripts/ci/smoke-containers.sh "$WEB_IMAGE" "$PROXY_IMAGE"
@@ -221,33 +254,44 @@ jobs:
           NODE_TEST_IMAGE: ${{ env.WEB_IMAGE }}
         run: node scripts/ci/test-nginx-logging.mjs "$PROXY_IMAGE"
 
+      - name: Verify mail worker health and its private wake socket
+        timeout-minutes: 5
+        run: bash scripts/ci/smoke-mail-worker.sh "$WORKER_IMAGE" "$WEB_IMAGE"
+
       - name: Publish tested images and record the release
         id: release
         timeout-minutes: 5
         run: |
           docker push "$WEB_IMAGE"
           docker push "$PROXY_IMAGE"
+          docker push "$WORKER_IMAGE"
 
           web_digest=$(docker buildx imagetools inspect "$WEB_IMAGE" --format '{{.Manifest.Digest}}')
           proxy_digest=$(docker buildx imagetools inspect "$PROXY_IMAGE" --format '{{.Manifest.Digest}}')
-          if ! [[ $web_digest =~ ^sha256:[0-9a-f]{64}$ && $proxy_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            printf 'The registry did not return two valid SHA256 manifest digests.\n' >&2
+          worker_digest=$(docker buildx imagetools inspect "$WORKER_IMAGE" --format '{{.Manifest.Digest}}')
+          if ! [[ $web_digest =~ ^sha256:[0-9a-f]{64}$ &&
+                  $proxy_digest =~ ^sha256:[0-9a-f]{64}$ &&
+                  $worker_digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            printf 'The registry did not return three valid SHA256 manifest digests.\n' >&2
             exit 1
           fi
           web_reference="ghcr.io/jambo-finance/web@${web_digest}"
           proxy_reference="ghcr.io/jambo-finance/nginx@${proxy_digest}"
+          worker_reference="ghcr.io/jambo-finance/worker@${worker_digest}"
 
-          # Only a complete successful pair receives a release summary.
+          # Only a complete successful set receives a release summary.
           {
             printf 'Source commit: `%s`\n\n' "$GITHUB_SHA"
             printf '[Validation and publication run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
-            printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\n```\n\n' "$web_reference" "$proxy_reference"
-            printf 'Both images passed the container and logging checks before publication. Docker cache was enabled; build logs show individual cache hits. When selected, VPS deployment follows in the next job.\n'
+            printf '```dotenv\nWEB_IMAGE=%s\nPROXY_IMAGE=%s\nWORKER_IMAGE=%s\n```\n\n' \
+              "$web_reference" "$proxy_reference" "$worker_reference"
+            printf 'Web and Nginx passed the HTTPS and logging checks. The worker passed the isolated health and wake socket check. Build logs show cache hits. When selected, VPS deployment follows in the next job.\n'
           } >> "$GITHUB_STEP_SUMMARY"
-          printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\n' "$web_reference" "$proxy_reference"
+          printf 'WEB_IMAGE=%s\nPROXY_IMAGE=%s\nWORKER_IMAGE=%s\n' "$web_reference" "$proxy_reference" "$worker_reference"
           {
             printf 'web_image=%s\n' "$web_reference"
             printf 'proxy_image=%s\n' "$proxy_reference"
+            printf 'worker_image=%s\n' "$worker_reference"
             printf 'source_revision=%s\n' "$GITHUB_SHA"
           } >> "$GITHUB_OUTPUT"
 
@@ -278,6 +322,7 @@ jobs:
           DEPLOY_REQUESTED: ${{ github.event_name == 'push' || inputs.deploy }}
           WEB_IMAGE: ${{ needs.publish.outputs.web_image }}
           PROXY_IMAGE: ${{ needs.publish.outputs.proxy_image }}
+          WORKER_IMAGE: ${{ needs.publish.outputs.worker_image }}
           SOURCE_REVISION: ${{ needs.publish.outputs.source_revision }}
         # No checkout or build runs in the job that receives the VPS key.
         run: |
@@ -290,11 +335,12 @@ jobs:
               if ! [[ $DEPLOY_REQUESTED == true &&
                 $WEB_IMAGE =~ ^ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}$ &&
                 $PROXY_IMAGE =~ ^ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}$ &&
+                $WORKER_IMAGE =~ ^ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}$ &&
                 $SOURCE_REVISION =~ ^[0-9a-f]{40}$ && $SOURCE_REVISION == "$GITHUB_SHA" ]]; then
-                printf 'Deployment requires both tested digests and the current source commit.\n' >&2
+                printf 'Deployment requires all three tested digests and the current source commit.\n' >&2
                 exit 1
               fi
-              request="deploy $WEB_IMAGE $PROXY_IMAGE $SOURCE_REVISION"
+              request="deploy $WEB_IMAGE $PROXY_IMAGE $WORKER_IMAGE $SOURCE_REVISION"
               ;;
             *) printf 'Unknown restricted SSH mode.\n' >&2; exit 1 ;;
           esac
@@ -334,5 +380,5 @@ jobs:
           if [[ $SSH_MODE == check ]]; then
             printf 'Restricted SSH check passed. No images were built, published or deployed.\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            printf 'VPS helper completed the release request for `%s`, including health checks and retention. Its log records release acceptance and the retained rollback pair.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
+            printf 'VPS helper completed the release request for `%s`, including health checks and retention. Its log records release acceptance and the retained rollback release.\n' "$SOURCE_REVISION" >> "$GITHUB_STEP_SUMMARY"
           fi

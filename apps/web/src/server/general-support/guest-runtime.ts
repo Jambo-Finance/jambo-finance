@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { sql } from 'drizzle-orm';
-import { createDeliveryQueue, fromDrizzle } from '@jambo-finance/mail/queue';
+import { armMailWorker, createDeliveryQueue, fromDrizzle } from '@jambo-finance/mail/queue';
 import { readDeliveryKey } from '@jambo-finance/mail/crypto';
 import { createGuestRequestServices } from './guest-requests';
 import { generalSupportMailOrigin } from './mail-origin';
@@ -23,6 +23,7 @@ export function createGuestRuntime(environment: NodeJS.ProcessEnv = process.env)
   const queue = createDeliveryQueue({ deliveryKey: readDeliveryKey(environment.MAIL_DELIVERY_KEY) });
   const origin = generalSupportMailOrigin(environment);
   return createGuestRequestServices({ proofKey: proofKey!,
+    armProofDelivery: transaction => armMailWorker(fromDrizzle(transaction, sql), environment),
     enqueueProofCode: (transaction, input) => queue.enqueueProofCode(fromDrizzle(transaction, sql), { ...input, origin }),
     consumeProofCode: consumeGeneralSupportProofCode,
   });

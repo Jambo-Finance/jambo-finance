@@ -60,6 +60,8 @@ test('atomic producer places only delivery IDs in immediate and delayed pg-boss 
     locale: 'en', origin: record.origin, expiresAt: record.expiresAt, code: '123456' });
   const jobs = calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job'));
   assert.equal(jobs.length, 2);
+  assert.match(jobs[0].sql, /start_after,priority\)/);
+  assert.doesNotMatch(jobs[1].sql, /start_after,priority\)/);
   assert.notEqual(jobs[0].values[0], jobs[1].values[0]);
   for (const job of jobs) {
     assert.deepEqual(JSON.parse(job.values[2]), { deliveryId: record.id });

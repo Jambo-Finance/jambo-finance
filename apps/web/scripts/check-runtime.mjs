@@ -1,4 +1,5 @@
 // One-shot deployment preflight. It never imports the app, migrates or sends mail.
+import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
@@ -12,6 +13,7 @@ const forbiddenKeys = [
 ];
 const limits = [
   'Configuration checks do not prove the selected Neon branch or shared Auth-key compatibility.',
+  'Purpose-key checks do not prove independent generation or compatibility with existing proofs and queued ciphertext.',
   'Readiness checks do not prove complete schema/grants, SES authorization, delivery or credential renewal.',
 ];
 
@@ -23,6 +25,15 @@ function scalar(value) {
 function email(value) {
   return scalar(value) && value.length <= 320
     && /^[^@\s<>,]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(value);
+}
+
+// Match the maintained mail library's canonical base64 32-byte key contract.
+// Keep this checker dependency-free: CI runs it before installing packages.
+function purposeKey(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return false;
+  const decoded = Buffer.from(value, 'base64');
+  try { return decoded.length === 32 && decoded.toString('base64') === value; }
+  finally { decoded.fill(0); }
 }
 
 function database(value) {
@@ -54,6 +65,11 @@ export function validateRuntime(env) {
   const checks = {
     canonicalOrigin: check('BETTER_AUTH_URL_INVALID', env.BETTER_AUTH_URL === canonicalOrigin),
     authSecret: check('BETTER_AUTH_SECRET_INVALID', scalar(env.BETTER_AUTH_SECRET) && env.BETTER_AUTH_SECRET.length >= 32),
+    // Outbound mail links are independent of per-instance Auth transport. This
+    // deployed website has one selected public origin; local/ngrok keep theirs.
+    mailOrigin: check('PUBLIC_APP_ORIGIN_INVALID', env.PUBLIC_APP_ORIGIN === canonicalOrigin),
+    mailDeliveryKey: check('MAIL_DELIVERY_KEY_INVALID', purposeKey(env.MAIL_DELIVERY_KEY)),
+    supportProofKey: check('GENERAL_SUPPORT_PROOF_KEY_INVALID', purposeKey(env.GENERAL_SUPPORT_PROOF_KEY)),
     databaseUrl: check('DATABASE_URL_INVALID', Boolean(database(env.DATABASE_URL))),
     awsRegion: check('AWS_REGION_INVALID', env.AWS_REGION === 'us-east-2'),
     sesSender: check('SES_FROM_ADDRESS_INVALID', env.SES_FROM_ADDRESS === 'accounts@jambofinance.com'),
@@ -63,6 +79,15 @@ export function validateRuntime(env) {
       && env.HOSTNAME === '0.0.0.0' && env.PORT === '3000'),
     noOperatorOverrides: check('FORBIDDEN_RUNTIME_OVERRIDE', forbiddenKeys.every(key => env[key] === undefined)),
   };
+  const encodedAuthSecret = typeof env.BETTER_AUTH_SECRET === 'string'
+    ? Buffer.from(env.BETTER_AUTH_SECRET, 'utf8').toString('base64') : undefined;
+  checks.distinctPurposeKeys = checks.mailDeliveryKey && checks.supportProofKey
+    && env.MAIL_DELIVERY_KEY !== env.GENERAL_SUPPORT_PROOF_KEY
+    && [env.MAIL_DELIVERY_KEY, env.GENERAL_SUPPORT_PROOF_KEY]
+      .every(value => value !== env.BETTER_AUTH_SECRET && value !== encodedAuthSecret);
+  if (checks.mailDeliveryKey && checks.supportProofKey) {
+    check('PURPOSE_KEYS_REUSED', checks.distinctPurposeKeys);
+  }
   for (const key of ['SES_REPLY_TO_ADDRESS', 'SES_FEEDBACK_ADDRESS']) {
     check(`${key}_INVALID`, env[key] === undefined || env[key] === '' || email(env[key]));
   }

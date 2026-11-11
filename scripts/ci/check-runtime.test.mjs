@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -8,6 +9,9 @@ const marker = 'DISPOSABLE_PRIVATE_MARKER_$"_not_a_real_secret_12345';
 const valid = () => ({
   NODE_ENV: 'production', HOSTNAME: '0.0.0.0', PORT: '3000',
   BETTER_AUTH_URL: 'https://jambofinance.com', BETTER_AUTH_SECRET: marker,
+  PUBLIC_APP_ORIGIN: 'https://jambofinance.com',
+  MAIL_DELIVERY_KEY: Buffer.alloc(32, 7).toString('base64'),
+  GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 9).toString('base64'),
   DATABASE_URL: `postgresql://fixture_runtime:${encodeURIComponent(marker)}@ep-fixture-123-pooler.us-east-1.aws.neon.tech/fixture_db?sslmode=verify-full&channel_binding=require`,
   AWS_REGION: 'us-east-2', SES_FROM_ADDRESS: 'accounts@jambofinance.com',
   SES_CONFIGURATION_SET: 'fixture-set',
@@ -55,7 +59,8 @@ test('minimal config is valid but makes no network/readiness claim', () => {
   assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_runtime|ep-fixture/);
 });
 
-for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'AWS_REGION', 'SES_FROM_ADDRESS', 'SES_CONFIGURATION_SET']) {
+for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'PUBLIC_APP_ORIGIN', 'MAIL_DELIVERY_KEY',
+  'GENERAL_SUPPORT_PROOF_KEY', 'DATABASE_URL', 'AWS_REGION', 'SES_FROM_ADDRESS', 'SES_CONFIGURATION_SET']) {
   test(`missing ${key} is rejected without its value`, () => {
     const env = valid(); delete env[key];
     const result = validateRuntime(env);
@@ -64,6 +69,58 @@ for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'AWS
     assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
   });
 }
+
+test('mail origin is explicit, canonical and never inferred from Auth', () => {
+  for (const value of [undefined, '', 'https://jambofinance.com/', 'http://jambofinance.com',
+    'https://www.jambofinance.com', 'https://jambofinance.com:443', 'https://jambofinance.com/path',
+    'https://jambofinance.com?private=marker', 'https://user:password@jambofinance.com']) {
+    const result = validateRuntime({ ...valid(), PUBLIC_APP_ORIGIN: value });
+    assert.equal(result.checks.mailOrigin, false);
+    assert.ok(result.errors.includes('PUBLIC_APP_ORIGIN_INVALID'));
+    assert.doesNotMatch(JSON.stringify(result), /private=marker|user:password/);
+  }
+});
+
+test('both purpose keys require exactly32 canonical base64 bytes without wrappers', () => {
+  const good = valid().MAIL_DELIVERY_KEY;
+  for (const key of ['MAIL_DELIVERY_KEY', 'GENERAL_SUPPORT_PROOF_KEY']) {
+    for (const value of [undefined, '', marker, Buffer.alloc(31).toString('base64'),
+      Buffer.alloc(33).toString('base64'), good.slice(0, -1), good + '=', `"${good}"`,
+      `'${good}'`, ' ' + good, good + '\n', good + '\u0000', good.slice(0, -2) + 'd=']) {
+      const result = validateRuntime({ ...valid(), [key]: value });
+      assert.equal(result.ok, false);
+      assert.ok(result.errors.includes(key + '_INVALID'));
+      assert.equal(result.errors.includes('PURPOSE_KEYS_REUSED'), false);
+      assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
+      assert.equal(JSON.stringify(result).includes(good), false);
+    }
+  }
+});
+
+test('valid but reused purpose/Auth key material is rejected', () => {
+  const env = valid();
+  for (const changes of [
+    { GENERAL_SUPPORT_PROOF_KEY: env.MAIL_DELIVERY_KEY },
+    { BETTER_AUTH_SECRET: env.MAIL_DELIVERY_KEY },
+    { BETTER_AUTH_SECRET: env.GENERAL_SUPPORT_PROOF_KEY },
+    { BETTER_AUTH_SECRET: 'a'.repeat(32), MAIL_DELIVERY_KEY: Buffer.from('a'.repeat(32)).toString('base64') },
+    { BETTER_AUTH_SECRET: 'a'.repeat(32), GENERAL_SUPPORT_PROOF_KEY: Buffer.from('a'.repeat(32)).toString('base64') },
+  ]) {
+    const result = validateRuntime({ ...env, ...changes });
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.includes('PURPOSE_KEYS_REUSED'));
+  }
+});
+
+test('invalid mail configuration stops before any database or credential work', async () => {
+  for (const key of ['PUBLIC_APP_ORIGIN', 'MAIL_DELIVERY_KEY', 'GENERAL_SUPPORT_PROOF_KEY']) {
+    const fake = fixture();
+    const result = await checkReadiness({ ...valid(), [key]: marker }, fake.dependencies);
+    assert.equal(result.ok, false);
+    assert.deepEqual(fake.calls, []);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
+  }
+});
 
 for (const origin of ['http://jambofinance.com', 'https://www.jambofinance.com', 'https://jambofinance.com/',
   'https://jambofinance.com:443', 'https://jambofinance.com/path', 'https://jambofinance.com?callback=bad',

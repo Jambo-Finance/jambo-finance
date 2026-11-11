@@ -1,10 +1,13 @@
 import { Buffer } from 'node:buffer';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { encryptProofCode } from '@jambo-finance/mail/crypto';
 import { createDeliveryProcessor } from '../dist/process-delivery.js';
 import { readWorkerSettings } from '../dist/settings.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
+import { createSendPacer } from '../dist/rate-limit.js';
 
 const key = Buffer.alloc(32, 17);
 const now = new Date('2030-01-01T00:00:00Z');
@@ -142,14 +145,64 @@ test('replaced attempt token cannot confirm success and aborted jobs do not send
   assert.equal(cancelled.calls.sent.length, 0);
 });
 
-test('worker requires explicit polling policy and isolated delivery key', () => {
+test('worker validates its private socket, polling policy, pacing and isolated delivery key', () => {
   const env = { DATABASE_URL: 'postgresql://synthetic.invalid/test', PUBLIC_APP_ORIGIN: base.origin,
     MAIL_DELIVERY_KEY: key.toString('base64'), MAIL_POLL_SECONDS: '5', AWS_REGION: 'us-east-2',
-    SES_FROM_ADDRESS: 'synthetic@example.invalid', SES_CONFIGURATION_SET: 'synthetic' };
-  assert.equal(readWorkerSettings(env).pollSeconds, 5);
+    SES_FROM_ADDRESS: 'synthetic@example.invalid', SES_CONFIGURATION_SET: 'synthetic',
+    MAIL_WAKE_SOCKET_PATH: '/tmp/isolated-worker.sock', MAIL_WORKER_CONCURRENCY: '2', MAIL_SEND_STARTS_PER_SECOND: '4' };
+  const settings = readWorkerSettings(env);
+  assert.equal(settings.pollSeconds, 5);
+  assert.equal(settings.concurrency, 2);
+  assert.equal(settings.sendStartsPerSecond, 4);
+  assert.equal(settings.socketPath, '/tmp/isolated-worker.sock');
   assert.throws(() => readWorkerSettings({ ...env, MAIL_POLL_SECONDS: undefined }));
   assert.throws(() => readWorkerSettings({ ...env, MAIL_POLL_SECONDS: '0' }));
   assert.throws(() => readWorkerSettings({ ...env, MAIL_DELIVERY_KEY: undefined }));
+  assert.throws(() => readWorkerSettings({ ...env, MAIL_WAKE_SOCKET_PATH: 'relative.sock' }));
+  assert.throws(() => readWorkerSettings({ ...env, MAIL_WORKER_CONCURRENCY: '1.5' }));
+  assert.throws(() => readWorkerSettings({ ...env, MAIL_WORKER_CONCURRENCY: '33' }));
+  assert.throws(() => readWorkerSettings({ ...env, MAIL_SEND_STARTS_PER_SECOND: '0' }));
+  assert.throws(() => readWorkerSettings({ ...env, MAIL_SEND_STARTS_PER_SECOND: '101' }));
+});
+
+test('parallel jobs space actual send starts while allowing provider requests to overlap', async () => {
+  const pace = createSendPacer(20);
+  const preparation = Promise.withResolvers();
+  const firstProvider = Promise.withResolvers();
+  const firstEntered = Promise.withResolvers();
+  const deadline = new globalThis.AbortController();
+  const starts = [];
+  const first = pace(async markStarted => {
+    firstEntered.resolve();
+    await preparation.promise;
+    markStarted();
+    starts.push({ job: 1, time: performance.now() });
+    await firstProvider.promise;
+  });
+  const rest = [2, 3].map(job => pace(async markStarted => {
+    markStarted();
+    starts.push({ job, time: performance.now() });
+  }));
+  try {
+    await firstEntered.promise;
+    await delay(10);
+    assert.deepEqual(starts, [], 'Later requests cannot pass an unstarted first admission');
+    preparation.resolve();
+    const othersSent = await Promise.race([
+      Promise.all(rest).then(() => true),
+      delay(2000, false, { signal: deadline.signal }),
+    ]);
+    assert.ok(othersSent, 'Later starts must be possible while the first provider request remains open');
+    assert.deepEqual(starts.map(value => value.job), [1, 2, 3]);
+    for (let i = 1; i < starts.length; i++) {
+      assert.ok(starts[i].time - starts[i - 1].time >= 45, 'Start pacing must not release a burst together');
+    }
+  } finally {
+    deadline.abort();
+    preparation.resolve();
+    firstProvider.resolve();
+    await Promise.all([first, ...rest]);
+  }
 });
 
 test('pending guest access with no verified-session expiry can receive its current code', async () => {

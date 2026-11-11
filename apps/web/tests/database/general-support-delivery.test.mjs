@@ -1,6 +1,7 @@
 import { PostgresDeliveryRepository } from '../../../worker/dist/postgres-repository.js';
 import { createDeliveryProcessor } from '../../../worker/dist/process-delivery.js';
 import { reviewDeliveries } from '../../../worker/dist/review.js';
+import { startWorker } from '../../../worker/dist/main.js';
 import { buildGeneralSupportMailGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
 import { buildGeneralSupportGrantStatements } from '../../scripts/general-support-permissions.mjs';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
@@ -9,14 +10,20 @@ import { createGeneralSupportRuntime } from './general-support-runtime.mjs';
 import { deliveryQueueName } from '@jambo-finance/mail/contracts';
 import { decryptProofCode, readDeliveryKey } from '@jambo-finance/mail/crypto';
 import { createDeliveryQueue, enqueueSupportNotice, fromDrizzle, replayDelivery } from '@jambo-finance/mail/queue';
+import { readMailWorkerSnapshot } from '@jambo-finance/mail/wake';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
+import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { access } from 'node:fs/promises';
+import { once } from 'node:events';
+import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import process from 'node:process';
 import test, { describe } from 'node:test';
+import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { URL } from 'node:url';
 
@@ -663,6 +670,7 @@ describe('Notifications', () => {
 describe('Supervised worker', () => {
   const require = createRequire(new URL('../../package.json', import.meta.url));
   const mailRequire = createRequire(new URL('../../../../packages/mail/package.json', import.meta.url));
+  const { Request } = globalThis;
   const { Pool } = require('pg');
   const { drizzle } = require('drizzle-orm/node-postgres');
   const { sql } = require('drizzle-orm');
@@ -731,5 +739,276 @@ describe('Supervised worker', () => {
     assert.equal((await owner.query('SELECT encrypted_payload FROM mail_delivery WHERE id=$1', [deliveryId])).rows[0].encrypted_payload, null);
     await assert.rejects(pool.query('SELECT secret FROM two_factor WHERE false'), error => error.code === '42501');
     await assert.rejects(pool.query('UPDATE "user" SET email_verified=true WHERE false'), error => error.code === '42501');
+  });
+
+  test('the supervised worker wakes from idle and delivers the committed original code after a producer crash', { timeout: 90000 }, async t => {
+    const fixture = await createGeneralSupportMailFixture(), owner = fixture.pool;
+    const workerRole = 'fixture_parked_mail_worker', webRole = 'fixture_parked_mail_web';
+    const origin = 'https://tax-filing-case-fixture.example.test';
+    const socketPath = join(fixture.directory, 'mail.sock');
+    const keys = { GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 61).toString('base64'),
+      MAIL_DELIVERY_KEY: Buffer.alloc(32, 62).toString('base64'), PUBLIC_APP_ORIGIN: origin,
+      MAIL_WAKE_SOCKET_PATH: socketPath };
+    const children = new Map();
+    let worker, webPool, runtime;
+    t.after(async () => {
+      try {
+        for (const [child, exited] of children) {
+          child.kill('SIGKILL');
+          await exited;
+        }
+        await worker?.stop();
+      } finally {
+        runtime?.close();
+        try { await webPool?.end(); } finally { await fixture.close(); }
+      }
+    });
+
+    await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    for (const role of [workerRole, webRole]) {
+      await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+    }
+    for (const statement of [...buildGeneralSupportMailGrantStatements(workerRole, 'worker'),
+      ...buildNeonRuntimeGrantStatements(webRole, { staffWorkspace: true }), ...buildGeneralSupportGrantStatements(webRole),
+      ...buildGeneralSupportMailGrantStatements(webRole, 'web')]) await owner.query(statement);
+    await owner.query(`ALTER ROLE ${workerRole} SET log_statement = 'all'`);
+
+    const databaseUrl = new URL('postgresql://localhost/postgres');
+    databaseUrl.username = workerRole;
+    databaseUrl.searchParams.set('host', fixture.directory);
+    databaseUrl.searchParams.set('port', String(owner.options.port));
+    const workerEnvironment = { ...keys, DATABASE_URL: databaseUrl.href,
+      MAIL_POLL_SECONDS: '1', MAIL_WORKER_CONCURRENCY: '2',
+      MAIL_SEND_STARTS_PER_SECOND: '2', AWS_REGION: 'us-east-2',
+      SES_FROM_ADDRESS: 'worker@example.invalid', SES_CONFIGURATION_SET: 'synthetic' };
+
+    await t.test('the worker rejects a queue with an incompatible schema version', async () => {
+      const changed = await owner.query('UPDATE application_jobs.version SET version=47 WHERE version=46');
+      assert.equal(changed.rowCount, 1);
+      let incompatibleWorker;
+      try {
+        incompatibleWorker = await startWorker(workerEnvironment, () => {}, {
+          async send() { assert.fail('An incompatible queue must never send mail'); },
+        });
+        const snapshot = await until(async () => {
+          const state = await readMailWorkerSnapshot(socketPath);
+          return state.phase === 'idle' || state.phase === 'degraded' ? state : undefined;
+        }, 'Worker must finish checking the incompatible queue');
+        assert.equal(snapshot.phase, 'degraded');
+        assert.equal(snapshot.observedAt, null);
+        assert.deepEqual((await owner.query('SELECT version FROM application_jobs.version')).rows, [{ version: 47 }]);
+      } finally {
+        try { await incompatibleWorker?.stop(); }
+        finally { await owner.query('UPDATE application_jobs.version SET version=46 WHERE version=47'); }
+      }
+    });
+
+    webPool = new Pool({ ...owner.options, user: webRole, max: 1, application_name: 'fixture_parked_mail_web' });
+    runtime = await createGeneralSupportRuntime(webPool, { fixtureOwnerPool: owner, mail: true, mailOrigin: origin });
+    const handle = runtime.createGuestRequestHandler({ origin, services: runtime.createGuestRuntime(keys) });
+    const messages = [];
+    const sendConnections = [];
+    let producerExit;
+    worker = await startWorker(workerEnvironment, () => {}, {
+      async send(message) {
+        if (producerExit) await producerExit;
+        const { rows } = await owner.query('SELECT DISTINCT application_name FROM pg_stat_activity WHERE usename=$1 ORDER BY application_name', [workerRole]);
+        sendConnections.push(rows.map(row => row.application_name));
+        messages.push(message);
+        return 'synthetic-worker-acceptance';
+      },
+    });
+
+    async function until(predicate, failure, milliseconds = 8000) {
+      const end = performance.now() + milliseconds;
+      while (performance.now() < end) {
+        const result = await predicate();
+        if (result) return result;
+        await delay(20);
+      }
+      assert.fail(failure);
+    }
+    async function idle() {
+      return until(async () => {
+        const snapshot = await readMailWorkerSnapshot(socketPath);
+        if (snapshot.phase !== 'idle') return;
+        const { rows: [row] } = await owner.query('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=$1', [workerRole]);
+        if (!row.count) return snapshot;
+      }, 'Worker must report idle after both PostgreSQL pools close');
+    }
+    const statementCount = async () => (await readFile(join(fixture.directory, 'postgres.log'), 'utf8'))
+      .split('\n').filter(line => /LOG:\s+(?:statement:|execute )/.test(line)).length;
+    const startupIdle = await idle();
+    assert.equal(startupIdle.concurrency, 2);
+    assert.equal(startupIdle.sendStartsPerSecond, 2);
+
+    async function request(cookie, operation, input) {
+      const response = await handle(new Request(`${origin}/api/general-support/guest`, { method: 'POST',
+        headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+          'x-forwarded-for': '192.0.2.89', cookie }, body: JSON.stringify({ operation, input }) }));
+      assert.equal(response.status, 200);
+      return { data: (await response.json()).data, cookie: response.headers.get('set-cookie')?.split(';', 1)[0] };
+    }
+
+    async function issue(cookie, input, crash) {
+      // The disposable child runs the actual handler and protected transaction.
+      // Observe COMMIT on the fixture connection so there is no product failpoint.
+      const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+        import assert from 'node:assert/strict';
+        import { once } from 'node:events';
+        import process from 'node:process';
+        import pg from 'pg';
+        import { createGeneralSupportRuntime } from './tests/database/general-support-runtime.mjs';
+        const [fixture] = await once(process, 'message');
+        const owner = new pg.Pool({ ...fixture.database, user: 'tax_filing_case_schema_fixture' });
+        const pool = new pg.Pool({ ...fixture.database, user: fixture.webRole, application_name: 'fixture_parked_mail_producer' });
+        const runtime = await createGeneralSupportRuntime(pool, { fixtureOwnerPool: owner, mail: true, mailOrigin: fixture.origin });
+        try {
+          const handle = runtime.createGuestRequestHandler({ origin: fixture.origin, services: runtime.createGuestRuntime(fixture.keys) });
+          const request = new Request(fixture.origin + '/api/general-support/guest', { method: 'POST',
+            headers: { host: new URL(fixture.origin).host, origin: fixture.origin, 'sec-fetch-site': 'same-origin',
+              'content-type': 'application/json', 'x-forwarded-for': '192.0.2.89', cookie: fixture.cookie },
+            body: JSON.stringify({ operation: 'challenge', input: fixture.input }) });
+          const watched = runtime.observe(() => handle(request), async ({ sql }, run) => {
+            if (!/^commit\\s*;?$/i.test(sql.trim())) return run();
+            const permit = once(process, 'message');
+            process.send('before-commit');
+            assert.equal((await permit)[0], 'commit');
+            const result = await run();
+            if (fixture.crash) process.kill(process.pid, 'SIGKILL');
+            return result;
+          });
+          const result = await watched.done;
+          assert.ok(result.ok && result.value.status === 200, 'The fixture challenge handler must return success');
+        } finally {
+          runtime.close();
+          await Promise.all([pool.end(), owner.end()]);
+          process.disconnect();
+        }
+      `], { cwd: new URL('../../', import.meta.url), env: { MAIL_WAKE_SOCKET_PATH: socketPath },
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+      const exited = once(child, 'exit');
+      children.set(child, exited);
+      const reachedCommit = Promise.race([once(child, 'message', { signal: globalThis.AbortSignal.timeout(15000) }),
+        exited.then(([code, signal]) => { throw new Error(`Fixture web process exited before COMMIT (${code ?? signal}). ${stderr}`); })]);
+      child.send({ database: { host: fixture.directory, port: owner.options.port, database: 'postgres',
+        ssl: false, max: 1, connectionTimeoutMillis: 5000 }, webRole, keys, origin, cookie, input, crash });
+      assert.equal((await reachedCommit)[0], 'before-commit');
+      return { child, exited };
+    }
+
+    for (const crash of [true, false]) {
+      const bootstrap = await request('', 'status', {});
+      assert.equal(bootstrap.data.state, 'required');
+      assert.ok(bootstrap.cookie);
+      const input = { email: `${randomUUID()}@example.invalid`, locale: 'en', requestId: randomUUID() };
+      const priorSends = messages.length;
+      const producer = await issue(bootstrap.cookie, input, crash);
+      // The pre-commit socket signal has already been acknowledged. Keep the
+      // producer transaction open to prove the worker does not park on an empty read.
+      await until(async () => {
+        const { rows: [row] } = await owner.query(`SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE usename=$1 AND wait_event_type='Lock' AND wait_event='advisory'`, [workerRole]);
+        return row.count > 0;
+      }, 'Worker must wait for the acknowledged producer transaction to settle', 3500);
+      assert.equal(messages.length, priorSends);
+      assert.equal((await owner.query('SELECT id FROM general_support_guest_challenge WHERE request_id=$1', [input.requestId])).rowCount, 0);
+
+      producerExit = crash ? producer.exited : undefined;
+      producer.child.send('commit');
+      assert.deepEqual(await producer.exited, crash ? [null, 'SIGKILL'] : [0, null]);
+      children.delete(producer.child);
+      const send = await until(() => messages[priorSends], 'Worker must submit the original code after the producer settles');
+      assert.deepEqual(sendConnections[priorSends], ['jambo-finance-mail-delivery', 'jambo-finance-mail-queue'],
+        'Both worker pools must have actual PostgreSQL sessions while sending');
+      const code = send.text.match(/\b\d{6}\b/)?.[0];
+      assert.ok(code, 'The synthetic sender received a six-digit proof code');
+      assert.equal(send.to, input.email);
+      const restored = await request(bootstrap.cookie, 'status', { challengeRequestId: input.requestId });
+      assert.equal(restored.data.state, 'challenge');
+      assert.equal(restored.cookie, undefined, 'The exact read preserves the original proof cookie');
+      const verified = await request(bootstrap.cookie, 'verify', { challengeId: restored.data.challenge.id, code, requestId: randomUUID() });
+      assert.equal(verified.data.state, 'active');
+      const savedProof = await owner.query(`SELECT c.id, m.id AS delivery_id,
+        c.consumed_at < c.created_at + interval '60 seconds' AS consumed_before_resend FROM general_support_guest_challenge c
+        JOIN mail_delivery m ON m.source_id=c.id AND m.kind='proof-code' WHERE c.request_id=$1`, [input.requestId]);
+      assert.equal(savedProof.rowCount, 1, 'Only one original challenge and delivery were created');
+      const [saved] = savedProof.rows;
+      assert.equal(saved.id, restored.data.challenge.id);
+      assert.equal(saved.consumed_before_resend, true, 'Verify the original code before the resend window');
+      await until(async () => (await owner.query(`SELECT 1 FROM application_jobs.job
+        WHERE id=$1 AND name=$2 AND state='completed'`, [saved.delivery_id, deliveryQueueName])).rowCount,
+      'The one original send job must settle');
+      await idle();
+      assert.equal(messages.length, priorSends + 1);
+      assert.equal((await owner.query(`SELECT id FROM application_jobs.job
+        WHERE data->>'deliveryId'=$1 AND name=$2`, [saved.delivery_id, deliveryQueueName])).rowCount, 2,
+      'Only the original send job and its expiry cleanup exist');
+      producerExit = undefined;
+
+      const before = await statementCount();
+      assert.ok(before > 0, 'The disposable logger observed worker SQL during a drain');
+      await delay(2200);
+      assert.equal((await readMailWorkerSnapshot(socketPath)).phase, 'idle');
+      assert.equal(await statementCount(), before, 'Idle health checks must not trigger worker SQL');
+    }
+
+    const requesterAccount = await runtime.seed(), staffAccount = await runtime.seed();
+    await owner.query("INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active','staff')", [staffAccount.userId]);
+    await owner.query("INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)", [staffAccount.userId]);
+    const { rows: [requesterRecord] } = await owner.query('SELECT email FROM "user" WHERE id=$1', [requesterAccount.userId]);
+    const oldTicketId = randomUUID(), oldRequestId = randomUUID();
+    await owner.query(`INSERT INTO general_support_ticket
+      (id,requester_user_id,requester_email,subject,creation_request_id,status,revision,last_message_number,
+      created_at,updated_at,resolved_by_user_id,resolved_at)
+      VALUES($1,$2,$3,'Synthetic older support ticket',$4,'resolved',2,1,
+      clock_timestamp()-interval '90 days',clock_timestamp()-interval '89 days',$5,clock_timestamp()-interval '89 days')`,
+    [oldTicketId, requesterAccount.userId, requesterRecord.email, oldRequestId, staffAccount.userId]);
+    await owner.query(`INSERT INTO general_support_message
+      (ticket_id,message_number,author_user_id,author_role,request_id,body,created_at)
+      VALUES($1,1,$2,'requester',$3,'Synthetic historical support request',clock_timestamp()-interval '90 days')`,
+    [oldTicketId, requesterAccount.userId, oldRequestId]);
+    await idle();
+    const requester = await runtime.signIn(requesterAccount), staff = await runtime.signIn(staffAccount);
+    // Keep the existing fixture's synthetic factor evidence while exercising
+    // fresh native account sessions and the real support service guards.
+    for (const person of [requester, staff]) {
+      const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
+      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [person.userId, authenticatorVersion, recoveryVersion]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC_UNUSED_FACTOR','SYNTHETIC_UNUSED_CODES',true)`, [randomUUID(), person.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [person.sessionId, authenticatorVersion]);
+    }
+    const support = runtime.createGeneralSupportServices();
+    await support.reopenTicket(requester.headers, { ticketId: oldTicketId, expectedRevision: 2,
+      requestId: randomUUID(), expectedViewerUserId: requester.userId });
+    const thanks = 'Thank you for the help on this older ticket.';
+    await support.replyAsRequester(requester.headers, { ticketId: oldTicketId, body: thanks,
+      requestId: randomUUID(), expectedViewerUserId: requester.userId });
+    const staffView = await support.readStaffTicket(staff.headers, { ticketId: oldTicketId });
+    assert.equal(staffView.ticket.status, 'open');
+    assert.equal(staffView.messages.at(-1).body, thanks);
+    await idle();
+    const earlierSends = messages.length;
+    const priorSocket = process.env.MAIL_WAKE_SOCKET_PATH;
+    process.env.MAIL_WAKE_SOCKET_PATH = socketPath;
+    try {
+      await support.replyAsStaff(staff.headers, { ticketId: oldTicketId, body: 'You are welcome.', requestId: randomUUID(),
+        staffRevision: 1, membershipRevision: 1, expectedViewerUserId: staff.userId });
+    } finally {
+      if (priorSocket === undefined) delete process.env.MAIL_WAKE_SOCKET_PATH;
+      else process.env.MAIL_WAKE_SOCKET_PATH = priorSocket;
+    }
+    const notice = await until(() => messages[earlierSends], 'The staff reply on the older ticket must wake the same worker');
+    assert.equal(notice.to, requesterRecord.email);
+    assert.ok(notice.html.includes(`${origin}/en/account/support/${oldTicketId}`));
+    await idle();
+    assert.deepEqual((await owner.query('SELECT kind,state FROM mail_delivery WHERE ticket_id=$1', [oldTicketId])).rows,
+      [{ kind: 'staff-reply', state: 'accepted' }]);
+    assert.equal(messages.length, earlierSends + 1);
   });
 });

@@ -25,11 +25,19 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
   constructor(private readonly pool: Pool) {}
 
   /** Startup recovery cannot depend on a delayed job surviving a long outage.
-   * Each query is bounded; only expired derived case payloads are erased. */
+   * Each query is bounded and erases only expired derived payloads. */
   async purgeExpiredCasePayloads(limit = 100): Promise<number> {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('A bounded case payload cleanup batch is required.');
+    return this.purgeExpiredPayloads('case-reply', limit);
+  }
+
+  async purgeExpiredProofPayloads(limit = 100): Promise<number> {
+    return this.purgeExpiredPayloads('proof-code', limit);
+  }
+
+  private async purgeExpiredPayloads(kind: 'case-reply' | 'proof-code', limit: number): Promise<number> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('A bounded mail payload cleanup batch is required.');
     const result = await this.pool.query(`WITH expired AS (
-      SELECT id FROM mail_delivery WHERE kind='case-reply' AND encrypted_payload IS NOT NULL
+      SELECT id FROM mail_delivery WHERE kind='${kind}' AND encrypted_payload IS NOT NULL
         AND expires_at<=clock_timestamp() ORDER BY expires_at,id FOR UPDATE SKIP LOCKED LIMIT $1
       ) UPDATE mail_delivery d SET encrypted_payload=NULL,payload_purged_at=clock_timestamp(),
         payload_purge_reason='expired',revision=d.revision+1,updated_at=clock_timestamp()

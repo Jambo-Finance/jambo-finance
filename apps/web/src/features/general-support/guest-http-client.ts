@@ -63,7 +63,7 @@ export function validateGuestSupportResult<Operation extends GuestOperation>(ope
 }
 
 const fields: { [Operation in GuestOperation]: readonly (keyof GuestInput[Operation])[] } = {
-  status: ['ticketId'], challenge: ['email', 'ticketId', 'requestId', 'locale'], verify: ['challengeId', 'code', 'requestId'],
+  status: ['ticketId', 'challengeRequestId'], challenge: ['email', 'ticketId', 'requestId', 'locale'], verify: ['challengeId', 'code', 'requestId'],
   create: ['subject', 'body', 'requestId', 'expectedBinding'], read: ['ticketId', 'after', 'limit'],
   reply: ['ticketId', 'body', 'requestId', 'expectedBinding'],
   reopen: ['ticketId', 'expectedRevision', 'requestId', 'expectedBinding'], close: ['requestId', 'expectedBinding'],
