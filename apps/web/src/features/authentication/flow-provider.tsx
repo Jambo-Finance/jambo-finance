@@ -30,7 +30,7 @@ async function readResponse(response: Response): Promise<unknown> {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
 }
 
-export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, completeExistingSession = false, onComplete, onSignOut, onSessionChange }: {
+export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, completeExistingSession = false, refreshOncePerReturn = false, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
@@ -38,6 +38,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   verificationReturnPath?: string;
   reauthenticationKey?: string | number;
   completeExistingSession?: boolean;
+  refreshOncePerReturn?: boolean;
   onComplete?: (status: AccountSetupStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: AccountSetupStatus | null) => void;
@@ -125,24 +126,46 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   }, [store, snapshot]);
 
   useEffect(() => {
+    let active = true;
     mounted.current = true;
     publishedStatus.current = undefined;
     callbacks.current.onSessionChange?.(null);
     const returnParameters = new URL(window.location.href).searchParams;
     if (returnParameters.get('onboarding') === 'sign-in' && !returnParameters.has('error')) store.navigate('sign-in');
-    void store.refresh().then(result => {
-      if (result.ok && completeOnEntry) completeCurrentSession();
-    });
-    const restore = () => { if (document.visibilityState === 'visible') void store.refresh(); };
+    const refreshOnEntry = async () => {
+      // A development effect replay can clean up before a request is sent.
+      if (refreshOncePerReturn) await Promise.resolve();
+      if (!active) return;
+      const result = await store.refresh();
+      if (active && result.ok && completeOnEntry) completeCurrentSession();
+    };
+    void refreshOnEntry();
+
+    let needsForegroundRefresh = refreshOncePerReturn
+      && (document.visibilityState !== 'visible' || !document.hasFocus());
+    const markDeparture = () => { needsForegroundRefresh = true; };
+    const restore = () => {
+      if (document.visibilityState !== 'visible' || (refreshOncePerReturn && !needsForegroundRefresh)) return;
+      // Visibility and focus can both report the same return, in either order.
+      needsForegroundRefresh = false;
+      void store.refresh();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') restore();
+      else markDeparture();
+    };
+    if (refreshOncePerReturn) window.addEventListener('blur', markDeparture);
     window.addEventListener('focus', restore);
-    document.addEventListener('visibilitychange', restore);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
+      active = false;
       mounted.current = false;
       store.invalidate();
+      if (refreshOncePerReturn) window.removeEventListener('blur', markDeparture);
       window.removeEventListener('focus', restore);
-      document.removeEventListener('visibilitychange', restore);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [store, completeOnEntry, completeCurrentSession]);
+  }, [store, completeOnEntry, completeCurrentSession, refreshOncePerReturn]);
 
   useEffect(() => {
     if (reauthenticationKey !== undefined) {

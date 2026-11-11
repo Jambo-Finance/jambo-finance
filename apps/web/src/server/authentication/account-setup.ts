@@ -5,7 +5,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { passkey, session, twoFactor, user } from '../../database/authentication';
 import type { AccountSetupStatus } from '../../features/authentication/contracts';
 import { getDatabase } from '../database';
-import { recheckCurrentSession, resolveCurrentSession } from './current-session';
+import { readLockedSessionClock, recheckCurrentSession, resolveCurrentSession } from './current-session';
 
 function unavailable(): APIError {
   // Internal transport classification; browser wording belongs to its catalog.
@@ -64,9 +64,9 @@ export async function readAccountSetupStatus(headers: Headers): Promise<AccountS
         } else throw unavailable();
       } else throw unavailable();
 
-      // A clock check after all reads prevents an expired post-wait snapshot
-      // from being returned as a live account. No secret/cookie/token is selected.
-      await recheckCurrentSession(transaction, binding);
+      // This transaction still holds the exact session row lock. Recheck its
+      // identity and expiry against the database clock after the DTO read.
+      await readLockedSessionClock(transaction, binding);
       return {
         state: 'authenticated',
         account: { id: current.accountId, email: current.email, emailVerified: current.emailVerified },

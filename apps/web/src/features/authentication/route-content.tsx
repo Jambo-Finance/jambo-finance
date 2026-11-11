@@ -46,6 +46,7 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
 
   return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen={initialScreen}
     completeExistingSession
+    refreshOncePerReturn
     reauthenticationKey={sessionEnded ? 'session-ended' : undefined}
     verificationReturnPath={withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation)}
     onComplete={() => {

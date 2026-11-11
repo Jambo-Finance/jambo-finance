@@ -215,7 +215,11 @@ test('onboarding status and acknowledgement use a restricted live session withou
     assert.ok(userLock >= 0 && sessionLock > userLock);
     const begin = operation.queries.findIndex(({ sql }) => /^begin/i.test(sql));
     const commit = operation.queries.findIndex(({ sql }) => /^commit/i.test(sql));
+    const snapshot = operation.queries.findIndex(({ sql }) => /SELECT count\(\*\)::int FROM "two_factor"/i.test(sql));
+    const finalClock = operation.queries.findIndex(({ sql }) => /with session_clock as materialized/i.test(sql));
     assert.ok(begin >= 0 && commit > sessionLock);
+    assert.equal(operation.queries.filter(({ sql }) => /for share of "session"/i.test(sql)).length, 1);
+    assert.ok(sessionLock < snapshot && snapshot < finalClock && finalClock < commit);
     assert.ok(operation.queries.slice(begin, commit + 1).every(({ processId }) => processId === operation.queries[begin].processId));
     assert.ok(!operation.queries.slice(begin, commit + 1).some(({ sql }) => /^delete/i.test(sql)));
   });

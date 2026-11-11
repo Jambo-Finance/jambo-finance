@@ -221,6 +221,7 @@ describe('Route provider', async () => {
       assert.deepEqual([...new URLSearchParams(f.state.search)], [['next', '/staff/account']]);
     }
     const provider = f.provider();
+    assert.equal(provider.props.refreshOncePerReturn, true);
     assert.deepEqual(f.channels, [], 'Screen transitions cannot announce a completed sign-in.');
     provider.props.onComplete({ state: 'authenticated' });
     assert.equal(f.calls.at(-1).destination, '/staff/account');
@@ -363,17 +364,19 @@ describe('Sign-in completion', async () => {
       hasPasskey: false, setupComplete };
   }
 
-  function fixture({ status = { state: 'signed-out' }, completeExistingSession = false, reauthenticationKey } = {}) {
+  function fixture({ status = { state: 'signed-out' }, completeExistingSession = false, reauthenticationKey,
+    refreshOncePerReturn = false, initiallyFocused = true } = {}) {
     const effects = [], cleanups = [], completed = [], published = [];
     let snapshot = { status, screen: 'sign-in', loading: false, unavailable: false, busy: false,
       logoutUnconfirmed: false, reauthenticating: false, emailVerification: 'not-requested',
       totpURI: '', batch: null, resendAvailableAt: 0 };
     let result = { ok: true }, after = status, pending;
-    let refreshStatus, refreshPending, refreshResult = { ok: true };
+    let refreshStatus, refreshPending, refreshResult = { ok: true }, statusReads = 0;
     const store = {
       getSnapshot: () => snapshot,
       subscribe: () => () => {},
       async refresh() {
+        statusReads++;
         if (refreshPending) await refreshPending;
         if (refreshStatus) snapshot = { ...snapshot, status: refreshStatus };
         return refreshResult;
@@ -404,26 +407,37 @@ describe('Sign-in completion', async () => {
       './flow-store': { createAuthenticationFlowStore: () => store, authenticationServerSnapshot: snapshot },
     };
     const loaded = { exports: {} };
-    const window = { location: { href: 'https://synthetic.example.invalid/en/sign-in' }, addEventListener() {}, removeEventListener() {} };
-    const document = { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+    const window = Object.assign(new globalThis.EventTarget(), { location: { href: 'https://synthetic.example.invalid/en/sign-in' } });
+    const document = Object.assign(new globalThis.EventTarget(), { visibilityState: 'visible', hasFocus: () => initiallyFocused });
     new Function('module', 'exports', 'require', 'window', 'document', source)(loaded, loaded.exports, name => {
       assert(Object.hasOwn(dependencies, name), `Unexpected provider dependency: ${name}`);
       return dependencies[name];
     }, window, document);
     const element = loaded.exports.AuthenticationFlowProvider({ origin: 'https://synthetic.example.invalid', locale: 'en',
-      children: null, initialScreen: 'sign-in', completeExistingSession, reauthenticationKey,
+      children: null, initialScreen: 'sign-in', completeExistingSession, reauthenticationKey, refreshOncePerReturn,
       onComplete: value => completed.push(value), onSessionChange: value => published.push(value) });
     const controller = element.props.value;
-    for (const effect of effects) {
-      const cleanup = effect();
-      if (typeof cleanup === 'function') cleanups.push(cleanup);
+    function mountEffects() {
+      for (const effect of effects) {
+        const cleanup = effect();
+        if (typeof cleanup === 'function') cleanups.push(cleanup);
+      }
     }
+    function unmountEffects() { for (const cleanup of cleanups.splice(0)) cleanup(); }
+    mountEffects();
     return { controller, completed, published,
+      statusReads: () => statusReads,
+      windowEvent(name) { window.dispatchEvent(new globalThis.Event(name)); },
+      visibility(state, notify = true) {
+        document.visibilityState = state;
+        if (notify) document.dispatchEvent(new globalThis.Event('visibilitychange'));
+      },
+      replayEffects() { unmountEffects(); mountEffects(); },
       operation(next, response = { ok: true }, patch = {}) { after = next; result = response; snapshot = { ...snapshot, ...patch }; },
       defer() { let release; pending = new Promise(resolve => { release = resolve; }); return release; },
       refreshTo(next, response = { ok: true }) { refreshStatus = next; refreshResult = response; },
       deferRefresh() { let release; refreshPending = new Promise(resolve => { release = resolve; }); return release; },
-      unmount() { for (const cleanup of cleanups) cleanup(); },
+      unmount: unmountEffects,
     };
   }
 
@@ -471,6 +485,60 @@ describe('Sign-in completion', async () => {
       assert.equal(f.completed.length, optedIn ? 1 : 0);
       f.unmount();
     }
+  });
+
+  test('routed Auth reads once when focus and visibility report the same foreground return', async () => {
+    for (const focusFirst of [true, false]) {
+      const f = fixture({ refreshOncePerReturn: true });
+      await Promise.resolve();
+      const release = f.deferRefresh();
+      assert.equal(f.statusReads(), 1, 'Entry status is a single read.');
+      f.windowEvent('focus');
+      assert.equal(f.statusReads(), 1, 'An entry focus event must not supersede the entry read.');
+      f.windowEvent('blur');
+      f.visibility('hidden');
+      f.windowEvent('focus');
+      assert.equal(f.statusReads(), 1, 'A focus event while hidden must wait for visibility.');
+      if (focusFirst) {
+        f.visibility('visible', false);
+        f.windowEvent('focus');
+      }
+      f.visibility('visible');
+      if (!focusFirst) f.windowEvent('focus');
+      assert.equal(f.statusReads(), 2, 'The two return signals must produce one new read.');
+      f.windowEvent('blur');
+      f.windowEvent('focus');
+      assert.equal(f.statusReads(), 3, 'A later window-only return must read even while the first is in flight.');
+      release();
+      await Promise.resolve();
+      f.unmount();
+      f.windowEvent('blur');
+      f.windowEvent('focus');
+      f.visibility('hidden');
+      f.visibility('visible');
+      assert.equal(f.statusReads(), 3, 'An unmounted Auth provider must not refresh.');
+    }
+  });
+
+  test('routed Auth skips a replayed entry read and checks on first focus if mounted unfocused', async () => {
+    const f = fixture({ refreshOncePerReturn: true, initiallyFocused: false });
+    f.replayEffects();
+    await Promise.resolve();
+    assert.equal(f.statusReads(), 1, 'Only the active effect sends the entry request.');
+    f.windowEvent('focus');
+    assert.equal(f.statusReads(), 2, 'An initially unfocused page still checks on a genuine first focus.');
+    f.windowEvent('focus');
+    assert.equal(f.statusReads(), 2);
+    f.unmount();
+  });
+
+  test('embedded Auth keeps its existing focus and visibility refresh behavior', () => {
+    const f = fixture();
+    f.visibility('hidden');
+    f.visibility('visible');
+    f.windowEvent('focus');
+    assert.equal(f.statusReads(), 3);
+    f.unmount();
   });
 
   test('a session-end entry cannot reuse the old cookie before fresh sign-in', async () => {
