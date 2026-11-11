@@ -28,6 +28,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
     const visible = () => document.visibilityState === 'visible';
     needsForegroundCheck.current = true;
     const visibility = () => {
+      // The first visible event after leaving checks access, even if its partner arrives later.
       if (visible()) checkOnReturn();
       else {
         needsForegroundCheck.current = true;
@@ -64,10 +65,14 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
   }, [checkOnReturn, controller, enabled]);
   useEffect(() => {
     if (!enabled || !checkOnWindowFocus) return;
-    const focus = () => { if (document.visibilityState === 'visible') void controller.resume(); };
-    window.addEventListener('focus', focus);
-    return () => window.removeEventListener('focus', focus);
-  }, [checkOnWindowFocus, controller, enabled]);
+    const blur = () => { needsForegroundCheck.current = true; };
+    window.addEventListener('focus', checkOnReturn);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('focus', checkOnReturn);
+      window.removeEventListener('blur', blur);
+    };
+  }, [checkOnReturn, checkOnWindowFocus, enabled]);
   useEffect(() => {
     const delay = controller.nextCheckDelay();
     if (delay === null) return;

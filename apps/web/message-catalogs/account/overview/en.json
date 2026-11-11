@@ -20,6 +20,7 @@
   },
   "access": {
     "checking": "Checking account access…",
+    "loading": "Loading your account…",
     "signInRequired": "Sign in to view your account.",
     "continueSignIn": "Sign in",
     "setupRequired": "Finish account setup to continue.",

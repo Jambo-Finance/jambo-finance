@@ -1,8 +1,9 @@
 'use client';
 
-import { useId, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import { AccountProfile, AccountSecurity } from '../account-settings/sections';
+import { PasskeyManager } from '../authentication/passkey-manager';
 import { PasskeyEnrollment, type PasskeyEnrollmentLabels } from '../authentication/passkey-enrollment';
 import type { AuthenticationMessage } from '../authentication/contracts';
 import { useClientAccount } from './context';
@@ -13,12 +14,19 @@ function dictionary(value: unknown): Record<string, string> {
 }
 
 export function ClientAccountHome() {
-  const { state, controller, labels, settingsLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
+  const { state, controller, labels, settingsLabels, origin, authenticationMessages, intakeLabels, locale } = useClientAccount();
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const [passkeyOwner, setPasskeyOwner] = useState<string | null>(null);
   const passkeyButton = useRef<HTMLButtonElement>(null);
   const passkeyPanelId = useId();
+  const [passkeyRevision, setPasskeyRevision] = useState(0);
   const profile = state.profile;
+  const passkeyUserId = profile?.viewer.userId, passkeySessionId = profile?.viewer.sessionId;
+  const refreshAccountAccess = useCallback(() => controller.refreshAccess(), [controller]);
+  const refreshPasskeyOwner = useCallback(async () => {
+    const current = await controller.refreshProfile();
+    return Boolean(current && current.viewer.userId === passkeyUserId && current.viewer.sessionId === passkeySessionId);
+  }, [controller, passkeyUserId, passkeySessionId]);
   if (state.phase !== 'active' || !profile) return null;
   const confirmLeaving = () => !intake.hasUnsavedWork || window.confirm(intakeLabels.leaveWarning);
   const native = dictionary(authenticationMessages.common.native);
@@ -36,7 +44,6 @@ export function ClientAccountHome() {
   } as Partial<Record<AuthenticationMessage, string>> & { 'native.requestError': string; 'native.requestUnconfirmed': string };
 
   return <>
-    <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
     <nav className='account-local-nav' aria-label={labels.title}>
       <a href='#profile'>{labels.sections.profile}</a><a href='#security'>{labels.sections.security}</a>
     </nav>
@@ -46,6 +53,8 @@ export function ClientAccountHome() {
         recoveryAcknowledged: profile.security.recoveryCodesSaved, hasPasskey: profile.security.hasPasskey }}
         onAddPasskey={() => setPasskeyOwner(passkeyOwner === profile.viewer.userId ? null : profile.viewer.userId)}
         passkeyDisclosure={{ panelId: passkeyPanelId, expanded: passkeyOwner === profile.viewer.userId, buttonRef: passkeyButton }}
+        passkeyManager={<PasskeyManager expectedViewer={profile.viewer} locale={locale} labels={settingsLabels.security.passkeyManager}
+          refreshKey={passkeyRevision} onChanged={refreshPasskeyOwner} onAccessDenied={refreshAccountAccess} onReauthenticate={() => controller.reauthenticate()} />}
         onBeforeNavigate={confirmLeaving}
         onLock={() => void controller.session.lockNow()}
         onSignOut={() => {
@@ -56,7 +65,9 @@ export function ClientAccountHome() {
           <PasskeyEnrollment key={`${profile.viewer.userId}:${profile.viewer.sessionId}`} origin={origin} expectedViewer={profile.viewer}
             labels={enrollmentLabels} messages={enrollmentMessages} onEnrolled={async () => {
               const current = await controller.refreshProfile();
-              return current?.viewer.userId === profile.viewer.userId && current.viewer.sessionId === profile.viewer.sessionId && current.security.hasPasskey;
+              const confirmed = current?.viewer.userId === profile.viewer.userId && current.viewer.sessionId === profile.viewer.sessionId && current.security.hasPasskey;
+              if (confirmed) setPasskeyRevision(value => value + 1);
+              return Boolean(confirmed);
             }} onReauthenticate={() => controller.reauthenticate()} />
           <div className='account-settings-actions'><Button variant='secondary' onClick={() => {
             setPasskeyOwner(null); passkeyButton.current?.focus();

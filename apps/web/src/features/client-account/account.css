@@ -28,6 +28,10 @@
 .account-access-check p{display:grid;align-items:center;min-block-size:2.75rem}
 .account-content{display:flow-root;position:relative}
 .account-content[data-reserve-height]{min-block-size:var(--account-content-height,0px)}
+.account-sheet.account-access-placeholder{position:absolute;inset:0 0 auto;display:grid;gap:.75rem;padding-block:1.5rem;animation:account-access-placeholder-in 0s .6s both}
+.account-access-placeholder span{block-size:.875rem;inline-size:min(12rem,65%);border-radius:.25rem;background:var(--border)}
+.account-access-placeholder span+span{inline-size:min(8rem,50%)}
+@keyframes account-access-placeholder-in{from{visibility:hidden}to{visibility:visible}}
 .account-access{display:grid;gap:1rem;min-width:0;max-width:38rem;margin:2rem auto}
 .account-access p{font-size:1rem;line-height:1.6}
 .account-action-row{display:flex;flex-wrap:wrap;gap:.625rem}

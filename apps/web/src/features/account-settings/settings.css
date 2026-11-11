@@ -19,3 +19,17 @@
 .account-security-task{flex-basis:100%;min-width:0;padding-top:.5rem}
 @media(max-width:42rem){.account-identity>div{grid-template-columns:1fr;gap:.25rem}.account-settings-section{padding:1.5rem 0}.account-security-row>div:first-child{flex-basis:100%}}
 @media(forced-colors:active){.account-settings-section .account-positive{color:CanvasText}}
+
+.passkey-manager{min-width:0;padding-top:.25rem}
+.passkey-manager-heading,.passkey-list-summary{display:flex;flex-wrap:wrap;align-items:start;justify-content:space-between;gap:1rem}
+.passkey-manager h4,.passkey-manager h5,.passkey-manager h6{font-size:1rem;font-weight:650;line-height:1.5;overflow-wrap:anywhere}
+.passkey-manager-heading>div,.passkey-list-summary>div:first-child{min-width:min(100%,15rem);flex:1}
+.passkey-manager p{max-width:62ch}
+.passkey-list{display:grid;gap:0;margin-top:1rem;list-style:none;padding:0}
+.passkey-list-item{min-width:0;padding:1rem 0;border-top:1px solid var(--border)}
+.passkey-list-item:last-child{padding-bottom:0}
+.passkey-edit{display:grid;gap:1rem;margin-top:1rem;padding:1rem;border:1px solid var(--border);border-radius:var(--radius);background:var(--muted)}
+.passkey-edit .account-settings-actions{margin-top:0}
+.passkey-removal-confirmation{border-color:var(--destructive)}
+.passkey-manager>.account-positive,.passkey-manager>[role=alert],.passkey-manager>[role=status]{margin-top:1rem}
+@media(max-width:42rem){.passkey-manager-heading>div,.passkey-list-summary>div:first-child{flex-basis:100%}.passkey-edit{padding:1rem .75rem}}

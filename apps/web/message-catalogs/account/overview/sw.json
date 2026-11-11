@@ -20,6 +20,7 @@
   },
   "access": {
     "checking": "Tunakagua ufikiaji wa akaunti…",
+    "loading": "Subiri kidogo…",
     "signInRequired": "Ingia ili kuona akaunti yako.",
     "continueSignIn": "Ingia kwenye akaunti",
     "setupRequired": "Kamilisha maandalizi ya akaunti ili kuendelea.",

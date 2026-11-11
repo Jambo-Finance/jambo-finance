@@ -1,4 +1,4 @@
-/* global document, Event, location, window */
+/* global document, Event, innerWidth, localStorage, location, sessionStorage, window */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -14,173 +14,240 @@ const fixtureFile = fileURLToPath(new URL('./client-account-fixture.tsx', import
 const outputRoot = path.join(repository, 'docs/output/client-account-c1-2026-11-09/browser');
 const { AbortSignal, Buffer, fetch } = globalThis;
 const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-const userId = 'synthetic-client-a';
-const email = 'client@example.invalid';
-const requestRevision = number => 'cccccccc-cccc-4ccc-8ccc-' + String(number).padStart(12, '0');
+const requestRevision = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
+const sourceFolders = ['src/features/client-account', 'src/features/account-settings', 'src/features/staff-session',
+  'src/features/client-dashboard',
+  'src/features/authentication', 'src/components/controls', 'src/components/branding', 'src/components/theme',
+  'src/components/navigation', 'src/localization', 'message-catalogs/account', 'message-catalogs/authentication',
+  'message-catalogs/dashboard'];
+const readJson = async name => JSON.parse(await readFile(path.join(app, name), 'utf8'));
+const catalog = {};
+for (const locale of ['en', 'sw']) catalog[locale] = {
+  overview: await readJson(`message-catalogs/account/overview/${locale}.json`),
+  settings: await readJson(`message-catalogs/account/settings/${locale}.json`),
+  intake: await readJson(`message-catalogs/account/intake/${locale}.json`),
+  dashboard: await readJson(`message-catalogs/dashboard/${locale}.json`),
+};
 
 async function hashes() {
-  const names = [
-    'src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
-    'tests/browser/client-account-fixture.tsx', 'tests/browser/client-account-browser.mjs',
-    'tests/browser/workspace-host.mjs',
-  ];
-  const folders = [
-    'src/features/client-account', 'src/features/account-settings', 'src/features/client-dashboard',
-    'src/features/staff-session', 'src/features/authentication', 'src/components/controls',
-    'src/components/branding', 'src/components/theme', 'src/components/navigation',
-    'src/localization', 'message-catalogs/account', 'message-catalogs/authentication',
-    'message-catalogs/dashboard',
-  ];
-  for (const folder of folders) {
-    for (const name of await readdir(path.join(app, folder), { recursive: true })) {
-      if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
-    }
+  const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
+    'tests/browser/client-account-fixture.tsx', 'tests/browser/client-account-browser.mjs', 'tests/browser/workspace-host.mjs'];
+  for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
+    if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
   }
-  return Object.fromEntries(await Promise.all(names.map(async name => [
-    name, createHash('sha256').update(await readFile(path.join(app, name))).digest('hex'),
-  ])));
+  return Object.fromEntries(await Promise.all(names.map(async name => [name,
+    createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
 }
 
 async function prepare({ temporaryDirectory, appDirectory, publicOrigin }) {
   await symlink(path.join(app, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
-  const localeRoot = path.join(appDirectory, '[locale]');
-  const client = path.join(localeRoot, '(client)');
+  const client = path.join(appDirectory, '[locale]', '(client)');
   const account = path.join(client, 'account');
-  const dashboard = path.join(client, 'dashboard');
   await mkdir(path.join(account, 'intake'), { recursive: true });
-  await mkdir(dashboard);
+  await mkdir(path.join(client, 'dashboard'));
   const fixtureImport = JSON.stringify(fixtureFile);
   const source = name => JSON.stringify(path.join(app, 'src', name));
-
-  // Replace the temporary host's entry with a locale root and the shared client layout.
+  // The locale is a root parameter in the real application. Remove only the
+  // launcher's generated temporary entry so this fixture has the same lifetime.
   await rm(path.join(appDirectory, 'layout.tsx'));
   await rm(path.join(appDirectory, 'page.tsx'));
-  await writeFile(path.join(localeRoot, 'layout.tsx'), `import type { ReactNode } from 'react';
-import { notFound } from 'next/navigation';
+  await writeFile(path.join(appDirectory, '[locale]', 'layout.tsx'), `import type { ReactNode } from 'react';
 import localFont from 'next/font/local';
 import '../review.css';
 const outfit = localFont({ src: '../outfit.woff2', weight: '100 900', style: 'normal', display: 'swap', variable: '--font-jambo-finance-sans' });
 export const metadata = { title: 'Synthetic client account review', robots: { index: false, follow: false } };
-export default async function Layout({ children, params }: { children: ReactNode; params: Promise<{ locale: string }> }) {
+export default async function Layout({ children, params }: { children: ReactNode; params: Promise<{locale?:string}> }) {
   const { locale } = await params;
-  if (locale !== 'en' && locale !== 'sw') notFound();
-  return <html lang={locale === 'sw' ? 'sw-TZ' : 'en'} className={outfit.variable} suppressHydrationWarning><body>{children}</body></html>;
+  return <html lang={locale === 'sw' ? 'sw-TZ' : 'en'} className={outfit.variable} data-theme='light' suppressHydrationWarning><body>{children}</body></html>;
 }
 `);
   await writeFile(path.join(client, 'layout.tsx'), `import type { ReactNode } from 'react';
 import { notFound } from 'next/navigation';
 import { ClientAccountFixtureLayout } from ${fixtureImport};
 import { getAuthenticationMessages } from ${source('features/authentication/messages')};
-export default async function Layout({ children, params }: { children: ReactNode; params: Promise<{ locale: string }> }) {
-  const { locale } = await params;
-  if (locale !== 'en' && locale !== 'sw') notFound();
+async function selected(params: Promise<{locale:string}>) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return locale; }
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}) {
+  const locale=await selected(params);
   return <ClientAccountFixtureLayout locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}>{children}</ClientAccountFixtureLayout>;
 }
 `);
-  await writeFile(path.join(account, 'page.tsx'), `export { default } from ${fixtureImport};\n`);
-  await writeFile(path.join(dashboard, 'page.tsx'),
+  await writeFile(path.join(account, 'page.tsx'), `import { notFound } from 'next/navigation';
+import { clientAccountLabels } from ${source('features/client-account/labels')};
+async function selected(params: Promise<{locale:string}>) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return locale; }
+export async function generateMetadata({params}:{params:Promise<{locale:string}>}) { const locale=await selected(params); return {...clientAccountLabels[locale].Metadata, robots:{index:false,follow:false}}; }
+export { ClientAccountHome as default } from ${source('features/client-account/home')};
+`);
+  await writeFile(path.join(client, 'dashboard', 'page.tsx'),
     `export { ClientDashboard as default } from ${source('features/client-dashboard/dashboard')};\n`);
-  await writeFile(path.join(account, 'intake', 'page.tsx'),
-    `export { ClientIntakePage as default } from ${source('features/client-account/intake-page')};\n`);
-  const cssFile = path.join(appDirectory, 'review.css');
-  const css = await readFile(cssFile, 'utf8');
+  await writeFile(path.join(account, 'intake', 'page.tsx'), `import { notFound } from 'next/navigation';
+import { ClientIntakePage } from ${source('features/client-account/intake-page')};
+import { intakeLabels } from ${source('features/client-account/labels')};
+export async function generateMetadata({params}:{params:Promise<{locale:string}>}) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return {...intakeLabels[locale].Metadata, robots:{index:false,follow:false}}; }
+export default function Page(){return <ClientIntakePage />;}
+`);
+  for (const destination of ['sign-in', 'forgot-password']) {
+    const folder = path.join(appDirectory, '[locale]', destination);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, 'page.tsx'), `import { SyntheticDestination } from ${fixtureImport};
+export default function Page(){return <SyntheticDestination destination=${JSON.stringify(destination)} />;}
+`);
+  }
+  await writeFile(path.join(appDirectory, '[locale]', 'page.tsx'), `import { SyntheticDestination } from ${fixtureImport};
+export default function Page(){return <SyntheticDestination destination='public-home' />;}
+`);
+  const css = await readFile(path.join(appDirectory, 'review.css'), 'utf8');
   const sources = ['client-account', 'account-settings', 'client-dashboard'];
-  await writeFile(cssFile, css + '\n' + sources.map(name =>
-    '@source ' + JSON.stringify(path.join(app, 'src/features', name)) + ';\n').join(''));
+  await writeFile(path.join(appDirectory, 'review.css'), css + '\n' + sources.map(name =>
+    `@source ${JSON.stringify(path.join(app, 'src/features', name))};\n`).join(''));
 }
 
 function backend() {
   const started = Date.now();
-  const state = { lastActivity: started, revision: 1, failNextStatus: false, profileGate: null };
-  const calls = [];
-  const activityBodies = [];
-  const draft = { taxFilingCaseId: caseId, taxYear: 2026, revision: 1, updatedAt: new Date(started).toISOString() };
-  const answers = { filingStatus: 'single', residenceState: null, dependentCount: null };
-
+  const state = { viewer: 'synthetic-client-a', policy: 'client', active: true, locked: false, lastActivity: started,
+    policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
+    nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false,
+    dialogDecision: false, profileGate: null, draftListGate: null };
+  const calls = [], activityBodies = [], saveBodies = [], receipts = new Map();
+  const intake = (taxFilingCaseId = caseId) => ({ taxFilingCaseId, taxYear: 2026, revision: state.revision,
+    answers: { ...state.answers }, updatedAt: new Date(started + state.revision * 1000).toISOString() });
   function policy() {
-    return {
-      state: 'active', policy: 'client', reason: null, signInId, revision: requestRevision(state.revision),
-      serverNow: new Date().toISOString(), warningAt: new Date(state.lastActivity + 840_000).toISOString(),
-      idleExpiresAt: new Date(state.lastActivity + 900_000).toISOString(),
-      absoluteExpiresAt: new Date(started + 28_800_000).toISOString(),
-    };
+    if (!state.active) return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
+      signInId: null, revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
+    const idle = state.lastActivity + (state.policy === 'staff' ? 300_000 : 900_000);
+    return { state: state.locked ? 'locked' : 'active', policy: state.policy, reason: state.locked ? 'SESSION_LOCKED' : null,
+      signInId, revision: requestRevision(state.policyRevision), serverNow: new Date().toISOString(),
+      warningAt: new Date(idle - 60_000).toISOString(), idleExpiresAt: new Date(idle).toISOString(),
+      absoluteExpiresAt: new Date(started + 28_800_000).toISOString() };
   }
-
   function profile(session = policy()) {
-    return {
-      viewer: { userId, sessionId: 'synthetic-native-session' },
-      account: { id: userId, name: 'Amina Example', email, emailVerified: true },
-      security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false },
-      session,
-    };
+    return { viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' },
+      account: { id: state.viewer, name: 'Amina Example', email: 'client@example.invalid', emailVerified: true },
+      security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: true }, session };
   }
-
+  function drafts() {
+    if (!state.draft) return [];
+    return (state.extraDraft ? [caseId, secondCaseId] : [caseId]).map(taxFilingCaseId => ({ taxFilingCaseId, taxYear: 2026,
+      revision: state.revision, updatedAt: intake().updatedAt }));
+  }
   async function handle(request) {
-    const pathname = new URL(request.url).pathname;
+    const url = new URL(request.url);
     const input = request.postData ? JSON.parse(request.postData) : null;
-    calls.push({ path: pathname, method: request.method, operation: input?.operation ?? null });
+    calls.push({ path: url.pathname, method: request.method, operation: input?.operation ?? null });
     const reply = (value, status = 200) => ({ value, status });
-
-    if (pathname === '/api/account/session/status' && request.method === 'GET') {
+    if (url.pathname === '/api/account/session/status') {
       if (state.failNextStatus) {
         state.failNextStatus = false;
         return reply({ code: 'SESSION_UNAVAILABLE' }, 503);
       }
       return reply(policy());
     }
-    if (pathname === '/api/account/session/activity' && request.method === 'POST') {
+    if (url.pathname === '/api/account/session/activity') {
       activityBodies.push(input);
-      state.lastActivity = Date.now();
-      state.revision++;
+      state.lastActivity = Date.now(); state.policyRevision++;
       return reply(policy());
     }
-    if (pathname === '/api/account/profile' && request.method === 'GET') {
+    if (url.pathname === '/api/account/session/lock') { state.locked = true; state.policyRevision++; return reply(policy()); }
+    if (url.pathname === '/api/auth/sign-out') {
+      if (state.nextSignOut === 'unconfirmed') return reply({ code: 'REQUEST_UNCONFIRMED' }, 503);
+      state.active = false; return reply({ success: true });
+    }
+    if (!state.active || state.locked) return reply({ code: 'UNAUTHORIZED' }, 401);
+    if (url.pathname === '/api/account/profile') {
       if (state.profileGate) await state.profileGate.promise;
       return reply(profile());
     }
-    if (pathname === '/api/account/dashboard' && request.method === 'GET') {
+    if (url.pathname === '/api/account/dashboard' && request.method === 'GET') {
       const session = policy();
-      const drafts = { viewerUserId: userId, drafts: [{ ...draft, answeredCount: 1 }] };
-      return reply({ session, profile: profile(session), drafts, staffAccess: false });
+      const answeredCount = Object.values(state.answers).filter(answer => answer !== null).length;
+      const summary = { viewerUserId: state.viewer, drafts: drafts().map(draft => ({ ...draft, answeredCount })) };
+      return reply({ session, profile: profile(session), drafts: summary, staffAccess: false });
     }
-    if (pathname === '/api/account/intake' && request.method === 'POST') {
-      if (input?.operation === 'list') return reply({ data: { viewerUserId: userId, drafts: [draft] } });
-      if (input?.operation === 'read' && input.input.taxFilingCaseId === caseId) {
-        return reply({ data: { viewerUserId: userId, intake: { ...draft, answers } } });
-      }
+    if (url.pathname === '/api/account/passkeys' && request.method === 'GET') {
+      return reply({ viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' }, nextCursor: null,
+        passkeys: [{ id: 'synthetic-key', name: 'Example passkey', createdAt: null }] });
     }
-    return reply({ code: 'FIXTURE_CLOSED' }, 503);
+    if (url.pathname !== '/api/account/intake') return reply({ code: 'FIXTURE_CLOSED' }, 503);
+    const envelope = (taxFilingCaseId = caseId) => ({ data: { viewerUserId: state.viewer, intake: intake(taxFilingCaseId) } });
+    if (input.operation === 'list' && state.draftListGate) await state.draftListGate.promise;
+    if (input.operation === 'list') return reply({ data: { viewerUserId: state.viewer, drafts: drafts() } });
+    if (input.operation === 'read') {
+      assert.ok(input.input.taxFilingCaseId === caseId || state.extraDraft && input.input.taxFilingCaseId === secondCaseId);
+      return reply(envelope(input.input.taxFilingCaseId));
+    }
+    if (input.operation === 'create-or-resume') {
+      if (state.extraDraft) return reply({ code: 'INTAKE_SELECTION_REQUIRED' }, 409);
+      state.draft = true; return reply(envelope());
+    }
+    assert.equal(input.operation, 'save'); saveBodies.push(request.postData);
+    const fingerprint = JSON.stringify(input.input), prior = receipts.get(input.input.requestId);
+    if (prior) return prior.fingerprint === fingerprint ? reply(prior.result) : reply({ code: 'REQUEST_KEY_REUSED' }, 409);
+    if (state.nextSave === 'conflict') {
+      state.nextSave = 'normal'; state.revision++; state.answers = { ...state.answers, dependentCount: 4 };
+      return reply({ code: 'INTAKE_CHANGED' }, 409);
+    }
+    if (input.input.expectedRevision !== state.revision) return reply({ code: 'INTAKE_CHANGED' }, 409);
+    state.revision++; state.answers = { ...input.input.answers };
+    const result = envelope(input.input.taxFilingCaseId); receipts.set(input.input.requestId, { fingerprint, result });
+    if (state.nextSave === 'commit-unconfirmed') { state.nextSave = 'normal'; return { fail: true }; }
+    return reply(result);
   }
-
-  return { state, calls, activityBodies, handle };
+  return { state, calls, activityBodies, saveBodies, handle };
 }
 
-async function waitFor(page, predicate, argument, timeout = 15_000) {
+async function waitFor(page, fn, argument, timeout = 15_000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    if (await page.eval(predicate, argument)) return;
+    if (await page.eval(fn, argument)) return;
     await delay(60);
   }
-  const observed = await page.eval(() => ({
-    path: location.pathname, visibility: document.visibilityState,
-    content: document.querySelector('main')?.innerText.slice(0, 600),
-  }));
-  throw new Error('Browser condition timed out: ' + predicate.toString().slice(0, 100) + '\n' + JSON.stringify(observed));
+  const observed = await page.eval(() => ({ path: location.pathname, visibility: document.visibilityState,
+    content: document.querySelector('main')?.innerText.slice(0, 600) }));
+  throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}\n${JSON.stringify(observed)}`);
 }
-
 async function click(page, selector) {
-  const point = await page.eval(selector => {
-    const node = document.querySelector(selector);
-    if (!node || node.disabled) return null;
-    node.scrollIntoView({ block: 'center' });
-    const rect = node.getBoundingClientRect();
-    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-  }, selector);
-  assert.ok(point, 'Clickable source element: ' + selector);
-  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
-  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+  const box = await page.eval(selector => { const node = document.querySelector(selector); if (!node || node.disabled) return null;
+    node.scrollIntoView({ block: 'center' }); const rect = node.getBoundingClientRect();
+    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; }, selector);
+  assert.ok(box, `Clickable source element: ${selector}`);
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...box });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...box });
 }
+async function clickText(page, text) {
+  const selector = await page.eval(text => {
+    const nodes = [...document.querySelectorAll('button,a')];
+    const node = nodes.find(node => node.textContent.trim() === text && node.getClientRects().length && !node.disabled);
+    if (!node) return null; node.dataset.fixtureClick = 'target'; return '[data-fixture-click="target"]';
+  }, text);
+  assert.ok(selector, `Rendered action: ${text}`);
+  try { await click(page, selector); }
+  finally { await page.eval(() => document.querySelectorAll('[data-fixture-click]').forEach(node => node.removeAttribute('data-fixture-click'))); }
+}
+async function typeNumber(page, value) {
+  await click(page, '#intake-dependents');
+  await page.eval(() => document.querySelector('#intake-dependents').select());
+  await page.send('Input.insertText', { text: String(value) });
+  await waitFor(page, value => document.querySelector('#intake-dependents')?.value === String(value), value);
+}
+async function choose(page, selector, value, expected = value) {
+  // Headless macOS native-select key handling is not reliable here. Exercise
+  // the real React change handler explicitly; this is not a native-keyboard claim.
+  assert.equal(await page.eval(({ selector, value }) => {
+    const node = document.querySelector(selector);
+    if (!node || ![...node.options].some(option => option.value === value)) return false;
+    node.focus(); node.value = value; node.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }, { selector, value }), true);
+  try {
+    await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value: expected });
+  } catch (error) {
+    const actual = await page.eval(selector => ({ value: document.querySelector(selector)?.value,
+      active: document.activeElement?.outerHTML, excerpt: document.body.innerText.slice(-1200) }), selector);
+    throw new Error(`Select ${selector}: expected ${expected}, observed ${JSON.stringify(actual)}; ${error.message}`, { cause: error });
+  }
+}
+function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
 
 async function setVisibility(page, visibility) {
   await page.eval(visibility => {
@@ -192,180 +259,339 @@ async function setVisibility(page, visibility) {
 async function run({ publicOrigin, child }, selection, Browser) {
   await mkdir(outputRoot, { recursive: true });
   const output = await mkdtemp(path.join(outputRoot, 'run-'));
-  process.stdout.write('Account browser evidence: ' + output + '\n');
+  process.stdout.write(`Account browser evidence: ${output}\n`);
   const before = await hashes();
-  const catalog = {};
-  for (const locale of ['en', 'sw']) {
-    catalog[locale] = JSON.parse(await readFile(path.join(app, 'message-catalogs/account/overview', locale + '.json'), 'utf8'));
-  }
-  const receipt = {
-    selection, node: process.version, startedAt: new Date().toISOString(), sourceHashes: before,
-    scope: 'Actual Dashboard, Account and Intake UI with fictional HTTP responses.',
-    limits: ['Visibility and Keep working activation are synthetic. Geometry uses a desktop browser viewport override.'],
-    screenshots: [], flows: [], externalRequests: [], errors: [],
-  };
+  const receipt = { selection, scope: 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
+    limits: ['No real Auth, credentials, account, database, provider, mail or migration.',
+      'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
+      'Visibility, focus, select changes and Keep working activation are synthetic. Lock, retry, save and number typing use browser input.',
+      'No physical passkey, device, assistive-technology, performance or native-language acceptance.'],
+    node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
+    dialogs: [], externalRequests: [], errors: [] };
   let browser;
-
-  async function scenario(theme, width, height) {
+  async function scenario(theme = 'light', width = 1440, height = 900) {
     const model = backend();
     const page = await browser.newPage({ width, height });
     await page.send('Page.bringToFront');
-    await page.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: 'localStorage.setItem("jambo-finance-theme",' + JSON.stringify(theme) + ');',
+    const send = page.send.bind(page);
+    page.send = (method, parameters = {}, timeout) => send(method, method === 'Page.handleJavaScriptDialog'
+      ? { ...parameters, accept: model.state.dialogDecision } : parameters, timeout);
+    const stopDialog = browser.on(page.sessionId, 'Page.javascriptDialogOpening', event => {
+      receipt.dialogs.push({ type: event.type, message: event.message, accepted: model.state.dialogDecision });
     });
+    await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
     await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
       void (async () => {
         const url = new URL(event.request.url);
-        if (url.origin !== publicOrigin) {
-          receipt.externalRequests.push(url.origin);
-          await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' });
-          return;
-        }
-        if (!url.pathname.startsWith('/api/')) {
-          await page.send('Fetch.continueRequest', { requestId: event.requestId });
-          return;
-        }
+        if (url.origin !== publicOrigin) { receipt.externalRequests.push({ origin: url.origin });
+          await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
+        if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
         const result = await model.handle(event.request);
-        await page.send('Fetch.fulfillRequest', {
-          requestId: event.requestId, responseCode: result.status,
+        if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
+        await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
           responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
-          body: Buffer.from(JSON.stringify(result.value)).toString('base64'),
-        });
-      })().catch(error => receipt.errors.push({ kind: 'fixture-handler', message: error.message, path: new URL(event.request.url).pathname }));
+          body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
+      })().catch(error => { receipt.errors.push({ kind: 'fixture-handler', message: error.message,
+        method: event.request.method, path: new URL(event.request.url).pathname }); });
     });
+    async function goto(pathname) {
+      await page.goto(publicOrigin + pathname, { settleMs: 100 });
+      await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-fixture-destination],.staff-session-panel,.client-dashboard'));
+    }
+    return { page, model, goto, async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
+      stopFetch(); stopDialog(); await page.close(); } };
+  }
 
-    return {
-      page, model,
-      goto: pathname => page.goto(publicOrigin + pathname, { settleMs: 100 }),
-      async close() {
-        receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
-        stopFetch();
-        await page.close();
-      },
-    };
+  async function renderLayouts() {
+    const phones = [[320, 568], [390, 844]];
+    const viewports = selection === 'mobile' ? phones : [...phones, [320, 740], [768, 1024], [1440, 900]];
+    for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
+      for (const [width, height] of viewports) {
+        const current = await scenario(theme, width, height);
+        try {
+          for (const screen of ['account', 'intake']) {
+            await current.goto(`/${locale}/account${screen === 'intake' ? '/intake' : ''}`);
+            await waitFor(current.page, screen => screen === 'intake' ? !!document.querySelector('.account-intake-form') : !!document.querySelector('#profile'), screen);
+            await current.page.eval(async () => { await document.fonts.ready;
+              await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
+            const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+              theme: document.documentElement.dataset.theme, lang: document.documentElement.lang,
+              profileInputs: document.querySelectorAll('#profile input,#profile select,#profile textarea').length,
+              storageKeys: Object.keys(localStorage), sessionStorageLength: sessionStorage.length,
+              privateStorage: [localStorage, sessionStorage].some(storage => Object.keys(storage).some(key =>
+                /synthetic-client|synthetic-native-session|client@example.invalid|Amina Example|dependentCount/.test(storage.getItem(key) ?? ''))),
+              heading: document.querySelector('main h1')?.textContent }));
+            if (width < 400) {
+              const geometry = await current.page.eval(() => {
+                const toolbar = document.querySelector('.staff-session-toolbar');
+                const lock = toolbar?.querySelector('button')?.getBoundingClientRect();
+                const heading = document.querySelector('.account-heading h1')?.getBoundingClientRect();
+                return { height: window.innerHeight, toolbarHeight: toolbar?.getBoundingClientRect().height,
+                  lock: lock?.toJSON(), heading: heading?.toJSON() };
+              });
+              const { lock, heading, toolbarHeight } = geometry;
+              assert.equal(geometry.height, height);
+              assert.ok(lock && lock.width >= 44 && lock.height >= 44 && lock.top >= 0
+                && lock.right <= width + 1 && lock.bottom <= height, JSON.stringify(geometry));
+              assert.ok(toolbarHeight <= lock.height + 1, 'The ready toolbar adds no vertical padding on phones.');
+              assert.ok(heading && heading.top >= lock.bottom && heading.bottom <= height, JSON.stringify(geometry));
+              metrics.mobile = geometry;
+            }
+            assert.ok(metrics.scrollWidth <= width + 1, JSON.stringify(metrics)); assert.equal(metrics.theme, theme);
+            assert.equal(metrics.lang, locale === 'sw' ? 'sw-TZ' : 'en'); assert.equal(metrics.profileInputs, 0);
+            assert.equal(metrics.privateStorage, false);
+            const filename = `${screen}-${locale}-${theme}-${width}x${height}.png`;
+            await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
+            receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics });
+          }
+        } catch (error) {
+          receipt.failedLayout = { locale, theme, width, height, requests: current.model.calls };
+          throw error;
+        } finally { await current.close(); }
+        process.stdout.write(`Rendered ${locale}/${theme}/${width}x${height}: Account and Intake\n`);
+      }
+    }
   }
 
   async function keepWorking() {
-    const { page, model, goto, close } = await scenario('light', 390, 844);
-    model.state.lastActivity = Date.now() - 841_000;
-    const labels = catalog.en.session;
+    const warning = await scenario('light', 390, 844);
+    warning.model.state.lastActivity = Date.now() - 841_000;
+    const labels = catalog.en.overview.session;
     try {
-      await goto('/en/account');
-      await waitFor(page, title => document.querySelector('.staff-session-panel h2')?.textContent === title
+      await warning.goto('/en/account');
+      await waitFor(warning.page, title => document.querySelector('.staff-session-panel h2')?.textContent === title
         && Boolean(document.querySelector('#profile')), labels.warningTitle);
-      assert.deepEqual(model.activityBodies, []);
-      const revision = requestRevision(model.state.revision);
-      // A trusted pointer event would also renew through the generic activity listener.
-      assert.equal(await page.eval(label => {
+      assert.deepEqual(warning.model.activityBodies, []);
+      const revision = requestRevision(warning.model.state.policyRevision);
+      // Trusted pointer activity would renew before the button's own handler.
+      assert.equal(await warning.page.eval(label => {
         const button = [...document.querySelectorAll('.staff-session-actions button')]
           .find(button => button.textContent === label && !button.disabled);
         if (!button) return false;
         button.click();
         return true;
       }, labels.keepWorking), true);
-      await waitFor(page, label => document.querySelector('.staff-session-toolbar button')?.textContent === label
-        && Boolean(document.querySelector('#profile')), labels.lockNow);
-      assert.deepEqual(model.activityBodies, [{ signInId, revision }]);
-      receipt.flows.push({ name: 'Keep working sends the warned session sign-in ID and current revision.' });
-    } finally {
-      await close();
-    }
+      await waitFor(warning.page, label => document.querySelector('.staff-session-toolbar button')?.textContent === label
+        && !document.querySelector('.staff-session-panel') && Boolean(document.querySelector('#profile')), labels.lockNow);
+      assert.deepEqual(warning.model.activityBodies, [{ signInId, revision }]);
+      receipt.flows.push({ name: 'Keep working renews the warned session with its current sign-in ID and revision' });
+    } finally { await warning.close(); }
   }
 
   async function retrySession() {
-    const { page, model, goto, close } = await scenario('dark', 390, 844);
-    const labels = catalog.sw.access;
-    let resolveProfile;
-    const promise = new Promise(resolve => { resolveProfile = resolve; });
-    const privateProfileVisible = () => Boolean(document.querySelector('#profile')?.getClientRects().length);
-    const concealed = () => !document.querySelector('#profile');
-    const reads = () => ['/api/account/session/status', '/api/account/profile']
-      .map(name => model.calls.filter(call => call.path === name).length);
-
+    const retry = await scenario('dark', 390, 844);
+    const profile = deferred();
+    const labels = catalog.sw.overview;
+    const reads = () => ['/api/account/session/status', '/api/account/profile', '/api/account/passkeys']
+      .map(path => retry.model.calls.filter(call => call.path === path).length);
+    const concealed = () => !document.querySelector('#profile,.passkey-manager');
+    const savedPasskey = () => document.querySelector('.passkey-list h5')?.textContent === 'Example passkey';
     try {
-      await goto('/sw/account');
-      await waitFor(page, privateProfileVisible);
-      const original = await page.eval(() => document.querySelector('#profile').innerText);
-      assert.ok(original.includes(email));
+      await retry.goto('/sw/account');
+      await waitFor(retry.page, savedPasskey);
+      const originalProfile = await retry.page.eval(() => document.querySelector('#profile').textContent);
       const before = reads();
-
-      await setVisibility(page, 'hidden');
-      await waitFor(page, concealed);
-      model.state.failNextStatus = true;
-      await setVisibility(page, 'visible');
-      await waitFor(page, label => document.querySelector('.account-access [role="alert"]')?.textContent === label, labels.unavailable);
-      assert.equal(await page.eval(concealed), true);
-      assert.deepEqual(reads().map((count, index) => count - before[index]), [1, 0]);
-
-      model.state.profileGate = { promise };
-      const retry = '.account-access .account-action-row button:first-child';
-      assert.equal(await page.eval(selector => document.querySelector(selector)?.textContent, retry), labels.retry);
-      await click(page, retry);
-      await waitFor(page, () => Boolean(document.querySelector('.account-access[aria-busy="true"]')));
-      assert.equal(await page.eval(concealed), true);
-      model.state.profileGate = null;
-      resolveProfile();
-      await waitFor(page, privateProfileVisible);
-      assert.equal(await page.eval(() => document.querySelector('#profile').innerText), original);
-      assert.deepEqual(reads().map((count, index) => count - before[index]), [2, 1]);
-      receipt.flows.push({ name: 'A failed status read conceals Profile until explicit Retry readmits the same visible profile.' });
-    } finally {
-      resolveProfile();
-      await close();
-    }
+      await setVisibility(retry.page, 'hidden');
+      await waitFor(retry.page, concealed);
+      retry.model.state.failNextStatus = true;
+      await setVisibility(retry.page, 'visible');
+      await waitFor(retry.page, unavailable => {
+        const alerts = [...document.querySelectorAll('main [role="alert"]')].filter(node => node.getClientRects().length);
+        return alerts.length === 1 && alerts[0].textContent === unavailable;
+      }, labels.session.unavailable);
+      assert.equal(await retry.page.eval(concealed), true);
+      assert.deepEqual(reads().map((count, index) => count - before[index]), [1, 0, 0]);
+      retry.model.state.profileGate = profile;
+      await clickText(retry.page, labels.access.retry);
+      await waitFor(retry.page, () => Boolean(document.querySelector('.account-access-check [role="status"]')));
+      assert.equal(await retry.page.eval(concealed), true);
+      retry.model.state.profileGate = null;
+      profile.resolve();
+      await waitFor(retry.page, savedPasskey);
+      assert.equal(await retry.page.eval(() => document.querySelector('#profile').textContent), originalProfile);
+      assert.deepEqual(reads().map((count, index) => count - before[index]), [2, 1, 1]);
+      receipt.flows.push({ name: 'A failed status read conceals Account until explicit Retry readmits the same profile and passkeys' });
+    } finally { profile.resolve(); await retry.close(); }
   }
 
-  async function renderMobile() {
-    for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
-      for (const [width, height] of [[320, 568], [390, 844]]) {
-        const { page, model, goto, close } = await scenario(theme, width, height);
-        try {
-          await goto('/' + locale + '/account');
-          await waitFor(page, () => Boolean(document.querySelector('#profile')));
-          await capture('account');
-          await click(page, '.client-account-navigation a[href="/' + locale + '/dashboard"]');
-          const draft = '[data-dashboard-draft="' + caseId + '"]:enabled';
-          await waitFor(page, selector => Boolean(document.querySelector(selector)), draft);
-          await click(page, draft);
-          await waitFor(page, route => location.pathname === route && Boolean(document.querySelector('.account-intake-form')),
-            '/' + locale + '/account/intake');
-          assert.equal(await page.eval(() => document.querySelector('#intake-filing-status')?.value), 'single');
-          assert.deepEqual(model.calls.filter(call => call.path === '/api/account/intake').map(call => call.operation), ['read']);
-          await capture('intake');
-        } finally {
-          await close();
-        }
+  async function runExistingFlows() {
+    const created = await scenario(); created.model.state.draft = false;
+    try {
+      await created.goto('/en/account/intake');
+      await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.intake.createDraft);
+      await clickText(created.page, catalog.en.intake.createDraft);
+      await waitFor(created.page, () => document.activeElement?.id === 'intake-filing-status');
+      receipt.flows.push({ name: 'explicit draft creation focuses first editable answer; read-only tax year is skipped' });
+    } finally { await created.close(); }
+    const selected = await scenario(); selected.model.state.extraDraft = true;
+    try {
+      await selected.goto('/en/account/intake');
+      await waitFor(selected.page, () => document.querySelectorAll('.account-draft-list button').length === 2);
+      await click(selected.page, '.account-draft-list li:nth-child(2) button');
+      await waitFor(selected.page, () => document.activeElement?.id === 'intake-filing-status');
+      assert.ok(selected.model.calls.some(call => call.operation === 'read'));
+      receipt.flows.push({ name: 'explicit selection between two authorized draft DTOs focuses first editable answer' });
+    } finally { await selected.close(); }
 
-        async function capture(screen) {
-          const metrics = await page.eval(async () => {
-            await document.fonts.ready;
-            window.scrollTo(0, 0);
-            const toolbar = document.querySelector('.staff-session-toolbar');
-            return {
-              width: window.innerWidth, height: window.innerHeight, scrollWidth: document.documentElement.scrollWidth,
-              theme: document.documentElement.dataset.theme, lang: document.documentElement.lang,
-              toolbarHeight: toolbar?.getBoundingClientRect().height,
-              lock: toolbar?.querySelector('button')?.getBoundingClientRect().toJSON(),
-              heading: document.querySelector('.account-heading h1')?.getBoundingClientRect().toJSON(),
-            };
-          });
-          const { lock, heading } = metrics;
-          assert.equal(metrics.width, width);
-          assert.equal(metrics.height, height);
-          assert.equal(metrics.theme, theme);
-          assert.equal(metrics.lang, locale === 'sw' ? 'sw-TZ' : 'en');
-          assert.ok(metrics.scrollWidth <= width + 1, JSON.stringify(metrics));
-          assert.ok(lock && lock.width >= 44 && lock.height >= 44 && lock.top >= 0 && lock.left >= 0
-            && lock.right <= width + 1 && lock.bottom <= height, JSON.stringify(metrics));
-          assert.ok(heading && heading.top >= lock.bottom && heading.left >= 0
-            && heading.right <= width + 1 && heading.bottom <= height, JSON.stringify(metrics));
-          const filename = [screen, locale, theme, width + 'x' + height].join('-') + '.png';
-          await page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
-          receipt.screenshots.push({ screen, filename, ...metrics });
-        }
-      }
-    }
+    const saved = await scenario();
+    try {
+      const intakeRequests = () => saved.model.calls.filter(call => call.path === '/api/account/intake').map(call => call.operation);
+      await saved.goto('/en/account');
+      await waitFor(saved.page, () => Boolean(document.querySelector('#profile')));
+      assert.deepEqual(intakeRequests(), []);
+      await click(saved.page, '.client-account-navigation a[href="/en/dashboard"]');
+      const draft = `[data-dashboard-draft="${caseId}"]`;
+      await waitFor(saved.page, selector => Boolean(document.querySelector(selector)), draft);
+      assert.deepEqual(intakeRequests(), []);
+      await click(saved.page, draft);
+      await waitFor(saved.page, () => location.pathname === '/en/account/intake' && !!document.querySelector('#intake-dependents'));
+      assert.deepEqual(intakeRequests(), ['read']);
+      await choose(saved.page, '#intake-filing-status', 'single'); await choose(saved.page, '#intake-residence-state', 'CA');
+      await typeNumber(saved.page, 2); saved.model.state.nextSave = 'commit-unconfirmed';
+      await clickText(saved.page, catalog.en.intake.save);
+      await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.intake.saveUnconfirmed);
+      assert.equal(await saved.page.eval(() => document.querySelector('fieldset').disabled), true);
+      await clickText(saved.page, catalog.en.intake.retry);
+      await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.intake.saved);
+      assert.equal(saved.model.saveBodies.length, 2); assert.equal(saved.model.saveBodies[0], saved.model.saveBodies[1]);
+      await saved.page.send('Page.reload', { ignoreCache: true });
+      await waitFor(saved.page, () => document.querySelector('#intake-dependents')?.value === '2');
+      receipt.flows.push({ name: 'Dashboard summary, one prepared Intake read, typed answers, exact retry after lost response and browser reload',
+        saveBodiesEqual: true, acknowledgedRevision: saved.model.state.revision });
+
+      await typeNumber(saved.page, 3);
+      const dialogs = receipt.dialogs.length;
+      await clickText(saved.page, catalog.en.dashboard.navigation.backToDashboard);
+      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      assert.equal(receipt.dialogs.length, dialogs + 1);
+      await click(saved.page, '.client-account-navigation a[href="/en/account"]');
+      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      assert.equal(receipt.dialogs.length, dialogs + 2);
+      await choose(saved.page, '.account-preferences select', 'sw', 'en');
+      assert.equal(receipt.dialogs.length, dialogs + 3);
+      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      saved.model.state.dialogDecision = true;
+      await choose(saved.page, '.account-preferences select', 'sw');
+      await waitFor(saved.page, () => location.pathname === '/sw/account/intake' && document.querySelector('#intake-dependents')?.value === '2');
+      await click(saved.page, '.client-account-navigation a[href="/sw/account"]');
+      await waitFor(saved.page, () => location.pathname === '/sw/account' && Boolean(document.querySelector('#profile')));
+      await clickText(saved.page, catalog.sw.settings.security.resetPassword);
+      await waitFor(saved.page, () => location.pathname === '/sw/forgot-password'
+        && Boolean(document.querySelector('[data-fixture-destination="forgot-password"]')));
+      receipt.flows.push({ name: 'Dirty Intake guards Dashboard, Account and locale navigation, then restores the acknowledged draft and opens password reset from Account' });
+    } finally { await saved.close(); }
+
+    const conflict = await scenario();
+    try {
+      await conflict.goto('/en/account/intake'); await waitFor(conflict.page, () => !!document.querySelector('#intake-dependents'));
+      await typeNumber(conflict.page, 8); conflict.model.state.nextSave = 'conflict'; await clickText(conflict.page, catalog.en.intake.save);
+      await waitFor(conflict.page, text => document.body.innerText.includes(text), catalog.en.intake.conflict);
+      await clickText(conflict.page, catalog.en.intake.reload);
+      assert.equal(await conflict.page.eval(() => document.querySelector('#intake-dependents').value), '8');
+      conflict.model.state.dialogDecision = true; await clickText(conflict.page, catalog.en.intake.reload);
+      await waitFor(conflict.page, () => document.querySelector('#intake-dependents')?.value === '4');
+      await waitFor(conflict.page, () => document.activeElement?.id === 'intake-filing-status');
+      receipt.flows.push({ name: 'revision conflict preserves local values until confirmed explicit reload; focus returns to first editable answer', serverRevision: conflict.model.state.revision });
+    } finally { await conflict.close(); }
+
+    const hidden = await scenario('light', 390, 650);
+    const profile = deferred(), drafts = deferred();
+    const layout = () => hidden.page.eval(() => ({ scroll: window.scrollY,
+      heading: document.querySelector('.account-heading').getBoundingClientRect().top + window.scrollY,
+      toolbar: document.querySelector('.account-session').getBoundingClientRect().height }));
+    const waitForProgress = label => waitFor(hidden.page, label => {
+      const status = document.querySelector('.account-access-check [role="status"]');
+      return status?.textContent === label && status.getBoundingClientRect().top >= 0;
+    }, label);
+    try {
+      await hidden.goto('/en/account/intake'); await waitFor(hidden.page, () => !!document.querySelector('#intake-dependents'));
+      await typeNumber(hidden.page, 3);
+      await hidden.page.eval(async () => { await document.fonts.ready; window.scrollTo(0, 400); });
+      const admittedLayout = await layout();
+      assert.ok(admittedLayout.scroll > 0);
+      await setVisibility(hidden.page, 'hidden');
+      await waitFor(hidden.page, () => !document.querySelector('#profile,.account-intake-form'));
+      const statusReads = () => hidden.model.calls.filter(call => call.path === '/api/account/session/status').length;
+      const beforeReturn = statusReads();
+      hidden.model.state.profileGate = profile;
+      hidden.model.state.draftListGate = drafts;
+      await setVisibility(hidden.page, 'visible');
+      await waitForProgress(catalog.en.overview.access.loading);
+      await hidden.page.eval(() => window.dispatchEvent(new Event('focus')));
+      assert.equal(await hidden.page.eval(() => !!document.querySelector('.account-intake-form')), false);
+      assert.deepEqual(await layout(), admittedLayout);
+      hidden.model.state.profileGate = null; profile.resolve();
+      await waitForProgress(catalog.en.intake.loading);
+      assert.deepEqual(await layout(), admittedLayout);
+      hidden.model.state.draftListGate = null; drafts.resolve();
+      await waitFor(hidden.page, () => document.querySelector('#intake-dependents')?.value === '3');
+      assert.deepEqual(await layout(), admittedLayout);
+      assert.equal(statusReads() - beforeReturn, 1, 'Visibility followed by focus checks access once.');
+      await clickText(hidden.page, catalog.en.overview.session.lockNow);
+      await waitFor(hidden.page, text => !document.querySelector('.account-intake-form') && document.body.innerText.includes(text), catalog.en.overview.session.lockedTitle);
+      const dialogs = receipt.dialogs.length;
+      await click(hidden.page, '[data-jambo-finance-logo]');
+      await waitFor(hidden.page, () => location.pathname === '/en/account/intake');
+      assert.equal(receipt.dialogs.length, dialogs + 1);
+      await choose(hidden.page, '.account-preferences select', 'sw', 'en');
+      assert.equal(receipt.dialogs.length, dialogs + 2);
+      assert.equal(await hidden.page.eval(() => location.pathname), '/en/account/intake');
+      receipt.flows.push({ name: 'synthetic hidden-tab conceal and stable held-profile restore; actual Lock now; retained-draft logo/locale guard after lock' });
+    } finally { profile.resolve(); drafts.resolve(); await hidden.close(); }
+
+    const signedOut = await scenario();
+    const returningProfile = deferred();
+    try {
+      await signedOut.goto('/en/account'); await waitFor(signedOut.page, () => !!document.querySelector('#profile'));
+      assert.equal(await signedOut.page.eval(() => !!document.querySelector('#profile input,#profile select,#profile textarea')), false);
+      const savedPasskeyVisible = () => document.querySelector('.passkey-list h5')?.textContent === 'Example passkey';
+      await waitFor(signedOut.page, savedPasskeyVisible);
+      const reads = () => ['/api/account/session/status', '/api/account/profile', '/api/account/passkeys']
+        .map(path => signedOut.model.calls.filter(call => call.path === path).length);
+      const beforeReturn = reads();
+      await signedOut.page.eval(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(signedOut.page, () => !document.querySelector('#profile,.passkey-manager'));
+      signedOut.model.state.profileGate = returningProfile;
+      await signedOut.page.eval(() => {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        window.dispatchEvent(new Event('focus'));
+      });
+      await waitFor(signedOut.page, () => !!document.querySelector('.account-access-check [role="status"]'));
+      assert.equal(await signedOut.page.eval(() => !!document.querySelector('#profile,.passkey-manager')), false);
+      assert.equal(reads()[2], beforeReturn[2], 'Concealed passkeys do not reload during admission.');
+      signedOut.model.state.profileGate = null;
+      returningProfile.resolve();
+      await waitFor(signedOut.page, savedPasskeyVisible);
+      await signedOut.page.eval(() => document.dispatchEvent(new Event('visibilitychange')));
+      assert.equal(await signedOut.page.eval(savedPasskeyVisible), true);
+      assert.deepEqual(reads().map((count, index) => count - beforeReturn[index]), [1, 1, 1],
+        'Focus followed by visibility checks access, reads Profile and loads saved passkeys once.');
+      receipt.flows.push({ name: 'paired focus and visibility return conceals private Account content and performs one status, Profile and saved-passkey read' });
+      await click(signedOut.page, '#security button[aria-controls]');
+      await waitFor(signedOut.page, () => {
+        const button = document.querySelector('#security button[aria-controls]');
+        return button?.getAttribute('aria-expanded') === 'true' && !document.getElementById(button.getAttribute('aria-controls'))?.hidden;
+      });
+      await clickText(signedOut.page, catalog.en.settings.security.cancelPasskey);
+      await waitFor(signedOut.page, () => {
+        const button = document.querySelector('#security button[aria-controls]');
+        return button?.getAttribute('aria-expanded') === 'false' && document.activeElement === button
+          && !document.querySelector('input[name="passkeyName"]');
+      });
+      assert.equal(signedOut.model.calls.filter(call => call.path.includes('/passkey/')).length, 0);
+      receipt.flows.push({ name: 'passkey disclosure opens with aria-expanded/controls; Cancel unmounts inputs and returns focus; no enrollment endpoint or ceremony' });
+      signedOut.model.state.nextSignOut = 'unconfirmed'; await clickText(signedOut.page, catalog.en.settings.security.signOut);
+      await waitFor(signedOut.page, text => !document.querySelector('#profile') && document.body.innerText.includes(text), catalog.en.overview.access.logoutUnconfirmed);
+      assert.equal(await signedOut.page.eval(() => location.pathname), '/en/account');
+      signedOut.model.state.nextSignOut = 'normal';
+      await clickText(signedOut.page, catalog.en.overview.access.retryLogout);
+      await waitFor(signedOut.page, () => location.pathname === '/en/sign-in' && !!document.querySelector('[data-fixture-destination="sign-in"]'));
+      receipt.flows.push({ name: 'name read-only; unconfirmed sign-out stays concealed; confirmed retry reaches sign-in route marker' });
+    } finally { returningProfile.resolve(); await signedOut.close(); }
   }
 
   try {
@@ -379,18 +605,18 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await delay(100);
     }
     browser = await Browser.launch();
-    if (selection === 'all' || selection === 'keep-working') await keepWorking();
-    if (selection === 'all' || selection === 'session-retry') await retrySession();
-    if (selection === 'all' || selection === 'mobile') await renderMobile();
-    assert.deepEqual(receipt.errors, []);
-    assert.deepEqual(receipt.externalRequests, []);
-    assert.deepEqual(await hashes(), before, 'Consumed source changed during this render window.');
+    if (selection === 'all' || selection === 'mobile') await renderLayouts();
+    const runFlows = selection === 'all' || selection === '--flows-only';
+    if (runFlows || selection === 'keep-working') await keepWorking();
+    if (runFlows || selection === 'session-retry') await retrySession();
+    if (runFlows) await runExistingFlows();
+    assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
+    const after = await hashes();
+    receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);
+    assert.deepEqual(receipt.changedSourcePaths, [], 'Consumed source changed during this render window.');
     receipt.status = 'passed';
-  } catch (error) {
-    receipt.status = 'failed';
-    receipt.failure = { message: error.message, stack: error.stack };
-    throw error;
-  } finally {
+  } catch (error) { receipt.status = 'failed'; receipt.failure = { message: error.message, stack: error.stack }; throw error; }
+  finally {
     receipt.completedAt = new Date().toISOString();
     try {
       await browser?.close();
@@ -404,9 +630,9 @@ async function run({ publicOrigin, child }, selection, Browser) {
 const [mode, selection = 'all', ...extra] = process.argv.slice(2);
 const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-mobile]';
 if (!mode || mode === '--help') {
-  process.stdout.write(usage + '\n');
-} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'mobile'].includes(selection)) {
-  process.stderr.write(usage + '\n');
+  process.stdout.write(`${usage}\n`);
+} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'mobile', '--flows-only'].includes(selection)) {
+  process.stderr.write(`${usage}\n`);
   process.exitCode = 2;
 } else {
   const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');

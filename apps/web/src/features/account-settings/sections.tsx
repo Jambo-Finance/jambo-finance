@@ -35,11 +35,12 @@ export function AccountProfile({ account, labels }: {
   </section>;
 }
 
-export function AccountSecurity({ security, labels, onAddPasskey, passkeyDisclosure, onLock, onSignOut, onBeforeNavigate, busy = false, children }: {
+export function AccountSecurity({ security, labels, onAddPasskey, passkeyDisclosure, passkeyManager, onLock, onSignOut, onBeforeNavigate, busy = false, children }: {
   security: AccountSecurityView;
   labels: AccountSettingsLabels['security'];
   onAddPasskey?: () => void;
   passkeyDisclosure?: { panelId: string; expanded: boolean; buttonRef: Ref<HTMLButtonElement> };
+  passkeyManager?: ReactNode;
   onLock?: () => void;
   onSignOut?: () => void;
   onBeforeNavigate?: () => boolean;
@@ -60,9 +61,10 @@ export function AccountSecurity({ security, labels, onAddPasskey, passkeyDisclos
       </div>
     </div>
     <div className='account-security-row account-passkeys'>
-      <div><h3>{labels.passkeysTitle}</h3><p>{security.hasPasskey ? labels.passkeyPresent : labels.passkeyAbsent}</p></div>
+      <div><h3>{labels.passkeysTitle}</h3><p>{passkeyManager ? labels.passkeyManager.description : security.hasPasskey ? labels.passkeyPresent : labels.passkeyAbsent}</p></div>
       {onAddPasskey && <Button disabled={busy} onClick={onAddPasskey} ref={passkeyDisclosure?.buttonRef}
         aria-expanded={passkeyDisclosure?.expanded} aria-controls={passkeyDisclosure?.panelId}>{labels.addPasskey}</Button>}
+      {passkeyManager && <div className='account-security-task'>{passkeyManager}</div>}
       {(children || passkeyDisclosure) && <div id={passkeyDisclosure?.panelId}
         hidden={passkeyDisclosure ? !passkeyDisclosure.expanded : undefined} className='account-security-task'>{children}</div>}
     </div>

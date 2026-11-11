@@ -2,8 +2,6 @@
 
 import { useEffect, useRef, useSyncExternalStore, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
-import { Link } from '@/localization/navigation';
-import { dashboardLabels } from '../client-dashboard/labels';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
@@ -46,15 +44,7 @@ export function ClientIntakePage() {
         : state.dirty ? labels.unsaved : '';
 
   return <>
-    <Link href='/dashboard' className='account-back-link' onNavigate={event => {
-      if (state.pendingOperation) {
-        if (!window.confirm(labels.saveUnconfirmed)) event.preventDefault();
-      } else if (state.hasUnsavedWork && !window.confirm(labels.leaveWarning)) event.preventDefault();
-      else current.discardUnsavedAnswers();
-    }}>{dashboardLabels[locale].navigation.backToDashboard}</Link>
-    <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
     <section className='account-sheet' aria-busy={state.busy}>
-      {state.phase === 'checking' && <p className='account-status account-settings-section' role='status'>{labels.loading}</p>}
       {state.phase === 'unavailable' && <div className='account-access'>
         <p role='alert'>{labels.unavailable}</p>
         <Button variant='secondary' onClick={() => void current.open(account.profile!.viewer.userId)}>{labels.retry}</Button>

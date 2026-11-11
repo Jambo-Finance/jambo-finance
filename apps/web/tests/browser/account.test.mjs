@@ -65,7 +65,7 @@ describe('Account home', async () => {
     }
     function fixture(options = {}) {
       const server = { viewer: 'client-a', policy: 'client', signInId: groups.a, nativeSession: 'client-a-native-session' };
-      const calls = { profiles: [], status: [], intake: [], logout: [], hints: [] };
+      const calls = { profiles: [], status: [], intake: [], intakeReads: [], logout: [], hints: [] };
       const events = [];
       const currentPolicy = () => policy({ policy: server.policy, signInId: server.signInId });
       const ports = {
@@ -89,6 +89,10 @@ describe('Account home', async () => {
       const intake = { async list(input, signal) {
         calls.intake.push({ input, signal, viewer: server.viewer });
         return options.intakeList ? options.intakeList(input, signal, server) : { viewerUserId: server.viewer, drafts: [] };
+      }, async read(input, signal) {
+        calls.intakeReads.push({ input, signal });
+        assert.ok(options.intakeRead, 'Unexpected full draft read');
+        return options.intakeRead(input, signal, server);
       } };
       const controller = modules('client-account/controller').createClientAccountController({ origin: 'https://account.example.invalid', account, intake });
       controller.setIntakeView('intake');
@@ -112,6 +116,39 @@ describe('Account home', async () => {
         assert.deepEqual(f.calls.intake.map(value => value.input), [{}]);
         assert.equal('role' in f.controller.getSnapshot().profile, false); f.controller.dispose();
       }
+    });
+
+    test('My Account defers draft reads until Intake opens and retains same-viewer unsaved answers', async () => {
+      const draft = { taxFilingCaseId: groups.a, taxYear: 2026, revision: 0, updatedAt: new Date().toISOString() };
+      const { controller, calls } = fixture({
+        intakeList: (_input, _signal, server) => ({ viewerUserId: server.viewer, drafts: [draft] }),
+        intakeRead: (_input, _signal, server) => ({ viewerUserId: server.viewer,
+          intake: { ...draft, answers: { filingStatus: null, residenceState: null, dependentCount: null } } }),
+      });
+
+      controller.setIntakeView(null);
+      await ready(controller);
+      assert.equal(calls.intake.length, 0);
+      assert.equal(calls.intakeReads.length, 0);
+
+      controller.setIntakeView('intake');
+      await settle();
+      assert.deepEqual(calls.intakeReads.map(call => call.input), [{ taxFilingCaseId: groups.a }]);
+      controller.intake.edit({ dependentCount: 2 });
+
+      controller.setIntakeView(null);
+      await ready(controller);
+      assert.equal(controller.intake.getSnapshot().phase, 'concealed');
+      assert.equal(controller.intake.getSnapshot().answers, null);
+      assert.equal(controller.intake.getSnapshot().hasUnsavedWork, true);
+      assert.equal(calls.intake.length, 1);
+      assert.equal(calls.intakeReads.length, 1);
+
+      controller.setIntakeView('intake');
+      await settle();
+      assert.equal(controller.intake.getSnapshot().answers.dependentCount, 2);
+      assert.equal(calls.intakeReads.length, 2);
+      controller.dispose();
     });
 
     test('profile401 and refresh401 conceal the account before reconciling the authoritative session', async () => {
@@ -396,6 +433,27 @@ describe('Account home', async () => {
     });
 
 
+    test('own-account403 reconciles removed passkey proof after immediately concealing cached account data', async () => {
+      const gate = deferred();
+      const f = fixture({
+        status: async (_signal, count) => count === 1 ? policy() : gate.promise,
+        profile: async (_signal, count, _server, RequestError) => {
+          if (count === 1) return profile();
+          throw new RequestError('FORBIDDEN', 403);
+        },
+      });
+      await ready(f.controller);
+      assert.equal(f.controller.getSnapshot().phase, 'active');
+      await f.controller.refreshProfile(); await settle();
+      hidden(f.controller);
+      assert.equal(f.calls.status.length, 2, 'A403 must recheck the actual session before describing recovery.');
+      gate.resolve(policy({ state: 'reauthentication-required', reason: 'SESSION_FACTOR_CHANGED' }));
+      await settle();
+      hidden(f.controller);
+      assert.equal(f.controller.session.getSnapshot().status.reason, 'SESSION_FACTOR_CHANGED');
+      assert.equal(f.controller.session.getSnapshot().phase, 'reauthenticate');
+      f.controller.dispose();
+    });
   });
 
   describe('HTTP client', () => {
@@ -545,6 +603,480 @@ describe('Account home', async () => {
         }), signals).createAccountClient();
         await assert.rejects(client.profile(), failure(503)); assert.deepEqual(deadlines, [15_000]);
       } finally { clearTimeout(keepAlive); }
+    });
+  });
+
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const requireApp = require;
+  const modules = ['passkey-manager-controller', 'passkey-management-client', 'passkey-management-contract',
+    'passkey-enrollment-contract', 'authentication-client'];
+  const compiled = new Map(await Promise.all(modules.map(async name => {
+    const filename = path.join(app, 'src/features/authentication', `${name}.ts`);
+    return [filename, ts.transpileModule(await readFile(filename, 'utf8'), {
+      compilerOptions,
+    }).outputText];
+  })));
+
+  describe('Saved passkeys controller', () => {
+    const originalViewer = { userId: 'account-a', sessionId: 'session-a' };
+    const key = (id = 'passkey-a', name = 'Personal tablet') => ({ id, name, createdAt: '2026-11-09T12:00:00.000Z' });
+    function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+    function fixture(options = {}) {
+      const cache = new Map();
+      function load(filename) {
+        if (cache.has(filename)) return cache.get(filename).exports;
+        assert.ok(compiled.has(filename), `Unexpected passkey controller import: ${filename}`);
+        const entry = { exports: {} }; cache.set(filename, entry);
+        function require(name) {
+          if (name === 'zustand/vanilla') return requireApp(name);
+          if (name === '@better-auth/passkey/client') return { passkeyClient() {} };
+          if (name === 'better-auth/client/plugins') return { emailOTPClient() {}, twoFactorClient() {} };
+          if (name === 'better-auth/react') return { createAuthClient() { assert.fail('No native client in controller fixture.'); } };
+          return load(path.resolve(path.dirname(filename), `${name}.ts`));
+        }
+        new Function('require', 'module', 'exports', compiled.get(filename))(require, entry, entry.exports);
+        return entry.exports;
+      }
+      const { createPasskeyManagerController } = load(path.join(app, 'src/features/authentication/passkey-manager-controller.ts'));
+      const { PasskeyManagementError } = load(path.join(app, 'src/features/authentication/passkey-management-client.ts'));
+      const viewer = { ...originalViewer, ...options.viewer };
+      const calls = { list: [], mutations: [], changed: [], denied: [] }, order = [];
+      let passkeys = [key()];
+      const page = (keys = passkeys, nextCursor = null) => ({ viewer: { ...viewer }, passkeys: keys.map(value => ({ ...value })), nextCursor });
+      const client = {
+        async list(expectedViewer, after, signal) {
+          calls.list.push({ viewer: expectedViewer, after, signal }); order.push('list');
+          return options.list ? options.list(expectedViewer, after, signal, calls.list.length) : page();
+        },
+        async rename(expectedViewer, id, name, signal) {
+          calls.mutations.push({ operation: 'rename', viewer: expectedViewer, id, name, signal }); order.push('rename');
+          if (options.mutation) return options.mutation('rename', expectedViewer, id, name, signal, PasskeyManagementError);
+          passkeys = passkeys.map(value => value.id === id ? { ...value, name } : value);
+          return { viewer: expectedViewer, passkeyId: id, operation: 'rename', confirmed: true };
+        },
+        async remove(expectedViewer, id, signal) {
+          calls.mutations.push({ operation: 'remove', viewer: expectedViewer, id, signal }); order.push('remove');
+          if (options.mutation) return options.mutation('remove', expectedViewer, id, undefined, signal, PasskeyManagementError);
+          passkeys = passkeys.filter(value => value.id !== id);
+          return { viewer: expectedViewer, passkeyId: id, operation: 'remove', confirmed: true };
+        },
+      };
+      const controller = createPasskeyManagerController({ viewer, client,
+        async onChanged() { calls.changed.push(true); order.push('profile'); return options.changed ? options.changed() : true; },
+        onAccessDenied() {
+          const state = controller.getSnapshot();
+          calls.denied.push({ phase: state.phase, passkeys: [...state.passkeys], busy: state.busy, error: state.error, notice: state.notice });
+          order.push('access-denied');
+          return options.denied?.(controller);
+        } });
+      return { controller, calls, order, viewer, page, PasskeyManagementError };
+    }
+    const snapshot = f => f.controller.getSnapshot();
+    const empty = f => { assert.deepEqual(snapshot(f).passkeys, []); assert.equal(snapshot(f).nextCursor, null); };
+
+    // These are HTTP-port doubles. Native factors and PostgreSQL locking are tested
+    // separately; this suite exercises publication, cancellation and action ordering.
+    test('initial/server snapshots contain no account data; a current list is read-only and observer-scoped', async () => {
+      const f = fixture();
+      assert.equal(snapshot(f).phase, 'idle'); empty(f);
+      assert.deepEqual(f.controller.getServerSnapshot().passkeys, []);
+      const observed = []; const unsubscribe = f.controller.subscribe(() => observed.push(snapshot(f).phase));
+      assert.equal(await f.controller.refresh(), true);
+      assert.equal(snapshot(f).phase, 'ready'); assert.deepEqual(snapshot(f).passkeys, [key()]);
+      assert.deepEqual(observed, ['loading', 'ready']);
+      assert.deepEqual(f.calls.list[0].viewer, originalViewer); assert.notEqual(f.calls.list[0].viewer, f.viewer);
+      assert.equal(Object.isFrozen(f.calls.list[0].viewer), true);
+      assert.equal(snapshot(f).notice, null); assert.equal(snapshot(f).uncertain, false);
+      unsubscribe(); f.controller.conceal();
+      assert.equal(observed.length, 2); empty(f);
+    });
+
+    test('loading and pending writes block competing work and unknown row actions', async () => {
+      const read = deferred(), write = deferred();
+      const f = fixture({ list: () => read.promise, mutation: () => write.promise });
+      const loading = f.controller.refresh();
+      assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(await f.controller.refresh(), false);
+      read.resolve(f.page()); await loading;
+      assert.equal(await f.controller.remove('not-in-current-page'), false);
+      const removing = f.controller.remove('passkey-a');
+      assert.equal(snapshot(f).busy, true); assert.equal(snapshot(f).notice, null);
+      assert.equal(await f.controller.rename('passkey-a', 'Other name'), false);
+      assert.equal(await f.controller.refresh(), false);
+      assert.equal(f.calls.mutations.length, 1);
+      f.controller.conceal();
+      write.resolve({ viewer: originalViewer, passkeyId: 'passkey-a', operation: 'remove', confirmed: true });
+      assert.equal(await removing, false); empty(f);
+      assert.equal(f.calls.changed.length, 0);
+    });
+
+    test('pagination appends one authoritative page and refuses repeated keys across pages', async () => {
+      const first = Array.from({ length: 25 }, (_, index) => key(`key-${String(index).padStart(2, '0')}`));
+      for (const duplicated of [false, true]) {
+        const f = fixture({ list: (_viewer, after) => after ? f.page([duplicated ? first[0] : key('key-25')]) : f.page(first, first.at(-1).id) });
+        await f.controller.refresh(); assert.equal(await f.controller.loadMore(), !duplicated);
+        assert.equal(f.calls.list[1].after, first.at(-1).id);
+        if (duplicated) { assert.equal(snapshot(f).phase, 'unavailable'); empty(f); }
+        else { assert.equal(snapshot(f).passkeys.length, 26); assert.equal(snapshot(f).nextCursor, null); }
+        f.controller.conceal();
+      }
+    });
+
+    test('rename/remove publish success only after native receipt, current profile and authoritative list', async () => {
+      for (const operation of ['rename', 'remove']) {
+        const write = deferred(), profile = deferred(), list = deferred();
+        const f = fixture({ mutation: () => write.promise, changed: () => profile.promise,
+          list: (_viewer, _after, _signal, count) => count === 1 ? f.page() : list.promise });
+        await f.controller.refresh();
+        const action = operation === 'rename' ? f.controller.rename('passkey-a', 'Work tablet') : f.controller.remove('passkey-a');
+        assert.equal(snapshot(f).notice, null); assert.equal(snapshot(f).busy, true);
+        write.resolve({ viewer: originalViewer, passkeyId: 'passkey-a', operation, confirmed: true });
+        await setImmediate(); assert.equal(f.calls.changed.length, 1); assert.equal(f.calls.list.length, 1); assert.equal(snapshot(f).notice, null);
+        profile.resolve(true); await setImmediate();
+        assert.equal(f.calls.list.length, 2); assert.equal(snapshot(f).notice, null);
+        list.resolve(f.page(operation === 'rename' ? [key('passkey-a', 'Work tablet')] : []));
+        assert.equal(await action, true);
+        assert.deepEqual(f.order, ['list', operation, 'profile', 'list']);
+        assert.equal(snapshot(f).notice, operation === 'rename' ? 'renamed' : 'removed');
+        assert.equal(snapshot(f).busy, false); assert.equal(snapshot(f).uncertain, false);
+      }
+    });
+
+    test('uncertain mutation has no optimistic receipt or automatic retry, and requires an explicit read', async () => {
+      const f = fixture({ mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => {
+        throw new ErrorType('PASSKEY_OPERATION_UNCONFIRMED', 503, true);
+      } });
+      await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(snapshot(f).phase, 'unavailable'); assert.equal(snapshot(f).notice, null); assert.equal(snapshot(f).uncertain, true); empty(f);
+      assert.equal(f.calls.changed.length, 0); assert.equal(f.calls.list.length, 1);
+      assert.equal(await f.controller.remove('passkey-a'), false); assert.equal(f.calls.mutations.length, 1);
+      assert.equal(await f.controller.refresh(), true);
+      assert.equal(snapshot(f).uncertain, false); assert.equal(snapshot(f).notice, null);
+      assert.equal(f.calls.list.length, 2); assert.equal(f.calls.mutations.length, 1);
+    });
+
+    test('fresh-sign-in and changed-session errors request explicit authentication rather than replaying an action', async () => {
+      for (const [code, status] of [['FRESH_SIGN_IN_REQUIRED', 401], ['SESSION_CHANGED', 409], ['SESSION_REQUIRED', 401]]) {
+        const f = fixture({ mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => { throw new ErrorType(code, status); } });
+        await f.controller.refresh(); assert.equal(await f.controller.rename('passkey-a', 'New name'), false);
+        assert.equal(snapshot(f).phase, 'reauthenticate'); assert.equal(snapshot(f).uncertain, false); empty(f);
+        assert.equal(f.calls.mutations.length, 1); assert.equal(f.calls.changed.length, 0);
+        assert.equal(snapshot(f).notice, null);
+      }
+    });
+
+    test('current-proof removal with failed host revalidation conceals keys without another private read', async () => {
+      const f = fixture({ changed: async () => false });
+      await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(snapshot(f).phase, 'reauthenticate'); assert.equal(snapshot(f).notice, null); empty(f);
+      assert.equal(f.calls.list.length, 1); assert.equal(f.calls.changed.length, 1);
+    });
+
+    test('a confirmed write stays distinguishable from an uncertain write if only the following read fails', async () => {
+      const f = fixture({ list: (_viewer, _after, _signal, count) => {
+        if (count > 1) throw new Error('PRIVATE read failure');
+        return f.page();
+      } });
+      await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(snapshot(f).phase, 'unavailable'); assert.equal(snapshot(f).uncertain, false);
+      assert.equal(snapshot(f).notice, 'removed'); empty(f);
+      assert.equal(f.calls.mutations.length, 1);
+    });
+
+    test('concealment aborts pending reads and keeps late success/failure out of restored account state', async () => {
+      for (const failure of [false, true]) {
+        const gate = deferred(); const a = fixture({ list: () => gate.promise });
+        const pending = a.controller.refresh(); a.controller.conceal();
+        assert.equal(a.calls.list[0].signal.aborted, true); empty(a);
+        const b = fixture({ viewer: { userId: 'account-b', sessionId: 'session-b' } }); await b.controller.refresh();
+        if (failure) gate.reject(new Error('PRIVATE late read')); else gate.resolve(a.page());
+        assert.equal(await pending, false); empty(a); assert.equal(snapshot(a).phase, 'idle');
+        assert.equal(snapshot(b).phase, 'ready'); assert.equal(b.calls.list[0].viewer.userId, 'account-b');
+      }
+    });
+
+    test('late mutation receipts and profile revalidation cannot publish after concealment/unmount', async () => {
+      const write = deferred(); const a = fixture({ mutation: () => write.promise });
+      await a.controller.refresh(); const pending = a.controller.rename('passkey-a', 'New name'); a.controller.conceal();
+      assert.equal(a.calls.mutations[0].signal.aborted, true);
+      write.resolve({ viewer: originalViewer, passkeyId: 'passkey-a', operation: 'rename', confirmed: true });
+      assert.equal(await pending, false); empty(a); assert.equal(a.calls.changed.length, 0);
+      const host = deferred(); const b = fixture({ changed: () => host.promise });
+      await b.controller.refresh(); const removal = b.controller.remove('passkey-a'); await setImmediate();
+      assert.equal(b.calls.changed.length, 1); b.controller.conceal(); host.resolve(true);
+      assert.equal(await removal, false); empty(b); assert.equal(b.calls.list.length, 1);
+    });
+
+
+    test('a substituted client cannot publish wrong-viewer/private list data or fabricated mutation success', async () => {
+      for (const value of [{ viewer: { userId: 'account-b', sessionId: 'session-b' }, passkeys: [key()], nextCursor: null },
+        { viewer: originalViewer, passkeys: [{ ...key(), publicKey: 'PRIVATE' }], nextCursor: null }]) {
+        const f = fixture({ list: async () => value });
+        assert.equal(await f.controller.refresh(), false);
+        assert.equal(snapshot(f).phase, 'unavailable'); empty(f);
+        assert.ok(!JSON.stringify(snapshot(f)).includes('PRIVATE'));
+      }
+      for (const value of [{ success: true },
+        { viewer: { ...originalViewer, sessionId: 'session-b' }, passkeyId: 'passkey-a', operation: 'remove', confirmed: true }]) {
+        const f = fixture({ mutation: async () => value });
+        await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+        assert.equal(snapshot(f).phase, 'unavailable'); assert.equal(snapshot(f).uncertain, true);
+        assert.equal(snapshot(f).notice, null); empty(f);
+        assert.equal(f.calls.changed.length, 0); assert.equal(f.calls.list.length, 1);
+      }
+    });
+
+
+    test('definitive401 and changed-session409 clear data before one synchronous account-boundary callback', async () => {
+      for (const [code, status] of [['SESSION_REQUIRED', 401], ['SESSION_CHANGED', 409]]) {
+        for (const source of ['list', 'mutation']) {
+          const f = fixture({
+            list: (_viewer, _after, _signal, count) => {
+              if (source === 'list' && count > 1) throw new f.PasskeyManagementError(code, status);
+              return f.page();
+            },
+            mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => { throw new ErrorType(code, status); },
+          });
+          await f.controller.refresh(); assert.deepEqual(snapshot(f).passkeys, [key()]);
+          assert.equal(await (source === 'list' ? f.controller.refresh() : f.controller.remove('passkey-a')), false);
+          assert.deepEqual(f.calls.denied, [{ phase: 'reauthenticate', passkeys: [], busy: false, error: code, notice: null }]);
+          assert.equal(snapshot(f).phase, 'reauthenticate'); empty(f);
+          assert.equal(f.calls.changed.length, 0);
+          assert.equal(f.calls.list.length, source === 'list' ? 2 : 1);
+          assert.equal(f.calls.mutations.length, source === 'mutation' ? 1 : 0);
+          assert.equal(f.order.at(-1), 'access-denied');
+        }
+      }
+    });
+
+    test('sensitive-action freshness and503 transport errors never claim that account access ended', async () => {
+      for (const [code, status, phase] of [['FRESH_SIGN_IN_REQUIRED', 401, 'reauthenticate'],
+        ['SESSION_NOT_FRESH', 401, 'reauthenticate'], ['PASSKEY_MANAGEMENT_UNAVAILABLE', 503, 'unavailable']]) {
+        const f = fixture({ mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => { throw new ErrorType(code, status); } });
+        await f.controller.refresh(); assert.equal(await f.controller.rename('passkey-a', 'New name'), false);
+        assert.equal(snapshot(f).phase, phase); empty(f);
+        assert.deepEqual(f.calls.denied, []); assert.equal(f.calls.changed.length, 0);
+        assert.equal(f.calls.mutations.length, 1); assert.equal(f.calls.list.length, 1);
+        assert.equal(snapshot(f).notice, null);
+      }
+    });
+
+    test('failed account-boundary callbacks remain concealed and never retry a credential change', async () => {
+      for (const denied of [() => { throw new Error('PRIVATE synchronous boundary failure'); },
+        async () => { throw new Error('PRIVATE asynchronous boundary failure'); }]) {
+        const f = fixture({ denied, mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => {
+          throw new ErrorType('SESSION_REQUIRED', 401);
+        } });
+        await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+        await setImmediate();
+        assert.equal(snapshot(f).phase, 'reauthenticate'); assert.equal(snapshot(f).busy, false); empty(f);
+        assert.equal(f.calls.denied.length, 1); assert.equal(f.calls.mutations.length, 1); assert.equal(f.calls.list.length, 1);
+        assert.equal(snapshot(f).notice, null); assert.ok(!JSON.stringify(snapshot(f)).includes('PRIVATE'));
+      }
+    });
+
+    test('late access denials after concealment cannot trigger a new host transition', async () => {
+      for (const source of ['list', 'mutation']) {
+        const gate = deferred(); const f = fixture({
+          list: (_viewer, _after, _signal, count) => source === 'list' && count > 1 ? gate.promise : f.page(),
+          mutation: () => gate.promise,
+        });
+        await f.controller.refresh();
+        const action = source === 'list' ? f.controller.refresh() : f.controller.remove('passkey-a');
+        f.controller.conceal(); gate.reject(new f.PasskeyManagementError('SESSION_REQUIRED', 401));
+        assert.equal(await action, false); assert.equal(snapshot(f).phase, 'idle'); empty(f);
+        assert.deepEqual(f.calls.denied, []); assert.equal(f.calls.changed.length, 0);
+        assert.equal(snapshot(f).notice, null);
+      }
+    });
+
+    test('a synchronous subscriber that conceals failure suppresses its stale account-boundary callback', async () => {
+      const f = fixture({ mutation: (_operation, _viewer, _id, _name, _signal, ErrorType) => {
+        throw new ErrorType('SESSION_REQUIRED', 401);
+      } });
+      await f.controller.refresh();
+      const unsubscribe = f.controller.subscribe(() => { if (snapshot(f).phase === 'reauthenticate') f.controller.conceal(); });
+      assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(snapshot(f).phase, 'idle'); empty(f);
+      assert.deepEqual(f.calls.denied, []); assert.equal(snapshot(f).notice, null);
+      unsubscribe();
+    });
+
+    test('host concealment during a post-write read denial cannot republish an old success notice', async () => {
+      const f = fixture({
+        list: (_viewer, _after, _signal, count) => {
+          if (count > 1) throw new f.PasskeyManagementError('SESSION_REQUIRED', 401);
+          return f.page();
+        },
+        denied: controller => controller.conceal(),
+      });
+      await f.controller.refresh(); assert.equal(await f.controller.remove('passkey-a'), false);
+      assert.equal(f.calls.denied.length, 1); assert.equal(f.calls.changed.length, 1); assert.equal(f.calls.list.length, 2);
+      assert.equal(snapshot(f).phase, 'idle'); assert.equal(snapshot(f).notice, null); empty(f);
+    });
+  });
+
+  describe('Saved passkeys HTTP client', () => {
+    const { AbortController, AbortSignal, Headers, Response, ReadableStream } = globalThis;
+    const clientSource = new Map([...compiled].filter(([filename]) => !filename.endsWith('/passkey-manager-controller.ts')));
+    const viewer = { userId: 'account-a', sessionId: 'session-a' };
+    const key = { id: 'passkey-a', name: 'Personal tablet', createdAt: '2026-11-09T12:00:00.000Z' };
+    const page = (patch = {}) => ({ viewer: { ...viewer }, passkeys: [{ ...key }], nextCursor: null, ...patch });
+    const receipt = (operation = 'rename', patch = {}) => ({ viewer: { ...viewer }, passkeyId: key.id, operation, confirmed: true, ...patch });
+    function fixture(fetch) {
+      const cache = new Map();
+      function load(filename) {
+        if (cache.has(filename)) return cache.get(filename).exports;
+        assert.ok(clientSource.has(filename), `Unexpected passkey client fixture import: ${filename}`);
+        const entry = { exports: {} }; cache.set(filename, entry);
+        const require = name => {
+          if (name === '@better-auth/passkey/client') return { passkeyClient() { assert.fail('Native client is not used by this fixture.'); } };
+          if (name === 'better-auth/client/plugins') return { emailOTPClient() {}, twoFactorClient() {} };
+          if (name === 'better-auth/react') return { createAuthClient() { assert.fail('Native client is not used by this fixture.'); } };
+          return load(path.resolve(path.dirname(filename), `${name}.ts`));
+        };
+        new Function('require', 'module', 'exports', clientSource.get(filename))(require, entry, entry.exports);
+        return entry.exports;
+      }
+      const exports = load(path.join(app, 'src/features/authentication/passkey-management-client.ts'));
+      return { ...exports, client: exports.createPasskeyManagementClient({ fetch }) };
+    }
+
+    test('saved-key reads send only the displayed viewer and bounded same-origin request options', async () => {
+      const calls = [];
+      const f = fixture(async (endpoint, options) => { calls.push({ endpoint, options }); return Response.json(page()); });
+      assert.deepEqual(await f.client.list(viewer), page());
+      assert.equal(calls.length, 1);
+      const { endpoint, options } = calls[0];
+      assert.equal(endpoint, '/api/account/passkeys');
+      assert.equal(options.method ?? 'GET', 'GET');
+      assert.equal(options.credentials, 'same-origin');
+      assert.equal(options.redirect, 'error');
+      assert.equal(options.cache, 'no-store');
+      assert.ok(options.signal instanceof AbortSignal);
+      const headers = new Headers(options.headers);
+      assert.equal(headers.get('x-jambo-finance-enrollment-user'), viewer.userId);
+      assert.equal(headers.get('x-jambo-finance-enrollment-session'), viewer.sessionId);
+      assert.equal(options.body, undefined);
+    });
+
+    test('pagination uses one encoded opaque cursor without expanding the API origin or path', async () => {
+      const calls = [];
+      const f = fixture(async endpoint => { calls.push(endpoint); return Response.json(page()); });
+      await f.client.list(viewer, 'passkey_previous-1');
+      assert.equal(calls[0], '/api/account/passkeys?after=passkey_previous-1');
+      for (const after of ['', '../account-b', 'id?role=admin', 'id#PRIVATE', 'x'.repeat(513)]) {
+        await assert.rejects(f.client.list(viewer, after));
+      }
+      assert.equal(calls.length, 1, 'Invalid pagination must not dispatch a request.');
+    });
+
+    test('safe projections reject expanded native rows, wrong viewers and response envelopes', () => {
+      const f = fixture(() => assert.fail('Pure parser must not fetch'));
+      const bad = [null, [], {}, { data: page() }, { ...page(), token: 'PRIVATE' },
+        page({ viewer: { userId: 'account-b', sessionId: viewer.sessionId } }),
+        page({ viewer: { userId: viewer.userId, sessionId: 'session-b' } }),
+        page({ viewer: { ...viewer, token: 'PRIVATE' } }),
+        page({ passkeys: [{ ...key, publicKey: 'PRIVATE' }] }),
+        page({ passkeys: [{ ...key, credentialID: 'PRIVATE' }] }),
+        page({ passkeys: [{ ...key, userId: viewer.userId }] }),
+        page({ passkeys: [{ ...key, counter: 5 }] }),
+        page({ passkeys: [{ ...key, backedUp: true }] }),
+        page({ passkeys: [{ ...key, id: '../private' }] }),
+        page({ passkeys: [{ ...key, name: 3 }] }),
+        page({ passkeys: [{ ...key, createdAt: 'not-a-date' }] }),
+        page({ nextCursor: '../private' }),
+        page({ passkeys: Array.from({ length: 26 }, (_, index) => ({ ...key, id: `key-${index}` })) }),
+        page({ passkeys: [{ ...key }, { ...key }] }),
+      ];
+      for (const value of bad) assert.throws(() => f.readPasskeyPage(value, viewer));
+      const safe = page({ passkeys: [{ ...key, name: null, createdAt: null }] });
+      assert.deepEqual(f.readPasskeyPage(safe, viewer), safe);
+    });
+
+    test('rename/remove require matching explicit receipts for the exact account, session, key and operation', () => {
+      const f = fixture(() => assert.fail('Pure parser must not fetch'));
+      for (const operation of ['rename', 'remove']) {
+        assert.deepEqual(f.readPasskeyMutationReceipt(receipt(operation), viewer, key.id, operation), receipt(operation));
+        for (const bad of [null, {}, { data: receipt(operation) }, receipt(operation, { confirmed: false }),
+          receipt(operation, { passkeyId: 'other-key' }), receipt(operation, { operation: operation === 'rename' ? 'remove' : 'rename' }),
+          receipt(operation, { viewer: { ...viewer, userId: 'account-b' } }),
+          receipt(operation, { viewer: { ...viewer, sessionId: 'new-session' } }),
+          receipt(operation, { publicKey: 'PRIVATE' }), { ...receipt(operation), success: true }]) {
+          assert.throws(() => f.readPasskeyMutationReceipt(bad, viewer, key.id, operation));
+        }
+      }
+    });
+
+    test('mutation HTTP requests preserve fixed methods, exact target and trimmed name only', async () => {
+      const calls = [];
+      const f = fixture(async (endpoint, options) => {
+        calls.push({ endpoint, options });
+        return Response.json(receipt(options.method === 'PATCH' ? 'rename' : 'remove'));
+      });
+      assert.deepEqual(await f.client.rename(viewer, key.id, '  Work tablet  '), receipt());
+      assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
+      assert.equal(calls[0].endpoint, `/api/account/passkeys/${key.id}`);
+      assert.equal(calls[0].options.method, 'PATCH');
+      assert.deepEqual(JSON.parse(calls[0].options.body), { name: 'Work tablet' });
+      assert.equal(new Headers(calls[0].options.headers).get('content-type'), 'application/json');
+      assert.equal(calls[1].options.method, 'DELETE');
+      assert.equal(calls[1].options.body, undefined);
+      assert.ok(calls.every(({ options }) => options.credentials === 'same-origin' && options.redirect === 'error' && options.cache === 'no-store'));
+      for (const id of ['', '../other', 'id?other=PRIVATE', 'x'.repeat(513)]) {
+        await assert.rejects(f.client.remove(viewer, id));
+      }
+      for (const name of ['', '   ', 'x'.repeat(81)]) await assert.rejects(f.client.rename(viewer, key.id, name));
+      assert.equal(calls.length, 2, 'Rejected targets/names cannot reach fetch.');
+    });
+
+    test('network/malformed mutation outcomes remain uncertain and never turn into successful receipts', async () => {
+      for (const response of [() => { throw new Error('PRIVATE network detail'); },
+        () => Response.json({ success: true }),
+        () => new Response('<html>PRIVATE</html>', { headers: { 'content-type': 'text/html' } }),
+        () => new Response('{PRIVATE', { headers: { 'content-type': 'application/json' } })]) {
+        const f = fixture(response);
+        await assert.rejects(f.client.remove(viewer, key.id), error => {
+          assert.equal(error.uncertain, true);
+          assert.ok(!JSON.stringify(error).includes('PRIVATE'));
+          return true;
+        });
+      }
+    });
+
+    test('known policy errors survive as bounded codes; native detail and unbounded retry metadata do not', async () => {
+      const f = fixture(async () => Response.json({ code: 'FRESH_SIGN_IN_REQUIRED', message: 'PRIVATE' }, { status: 401 }));
+      await assert.rejects(f.client.rename(viewer, key.id, 'Label'), error => {
+        assert.equal(error.code, 'FRESH_SIGN_IN_REQUIRED'); assert.equal(error.statusCode, 401);
+        assert.equal(error.uncertain, false); assert.ok(!JSON.stringify(error).includes('PRIVATE')); return true;
+      });
+      const limited = fixture(async () => Response.json({ code: 'RATE_LIMITED' }, { status: 429, headers: { 'retry-after': '15' } }));
+      await assert.rejects(limited.client.remove(viewer, key.id), error => {
+        assert.equal(error.code, 'RATE_LIMITED'); assert.equal(error.retryAfterSeconds, 15); return true;
+      });
+    });
+
+    test('redirected, null and oversized responses cannot publish a passkey list', async () => {
+      const redirected = Response.json(page()); Object.defineProperty(redirected, 'redirected', { value: true });
+      for (const response of [redirected, new Response(null, { headers: { 'content-type': 'application/json' } }),
+        new Response('x'.repeat(131_073), { headers: { 'content-type': 'application/json' } })]) {
+        const f = fixture(async () => response);
+        await assert.rejects(f.client.list(viewer));
+      }
+      let cancelled = false;
+      const oversized = new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(131_073)); },
+        cancel() { cancelled = true; },
+      }), { headers: { 'content-type': 'application/json' } });
+      await assert.rejects(fixture(async () => oversized).client.list(viewer));
+      assert.equal(cancelled, true);
+    });
+
+    test('caller cancellation reaches the transport and prevents publication of its late response', async () => {
+      const controller = new AbortController(); let supplied;
+      const f = fixture(async (_endpoint, options) => { supplied = options.signal; controller.abort(); return Response.json(page()); });
+      await assert.rejects(f.client.list(viewer, null, controller.signal));
+      assert.equal(supplied.aborted, true);
     });
   });
 

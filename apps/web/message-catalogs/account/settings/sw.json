@@ -24,6 +24,37 @@
     "sessionTitle": "Kipindi cha sasa",
     "sessionDescription": "Funga kipindi hiki unapoondoka kwa muda.",
     "lockNow": "Funga sasa",
-    "signOut": "Toka kwenye akaunti"
+    "signOut": "Toka kwenye akaunti",
+    "passkeyManager": {
+      "description": "Unaweza kuongeza passkey, kubadilisha jina lake au kuiondoa kwenye akaunti.",
+      "title": "Passkey zilizohifadhiwa",
+      "hint": "Ipe kila passkey jina unalolitambua.",
+      "unnamed": "Passkey isiyo na jina",
+      "addedOn": "Iliongezwa",
+      "dateUnavailable": "Tarehe haipatikani",
+      "loading": "Inapakia passkey…",
+      "empty": "Huna passkey zilizohifadhiwa.",
+      "refresh": "Pakia orodha upya",
+      "loadMore": "Onyesha passkey zaidi",
+      "rename": "Badilisha jina",
+      "remove": "Ondoa kwenye akaunti",
+      "nameLabel": "Jina la passkey",
+      "nameHint": "Tumia jina lisilozidi herufi 80.",
+      "nameError": "Weka jina lisilozidi herufi 80.",
+      "save": "Hifadhi jina",
+      "saving": "Inahifadhi jina…",
+      "cancel": "Ghairi",
+      "removeTitle": "Ondoa passkey",
+      "removeWarning": "Passkey hii haitaweza kutumika kuingia kwenye akaunti yako. Ikiwa uliitumia kuingia katika kipindi hiki, utahitaji kuingia tena. Bado utaweza kutumia nenosiri na programu yako ya uthibitishaji.",
+      "removing": "Inaondoa passkey…",
+      "renamed": "Jina la passkey limehifadhiwa.",
+      "removed": "Passkey imeondolewa kwenye akaunti yako.",
+      "freshSignIn": "Ingia tena kwenye akaunti ili kubadilisha jina au kuondoa passkey.",
+      "signIn": "Ingia tena kwenye akaunti",
+      "uncertain": "Hatukuweza kuthibitisha mabadiliko haya. Pakia orodha upya kabla ya kujaribu tena.",
+      "unavailable": "Hatukuweza kupakia passkey zako. Jaribu kupakia orodha upya.",
+      "notFound": "Passkey hii haipo tena kwenye orodha. Pakia orodha upya.",
+      "rateLimited": "Maombi ni mengi sana. Subiri kidogo, kisha pakia orodha upya."
+    }
   }
 }

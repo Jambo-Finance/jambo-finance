@@ -24,6 +24,37 @@
     "sessionTitle": "Current session",
     "sessionDescription": "Lock this session when you step away.",
     "lockNow": "Lock now",
-    "signOut": "Sign out"
+    "signOut": "Sign out",
+    "passkeyManager": {
+      "description": "Add a passkey, rename a saved one or remove one you no longer use.",
+      "title": "Saved passkeys",
+      "hint": "Give each passkey a name you recognize.",
+      "unnamed": "Unnamed passkey",
+      "addedOn": "Added",
+      "dateUnavailable": "Date unavailable",
+      "loading": "Loading passkeys…",
+      "empty": "You have no saved passkeys.",
+      "refresh": "Refresh list",
+      "loadMore": "Show more passkeys",
+      "rename": "Rename",
+      "remove": "Remove from account",
+      "nameLabel": "Passkey name",
+      "nameHint": "Use up to 80 characters.",
+      "nameError": "Enter a name with no more than 80 characters.",
+      "save": "Save name",
+      "saving": "Saving name…",
+      "cancel": "Cancel",
+      "removeTitle": "Remove passkey",
+      "removeWarning": "This passkey will no longer sign in to your account. If you used it for this session, you will need to sign in again. Your password and authenticator app will still work.",
+      "removing": "Removing passkey…",
+      "renamed": "Passkey name saved.",
+      "removed": "Passkey removed from your account.",
+      "freshSignIn": "Sign in again to rename or remove a passkey.",
+      "signIn": "Sign in again",
+      "uncertain": "We could not confirm this change. Refresh the list before trying again.",
+      "unavailable": "We could not load your passkeys. Try refreshing the list.",
+      "notFound": "This passkey is no longer listed. Refresh the list.",
+      "rateLimited": "Too many requests. Wait a moment, then refresh the list."
+    }
   }
 }

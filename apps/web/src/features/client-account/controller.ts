@@ -261,7 +261,10 @@ export function createClientAccountController(options: {
     } catch (error) {
       if (!disposed && !active.signal.aborted && started === epoch) {
         conceal();
-        if (error instanceof AccountRequestError && error.statusCode === 401) void recheckSession();
+        // This own-account facade has no Staff/case admission gate. Its403 may
+        // mean that removing this sign-in's passkey invalidated its proof.
+        // Ask the session service for the actual reason before offering recovery.
+        if (error instanceof AccountRequestError && (error.statusCode === 401 || error.statusCode === 403)) void recheckSession();
         else update({ phase: 'unavailable', error: 'ACCOUNT_UNAVAILABLE' });
       }
       return null;
@@ -339,6 +342,7 @@ export function createClientAccountController(options: {
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     conceal, invalidate, deny, refreshProfile, signOut,
+    refreshAccess: recheckSession,
     reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
       if (disposed || logoutPromise || logoutState()) return;
       reauthenticationBinding = lastAdmission;

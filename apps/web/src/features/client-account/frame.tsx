@@ -37,7 +37,6 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
   const dashboardPage = pathname === '/dashboard';
-  const intakePage = pathname === '/account/intake';
   const dashboard = dashboardLabels[locale];
   const signingOut = state.phase === 'signing-out' || state.phase === 'logout-unconfirmed' || state.phase === 'signed-out';
   const recoveringDashboard = dashboardPage && !signingOut && reauthenticationKey === null && dashboardSessionRecovery(session);
@@ -45,10 +44,22 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     && (!dashboardPage || session.phase === 'ready' || session.phase === 'warning');
   const checkingSession = session.phase === 'checking' || session.phase === 'concealed';
   const checkingAccess = !signingOut && reauthenticationKey === null && (state.phase === 'checking'
-    || checkingSession && (state.phase === 'concealed' || state.phase === 'active'));
+    || checkingSession && (state.phase === 'concealed' || dashboardPage && state.phase === 'active'));
+  const overviewPage = pathname === '/account';
+  const intakePage = pathname === '/account/intake';
+  const showPageHeading = (active || checkingAccess) && (overviewPage || intakePage);
+  const loadingIntake = active && intakePage && (intake.phase === 'concealed' || intake.phase === 'summary'
+    || intake.phase === 'checking' || (intake.phase === 'selecting' && intake.busy));
   const loadingDashboard = dashboardPage && (checkingAccess || active && (intake.phase === 'concealed' || intake.phase === 'checking'));
-  const showAccessProgress = !recoveringDashboard && loadingDashboard && ['checking', 'concealed', 'ready'].includes(session.phase);
-  const accessProgressLabel = dashboard.access[active ? 'loading' : 'checking'];
+  const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
+  const showAccessProgress = !recoveringDashboard && reserveContentHeight && ['checking', 'concealed', 'ready'].includes(session.phase);
+  const accessProgressLabel = loadingDashboard ? dashboard.access[active ? 'loading' : 'checking']
+    : loadingIntake ? intakeLabels.loading : labels.access.loading;
+  const sessionProblem = session.phase === 'unavailable' ? labels.session.unavailable
+    : session.phase === 'denied' ? labels.session.deniedBody : null;
+  const signInRequired = state.error === 'SESSION_REQUIRED' && !sessionProblem;
+  const accessProblem = sessionProblem ?? (state.phase === 'unavailable' && ['ready', 'warning'].includes(session.phase)
+    ? signInRequired ? labels.access.signInRequired : labels.access.unavailable : null);
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
   const fullSignInHref = withAuthenticationContinuation('/sign-in?notice=session-ended', authenticationContinuationForPathname(pathname));
   useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null || recoveringDashboard,
@@ -66,7 +77,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
 
   useLayoutEffect(() => {
     const slot = content.current;
-    if (!slot || !active || loadingDashboard) return;
+    if (!slot || !active || reserveContentHeight) return;
     // Keep the scroll range during a recheck using only the slot's size.
     // The protected children are removed from the DOM until readmission.
     const measure = () => slot.style.setProperty('--account-content-height', `${slot.getBoundingClientRect().height}px`);
@@ -74,7 +85,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     const observer = new ResizeObserver(measure);
     observer.observe(slot);
     return () => observer.disconnect();
-  }, [active, pathname, loadingDashboard]);
+  }, [active, pathname, reserveContentHeight]);
 
   useEffect(() => {
     if (!intake.hasUnsavedWork) return;
@@ -101,7 +112,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     <main id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
       data-dashboard-recovery={recoveringDashboard || undefined}>
       {!signingOut && reauthenticationKey === null && <div className='account-session' data-checking={showAccessProgress || undefined} hidden={recoveringDashboard}>
-        <div hidden={showAccessProgress}>
+        <div hidden={showAccessProgress || Boolean(sessionProblem)}>
           <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticate}
             checkOnWindowFocus={!dashboardPage} />
         </div>
@@ -109,6 +120,18 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
           <AccountAccessStatus label={accessProgressLabel} />
         </div>}
       </div>}
+      {showPageHeading && <>
+        {intakePage && <Link href='/dashboard' className='account-back-link' onNavigate={event => {
+          if (intake.pendingOperation) {
+            if (!window.confirm(intakeLabels.saveUnconfirmed)) event.preventDefault();
+          } else if (!confirmLeaving()) event.preventDefault();
+          else controller.intake.discardUnsavedAnswers();
+        }}>{dashboard.navigation.backToDashboard}</Link>}
+        <header className='account-heading'>
+          <h1>{intakePage ? intakeLabels.title : labels.title}</h1>
+          <p>{intakePage ? intakeLabels.description : labels.description}</p>
+        </header>
+      </>}
       {recoveringDashboard ? <ClientDashboardSessionLock session={session} labels={dashboard} sessionLabels={labels.session}
         signInHref={fullSignInHref} signOut={() => void signOut()} retryLock={() => void controller.session.lockNow()}
         retryAccess={() => void controller.session.resume()} />
@@ -133,20 +156,22 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
             <AuthenticationContent locale={locale} messages={authenticationMessages} />
           </NextIntlClientProvider>
         </AuthenticationFlowProvider>
-      </section> : dashboardPage && (active || loadingDashboard) ? <div ref={content} className='account-content'
-        aria-busy={loadingDashboard} data-reserve-height={loadingDashboard || undefined}>
-        {loadingDashboard ? <ClientDashboardSkeleton title={dashboard.title} /> : children}
-        {active && !loadingDashboard && state.profile && <ClientDashboardLinks
+      </section> : active || checkingAccess ? <div key={pathname} ref={content} className='account-content'
+        aria-busy={reserveContentHeight} data-reserve-height={reserveContentHeight || undefined}>
+        {loadingDashboard ? <ClientDashboardSkeleton title={dashboard.title} /> : active && children}
+        {active && dashboardPage && !loadingDashboard && state.profile && <ClientDashboardLinks
           key={JSON.stringify([state.profile.viewer.userId, state.profile.viewer.sessionId, state.profile.session.signInId, state.profile.session.policy])}
           labels={dashboard.navigation} viewer={state.profile.viewer} signInId={state.profile.session.signInId}
           policy={state.profile.session.policy} admittedStaff={state.staffAccess} />}
-      </div> : active ? children : <section className='account-access' aria-busy={state.phase === 'checking'}>
+        {checkingAccess && showPageHeading && <div className='account-sheet account-access-placeholder' aria-hidden='true'>
+          <span /><span />
+        </div>}
+      </div> : <section className='account-access'>
         <h1>{dashboardPage ? dashboard.title : labels.title}</h1>
-        {state.phase === 'checking' && <p role='status'>{dashboardPage ? dashboard.access.checking : labels.access.checking}</p>}
-        {state.phase === 'unavailable' && <>
-          <p role='alert'>{state.error === 'SESSION_REQUIRED' ? labels.access.signInRequired : labels.access.unavailable}</p>
-          <div className='account-action-row'><Button variant='secondary' onClick={() => void controller.refresh()}>{labels.access.retry}</Button>
-            <Button onClick={reauthenticate}>{labels.access.continueSignIn}</Button></div>
+        {accessProblem && <>
+          <p role='alert'>{accessProblem}</p>
+          {signInRequired ? <Button onClick={reauthenticate}>{labels.access.continueSignIn}</Button>
+            : <Button variant='secondary' onClick={() => void controller.refresh()}>{labels.access.retry}</Button>}
         </>}
         {state.phase === 'concealed' && session.status?.reason === 'ACCOUNT_SETUP_REQUIRED' &&
           <Button onClick={reauthenticate}>{labels.access.continueSetup}</Button>}
