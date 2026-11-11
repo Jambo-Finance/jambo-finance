@@ -65,11 +65,13 @@ describe('Dashboard session recovery', () => {
     const initial = dashboardServerFixture(admitted, { initialLock: locked });
     assert.deepEqual(await initial.read(), expected);
     assert.deepEqual(initial.projections, []);
+    assert.deepEqual(initial.proofChecks, []);
 
     for (const draftFailure of [false, true]) {
       const late = dashboardServerFixture(admitted, { finalLock: locked, draftFailure });
       assert.deepEqual(await late.read(), expected);
-      assert.ok(late.projections.includes('drafts'), 'The draft read was attempted before the final session check.');
+      assert.deepEqual(late.projections, ['drafts', 'profile']);
+      assert.deepEqual(late.proofChecks, [1]);
     }
   });
 
@@ -85,10 +87,12 @@ describe('Dashboard session recovery', () => {
     const transient = dashboardServerFixture(admitted, { draftLockTimeouts: 1 });
     assert.deepEqual(await transient.read(), admitted);
     assert.equal(transient.attempts, 2);
+    assert.deepEqual(transient.proofChecks, [1, 2]);
 
     const persistent = dashboardServerFixture(admitted, { draftLockTimeouts: 2 });
     assert.deepEqual(await persistent.read(), { ...admitted, drafts: null });
     assert.equal(persistent.attempts, 2);
+    assert.deepEqual(persistent.proofChecks, [1, 2]);
   });
 
   test('a lock confirmed before the retry keeps drafts concealed', async () => {
@@ -98,6 +102,7 @@ describe('Dashboard session recovery', () => {
     assert.deepEqual(await server.read(), { session: locked, profile: null, drafts: null, staffAccess: false });
     assert.equal(server.attempts, 2);
     assert.deepEqual(server.projections, ['drafts']);
+    assert.deepEqual(server.proofChecks, [1]);
   });
 
   test('entry and visible return each confirm access and drafts with one Dashboard read', async t => {
@@ -245,7 +250,7 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, draftFailure
   const require = createRequire(import.meta.url);
   const { APIError, isAPIError } = require('better-auth/api');
   const auth = { isAPIError };
-  const projections = [];
+  const projections = [], proofChecks = [];
   let aborted = false;
   let attempts = 0, open = false;
   const userQuery = { from: () => userQuery, where: () => userQuery,
@@ -269,8 +274,9 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, draftFailure
       finally { open = false; }
     } }) },
     '../staff-workspace/access': {},
-    '../tax-filing-cases/intake': { async listOwnDashboardDrafts() {
+    '../tax-filing-cases/intake': { async listOwnDashboardDrafts(_savepoint, _binding, assertCurrent) {
       projections.push('drafts');
+      await assertCurrent();
       if (attempts <= draftLockTimeouts) {
         aborted = true;
         throw new Error('Draft query timed out waiting for a lock.', { cause: { code: '55P03' } });
@@ -278,7 +284,6 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, draftFailure
       if (draftFailure) { aborted = true; throw new Error('Draft query failed.'); }
       return admitted.drafts;
     } },
-    './account-session-policy': {},
     './current-session': { resolveCurrentSession: async () => admitted.profile.viewer },
     './own-account': {
       readAccountSessionStatus: async () => finalLock,
@@ -289,15 +294,20 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, draftFailure
         return admitted.profile;
       },
     },
-    './session-access': { inspectSessionAccessWithProof: async () => ({
-      status: (attempts > 1 ? retryLock : initialLock) ?? admitted.session,
-    }) },
+    './session-access': { async lockDashboardSessionAccess() {
+      const attempt = attempts;
+      const status = (attempt > 1 ? retryLock : initialLock) ?? admitted.session;
+      return { status, assertCurrent: status.reason ? null : async () => {
+        assert.ok(open && attempt === attempts, 'The Dashboard proof must belong to the current transaction.');
+        proofChecks.push(attempt);
+      } };
+    } },
   });
   const { handleDashboardRequest } = loadDashboardHandler({
     'server-only': {}, './own-dashboard': { readOwnDashboard },
     './session-policy-handler': loadSessionHandler({ 'server-only': {}, 'better-auth/api': auth }),
   });
-  return { projections, get attempts() { return attempts; }, async read() {
+  return { projections, proofChecks, get attempts() { return attempts; }, async read() {
     const origin = 'https://dashboard.example.invalid';
     const response = await handleDashboardRequest(new globalThis.Request(`${origin}/api/account/dashboard`, {
       headers: { host: new URL(origin).host, 'sec-fetch-site': 'same-origin' },

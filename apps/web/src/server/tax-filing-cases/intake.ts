@@ -179,10 +179,15 @@ export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
   return run(headers, false, policy, actor => listDrafts(actor, includeProgress));
 }
 
-/** The Dashboard passes its request binding and keeps this service's case locks on its connection. */
+/** The Dashboard passes a savepoint and the session guard bound to its parent
+ * transaction. Check current access after lock waits and before publication. */
 export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransaction,
-  binding: CurrentSessionBinding): Promise<IntakeListResult> {
-  const actor = await intakeActor(transaction, binding, false, {});
+  binding: CurrentSessionBinding,
+  assertSessionAccess?: ActorContext['assertSessionAccess']): Promise<IntakeListResult> {
+  const actor: ActorContext = assertSessionAccess
+    ? { transaction, actor: binding, assertSessionAccess }
+    : await intakeActor(transaction, binding, false, {});
+  if (assertSessionAccess) await assertSessionAccess();
   const drafts = await listDrafts(actor, true);
   await actor.assertSessionAccess();
   return drafts;

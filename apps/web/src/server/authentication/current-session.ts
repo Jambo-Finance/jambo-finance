@@ -3,6 +3,7 @@ import 'server-only';
 import { APIError, isAPIError } from 'better-auth/api';
 import { and, eq, sql } from 'drizzle-orm';
 import { session, user } from '../../database/authentication';
+import { sessionReference } from '../../database/session-references';
 import type { getDatabase } from '../database';
 import { getAuthentication } from './server';
 
@@ -135,13 +136,20 @@ export async function recheckCurrentSession(
 export async function readLockedSessionClock(
   transaction: Transaction,
   binding: CurrentSessionBinding,
+  expectedSignInId?: string,
 ): Promise<Date> {
   try {
+    const retainedSignIn = expectedSignInId === undefined ? undefined : sql`EXISTS (
+      SELECT 1 FROM ${sessionReference}
+      WHERE ${sessionReference.nativeSessionId} = ${session.id}
+        AND ${sessionReference.userId} = ${session.userId}
+        AND ${sessionReference.signInId} = ${expectedSignInId}
+    )`;
     const result = await transaction.execute<{ checked_at: string }>(sql`
       WITH session_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
       SELECT session_clock.checked_at
       FROM ${session} CROSS JOIN session_clock
-      WHERE ${matchesCurrentSession(binding)}
+      WHERE ${and(matchesCurrentSession(binding), retainedSignIn)}
         AND ${session.expiresAt} > session_clock.checked_at
     `);
     const [current] = result.rows;

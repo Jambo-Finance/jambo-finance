@@ -83,7 +83,7 @@ export async function inspectSessionAccessWithProof(
   return inspectSessionAccessInTransaction(transaction, binding, options, policyLock, 'acquire');
 }
 
-async function inspectSessionAccessInTransaction(
+async function lockSessionAccessFacts(
   transaction: AuthenticationTransaction,
   binding: CurrentSessionBinding,
   options: SessionAccessOptions,
@@ -99,7 +99,7 @@ async function inspectSessionAccessInTransaction(
     // A missing projection after the write can also mean that the native
     // session is gone. Preserve the exact-token denial in that case.
     if (nativeSessionLock === 'held') await readLockedSessionClock(transaction, binding);
-    return { status: emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy), proof: null };
+    return { policy, current: null, ownsPasskey: false };
   }
 
   // Exact credential ownership must survive later case waits. Native key removal
@@ -110,6 +110,18 @@ async function inspectSessionAccessInTransaction(
       .where(and(eq(passkey.id, current.factorPasskeyId), eq(passkey.userId, binding.userId))).for('share');
     ownsPasskey = Boolean(credential);
   }
+  return { policy, current, ownsPasskey };
+}
+
+async function inspectSessionAccessInTransaction(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  options: SessionAccessOptions,
+  policyLock: SignInPolicyLock,
+  nativeSessionLock: 'acquire' | 'held',
+) {
+  const { policy, current, ownsPasskey } = await lockSessionAccessFacts(transaction, binding, options, policyLock, nativeSessionLock);
+  if (!current) return { status: emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy), proof: null };
   // The native session is already locked. Check its exact token and expiry
   // once more using the same PostgreSQL wall time as the policy and factor.
   const checkedAt = await readLockedSessionClock(transaction, binding);
@@ -118,6 +130,25 @@ async function inspectSessionAccessInTransaction(
     checkedAt, signedInAt: current.signedInAt, verifiedAt: current.factorVerifiedAt,
     method: current.factorMethod, passkeyId: current.factorPasskeyId,
     authenticatorVersion: current.factorAuthenticatorVersion, recoveryVersion: current.factorRecoveryCodesVersion,
+  } };
+}
+
+/** Dashboard holds the user lock before calling this in its outer read transaction.
+ * The draft savepoint uses the same connection, and the guard never crosses a retry. */
+export async function lockDashboardSessionAccess(transaction: AuthenticationTransaction, binding: CurrentSessionBinding) {
+  const { policy, current, ownsPasskey } = await lockSessionAccessFacts(transaction, binding,
+    { policy: selectAccountSessionPolicy, action: 'resource' }, 'share', 'acquire');
+  if (!current) return { status: emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy), assertCurrent: null };
+
+  // User, native session, policy and exact credential locks protect these facts.
+  // Recheck the binding, retained sign-in and wall clock after each resource wait.
+  const readStatus = async () => evaluateSessionAccess(current, ownsPasskey,
+    milliseconds(await readLockedSessionClock(transaction, binding, current.signInId)), policy, 'resource');
+  const status = await readStatus();
+  if (status.reason !== null) return { status, assertCurrent: null };
+  return { status, async assertCurrent() {
+    const { reason } = await readStatus();
+    if (reason !== null) throw denial(reason);
   } };
 }
 
