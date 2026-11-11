@@ -7,6 +7,9 @@
   "Landing": {
     "Hero": {
       "getStarted": "Tufanye kazi pamoja",
+      "openDashboard": "Fungua muhtasari",
+      "finishSetup": "Kamilisha maandalizi ya akaunti",
+      "signInAgain": "Ingia tena kwenye akaunti",
       "registrationHelper": "Fungua akaunti yako ili kuanza",
       "howItWorks": "Jinsi inavyofanya kazi",
       "heading": "Msaada binafsi wa Tax.",

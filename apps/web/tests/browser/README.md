@@ -47,15 +47,16 @@ Child routes, locales, and dynamic record IDs share the same file.
 
 | URL family | Suite | Route sections |
 | --- | --- | --- |
-| `/dashboard` | `dashboard.test.mjs` | Dashboard entry, Dashboard draft actions, Dashboard session recovery |
+| `/` and `/home` | `home.test.mjs` | Homepage entry |
+| `/dashboard` | `dashboard.test.mjs` | Dashboard draft actions, Dashboard session recovery |
 | `/account` | `account.test.mjs` | Account home, Account intake, Account case conversation |
 | `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail |
 | `/support` | `support.test.mjs` | Guest support, including ticket detail |
 
-Run `pnpm test` from the repository root for all four page suites. Use
-`pnpm test --menu` to choose a suite or run `pnpm test dashboard` directly.
-`pnpm test dashboard drafts` runs the draft action section. The Dashboard
-checks use synthetic session and intake responses with no database setup.
+Run `pnpm test` from the repository root for all five page suites. Use
+`pnpm test --menu` to choose a suite. Run `pnpm test home entry` for
+homepage button and session checks, or `pnpm test dashboard drafts` for
+draft actions. Both use synthetic responses and require no database setup.
 
 From `apps/web`, choose a file and pass a section name as plain text. Omit the
 name filter to run the whole file.

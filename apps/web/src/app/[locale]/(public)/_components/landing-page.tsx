@@ -8,6 +8,7 @@ import { PublicFooter } from "@/components/public/footer";
 import type { LandingContinuationLabels } from "./continuation/continuation-labels";
 import { PublicHeader } from "@/components/public/header";
 import { routing } from "@/localization/routing";
+import { LandingEntryProvider } from "./get-started-button";
 
 export async function getLandingMetadata({
   params,
@@ -76,31 +77,37 @@ export async function PublicLandingPage({
       <a href="#jambo-finance-hero-purpose" className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground shadow-lg focus:outline-2 focus:outline-offset-2 focus:outline-ring">
         {continuationLabels.Accessibility.skipToContent}
       </a>
-      <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1}>
-        <LandingHero
-          header={<PublicHeader currentLocale={locale} labels={{
-            home: getNavigationTranslation("home"),
-            navigation: getNavigationTranslation("navigation"),
-            language: getNavigationTranslation("label"),
-            howItWorks: getHeroTranslation("howItWorks"),
-            toNight: getThemeTranslation("toNight"),
-            toDay: getThemeTranslation("toDay"),
-            about: continuationLabels.Footer.about,
-            contact: getLandingTranslation("Navigation.contact"),
-            blog: getLandingTranslation("Navigation.blog"),
-            openMenu: getLandingTranslation("Navigation.openMenu"),
-            closeMenu: getLandingTranslation("Navigation.closeMenu"),
-          }} />}
-          labels={{
-            heading: getHeroTranslation("heading"),
-            guide: getHeroTranslation("guide"),
-            getStarted: getHeroTranslation("getStarted"),
-            registrationHelper: getHeroTranslation("registrationHelper"),
-            scope: continuationLabels.Footer.description,
-          }}
-        />
-        <LandingContinuation labels={continuationLabels} primaryActionLabel={getHeroTranslation("getStarted")} />
-      </main>
+      <LandingEntryProvider labels={{
+        registration: getHeroTranslation("getStarted"),
+        dashboard: getHeroTranslation("openDashboard"),
+        setup: getHeroTranslation("finishSetup"),
+        signIn: getHeroTranslation("signInAgain"),
+      }}>
+        <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1}>
+          <LandingHero
+            header={<PublicHeader currentLocale={locale} labels={{
+              home: getNavigationTranslation("home"),
+              navigation: getNavigationTranslation("navigation"),
+              language: getNavigationTranslation("label"),
+              howItWorks: getHeroTranslation("howItWorks"),
+              toNight: getThemeTranslation("toNight"),
+              toDay: getThemeTranslation("toDay"),
+              about: continuationLabels.Footer.about,
+              contact: getLandingTranslation("Navigation.contact"),
+              blog: getLandingTranslation("Navigation.blog"),
+              openMenu: getLandingTranslation("Navigation.openMenu"),
+              closeMenu: getLandingTranslation("Navigation.closeMenu"),
+            }} />}
+            labels={{
+              heading: getHeroTranslation("heading"),
+              guide: getHeroTranslation("guide"),
+              registrationHelper: getHeroTranslation("registrationHelper"),
+              scope: continuationLabels.Footer.description,
+            }}
+          />
+          <LandingContinuation labels={continuationLabels} />
+        </main>
+      </LandingEntryProvider>
       <PublicFooter
         labels={continuationLabels}
         currentLocale={locale}

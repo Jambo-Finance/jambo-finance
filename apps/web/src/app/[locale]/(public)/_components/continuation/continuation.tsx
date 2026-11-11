@@ -8,7 +8,6 @@ import { ClientAtHomeImage } from "@/components/imagery/client-at-home";
 
 export type LandingContinuationProps = {
   labels: LandingContinuationLabels;
-  primaryActionLabel: string;
 };
 
 // Match the photo's .85 / 2 grid share, responsive gaps and 73.75rem content cap.
@@ -37,7 +36,6 @@ function ChapterCopy({
 
 export function LandingContinuation({
   labels,
-  primaryActionLabel,
 }: LandingContinuationProps) {
   const {
     Protection: protection,
@@ -164,8 +162,7 @@ export function LandingContinuation({
             <p>{labels.Close.copy}</p>
           </div>
           <div className="close-action">
-            <GetStartedButton label={primaryActionLabel} />
-            <p>{labels.Close.registrationHelper}</p>
+            <GetStartedButton registrationHelper={labels.Close.registrationHelper} />
           </div>
         </div>
       </section>

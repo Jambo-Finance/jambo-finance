@@ -9,11 +9,15 @@ import { fileURLToPath, URL } from 'node:url';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const webSuites = {
+  home: {
+    label: 'Public homepage',
+    file: 'tests/browser/home.test.mjs',
+    sections: { entry: 'Homepage entry' },
+  },
   dashboard: {
     label: 'Client Dashboard',
     file: 'tests/browser/dashboard.test.mjs',
     sections: {
-      entry: 'Dashboard entry',
       drafts: 'Dashboard draft actions',
       recovery: 'Dashboard session recovery',
     },
@@ -113,7 +117,7 @@ async function runWeb(args) {
     ? Object.entries(suite.sections).find(([name, label]) => name === section || label === section)?.[1]
     : null;
   if (section && section !== 'all' && !pattern) return usageError(`Unknown section for ${group}: ${section}`, webUsage);
-  const files = suite ? [suite.file] : [webSuites.dashboard.file, webSuites.account.file, webSuites.staff.file, webSuites.support.file];
+  const files = suite ? [suite.file] : [webSuites.home.file, webSuites.dashboard.file, webSuites.account.file, webSuites.staff.file, webSuites.support.file];
   const filter = pattern ? ['--test-name-pattern', pattern] : [];
   const result = spawnSync(process.execPath, ['--test', ...filter, ...files], { cwd: app, stdio: 'inherit' });
   if (result.error) throw result.error;

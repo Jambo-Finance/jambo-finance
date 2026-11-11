@@ -25,66 +25,6 @@ async function compileSource(file) {
   };
 }
 
-describe('Dashboard entry', async () => {
-  const load = await compileSource('app/route.ts');
-  const cookies = createRequire(import.meta.url)('better-auth/cookies');
-  function fixture({ admitted = true, cookie = '__Secure-better-auth.session_token=fixture',
-    state = 'active', locale = 'sw' } = {}) {
-    let reads = 0;
-    const headers = new Headers(cookie ? { cookie } : {});
-    const request = { headers, cookies: { get(name) {
-      assert.equal(name, 'JAMBO_FINANCE_LOCALE');
-      return { value: locale };
-    } } };
-    const handlers = load({
-      'better-auth/cookies': cookies,
-      'next-intl': { hasLocale: (locales, value) => locales.includes(value) },
-      '@/configuration/authentication-access': { isAuthenticationRequest: () => admitted },
-      '@/localization/routing': { routing: { defaultLocale: 'en', locales: ['en', 'sw'] }, localeCookieName: 'JAMBO_FINANCE_LOCALE' },
-      '@/server/authentication/own-account': { async readAccountSessionStatus(value) {
-        assert.equal(value, headers);
-        reads++;
-        if (state === 'throws') throw new Error('Synthetic status failure');
-        return { state };
-      } },
-    });
-    return { request, handlers, reads: () => reads };
-  }
-
-  test('anonymous and non-admitted root requests redirect to the public homepage without a session read', async () => {
-    for (const options of [{ cookie: '' }, { cookie: 'other=fixture' }, { admitted: false }]) {
-      const { request, handlers, reads } = fixture(options);
-      const response = await handlers.GET(request);
-      assert.equal(response.status, 307);
-      assert.equal(response.headers.get('location'), '/en');
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(response.headers.get('vary'), 'Cookie');
-      assert.equal(reads(), 0);
-    }
-  });
-
-  test('active and warning sessions go directly to a supported localized Dashboard', async () => {
-    for (const [state, locale, expected] of [
-      ['active', 'sw', '/sw/dashboard'], ['warning', '//invalid.example', '/en/dashboard'],
-    ]) {
-      const { request, handlers, reads } = fixture({ state, locale });
-      const response = await handlers.HEAD(request);
-      assert.equal(response.status, 307);
-      assert.equal(response.headers.get('location'), expected);
-      assert.equal(response.headers.get('cache-control'), 'private, no-store');
-      assert.equal(reads(), 1);
-    }
-  });
-
-  test('a session without confirmed Dashboard access goes to the public homepage', async () => {
-    for (const state of ['locked', 'signed-out', 'setup-required', 'unavailable', 'throws']) {
-      const { request, handlers, reads } = fixture({ state });
-      assert.equal((await handlers.GET(request)).headers.get('location'), '/en');
-      assert.equal(reads(), 1);
-    }
-  });
-});
-
 describe('Dashboard session recovery', async () => {
   const load = await compileSource('features/client-dashboard/session-lock.tsx');
   const { dashboardSessionRecovery } = load({

@@ -7,6 +7,9 @@
   "Landing": {
     "Hero": {
       "getStarted": "Get started",
+      "openDashboard": "Go to dashboard",
+      "finishSetup": "Finish account setup",
+      "signInAgain": "Sign in again",
       "registrationHelper": "Create your account to begin",
       "howItWorks": "How it works",
       "heading": "Personal tax help.",

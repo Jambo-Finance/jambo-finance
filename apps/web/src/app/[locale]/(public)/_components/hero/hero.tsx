@@ -6,7 +6,6 @@ import { SavannaLandscape } from "./savanna-landscape";
 export type HeroLabels = {
   heading: string;
   guide: string;
-  getStarted: string;
   registrationHelper: string;
   scope: string;
 };
@@ -22,8 +21,7 @@ export function LandingHero({ labels, header }: { labels: HeroLabels; header: Re
           <h1 id="jambo-finance-hero-purpose" tabIndex={-1}>{labels.heading}</h1>
           <p className="hero-guide">{labels.guide}</p>
           <div className="hero-action">
-            <GetStartedButton label={labels.getStarted} />
-            <p className="hero-registration">{labels.registrationHelper}</p>
+            <GetStartedButton registrationHelper={labels.registrationHelper} helperClassName="hero-registration" />
           </div>
         </div>
       </div>

@@ -38,8 +38,8 @@ The client Dashboard and public homepage are available in English and Swahili.
 
 - `/dashboard` opens the client Dashboard with the welcome, tax-question progress,
   draft selection and session recovery.
-- Bare `/` directs an active verified session to its localized Dashboard and
-  otherwise opens the public homepage. `/home` explicitly opens the public homepage.
+- Bare `/` follows next-intl's locale routing. The localized public homepage and
+  its `/home` alias link to Dashboard once the current session is admitted.
 
 See the [Dashboard route](src/app/%5Blocale%5D/%28client%29/dashboard) and
 [Dashboard checks](tests/browser/README.md#focused-automated-checks).
