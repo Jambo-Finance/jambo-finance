@@ -97,6 +97,10 @@ failures and exact recovery scope; never truncate an existing application databa
 
 ### Shared notifications
 
+The locale layout mounts one shadcn Sonner host through the shared
+`useToast` API. Sonner owns the notice, announcement, and swipe. The shared
+countdown pauses until both pointer hover and keyboard focus have ended.
+
 From `apps/web`, check the Toast queue and routed sign-in notice with the
 installed workspace dependencies:
 

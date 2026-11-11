@@ -1,54 +1,61 @@
-/* Reserve the current header controls' space; a shell can inherit a different
-   --toast-top-offset. Feedback stays below the existing public menu (61), while
-   native dialogs retain their browser top-layer behavior. */
-.toast-viewport {
-  position: fixed;
-  z-index: 60;
-  inset-block-start: calc(var(--toast-top-offset, 5.5rem) + env(safe-area-inset-top));
-  inset-inline-end: max(1rem, env(safe-area-inset-right));
-  display: grid;
-  gap: .75rem;
-  inline-size: min(26rem, calc(100vw - 2rem - env(safe-area-inset-left) - env(safe-area-inset-right)));
-  max-block-size: max(0px, calc(100dvh - var(--toast-top-offset, 5.5rem) - env(safe-area-inset-top) - max(1rem, env(safe-area-inset-bottom))));
-  margin: 0;
-  padding: .25rem;
-  list-style: none;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  pointer-events: none;
+.app-toast-viewport[data-sonner-toaster] {
+  font-family: inherit;
 }
-.toast-viewport:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
-.toast-notice {
-  --toast-accent: var(--primary);
+
+.app-toast[data-sonner-toast][data-styled='true'] {
   display: grid;
-  grid-template-columns: 1.5rem minmax(0, 1fr);
+  grid-template-columns: 1.25rem minmax(0, 1fr) auto;
   align-items: start;
   gap: .75rem;
-  border: 1px solid var(--border);
-  border-radius: .75rem;
   padding: .875rem;
-  background: var(--secondary);
-  color: var(--foreground);
-  font-family: inherit;
-  overflow-wrap: anywhere;
-  pointer-events: auto;
 }
-.toast-notice[data-variant='success'] { --toast-accent: light-dark(#065f46, #d1fae5); }
-.toast-notice[data-variant='error'] { --toast-accent: var(--destructive); }
-.toast-icon { inline-size: 1.5rem; block-size: 1.5rem; color: var(--toast-accent); }
-.toast-content { min-inline-size: 0; }
-.toast-title { margin: 0; font-size: 1rem; font-weight: 600; line-height: 1.5; }
-.toast-description { margin: .25rem 0 0; color: var(--muted-foreground); font-size: .9375rem; line-height: 1.5; }
-.toast-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin-block-start: .75rem; }
-.toast-actions > button { min-block-size: 2.75rem; min-inline-size: 2.75rem; max-inline-size: 100%; }
-.toast-notice[data-swipe='move'] { transform: translateX(var(--radix-toast-swipe-move-x)); }
-.toast-notice[data-swipe='cancel'] { transform: translateX(0); }
-@media (prefers-reduced-motion: no-preference) {
-  .toast-notice[data-state='open'] { animation: toast-enter 160ms ease-out; }
-  .toast-notice[data-swipe='cancel'] { transition: transform 160ms ease-out; }
+
+.app-toast[data-sonner-toast][data-styled='true'] [data-icon] {
+  grid-column: 1;
+  grid-row: 1;
+  margin: .1875rem 0 0;
 }
-@keyframes toast-enter { from { opacity: 0; transform: translateY(-.5rem); } to { opacity: 1; transform: translateY(0); } }
-@media (forced-colors: active) {
-  .toast-notice { border-color: CanvasText; background: Canvas; color: CanvasText; }
-  .toast-icon { color: CanvasText; }
+
+.app-toast[data-sonner-toast][data-styled='true'] [data-content] {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.app-toast[data-sonner-toast][data-styled='true'] [data-title] {
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.app-toast-viewport .app-toast[data-sonner-toast][data-styled='true'] [data-description] {
+  color: var(--muted-foreground);
+  font-size: .9375rem;
+  line-height: 1.45;
+}
+
+.app-toast[data-type='info'] [data-icon] { color: var(--primary); }
+.app-toast[data-type='error'] [data-icon] { color: var(--destructive); }
+.app-toast[data-type='success'] [data-icon] { color: light-dark(#065f46, #d1fae5); }
+
+.app-toast[data-sonner-toast][data-styled='true'] [data-close-button] {
+  position: static;
+  grid-column: 3;
+  grid-row: 1;
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+  border-radius: .625rem;
+  transform: none;
+}
+
+.app-toast[data-sonner-toast][data-styled='true'] [data-button] {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  justify-self: start;
+  min-block-size: 2.75rem;
+  margin-inline: 0;
+}
+
+.app-toast[data-sonner-toast] :is([data-button], [data-close-button]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
