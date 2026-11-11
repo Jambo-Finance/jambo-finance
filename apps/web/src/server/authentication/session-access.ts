@@ -8,7 +8,8 @@ import { signInPolicy } from '../../database/sign-in-policy';
 import { sessionReference } from '../../database/session-references';
 import type { SessionActivityInput, SessionLockInput, SessionPolicyReason, SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
-import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
+import { selectAccountSessionPolicy } from './account-session-policy';
+import { readLockedSessionClock, recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { founderExportFreshnessSeconds, sessionLifetimeSeconds, sessionTiming } from './session-policy';
 import type { AuthenticationTransaction } from './transaction-scope';
@@ -24,6 +25,8 @@ export type SessionAccessOptions = Readonly<{
   policy: SessionPolicySelection;
   action: 'resource' | 'founder-original-export';
 }>;
+type SignInPolicyLock = 'share' | 'key share' | 'no key update' | 'update';
+type AccountLock = 'share' | 'no key update';
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function unavailable(): APIError {
@@ -42,16 +45,11 @@ function milliseconds(value: Date | null): number {
   return value.getTime();
 }
 
-async function inspectSessionAccess(
+async function readSessionAccessFacts(
   transaction: AuthenticationTransaction,
   binding: CurrentSessionBinding,
-  options: SessionAccessOptions,
-  policyLock: 'share' | 'update' = 'share',
-): Promise<SessionPolicyStatus> {
-  const policy = await selectPolicy(transaction, binding, options.policy);
-  if (!['resource', 'founder-original-export'].includes(options.action)
-    || (policy === 'client' && options.action === 'founder-original-export')) throw unavailable();
-  await recheckCurrentSession(transaction, binding);
+  policyLock: SignInPolicyLock,
+) {
   const [current] = await transaction.select({
     signInId: signInPolicy.signInId, revision: signInPolicy.revision,
     signedInAt: signInPolicy.signedInAt, absoluteExpiresAt: signInPolicy.absoluteExpiresAt,
@@ -72,7 +70,37 @@ async function inspectSessionAccess(
     .innerJoin(signInPolicy, and(eq(signInPolicy.signInId, sessionReference.signInId), eq(signInPolicy.userId, user.id)))
     .where(and(eq(session.id, binding.sessionId), eq(user.id, binding.userId)))
     .for(policyLock, { of: signInPolicy });
-  if (!current) return emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy);
+  return current;
+}
+
+/** Inspect on the caller's connection, with private factor evidence for passkey changes. */
+export async function inspectSessionAccessWithProof(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  options: SessionAccessOptions,
+  policyLock: 'share' | 'update' = 'share',
+) {
+  return inspectSessionAccessInTransaction(transaction, binding, options, policyLock, 'acquire');
+}
+
+async function inspectSessionAccessInTransaction(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  options: SessionAccessOptions,
+  policyLock: SignInPolicyLock,
+  nativeSessionLock: 'acquire' | 'held',
+) {
+  const policy = await selectPolicy(transaction, binding, options.policy);
+  if (!['resource', 'founder-original-export'].includes(options.action)
+    || (policy === 'client' && options.action === 'founder-original-export')) throw unavailable();
+  if (nativeSessionLock === 'acquire') await recheckCurrentSession(transaction, binding);
+  const current = await readSessionAccessFacts(transaction, binding, policyLock);
+  if (!current) {
+    // A missing projection after the write can also mean that the native
+    // session is gone. Preserve the exact-token denial in that case.
+    if (nativeSessionLock === 'held') await readLockedSessionClock(transaction, binding);
+    return { status: emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy), proof: null };
+  }
 
   // Exact credential ownership must survive later case waits. Native key removal
   // cannot commit ahead of a protected operation already holding this row lock.
@@ -82,11 +110,26 @@ async function inspectSessionAccess(
       .where(and(eq(passkey.id, current.factorPasskeyId), eq(passkey.userId, binding.userId))).for('share');
     ownsPasskey = Boolean(credential);
   }
-  await recheckCurrentSession(transaction, binding);
-  const [clock] = await transaction.select({
-    now: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
-  }).from(user).where(eq(user.id, binding.userId));
-  const now = milliseconds(clock?.now ?? null);
+  // The native session is already locked. Check its exact token and expiry
+  // once more using the same PostgreSQL wall time as the policy and factor.
+  const checkedAt = await readLockedSessionClock(transaction, binding);
+  const status = evaluateSessionAccess(current, ownsPasskey, milliseconds(checkedAt), policy, options.action);
+  return { status, proof: {
+    checkedAt, signedInAt: current.signedInAt, verifiedAt: current.factorVerifiedAt,
+    method: current.factorMethod, passkeyId: current.factorPasskeyId,
+    authenticatorVersion: current.factorAuthenticatorVersion, recoveryVersion: current.factorRecoveryCodesVersion,
+  } };
+}
+
+type SessionAccessFacts = NonNullable<Awaited<ReturnType<typeof readSessionAccessFacts>>>;
+
+function evaluateSessionAccess(
+  current: SessionAccessFacts,
+  ownsPasskey: boolean,
+  now: number,
+  policy: SessionPolicyStatus['policy'],
+  action: SessionAccessOptions['action'],
+): SessionPolicyStatus {
   const signedIn = milliseconds(current.signedInAt);
   const lastActivity = milliseconds(current.lastActivityAt);
   const absolute = Math.min(milliseconds(current.absoluteExpiresAt), milliseconds(current.nativeExpiresAt));
@@ -130,10 +173,19 @@ async function inspectSessionAccess(
     || current.factorAuthenticatorVersion !== null || current.factorRecoveryCodesVersion !== null) {
     return deny('reauthentication-required', 'SESSION_FACTOR_CHANGED');
   }
-  if (options.action === 'founder-original-export' && now - verified > founderExportFreshnessSeconds * 1_000) {
+  if (action === 'founder-original-export' && now - verified > founderExportFreshnessSeconds * 1_000) {
     return deny('reauthentication-required', 'STEP_UP_REQUIRED');
   }
   return { ...base, state: warning <= now ? 'warning' : 'active', reason: null };
+}
+
+async function inspectSessionAccess(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  options: SessionAccessOptions,
+  policyLock: SignInPolicyLock = 'share',
+): Promise<SessionPolicyStatus> {
+  return (await inspectSessionAccessInTransaction(transaction, binding, options, policyLock, 'acquire')).status;
 }
 
 /** Caller already holds all relevant users at final strength; call again after domain waits. */
@@ -142,10 +194,39 @@ export async function recheckSessionAccess(
   binding: CurrentSessionBinding,
   options: SessionAccessOptions,
 ): Promise<SessionPolicyStatus> {
+  return (await recheckSessionAccessWithProof(transaction, binding, options)).status;
+}
+
+export async function recheckSessionAccessWithProof(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  options: SessionAccessOptions,
+) {
   try {
-    const status = await inspectSessionAccess(transaction, binding, options);
+    const inspection = await inspectSessionAccessWithProof(transaction, binding, options);
+    if (inspection.status.reason) throw denial(inspection.status.reason);
+    return inspection;
+  } catch (error) {
+    if (isAPIError(error)) throw new APIError(error.status, error.body);
+    throw unavailable();
+  }
+}
+
+/** Only the saved-passkey list uses a policy lock compatible with activity writes. */
+export async function recheckSavedPasskeyListAccess(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  policy: SessionPolicyStatus['policy'],
+): Promise<void> {
+  try {
+    const options = { policy, action: 'resource' } as const;
+    let status = await inspectSessionAccess(transaction, binding, options, 'key share');
+    if (status.reason === 'SESSION_IDLE_EXPIRED') {
+      // A heartbeat can still be committing its new idle deadline. Wait on
+      // that write and check the exact session, proof and clock again once.
+      status = await inspectSessionAccess(transaction, binding, options);
+    }
     if (status.reason) throw denial(status.reason);
-    return status;
   } catch (error) {
     if (isAPIError(error)) throw new APIError(error.status, error.body);
     throw unavailable();
@@ -177,11 +258,15 @@ export async function readSessionPolicyStatus(headers: Headers, selection: Sessi
   }
 }
 
-async function withPolicyWriter<Result>(headers: Headers, work: (transaction: AuthenticationTransaction, binding: CurrentSessionBinding) => Promise<Result>) {
+async function withPolicyWriter<Result>(
+  headers: Headers,
+  work: (transaction: AuthenticationTransaction, binding: CurrentSessionBinding) => Promise<Result>,
+  accountLock: AccountLock = 'no key update',
+) {
   const binding = await resolveCurrentSession(headers);
   try {
     return await getDatabase().transaction(async transaction => {
-      await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('no key update');
+      await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for(accountLock);
       return work(transaction, binding);
     }, { isolationLevel: 'read committed' });
   } catch (error) {
@@ -190,11 +275,25 @@ async function withPolicyWriter<Result>(headers: Headers, work: (transaction: Au
   }
 }
 
-export async function recordSessionActivity(headers: Headers, input: SessionActivityInput, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {
+export function recordSessionActivity(headers: Headers, input: SessionActivityInput, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {
+  return writeSessionActivity(headers, input, selection, 'no key update');
+}
+
+export function recordAccountSessionActivity(headers: Headers, input: SessionActivityInput): Promise<SessionPolicyStatus> {
+  return writeSessionActivity(headers, input, selectAccountSessionPolicy, 'share');
+}
+
+async function writeSessionActivity(
+  headers: Headers,
+  input: SessionActivityInput,
+  selection: SessionPolicySelection,
+  accountLock: AccountLock,
+): Promise<SessionPolicyStatus> {
   if (!uuid.test(input.signInId) || !uuid.test(input.revision)) throw denial('SESSION_POLICY_CHANGED');
   return withPolicyWriter(headers, async (transaction, binding) => {
     const policy = await selectPolicy(transaction, binding, selection);
-    const before = await inspectSessionAccess(transaction, binding, { policy, action: 'resource' }, 'update');
+    const policyLock = accountLock === 'share' ? 'no key update' : 'update';
+    const before = await inspectSessionAccess(transaction, binding, { policy, action: 'resource' }, policyLock);
     if (before.reason) throw denial(before.reason);
     if (before.signInId !== input.signInId || before.revision !== input.revision) throw denial('SESSION_POLICY_CHANGED');
     // One materialized PostgreSQL clock supplies both the predicate and value.
@@ -208,13 +307,20 @@ export async function recordSessionActivity(headers: Headers, input: SessionActi
         AND ${signInPolicy.userId} = ${binding.userId}
         AND ${signInPolicy.revision} = ${input.revision}
         AND ${signInPolicy.lockedAt} IS NULL
+        AND ${signInPolicy.lastActivityAt} <= policy_clock.checked_at
         AND ${signInPolicy.lastActivityAt} + ${sessionTiming(policy).idleSeconds} * interval '1 second' > policy_clock.checked_at
         AND ${signInPolicy.absoluteExpiresAt} > policy_clock.checked_at
       RETURNING ${signInPolicy.signInId}
     `);
     if (saved.rowCount !== 1) throw denial('SESSION_POLICY_CHANGED');
-    return recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
-  });
+    // Preflight locked this exact native session on this transaction. Reread
+    // policy and proof after UPDATE and sample the database clock again.
+    const { status } = await inspectSessionAccessInTransaction(
+      transaction, binding, { policy, action: 'resource' }, policyLock === 'no key update' ? policyLock : 'share', 'held',
+    );
+    if (status.reason) throw denial(status.reason);
+    return status;
+  }, accountLock);
 }
 
 export async function lockCurrentSignIn(headers: Headers, input: SessionLockInput, selection: SessionPolicySelection = selectApplicationSessionPolicy): Promise<SessionPolicyStatus> {

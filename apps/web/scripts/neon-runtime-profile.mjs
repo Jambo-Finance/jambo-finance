@@ -79,13 +79,14 @@ export const neonRuntimeBoundaries = freeze({
 
 export function getNeonRuntimeProfile(options = {}) {
   if (!options || Object.getPrototypeOf(options) !== Object.prototype
-    || Object.keys(options).some(key => !['pendingSetupCancellation', 'staffWorkspace', 'intake'].includes(key))
+    || Object.keys(options).some(key => !['pendingSetupCancellation', 'staffWorkspace', 'intake', 'passkeyManagement'].includes(key))
     || Object.values(options).some(value => value !== undefined && typeof value !== 'boolean')) {
     throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
   }
   const pendingSetupCancellation = options.pendingSetupCancellation === true;
   const staffWorkspace = options.staffWorkspace === true;
   const intake = options.intake === true;
+  const passkeyManagement = options.passkeyManagement === true;
   const selected = staffWorkspace ? [...tables.map(row => row.table === 'staff_access'
     ? relation('staff_access', ['status', 'can_handle_support', 'revision', 'updated_at'], false,
       ['user_id', 'status', 'can_handle_support', 'revision']) : row), ...workspaceTables] : tables;
@@ -94,11 +95,16 @@ export function getNeonRuntimeProfile(options = {}) {
   const extended = intake ? [...selected,
     ...(staffWorkspace ? [] : [relation('staff_workspace_membership', [], false, false)]),
     ...intakeTables] : selected;
-  return freeze({ version: intake ? 3 : staffWorkspace ? 2 : 1, status: 'candidate_for_neon_cutover',
+  // Keep every previously selected profile byte-compatible. Management is an
+  // explicit additional capability, never an automatic grant to existing roles.
+  const managed = passkeyManagement ? extended.map(row => row.table === 'passkey'
+    ? { ...row, update: [...row.update, 'name'], delete: true } : row) : extended;
+  return freeze({ version: passkeyManagement ? 4 : intake ? 3 : staffWorkspace ? 2 : 1, status: 'candidate_for_neon_cutover',
     pendingSetupCancellation,
     ...(staffWorkspace ? { staffWorkspace: true } : {}),
     ...(intake ? { intake: true } : {}),
-    tables: extended.map(row => ({ ...row,
+    ...(passkeyManagement ? { passkeyManagement: true } : {}),
+    tables: managed.map(row => ({ ...row,
       insert: Array.isArray(row.insert) ? [...row.insert] : row.insert, update: [...row.update],
       delete: row.delete || row.table === 'two_factor' && pendingSetupCancellation })),
     boundaries: neonRuntimeBoundaries });

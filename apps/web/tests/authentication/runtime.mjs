@@ -19,6 +19,7 @@ import { checkPasskeyPolicy } from './passkey-policy-cases.mjs';
 import { checkPasswordReset } from './password-reset-cases.mjs';
 import { checkEmailVerificationOTP } from './email-verification-otp-cases.mjs';
 import { checkAccountAccess } from './account-access-cases.mjs';
+import { checkPasskeyManagement } from './passkey-management-cases.mjs';
 import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from './synthetic-signup-policy.mjs';
 import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 
@@ -79,7 +80,7 @@ if (process.env.AUTH_TEST_REPORT_DIRECTORY) {
   assert.equal(reportDirectory, await fs.realpath(path.join(app, 'test-results/authentication')), 'Only the runner-owned report directory is allowed');
 }
 const sourceFiles = [
-  ...(emailVerificationOTP ? ['apps/web/scripts/neon-runtime-profile.mjs'] : []),
+  ...(emailVerificationOTP || accountAccess ? ['apps/web/scripts/neon-runtime-profile.mjs'] : []),
   ...(await fs.readdir(path.join(app, 'src/server/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server/authentication/${name}`),
   'apps/web/src/database/authentication.ts',
   'apps/web/src/database/session-references.ts',
@@ -89,6 +90,7 @@ const sourceFiles = [
   'apps/web/src/server/staff-session/policy-selection.ts',
   'apps/web/src/server/staff-session/founder-evidence.ts',
   'apps/web/src/features/authentication/passkey-enrollment-contract.ts',
+  'apps/web/src/features/authentication/passkey-management-contract.ts',
   ...(await fs.readdir(path.join(app, 'migrations'))).filter((name) => /^\d+_.+\.sql$/.test(name)).sort().map((name) => `apps/web/migrations/${name}`),
 ];
 const hashes = async () => Object.fromEntries(await Promise.all(sourceFiles.map(async (name) => [name, createHash('sha256').update(await fs.readFile(path.join(root, name))).digest('hex')])));
@@ -320,11 +322,11 @@ try {
     await client.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
     await client.query('CREATE ROLE auth_runtime_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS');
     await client.query('GRANT CONNECT ON DATABASE postgres TO auth_runtime_fixture');
-    if (emailVerificationOTP) {
+    if (emailVerificationOTP || accountAccess) {
       // The real application profile uses column-level UPDATE, including no
       // email/password rewrite right. Broad fixture DML hid the native OTP bug.
       for (const statement of buildNeonRuntimeGrantStatements('auth_runtime_fixture', {
-        pendingSetupCancellation: true, staffWorkspace: true, intake: true,
+        pendingSetupCancellation: true, staffWorkspace: true, intake: true, passkeyManagement: accountAccess,
       })) await client.query(statement);
     } else {
       await client.query('GRANT USAGE ON SCHEMA public TO auth_runtime_fixture');
@@ -346,8 +348,8 @@ try {
       has_table_privilege(current_user,'public.session_reference','UPDATE') AS can_update_references,
       has_table_privilege(current_user,'public.session_reference','DELETE') AS can_delete_references
       FROM pg_roles WHERE rolname=current_user`)).rows[0];
-    if (emailVerificationOTP) {
-      for (const row of getNeonRuntimeProfile({ pendingSetupCancellation: true, staffWorkspace: true, intake: true }).tables) {
+    if (emailVerificationOTP || accountAccess) {
+      for (const row of getNeonRuntimeProfile({ pendingSetupCancellation: true, staffWorkspace: true, intake: true, passkeyManagement: accountAccess }).tables) {
         const name = `${row.schema}.${row.table}`;
         const columns = (await passkeyRuntimePool.query(`SELECT a.attname AS name FROM pg_attribute a
           WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped
@@ -373,7 +375,7 @@ try {
   const authDirectory = path.join(app, 'src/server/authentication');
   await build({
     stdin: {
-      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';",
+      contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { handlePasskeyManagementRequest } from './passkey-management-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';",
       resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
     }, outfile: runtimePath,
     bundle: true, format: 'esm', platform: 'node', target: 'node24', logLevel: 'silent',
@@ -397,7 +399,7 @@ try {
       }
       builder.onLoad({ filter: /.*/, namespace: 'probe' }, ({ path: module }) => ({ contents: {
         'server-only': '',
-        'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;}};}`,
+        'better-auth': `export function betterAuth(options){globalThis.${key}.captured=options;return {fixture:true,get api(){return globalThis.${key}.auth.api;},handler(request){return globalThis.${key}.auth.handler(request);}};}`,
         'next-server': 'export function after(promise){return promise;}',
         database: `export function getDatabase(){return globalThis.${key}.database;}`,
         email: `export async function sendVerificationEmail(){globalThis.${key}.emailAttempts++;throw new Error('Email forbidden');}
@@ -467,6 +469,14 @@ try {
   if (accountAccess) {
     await checkAccountAccess({ check, client, context, raceRequest, request, seed, enable, verifyEnrollment,
       runtime, headersFor, CookieJar, auth, origin, password, createOTP, symmetricDecrypt, nativeRuntimeIdentity });
+    await checkPasskeyManagement({ check, client, context, raceRequest, request, seed, enable, verifyEnrollment,
+      runtime, headersFor, CookieJar, origin, password, createOTP, symmetricDecrypt,
+      makeRateLimitedAuth: () => betterAuth({ ...state.captured,
+        rateLimit: { ...state.captured.rateLimit, enabled: true, window: 60, max: 2 }, logger: { disabled: true } }),
+      async withAuthentication(instance, work) {
+        const previous = state.auth;
+        try { state.auth = instance; return await work(); } finally { state.auth = previous; }
+      } });
   } else if (emailVerificationOTP) {
     await checkEmailVerificationOTP({ check, client, context, raceRequest, request, seed, CookieJar,
       auth, runtime, headersFor, origin, password, nativeRuntimeIdentity, verificationEmails: state.verificationEmails,

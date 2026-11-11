@@ -255,6 +255,8 @@ if (selection === 'all' || selection === 'onboarding') {
     'tests/authentication/password-reset-email.test.mjs',
     'tests/authentication/password-reset-ui.test.mjs',
     'tests/authentication/passkey-capability.test.mjs',
+    'tests/authentication/passkey-management-handler.test.mjs',
+    'tests/database/passkey-management-profile.test.mjs',
     'tests/authentication/account-profile.test.mjs',
     'tests/authentication/account-policy-selection.test.mjs',
     'tests/authentication/account-routes.test.mjs',

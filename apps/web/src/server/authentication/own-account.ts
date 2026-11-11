@@ -4,11 +4,12 @@ import { APIError, isAPIError } from 'better-auth/api';
 import { eq, sql } from 'drizzle-orm';
 import { passkey, user } from '../../database/authentication';
 import type { AccountProfile } from '../../features/authentication/account-contract';
-import type { SessionActivityInput, SessionLockInput } from '../../features/authentication/session-policy-contract';
+import type { SessionLockInput } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
 import { recheckCurrentSession, resolveCurrentSession } from './current-session';
-import { lockCurrentSignIn, readSessionPolicyStatus, recheckSessionAccess, recordSessionActivity } from './session-access';
+import { lockCurrentSignIn, readSessionPolicyStatus, recheckSessionAccess } from './session-access';
+export { recordAccountSessionActivity } from './session-access';
 
 function unavailable(): APIError {
   return new APIError('SERVICE_UNAVAILABLE', { code: 'ACCOUNT_UNAVAILABLE' });
@@ -64,5 +65,4 @@ export async function readAccountSessionStatus(headers: Headers) {
   if (status.state === 'unavailable') throw new APIError('SERVICE_UNAVAILABLE', { code: 'SESSION_POLICY_UNAVAILABLE' });
   return status;
 }
-export const recordAccountSessionActivity = (headers: Headers, input: SessionActivityInput) => recordSessionActivity(headers, input, selectAccountSessionPolicy);
 export const lockAccountSession = (headers: Headers, input: SessionLockInput) => lockCurrentSignIn(headers, input, selectAccountSessionPolicy);

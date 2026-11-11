@@ -109,7 +109,7 @@ function fixture(options = {}) {
         serviceCalls.push(['status', ...args]);
         return options.statusUnavailable ? { ...policyStatus, state: 'unavailable', reason: 'SESSION_POLICY_UNAVAILABLE' } : policyStatus;
       },
-      async recordSessionActivity(...args) { serviceCalls.push(['activity', ...args]); return policyStatus; },
+      async recordAccountSessionActivity(...args) { serviceCalls.push(['activity', ...args]); return policyStatus; },
       async lockCurrentSignIn(...args) { serviceCalls.push(['lock', ...args]); return policyStatus; },
     },
   });
@@ -177,7 +177,7 @@ test('neutral session wrappers always request application policy on the server',
   await f.recordAccountSessionActivity(suppliedHeaders, input);
   await f.lockAccountSession(suppliedHeaders, { signInId: input.signInId });
   assert.deepEqual(f.serviceCalls, [['status', suppliedHeaders, f.selectAccountSessionPolicy],
-    ['activity', suppliedHeaders, input, f.selectAccountSessionPolicy],
+    ['activity', suppliedHeaders, input],
     ['lock', suppliedHeaders, { signInId: input.signInId }, f.selectAccountSessionPolicy]]);
 });
 

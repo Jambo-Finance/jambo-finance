@@ -23,6 +23,16 @@ const requestCredentials = new WeakMap<
   PrivateSessionBinding
 >();
 
+function matchesCurrentSession(binding: CurrentSessionBinding) {
+  const credentials = requestCredentials.get(binding);
+  if (!credentials) throw sessionRequired();
+  return and(
+    eq(session.id, credentials.sessionId),
+    eq(session.userId, credentials.userId),
+    eq(session.token, credentials.token),
+  );
+}
+
 function sessionRequired(): APIError {
   return new APIError('UNAUTHORIZED', {
     code: 'UNAUTHORIZED',
@@ -82,17 +92,8 @@ export async function recheckCurrentSession(
   transaction: Transaction,
   binding: CurrentSessionBinding,
 ) {
-  const credentials = requestCredentials.get(binding);
-  if (!credentials) {
-    throw sessionRequired();
-  }
-
   try {
-    const matchesRequest = and(
-      eq(session.id, credentials.sessionId),
-      eq(session.userId, credentials.userId),
-      eq(session.token, credentials.token),
-    );
+    const matchesRequest = matchesCurrentSession(binding);
     const [current] = await transaction
       .select({
         userId: user.id,
@@ -126,6 +127,30 @@ export async function recheckCurrentSession(
     if (isAPIError(error)) {
       throw new APIError(error.status, error.body);
     }
+    throw sessionUnavailable();
+  }
+}
+
+/** Read after the caller has locked this native session and any dependent rows. */
+export async function readLockedSessionClock(
+  transaction: Transaction,
+  binding: CurrentSessionBinding,
+): Promise<Date> {
+  try {
+    const result = await transaction.execute<{ checked_at: string }>(sql`
+      WITH session_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+      SELECT session_clock.checked_at
+      FROM ${session} CROSS JOIN session_clock
+      WHERE ${matchesCurrentSession(binding)}
+        AND ${session.expiresAt} > session_clock.checked_at
+    `);
+    const [current] = result.rows;
+    if (!current) throw sessionRequired();
+    const checkedAt = session.expiresAt.mapFromDriverValue(current.checked_at);
+    if (!(checkedAt instanceof Date) || !Number.isFinite(checkedAt.getTime())) throw sessionUnavailable();
+    return checkedAt;
+  } catch (error) {
+    if (isAPIError(error)) throw new APIError(error.status, error.body);
     throw sessionUnavailable();
   }
 }

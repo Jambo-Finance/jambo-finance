@@ -25,6 +25,10 @@ type NativeResult = { headers: Headers; status: number; response: unknown };
 export type PreparePasskeyEnrollment = (headers: Headers) => Promise<{
   userId: string;
   recheck(transaction: AuthenticationTransaction): Promise<void>;
+  prepareSavedPasskeyChecks(transaction: AuthenticationTransaction): Promise<{
+    recheck(): Promise<void>;
+    recheckAfterRemoval(removedId: string): Promise<void>;
+  }>;
 }>;
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -97,7 +101,7 @@ export function guardPasskeyOperations(
   async function withEnrollmentAuthorization(
     input: ExecutionInput | undefined,
     work: () => Promise<NativeResult>,
-    targetToDelete?: string,
+    targetCredential?: { id: string; operation: 'rename' | 'remove' },
   ): Promise<NativeResult> {
     const context = requireContext(input);
     try {
@@ -111,23 +115,32 @@ export function guardPasskeyOperations(
         const [account] = await transaction.select({ id: user.id }).from(user)
           .where(eq(user.id, authorization.userId)).for('no key update');
         if (!account || typeof token !== 'string') throw rejected();
-        await authorization.recheck(transaction);
+        const savedPasskeyChecks = targetCredential === undefined
+          ? null : await authorization.prepareSavedPasskeyChecks(transaction);
+        const recheck = savedPasskeyChecks?.recheck ?? (() => authorization.recheck(transaction));
+        await recheck();
         // Give native middleware current facts from the already scoped adapter,
         // rather than its earlier cached context. The caller guard owns expiry.
         const current = await context.internalAdapter.findSession(token);
         if (current?.user.id !== authorization.userId) throw rejected();
         context.session = current;
-        if (targetToDelete !== undefined) {
+        if (targetCredential !== undefined) {
           const [target] = await transaction.select({ id: passkey.id }).from(passkey).where(and(
-            eq(passkey.id, targetToDelete), eq(passkey.userId, authorization.userId),
+            eq(passkey.id, targetCredential.id), eq(passkey.userId, authorization.userId),
           )).for('update');
           if (!target) throw rejected();
-          await authorization.recheck(transaction);
+          await recheck();
         }
         const result = await work();
-        // Self-removal intentionally invalidates its passkey proof for later
-        // requests; do not roll that authorized deletion back afterward.
-        if (targetToDelete === undefined) await authorization.recheck(transaction);
+        if (targetCredential?.operation === 'remove') {
+          if (!savedPasskeyChecks || (result.status !== undefined && result.status !== 200)
+            || !record(result.response) || result.response.status !== true) {
+            throw new APIError('INTERNAL_SERVER_ERROR', { code: 'PASSKEY_VERIFICATION_NOT_SAVED' });
+          }
+          // Recheck every completion deadline. Only the exact intentional
+          // current-key proof invalidation is permitted by this dedicated check.
+          await savedPasskeyChecks.recheckAfterRemoval(targetCredential.id);
+        } else await recheck();
         return result;
       });
     } catch (error) {
@@ -147,7 +160,13 @@ export function guardPasskeyOperations(
     const id = record(input?.body) && typeof input.body.id === 'string' ? input.body.id : '';
     return withEnrollmentAuthorization(input, () => endpoints.deletePasskey({
       ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
-    }), id);
+    }), { id, operation: 'remove' });
+  };
+  const renameCredential = (input?: Parameters<typeof endpoints.updatePasskey>[0]) => {
+    const id = record(input?.body) && typeof input.body.id === 'string' ? input.body.id : '';
+    return withEnrollmentAuthorization(input, () => endpoints.updatePasskey({
+      ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+    }), { id, operation: 'rename' });
   };
 
   return { ...plugin, endpoints: {
@@ -164,5 +183,8 @@ export function guardPasskeyOperations(
     deletePasskey: Object.assign(deleteCredential, {
       path: endpoints.deletePasskey.path, options: endpoints.deletePasskey.options,
     }) as typeof endpoints.deletePasskey,
+    updatePasskey: Object.assign(renameCredential, {
+      path: endpoints.updatePasskey.path, options: endpoints.updatePasskey.options,
+    }) as typeof endpoints.updatePasskey,
   } };
 }

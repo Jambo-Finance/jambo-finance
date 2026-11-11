@@ -25,6 +25,7 @@ const sourceNames = [
   'database/tax-filing-case-messages', 'database/audit-events', 'database/staff-workspace',
   'server/authentication/options',
   'server/authentication/session-policy',
+  'server/authentication/account-session-policy',
   'server/authentication/session-references',
   'server/authentication/transaction-scope',
   'database/session-references',

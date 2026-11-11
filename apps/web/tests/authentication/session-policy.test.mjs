@@ -26,7 +26,7 @@ const sourceNames = [
   'database/authentication', 'database/session-references', 'database/sign-in-policy',
   'database/staff-access', 'database/staff-workspace', 'database/audit-events', 'database/tax-filing-cases',
   'server/staff-session/policy-selection', 'server/staff-session/founder-evidence',
-  'server/authentication/options', 'server/authentication/session-policy',
+  'server/authentication/options', 'server/authentication/session-policy', 'server/authentication/account-session-policy',
   'server/authentication/current-session', 'server/authentication/session-access',
 ];
 
@@ -210,6 +210,15 @@ test('resource session policy uses current proof, server deadlines and the calle
     [person.signInId, signedInAgo, absoluteAfter, activityAgo]);
     await owner.query(`UPDATE session SET factor_verified_at=clock_timestamp()-$2*interval '1 second' WHERE id=$1`, [person.session.id, factorAgo]);
   }
+  async function shortenNativeSession(person) {
+    const [session] = (await owner.query(`UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds'
+      WHERE id=$1 RETURNING expires_at`, [person.session.id])).rows;
+    return session.expires_at;
+  }
+  async function waitForNativeExpiry(expiresAt) {
+    await owner.query(`SELECT pg_sleep(GREATEST(0,
+      extract(epoch FROM $1::timestamptz - clock_timestamp()) + 0.01))`, [expiresAt]);
+  }
   const selectedResource = { policy: (transaction, userId) => runtime.selectApplicationSessionPolicy(transaction, userId), action: 'resource' };
   async function privileged({ founder = true, admin = true } = {}) {
     const person = await ready();
@@ -381,7 +390,7 @@ test('resource session policy uses current proof, server deadlines and the calle
     try {
       await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [person.id]);
       operation = observe(() => operationKind === 'status' ? runtime.readSessionPolicyStatus(person.headers)
-        : operationKind === 'activity' ? runtime.recordSessionActivity(person.headers, { signInId: person.signInId, revision: person.revision })
+        : operationKind === 'activity' ? runtime.recordAccountSessionActivity(person.headers, { signInId: person.signInId, revision: person.revision })
           : lockedOperation(person, selectedResource));
       await waitForBlock(operation, gate.processID);
       await gate.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
@@ -412,11 +421,93 @@ test('resource session policy uses current proof, server deadlines and the calle
   await check('explicit foreground activity uses current revision and cannot extend absolute lifetime', async () => {
     const person = await ready(); await times(person,{activityAgo:245});
     const before = await runtime.readSessionPolicyStatus(person.headers);
-    const after = await runtime.recordSessionActivity(person.headers,{signInId:person.signInId,revision:before.revision});
+    const activity = observe(() => runtime.recordSessionActivity(
+      person.headers, { signInId: person.signInId, revision: before.revision },
+    ));
+    const result = await activity.done;
+    if (!result.ok) throw result.error;
+    const after = result.value;
+    const statements = activity.queries.map(({ sql }) => sql);
+    const update = statements.findIndex(sql => /UPDATE "sign_in_policy"\s+SET last_activity_at/i.test(sql));
+    const completion = statements.slice(update + 1, -1);
+    assert(update > 0);
+    assert.match(statements.at(-1), /^commit/i);
+    assert.equal(statements.filter(sql => /for share of "session"/i.test(sql)).length, 1);
+    assert.equal(completion.length, 2);
+    assert.match(completion[0], /for share of "sign_in_policy"/i);
+    assert.match(completion[1], /session_clock\.checked_at/i);
     assert.equal(after.state,'active'); assert.notEqual(after.revision,before.revision); assert.equal(after.absoluteExpiresAt,before.absoluteExpiresAt);
     assert(Date.parse(after.idleExpiresAt)>Date.parse(before.idleExpiresAt));
     expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:person.signInId,revision:before.revision})).done,'SESSION_POLICY_CHANGED',409);
     expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:randomUUID(),revision:after.revision})).done,'SESSION_POLICY_CHANGED',409);
+  });
+  await check('native expiry during an observed activity UPDATE wait rolls back the timestamp and revision', async () => {
+    const person = await ready();
+    const gate = await owner.connect();
+    const readPolicy = async () => (await owner.query(
+      'SELECT last_activity_at, revision FROM sign_in_policy WHERE sign_in_id=$1', [person.signInId],
+    )).rows[0];
+    let operation;
+    try {
+      await owner.query(`CREATE FUNCTION hold_activity_update() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(48121, 91); RETURN NEW; END; $$`);
+      await owner.query(`CREATE TRIGGER hold_activity_update BEFORE UPDATE ON sign_in_policy
+        FOR EACH ROW EXECUTE FUNCTION hold_activity_update()`);
+      await gate.query('BEGIN');
+      await gate.query('SELECT pg_advisory_xact_lock(48121, 91)');
+      const before = await readPolicy();
+      const expiresAt = await shortenNativeSession(person);
+      operation = observe(() => runtime.recordAccountSessionActivity(
+        person.headers, { signInId: person.signInId, revision: before.revision },
+      ));
+      await waitForBlock(operation, gate.processID);
+      await waitForNativeExpiry(expiresAt);
+      await gate.query('COMMIT');
+      expectDenied(await operation.done, 'UNAUTHORIZED', 401);
+      assert.deepEqual(await readPolicy(), before);
+    } finally {
+      await gate.query('ROLLBACK');
+      gate.release();
+      await operation?.done;
+      await owner.query('DROP TRIGGER IF EXISTS hold_activity_update ON sign_in_policy');
+      await owner.query('DROP FUNCTION IF EXISTS hold_activity_update()');
+    }
+  });
+  await check('two account heartbeats with one revision serialize on the sign-in policy', async () => {
+    const person = await ready();
+    const input = { signInId: person.signInId, revision: person.revision };
+    const writeHeld = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const first = observe(() => runtime.recordAccountSessionActivity(person.headers, input), async ({ sql, processId }, run) => {
+      const result = await run();
+      if (/UPDATE "sign_in_policy"\s+SET last_activity_at/i.test(sql)) {
+        writeHeld.resolve(processId);
+        await release.promise;
+      }
+      return result;
+    });
+    let second;
+    try {
+      const writerPid = await Promise.race([
+        writeHeld.promise,
+        first.done.then(result => { throw result.ok ? new Error('Heartbeat did not write activity.') : result.error; }),
+      ]);
+      second = observe(() => runtime.recordAccountSessionActivity(person.headers, input));
+      await waitForBlock(second, writerPid);
+      assert(second.queries.some(({ sql }) => /from "user".*for share/i.test(sql)));
+      assert.match(second.queries.at(-1).sql, /for no key update of "sign_in_policy"/i);
+      release.resolve();
+      const committed = await first.done;
+      if (!committed.ok) throw committed.error;
+      expectDenied(await second.done, 'SESSION_POLICY_CHANGED', 409);
+      const { rows: [policy] } = await owner.query('SELECT revision FROM sign_in_policy WHERE sign_in_id=$1', [person.signInId]);
+      assert.equal(policy.revision, committed.value.revision);
+      assert.notEqual(policy.revision, input.revision);
+    } finally {
+      release.resolve();
+      await first.done;
+      await second?.done;
+    }
   });
   await check('activity cannot revive an idle-expired or explicitly locked group', async () => {
     const person = await ready(); await times(person,{activityAgo:301});
@@ -481,6 +572,25 @@ test('resource session policy uses current proof, server deadlines and the calle
       } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
     });
   }
+  await check('native expiry while waiting for the exact passkey proof row denies resource access', async () => {
+    const person = await ready('passkey');
+    const gate = await owner.connect();
+    let operation;
+    try {
+      await gate.query('BEGIN');
+      await gate.query('SELECT id FROM passkey WHERE id=$1 FOR UPDATE', [person.passkeyId]);
+      const expiresAt = await shortenNativeSession(person);
+      operation = observe(() => lockedOperation(person));
+      await waitForBlock(operation, gate.processID);
+      await waitForNativeExpiry(expiresAt);
+      await gate.query('COMMIT');
+      expectDenied(await operation.done, 'UNAUTHORIZED', 401);
+    } finally {
+      await gate.query('ROLLBACK');
+      gate.release();
+      await operation?.done;
+    }
+  });
   await check('idle expiry after domain-lock waiting is rechecked before a protected write', async () => {
     const person=await ready(),gate=await owner.connect();let operation;
     const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
