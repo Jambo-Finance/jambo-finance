@@ -13,6 +13,7 @@ export const adminWarningSeconds = 60;
 export const founderExportFreshnessSeconds = 5 * 60;
 // Independently selected credential-add policy; no document/export authority.
 export const passkeyEnrollmentFreshnessSeconds = 5 * 60;
+export const recoveryCodeRegenerationFreshnessSeconds = 5 * 60;
 // Direct owner selection: client warning at14min, lock at15min, same8h absolute.
 export const clientIdleSeconds = 15 * 60;
 export const clientWarningSeconds = 60;

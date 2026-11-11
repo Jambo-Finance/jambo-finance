@@ -32,6 +32,7 @@ type VerifyTOTP = TwoFactorPlugin['endpoints']['verifyTOTP'];
 type VerifyBackupCode = TwoFactorPlugin['endpoints']['verifyBackupCode'];
 type DisableTwoFactor = TwoFactorPlugin['endpoints']['disableTwoFactor'];
 type GetTOTPURI = TwoFactorPlugin['endpoints']['getTOTPURI'];
+type GenerateBackupCodes = TwoFactorPlugin['endpoints']['generateBackupCodes'];
 type VerificationInput = NonNullable<Parameters<VerifyBackupCode>[0]>;
 type VerificationResult = {
   headers: Headers;
@@ -157,6 +158,7 @@ export function serializeAuthenticatorOperations(
     const verifyBackupCode = plugin.endpoints.verifyBackupCode;
     const disableTwoFactor = plugin.endpoints.disableTwoFactor;
     const getTOTPURI = plugin.endpoints.getTOTPURI;
+    const generateBackupCodes = plugin.endpoints.generateBackupCodes;
 
     async function restorePendingSetup(input?: Parameters<GetTOTPURI>[0]) {
       if (!input?.context || input.asResponse !== false
@@ -513,6 +515,13 @@ export function serializeAuthenticatorOperations(
         getTOTPURI: Object.assign(restorePendingSetup, {
           path: getTOTPURI.path, options: getTOTPURI.options,
         }) as GetTOTPURI,
+        generateBackupCodes: Object.assign(
+          async (input?: Parameters<GenerateBackupCodes>[0]) => {
+            const { regenerateRecoveryCodes } = await import('./recovery-code-regeneration');
+            return regenerateRecoveryCodes(runAuthenticationTransaction, generateBackupCodes, input);
+          },
+          { path: generateBackupCodes.path, options: generateBackupCodes.options },
+        ) as GenerateBackupCodes,
       },
     });
   }

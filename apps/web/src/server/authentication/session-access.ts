@@ -11,7 +11,7 @@ import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
 import { readLockedSessionClock, recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
-import { founderExportFreshnessSeconds, sessionLifetimeSeconds, sessionTiming } from './session-policy';
+import { founderExportFreshnessSeconds, recoveryCodeRegenerationFreshnessSeconds, sessionLifetimeSeconds, sessionTiming } from './session-policy';
 import type { AuthenticationTransaction } from './transaction-scope';
 
 export type SessionPolicySelector = (
@@ -23,7 +23,7 @@ export type SessionPolicySelector = (
 export type SessionPolicySelection = SessionPolicyStatus['policy'] | SessionPolicySelector;
 export type SessionAccessOptions = Readonly<{
   policy: SessionPolicySelection;
-  action: 'resource' | 'founder-original-export';
+  action: 'resource' | 'founder-original-export' | 'recovery-code-regeneration';
 }>;
 type SignInPolicyLock = 'share' | 'key share' | 'no key update' | 'update';
 type AccountLock = 'share' | 'no key update';
@@ -91,7 +91,7 @@ async function inspectSessionAccessInTransaction(
   nativeSessionLock: 'acquire' | 'held',
 ) {
   const policy = await selectPolicy(transaction, binding, options.policy);
-  if (!['resource', 'founder-original-export'].includes(options.action)
+  if (!['resource', 'founder-original-export', 'recovery-code-regeneration'].includes(options.action)
     || (policy === 'client' && options.action === 'founder-original-export')) throw unavailable();
   if (nativeSessionLock === 'acquire') await recheckCurrentSession(transaction, binding);
   const current = await readSessionAccessFacts(transaction, binding, policyLock);
@@ -149,9 +149,13 @@ function evaluateSessionAccess(
     return deny('locked', 'SESSION_LOCKED');
   }
   if (idle <= now) return deny('locked', 'SESSION_IDLE_EXPIRED');
+  // Someone who lost their displayed batch must be able to issue a replacement
+  // with fresh proof. Every protected resource still requires acknowledgement.
+  const batchAdmitted = current.acknowledgedVersion === current.recoveryCodesVersion
+    || (action === 'recovery-code-regeneration' && current.acknowledgedVersion === null);
   if (!current.emailVerified || current.twoFactorEnabled !== true || current.factorCount !== 1
     || current.verifiedFactorCount !== 1 || !uuid.test(current.authenticatorVersion ?? '')
-    || !uuid.test(current.recoveryCodesVersion ?? '') || current.acknowledgedVersion !== current.recoveryCodesVersion) {
+    || !uuid.test(current.recoveryCodesVersion ?? '') || !batchAdmitted) {
     return deny('setup-required', 'ACCOUNT_SETUP_REQUIRED');
   }
   if (!current.factorMethod || !current.factorVerifiedAt) return deny('reauthentication-required', 'SESSION_FACTOR_REQUIRED');
@@ -174,6 +178,9 @@ function evaluateSessionAccess(
     return deny('reauthentication-required', 'SESSION_FACTOR_CHANGED');
   }
   if (action === 'founder-original-export' && now - verified > founderExportFreshnessSeconds * 1_000) {
+    return deny('reauthentication-required', 'STEP_UP_REQUIRED');
+  }
+  if (action === 'recovery-code-regeneration' && now - verified > recoveryCodeRegenerationFreshnessSeconds * 1_000) {
     return deny('reauthentication-required', 'STEP_UP_REQUIRED');
   }
   return { ...base, state: warning <= now ? 'warning' : 'active', reason: null };

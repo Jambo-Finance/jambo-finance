@@ -112,6 +112,15 @@ through this endpoint. Otherwise password plus a recovery code could retrieve th
 active secret and falsely present the resulting TOTP as independent possession.
 Active removal remains blocked by the earlier replacement policy.
 
+Replacing a recovery-code batch requires a current, unlocked session and
+authenticator or user-verified passkey proof from the last five minutes.
+`recovery-code-regeneration.ts` checks the exact session and proof under the
+user lock before Better Auth validates the password and writes the new batch.
+It repeats the check before commit. A verified account that lost an
+unacknowledged batch can use this operation, while protected resources still
+require acknowledgement of the current batch. The existing response hook
+returns the committed version with the codes and marks the response no-store.
+
 ## Why passkeys have a transaction wrapper
 
 `passkey-operations.ts` calls the maintained endpoints; it does not implement

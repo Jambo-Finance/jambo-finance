@@ -20,6 +20,7 @@ import { checkPasswordReset } from './password-reset-cases.mjs';
 import { checkEmailVerificationOTP } from './email-verification-otp-cases.mjs';
 import { checkAccountAccess } from './account-access-cases.mjs';
 import { checkPasskeyManagement } from './passkey-management-cases.mjs';
+import { checkRecoveryAuthorization } from './recovery-authorization-cases.mjs';
 import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from './synthetic-signup-policy.mjs';
 import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 
@@ -55,7 +56,10 @@ const passkeyPolicy = mode === '--passkey-policy';
 const passwordReset = mode === '--password-reset';
 const emailVerificationOTP = mode === '--email-verification-otp';
 const accountAccess = mode === '--account-access';
-const concurrentFixture = mode !== '--exact-batch-disposable';
+const recoveryCodes = mode === '--exact-batch-disposable';
+const concurrentFixture = !recoveryCodes;
+const usesApplicationGrants = emailVerificationOTP || accountAccess || recoveryCodes;
+const usesRestrictedRuntime = passkeyPolicy || usesApplicationGrants;
 const raceDirectory = process.env.AUTH_RACE_DATA_DIRECTORY;
 const raceSocket = process.env.AUTH_RACE_SOCKET_DIRECTORY;
 const racePort = process.env.AUTH_RACE_SOCKET_PORT;
@@ -80,7 +84,7 @@ if (process.env.AUTH_TEST_REPORT_DIRECTORY) {
   assert.equal(reportDirectory, await fs.realpath(path.join(app, 'test-results/authentication')), 'Only the runner-owned report directory is allowed');
 }
 const sourceFiles = [
-  ...(emailVerificationOTP || accountAccess ? ['apps/web/scripts/neon-runtime-profile.mjs'] : []),
+  ...(usesApplicationGrants ? ['apps/web/scripts/neon-runtime-profile.mjs'] : []),
   ...(await fs.readdir(path.join(app, 'src/server/authentication'))).filter((name) => name.endsWith('.ts')).sort().map((name) => `apps/web/src/server/authentication/${name}`),
   'apps/web/src/database/authentication.ts',
   'apps/web/src/database/session-references.ts',
@@ -317,12 +321,12 @@ try {
     const result = await client.query("SELECT c.relnamespace='public'::regnamespace AS shared FROM pg_class c WHERE c.oid=to_regclass($1)", [`"${name}"`]);
     assert.equal(result.rows[0]?.shared, true, `${name} must resolve to the disposable public schema before auth initialization`);
   }
-  if (passkeyPolicy || emailVerificationOTP || accountAccess) {
+  if (usesRestrictedRuntime) {
     // Setup/inspection uses the owner; native handlers get only runtime grants.
     await client.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
     await client.query('CREATE ROLE auth_runtime_fixture LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS');
     await client.query('GRANT CONNECT ON DATABASE postgres TO auth_runtime_fixture');
-    if (emailVerificationOTP || accountAccess) {
+    if (usesApplicationGrants) {
       // The real application profile uses column-level UPDATE, including no
       // email/password rewrite right. Broad fixture DML hid the native OTP bug.
       for (const statement of buildNeonRuntimeGrantStatements('auth_runtime_fixture', {
@@ -339,7 +343,7 @@ try {
       await client.query('GRANT SELECT ON public.staff_workspace_membership TO auth_runtime_fixture');
     }
     passkeyRuntimePool = new Pool({ host: raceSocket, port: Number(racePort), user: 'auth_runtime_fixture',
-      database: 'postgres', max: 5, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
+      database: 'postgres', max: concurrentFixture ? 5 : 1, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
     passkeyRuntimePool.on('connect', instrumentConnection);
     nativeRuntimeIdentity = (await passkeyRuntimePool.query(`SELECT current_user AS role_name, session_user AS login,
       rolsuper AS is_superuser, rolcreatedb AS can_create_databases, rolcreaterole AS can_manage_roles,
@@ -348,13 +352,13 @@ try {
       has_table_privilege(current_user,'public.session_reference','UPDATE') AS can_update_references,
       has_table_privilege(current_user,'public.session_reference','DELETE') AS can_delete_references
       FROM pg_roles WHERE rolname=current_user`)).rows[0];
-    if (emailVerificationOTP || accountAccess) {
+    if (usesApplicationGrants) {
       for (const row of getNeonRuntimeProfile({ pendingSetupCancellation: true, staffWorkspace: true, intake: true, passkeyManagement: accountAccess }).tables) {
         const name = `${row.schema}.${row.table}`;
         const columns = (await passkeyRuntimePool.query(`SELECT a.attname AS name FROM pg_attribute a
           WHERE a.attrelid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped
           AND has_column_privilege(current_user,a.attrelid,a.attnum,'UPDATE') ORDER BY a.attname`, [name])).rows.map(value => value.name);
-        assert.deepEqual(columns, [...row.update].sort(), 'Native OTP must use the exact maintained column-update profile');
+        assert.deepEqual(columns, [...row.update].sort(), 'Native handlers must use the exact maintained column-update profile');
       }
       Object.assign(nativeRuntimeIdentity, (await passkeyRuntimePool.query(`SELECT
         has_column_privilege(current_user,'public.user','email','UPDATE') AS can_update_email,
@@ -872,6 +876,10 @@ try {
     assert.deepEqual(await snapshot(person.user.id), before);
   });
 
+  await checkRecoveryAuthorization({ check, client, context, request, seed, enable, verifyEnrollment, snapshot,
+    acknowledge, assertBatchResponse, CookieJar, origin, createOTP, symmetricDecrypt, password, raceRequest,
+    headersFor, readSessionPolicyStatus: runtime.readSessionPolicyStatus,
+    createObserver: () => new Pool({ ...client.options, max: 2 }) });
   }
   assert.equal(state.emailAttempts, 0);
   assert.equal(state.networkAttempts, 0);
@@ -902,10 +910,10 @@ try {
       emailVerificationOTP
         ? 'Rate limiting is disabled for deterministic races; the named OTP quota cases separately enable the saved database-backed limiter across native instances. This is not browser/device, load or deployment acceptance.'
         : 'Rate limiting is disabled for deterministic endpoint checks; this is not browser/device, enabled-rate-limit, load or deployment acceptance.',
-      'The exact-batch suite uses one connection. Independent lock waits are reported only by race cases that observe pg_blocking_pids.',
+      'The exact-batch runtime uses one application connection. Independent lock waits are reported only by race cases that observe pg_blocking_pids.',
       'No real email, public Auth route, external provider or network request is used.',
       'Fixture SQL is applied directly, not through the Drizzle migration journal; this does not replace migration-chain acceptance.',
-      passkeyPolicy || emailVerificationOTP || accountAccess ? 'Native handlers run as the restricted fixture runtime login; the owner only sets up/inspects fixtures and race triggers. No existing database grants are installed.' : 'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
+      usesRestrictedRuntime ? 'Native handlers run as the restricted fixture runtime login; the owner only sets up/inspects fixtures and race triggers. No existing database grants are installed.' : 'Handlers run as the disposable cluster owner. This does not establish production runtime permissions.',
       'Only the named Auth tables are explicitly dropped here. The runner separately confirms PostgreSQL shutdown before removing the entire private cluster.',
     ],
   };
