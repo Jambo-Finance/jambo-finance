@@ -61,8 +61,9 @@ in the actual verification form to test entry/paste. The fixture verification
 button can instead submit the captured code to the same native endpoint for
 setup convenience; that shortcut does not test the code input itself. Verification
 must acknowledge `status:true` and `token:null`, then normal sign-in follows.
-Codes stay out of URLs, props and logs. The older signed-link relay and its tests
-remain only for retained-link compatibility; new signup uses no relay ticket.
+Codes stay out of URLs, props and logs. The fixture submits the code in the native
+verification request body. The application exercises legacy links in the separate
+Auth route and email rendering suites.
 
 All mail is captured in this child process; this is not mailbox/SES/Lark delivery
 acceptance. The normal app's configured sender remains separately gated by current

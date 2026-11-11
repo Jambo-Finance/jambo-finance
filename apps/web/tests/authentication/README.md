@@ -53,8 +53,9 @@ not a certificate for later renamed/changed files.
 | Own account and credential addition | Safe own-account projection, server-selected founder/Admin30, Staff5 or client15 idle timing, revocation/lock checks and five-minute full-sign-in requirement around native passkey enrollment | Disposable restricted runtime only; controlled current eligibility selects timing, never admission. Software credentials and in-process HTTP do not establish physical-device or final client-page acceptance. |
 
 Settings enrollment adds an exact displayed user/session assertion at native
-options and verification. `passkey-enrollment-transport.test.mjs` runs the installed
-client/plugin and SimpleWebAuthn conversion with substituted HTTP/OS boundaries,
+options and verification. The `Passkey enrollment native transport` section of
+`tests/browser/account.test.mjs` runs the installed client/plugin
+and SimpleWebAuthn conversion with substituted HTTP/OS boundaries,
 proving both requests carry operation-scoped headers. Native `account` cases test
 cross-account and same-user replacement-session rejection, unchanged stored state
 and no staged cookies. Existing headerless native/onboarding clients stay covered
@@ -72,9 +73,20 @@ permission tests complement these suites; they do not replace each other.
 These direct Node commands can run without a PostgreSQL server/private settings:
 
 ```sh
-pnpm --filter @jambo-finance/web exec node --test tests/authentication/resource-request.test.mjs tests/authentication/session-policy-routes.test.mjs tests/authentication/authentication-access.test.mjs tests/authentication/authentication-routes.test.mjs tests/authentication/authentication-redirects.test.mjs
+pnpm --filter @jambo-finance/web exec node --test tests/authentication/session-policy-routes.test.mjs tests/authentication/authentication-access.test.mjs tests/authentication/authentication-routes.test.mjs tests/authentication/authentication-redirects.test.mjs
 pnpm --filter @jambo-finance/web exec node --test tests/browser/staff-session-request.test.mjs tests/browser/staff-session-http.test.mjs tests/browser/staff-session-controller.test.mjs
 ```
+
+From `apps/web`, run a section by name:
+
+```sh
+pnpm exec node --test --test-name-pattern='Resource admission' tests/authentication/authentication-access.test.mjs
+pnpm exec node --test --test-name-pattern='Legacy setup redirect' tests/authentication/authentication-continuation.test.mjs
+pnpm exec node --test --test-name-pattern='Logout' tests/browser/staff.test.mjs
+```
+
+Omit the name filter to run its whole suite. `test:auth onboarding`
+also runs these checks.
 
 The session-control wiring executes real route entries/dispatcher/facade with
 explicit eligibility/database replacements. Exact body/method/Origin/Fetch Metadata

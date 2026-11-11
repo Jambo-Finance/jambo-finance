@@ -97,10 +97,12 @@ or invented count here.
 ## Verification
 
 Use the workspace's pinned Node directly. Focused checks are
-`tests/browser/staff-workspace-{controller,routes}.test.mjs`,
-`tests/browser/staff-workspace-typecheck.mjs`,
-`tests/database/staff-workspace-{services,provisioning}.test.mjs` and
-`tests/database/staff-workspace-typecheck.mjs`.
+`tests/browser/staff.test.mjs` (select `Staff workspace` by name),
+`tests/browser/staff-workspace-routes.test.mjs`,
+and `tests/database/staff-workspace-services.test.mjs`. The database guide lists
+the service, provisioning, and runtime profile section names.
+From the repository root, `pnpm --filter @jambo-finance/web typecheck` checks
+the routes, UI and server types with the rest of the web app.
 
 Disposable native-cookie PostgreSQL checks are separate from source UI renders
 with explicitly synthetic HTTP DTOs. Neither establishes real mail/device or

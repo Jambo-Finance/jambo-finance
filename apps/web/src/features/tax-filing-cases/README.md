@@ -244,12 +244,14 @@ execution board and dated Case receipt.
 From `apps/web` with existing packages:
 
 ```sh
-pnpm exec node --test tests/browser/case-conversation-controller.test.mjs tests/browser/case-conversation-client.test.mjs tests/browser/case-conversation-handler.test.mjs
-pnpm exec node --test tests/browser/case-conversation-inbox.test.mjs tests/browser/case-list-controller.test.mjs
+pnpm exec node --test --test-name-pattern='Staff case' tests/browser/staff.test.mjs
+pnpm exec node --test --test-name-pattern='Account case conversation' tests/browser/account.test.mjs
+pnpm exec node --test tests/browser/case-conversation-handler.test.mjs
 ```
 
-Controller, browser HTTP client and server handler tests cover different layers;
-see [browser checks](../../../tests/browser/README.md) and
+The first two commands select the Staff list, Staff detail, and Account
+conversation sections. The third runs their shared server handler checks.
+See [browser checks](../../../tests/browser/README.md) for section names and
 [database suites](../../../tests/database/README.md) for exact isolation and effects.
 The current [connected runner](../../../tests/browser/connected-auth-case.md) supports
 owned disposable PostgreSQL and explicit reviewed development-Neon modes. It captures

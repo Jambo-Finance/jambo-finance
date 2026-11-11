@@ -245,6 +245,13 @@ a direct Sharp package or revive the historical generator as a workspace command
 <a id="cleanup-after-each-agent-run"></a>
 ## Checks, evidence and cleanup
 
+Keep page checks in one suite per top-level URL family after the locale segment.
+For example, the `/account` suite covers `/account` and its child routes. Use
+readable `describe` names for child routes and features so Node's built-in name
+filter accepts plain text like `Account intake`. Locale variants and dynamic record
+IDs use the same section. Keep checks used across URL families in an existing
+shared suite and keep separate fixtures for different runtime or data lifetimes.
+
 Use meaningful checks proportionate to the change; never infer application,
 security, native language, device, deployment or field acceptance from filenames,
 old tests, a prototype or a passing link check. Preserve raw results/provenance and

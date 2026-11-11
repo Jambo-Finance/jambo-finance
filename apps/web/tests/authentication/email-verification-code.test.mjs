@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import test from 'node:test';
+import { findCapturedVerificationCode } from '../browser/captured-verification.mjs';
 
 const require = createRequire(import.meta.url);
 const { Request } = globalThis;
@@ -65,6 +66,14 @@ function fixture({ failSend = false } = {}) {
 
 const sentAt = new Date('2026-11-09T08:00:00.000Z');
 const sampleCode = '012345';
+
+test('OTP capture accepts one standalone six-digit code and rejects missing or ambiguous codes', () => {
+  assert.equal(findCapturedVerificationCode({ text: 'Jambo Finance\n\n012345\n\nExpires in five minutes.' }), '012345');
+  for (const message of [undefined, {}, { text: 'Code in URL https://example.invalid/123456' },
+    { text: '12345' }, { text: '1234567' }, { text: '123456\n234567' }]) {
+    assert.throws(() => findCapturedVerificationCode(message));
+  }
+});
 
 for (const locale of ['en', 'sw']) {
   test(`verification code renders as readable HTML/text without an action URL (${locale})`, async () => {

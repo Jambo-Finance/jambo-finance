@@ -77,8 +77,8 @@ Recovery-factor replacement remains a separate unfinished flow.
 
 ## Verification and release limits
 
-`tests/authentication/resource-request.test.mjs` checks all three configured
-transports, rejection before private settings, request preservation and origin
+The `Resource admission` section of `tests/authentication/authentication-access.test.mjs`
+checks all three configured transports, rejection before private settings, request preservation and origin
 pinning even for paths beginning with `//`. The saved route files, shared route
 module and actual HTTP facade run together in
 `tests/authentication/session-policy-routes.test.mjs`; only eligibility and

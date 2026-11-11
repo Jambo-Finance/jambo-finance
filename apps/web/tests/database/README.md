@@ -26,13 +26,43 @@ the reported fixture; never delete an uncertain live cluster.
 | `tax-filing-case-schema.test.mjs` | Current generated schema constraints and integrity; not proof that migrations reproduce that schema. |
 | `migration-chain.test.mjs` | Saved ordered SQL/journal, current snapshot agreement, restricted migrator/runtime/operator roles and actual case flow; no existing DB. |
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
-| `tax-filing-case-{client,support,inbox,team}.test.mjs` | Current membership/grant generations, creation/replies, scoped lists/roster, exact retry and revocation races. |
-| `case-conversation-operations.test.mjs` | Conversation facade/policy projection and service behavior. |
-| `case-api-integration.test.mjs` | Actual case POST entries/dispatcher/validator/services under a restricted disposable role with native cookies and fixture-written assurance; not live Nginx/device acceptance. |
+| `tax-filing-case-services.test.mjs` | `Client writes` and `Staff writes` cover creation, replies, membership and grant generations, exact retries, and revocation races. |
+| `tax-filing-case-reads.test.mjs` | `Inbox` and `Support team` cover scoped lists, roster, and permission changes. |
+| `case-conversation-operations.test.mjs` | `Conversation facade`, `Staff route`, and `Account route` cover the service facade and mounted API entries with native cookies and restricted disposable logins. |
+| `general-support-services.test.mjs` | `Signed-in` and `Guest` cover the separate service and proof boundaries. |
+| `general-support-schema.test.mjs` | `Base` and `Guest` verify the generated ticket schema and the isolated three-table guest schema. |
+| `general-support-delivery.test.mjs` | `Delivery`, `Notifications`, and `Supervised worker` exercise the durable queue and fake provider. Use the existing compiled mail and worker packages. |
+| `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
 | Neon profile/preflight/release tests | Pure grant profile plus owned-fixture TLS/schema/ACL/release behavior; not blanket remote acceptance. |
+
+From `apps/web`, choose a file and pass a section name as plain text:
+
+```sh
+pnpm exec node --test --test-name-pattern='Client writes' tests/database/tax-filing-case-services.test.mjs
+pnpm exec node --test --test-name-pattern='Guest' tests/database/general-support-services.test.mjs
+pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-workspace-services.test.mjs
+```
+
+Omit the name filter to run every check in that suite. Each PostgreSQL section
+creates and closes its own fixture. Select `Runtime profile definitions` in the
+Staff suite for the offline grant comparison.
+
+Run the consolidated Case, General Support, and Staff suites serially with the
+existing server tools and compiled mail and worker packages:
+
+```sh
+pnpm exec node --test --test-concurrency=1 \
+  tests/database/tax-filing-case-services.test.mjs \
+  tests/database/tax-filing-case-reads.test.mjs \
+  tests/database/case-conversation-operations.test.mjs \
+  tests/database/general-support-services.test.mjs \
+  tests/database/general-support-schema.test.mjs \
+  tests/database/general-support-delivery.test.mjs \
+  tests/database/staff-workspace-services.test.mjs
+```
 
 `fixture.mjs` owns cluster lifecycle and schema generation. `runtime.mjs` compiles
 trusted source, supplies fixture database/Auth entries and observes SQL/backend IDs

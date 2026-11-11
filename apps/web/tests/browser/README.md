@@ -42,12 +42,35 @@ presence is not approval to run it against current data.
 
 ## Focused automated checks
 
-From `apps/web`, these Node tests execute saved code with explicit transport doubles:
+Keep page checks in one suite per top-level URL family after the locale segment.
+Child routes, locales, and dynamic record IDs share the same file.
+
+| URL family | Suite | Route sections |
+| --- | --- | --- |
+| `/account` | `account.test.mjs` | Account home, Account intake, Account case conversation |
+| `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail |
+| `/support` | `support.test.mjs` | Guest support, including ticket detail |
+
+Run `pnpm test` from the repository root to check all three URL families. From
+`apps/web`, choose a file and pass a section name as plain text. Omit the name
+filter to run the whole file.
 
 ```sh
-pnpm exec node --test tests/browser/case-conversation-controller.test.mjs tests/browser/case-conversation-client.test.mjs tests/browser/case-conversation-handler.test.mjs
-pnpm exec node --test tests/browser/staff-session-controller.test.mjs tests/browser/staff-session-http.test.mjs tests/browser/staff-session-request.test.mjs
+pnpm exec node --test tests/browser/account.test.mjs
+pnpm exec node --test --test-name-pattern='Account intake' tests/browser/account.test.mjs
+pnpm exec node --test --test-name-pattern='Staff case detail' tests/browser/staff.test.mjs
+pnpm exec node --test --test-name-pattern='Passkey enrollment' tests/browser/account.test.mjs
+pnpm exec node --test --test-name-pattern='Guest HTTP client' tests/browser/support.test.mjs
+pnpm exec node --test --test-name-pattern='Route entries' tests/browser/case-conversation-handler.test.mjs
 ```
+
+The shared `general-support-controller.test.mjs` suite exercises the signed-in
+controller and HTTP client used by both Account and Staff. General Support's
+rendered browser drivers exercise the distinct Staff, Account, and guest route entries.
+The shared `staff-session-{controller,http,request}.test.mjs` files cover the
+session boundary used by multiple pages.
+Node matches the text in test and section names. Use the names shown in the table
+and confirm the selected section appears in the output.
 
 The case controller tests stale responses, concealment, account switches, pagination
 and exact retry; client tests serialization/safe errors; server handler tests
@@ -56,8 +79,8 @@ tests cover different sides of the session-control boundary. These checks are no
 substitutes for actual PostgreSQL lock/revocation races or rendered browser/device
 acceptance. Their source loaders are fixture infrastructure, never application code.
 
-Keep verification-return and captured-native-mail relay tests: they protect one-use
-return intent, same-origin redirects and credentials remaining out of URLs/logs.
+The connected fixture reads codes from captured synthetic email. The code capture
+assertions live in `tests/authentication/email-verification-code.test.mjs`.
 `disposable-case-database.mjs`, `disposable-browser-flow.mjs`, `local-auth-runtime.mjs`
 and `neon-auth-runtime.mjs` have distinct target/lifecycle ownership; do not merge
 those authority checks merely to reduce file count.
@@ -69,13 +92,13 @@ failures and exact recovery scope; never truncate an existing application databa
 
 ## Case API and list checks
 
-`case-api-routes.test.mjs` executes the saved entries, Auth ingress validator,
-case dispatcher and handlers across local/ngrok/deployed profiles, with only
-identity/eligibility/database-service edges doubled. `case-list-handler.test.mjs`
-checks bounded JSON, explicit internal scopes and safe failures. The separate
-list client/controller suites check projected requests, DTOs, cancellation,
-account-switch/reentrant callbacks and bounded page replacement. These use no
-real database, email or application env files.
+`Route entries` in `case-conversation-handler.test.mjs` exercises the saved
+entries, Auth ingress validator, dispatcher and handlers across local, ngrok and
+deployed profiles with identity, eligibility and database doubles. The same file's
+`List` section checks bounded JSON, internal scopes and safe failures. The
+client and controller sections check projected requests, DTOs, cancellation,
+account switches, reentrant callbacks and bounded page replacement. These checks
+use synthetic data and explicit service doubles.
 
 The synthetic preview mounts the actual responsive `CaseConversationInbox`, list,
 team dialog, picker and founder removal controls. Its founder list deliberately
@@ -84,9 +107,9 @@ available only when its own read permits it. DOM review counters expose list/rea
 calls and saved replies, including exact retry after a lost response. They are
 fixture evidence, not production telemetry or backend authorization.
 
-`case-conversation-inbox.test.mjs` executes the saved component using controlled
-hooks to check restoration dependencies, render guards, current-store navigation
-and lifecycle cleanup. It is not a real React scheduler or browser test. Rendered
+The `Inbox` section in `staff.test.mjs` executes the saved
+component using controlled hooks to check restoration dependencies, render guards,
+current-store navigation and lifecycle cleanup. It is not a real React scheduler or browser test. Rendered
 checks use the maintained preview, while the separate real-route PostgreSQL suites
 check actual permissions, transactions and revocation. Shared Staff composition
 uses the same module with current admission/viewer/epoch; its shell remains owned

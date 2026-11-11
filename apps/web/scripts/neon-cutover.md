@@ -158,9 +158,12 @@ TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin \
   pnpm --filter @jambo-finance/web exec node --test --test-concurrency=1 \
   tests/database/neon-runtime-profile.test.mjs \
   tests/database/migration-chain.test.mjs \
-  tests/database/case-conversation-operations.test.mjs \
   tests/database/disposable-case-browser.test.mjs \
   tests/authentication/restricted-runtime-profile.test.mjs
+
+TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin \
+  pnpm --filter @jambo-finance/web exec node --test --test-concurrency=1 \
+  --test-name-pattern='Conversation facade' tests/database/case-conversation-operations.test.mjs
 ```
 
 The dedicated18 baseline test fails if the actual server is another major.

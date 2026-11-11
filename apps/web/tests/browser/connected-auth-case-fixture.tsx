@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ClientConversationFixture } from './client-conversation-fixture';
-import { useFixtureVerificationReturn } from './fixture-verification-return';
 import { AuthenticationFlow } from '@/features/authentication/authentication-flow';
 import type { AuthenticationMessages } from '@/features/authentication/messages';
 import type { AccountSetupStatus } from '@/features/authentication/contracts';
@@ -60,7 +59,6 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
   const lastKnownAccount = useRef<string | null>(null);
   const requireNewSession = useRef<string | null>(null);
   const generation = useRef(0);
-  const consumeVerificationReturn = useFixtureVerificationReturn();
   const labels = copy[locale];
   const selectedPerson = plan.find((person) => person.key === selected)!;
   const clearWorkspace = useCallback(() => {
@@ -68,7 +66,6 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
     setState((current) => ({ ...current, showWorkspace: false, canPrepare: false }));
   }, [controller, staffSession]);
   const sessionChanged = useCallback((status: AccountSetupStatus | null) => {
-    consumeVerificationReturn(status);
     const key = status?.state === 'authenticated' ? `${status.account.id}:${status.session.id}` : null;
     if (key && lastKnownSession.current && lastKnownSession.current !== key) {
       // A native parent/child rotation can retain its logical sign-in group.
@@ -83,7 +80,7 @@ export default function ConnectedAuthCaseFixture({ origin, messages, plan, dispo
     }
     if (!status || status.state === 'signed-out' || !status.setupComplete || session.current !== key) clearWorkspace();
     session.current = key;
-  }, [clearWorkspace, consumeVerificationReturn, staffSession]);
+  }, [clearWorkspace, staffSession]);
   useEffect(() => () => { controller.conceal(); staffSession.conceal(); }, [controller, staffSession]);
   useEffect(() => {
     if (state.client || !state.showWorkspace || !state.taxFilingCaseId || !['ready', 'warning'].includes(staffState.phase)) return;

@@ -2,136 +2,190 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { fileURLToPath, URL, URLSearchParams } from 'node:url';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
-const typescript = requireApp('typescript');
-const source = await readFile(path.join(app, 'src/features/authentication/continuation.ts'), 'utf8');
-const compiled = typescript.transpileModule(source, { compilerOptions: {
-  module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022,
-} }).outputText;
-const loaded = { exports: {} };
-new Function('module', 'exports', compiled)(loaded, loaded.exports);
-const { readAuthenticationContinuation, withAuthenticationContinuation, authenticationContinuationForPathname, hasSessionEndNotice } = loaded.exports;
+const ts = requireApp('typescript');
+async function compile(file) {
+  const result = ts.transpileModule(await readFile(path.join(app, file), 'utf8'), {
+    fileName: file, reportDiagnostics: true,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  assert.equal(result.diagnostics.filter(item => item.category === ts.DiagnosticCategory.Error).length, 0);
+  return result.outputText;
+}
+function evaluate(source, dependencies) {
+  const loaded = { exports: {} };
+  new Function('module', 'exports', 'require', source)(loaded, loaded.exports, name => {
+    assert(Object.hasOwn(dependencies, name), `Unexpected redirect dependency: ${name}`);
+    return dependencies[name];
+  });
+  return loaded.exports;
+}
+const continuation = evaluate(await compile('src/features/authentication/continuation.ts'), {});
 
-test('one exact implemented account or staff destination is accepted', () => {
-  for (const destination of ['/account', '/account/intake', '/account/support', '/staff', '/staff/account',
-    '/staff/administration/members', '/staff/administration/invitations',
-    '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
-    '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
-    '/staff/work/general-support/11111111-1111-4111-8111-111111111111',
-    '/account/support/11111111-1111-4111-8111-111111111111']) {
-    const parameters = new URLSearchParams({ next: destination });
-    assert.equal(readAuthenticationContinuation(parameters), destination);
-    assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
-    assert.equal(authenticationContinuationForPathname(destination), destination);
-  }
-});
+describe('Continuation', () => {
+  const { readAuthenticationContinuation, withAuthenticationContinuation, authenticationContinuationForPathname, hasSessionEndNotice } = continuation;
 
-test('missing, empty and duplicated next values provide no continuation', () => {
-  for (const query of ['', 'next=', 'next=/staff&next=/staff', 'next=/account&next=/staff',
-    'next=&next=/account', 'next=/account&n%65xt=/staff']) {
-    assert.equal(readAuthenticationContinuation(new URLSearchParams(query)), null, query);
-  }
-});
+  test('one exact implemented account or staff destination is accepted', () => {
+    for (const destination of ['/account', '/account/intake', '/account/support', '/staff', '/staff/account',
+      '/staff/administration/members', '/staff/administration/invitations',
+      '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
+      '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
+      '/staff/work/general-support/11111111-1111-4111-8111-111111111111',
+      '/account/support/11111111-1111-4111-8111-111111111111']) {
+      const parameters = new URLSearchParams({ next: destination });
+      assert.equal(readAuthenticationContinuation(parameters), destination);
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
+      assert.equal(authenticationContinuationForPathname(destination), destination);
+    }
+  });
 
-test('client case conversation continuation preserves one exact version-four destination', () => {
-  for (const id of ['11111111-1111-4111-8111-111111111111', 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF']) {
-    const destination = `/account/tax-filing-cases/${id}/conversation`;
-    const parameters = new URLSearchParams({ next: destination });
-    assert.equal(authenticationContinuationForPathname(destination), destination);
-    assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
+  test('missing, empty and duplicated next values provide no continuation', () => {
+    for (const query of ['', 'next=', 'next=/staff&next=/staff', 'next=/account&next=/staff',
+      'next=&next=/account', 'next=/account&n%65xt=/staff']) {
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(query)), null, query);
+    }
+  });
+
+  test('client case conversation continuation preserves one exact version-four destination', () => {
+    for (const id of ['11111111-1111-4111-8111-111111111111', 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF']) {
+      const destination = `/account/tax-filing-cases/${id}/conversation`;
+      const parameters = new URLSearchParams({ next: destination });
+      assert.equal(authenticationContinuationForPathname(destination), destination);
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
+      for (const locale of ['en', 'sw']) {
+        const link = withAuthenticationContinuation(`/${locale}/sign-in`, destination);
+        assert.equal(new URL(link, 'https://example.invalid').searchParams.get('next'), destination);
+      }
+      for (const suffix of ['/', '/extra', '?role=admin', '#private', '\n', '\r', '\u2028', '\u2029']) {
+        assert.equal(authenticationContinuationForPathname(destination + suffix), null, JSON.stringify(suffix));
+      }
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=${encodeURIComponent(destination)}&next=${encodeURIComponent(destination)}`)), null);
+      for (const prefix of ['/en', '/sw', 'https://example.invalid', '/..']) {
+        assert.equal(authenticationContinuationForPathname(prefix + destination), null);
+      }
+    }
+  });
+
+  test('client case continuation rejects invalid identifiers and encoded or partial paths', () => {
+    for (const id of ['', 'not-a-case', '11111111-1111-3111-8111-111111111111',
+      '11111111-1111-4111-7111-111111111111', '%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
+      assert.equal(authenticationContinuationForPathname(`/account/tax-filing-cases/${id}/conversation`), null);
+    }
+    for (const value of ['/account/tax-filing-cases', '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111',
+      '/ACCOUNT/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
+      '/account/tax-filing-cases/../conversation', '//foreign.invalid/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
+      '%2Faccount%2Ftax-filing-cases%2F11111111-1111-4111-8111-111111111111%2Fconversation']) {
+      assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: value })), null, value);
+    }
+  });
+
+  test('absolute, protocol-relative, prefixed and partial routes cannot become navigation', () => {
+    for (const next of ['https://foreign.invalid/account', 'https://jambofinance.com/account',
+      '//foreign.invalid/account', '///staff', 'javascript:alert(1)', 'data:text/html,private',
+      'account', '/account/', '/ACCOUNT', '/en/account', '/sw/staff', '/account/intake/extra',
+      '/staff/account/extra', '/staff-account', '/staff?role=admin', '/account#details',
+      '/staff/../account', '/account;private', '/\\foreign.invalid', '\\staff',
+      ' /account', '/account ', '/account\n', '/staff\t', '/account\u0000']) {
+      assert.equal(readAuthenticationContinuation(new URLSearchParams({ next })), null, JSON.stringify(next));
+    }
+  });
+
+  test('unknown staff pages, invalid case IDs and encoded nested destinations remain rejected', () => {
+    for (const destination of ['/staff/administration', '/staff/private',
+      '/staff/work/conversations/not-a-case', '/staff/work/conversations/11111111-1111-4111-8111-111111111111/extra',
+      '/staff/work/conversations/11111111-1111-4111-8111-111111111111?email=private',
+      '/staff/work/conversations/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
+      assert.equal(authenticationContinuationForPathname(destination), null, destination);
+    }
+  });
+
+  test('only one exact session-end notice is consumed', () => {
+    assert.equal(hasSessionEndNotice(new URLSearchParams('notice=session-ended')), true);
+    for (const query of ['', 'notice=', 'notice=expired', 'notice=session-ended&notice=session-ended',
+      'notice=session-ended&notice=other', 'notice=%2573ession-ended']) {
+      assert.equal(hasSessionEndNotice(new URLSearchParams(query)), false, query);
+    }
+  });
+
+  test('support continuations accept only exact implemented ticket destinations', () => {
+    for (const prefix of ['/staff/work/general-support', '/account/support']) {
+      for (const suffix of ['/', '/new', '/not-a-ticket', '/11111111-1111-4111-8111-111111111111/extra',
+        '/11111111-1111-4111-8111-111111111111?email=private',
+        '/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111', '/..', '#private']) {
+        assert.equal(authenticationContinuationForPathname(prefix + suffix), null);
+      }
+    }
+  });
+
+  test('encoded slashes, controls and nested encoding cannot escape exact destination matching', () => {
+    for (const query of ['next=%2F%2Fforeign.invalid', 'next=%5C%5Cforeign.invalid',
+      'next=%252Fstaff', 'next=%252F%252Fforeign.invalid', 'next=%2Fstaff%3Frole%3Dadmin',
+      'next=%2Faccount%23details', 'next=%2Fstaff%0A', 'next=%2Faccount%00',
+      'next=%2Fstaff%2F..%2Faccount', 'next=%2Fstaff%252Faccount']) {
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(query)), null, query);
+    }
+  });
+
+  test('only the validated continuation is copied into normal Auth navigation', () => {
+    const incoming = new URLSearchParams('next=%2Fstaff%2Faccount&token=reset-secret&invitation=invite-secret&email=private');
+    const continuation = readAuthenticationContinuation(incoming);
+    assert.equal(withAuthenticationContinuation('/sign-in', continuation), '/sign-in?next=%2Fstaff%2Faccount');
+    assert.equal(withAuthenticationContinuation('/setup-authenticator', continuation),
+      '/setup-authenticator?next=%2Fstaff%2Faccount');
+    assert.equal(withAuthenticationContinuation('/sign-in', null), '/sign-in');
+  });
+
+  test('legacy verification callbacks retain the fixed return instruction and safe next only', () => {
+    const continuation = readAuthenticationContinuation(new URLSearchParams({ next: '/staff' }));
     for (const locale of ['en', 'sw']) {
-      const link = withAuthenticationContinuation(`/${locale}/sign-in`, destination);
-      assert.equal(new URL(link, 'https://example.invalid').searchParams.get('next'), destination);
+      const destination = withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation);
+      const parsed = new URL(destination, 'https://fixture.example.test');
+      assert.equal(parsed.pathname, `/${locale}/verify-email`);
+      assert.deepEqual([...parsed.searchParams], [['onboarding', 'sign-in'], ['next', '/staff']]);
     }
-    for (const suffix of ['/', '/extra', '?role=admin', '#private', '\n', '\r', '\u2028', '\u2029']) {
-      assert.equal(authenticationContinuationForPathname(destination + suffix), null, JSON.stringify(suffix));
+  });
+});
+
+describe('Legacy setup redirect', async () => {
+  const page = evaluate(await compile('src/app/[locale]/(authentication)/setup-complete/page.tsx'), {
+    'next-intl': { hasLocale: requireApp('next-intl').hasLocale },
+    'next/navigation': {
+      redirect(destination) { throw Object.assign(new Error('redirect'), { destination }); },
+      notFound() { throw new Error('not-found'); },
+    },
+    '@/features/authentication/continuation': continuation,
+    '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+  }).default;
+
+  test('old completion bookmarks redirect to the localized Account without rendering a summary', async () => {
+    for (const locale of ['en', 'sw']) {
+      await assert.rejects(page({ params: Promise.resolve({ locale }), searchParams: Promise.resolve({}) }),
+        error => error.destination === `/${locale}/account`);
     }
-    assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=${encodeURIComponent(destination)}&next=${encodeURIComponent(destination)}`)), null);
-    for (const prefix of ['/en', '/sw', 'https://example.invalid', '/..']) {
-      assert.equal(authenticationContinuationForPathname(prefix + destination), null);
+  });
+
+  test('legacy completion entry preserves only one supported continuation', async () => {
+    for (const locale of ['en', 'sw']) {
+      for (const next of ['/account/intake', '/staff/account',
+        '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation']) {
+        await assert.rejects(page({ params: Promise.resolve({ locale }),
+          searchParams: Promise.resolve({ next, token: 'synthetic-private', email: 'synthetic@example.invalid' }) }),
+        error => error.destination === `/${locale}${next}`);
+      }
+      for (const next of [['/account', '/staff'], 'https://foreign.invalid', '//foreign.invalid',
+        '/staff?role=admin', '%2Fstaff', '/staff\n']) {
+        await assert.rejects(page({ params: Promise.resolve({ locale }), searchParams: Promise.resolve({ next }) }),
+          error => error.destination === `/${locale}/account`);
+      }
     }
-  }
-});
+  });
 
-test('client case continuation rejects invalid identifiers and encoded or partial paths', () => {
-  for (const id of ['', 'not-a-case', '11111111-1111-3111-8111-111111111111',
-    '11111111-1111-4111-7111-111111111111', '%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
-    assert.equal(authenticationContinuationForPathname(`/account/tax-filing-cases/${id}/conversation`), null);
-  }
-  for (const value of ['/account/tax-filing-cases', '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111',
-    '/ACCOUNT/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
-    '/account/tax-filing-cases/../conversation', '//foreign.invalid/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
-    '%2Faccount%2Ftax-filing-cases%2F11111111-1111-4111-8111-111111111111%2Fconversation']) {
-    assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: value })), null, value);
-  }
-});
-
-test('absolute, protocol-relative, prefixed and partial routes cannot become navigation', () => {
-  for (const next of ['https://foreign.invalid/account', 'https://jambofinance.com/account',
-    '//foreign.invalid/account', '///staff', 'javascript:alert(1)', 'data:text/html,private',
-    'account', '/account/', '/ACCOUNT', '/en/account', '/sw/staff', '/account/intake/extra',
-    '/staff/account/extra', '/staff-account', '/staff?role=admin', '/account#details',
-    '/staff/../account', '/account;private', '/\\foreign.invalid', '\\staff',
-    ' /account', '/account ', '/account\n', '/staff\t', '/account\u0000']) {
-    assert.equal(readAuthenticationContinuation(new URLSearchParams({ next })), null, JSON.stringify(next));
-  }
-});
-
-test('unknown staff pages, invalid case IDs and encoded nested destinations remain rejected', () => {
-  for (const destination of ['/staff/administration', '/staff/private',
-    '/staff/work/conversations/not-a-case', '/staff/work/conversations/11111111-1111-4111-8111-111111111111/extra',
-    '/staff/work/conversations/11111111-1111-4111-8111-111111111111?email=private',
-    '/staff/work/conversations/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
-    assert.equal(authenticationContinuationForPathname(destination), null, destination);
-  }
-});
-
-test('only one exact session-end notice is consumed', () => {
-  assert.equal(hasSessionEndNotice(new URLSearchParams('notice=session-ended')), true);
-  for (const query of ['', 'notice=', 'notice=expired', 'notice=session-ended&notice=session-ended',
-    'notice=session-ended&notice=other', 'notice=%2573ession-ended']) {
-    assert.equal(hasSessionEndNotice(new URLSearchParams(query)), false, query);
-  }
-});
-
-test('support continuations accept only exact implemented ticket destinations', () => {
-  for (const prefix of ['/staff/work/general-support', '/account/support']) {
-    for (const suffix of ['/', '/new', '/not-a-ticket', '/11111111-1111-4111-8111-111111111111/extra',
-      '/11111111-1111-4111-8111-111111111111?email=private',
-      '/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111', '/..', '#private']) {
-      assert.equal(authenticationContinuationForPathname(prefix + suffix), null);
-    }
-  }
-});
-
-test('encoded slashes, controls and nested encoding cannot escape exact destination matching', () => {
-  for (const query of ['next=%2F%2Fforeign.invalid', 'next=%5C%5Cforeign.invalid',
-    'next=%252Fstaff', 'next=%252F%252Fforeign.invalid', 'next=%2Fstaff%3Frole%3Dadmin',
-    'next=%2Faccount%23details', 'next=%2Fstaff%0A', 'next=%2Faccount%00',
-    'next=%2Fstaff%2F..%2Faccount', 'next=%2Fstaff%252Faccount']) {
-    assert.equal(readAuthenticationContinuation(new URLSearchParams(query)), null, query);
-  }
-});
-
-test('only the validated continuation is copied into normal Auth navigation', () => {
-  const incoming = new URLSearchParams('next=%2Fstaff%2Faccount&token=reset-secret&invitation=invite-secret&email=private');
-  const continuation = readAuthenticationContinuation(incoming);
-  assert.equal(withAuthenticationContinuation('/sign-in', continuation), '/sign-in?next=%2Fstaff%2Faccount');
-  assert.equal(withAuthenticationContinuation('/setup-authenticator', continuation),
-    '/setup-authenticator?next=%2Fstaff%2Faccount');
-  assert.equal(withAuthenticationContinuation('/sign-in', null), '/sign-in');
-});
-
-test('legacy verification callbacks retain the fixed return instruction and safe next only', () => {
-  const continuation = readAuthenticationContinuation(new URLSearchParams({ next: '/staff' }));
-  for (const locale of ['en', 'sw']) {
-    const destination = withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation);
-    const parsed = new URL(destination, 'https://fixture.example.test');
-    assert.equal(parsed.pathname, `/${locale}/verify-email`);
-    assert.deepEqual([...parsed.searchParams], [['onboarding', 'sign-in'], ['next', '/staff']]);
-  }
+  test('unsupported locale cannot become part of a completion redirect', async () => {
+    await assert.rejects(page({ params: Promise.resolve({ locale: 'invalid' }), searchParams: Promise.resolve({}) }),
+      { message: 'not-found' });
+  });
 });

@@ -156,12 +156,7 @@ export async function startWorkspaceHost({ fixtureFile, pageProps = {}, bridge, 
     for (const name of ['content-type', 'vary', 'retry-after']) {
       const value = upstream.headers.get(name); if (value !== null) responseHeaders.set(name, value);
     }
-    const location = upstream.headers.get('location');
-    if (location) {
-      if (request.method !== 'POST' || url.pathname !== '/api/fixture-verification' || upstream.status !== 302
-        || new URL(location, origin).href !== origin + '/?onboarding=sign-in') return new Response(null, { status: 502, headers: privateHeaders });
-      responseHeaders.set('location', location);
-    }
+    if (upstream.headers.get('location')) return new Response(null, { status: 502, headers: privateHeaders });
     for (const cookie of upstream.headers.getSetCookie()) responseHeaders.append('set-cookie', cookie);
     return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
   }

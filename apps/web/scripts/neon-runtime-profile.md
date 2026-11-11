@@ -116,10 +116,10 @@ The November9 source task prepares only existing founder1 activation while
 retaining that same Auth identity and client permissions; no actual target,
 grants, migration, account, membership or mail action is performed here.
 
-From the repository root, using the pinned Node binary directly:
+From the repository root:
 
 ```sh
-node_modules/.bin/node --test apps/web/tests/database/staff-workspace-runtime-profile.test.mjs
+node_modules/.bin/node --test --test-name-pattern='Runtime profile' apps/web/tests/database/staff-workspace-services.test.mjs
 ```
 
 The dedicated test compares both old descriptor/SQL modes byte for byte, reads

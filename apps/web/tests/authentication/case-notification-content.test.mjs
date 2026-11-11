@@ -35,6 +35,7 @@ function load(file) {
   return entry.exports;
 }
 const { renderCaseReplyNotification } = load(path.join(app, 'src/server/tax-filing-cases/notification-content.ts'));
+const { caseEmailDelivery } = load(path.join(app, 'src/server/tax-filing-cases/notification-state.ts'));
 const input = { taxFilingCaseId: '11111111-1111-4111-8111-111111111111',
   senderName: 'Synthetic Full Sender Name', senderKind: 'support', body: 'Synthetic case reply.',
   locale: 'en', origin: 'https://portal.example.invalid', sentAt: new Date('2026-11-09T12:00:00Z') };
@@ -82,4 +83,16 @@ test('malformed IDs, unsafe destinations and invalid or oversized bodies fail cl
     { body: 'X'.repeat(32769) }, { body: '\ud800' }, { body: 'hidden\u0000value' }, { locale: 'unknown' }]) {
     await assert.rejects(renderCaseReplyNotification({ ...input, ...override }));
   }
+});
+
+test('case delivery state never promotes a pending, skipped or failed copy to accepted', () => {
+  for (const [states, expected] of [[[], 'not-requested'], [['pending'], 'queued'], [['sending'], 'queued'],
+    [['accepted', 'pending'], 'queued'], [['accepted', 'accepted'], 'accepted'], [['skipped'], 'not-sent'],
+    [['accepted', 'skipped'], 'not-sent'], [['failed', 'accepted'], 'failed'], [['failed', 'pending'], 'failed']]) {
+    assert.equal(caseEmailDelivery(states), expected);
+  }
+});
+
+test('unknown delivery states fail closed rather than inventing delivered status', () => {
+  assert.throws(() => caseEmailDelivery(['delivered']));
 });

@@ -229,7 +229,7 @@ additive column grants do not remove broader existing or inherited access.
 
 ## Verification
 
-From `apps/web`, `node --test tests/database/staff-workspace-services.test.mjs tests/database/staff-workspace-provisioning.test.mjs`
+From `apps/web`, `pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-services.test.mjs`
 uses the existing owned socket-only PostgreSQL fixture and maintained native
 signed cookies, with explicit synthetic factor-policy facts. It reads no app env,
 contacts no existing target and forbids network/mail. Cases cover invitation
@@ -240,8 +240,10 @@ The operator checks cover read-only preview, exact retained-pair provisioning an
 retry, native setup/evidence requirements, changed-state refusal, target/schema/
 history/privilege drift, transactional rollback, concurrent retry and current
 eligibility after an independently observed Auth user-lock wait.
-`node tests/database/staff-workspace-typecheck.mjs` checks this backend dependency
-closure with native Next declarations, no emit/cache and no shared build.
+Select `Provisioning` for the operator section or `Runtime profile definitions`
+for the offline grant comparison.
+From the repository root, `pnpm --filter @jambo-finance/web typecheck` checks
+this backend with the rest of the web app and regenerates Next route types.
 
 These checks do not establish real MFA ceremonies/devices, accepted deployment,
 real operator bootstrap, live mail or existing-database migration/privilege readiness.
