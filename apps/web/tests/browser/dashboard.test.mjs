@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { URL } from 'node:url';
 
 async function compileSource(file) {
   const ts = createRequire(import.meta.url)('typescript');
@@ -31,7 +32,7 @@ describe('Dashboard entry', async () => {
   function fixture({ admitted = true, cookie = '__Secure-better-auth.session_token=fixture',
     state = 'active', locale = 'sw' } = {}) {
     let reads = 0;
-    const headers = new Headers(cookie ? { cookie } : {});
+    const headers = new globalThis.Headers(cookie ? { cookie } : {});
     const request = { headers, cookies: { get(name) {
       assert.equal(name, 'JAMBO_FINANCE_LOCALE');
       return { value: locale };
@@ -187,7 +188,7 @@ describe('Dashboard draft actions', async () => {
       intake: {
         async list(input) {
           calls.list.push(input);
-          return { viewerUserId: userId, drafts: structuredClone(server.drafts) };
+          return { viewerUserId: userId, drafts: globalThis.structuredClone(server.drafts) };
         },
         async read(input, signal) {
           calls.read.push({ input, signal });
@@ -360,10 +361,10 @@ describe('Dashboard draft actions', async () => {
       assert.equal(endpoint, '/api/account/intake');
       assert.equal(init.credentials, 'same-origin');
       requests.push(JSON.parse(init.body));
-      return Response.json({ data: { viewerUserId: userId, drafts: [row] } });
+      return globalThis.Response.json({ data: { viewerUserId: userId, drafts: [row] } });
     })('client-account/intake-client');
     const client = createIntakeClient();
-    const signal = new AbortController().signal;
+    const signal = new globalThis.AbortController().signal;
     assert.deepEqual((await client.list({}, signal)).drafts, [legacy]);
     row = { ...legacy, answeredCount: zero };
     assert.deepEqual((await client.list({ includeProgress: true }, signal)).drafts, [row]);
