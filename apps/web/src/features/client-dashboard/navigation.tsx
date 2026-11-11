@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { Logo } from '@/components/branding/logo';
+import { Button } from '@/components/controls/button';
 import { LanguageSelector } from '@/components/navigation/language-selector';
 import { ThemeSwitch } from '@/components/theme/theme-switch';
 import { Link, usePathname } from '@/localization/navigation';
@@ -48,12 +49,13 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
   </header>;
 }
 
-export function ClientDashboardLinks({ labels, viewer, signInId, policy, admittedStaff }: {
-  labels: DashboardLabels['navigation'];
+export function ClientStaffWorkspaceLink({ label, viewer, signInId, policy, admittedStaff, beforeNavigate }: {
+  label: string;
   viewer: AccountProfile['viewer'];
   signInId: AccountProfile['session']['signInId'];
   policy: AccountProfile['session']['policy'];
   admittedStaff: boolean | null;
+  beforeNavigate: () => boolean;
 }) {
   const { userId, sessionId } = viewer;
   const [staffAdmission, setStaffAdmission] = useState(false);
@@ -73,8 +75,11 @@ export function ClientDashboardLinks({ labels, viewer, signInId, policy, admitte
     return () => request.abort();
   }, [admittedStaff, userId, sessionId, signInId, policy]);
 
-  return <div className='client-dashboard-links'>
-    <Link href='/home' prefetch={false}>{labels.home}</Link>
-    {(admittedStaff ?? staffAdmission) && <Link href='/staff' prefetch={false}>{labels.staff}</Link>}
-  </div>;
+  if (!(admittedStaff ?? staffAdmission)) return null;
+
+  return <Button asChild variant='secondary' className='mb-3 max-w-full'>
+    <Link href='/staff' prefetch={false} onNavigate={event => { if (!beforeNavigate()) event.preventDefault(); }}>
+      {label}
+    </Link>
+  </Button>;
 }

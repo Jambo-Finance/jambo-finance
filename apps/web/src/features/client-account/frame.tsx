@@ -11,7 +11,7 @@ import { ReauthenticationDialog } from '../authentication/reauthentication-dialo
 import { authenticationContinuationForPathname, withAuthenticationContinuation } from '../authentication/continuation';
 import { ClientDashboardSkeleton } from '../client-dashboard/dashboard';
 import { dashboardLabels } from '../client-dashboard/labels';
-import { ClientAccountNavigation, ClientDashboardLinks } from '../client-dashboard/navigation';
+import { ClientAccountNavigation, ClientStaffWorkspaceLink } from '../client-dashboard/navigation';
 import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-dashboard/session-lock';
 import { StaffSessionPanel } from '../staff-session/session-panel';
 import { useClientAccount } from './context';
@@ -51,6 +51,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const loadingIntake = active && intakePage && (intake.phase === 'concealed' || intake.phase === 'summary'
     || intake.phase === 'checking' || (intake.phase === 'selecting' && intake.busy));
   const loadingDashboard = dashboardPage && (checkingAccess || active && (intake.phase === 'concealed' || intake.phase === 'checking'));
+  const dashboardProfile = active && dashboardPage && !loadingDashboard ? state.profile : null;
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
   const showAccessProgress = !recoveringDashboard && reserveContentHeight && ['checking', 'concealed', 'ready'].includes(session.phase);
   const accessProgressLabel = loadingDashboard ? dashboard.access[active ? 'loading' : 'checking']
@@ -158,11 +159,15 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
         </AuthenticationFlowProvider>
       </section> : active || checkingAccess ? <div key={pathname} ref={content} className='account-content'
         aria-busy={reserveContentHeight} data-reserve-height={reserveContentHeight || undefined}>
+        {dashboardProfile && <ClientStaffWorkspaceLink
+          key={JSON.stringify([dashboardProfile.viewer.userId, dashboardProfile.viewer.sessionId,
+            dashboardProfile.session.signInId, dashboardProfile.session.policy, state.staffAccess])}
+          label={dashboard.navigation.staff} viewer={dashboardProfile.viewer} signInId={dashboardProfile.session.signInId}
+          policy={dashboardProfile.session.policy} admittedStaff={state.staffAccess} beforeNavigate={confirmLeaving} />}
         {loadingDashboard ? <ClientDashboardSkeleton title={dashboard.title} /> : active && children}
-        {active && dashboardPage && !loadingDashboard && state.profile && <ClientDashboardLinks
-          key={JSON.stringify([state.profile.viewer.userId, state.profile.viewer.sessionId, state.profile.session.signInId, state.profile.session.policy])}
-          labels={dashboard.navigation} viewer={state.profile.viewer} signInId={state.profile.session.signInId}
-          policy={state.profile.session.policy} admittedStaff={state.staffAccess} />}
+        {dashboardProfile && <div className='client-dashboard-links'>
+          <Link href='/home' prefetch={false}>{dashboard.navigation.home}</Link>
+        </div>}
         {checkingAccess && showPageHeading && <div className='account-sheet account-access-placeholder' aria-hidden='true'>
           <span /><span />
         </div>}

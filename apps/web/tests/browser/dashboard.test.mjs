@@ -205,6 +205,80 @@ describe('Dashboard session recovery', () => {
     assert.deepEqual([requests.status, requests.profile, calls.list], [[], [], []]);
   });
 
+  test('the Staff Workspace link appears above Dashboard content only with current admission', async () => {
+    const require = createRequire(import.meta.url);
+    const react = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const shared = { react, 'react/jsx-runtime': require('react/jsx-runtime') };
+    const [loadFrame, loadNavigation, loadButton, loadPrimitive] = await Promise.all([
+      compileSource('features/client-account/frame.tsx'),
+      compileSource('features/client-dashboard/navigation.tsx'),
+      compileSource('components/controls/button.tsx'),
+      compileSource('components/ui/button.tsx'),
+    ]);
+    const cva = require('class-variance-authority');
+    const cn = require('cn');
+    const button = loadButton({ ...shared, 'class-variance-authority': cva,
+      '@/components/ui/button': loadPrimitive({ ...shared, 'class-variance-authority': cva, cn, 'radix-ui': require('radix-ui') }),
+      '@/lib/tailwind-class-names': { mergeTailwindClassNames: cn.cn },
+    });
+    const dashboardLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
+      require(`../../message-catalogs/dashboard/${locale}.json`)]));
+    let locale = 'en';
+    let context;
+    const navigation = { useRouter: () => ({}), usePathname: () => '/dashboard',
+      Link({ href, onNavigate, prefetch, ...props }) {
+        if (href === '/staff') {
+          assert.equal(prefetch, false);
+          assert.equal(typeof onNavigate, 'function');
+        }
+        return react.createElement('a', { ...props, href: `/${locale}${href}` });
+      },
+    };
+    const workspace = loadNavigation({ ...shared, '@/components/controls/button': button,
+      '@/localization/navigation': navigation, '@/components/branding/logo': {},
+      '@/components/navigation/language-selector': {}, '@/components/theme/theme-switch': {},
+      '../staff-workspace/http-client': {}, './navigation.css': {},
+    });
+    const { ClientAccountFrame } = loadFrame({ ...shared, 'next-intl': {}, '@/components/controls/button': button,
+      '@/localization/navigation': navigation, '../authentication/flow-provider': {}, '../authentication/authentication-flow': {},
+      '../authentication/use-session-redirect': { useSessionRedirect() {} }, '../authentication/reauthentication-dialog': {},
+      '../authentication/continuation': { authenticationContinuationForPathname: () => '/dashboard',
+        withAuthenticationContinuation: href => href },
+      '../client-dashboard/dashboard': { ClientDashboardSkeleton: () => null }, '../client-dashboard/labels': { dashboardLabels },
+      '../client-dashboard/navigation': { ...workspace, ClientAccountNavigation: () => null },
+      '../client-dashboard/session-lock': { dashboardSessionRecovery, ClientDashboardSessionLock: () => null },
+      '../staff-session/session-panel': { StaffSessionPanel: () => null }, './context': { useClientAccount: () => context },
+      './account.css': {}, '../client-dashboard/shell.css': {}, '../authentication/screens.css': {},
+    });
+    const store = snapshot => ({ subscribe: () => () => {}, getServerSnapshot: () => snapshot, getSnapshot: () => snapshot });
+    function render(policy, staffAccess, sessionPhase = 'ready') {
+      const profile = confirmed().profile;
+      context = { locale, labels: { session: {}, access: {} }, intakeLabels: {},
+        controller: { intake: store({ phase: 'summary' }), session: store({ phase: sessionPhase }) },
+        state: { phase: 'active', profile: { ...profile, session: { ...profile.session, policy } },
+          reauthenticationKey: null, staffAccess },
+      };
+      return renderToStaticMarkup(react.createElement(ClientAccountFrame, null, react.createElement('section', { id: 'draft-content' })));
+    }
+
+    for (locale of ['en', 'sw']) {
+      const staffHref = `href="/${locale}/staff"`;
+      for (const policy of ['staff', 'admin']) {
+        const html = render(policy, true);
+        assert.equal(html.split(staffHref).length - 1, 1);
+        assert.ok(html.indexOf(staffHref) < html.indexOf('id="draft-content"'));
+        assert.match(html, /<a [^>]*data-jambo-finance-button-appearance="secondary"[^>]*>/);
+        assert.ok(html.includes(`>${dashboardLabels[locale].navigation.staff}</a>`));
+        assert.ok(html.indexOf(`href="/${locale}/home"`) > html.indexOf('id="draft-content"'));
+      }
+      for (const [policy, staffAccess, phase] of [['client', false], ['staff', false], ['admin', false],
+        ['admin', true, 'checking'], ['staff', true, 'locked']]) {
+        assert.equal(render(policy, staffAccess, phase).includes(staffHref), false);
+      }
+    }
+  });
+
   test('Dashboard transport makes one private read and checks the viewer, policy and draft projection together', async () => {
     const expected = confirmed([draft(caseA, 0)]);
     let response = expected;
