@@ -2,14 +2,14 @@
 
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
-import { Dialog, DialogContent, DialogTitle } from '@/components/controls/dialog';
+import { Dialog, DialogContent, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
 import { useWorkspace, workspaceError } from './context';
 import { WorkspaceRequestError } from './http-client';
 
 export function MutationDialog({ title, operation, input, submitLabel, busyLabel, children, destructive = false,
-  onSuccess, onClose, onRefresh }: {
+  returnFocus, onSuccess, onClose, onRefresh }: {
   title: string; operation: string; input: () => object; submitLabel: string; busyLabel: string;
-  children: ReactNode; destructive?: boolean; onSuccess: (result: unknown) => void;
+  children: ReactNode; destructive?: boolean; returnFocus: DialogFocusReturn; onSuccess: (result: unknown) => void;
   onClose: () => void; onRefresh: () => void;
 }) {
   const { controller, state, locale, labels } = useWorkspace();
@@ -48,7 +48,7 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
   }
 
   return <Dialog open onOpenChange={open => { if (!open && !frozen) onClose(); }}>
-    <DialogContent className="workspace-dialog overflow-y-auto" lang={locale} aria-describedby={undefined}
+    <DialogContent className="workspace-dialog overflow-y-auto" lang={locale} aria-describedby={undefined} returnFocus={returnFocus}
       onCloseAutoFocus={event => {
         const snapshot = controller.getSnapshot();
         if (snapshot.phase !== 'active' || snapshot.epoch !== epoch) event.preventDefault();

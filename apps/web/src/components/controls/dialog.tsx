@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, type ComponentProps } from 'react';
+import type { ComponentProps, RefObject } from 'react';
 import { Dialog as Primitive } from 'radix-ui';
 import { mergeTailwindClassNames } from '@/lib/tailwind-class-names';
 import './dialog.css';
@@ -11,29 +11,36 @@ export const DialogClose = Primitive.Close;
 export const DialogTitle = Primitive.Title;
 export const DialogDescription = Primitive.Description;
 
+export type DialogFocusReturn = {
+  opener: HTMLElement;
+  fallbackRef: RefObject<HTMLElement | null>;
+};
+
 type DialogContentProps = ComponentProps<typeof Primitive.Content> & {
   overlayClassName?: string;
   dismissOnInteractOutside?: boolean;
+  returnFocus?: DialogFocusReturn;
 };
 
+function focusTarget(target: HTMLElement | null) {
+  if (!target?.isConnected || target.matches(':disabled')
+    || target.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]')) return false;
+  target.focus();
+  return target.ownerDocument.activeElement === target;
+}
+
 /** Shared presentation over the same Radix primitive used by shadcn Dialog.
- * Feature controllers own open state, dismissal locks and protected completion. */
-export function DialogContent({ className, overlayClassName, dismissOnInteractOutside = false, onOpenAutoFocus,
+ * Dialogs without a Trigger can provide an opener and a stable fallback. */
+export function DialogContent({ className, overlayClassName, dismissOnInteractOutside = false, returnFocus,
   onCloseAutoFocus, onInteractOutside, ...props }: DialogContentProps) {
-  const opener = useRef<HTMLElement | null>(null);
   return <Primitive.Portal>
     <Primitive.Overlay className={mergeTailwindClassNames('dialog-overlay', overlayClassName)} />
     <Primitive.Content {...props} className={mergeTailwindClassNames('dialog-content', className)}
-      onOpenAutoFocus={event => {
-        // Conditional action dialogs have no persistent DialogTrigger.
-        opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        onOpenAutoFocus?.(event);
-      }}
       onCloseAutoFocus={event => {
         onCloseAutoFocus?.(event);
-        if (!event.defaultPrevented && opener.current?.isConnected) {
+        if (!event.defaultPrevented && returnFocus
+          && (focusTarget(returnFocus.opener) || focusTarget(returnFocus.fallbackRef.current))) {
           event.preventDefault();
-          opener.current.focus();
         }
       }}
       onInteractOutside={event => {

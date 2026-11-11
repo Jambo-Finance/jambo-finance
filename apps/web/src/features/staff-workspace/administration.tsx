@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode, type Ref } from 'react';
 import { Button } from '@/components/controls/button';
 import { Timestamp as FormattedTimestamp } from '@/components/formatting/timestamp';
 import type { AdminRemoval, Invitation, WorkspaceMember } from '@/server/staff-workspace/contracts';
@@ -34,21 +34,24 @@ function Reason({ label, value, onChange }: { label: string; value: string; onCh
   return <label className="workspace-field" htmlFor={id}>{label}<textarea id={id} required rows={3} maxLength={1024}
     value={value} onChange={event => onChange(event.target.value)} /></label>;
 }
-function Page({ title, receipt, children }: { title: string; receipt?: string | null; children: ReactNode }) {
-  return <section className="workspace-panel"><h1>{title}</h1>{receipt && <p role="status">{receipt}</p>}{children}</section>;
+function Page({ title, headingRef, receipt, children }: {
+  title: string; headingRef: Ref<HTMLHeadingElement>; receipt?: string | null; children: ReactNode;
+}) {
+  return <section className="workspace-panel"><h1 ref={headingRef} tabIndex={-1}>{title}</h1>{receipt && <p role="status">{receipt}</p>}{children}</section>;
 }
 
 export function AdminMembersPage() {
   const { state, labels } = useWorkspace();
   const records = useWorkspaceList<WorkspaceMember>('listMembers', 'members');
-  const [selected, setSelected] = useState<WorkspaceMember | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [selected, setSelected] = useState<{ member: WorkspaceMember; opener: HTMLButtonElement } | null>(null);
   const [reason, setReason] = useState(''), [receipt, setReceipt] = useState<string | null>(null);
   if (state.phase !== 'active' || state.admission?.membership.role !== 'admin') return null;
   const viewer = state.admission.viewer.userId;
   function close() { setSelected(null); setReason(''); }
   function refresh() { close(); records.refresh(); }
-  const removingAdmin = selected?.role === 'admin';
-  return <Page title={labels.members.title} receipt={receipt}>
+  const removingAdmin = selected?.member.role === 'admin';
+  return <Page title={labels.members.title} headingRef={heading} receipt={receipt}>
     {records.rows.length > 0 && <div className="workspace-table-wrap"><table className="workspace-table">
       <thead><tr><th scope="col">{labels.members.member}</th><th scope="col">{labels.common.role}</th>
         <th scope="col">{labels.members.workAccess}</th><th scope="col">{labels.permissions.caseConversations}</th>
@@ -58,21 +61,24 @@ export function AdminMembersPage() {
         <td data-label={labels.members.workAccess}>{labels.states.membership[member.state]}</td>
         <td data-label={labels.permissions.caseConversations}>{member.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</td>
         <td data-label={labels.common.actions}>{member.state === 'active' && (member.role === 'staff' || member.userId !== viewer) &&
-          <Button type="button" variant="secondary" onClick={() => { setReason(''); setReceipt(null); setSelected(member); }}>
+          <Button type="button" variant="secondary" onClick={event => {
+            setReason(''); setReceipt(null); setSelected({ member, opener: event.currentTarget });
+          }}>
             {member.role === 'staff' ? labels.members.revokeStaff : labels.removal.request}
           </Button>}</td>
       </tr>)}</tbody>
     </table></div>}
     <ListControls records={records} />
     {selected && <MutationDialog title={removingAdmin ? labels.removal.request : labels.members.revokeStaff}
+      returnFocus={{ opener: selected.opener, fallbackRef: heading }}
       operation={removingAdmin ? 'requestAdminRemoval' : 'revokeStaff'}
-      input={() => ({ targetUserId: selected.userId, expectedRevision: selected.revision, reason })}
+      input={() => ({ targetUserId: selected.member.userId, expectedRevision: selected.member.revision, reason })}
       submitLabel={removingAdmin ? labels.removal.request : labels.members.confirmRevoke}
       busyLabel={removingAdmin ? labels.removal.submitting : labels.members.revoking} destructive={!removingAdmin}
       onClose={close} onRefresh={refresh} onSuccess={() => {
         setReceipt(removingAdmin ? labels.removal.requested : labels.members.revoked); refresh();
       }}>
-      <Identity member={selected} />
+      <Identity member={selected.member} />
       <Reason label={removingAdmin ? labels.removal.reason : labels.members.revokeReason} value={reason} onChange={setReason} />
     </MutationDialog>}
   </Page>;
@@ -84,14 +90,17 @@ type IssuedInvitation = { invitation: Invitation; replayed: boolean; deliverySta
 export function StaffInvitationsPage() {
   const { state, labels } = useWorkspace();
   const records = useWorkspaceList<Invitation>('listInvitations', 'invitations');
-  const [selected, setSelected] = useState<InvitationAction | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [selected, setSelected] = useState<(InvitationAction & { opener: HTMLButtonElement }) | null>(null);
   const [recipient, setRecipient] = useState(''), [permission, setPermission] = useState(false);
   const [receipt, setReceipt] = useState<string | null>(null);
   const emailId = useId(), permissionId = useId();
   if (state.phase !== 'active' || state.admission?.membership.role !== 'admin') return null;
   function close() { setSelected(null); setRecipient(''); setPermission(false); }
   function refresh() { close(); records.refresh(); }
-  function open(action: InvitationAction) { setReceipt(null); setRecipient(''); setPermission(false); setSelected(action); }
+  function open(action: InvitationAction, opener: HTMLButtonElement) {
+    setReceipt(null); setRecipient(''); setPermission(false); setSelected({ ...action, opener });
+  }
   const action = selected?.kind;
   const title = action === 'invite' ? labels.invitations.staffInvitation
     : action === 'resend' ? labels.invitations.resend : labels.invitations.cancel;
@@ -99,8 +108,8 @@ export function StaffInvitationsPage() {
     : action === 'resend' ? labels.invitations.resend : labels.invitations.cancel;
   const busyLabel = action === 'invite' ? labels.invitations.creating
     : action === 'resend' ? labels.invitations.resending : labels.invitations.cancelling;
-  return <Page title={labels.invitations.title} receipt={receipt}>
-    <div className="workspace-actions"><Button type="button" onClick={() => open({ kind: 'invite' })}>{labels.invitations.inviteStaff}</Button></div>
+  return <Page title={labels.invitations.title} headingRef={heading} receipt={receipt}>
+    <div className="workspace-actions"><Button type="button" onClick={event => open({ kind: 'invite' }, event.currentTarget)}>{labels.invitations.inviteStaff}</Button></div>
     {records.rows.length > 0 && <div className="workspace-table-wrap"><table className="workspace-table">
       <thead><tr><th scope="col">{labels.common.emailAddress}</th><th scope="col">{labels.common.status}</th>
         <th scope="col">{labels.permissions.caseConversations}</th><th scope="col">{labels.invitations.expiresAt}</th>
@@ -110,13 +119,14 @@ export function StaffInvitationsPage() {
         <td data-label={labels.permissions.caseConversations}>{invitation.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</td>
         <td data-label={labels.invitations.expiresAt}><Timestamp value={invitation.expiresAt} /></td>
         <td data-label={labels.common.actions}>{['pending', 'expired'].includes(invitation.state) && <div className="workspace-actions">
-          <Button type="button" variant="secondary" onClick={() => open({ kind: 'resend', invitation })}>{labels.invitations.resend}</Button>
-          <Button type="button" variant="secondary" onClick={() => open({ kind: 'cancel', invitation })}>{labels.invitations.cancel}</Button>
+          <Button type="button" variant="secondary" onClick={event => open({ kind: 'resend', invitation }, event.currentTarget)}>{labels.invitations.resend}</Button>
+          <Button type="button" variant="secondary" onClick={event => open({ kind: 'cancel', invitation }, event.currentTarget)}>{labels.invitations.cancel}</Button>
         </div>}</td>
       </tr>)}</tbody>
     </table></div>}
     <ListControls records={records} />
     {selected && <MutationDialog title={title}
+      returnFocus={{ opener: selected.opener, fallbackRef: heading }}
       operation={action === 'invite' ? 'invite' : action === 'resend' ? 'resendInvitation' : 'cancelInvitation'}
       input={() => selected.kind === 'invite' ? { email: recipient, canHandleCaseConversations: permission }
         : { invitationId: selected.invitation.id, expectedRevision: selected.invitation.revision }}
@@ -145,13 +155,14 @@ export function StaffInvitationsPage() {
 export function AdminRemovalRequestsPage() {
   const { state, controller, labels } = useWorkspace();
   const records = useWorkspaceList<AdminRemoval>('listAdminRemovalRequests', 'requests');
-  const [selected, setSelected] = useState<{ request: AdminRemoval; consent: boolean } | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const [selected, setSelected] = useState<{ request: AdminRemoval; consent: boolean; opener: HTMLButtonElement } | null>(null);
   const [receipt, setReceipt] = useState<string | null>(null);
   if (state.phase !== 'active' || state.admission?.membership.role !== 'admin') return null;
   const viewer = state.admission.viewer.userId;
   function close() { setSelected(null); }
   function refresh() { close(); records.refresh(); }
-  return <Page title={labels.removal.title} receipt={receipt}>
+  return <Page title={labels.removal.title} headingRef={heading} receipt={receipt}>
     {records.rows.map(request => <article className="workspace-panel" key={request.id}>
       <dl>
         <dt>{labels.removal.target}</dt><dd><Identity member={request.target} /></dd>
@@ -162,12 +173,13 @@ export function AdminRemovalRequestsPage() {
           ? labels.removal.awaitingYourConfirmation : labels.states.removal[request.state]}</dd>
       </dl>
       {request.state === 'pending' && request.targetUserId === viewer && <div className="workspace-actions">
-        <Button type="button" variant="secondary" className="workspace-danger" onClick={() => { setReceipt(null); setSelected({ request, consent: true }); }}>{labels.removal.confirmMyRemoval}</Button>
-        <Button type="button" variant="secondary" onClick={() => { setReceipt(null); setSelected({ request, consent: false }); }}>{labels.removal.decline}</Button>
+        <Button type="button" variant="secondary" className="workspace-danger" onClick={event => { setReceipt(null); setSelected({ request, consent: true, opener: event.currentTarget }); }}>{labels.removal.confirmMyRemoval}</Button>
+        <Button type="button" variant="secondary" onClick={event => { setReceipt(null); setSelected({ request, consent: false, opener: event.currentTarget }); }}>{labels.removal.decline}</Button>
       </div>}
     </article>)}
     <ListControls records={records} />
     {selected && <MutationDialog title={selected.consent ? labels.removal.confirmMyRemoval : labels.removal.decline}
+      returnFocus={{ opener: selected.opener, fallbackRef: heading }}
       operation="respondToAdminRemoval" input={() => ({ removalRequestId: selected.request.id,
         expectedRevision: selected.request.revision, consent: selected.consent })}
       submitLabel={selected.consent ? labels.removal.confirmMyRemoval : labels.removal.decline}

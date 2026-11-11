@@ -797,6 +797,33 @@ describe('Staff case list', () => {
 });
 
 describe('Staff case detail', () => {
+  function deadlineClient(compiled, fetch) {
+    let deadline;
+    const signals = {
+      any: values => globalThis.AbortSignal.any(values),
+      timeout(milliseconds) {
+        assert.equal(milliseconds, 15_000);
+        deadline = new AbortController();
+        return deadline.signal;
+      },
+    };
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'fetch', 'DOMException', 'AbortSignal', compiled)(
+      loaded, loaded.exports, fetch, DOMException, signals,
+    );
+    return {
+      port: loaded.exports.createConversationHttpClient(),
+      expire() { deadline.abort(new DOMException('Synthetic deadline', 'TimeoutError')); },
+    };
+  }
+
+  function waitForAbort(signal) {
+    return new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  }
+
   describe('Controller', async () => {
     const compiled = await compileSource('conversation-controller');
     const compiledModule = { exports: {} };
@@ -1074,6 +1101,31 @@ describe('Staff case detail', () => {
           assert.equal(attempts.length, 2); assert.deepEqual(attempts[1], attempts[0]);
           assert.equal(f.controller.getSnapshot().notice, 'assigned');
         }
+      });
+      await t.test('assignment deadline exposes an explicit retry with the same serialized request', async () => {
+        const attempts = [];
+        const { port, expire } = deadlineClient(await compileSource('conversation-client'), (_endpoint, options) => {
+          attempts.push(options.body);
+          if (attempts.length === 1) return waitForAbort(options.signal);
+          return response({ viewerUserId: 'founder', grantId: 'saved-grant', taxFilingCaseRevision: 2 });
+        });
+        const { controller } = fixture({ assign: port.assign });
+        await controller.open('case-a');
+        await choose(controller);
+        const pending = controller.assignSupportStaff();
+        assert.equal(controller.getSnapshot().picker.submitting, true);
+        expire();
+        await pending;
+        const { picker, notice } = controller.getSnapshot();
+        assert.equal(picker.submitting, false);
+        assert.equal(picker.uncertain, true);
+        assert.equal(notice, 'assignmentFailed');
+        assert.equal(attempts.length, 1);
+        controller.setAssignmentReason('Do not change original');
+        await controller.retryAssignment();
+        assert.equal(attempts.length, 2);
+        assert.equal(attempts[1], attempts[0]);
+        assert.equal(controller.getSnapshot().notice, 'assigned');
       });
       await t.test('known assignment rejection permits correction and keeps notice and picker error consistent', async () => {
         for (const status of [400, 409]) {
@@ -1367,7 +1419,7 @@ describe('Staff case detail', () => {
       const calls = [];
       const result = { viewerUserId: 'founder', workspace: { taxFilingCase: { id: 'case' } } };
       const port = fixture(async (...args) => { calls.push(args); return response(result); })();
-      const abort = signal();
+      const caller = new AbortController();
       const inputs = {
         read: { taxFilingCaseId: 'case', after: '25' },
         team: { taxFilingCaseId: 'case', cursor: { userId: 'staff', supportRole: 'primary' } },
@@ -1378,15 +1430,16 @@ describe('Staff case detail', () => {
           expectedTaxFilingCaseRevision: 2, reason: 'Additional support', requestId: 'same-assignment-key' },
       };
       for (const [operation, input] of Object.entries(inputs)) {
-        assert.deepEqual(await port[operation](input, abort), result);
+        assert.deepEqual(await port[operation](input, caller.signal), result);
       }
+      caller.abort();
       for (const [[operation, input], [endpoint, options]] of Object.entries(inputs).map((row, index) => [row, calls[index]])) {
         assert.equal(endpoint, '/api/tax-filing-cases/workspace');
         assert.equal(options.method, 'POST');
         assert.equal(options.credentials, 'same-origin');
         assert.equal(options.cache, 'no-store');
         assert.equal(options.redirect, 'error');
-        assert.equal(options.signal, abort);
+        assert.equal(options.signal.aborted, true);
         assert.deepEqual(options.headers, { 'content-type': 'application/json', accept: 'application/json' });
         assert.deepEqual(JSON.parse(options.body), { operation, input });
       }
@@ -1473,6 +1526,42 @@ describe('Staff case detail', () => {
       });
       const controller = new AbortController(); controller.abort();
       await assert.rejects(port.read({ taxFilingCaseId: 'case' }, controller.signal), { name: 'AbortError' });
+    });
+
+    test('deadline before headers or during the response body is a transient failure', async () => {
+      for (const phase of ['headers', 'body']) {
+        let readingBody = false;
+        const caller = new AbortController();
+        const { port, expire } = deadlineClient(compiled, (_endpoint, { signal }) => {
+          if (phase === 'headers') return waitForAbort(signal);
+          return {
+            ok: true, redirected: false, headers: response(null).headers,
+            json() { readingBody = true; return waitForAbort(signal); },
+          };
+        });
+        const pending = port.read({ taxFilingCaseId: 'case' }, caller.signal);
+        await setImmediate();
+        assert.equal(readingBody, phase === 'body');
+        expire();
+        await assert.rejects(pending, {
+          statusCode: 503, message: 'Workspace request failed.', body: { code: 'WORKSPACE_REQUEST_FAILED' },
+        });
+        assert.equal(caller.signal.aborted, false);
+      }
+    });
+
+    test('caller cancellation rejects even a successful late body', async () => {
+      let finishBody;
+      const body = new Promise(resolve => { finishBody = resolve; });
+      const caller = new AbortController();
+      const result = { viewerUserId: 'founder', workspace: {} };
+      const port = fixture(() => ({ ok: true, redirected: false, headers: response(result).headers,
+        json: () => body }))();
+      const pending = port.read({ taxFilingCaseId: 'case' }, caller.signal);
+      await setImmediate();
+      caller.abort(new Error('Synthetic private cancellation detail'));
+      finishBody(result);
+      await assert.rejects(pending, { name: 'AbortError', message: 'The operation was aborted.' });
     });
   });
 

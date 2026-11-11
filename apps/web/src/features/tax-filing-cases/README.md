@@ -251,6 +251,10 @@ pnpm exec node --test tests/browser/case-conversation-handler.test.mjs
 
 The first two commands select the Staff list, Staff detail, and Account
 conversation sections. The third runs their shared server handler checks.
+The Staff detail tests simulate the 15-second deadline while awaiting headers
+and reading the response body. They check that caller cancellation stays
+distinct and that an explicit retry after an unconfirmed assignment sends the
+original request bytes.
 See [browser checks](../../../tests/browser/README.md) for section names and
 [database suites](../../../tests/database/README.md) for exact isolation and effects.
 The current [connected runner](../../../tests/browser/connected-auth-case.md) supports

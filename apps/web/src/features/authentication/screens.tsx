@@ -299,7 +299,7 @@ function RecoveryCodesPanel() {
         onChange={(event)=>{setCheckedVersion(event.target.checked ? controller.progress.recoveryVersion:null);action.setError('');}} />{t('acknowledge')}</label>
       <Actions><Button type='submit' disabled={action.pending || !hasCodes}>{t(action.pending ? 'pending':'continue')}<span aria-hidden='true'>→</span></Button></Actions>
     </form>
-    <Dialog open={regenerationOpen} onOpenChange={setRegenerationOpen}>
+    <Dialog open={regenerationOpen} onOpenChange={open => { if (open || !action.pending) setRegenerationOpen(open); }}>
       <DialogTrigger asChild><button type='button' className='authentication-secondary-link' disabled={action.pending}
         onClick={()=>{focusCodes.current=false;action.setError('');action.setNotice('');}}>{t('regenerate')}</button></DialogTrigger>
       <DialogContent className='authentication-dialog' overlayClassName='authentication-dialog-overlay'

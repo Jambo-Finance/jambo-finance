@@ -24,17 +24,27 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
   }
 
   async function request<T>(operation: Operation, input: object, signal: AbortSignal): Promise<T> {
+    const deadline = AbortSignal.timeout(15_000);
+    const requestSignal = AbortSignal.any([signal, deadline]);
+    function checkCancellation() {
+      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+      // The server may already have committed. The controller retains the original write for retry.
+      if (deadline.aborted) throw requestFailed(503);
+    }
+
+    checkCancellation();
     let response: Response;
     try {
       response = await fetch(endpoint, {
         method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ operation, input }), signal,
+        body: JSON.stringify({ operation, input }), signal: requestSignal,
       });
     } catch {
-      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+      checkCancellation();
       throw requestFailed(503);
     }
+    checkCancellation();
     if (!response.ok) throw requestFailed(response.status);
     if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '')) {
       throw requestFailed(502);
@@ -43,9 +53,10 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
     try {
       value = await response.json();
     } catch {
-      if (signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+      checkCancellation();
       throw requestFailed(502);
     }
+    checkCancellation();
     if (!record(value) || typeof value.viewerUserId !== 'string' || !value.viewerUserId
       || (operation === 'read' && !record(value.workspace))) {
       throw requestFailed(502);

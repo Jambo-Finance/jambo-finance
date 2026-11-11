@@ -94,7 +94,7 @@ function RecoveryFixture({ locale }: { locale: Locale }) {
     register: unavailable, checkEmail: unavailable, resendEmail: unavailable, verifyAuthenticator: unavailable,
     addPasskey: unavailable, skipPasskey() {},
     async regenerateRecoveryCodes(password) {
-      await new Promise(resolve => setTimeout(resolve, 250));
+      await new Promise(resolve => setTimeout(resolve, 2_000));
       if (password !== 'fixture-recovery-password') return { ok: false, message: 'native.passwordInvalid' };
       setVersion(value => value + 1); setAcknowledgedVersion(null); return { ok: true };
     },
