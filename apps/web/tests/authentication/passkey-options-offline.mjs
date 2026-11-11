@@ -21,7 +21,7 @@ const { APIError, createAuthEndpoint, isAPIError } = await import(apiUrl);
 const { betterAuth } = await import(pathToFileURL(require.resolve('better-auth/minimal')));
 const { memoryAdapter } = await import(pathToFileURL(require.resolve('better-auth/adapters/memory')));
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(require.resolve('better-auth')), '../package.json'), 'utf8')).version;
-assert.equal(packageVersion, '1.7.11');
+assert.equal(packageVersion, '1.7.19');
 const source = path.join(app, 'src/server/authentication/passkey-user-verification.ts');
 const sourceHash = createHash('sha256').update(await fs.readFile(source)).digest('hex');
 let networkAttempts = 0;

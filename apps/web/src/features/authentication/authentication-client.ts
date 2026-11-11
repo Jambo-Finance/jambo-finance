@@ -185,6 +185,9 @@ export function mapNativeAuthenticationError(
     if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(code ?? '')) return 'native.emailCodeUnconfirmed';
   }
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
+  if (operation === 'passkey' && (code === 'AUTHENTICATION_FAILED' || code === 'FAILED_TO_VERIFY_REGISTRATION')) {
+    return 'native.passkeyRequestUnconfirmed';
+  }
   if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
   if (code === 'INVALID_PASSWORD') {
     if (operation === 'credentials') return 'native.invalidCredentials';

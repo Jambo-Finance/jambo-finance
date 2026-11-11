@@ -332,6 +332,10 @@ test('unsupported or missing passkeys keep the neutral passkey key and other nat
     'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG']) {
     assert.equal(map({ error: { code } }, 'passkey'), 'native.passkeyUnavailable');
   }
+  for (const code of ['AUTHENTICATION_FAILED', 'FAILED_TO_VERIFY_REGISTRATION']) {
+    assert.equal(map({ error: { code, status: 400 } }, 'passkey'), 'native.passkeyRequestUnconfirmed');
+  }
+  assert.equal(map({ error: { code: 'AUTHENTICATION_FAILED', status: 400 } }, 'credentials'), 'native.invalidCredentials');
   const unchanged = {
     'native.invalidCredentials': ['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'],
     'native.codeInvalid': ['INVALID_CODE', 'INVALID_BACKUP_CODE'],

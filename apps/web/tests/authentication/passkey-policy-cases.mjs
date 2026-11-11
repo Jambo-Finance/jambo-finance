@@ -76,8 +76,9 @@ export async function checkPasskeyPolicy({
     const challenge = await options(registrations, jar, false);
     const before = await snapshot();
     const result = await registerCredential(credential.registration(challenge.data, { origin, userVerified: false }), jar, false);
-    assert.equal(result.status, 403);
-    assert.equal(result.data.code, 'PASSKEY_USER_VERIFICATION_REQUIRED');
+    // Better Auth now rejects missing device verification before the application hook.
+    assert.equal(result.status, 400);
+    assert.equal(result.data.code, 'FAILED_TO_VERIFY_REGISTRATION');
     assert.deepEqual(await snapshot(), before);
   });
   await check('native registration persists one credential without rotating its MFA-proven session', async () => {
@@ -96,8 +97,8 @@ export async function checkPasskeyPolicy({
     const jar = new CookieJar(), challenge = await options(authentications, jar, false);
     const before = await snapshot();
     const result = await request(authenticate, { response: credential.authentication(challenge.data, { origin, userVerified: false }) }, jar);
-    assert.equal(result.status, 403);
-    assert.equal(result.data.code, 'PASSKEY_USER_VERIFICATION_REQUIRED');
+    assert.equal(result.status, 400);
+    assert.equal(result.data.code, 'AUTHENTICATION_FAILED');
     assert.deepEqual(await snapshot(), before);
   });
   await check('UV-true passkey sign-in creates a fresh tracked session and preserves enabled TOTP', async () => {

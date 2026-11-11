@@ -40,7 +40,7 @@ const { createAuthMiddleware, isAPIError } = await import(pathToFileURL(appRequi
 const { symmetricDecrypt } = await import(pathToFileURL(appRequire.resolve('better-auth/crypto')));
 const { createOTP } = authRequire('@better-auth/utils/otp');
 const packageVersion = JSON.parse(await fs.readFile(path.resolve(path.dirname(appRequire.resolve('better-auth')), '../package.json'), 'utf8')).version;
-assert.equal(packageVersion, '1.7.11');
+assert.equal(packageVersion, '1.7.19');
 const modes = ['--authenticator-race', '--authenticator-disable', '--pending-challenge', '--authenticator-version', '--current-session', '--logout-confirmation', '--exact-batch-disposable', '--passkey-policy', '--password-reset', '--email-verification-otp', '--account-access'];
 const [mode, ...extraArguments] = process.argv.slice(2);
 assert(modes.includes(mode) && extraArguments.length === 0, 'Choose one supported suite through the authentication test runner');

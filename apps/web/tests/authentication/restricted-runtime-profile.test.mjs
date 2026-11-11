@@ -414,5 +414,5 @@ test('actual native Auth accepts the shared restricted runtime profile and expos
       await local.settle();
       await local.assertSourceUnchanged();
     });
-    t.diagnostic('Actual server.ts + Better Auth 1.7.11; captured invalid-domain mail; software WebAuthn only; no browser/hardware/provider/Neon claim.');
+    t.diagnostic('Actual server.ts + Better Auth 1.7.19; captured invalid-domain mail; software WebAuthn only; no browser/hardware/provider/Neon claim.');
   });
