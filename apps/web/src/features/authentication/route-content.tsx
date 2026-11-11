@@ -11,6 +11,7 @@ import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { authenticationRoutes, authenticationScreenForPathname } from './routes';
 import { isPasswordResetPathname } from './password-reset-state';
+import { authenticatorReplacementPath } from './authenticator-replacement-contract';
 import { defaultAuthenticationContinuation, hasSessionEndNotice, readAuthenticationContinuation, withAuthenticationContinuation } from './continuation';
 import { notifySessionChange } from './session-change';
 import { useToast } from '@/components/feedback/toast';
@@ -37,9 +38,9 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
     // or arbitrary query values from an earlier page.
     router.replace(withAuthenticationContinuation('/sign-in', continuation), { scroll: false });
   }, [sessionEnded, sessionEndedNotice.title, sessionEndedNotice.body, toast, router, continuation]);
-  // Reset pages use their own form state. Account-setup refresh/navigation must
-  // not replace an external reset-link return or retain its transient inputs.
-  if (isPasswordResetPathname(pathname)) return children;
+  // Password reset and authenticator replacement own their transient forms
+  // and destination independently of onboarding navigation.
+  if (isPasswordResetPathname(pathname) || pathname === authenticatorReplacementPath) return children;
   const requestedScreen = authenticationScreenForPathname(pathname);
   const initialScreen = requestedScreen === 'registration' || requestedScreen === 'email-verification'
     || requestedScreen === 'challenge' ? requestedScreen : 'sign-in';

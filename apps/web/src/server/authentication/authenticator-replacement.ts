@@ -7,6 +7,7 @@ import { APIError, isAPIError } from 'better-auth/api';
 import { symmetricDecrypt, symmetricEncrypt, type SecretConfig } from 'better-auth/crypto';
 import { and, eq, sql } from 'drizzle-orm';
 import { account, session, twoFactor, user, verification } from '../../database/authentication';
+import type { AuthenticatorReplacementViewer } from '../../features/authentication/authenticator-replacement-contract';
 import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
 import { resolveCurrentSession } from './current-session';
@@ -43,9 +44,13 @@ async function withReplacementAccess<Result>(
     expiresAt: Date;
     recheck(): Promise<{ checkedAt: Date; expiresAt: Date }>;
   }) => Promise<Result>,
+  expectedViewer?: AuthenticatorReplacementViewer,
 ): Promise<Result> {
   try {
     const binding = await resolveCurrentSession(headers);
+    if (expectedViewer && (binding.userId !== expectedViewer.userId || binding.sessionId !== expectedViewer.sessionId)) {
+      throw new APIError('CONFLICT', { code: 'SESSION_CHANGED' });
+    }
     const auth = await getAuthentication().$context;
     return await getDatabase().transaction(async transaction => {
       const [current] = await transaction.select({ email: user.email, version: user.authenticatorVersion })
@@ -93,7 +98,7 @@ async function requireBeforeDeadline(transaction: AuthenticationTransaction, dea
   if (result.rows[0]?.live !== true) throw changed();
 }
 
-export function beginAuthenticatorReplacement(headers: Headers, password: string) {
+export function beginAuthenticatorReplacement(headers: Headers, password: string, expectedViewer?: AuthenticatorReplacementViewer) {
   return withReplacementAccess(headers, async ({ transaction, binding, current, identifier, auth, expiresAt }) => {
     const [credential, extra] = await transaction.select({ hash: account.password }).from(account)
       .where(and(eq(account.userId, binding.userId), eq(account.providerId, 'credential'))).limit(2);
@@ -117,7 +122,7 @@ export function beginAuthenticatorReplacement(headers: Headers, password: string
     const totpURI = createOTP(base32.decode(seed), authenticatorOptions.totpOptions)
       .url(authenticatorOptions.issuer, `${current.email} (${attemptId.slice(0, 8)})`);
     return { attemptId, totpURI, expiresAt: expiresAt.toISOString() };
-  });
+  }, expectedViewer);
 }
 
 export async function confirmAuthenticatorReplacement(headers: Headers, attemptId: string, code: string): Promise<void> {

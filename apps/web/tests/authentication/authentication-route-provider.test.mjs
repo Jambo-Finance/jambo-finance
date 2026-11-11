@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { fileURLToPath, URL, URLSearchParams } from 'node:url';
+import { BroadcastChannel } from 'node:worker_threads';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
@@ -32,6 +33,7 @@ describe('Route provider', async () => {
   const setup = evaluate(await compiled('src/features/authentication/setup-state.ts'), {});
   const routes = evaluate(await compiled('src/features/authentication/routes.ts'), { './setup-state': setup });
   const reset = evaluate(await compiled('src/features/authentication/password-reset-state.ts'), {});
+  const replacement = evaluate(await compiled('src/features/authentication/authenticator-replacement-contract.ts'), {});
   const sessionController = evaluate(await compiled('src/features/staff-session/controller.ts'), {});
   const sessionChangeSource = await compiled('src/features/authentication/session-change.ts');
   const routeSource = await compiled('src/features/authentication/route-content.tsx');
@@ -92,6 +94,7 @@ describe('Route provider', async () => {
       './flow-provider': { AuthenticationFlowProvider: FlowProvider },
       './routes': routes,
       './password-reset-state': reset,
+      './authenticator-replacement-contract': replacement,
       './continuation': continuation,
       '@/features/general-support/sign-in-entry': { GeneralSupportSignInEntry: () => null },
     };
@@ -189,6 +192,26 @@ describe('Route provider', async () => {
     }
   });
 
+  test('a session-change notification reaches the peer without refreshing its source', { timeout: 2000 }, async () => {
+    const { connectSessionChanges } = evaluate(sessionChangeSource, { '@/features/staff-session/controller': sessionController },
+      {}, BroadcastChannel);
+    const received = Promise.withResolvers();
+    const answered = Promise.withResolvers();
+    let sourceReads = 0;
+    const source = connectSessionChanges(() => { sourceReads++; answered.resolve(); });
+    const peer = connectSessionChanges(() => received.resolve());
+    try {
+      source.notify();
+      await received.promise;
+      peer.notify();
+      await answered.promise;
+      assert.equal(sourceReads, 1, 'Only the peer broadcast triggers the source to reread.');
+    } finally {
+      source.close();
+      peer.close();
+    }
+  });
+
   test('each selected internal continuation is used only after routed Auth completion', () => {
     for (const next of ['/account', '/staff', '/staff/account']) {
       const f = fixture({ search: new URLSearchParams({ next }).toString() });
@@ -257,8 +280,8 @@ describe('Route provider', async () => {
     assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in');
   });
 
-  test('password-reset pages keep their independent children and never mount the routed flow provider', () => {
-    for (const pathname of ['/forgot-password', '/reset-password']) {
+  test('password reset and authenticator replacement keep their independent children', () => {
+    for (const pathname of ['/forgot-password', '/reset-password', '/replace-authenticator']) {
       const f = fixture({ pathname, search: 'next=/staff&token=reset-private' });
       assert.equal(f.provider(), 'route-child');
       assert.deepEqual(f.calls, []);
@@ -365,7 +388,7 @@ describe('Sign-in completion', async () => {
   }
 
   function fixture({ status = { state: 'signed-out' }, completeExistingSession = false, reauthenticationKey,
-    refreshOncePerReturn = false, initiallyFocused = true } = {}) {
+    refreshOncePerReturn = false, initiallyFocused = true, refreshOnForeground = true, reauthenticationBaseline } = {}) {
     const effects = [], cleanups = [], completed = [], published = [];
     let snapshot = { status, screen: 'sign-in', loading: false, unavailable: false, busy: false,
       logoutUnconfirmed: false, reauthenticating: false, emailVerification: 'not-requested',
@@ -404,6 +427,7 @@ describe('Sign-in completion', async () => {
       'qrcode.react': { QRCodeSVG: () => null },
       './flow-context': { AuthenticationFlowContext: () => null },
       './authentication-client': { createAuthenticationClient: () => ({}) },
+      './authentication-response': { readAuthenticationResponse: response => response.json() },
       './flow-store': { createAuthenticationFlowStore: () => store, authenticationServerSnapshot: snapshot },
     };
     const loaded = { exports: {} };
@@ -414,7 +438,8 @@ describe('Sign-in completion', async () => {
       return dependencies[name];
     }, window, document);
     const element = loaded.exports.AuthenticationFlowProvider({ origin: 'https://synthetic.example.invalid', locale: 'en',
-      children: null, initialScreen: 'sign-in', completeExistingSession, reauthenticationKey, refreshOncePerReturn,
+      children: null, initialScreen: 'sign-in', completeExistingSession, reauthenticationKey, refreshOncePerReturn, refreshOnForeground,
+      reauthenticationBaseline,
       onComplete: value => completed.push(value), onSessionChange: value => published.push(value) });
     const controller = element.props.value;
     function mountEffects() {
@@ -440,6 +465,29 @@ describe('Sign-in completion', async () => {
       unmount: unmountEffects,
     };
   }
+
+  test('inline replacement sign-in does not refresh a pending challenge on foreground return', async () => {
+    const f = fixture({ reauthenticationKey: 'replace-authenticator', refreshOnForeground: false, refreshOncePerReturn: true });
+    await Promise.resolve();
+    assert.equal(f.statusReads(), 1);
+    f.visibility('hidden');
+    f.visibility('visible');
+    f.windowEvent('focus');
+    assert.equal(f.statusReads(), 1);
+    f.operation(authenticated('new-session'));
+    await f.controller.native.verifyChallenge('123456', 'totp');
+    assert.equal(f.completed[0].session.id, 'new-session');
+  });
+
+  test('inline reauthentication can reuse the host entry receipt without another status fetch', async () => {
+    const f = fixture({ reauthenticationKey: 'replace-authenticator', reauthenticationBaseline: authenticated('old-session'),
+      refreshOnForeground: false, refreshOncePerReturn: true });
+    f.replayEffects();
+    await Promise.resolve();
+    f.windowEvent('focus');
+    assert.equal(f.statusReads(), 0);
+    assert.deepEqual(f.completed, []);
+  });
 
   test('completed password, TOTP and passkey sign-in finish without a setup-complete click', async () => {
     for (const operation of ['signIn', 'verifyChallenge', 'signInWithPasskey']) {

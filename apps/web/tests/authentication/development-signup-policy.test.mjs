@@ -72,6 +72,7 @@ async function fixture(authenticationOrigin = origin) {
     if (name === 'next/server') return { after(promise) { background.push(promise); } };
     if (name === '../../database/authentication') return {};
     if (name === '../database') return { getDatabase: () => rows };
+    if (name === './authenticator-replacement-plugin') return { authenticatorReplacementPlugin: plugin('offline-replacement-boundary') };
     if (name === './development-signup-policy') return policy;
     // This memory fixture isolates signup admission and retained link behavior;
     // the real OTP transaction/hooks run in the disposable PostgreSQL suite.

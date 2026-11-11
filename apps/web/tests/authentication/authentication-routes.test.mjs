@@ -3,10 +3,10 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 
-const { Request, Response } = globalThis;
+const { AbortController, ReadableStream, Request, Response, TextEncoder } = globalThis;
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const typescript = requireApp('typescript');
@@ -25,6 +25,7 @@ const sources = await Promise.all([
   'src/configuration/authentication-access.ts',
   'src/app/api/auth/[...all]/route.ts',
   'src/app/api/onboarding/[...action]/route.ts',
+  'src/server/authentication/authenticator-replacement-plugin.ts',
 ].map(async filename => typescript.transpileModule(await readFile(path.join(app, filename), 'utf8'), {
   compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
 }).outputText));
@@ -37,7 +38,7 @@ function evaluate(source, env, require) {
 
 // Evaluate the saved route modules, replacing only their external runtime edge.
 // An accidental import/factory call is visible without DB, secrets or network.
-function loadRoute(kind, overrides = {}) {
+function loadRoute(kind, overrides = {}, createNativeHandler) {
   const env = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: origin, ...overrides };
   for (const name of ['BETTER_AUTH_SECRET', 'DATABASE_URL', 'AWS_PROFILE']) {
     Object.defineProperty(env, name, { get() { return assert.fail(`${name} must not be read by HTTP admission.`); } });
@@ -45,12 +46,14 @@ function loadRoute(kind, overrides = {}) {
   const boundary = evaluate(sources[0], env, name => { assert.equal(name, 'node:net'); return { isIP }; });
   const state = { runtimeImports: 0, factories: 0, nativeRequests: [], onboardingRequests: [] };
   const authentication = {};
+  const handleNative = createNativeHandler?.(boundary);
   const routes = evaluate(sources[kind === 'native' ? 1 : 2], env, name => {
     if (name === '@/configuration/authentication-access') return boundary;
     if (name === 'better-auth/next-js') return { toNextJsHandler(auth) {
       assert.equal(auth, authentication);
       const handler = async request => {
         state.nativeRequests.push(request);
+        if (handleNative) return handleNative(request);
         return new Response('native-handler', { headers: { 'Set-Cookie': 'synthetic=opaque; HttpOnly; SameSite=Lax' } });
       };
       return { GET: handler, POST: handler };
@@ -362,4 +365,173 @@ test('password reset exposes only its selected methods and the native token call
     assert.equal((await routes.GET(profile.make(callback, 'GET', { origin: 'https://foreign.invalid' }))).status, 404);
     assert.equal(state.runtimeImports, count);
   }
+});
+
+describe('Authenticator replacement transport', () => {
+  const prefix = '/api/auth/authenticator-replacement';
+  const viewer = { userId: 'synthetic-viewer', sessionId: 'synthetic-session' };
+  const attemptId = '11111111-2222-4333-8444-555555555555';
+  const startBody = { password: 'synthetic-password', expectedViewer: viewer };
+  const requestHeaders = { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin',
+    'x-forwarded-for': '127.0.0.1', cookie: 'synthetic=opaque' };
+
+  async function fixture() {
+    const [nativeAuth, nativeApi, nativeMemory] = await Promise.all([
+      import(requireApp.resolve('better-auth/minimal')),
+      import(requireApp.resolve('better-auth/api')),
+      import(requireApp.resolve('better-auth/adapters/memory')),
+    ]);
+    const calls = [];
+    const staged = { attemptId, totpURI: 'otpauth://totp/Synthetic?secret=TESTONLY', expiresAt: '2030-01-01T00:00:00.000Z' };
+    const rows = { user: [], account: [], session: [], verification: [], rateLimit: [] };
+    const services = {
+      async beginAuthenticatorReplacement(headers, password, expectedViewer) {
+        calls.push({ operation: 'start', cookie: headers.get('cookie'), password, expectedViewer });
+        if (password === 'invalid-password') {
+          throw new nativeApi.APIError('BAD_REQUEST', { code: 'INVALID_PASSWORD', message: 'private diagnostic' });
+        }
+        return { ...staged, neverExpose: 'synthetic internal field' };
+      },
+      async confirmAuthenticatorReplacement(headers, id, code) {
+        calls.push({ operation: 'confirm', cookie: headers.get('cookie'), id, code });
+        if (code === '000000') throw new Error('private exception');
+      },
+      async cancelAuthenticatorReplacement(headers, id) {
+        calls.push({ operation: 'cancel', cookie: headers.get('cookie'), id });
+      },
+    };
+    const makeRoutes = () => loadRoute('native', {}, boundary => {
+      const { authenticatorReplacementPlugin } = evaluate(sources[3], {}, name => {
+        if (name === 'server-only') return {};
+        if (name === '../../configuration/authentication-access') return boundary;
+        if (name === 'better-auth/api') return nativeApi;
+        if (name === './authenticator-replacement') return services;
+        assert.fail(`Unexpected replacement plugin dependency: ${name}`);
+      });
+      return nativeAuth.betterAuth({
+        baseURL: origin, secret: 'Synthetic-Replacement-Transport-Secret-9-Only!',
+        database: nativeMemory.memoryAdapter(rows), plugins: [authenticatorReplacementPlugin()],
+        rateLimit: { enabled: true, storage: 'database' }, logger: { disabled: true }, telemetry: { enabled: false },
+      }).handler;
+    }).routes;
+    const routes = makeRoutes();
+    const post = (operation, body, headers, target = routes) => target.POST(new Request(`${origin}${prefix}/${operation}`, {
+      method: 'POST', headers: { host: 'localhost:3000', origin, ...requestHeaders, ...headers }, body,
+    }));
+    return { calls, rows, staged, makeRoutes, routes, post };
+  }
+
+  test('admits only exact same-origin POST paths across each configured transport', async () => {
+    for (const profile of [
+      { settings: {}, make: request, origin },
+      { settings: ngrokSettings, make: ngrokRequest, origin: ngrokOrigin },
+      { settings: deployedSettings, make: deployedRequest, origin: deployedOrigin },
+    ]) {
+      const { routes, state } = loadRoute('native', profile.settings);
+      for (const operation of ['start', 'confirm', 'cancel']) {
+        const url = `${prefix}/${operation}`;
+        assert.equal((await routes.POST(profile.make(url, 'POST'))).status, 200);
+        assert.equal(state.nativeRequests.at(-1).url, profile.origin + url);
+        for (const [method, suffix, headers] of [
+          ['GET', '', {}], ['HEAD', '', {}], ['DELETE', '', {}], ['POST', '/', {}], ['POST', '?unused=value', {}],
+          ['POST', '', { origin: 'https://foreign.invalid' }], ['POST', '', { 'sec-fetch-site': 'cross-site' }],
+        ]) assert.equal((await routes[method](profile.make(url + suffix, method, headers))).status, 404);
+      }
+      assert.equal((await routes.POST(profile.make(`${prefix}/replace`, 'POST'))).status, 404);
+      assert.equal(state.runtimeImports, 3);
+    }
+  });
+
+  test('mounted actions return only documented receipts, with no cookies or redirects', async () => {
+    const f = await fixture();
+    for (const [operation, input, expected] of [
+      ['start', startBody, f.staged], ['confirm', { attemptId, code: '012345' }, { success: true }],
+      ['cancel', { attemptId }, { success: true }],
+    ]) {
+      const response = await f.post(operation, JSON.stringify(input));
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+      assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(response.headers.get('set-cookie'), null);
+      assert.equal(response.headers.get('location'), null);
+      assert.deepEqual(await response.json(), expected);
+    }
+    assert.deepEqual(f.calls, [
+      { operation: 'start', cookie: requestHeaders.cookie, password: startBody.password, expectedViewer: viewer },
+      { operation: 'confirm', cookie: requestHeaders.cookie, id: attemptId, code: '012345' },
+      { operation: 'cancel', cookie: requestHeaders.cookie, id: attemptId },
+    ]);
+    const rejected = await f.post('start', JSON.stringify({ ...startBody, password: 'invalid-password' }));
+    assert.equal(rejected.status, 400);
+    assert.deepEqual(await rejected.json(), { code: 'INVALID_PASSWORD' });
+    const unavailable = await f.post('confirm', JSON.stringify({ attemptId, code: '000000' }));
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { code: 'AUTHENTICATOR_REPLACEMENT_UNAVAILABLE' });
+  });
+
+  test('rejects malformed and unbounded input before calling replacement services', async () => {
+    const f = await fixture();
+    for (const [operation, body, headers, status] of [
+      ['start', JSON.stringify({ ...startBody, userId: 'extra' }), {}, 400],
+      ['start', JSON.stringify({ ...startBody, expectedViewer: { userId: viewer.userId } }), {}, 400],
+      ['start', JSON.stringify(startBody), { 'content-type': 'text/plain' }, 415],
+      ['confirm', '{', {}, 400],
+      ['confirm', JSON.stringify({ attemptId, code: '012345' }), { 'content-length': '4097' }, 413],
+      ['confirm', JSON.stringify({ attemptId, code: '012345' }), { 'content-length': '0' }, 400],
+      ['confirm', 'x'.repeat(4097), {}, 413],
+      ['confirm', JSON.stringify({ attemptId, code: '12345x' }), {}, 400],
+      ['confirm', JSON.stringify({ attemptId, code: '012345\n' }), {}, 400],
+      ['cancel', JSON.stringify({ attemptId }), { 'content-encoding': 'gzip' }, 415],
+      ['cancel', JSON.stringify({ attemptId: 'wrong' }), {}, 400],
+      ['cancel', JSON.stringify({ attemptId: `${attemptId}\n` }), {}, 400],
+      ['cancel', new Uint8Array([0xc3, 0x28]), {}, 400],
+    ]) {
+      const response = await f.post(operation, body, headers);
+      assert.equal(response.status, status);
+      assert.deepEqual(await response.json(), { code: 'INVALID_REQUEST' });
+    }
+    assert.equal(f.calls.length, 0);
+  });
+
+  test('an aborted upload cancels its reader without calling the service', async () => {
+    const f = await fixture();
+    const controller = new AbortController();
+    let sent = false;
+    let canceled = false;
+    const body = new ReadableStream({
+      pull(stream) {
+        if (sent) return;
+        sent = true;
+        stream.enqueue(new TextEncoder().encode('{'));
+        controller.abort();
+      },
+      cancel() { canceled = true; },
+    }, { highWaterMark: 0 });
+    const response = await f.routes.POST(new Request(`${origin}${prefix}/start`, {
+      method: 'POST', headers: { host: 'localhost:3000', origin, ...requestHeaders },
+      body, signal: controller.signal, duplex: 'half',
+    }));
+    assert.equal(response.status, 400);
+    assert.equal(canceled, true);
+    assert.equal(f.calls.length, 0);
+  });
+
+  test('native quotas are shared across instances and reject before parsing or executing a blocked action', async () => {
+    const f = await fixture();
+    for (let i = 0; i < 5; i++) assert.equal((await f.post('start', JSON.stringify(startBody))).status, 200);
+    const anotherInstance = f.makeRoutes();
+    const blockedBody = new ReadableStream({ pull() { assert.fail('A limited request body must not be read.'); } }, { highWaterMark: 0 });
+    const blocked = await anotherInstance.POST(new Request(`${origin}${prefix}/start`, {
+      method: 'POST', headers: { host: 'localhost:3000', origin, ...requestHeaders }, body: blockedBody, duplex: 'half',
+    }));
+    assert.equal(blocked.status, 429);
+    const retryAfter = Number(blocked.headers.get('x-retry-after'));
+    assert(retryAfter > 0 && retryAfter <= 60);
+    assert.equal(blocked.headers.get('cache-control'), 'private, no-store');
+    assert.equal(f.calls.length, 5);
+    assert.equal(f.rows.rateLimit.length, 1);
+    assert.equal((await f.post('cancel', JSON.stringify({ attemptId }), {}, anotherInstance)).status, 200);
+    assert.equal(f.rows.rateLimit.length, 2);
+  });
 });

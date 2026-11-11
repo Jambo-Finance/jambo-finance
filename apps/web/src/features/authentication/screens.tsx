@@ -431,7 +431,7 @@ function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}
   </div>;
 }
 
-function SignInChallengePanel() {
+function SignInChallengePanel({ allowRecoveryCode = true }: { allowRecoveryCode?: boolean } = {}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
@@ -453,10 +453,10 @@ function SignInChallengePanel() {
           required disabled={action.pending || native.busy} />}
     <Messages error={action.error} notice={action.notice} />
     <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
-    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+    {allowRecoveryCode && <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
       onClick={()=>{setMethod(method === 'totp' ? 'recovery-code' : 'totp');action.setError('');}}>
       {t(method === 'totp' ? 'useRecovery' : 'useAuthenticator')}
-    </button>
+    </button>}
     <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
       onClick={()=>native.navigate('sign-in')}>{t('backToSignIn')}</button>
   </form>;
@@ -469,9 +469,10 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen, presentation = 'page' }: {
+export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true }: {
   screen: AuthenticationScreen;
   presentation?: 'page' | 'dialog';
+  allowRecoveryCode?: boolean;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -497,7 +498,8 @@ export function OnboardingScreenContent({ screen, presentation = 'page' }: {
     {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
     {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
-    {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : <Panel /> : <div className='authentication-form'>
+    {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : screen === 'challenge'
+      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>
         : <Button asChild><Link href='/register'>{common('start')}</Link></Button>}</Actions>

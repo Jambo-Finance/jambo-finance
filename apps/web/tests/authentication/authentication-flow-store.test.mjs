@@ -39,8 +39,8 @@ function account(overrides = {}) {
     session: { id: 'session-one', factorMethod: null }, authenticator: 'absent',
     recoveryCodesVersion: null, recoveryCodesAcknowledgedVersion: null, hasPasskey: false, setupComplete: false, ...overrides };
 }
-function fixture(initial = account(), initialScreen) {
-  const state = { status: initial, calls: [], lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
+function fixture(initial = account(), initialScreen, initialStatus) {
+  const state = { status: initial, calls: [], statusReads: 0, lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
   const call = name => { state.calls.push(name); };
   const client = {
     async signUp() { call('signUp'); return { data: { token: 'NEVER-RETAIN-TOKEN', emailVerification: 'requested' } }; },
@@ -69,6 +69,7 @@ function fixture(initial = account(), initialScreen) {
   };
   const store = createAuthenticationFlowStore({ client,
     async readStatus() {
+      state.statusReads++;
       if (state.readFailure) throw new Error('Synthetic transport outage.');
       if (state.nextRead) { const pending = state.nextRead; state.nextRead = null; return pending; }
       return structuredClone(state.status);
@@ -77,7 +78,7 @@ function fixture(initial = account(), initialScreen) {
       call('acknowledge'); assert.equal(version, state.status.recoveryCodesVersion);
       state.status = { ...state.status, recoveryCodesAcknowledgedVersion: version, setupComplete: state.status.authenticator === 'verified' };
       return state.lostAck ? { error: { code: 'REQUEST_UNCONFIRMED' } } : { data: { ok: true } };
-    }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen });
+    }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen, initialStatus });
   return { state, client, store };
 }
 async function enrolled() {
@@ -602,6 +603,27 @@ test('a success-shaped sign-in receipt cannot finish reauthentication using the 
   client.signIn = async () => ({ data: {} });
   assert.equal((await store.signIn('fixture@example.invalid', 'synthetic')).ok, false);
   assert.equal(store.getSnapshot().reauthenticating, true); assert.equal(store.getSnapshot().screen, 'sign-in');
+});
+
+test('a seeded reauthentication still requires a live receipt with a different session', async () => {
+  const old = account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+    recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true,
+    session: { id: 'old-session', factorMethod: 'totp' } });
+  const { store, client, state } = fixture(old, 'sign-in', old);
+  store.invalidate(); // React's effect replay keeps the original sign-in baseline.
+  store.startReauthentication();
+  assert.equal(store.getSnapshot().status.session.id, 'old-session');
+  assert.equal(state.statusReads, 0);
+  client.signIn = async () => ({ data: {} });
+  assert.deepEqual(await store.signIn('fixture@example.invalid', 'synthetic'),
+    { ok: false, message: 'native.requestUnconfirmed' });
+  assert.equal(state.statusReads, 1);
+  assert.equal(store.getSnapshot().reauthenticating, true);
+  state.status = { ...old, session: { id: 'fresh-session', factorMethod: 'totp' } };
+  assert.deepEqual(await store.signIn('fixture@example.invalid', 'synthetic'), { ok: true });
+  assert.equal(state.statusReads, 2);
+  assert.equal(store.getSnapshot().status.session.id, 'fresh-session');
+  assert.equal(store.getSnapshot().reauthenticating, false);
 });
 
 test('anonymous email-return and challenge URLs select forms without claiming authentication', async () => {

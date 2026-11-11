@@ -9,6 +9,7 @@ import { after } from 'next/server';
 import * as authenticationSchema from '../../database/authentication';
 import { getDatabase } from '../database';
 import { serializeAuthenticatorOperations } from './authenticator';
+import { authenticatorReplacementPlugin } from './authenticator-replacement-plugin';
 import { requireDevelopmentSignupEmail } from './development-signup-policy';
 import { sendPasswordResetEmail, sendVerificationEmail } from './email';
 import { createEmailVerificationOTP, requireEmailVerificationOTPPurpose } from './email-verification-otp';
@@ -116,6 +117,7 @@ function createAuthentication() {
 
     plugins: [
       references.sessionReferenceTracking(),
+      authenticatorReplacementPlugin(),
       guardPasswordOperations(runAuthenticationTransaction),
       createEmailVerificationOTP(runAuthenticationTransaction),
       ...authenticationOptions.plugins.map((plugin) =>

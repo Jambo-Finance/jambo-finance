@@ -32,7 +32,7 @@ const config: NextConfig = {
     ].map(hostname => hostname.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
       : '127\\.0\\.0\\.1|\\[::1\\]';
     return [{
-      source: '/:locale(en|sw)/:page(register|verify-email|sign-in|challenge|forgot-password|reset-password|setup-authenticator|recovery-codes|setup-passkey|setup-complete)',
+      source: '/:locale(en|sw)/:page(register|verify-email|sign-in|challenge|forgot-password|reset-password|setup-authenticator|recovery-codes|setup-passkey|setup-complete|replace-authenticator)',
       has: [{ type: 'header' as const, key: 'host', value: `(?:${localAliases}):${port}` }],
       destination: `${origin}/:locale/:page`,
       permanent: false,

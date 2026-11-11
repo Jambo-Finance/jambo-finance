@@ -175,6 +175,7 @@ export function createAuthenticationFlowStore(options: {
   readStatus(): Promise<unknown>;
   acknowledge(version: string): Promise<AuthenticationRequestResult>;
   callbackURL: string;
+  initialStatus?: AccountSetupStatus;
   initialScreen?:
     | 'registration'
     | 'sign-in'
@@ -183,9 +184,11 @@ export function createAuthenticationFlowStore(options: {
 }) {
   // Anonymous URLs choose only an entry form. Native challenge verification is
   // still responsible for the signed cookie and current challenge generation.
+  const initialSession = options.initialStatus ? { status: options.initialStatus, loading: false } : {};
   const flowState = createStore<AuthenticationFlowSnapshot>(() =>
     Object.freeze({
       ...authenticationServerSnapshot,
+      ...initialSession,
       screen: options.initialScreen ?? 'registration',
       challengePending: options.initialScreen === 'challenge',
     }),
@@ -408,6 +411,7 @@ export function createAuthenticationFlowStore(options: {
           : (options.initialScreen ?? 'sign-in');
       update({
         ...authenticationServerSnapshot,
+        ...initialSession,
         screen,
         challengePending: screen === 'challenge',
       });

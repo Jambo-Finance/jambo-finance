@@ -198,13 +198,21 @@ const nativePostPaths = new Set([
   '/api/auth/passkey/verify-registration', '/api/auth/passkey/verify-authentication',
 ]);
 
+export const authenticatorReplacementEndpoints = {
+  start: '/authenticator-replacement/start',
+  confirm: '/authenticator-replacement/confirm',
+  cancel: '/authenticator-replacement/cancel',
+} as const;
+const authenticatorReplacementPaths = new Set(Object.values(authenticatorReplacementEndpoints).map(path => `/api/auth${path}`));
+
 /** Expose only the selected native endpoint/method pairs at this instance. */
 export function isAllowedAuthenticationEndpoint(request: Request): boolean {
   if (!isAuthenticationRequest(request)) return false;
-  return allowedNativeEndpoint(request.method, new URL(request.url).pathname);
+  return allowedNativeEndpoint(request.method, new URL(request.url));
 }
 
-function allowedNativeEndpoint(method: string, pathname: string): boolean {
+function allowedNativeEndpoint(method: string, { pathname, search, hash }: URL): boolean {
+  if (authenticatorReplacementPaths.has(pathname)) return method === 'POST' && !search && !hash;
   // The maintained reset email visits one token segment before returning to its
   // trusted localized page. Token validity/expiry still belongs to Better Auth.
   const resetLink = /^\/api\/auth\/reset-password\/[A-Za-z0-9_-]{1,512}$/.test(pathname);
@@ -218,7 +226,7 @@ export function admitAuthenticationRequest(
   surface: 'native' | 'onboarding',
 ): Request | undefined {
   const url = new URL(request.url);
-  const allowed = surface === 'native' ? allowedNativeEndpoint(request.method, url.pathname)
+  const allowed = surface === 'native' ? allowedNativeEndpoint(request.method, url)
     : surface === 'onboarding' && (
       (request.method === 'GET' && url.pathname === '/api/onboarding/status')
       || (request.method === 'POST' && url.pathname === '/api/onboarding/acknowledge-recovery-codes')
@@ -230,5 +238,5 @@ export function admitAuthenticationRequest(
 }
 
 export function isAuthenticationPagePath(pathname: string): boolean {
-  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|challenge|forgot-password|reset-password|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
+  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|challenge|forgot-password|reset-password|replace-authenticator|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
 }

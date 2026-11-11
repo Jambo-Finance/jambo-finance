@@ -21,8 +21,8 @@ export default function proxy(request: NextRequest) {
 
   const response = handleLocaleRouting(new NextRequest(request, { headers }));
 
-  // Apply before document parsing: reset tokens must not become image/link referrers.
-  if (/^(?:\/(?:en|sw))?\/reset-password\/?$/.test(request.nextUrl.pathname)) {
+  // Apply before document parsing on pages that handle credential changes.
+  if (/^(?:\/(?:en|sw))?\/(?:reset-password|replace-authenticator)\/?$/.test(request.nextUrl.pathname)) {
     response.headers.set('Referrer-Policy', 'no-referrer');
     response.headers.set('Cache-Control', 'private, no-store');
   }

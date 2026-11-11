@@ -5,40 +5,21 @@ import { QRCodeSVG } from 'qrcode.react';
 import type { Locale } from '@/localization/routing';
 import { AuthenticationFlowContext, type AuthenticationFlowController } from './flow-context';
 import { createAuthenticationClient, type AuthenticationRequestResult } from './authentication-client';
+import { readAuthenticationResponse } from './authentication-response';
 import type { AccountSetupStatus } from './contracts';
 import { createAuthenticationFlowStore, manualAuthenticatorKey, authenticationServerSnapshot } from './flow-store';
 
-async function readResponse(response: Response): Promise<unknown> {
-  // A proxy error must not pass HTML or an unbounded diagnostics body into UI.
-  const contentType = response.headers.get('content-type')?.split(';', 1)[0];
-  if (contentType !== 'application/json' || !response.body) throw new Error('Unconfirmed setup response.');
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    while (true) {
-      const part = await reader.read();
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > 16_384) { await reader.cancel(); throw new Error('Unconfirmed setup response.'); }
-      chunks.push(part.value);
-    }
-  } finally { reader.releaseLock(); }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as unknown;
-}
-
-export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, completeExistingSession = false, refreshOncePerReturn = false, onComplete, onSignOut, onSessionChange }: {
+export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, refreshOncePerReturn = false, refreshOnForeground = true, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
   initialScreen?: 'registration' | 'sign-in' | 'email-verification' | 'challenge';
   verificationReturnPath?: string;
   reauthenticationKey?: string | number;
+  reauthenticationBaseline?: AccountSetupStatus;
   completeExistingSession?: boolean;
   refreshOncePerReturn?: boolean;
+  refreshOnForeground?: boolean;
   onComplete?: (status: AccountSetupStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: AccountSetupStatus | null) => void;
@@ -48,19 +29,21 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   const mounted = useRef(false);
   const completedSession = useRef<string | null>(null);
   const [completeOnEntry] = useState(completeExistingSession);
+  const [initialStatus] = useState(reauthenticationKey === undefined ? undefined : reauthenticationBaseline);
   useEffect(() => { callbacks.current = { onComplete, onSignOut, onSessionChange }; }, [onComplete, onSignOut, onSessionChange]);
   const [store] = useState(() => {
     const client = createAuthenticationClient(origin);
     return createAuthenticationFlowStore({
       client,
       initialScreen,
+      initialStatus,
       callbackURL: verificationReturnPath === '/' ? `${origin}/?onboarding=sign-in` : `${origin}${verificationReturnPath}`,
       async readStatus() {
         const response = await fetch(`${origin}/api/onboarding/status`, {
           credentials: 'include', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(15_000),
         });
         if (!response.ok) throw new Error('Setup status is unavailable.');
-        return readResponse(response);
+        return readAuthenticationResponse(response);
       },
       async acknowledge(recoveryCodesVersion): Promise<AuthenticationRequestResult> {
         try {
@@ -69,7 +52,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
             headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recoveryCodesVersion }),
             signal: AbortSignal.timeout(15_000),
           });
-          const result = await readResponse(response);
+          const result = await readAuthenticationResponse(response);
           if (!response.ok) return { error: { status: response.status,
             code: result && typeof result === 'object' && 'code' in result && typeof result.code === 'string' ? result.code : 'UNAVAILABLE' } };
           return { data: result };
@@ -135,7 +118,9 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     const refreshOnEntry = async () => {
       // A development effect replay can clean up before a request is sent.
       if (refreshOncePerReturn) await Promise.resolve();
-      if (!active) return;
+      // The host already read this session before opening inline sign-in.
+      // Only native sign-in completion can publish a verified new session.
+      if (!active || initialStatus) return;
       const result = await store.refresh();
       if (active && result.ok && completeOnEntry) completeCurrentSession();
     };
@@ -154,9 +139,11 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       if (document.visibilityState === 'visible') restore();
       else markDeparture();
     };
-    if (refreshOncePerReturn) window.addEventListener('blur', markDeparture);
-    window.addEventListener('focus', restore);
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (refreshOnForeground) {
+      if (refreshOncePerReturn) window.addEventListener('blur', markDeparture);
+      window.addEventListener('focus', restore);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
       active = false;
       mounted.current = false;
@@ -165,7 +152,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       window.removeEventListener('focus', restore);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [store, completeOnEntry, completeCurrentSession, refreshOncePerReturn]);
+  }, [store, completeOnEntry, completeCurrentSession, initialStatus, refreshOncePerReturn, refreshOnForeground]);
 
   useEffect(() => {
     if (reauthenticationKey !== undefined) {
