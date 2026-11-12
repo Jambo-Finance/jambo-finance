@@ -67,6 +67,44 @@ test('ZeptoMail sends one message with the configured Lark Reply-To and tracking
   assert.equal(await sender(syntheticMail), 'zeptomail:req-synthetic');
 });
 
+test('ZeptoMail selects a message Reply-To before the configured default and honors omission', async () => {
+  const override = 'support@jambofinance.com';
+  const overridden = { replyToAddress: override };
+  const settings = readZeptoMailSettings(zeptoEnvironment);
+  const scenarios = [
+    [settings.replyToAddress, overridden, override],
+    [undefined, overridden, override],
+    [settings.replyToAddress, { omitReplyTo: true }, undefined],
+    [settings.replyToAddress, { ...overridden, omitReplyTo: true }, undefined],
+    [undefined, {}, undefined],
+  ];
+  for (const [replyToAddress, message, expected] of scenarios) {
+    let payload;
+    const sender = createZeptoMailSender({ ...settings, replyToAddress }, async (_, request) => {
+      payload = JSON.parse(request.body);
+      return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+    });
+    assert.equal(await sender({ ...syntheticMail, ...message }), 'zeptomail:req-synthetic');
+    if (expected) assert.deepEqual(payload.reply_to, [{ address: expected }]);
+    else assert.equal(Object.hasOwn(payload, 'reply_to'), false);
+  }
+});
+
+test('ZeptoMail rejects an invalid per-message Reply-To before submitting', async () => {
+  let requests = 0;
+  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => {
+    requests++;
+    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+  });
+  for (const replyToAddress of ['', 'one@example.invalid,two@example.invalid',
+    'one@example.invalid\r\nBcc: two@example.invalid', ['one@example.invalid']]) {
+    await assert.rejects(sender({ ...syntheticMail, replyToAddress }), {
+      message: 'Email Reply-To must contain one mailbox address.',
+    });
+  }
+  assert.equal(requests, 0);
+});
+
 test('ZeptoMail settings reject an unapproved endpoint, malformed token or multiple mailboxes', () => {
   for (const value of ['https://cpaas.zoho.com.example.invalid/v1.1/email', 'http://cpaas.zoho.com/v1.1/email',
     'https://cpaas.zoho.com/v1.1/email?test=1', 'https://private@cpaas.zoho.com/v1.1/email', undefined]) {

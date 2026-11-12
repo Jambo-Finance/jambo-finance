@@ -71,20 +71,23 @@ test('authorized notice saves ZeptoMail acceptance, then boss acknowledgement re
   assert.equal(f.calls.accepted[0].id, 'zeptomail:req-worker-fixture');
   assert.equal(requests.length, 1);
   assert.equal(requests[0].client_reference, base.id);
-  assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
+  assert.deepEqual(requests[0].reply_to, [{ address: 'support@jambofinance.com' }]);
   const logs = JSON.stringify(f.calls.logs);
   assert.ok(!logs.includes(base.recipientEmail));
   assert.ok(!logs.includes('req-worker-fixture'));
   assert.ok(!logs.includes(base.ticketId));
 });
 
-test('support receipt and resolution notices keep the configured Lark Reply-To', async () => {
-  for (const kind of ['received', 'resolved']) {
+test('all General Support notices use the support mailbox with the configured From', async () => {
+  for (const kind of ['received', 'staff-reply', 'resolved']) {
     const f = fixture({ kind });
     const requests = captureZeptoMail(f);
     assert.equal((await f.process(base.id)).state, 'accepted');
     assert.equal(requests.length, 1);
-    assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
+    assert.deepEqual(requests[0].from, { address: 'worker@example.invalid' });
+    assert.deepEqual(requests[0].reply_to, [{ address: 'support@jambofinance.com' }]);
+    assert.deepEqual(requests[0].to, [{ email_address: { address: base.recipientEmail } }]);
+    assert.equal(requests[0].client_reference, base.id);
   }
 });
 
@@ -116,6 +119,7 @@ test('proof code decrypts only after current eligibility and is absent from meta
   const requests = captureZeptoMail(f);
   assert.equal((await f.process(base.id)).state, 'accepted');
   assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].from, { address: 'worker@example.invalid' });
   assert.equal(Object.hasOwn(requests[0], 'reply_to'), false);
   assert.ok(requests[0].htmlbody.includes('987654'));
   assert.ok(!JSON.stringify(f.calls.logs).includes('987654'));

@@ -59,6 +59,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     if (ineligible) return finishSkip(ineligible);
     let message: EmailMessage;
     try {
+      const isGeneralSupportNotice = record.kind === 'received' || record.kind === 'staff-reply' || record.kind === 'resolved';
       const code = record.kind === 'proof-code'
         ? decryptProofCode(record.encryptedPayload ?? '', record, options.deliveryKey) : undefined;
       const rendered = record.kind === 'case-reply'
@@ -69,6 +70,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
         ...rendered,
         clientReference: record.id,
         omitReplyTo: record.kind === 'proof-code',
+        ...(isGeneralSupportNotice ? { replyToAddress: 'support@jambofinance.com' } : {}),
       };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();

@@ -7,6 +7,7 @@ export type EmailMessage = Readonly<{
   html?: string;
   clientReference?: string;
   omitReplyTo?: boolean;
+  replyToAddress?: string;
 }>;
 
 export type ZeptoMailSettings = Readonly<{
@@ -72,7 +73,14 @@ async function readReceipt(response: Response, signal: AbortSignal): Promise<unk
 }
 
 export function createZeptoMailSender(settings: ZeptoMailSettings, request = globalThis.fetch) {
-  return async ({ to, subject, text, html, clientReference, omitReplyTo }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+  return async ({
+    to, subject, text, html, clientReference, omitReplyTo, replyToAddress,
+  }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+    if (!omitReplyTo && replyToAddress !== undefined
+      && (typeof replyToAddress !== 'string' || !singleAddress.test(replyToAddress))) {
+      throw new Error('Email Reply-To must contain one mailbox address.');
+    }
+    const replyTo = omitReplyTo ? undefined : replyToAddress ?? settings.replyToAddress;
     const timeout = AbortSignal.timeout(10_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let response: Response;
@@ -89,7 +97,7 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
           from: { address: settings.fromAddress },
           to: [{ email_address: { address: to } }],
           subject, textbody: text, htmlbody: html || undefined,
-          reply_to: !omitReplyTo && settings.replyToAddress ? [{ address: settings.replyToAddress }] : undefined,
+          reply_to: replyTo ? [{ address: replyTo }] : undefined,
           client_reference: clientReference,
           track_opens: false,
           track_clicks: false,
