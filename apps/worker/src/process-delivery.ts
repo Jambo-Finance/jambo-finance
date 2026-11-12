@@ -64,7 +64,12 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       const rendered = record.kind === 'case-reply'
         ? decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey)
         : await renderDeliveryEmail(record, now(), code);
-      message = { to: record.recipientEmail, ...rendered, clientReference: record.id };
+      message = {
+        to: record.recipientEmail,
+        ...rendered,
+        clientReference: record.id,
+        omitReplyTo: record.kind === 'proof-code',
+      };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();
       options.log?.({ event: 'mail.outcome', deliveryId, state: 'failed', reason: 'payload-invalid' });

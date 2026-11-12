@@ -22,6 +22,18 @@ const base = {
   attemptToken: '44444444-4444-4444-8444-444444444444', leaseExpiresAt: new Date('2030-01-01T00:01:00Z'), replayCount: 0,
 };
 
+function captureZeptoMail(fixture) {
+  const requests = [];
+  const settings = readZeptoMailSettings({ ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+    ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key',
+    ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.invalid' });
+  fixture.setSend(createZeptoMailSender(settings, async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-worker-fixture' });
+  }));
+  return requests;
+}
+
 function fixture(changes = {}) {
   let record = { ...base, ...changes };
   const calls = { sent: [], eligibility: 0, accepted: [], skipped: [], failed: [], logs: [] };
@@ -51,25 +63,29 @@ function fixture(changes = {}) {
 
 test('authorized notice saves ZeptoMail acceptance, then boss acknowledgement retry does not resend', async () => {
   const f = fixture();
-  const settings = readZeptoMailSettings({ ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
-    ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key',
-    ZEPTOMAIL_REPLY_TO_ADDRESS: 'accounts@jambofinance.com' });
-  let request;
-  f.setSend(createZeptoMailSender(settings, async (_, init) => {
-    request = JSON.parse(init.body);
-    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-worker-fixture' });
-  }));
+  const requests = captureZeptoMail(f);
   assert.equal((await f.process(base.id)).state, 'accepted');
   assert.equal((await f.process(base.id)).state, 'already-terminal');
   assert.equal(f.calls.sent.length, 1);
   assert.equal(f.calls.eligibility, 2);
   assert.equal(f.calls.accepted[0].id, 'zeptomail:req-worker-fixture');
-  assert.equal(request.client_reference, base.id);
-  assert.deepEqual(request.reply_to, [{ address: 'accounts@jambofinance.com' }]);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].client_reference, base.id);
+  assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
   const logs = JSON.stringify(f.calls.logs);
   assert.ok(!logs.includes(base.recipientEmail));
   assert.ok(!logs.includes('req-worker-fixture'));
   assert.ok(!logs.includes(base.ticketId));
+});
+
+test('support receipt and resolution notices keep the configured Lark Reply-To', async () => {
+  for (const kind of ['received', 'resolved']) {
+    const f = fixture({ kind });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(base.id)).state, 'accepted');
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
+  }
 });
 
 test('current recipient is rechecked after rendering and loss prevents external send', async () => {
@@ -97,8 +113,11 @@ test('proof code decrypts only after current eligibility and is absent from meta
     expiresAt: new Date('2030-01-01T00:10:00Z') };
   proof.encryptedPayload = encryptProofCode('987654', proof, key);
   const f = fixture(proof);
+  const requests = captureZeptoMail(f);
   assert.equal((await f.process(base.id)).state, 'accepted');
-  assert.ok(f.calls.sent[0].html.includes('987654'));
+  assert.equal(requests.length, 1);
+  assert.equal(Object.hasOwn(requests[0], 'reply_to'), false);
+  assert.ok(requests[0].htmlbody.includes('987654'));
   assert.ok(!JSON.stringify(f.calls.logs).includes('987654'));
   const expired = fixture({ ...proof, expiresAt: new Date('2029-12-31T23:59:59Z') });
   assert.equal((await expired.process(base.id)).reason, 'expired');

@@ -23,6 +23,13 @@ const compiledTransport = typescript.transpileModule(transportSource, {
 });
 assert.equal(compiledTransport.diagnostics.filter(item => item.category === typescript.DiagnosticCategory.Error).length, 0);
 
+const authenticationSource = await readFile(path.join(app, 'src/server/authentication/email.ts'), 'utf8');
+const compiledAuthentication = typescript.transpileModule(authenticationSource, {
+  fileName: 'authentication/email.ts', reportDiagnostics: true,
+  compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
+});
+assert.equal(compiledAuthentication.diagnostics.filter(item => item.category === typescript.DiagnosticCategory.Error).length, 0);
+
 function fixture(overrides = {}) {
   const requests = [];
   let handler = async () => accepted('req-synthetic');
@@ -51,7 +58,22 @@ function fixture(overrides = {}) {
       return transport.exports;
     }, { env },
   );
-  return { ...loaded.exports, requests, setHandler(value) { handler = value; } };
+  const authentication = { exports: {} };
+  const authenticationDependencies = {
+    'server-only': {},
+    '../email': loaded.exports,
+    '../../email/copy': { getEmailContent() {}, getEmailVerificationCodeContent() {} },
+    '../../email/render': { async renderEmail() {
+      return { subject: 'Synthetic Auth subject', text: 'Synthetic Auth body' };
+    } },
+  };
+  new Function('exports', 'module', 'require', compiledAuthentication.outputText)(
+    authentication.exports, authentication, specifier => {
+      assert.ok(Object.hasOwn(authenticationDependencies, specifier), 'Unexpected Auth mail dependency');
+      return authenticationDependencies[specifier];
+    },
+  );
+  return { ...loaded.exports, ...authentication.exports, requests, setHandler(value) { handler = value; } };
 }
 
 const accepted = requestId => globalThis.Response.json({ data: [{ code: 'EM_104' }], request_id: requestId });
@@ -85,6 +107,20 @@ test('the web sender submits to ZeptoMail and carries the configured Lark Reply-
     subject: message.subject, textbody: message.text, htmlbody: message.html,
     reply_to: [{ address: 'accounts@jambofinance.com' }], track_opens: false, track_clicks: false,
   });
+});
+
+test('verification links, OTPs and password resets omit the configured Lark Reply-To', async () => {
+  const f = fixture({ ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.invalid' });
+  const user = { email: message.to };
+  await f.sendVerificationEmail({ user, url: 'https://example.invalid/verify' });
+  await f.sendEmailVerificationOTP({ email: user.email, otp: '012345', type: 'email-verification' });
+  await f.sendPasswordResetEmail({ user, url: 'https://example.invalid/reset' });
+  assert.equal(f.requests.length, 3);
+  for (const { payload } of f.requests) {
+    assert.equal(Object.hasOwn(payload, 'reply_to'), false);
+    assert.deepEqual(payload.from, { address: 'accounts@example.invalid' });
+    assertTrackingDisabled(payload);
+  }
 });
 
 test('a text-only web message keeps its configured Reply-To', async () => {

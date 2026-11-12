@@ -50,7 +50,7 @@ test('reset callback uses the shared reset template and only the native link and
   assert.ok(rendered.sentAt instanceof Date);
   assert.equal(Object.hasOwn(rendered, 'token'), false);
   assert.deepEqual(f.calls[2], { type: 'send', input: { to: 'synthetic@example.invalid',
-    subject: 'Synthetic subject', text: 'Synthetic text', html: '<p>Synthetic HTML</p>' } });
+    subject: 'Synthetic subject', text: 'Synthetic text', html: '<p>Synthetic HTML</p>', omitReplyTo: true } });
 });
 
 test('absent or invalid reset language defaults to English without trusting cookies or body flags', async () => {

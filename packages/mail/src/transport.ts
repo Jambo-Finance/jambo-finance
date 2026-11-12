@@ -6,6 +6,7 @@ export type EmailMessage = Readonly<{
   text: string;
   html?: string;
   clientReference?: string;
+  omitReplyTo?: boolean;
 }>;
 
 export type ZeptoMailSettings = Readonly<{
@@ -71,7 +72,7 @@ async function readReceipt(response: Response, signal: AbortSignal): Promise<unk
 }
 
 export function createZeptoMailSender(settings: ZeptoMailSettings, request = globalThis.fetch) {
-  return async ({ to, subject, text, html, clientReference }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+  return async ({ to, subject, text, html, clientReference, omitReplyTo }: EmailMessage, signal?: AbortSignal): Promise<string> => {
     const timeout = AbortSignal.timeout(10_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let response: Response;
@@ -88,7 +89,7 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
           from: { address: settings.fromAddress },
           to: [{ email_address: { address: to } }],
           subject, textbody: text, htmlbody: html || undefined,
-          reply_to: settings.replyToAddress ? [{ address: settings.replyToAddress }] : undefined,
+          reply_to: !omitReplyTo && settings.replyToAddress ? [{ address: settings.replyToAddress }] : undefined,
           client_reference: clientReference,
           track_opens: false,
           track_clicks: false,
