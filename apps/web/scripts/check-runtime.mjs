@@ -1,9 +1,11 @@
 // One-shot deployment preflight. It never imports the app, migrates or sends mail.
+import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 import process from 'node:process';
 import { fileURLToPath, URL } from 'node:url';
 
 const canonicalOrigin = 'https://jambofinance.com';
+const mailEndpoint = 'https://cpaas.zoho.com/v1.1/email';
 const forbiddenKeys = [
   'JAMBO_LOCAL_AUTH_ENABLED', 'JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN',
   'MIGRATION_DATABASE_URL', 'DATABASE_URL_UNPOOLED', 'FOUNDER_PROVISION_PASSWORD',
@@ -12,7 +14,8 @@ const forbiddenKeys = [
 ];
 const limits = [
   'Configuration checks do not prove the selected Neon branch or shared Auth-key compatibility.',
-  'Readiness checks do not prove complete schema/grants, SES authorization, delivery or credential renewal.',
+  'Purpose-key checks do not prove independent generation or compatibility with existing proofs and queued ciphertext.',
+  'Readiness checks do not prove complete schema/grants, ZeptoMail token authorization, Agent limits or delivery.',
 ];
 
 function scalar(value) {
@@ -22,7 +25,16 @@ function scalar(value) {
 
 function email(value) {
   return scalar(value) && value.length <= 320
-    && /^[^@\s<>,]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(value);
+    && /^[^@\s<>,;]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/i.test(value);
+}
+
+// Match the maintained mail library's canonical base64 32-byte key contract.
+// Keep this checker dependency-free: CI runs it before installing packages.
+function purposeKey(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return false;
+  const decoded = Buffer.from(value, 'base64');
+  try { return decoded.length === 32 && decoded.toString('base64') === value; }
+  finally { decoded.fill(0); }
 }
 
 function database(value) {
@@ -54,30 +66,35 @@ export function validateRuntime(env) {
   const checks = {
     canonicalOrigin: check('BETTER_AUTH_URL_INVALID', env.BETTER_AUTH_URL === canonicalOrigin),
     authSecret: check('BETTER_AUTH_SECRET_INVALID', scalar(env.BETTER_AUTH_SECRET) && env.BETTER_AUTH_SECRET.length >= 32),
+    // Outbound mail links are independent of per-instance Auth transport. This
+    // deployed website has one selected public origin; local/ngrok keep theirs.
+    mailOrigin: check('PUBLIC_APP_ORIGIN_INVALID', env.PUBLIC_APP_ORIGIN === canonicalOrigin),
+    mailDeliveryKey: check('MAIL_DELIVERY_KEY_INVALID', purposeKey(env.MAIL_DELIVERY_KEY)),
+    supportProofKey: check('GENERAL_SUPPORT_PROOF_KEY_INVALID', purposeKey(env.GENERAL_SUPPORT_PROOF_KEY)),
     databaseUrl: check('DATABASE_URL_INVALID', Boolean(database(env.DATABASE_URL))),
-    awsRegion: check('AWS_REGION_INVALID', env.AWS_REGION === 'us-east-2'),
-    sesSender: check('SES_FROM_ADDRESS_INVALID', env.SES_FROM_ADDRESS === 'accounts@jambofinance.com'),
-    sesConfigurationSet: check('SES_CONFIGURATION_SET_INVALID', scalar(env.SES_CONFIGURATION_SET)
-      && /^[A-Za-z0-9_-]{1,64}$/.test(env.SES_CONFIGURATION_SET)),
+    mailEndpoint: check('ZEPTOMAIL_API_URL_INVALID', env.ZEPTOMAIL_API_URL === mailEndpoint),
+    mailFrom: check('ZEPTOMAIL_FROM_ADDRESS_INVALID', env.ZEPTOMAIL_FROM_ADDRESS === 'accounts@jambofinance.com'),
+    mailToken: check('ZEPTOMAIL_SEND_TOKEN_INVALID', scalar(env.ZEPTOMAIL_SEND_TOKEN)
+      && /^[\x21-\x7e]+$/.test(env.ZEPTOMAIL_SEND_TOKEN)),
+    mailReplyTo: check('ZEPTOMAIL_REPLY_TO_ADDRESS_INVALID', env.ZEPTOMAIL_REPLY_TO_ADDRESS === undefined
+      || env.ZEPTOMAIL_REPLY_TO_ADDRESS === '' || email(env.ZEPTOMAIL_REPLY_TO_ADDRESS)),
     productionRuntime: check('RUNTIME_CONSTANTS_INVALID', env.NODE_ENV === 'production'
       && env.HOSTNAME === '0.0.0.0' && env.PORT === '3000'),
     noOperatorOverrides: check('FORBIDDEN_RUNTIME_OVERRIDE', forbiddenKeys.every(key => env[key] === undefined)),
   };
-  for (const key of ['SES_REPLY_TO_ADDRESS', 'SES_FEEDBACK_ADDRESS']) {
-    check(`${key}_INVALID`, env[key] === undefined || env[key] === '' || email(env[key]));
+  const encodedAuthSecret = typeof env.BETTER_AUTH_SECRET === 'string'
+    ? Buffer.from(env.BETTER_AUTH_SECRET, 'utf8').toString('base64') : undefined;
+  checks.distinctPurposeKeys = checks.mailDeliveryKey && checks.supportProofKey
+    && env.MAIL_DELIVERY_KEY !== env.GENERAL_SUPPORT_PROOF_KEY
+    && [env.MAIL_DELIVERY_KEY, env.GENERAL_SUPPORT_PROOF_KEY]
+      .every(value => value !== env.BETTER_AUTH_SECRET && value !== encodedAuthSecret);
+  if (checks.mailDeliveryKey && checks.supportProofKey) {
+    check('PURPOSE_KEYS_REUSED', checks.distinctPurposeKeys);
   }
-  const access = scalar(env.AWS_ACCESS_KEY_ID);
-  const secret = scalar(env.AWS_SECRET_ACCESS_KEY);
-  const token = scalar(env.AWS_SESSION_TOKEN);
-  const supplied = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN']
-    .some(key => env[key] !== undefined);
-  checks.environmentCredentials = check('AWS_ENV_CREDENTIALS_INCOMPLETE', !supplied
-    || (access && secret && (env.AWS_SESSION_TOKEN === undefined || token)));
   return {
     ok: errors.length === 0,
     mode: 'config',
     checks,
-    credentialSource: supplied ? 'environment-pair' : 'external-provider-required',
     errors,
     limits,
   };
@@ -90,23 +107,10 @@ function defaultDatabaseClient(options) {
   return new Client(options);
 }
 
-async function defaultCredentials(env) {
-  const require = createRequire(new URL('./server.js', import.meta.url));
-  const { SESv2Client } = require('@aws-sdk/client-sesv2');
-  const client = new SESv2Client({ region: env.AWS_REGION });
-  try { return await client.config.credentials(); }
-  finally { client.destroy(); }
-}
-
-/** Dependency injection keeps fixtures offline; the CLI alone uses runtime providers. */
-export async function checkReadiness(env, {
-  createDatabaseClient = defaultDatabaseClient,
-  resolveCredentials = defaultCredentials,
-  now = Date.now,
-} = {}) {
+export async function checkReadiness(env, { createDatabaseClient = defaultDatabaseClient } = {}) {
   const result = { ...validateRuntime(env), mode: 'readiness' };
   result.checks = { ...result.checks, databaseConnection: false, databaseIdentity: false,
-    restrictedDatabaseRole: false, credentialsResolved: false };
+    restrictedDatabaseRole: false };
   if (!result.ok) return result;
 
   const expected = database(env.DATABASE_URL);
@@ -151,19 +155,6 @@ export async function checkReadiness(env, {
     }
   }
   if (databaseError && !result.errors.includes('DATABASE_READINESS_FAILED')) result.errors.push('DATABASE_READINESS_FAILED');
-  if (result.errors.length === 0) {
-    try {
-      const credentials = await resolveCredentials(env);
-      const expiration = credentials?.expiration;
-      if (!scalar(credentials?.accessKeyId) || !scalar(credentials?.secretAccessKey)
-        || (credentials.sessionToken !== undefined && !scalar(credentials.sessionToken))
-        || (expiration !== undefined && (!(expiration instanceof Date)
-          || !Number.isFinite(expiration.getTime()) || expiration.getTime() <= now()))) throw new Error();
-      result.checks.credentialsResolved = true;
-    } catch {
-      result.errors.push('AWS_CREDENTIAL_RESOLUTION_FAILED');
-    }
-  }
   result.ok = result.errors.length === 0;
   return result;
 }

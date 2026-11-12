@@ -162,5 +162,8 @@ test('Case cleanup job is excluded by its exact deterministic ID from reviewed r
   assert.equal(calls[0].sql.split("mail_delivery.kind!='case-reply' OR j.id<>$4::uuid").length - 1, 2);
   assert.ok(!calls[0].sql.includes('start_after'));
   assert.ok(calls[0].sql.includes("j.state='failed'"));
+  assert.ok(calls[0].sql.includes("j.state='completed' AND j.output->>'reason'=$5"));
+  assert.ok(calls[0].sql.includes("mail_delivery.last_failure_code='transport-failed'"));
+  assert.equal(calls[0].values[4], 'provider-acceptance-uncertain');
   assert.ok(calls[0].sql.includes("j.state IN ('created','retry','active')"));
 });

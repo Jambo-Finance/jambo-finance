@@ -90,7 +90,10 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   const serverVersion = (await owner.query('SHOW server_version')).rows[0].server_version;
   assert.match(serverVersion, /^18\./, 'This registered-chain rehearsal requires existing PostgreSQL18 server tools.');
   t.diagnostic(`PostgreSQL ${serverVersion}; registered0000–0010 chain`);
-  const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+  const activeJournal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+  // This historical acceptance keeps its exact0010 boundary as the active
+  // application chain gains separately tested additive modules.
+  const journal = { ...activeJournal, entries: activeJournal.entries.slice(0, 11) };
   assert.deepEqual(journal.entries.map((entry) => entry.tag), [
     '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
     '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
@@ -268,6 +271,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
   const passkeyFolder = await migrationPrefix(8);
   const policyFolder = await migrationPrefix(9);
   const workspaceFolder = await migrationPrefix(10);
+  const intakeFolder = await migrationPrefix(11);
   async function authShape(tables = authTables) {
     return (await owner.query(`SELECT c.relname,
       (SELECT json_agg(json_build_object('name', a.attname, 'type', format_type(a.atttypid,a.atttypmod),
@@ -455,7 +459,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       const beforeRows = await retainedRows(), beforeShape = await authShape(retained), beforeAction = await actionCheck();
       const prefixHistory = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
       assert.equal(prefixHistory.length, 10);
-      await migrate(migrationDatabase, { migrationsFolder });
+      await migrate(migrationDatabase, { migrationsFolder: intakeFolder });
       const afterShape = await authShape(retained), afterAction = await actionCheck();
       assert.doesNotMatch(beforeAction, /intake\.(created|saved)/);
       assert.match(afterAction, /intake\.created/);
@@ -470,7 +474,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
       const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
       assert.equal(history.length, 11);
       assert.deepEqual(history.slice(0, 10), prefixHistory);
-      assert.deepEqual(history, readMigrationFiles({ migrationsFolder })
+      assert.deepEqual(history, readMigrationFiles({ migrationsFolder: intakeFolder })
         .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
       const tables = (await owner.query("SELECT tablename,tableowner FROM pg_tables WHERE schemaname='public'")).rows;
       assert.equal(tables.length, 21);
@@ -480,7 +484,7 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
         assert.equal((await migrationPool.query(`SELECT count(*)::int AS n FROM "${table}"`)).rows[0].n, 0,
           'Schema migration must not create intake answers or command receipts');
       }
-      await migrate(migrationDatabase, { migrationsFolder });
+      await migrate(migrationDatabase, { migrationsFolder: intakeFolder });
       assert.deepEqual((await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
       assert.deepEqual(await retainedRows(), beforeRows);
       assert.deepEqual(await authShape(retained), afterShape);
@@ -769,8 +773,8 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     finally { await owner.query('DROP TRIGGER fixture_fail_reference ON session_reference'); await owner.query('DROP FUNCTION fixture_fail_reference()'); }
     assert.equal((await owner.query('SELECT count(*)::int AS n FROM session')).rows[0].n, before);
   });
-  await t.test('all eleven active migration hashes retain the original nine and ten prefixes and0008 Auth shape', async () => {
-    const expected = readMigrationFiles({ migrationsFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+  await t.test('the eleven-entry historical prefix retains the original nine and ten prefixes and0008 Auth shape', async () => {
+    const expected = readMigrationFiles({ migrationsFolder: intakeFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
     const history = (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
     assert.equal(history.length, 11);
     assert.deepEqual(history, expected);

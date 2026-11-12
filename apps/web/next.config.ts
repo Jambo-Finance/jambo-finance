@@ -15,9 +15,9 @@ const config: NextConfig = {
   output: 'standalone',
   outputFileTracingRoot: path.join(__dirname, '../..'),
   // The one-shot runtime checker uses the same installed server dependencies.
-  serverExternalPackages: ['pg', '@aws-sdk/client-sesv2'],
+  serverExternalPackages: ['pg'],
   outputFileTracingIncludes: {
-    '/api/auth/*': ['node_modules/pg', 'node_modules/@aws-sdk/client-sesv2'],
+    '/api/auth/*': ['node_modules/pg'],
   },
   redirects() {
     const origin = getLocalAuthenticationOrigin();

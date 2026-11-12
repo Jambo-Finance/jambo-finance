@@ -142,6 +142,69 @@ describe('Guest support', () => {
       assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.controller.getSnapshot().code, '');
     });
 
+    test('a lost committed challenge response restores the original challenge without requesting another code', async () => {
+      let committedRequestId, originalChallengeId;
+      const f = fixture({
+        challenge: (input, _signal, _server, result) => {
+          committedRequestId = input.requestId;
+          originalChallengeId = result('challenge', input).challenge.id;
+          f.advance(25_000);
+          throw failure();
+        },
+        status: (input, _signal, _server, result) => {
+          if (input.challengeRequestId) assert.equal(input.challengeRequestId, committedRequestId);
+          return result('status', input);
+        },
+        verify: (input, _signal, _server, result) => {
+          assert.equal(input.challengeId, originalChallengeId);
+          return result('verify', input);
+        },
+      });
+      await f.controller.refresh();
+      f.controller.edit({ email: 'guest@example.invalid' });
+      await f.controller.sendCode();
+      assert.equal(f.controller.getSnapshot().phase, 'challenge');
+      assert.equal(f.controller.getSnapshot().challenge.id, originalChallengeId);
+      assert.equal(f.controller.getSnapshot().uncertain, false);
+      assert.equal(f.controller.nextDelay(), 35_000);
+      f.advance(34_999);
+      f.controller.tick();
+      assert.equal(f.controller.getSnapshot().resendReady, false);
+      f.advance(1);
+      f.controller.tick();
+      assert.equal(f.controller.getSnapshot().resendReady, true);
+      assert.equal(f.controller.nextDelay(), 540_000);
+      f.controller.edit({ code: '123456' });
+      await f.controller.verify();
+      assert.equal(f.controller.getSnapshot().phase, 'compose');
+      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'verify']);
+    });
+
+    test('concealment aborts a challenge recovery probe and a late result cannot replace a newer challenge', async () => {
+      const probe = deferred(), entered = deferred();
+      const f = fixture({
+        challenge: (input, _signal, _server, result) => { result('challenge', input); throw failure(); },
+        status: (input, signal, _server, result) => {
+          if (!input.challengeRequestId) return result('status', input);
+          entered.resolve(signal);
+          return probe.promise;
+        },
+      });
+      await f.controller.refresh();
+      f.controller.edit({ email: 'guest@example.invalid' });
+      const sending = f.controller.sendCode(), signal = await entered.promise;
+      const original = f.status(), newerChallengeId = identifier(900);
+      f.controller.conceal('bindingChanged');
+      concealed(f.controller);
+      assert.equal(signal.aborted, true);
+      f.server.challenge = { ...f.server.challenge, id: newerChallengeId };
+      await f.controller.refresh();
+      probe.resolve(original);
+      assert.equal(await sending, null);
+      assert.equal(f.controller.getSnapshot().challenge.id, newerChallengeId);
+      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'status']);
+    });
+
     test('concealment aborts old reads and late success or denial cannot replace a newer proof', async () => {
       for (const reject of [false, true]) {
         const gate = deferred(), entered = deferred(); let reads = 0;

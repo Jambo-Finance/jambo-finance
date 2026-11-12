@@ -11,7 +11,6 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
-    "@aws-sdk/client-sesv2": "3.1153.0",
     "@better-auth/passkey": "1.7.19",
     "@better-auth/utils": "0.5.1",
     "better-auth": "1.7.19",

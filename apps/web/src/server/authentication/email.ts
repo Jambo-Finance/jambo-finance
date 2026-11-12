@@ -32,6 +32,7 @@ async function sendAuthenticationEmail(
   await sendEmail({
     to: user.email,
     ...message,
+    omitReplyTo: true,
   });
 }
 
@@ -62,5 +63,5 @@ export async function sendEmailVerificationOTP(
     verificationCode: data.otp,
     sentAt: new Date(),
   });
-  await sendEmail({ to: data.email, ...message });
+  await sendEmail({ to: data.email, ...message, omitReplyTo: true });
 }

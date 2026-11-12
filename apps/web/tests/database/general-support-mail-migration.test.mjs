@@ -7,6 +7,7 @@ import test from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 import { renderQueueConstruction } from '@jambo-finance/mail/migrations';
 import { createFixture } from './fixture.mjs';
+import { copyIntakeMigrationPrefix } from './migration-prefix.mjs';
 import { currentGeneralSupportMailSnapshot } from './general-support-mail-fixture.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -22,7 +23,9 @@ test('saved G1c application and library migration candidates preserve populated 
   t.after(() => fixture.close());
   const pool = fixture.pool;
   t.diagnostic(`Owned socket fixture ${fixture.directory}; saved SQL only, no retained target`);
-  await migrate(drizzle({ client: pool }), { migrationsFolder: path.join(app, 'migrations') });
+  const activeJournal = await readFile(path.join(app, 'migrations/meta/_journal.json'), 'utf8');
+  const prefix = await copyIntakeMigrationPrefix(fixture.directory);
+  await migrate(drizzle({ client: pool }), { migrationsFolder: prefix });
   for (const statement of statements(await draft('general-support.sql'))) await pool.query(statement);
   const { rows: oldTables } = await pool.query(`SELECT c.relname,c.oid::text FROM pg_class c
     JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p') ORDER BY c.relname`);
@@ -112,6 +115,6 @@ test('saved G1c application and library migration candidates preserve populated 
   });
   await t.test('draft rehearsal leaves the eleven-entry application journal unchanged', async () => {
     assert.deepEqual((await pool.query('SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
-    assert.equal(JSON.parse(await readFile(path.join(app, 'migrations/meta/_journal.json'), 'utf8')).entries.length, 11);
+    assert.equal(await readFile(path.join(app, 'migrations/meta/_journal.json'), 'utf8'), activeJournal);
   });
 });
