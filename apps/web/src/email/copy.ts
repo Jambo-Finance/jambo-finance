@@ -199,7 +199,7 @@ export function getEmailContent<T extends EmailTemplateId>(
   const shared = translator(locale, sharedMessages[locale]);
   const verification = template === 'verify-email' ? verificationContent(locale) : undefined;
   const accountTemplate = ['verify-email', 'reset-password', 'security-update', 'access-invitation'].includes(template);
-  const footer = template === 'operations-alert'
+  const footer = template === 'case-reply' || template === 'operations-alert'
     ? translate('footer')
     : shared(accountTemplate ? 'accountFooter' : 'caseFooter');
   const hasMessage = ['case-reply', 'document-request', 'replacement-needed'].includes(template);

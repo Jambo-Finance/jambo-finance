@@ -49,7 +49,15 @@ for (const locale of ['en', 'sw']) for (const senderKind of ['support', 'client'
     assert.ok(!result.html.includes('<script>doNotRun()'));
     assert.ok(result.text.includes(`https://portal.example.invalid/${locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`));
     assert.ok(result.text.includes(input.senderName));
-    assert.doesNotMatch(result.text, /Reply to this email|Jibu barua pepe hii/);
+    const [portalInstruction, signOff] = locale === 'sw'
+      ? ['Fungua mazungumzo kwenye akaunti yako ili kujibu.', 'Timu ya Jambo Finance.']
+      : ['Open the conversation in your account to reply.', 'The Jambo Finance team.'];
+    for (const content of [result.html, result.text]) {
+      assert.ok(content.includes(portalInstruction), 'Reply instructions point to the portal');
+      assert.ok(content.includes(signOff), 'The case reply keeps the team sign-off');
+      assert.ok(!/reply to this email|you can reply by email|jibu barua pepe hii|unaweza kujibu kwa barua pepe/i.test(content),
+        'The case reply never offers replies by email');
+    }
     assert.doesNotMatch(result.html, /data:application\/pdf|Content-Disposition: attachment/);
   });
 }

@@ -6,6 +6,7 @@
   "intro": "{senderName} sent a new reply in your tax filing case conversation.",
   "cta": "Open case conversation",
   "advisory": "Open the conversation in your account to reply. Do not email passwords or verification codes.",
+  "footer": "The Jambo Finance team.",
   "details": {
     "case": {
       "label": "Case",
