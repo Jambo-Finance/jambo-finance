@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { session, user } from '../../database/authentication';
 import { sessionReference } from '../../database/session-references';
 import type { getDatabase } from '../database';
@@ -138,6 +138,16 @@ export async function readLockedSessionClock(
   binding: CurrentSessionBinding,
   expectedSignInId?: string,
 ): Promise<Date> {
+  return (await readLockedSessionClockAndCheck(transaction, binding, expectedSignInId)).checkedAt;
+}
+
+/** Run a server-supplied read-only predicate on the fresh post-lock snapshot. */
+export async function readLockedSessionClockAndCheck(
+  transaction: Transaction,
+  binding: CurrentSessionBinding,
+  expectedSignInId: string | undefined,
+  check?: SQL<boolean>,
+): Promise<{ checkedAt: Date; allowed: boolean }> {
   try {
     const retainedSignIn = expectedSignInId === undefined ? undefined : sql`EXISTS (
       SELECT 1 FROM ${sessionReference}
@@ -145,9 +155,9 @@ export async function readLockedSessionClock(
         AND ${sessionReference.userId} = ${session.userId}
         AND ${sessionReference.signInId} = ${expectedSignInId}
     )`;
-    const result = await transaction.execute<{ checked_at: string }>(sql`
+    const result = await transaction.execute<{ checked_at: string; allowed?: boolean }>(sql`
       WITH session_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
-      SELECT session_clock.checked_at
+      SELECT session_clock.checked_at${check ? sql`, (${check}) AS allowed` : sql``}
       FROM ${session} CROSS JOIN session_clock
       WHERE ${and(matchesCurrentSession(binding), retainedSignIn)}
         AND ${session.expiresAt} > session_clock.checked_at
@@ -156,7 +166,7 @@ export async function readLockedSessionClock(
     if (!current) throw sessionRequired();
     const checkedAt = session.expiresAt.mapFromDriverValue(current.checked_at);
     if (!(checkedAt instanceof Date) || !Number.isFinite(checkedAt.getTime())) throw sessionUnavailable();
-    return checkedAt;
+    return { checkedAt, allowed: check === undefined || current.allowed === true };
   } catch (error) {
     if (isAPIError(error)) throw new APIError(error.status, error.body);
     throw sessionUnavailable();

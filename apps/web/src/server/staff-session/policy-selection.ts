@@ -1,6 +1,7 @@
 import 'server-only';
 
 import { eq } from 'drizzle-orm';
+import { user } from '../../database/authentication';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership } from '../../database/staff-workspace';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
@@ -17,11 +18,13 @@ export async function selectApplicationSessionPolicy(
   transaction: AuthenticationTransaction,
   userId: string,
 ): Promise<SessionPolicyStatus['policy']> {
-  const [staff] = await transaction.select({ status: staffAccess.status,
-    canHandleSupport: staffAccess.canHandleSupport, canManageSupport: staffAccess.canManageSupport }).from(staffAccess)
-    .where(eq(staffAccess.userId, userId));
-  const [membership] = await transaction.select({ role: workspaceMembership.role, state: workspaceMembership.state }).from(workspaceMembership)
-    .where(eq(workspaceMembership.userId, userId));
+  const [authority] = await transaction.select({
+    staff: { userId: staffAccess.userId, status: staffAccess.status,
+      canHandleSupport: staffAccess.canHandleSupport, canManageSupport: staffAccess.canManageSupport },
+    membership: { userId: workspaceMembership.userId, role: workspaceMembership.role, state: workspaceMembership.state },
+  }).from(user).leftJoin(staffAccess, eq(staffAccess.userId, user.id))
+    .leftJoin(workspaceMembership, eq(workspaceMembership.userId, user.id)).where(eq(user.id, userId));
+  const { staff, membership } = authority ?? {};
   const currentFounder = staff?.status === 'active' && staff.canHandleSupport === true && staff.canManageSupport === true;
   const currentAdmin = membership?.state === 'active' && membership.role === 'admin';
   if ((currentFounder || currentAdmin) && await hasRetainedFounderEvidence(transaction, userId)) return 'admin';

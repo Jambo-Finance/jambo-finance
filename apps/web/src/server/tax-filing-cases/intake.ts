@@ -2,7 +2,7 @@ import 'server-only';
 
 import { createHash, randomUUID } from 'node:crypto';
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql, type SQL } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit-events';
 import { user } from '../../database/authentication';
 import { taxFilingCaseIntake, taxFilingCaseIntakeCommand } from '../../database/tax-filing-case-intake';
@@ -150,12 +150,17 @@ async function run<Result>(headers: Headers, write: boolean, policy: TaxFilingCa
   }
 }
 
-async function listDrafts(actor: ActorContext, includeProgress: boolean): Promise<IntakeListResult> {
+async function findOwnDrafts(actor: Pick<ActorContext, 'transaction' | 'actor'>) {
   const candidates = await actor.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
     .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51);
   // This contract has no pagination. Fail explicitly instead of omitting an
   // eligible draft from the client's bounded selection list.
   if (candidates.length > 50) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  return candidates;
+}
+
+async function listDrafts(actor: ActorContext, includeProgress: boolean): Promise<IntakeListResult> {
+  const candidates = await findOwnDrafts(actor);
   const byId = new Map<string, IntakeDraftSummary>();
   // Stable domain lock order preserves compatibility with other case readers.
   const contexts: IntakeContext[] = [];
@@ -179,18 +184,56 @@ export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
   return run(headers, false, policy, actor => listDrafts(actor, includeProgress));
 }
 
-/** The Dashboard passes a savepoint and the session guard bound to its parent
- * transaction. Check current access after lock waits and before publication. */
+/** The Dashboard passes a savepoint of the transaction that set the timeouts,
+ * locked this user and admitted the exact session. Its bound guard still checks
+ * current access after lock waits and before the summary leaves this connection. */
 export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransaction,
   binding: CurrentSessionBinding,
-  assertSessionAccess?: ActorContext['assertSessionAccess']): Promise<IntakeListResult> {
-  const actor: ActorContext = assertSessionAccess
-    ? { transaction, actor: binding, assertSessionAccess }
-    : await intakeActor(transaction, binding, false, {});
-  if (assertSessionAccess) await assertSessionAccess();
-  const drafts = await listDrafts(actor, true);
-  await actor.assertSessionAccess();
-  return drafts;
+  assertAccess?: (check?: SQL<boolean>) => Promise<unknown>): Promise<IntakeListResult> {
+  if (!assertAccess) {
+    const actor = await intakeActor(transaction, binding, false, {});
+    assertAccess = async check => {
+      await actor.assertSessionAccess();
+      if (check !== undefined) {
+        const result = await transaction.execute<{ allowed: boolean }>(sql`SELECT (${check}) AS allowed`);
+        if (result.rows[0]?.allowed !== true) forbidden();
+      }
+    };
+  }
+  await assertAccess();
+  const candidates = await findOwnDrafts({ transaction, actor: binding });
+  if (!candidates.length) {
+    await assertAccess();
+    return { viewerUserId: binding.userId, drafts: [] };
+  }
+
+  const ids = candidates.map(row => row.id);
+  const caseIds = inArray(taxFilingCase.id, ids);
+  const ownsAllDrafts = sql<boolean>`(SELECT count(*) FROM ${taxFilingCase}
+    WHERE ${and(caseIds, ownDraftPredicate(binding.userId))}) = ${ids.length}`;
+
+  // Acquire case locks first in ID order. Check ownership on a fresh snapshot
+  // after the wait because the candidate query may have seen an older grant.
+  const cases = await transaction.select({ id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt })
+    .from(taxFilingCase).where(caseIds).orderBy(asc(taxFilingCase.id)).for('share');
+  await assertAccess(ownsAllDrafts);
+  if (cases.length !== ids.length) forbidden();
+
+  const intakes = await transaction.select({
+    id: taxFilingCaseIntake.taxFilingCaseId, revision: taxFilingCaseIntake.revision,
+    updatedAt: taxFilingCaseIntake.updatedAt,
+    answeredCount: sql<number>`num_nonnulls(${taxFilingCaseIntake.filingStatus}, ${taxFilingCaseIntake.residenceState}, ${taxFilingCaseIntake.dependentCount})`,
+  }).from(taxFilingCaseIntake).where(inArray(taxFilingCaseIntake.taxFilingCaseId, ids))
+    .orderBy(asc(taxFilingCaseIntake.taxFilingCaseId)).for('share');
+  await assertAccess(ownsAllDrafts);
+
+  const caseById = new Map(cases.map(row => [row.id, row]));
+  const intakeById = new Map(intakes.map(row => [row.id, row]));
+  return { viewerUserId: binding.userId, drafts: ids.map(taxFilingCaseId => {
+    const intake = intakeById.get(taxFilingCaseId);
+    return { taxFilingCaseId, taxYear, revision: intake?.revision ?? 0,
+      updatedAt: instant(intake?.updatedAt ?? caseById.get(taxFilingCaseId)!.updatedAt), answeredCount: intake?.answeredCount ?? 0 };
+  }) };
 }
 
 export async function readOwnIntake(headers: Headers, value: unknown,

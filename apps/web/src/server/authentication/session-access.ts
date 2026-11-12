@@ -2,14 +2,14 @@ import 'server-only';
 
 import { randomUUID } from 'node:crypto';
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, sql, type SQL } from 'drizzle-orm';
 import { passkey, session, twoFactor, user } from '../../database/authentication';
 import { signInPolicy } from '../../database/sign-in-policy';
 import { sessionReference } from '../../database/session-references';
 import type { SessionActivityInput, SessionLockInput, SessionPolicyReason, SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
-import { readLockedSessionClock, recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
+import { readLockedSessionClock, readLockedSessionClockAndCheck, recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { founderExportFreshnessSeconds, recoveryCodeRegenerationFreshnessSeconds, sessionLifetimeSeconds, sessionTiming } from './session-policy';
 import type { AuthenticationTransaction } from './transaction-scope';
@@ -142,13 +142,17 @@ export async function lockDashboardSessionAccess(transaction: AuthenticationTran
 
   // User, native session, policy and exact credential locks protect these facts.
   // Recheck the binding, retained sign-in and wall clock after each resource wait.
-  const readStatus = async () => evaluateSessionAccess(current, ownsPasskey,
-    milliseconds(await readLockedSessionClock(transaction, binding, current.signInId)), policy, 'resource');
+  const statusAt = (checkedAt: Date) =>
+    evaluateSessionAccess(current, ownsPasskey, milliseconds(checkedAt), policy, 'resource');
+  const readStatus = async () => statusAt(await readLockedSessionClock(transaction, binding, current.signInId));
   const status = await readStatus();
   if (status.reason !== null) return { status, assertCurrent: null };
-  return { status, async assertCurrent() {
-    const currentStatus = await readStatus();
+  return { status, async assertCurrent(check?: SQL<boolean>) {
+    const checked = check === undefined ? null
+      : await readLockedSessionClockAndCheck(transaction, binding, current.signInId, check);
+    const currentStatus = checked ? statusAt(checked.checkedAt) : await readStatus();
     if (currentStatus.reason !== null) throw denial(currentStatus.reason);
+    if (checked && !checked.allowed) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
     return currentStatus;
   } };
 }

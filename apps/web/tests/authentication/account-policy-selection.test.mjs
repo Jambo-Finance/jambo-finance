@@ -13,10 +13,12 @@ const [accountSource, applicationSource] = await Promise.all([
 ]);
 const staffAccess = { userId: 'staff.user', status: 'staff.status', canHandleSupport: 'staff.handles', canManageSupport: 'staff.manages' };
 const workspaceMembership = { userId: 'member.user', role: 'member.role', state: 'member.state' };
+const user = { id: 'user.id' };
 const application = { exports: {} };
 new Function('require', 'module', 'exports', applicationSource)(name => {
   if (name === 'server-only') return {};
   if (name === 'drizzle-orm') return require(name);
+  if (name === '../../database/authentication') return { user };
   if (name === '../../database/staff-access') return { staffAccess };
   if (name === '../../database/staff-workspace') return { workspaceMembership };
   if (name === './founder-evidence') return { hasRetainedFounderEvidence: transaction => transaction.founderEvidence() };
@@ -34,13 +36,14 @@ async function select({ staff, membership, founder = false, failure } = {}) {
   const transaction = {
     async founderEvidence() { reads.push('evidence'); if (failure === 'evidence') throw new Error('missing SELECT permission'); return founder; },
     select() {
-      let table;
+      const joined = [];
       const query = {
-        from(value) { table = value; reads.push(table === staffAccess ? 'staff' : 'workspace'); return query; },
+        from(table) { assert.equal(table, user); reads.push('authority'); return query; },
+        leftJoin(table) { joined.push(table); return query; },
         async where() {
-          if (failure === (table === staffAccess ? 'staff' : 'workspace')) throw new Error('missing table or SELECT permission');
-          const row = table === staffAccess ? staff : membership;
-          return row ? [row] : [];
+          assert.deepEqual(joined, [staffAccess, workspaceMembership]);
+          if (failure === 'staff' || failure === 'workspace') throw new Error('missing table or SELECT permission');
+          return [{ staff: staff ?? null, membership: membership ?? null }];
         },
       };
       return query;
@@ -68,7 +71,8 @@ for (const scenario of [
 ]) test(`${scenario.name} selects ${scenario.expected} timing without granting admission`, async () => {
   const result = await select(scenario);
   assert.equal(result.policy, scenario.expected);
-  assert.deepEqual(result.reads.slice(0, 2), ['staff', 'workspace']);
+  assert.equal(result.reads[0], 'authority');
+  assert.equal(result.reads.filter(read => read === 'authority').length, 1);
 });
 
 test('missing current schema or provenance SELECT fails closed instead of choosing longer timing', async () => {

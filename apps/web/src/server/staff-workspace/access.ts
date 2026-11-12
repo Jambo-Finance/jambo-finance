@@ -1,14 +1,15 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
+import { auditEvent } from '../../database/audit-events';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { staffAccess } from '../../database/staff-access';
 import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
 import { recheckSessionAccess } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
-import { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
+import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities } from '../general-support/capabilities';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
@@ -33,6 +34,23 @@ export async function databaseNow(transaction: WorkspaceTransaction): Promise<Da
 }
 
 export { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
+
+/** Dashboard has already admitted this binding and holds the session locks.
+ * It rechecks the session after the membership wait before publishing any data. */
+export async function lockWorkspaceMembershipForAdmittedDashboard(
+  transaction: WorkspaceTransaction,
+  binding: CurrentSessionBinding,
+): Promise<void> {
+  // The user lock serializes membership changes, and bootstrap evidence is retained.
+  const [membership] = await transaction.select({
+    allowed: sql<boolean>`CASE WHEN ${workspaceMembership.role} = 'admin' THEN EXISTS (
+      SELECT 1 FROM ${auditEvent} WHERE ${retainedFounderEvidencePredicate(binding.userId)}
+    ) ELSE true END`,
+  }).from(workspaceMembership)
+    .where(and(eq(workspaceMembership.userId, binding.userId), eq(workspaceMembership.state, 'active')))
+    .for('share');
+  if (membership?.allowed !== true) fail('WORKSPACE_REQUIRED');
+}
 
 /** Caller already holds the Auth user lock. No cookie/session lookup runs here. */
 export async function recheckWorkspaceMembership(transaction: WorkspaceTransaction, binding: CurrentSessionBinding, admin = false): Promise<Membership> {

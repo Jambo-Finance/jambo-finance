@@ -87,6 +87,22 @@ describe('Dashboard session recovery', () => {
     assert.deepEqual(server.finalChecks, [1]);
   });
 
+  test('the Dashboard checks active Workspace membership separately from admin session timing', async () => {
+    const base = confirmed([draft(caseA, 2)]);
+    const session = { ...base.session, policy: 'admin' };
+    const admitted = { ...base, session, profile: { ...base.profile, session } };
+    for (const workspaceAllowed of [true, false]) {
+      const server = dashboardServerFixture(admitted, { workspaceAllowed });
+      assert.deepEqual(await server.read(), { ...admitted, staffAccess: workspaceAllowed });
+      assert.deepEqual(server.projections, ['workspace', 'drafts', 'profile']);
+      assert.deepEqual(server.proofChecks, [1]);
+      assert.deepEqual(server.finalChecks, [1]);
+    }
+    const finalLock = { ...session, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' };
+    const late = dashboardServerFixture(admitted, { workspaceAllowed: true, finalLock });
+    assert.deepEqual(await late.read(), { session: finalLock, profile: null, drafts: null, staffAccess: false });
+  });
+
   test('the Dashboard server keeps the profile on a failed draft read after confirming access again', async () => {
     const admitted = confirmed([draft(caseA, 2)]);
     const server = dashboardServerFixture(admitted, { draftFailure: true });
@@ -336,7 +352,7 @@ describe('Dashboard session recovery', () => {
 });
 
 function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus = admitted.session,
-  draftFailure, draftLockTimeouts = 0, retryLock } = {}) {
+  draftFailure, draftLockTimeouts = 0, retryLock, workspaceAllowed = false } = {}) {
   const require = createRequire(import.meta.url);
   const { APIError, isAPIError } = require('better-auth/api');
   const auth = { isAPIError };
@@ -379,7 +395,13 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
       try { return await work(transaction); }
       finally { open = false; }
     } }) },
-    '../staff-workspace/access': {},
+    '../staff-workspace/access': { async lockWorkspaceMembershipForAdmittedDashboard(connection, binding) {
+      assert.equal(connection, transaction);
+      assert.deepEqual(binding, admitted.profile.viewer);
+      assert.equal(open, true);
+      projections.push('workspace');
+      if (!workspaceAllowed) throw new APIError('FORBIDDEN', { code: 'WORKSPACE_REQUIRED' });
+    } },
     '../tax-filing-cases/intake': { async listOwnDashboardDrafts(_savepoint, _binding, assertCurrent) {
       projections.push('drafts');
       await assertCurrent();

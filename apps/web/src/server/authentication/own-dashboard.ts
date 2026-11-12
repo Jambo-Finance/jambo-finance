@@ -6,7 +6,7 @@ import { user } from '../../database/authentication';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
 import type { DashboardAdmission } from '../../features/client-dashboard/dashboard-contract';
 import { getDatabase } from '../database';
-import { recheckWorkspaceMembership } from '../staff-workspace/access';
+import { lockWorkspaceMembershipForAdmittedDashboard } from '../staff-workspace/access';
 import { listOwnDashboardDrafts } from '../tax-filing-cases/intake';
 import { resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { readAccountSessionStatus, readOwnAccountProfileInTransaction } from './own-account';
@@ -23,21 +23,20 @@ function lockTimedOut(error: unknown): boolean {
 
 async function readDashboard(binding: CurrentSessionBinding, retryOnLockTimeout: boolean): Promise<DashboardAdmission> {
   return getDatabase().transaction(async transaction => {
-    await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-    await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+    await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
     await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
     const { status, assertCurrent } = await lockDashboardSessionAccess(transaction, binding);
     if (!assertCurrent) return concealedDashboard(status);
 
-    // Workspace eligibility is independent and uses the same native binding.
-    // Its savepoint runs before case locks and lets an eligibility failure hide only the link.
+    // The admitted session locks remain held. Check Workspace membership independently;
+    // the first draft check rechecks the session after this savepoint's resource waits.
     const staffAccess = status.policy !== 'client' && await transaction
-      .transaction(savepoint => recheckWorkspaceMembership(savepoint, binding))
+      .transaction(savepoint => lockWorkspaceMembershipForAdmittedDashboard(savepoint, binding))
       .then(() => true, () => false);
 
     // A valid account can still see the draft retry state after a failed read.
     const drafts = await transaction
-      .transaction(savepoint => listOwnDashboardDrafts(savepoint, binding, async () => { await assertCurrent(); }))
+      .transaction(savepoint => listOwnDashboardDrafts(savepoint, binding, assertCurrent))
       .catch(error => {
         if (retryOnLockTimeout && lockTimedOut(error)) throw error;
         return null;

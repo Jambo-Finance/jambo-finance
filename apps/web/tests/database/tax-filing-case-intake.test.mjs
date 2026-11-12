@@ -12,6 +12,7 @@ import { createIntakeFixture, createIntakeRuntime, readRegisteredIntakeMigration
 const { Headers, Request, TextEncoder, ReadableStream } = globalThis;
 const require = createRequire(new URL('../../package.json', import.meta.url));
 const { Pool } = require('pg');
+const { sql } = require('drizzle-orm');
 const role = 'fixture_client_intake_runtime';
 const emptyAnswers = Object.freeze({ filingStatus: null, residenceState: null, dependentCount: null });
 const answers = Object.freeze({ filingStatus: 'single', residenceState: 'CA', dependentCount: 0 });
@@ -437,6 +438,57 @@ test('C1 actual account intake route uses native sessions, restricted services a
       } finally { await owner.query(`DROP TRIGGER intake_fail_write ON ${table}`); await owner.query('DROP FUNCTION intake_fail_write()'); }
     }
   });
+  function dashboardDrafts(actor) {
+    return runtime.observe(async () => {
+      const binding = await runtime.resolveCurrentSession(actor.headers);
+      return runtime.database.transaction(async transaction => {
+        await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
+        await transaction.execute(sql`SELECT id FROM "user" WHERE id = ${binding.userId} FOR SHARE`);
+        const { assertCurrent } = await runtime.lockDashboardSessionAccess(transaction, binding);
+        assert.equal(typeof assertCurrent, 'function');
+        return transaction.transaction(savepoint => runtime.listOwnDashboardDrafts(savepoint, binding, assertCurrent));
+      });
+    });
+  }
+  await t.test('Dashboard batches case and intake locks while preserving ordered own-draft summaries', async () => {
+    const actor = await person();
+    const empty = await legacyCase(actor);
+    const answered = await legacyCase(actor);
+    await legacyCase(await person());
+    await api(actor, 'save', saveInput(answered, 0));
+    const expected = await api(actor, 'list', { includeProgress: true });
+    const dashboard = dashboardDrafts(actor);
+    const outcome = await dashboard.done;
+    assert.equal(outcome.ok, true, outcome.error?.message);
+    assert.deepEqual(outcome.value, expected);
+    assert.deepEqual(outcome.value.drafts.map(draft => [draft.taxFilingCaseId, draft.answeredCount]), [[empty, 0], [answered, 3]]);
+    const statements = dashboard.queries.map(query => query.sql);
+    for (const table of ['tax_filing_case', 'tax_filing_case_intake']) {
+      const locks = statements.filter(query => new RegExp(`from "${table}".*order by.*for share`, 'i').test(query));
+      assert.equal(locks.length, 1);
+      const afterLock = statements[statements.indexOf(locks[0]) + 1];
+      assert.match(afterLock, /session_clock/);
+      assert.match(afterLock, /tax_filing_case_client_access/);
+    }
+  });
+  for (const table of ['tax_filing_case', 'tax_filing_case_intake']) {
+    await t.test(`Dashboard draft summary rejects a session that expires during the ${table} lock wait`, async () => {
+      const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
+      await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [actor.sessionId]);
+      const held = await gate(table, table === 'tax_filing_case' ? 'id' : 'tax_filing_case_id', id);
+      const dashboard = dashboardDrafts(actor);
+      try {
+        await blocked(dashboard, held.pid);
+        await expired(actor);
+        await held.close();
+        const outcome = await dashboard.done;
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.error.statusCode, 401);
+        assert.equal(dashboard.queries.filter(query => /set_config\('lock_timeout'.*set_config\('statement_timeout'/i.test(query.sql)).length, 1);
+        assert.equal(dashboard.queries.filter(query => /from "user".*for share/i.test(query.sql)).length, 1);
+      } finally { await held.close(); await dashboard.done; }
+    });
+  }
   for (const operation of ['read', 'save']) for (const table of ['user', 'tax_filing_case', 'tax_filing_case_intake']) {
     await t.test(`post-wait resource policy rejects ${operation} after the ${table} lock crosses native expiry`, async () => {
       const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
