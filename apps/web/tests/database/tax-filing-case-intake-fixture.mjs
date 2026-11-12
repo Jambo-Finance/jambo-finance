@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { createFixture } from './fixture.mjs';
+import { copyIntakeMigrationPrefix } from './migration-prefix.mjs';
 import { createRuntime } from './runtime.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -69,7 +70,8 @@ export async function intakeDraftStatements() {
 
 /** Validate the reviewed draft's registration without connecting to PostgreSQL. */
 export async function readRegisteredIntakeMigration() {
-  const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+  const activeJournal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+  const journal = { ...activeJournal, entries: activeJournal.entries.slice(0, 11) };
   assert.equal(journal.entries.length, 11);
   assert.equal(journal.entries[9].tag, '0009_staff_workspace');
   assert.equal(journal.entries[10].tag, '0010_tax_filing_case_intake');
@@ -111,6 +113,7 @@ export async function createIntakeFixture() {
   const { journal, statements } = await readRegisteredIntakeMigration();
   const fixture = await createFixture({ schema: 'empty' });
   try {
+    const intakePrefix = await copyIntakeMigrationPrefix(fixture.directory);
     const prefix = path.join(fixture.directory, 'migration-prefix-10');
     await mkdir(path.join(prefix, 'meta'), { recursive: true });
     await writeFile(path.join(prefix, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 10) }));
@@ -132,19 +135,19 @@ export async function createIntakeFixture() {
       assert.match(statement, /^(CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/);
       assert.doesNotMatch(statement, /^(?:DROP TABLE|TRUNCATE|DELETE|UPDATE|INSERT|GRANT|REVOKE|CREATE ROLE)\b/i);
     }
-    await migrate(database, { migrationsFolder });
+    await migrate(database, { migrationsFolder: intakePrefix });
     assert.equal(await count(), 21);
     const after = (await fixture.pool.query(`SELECT pg_get_constraintdef(oid) AS definition
       FROM pg_constraint WHERE conrelid='audit_event'::regclass AND conname='audit_action_ck'`)).rows[0];
     assert.match(after.definition, /intake\.created/); assert.match(after.definition, /intake\.saved/);
     const applied = await history();
     assert.equal(applied.length, 11); assert.deepEqual(applied.slice(0, 10), historical);
-    assert.deepEqual(applied, readMigrationFiles({ migrationsFolder })
+    assert.deepEqual(applied, readMigrationFiles({ migrationsFolder: intakePrefix })
       .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     for (const table of ['tax_filing_case_intake', 'tax_filing_case_intake_command']) {
       assert.equal((await fixture.pool.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0].n, 0);
     }
-    await migrate(database, { migrationsFolder });
+    await migrate(database, { migrationsFolder: intakePrefix });
     assert.deepEqual(await history(), applied, 'Registered chain rerun must be a no-op.');
     return { ...fixture, historicalMigrationCount: historical.length, registeredMigrationCount: applied.length,
       intakeStatementCount: statements.length };
@@ -165,14 +168,17 @@ export async function createIntakeRuntime(pool, options) {
       [file('server/authentication/current-session'), {
         resolveCurrentSession: runtime.resolveCurrentSession, recheckCurrentSession: runtime.recheckCurrentSession,
       }],
-      [file('server/authentication/session-access'), { recheckSessionAccess: runtime.recheckSessionAccess }],
+      [file('server/authentication/session-access'), {
+        lockDashboardSessionAccess: runtime.lockDashboardSessionAccess, recheckSessionAccess: runtime.recheckSessionAccess,
+        readSessionPolicyStatus: runtime.readSessionPolicyStatus,
+      }],
     ]);
     const names = [...schemaNames.map(name => `database/${name}`),
-      'configuration/authentication-access', 'server/authentication/account-session-policy',
+      'configuration/authentication-access', 'server/authentication/account-session-policy', 'server/authentication/own-account',
       'server/authentication/session-policy-handler', 'server/tax-filing-cases/request',
       'server/staff-session/policy-selection', 'server/tax-filing-cases/transactions',
       'server/tax-filing-cases/session-access', 'server/tax-filing-cases/intake',
-      'server/tax-filing-cases/intake-handler', 'app/api/account/intake/route'];
+      'server/tax-filing-cases/intake-admission', 'server/tax-filing-cases/intake-handler', 'app/api/account/intake/route'];
     const load = await loader(names, replacements, runtime.caseRequestOrigin);
     return { ...runtime, ...load('server/tax-filing-cases/intake'),
       intakeRoute: load('app/api/account/intake/route') };

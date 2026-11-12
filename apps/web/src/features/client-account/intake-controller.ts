@@ -1,4 +1,4 @@
-import type { IntakeAnswers, IntakeDraftSummary, IntakeListResult, IntakeRecord, IntakeResult } from './intake-contracts';
+import type { IntakeAdmissionDraft, IntakeAnswers, IntakeDraftSummary, IntakeListResult, IntakeOpenInput, IntakeRecord, IntakeResult } from './intake-contracts';
 import { IntakeRequestError, type IntakeClient } from './intake-client';
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'unconfirmed' | 'conflict' | 'error';
@@ -26,7 +26,7 @@ const same = (first: IntakeAnswers, second: IntakeAnswers) => first.filingStatus
 type SaveIntent = Readonly<{ viewerUserId: string; taxFilingCaseId: string; expectedRevision: number;
   requestId: string; answers: Readonly<IntakeAnswers> }>;
 type RetainedDraft = { viewerUserId: string; taxFilingCaseId: string; revision: number; answers: IntakeAnswers; dirty: boolean };
-type IntakeView = 'dashboard' | 'intake';
+type IntakeListView = 'summary' | 'dashboard';
 
 /** Memory-only presentation state. Every operation still authorizes native identity on the server. */
 export function createIntakeController(client: IntakeClient, options: {
@@ -147,7 +147,7 @@ export function createIntakeController(client: IntakeClient, options: {
     } catch (error) { if (current(epoch, actor)) failRead(error, drafts); }
     return false;
   }
-  async function loadDrafts(expectedViewerUserId: string, view: IntakeView, admission?: IntakeListResult | null) {
+  function beginLoad(expectedViewerUserId: string) {
     if (disposed) return;
     if (!expectedViewerUserId.trim()) { invalidate(); return; }
     remember();
@@ -155,27 +155,45 @@ export function createIntakeController(client: IntakeClient, options: {
     viewer = expectedViewerUserId;
     const actor = viewer, { epoch, signal } = begin(actor, 'checking');
     if (!current(epoch, actor)) return;
+    return { actor, epoch, signal };
+  }
+  function openInput(expectedViewerUserId: string): IntakeOpenInput {
+    // An unconfirmed write must reopen its exact case. Never substitute another.
+    if (saveIntent?.viewerUserId === expectedViewerUserId) return { exactTaxFilingCaseId: saveIntent.taxFilingCaseId };
+    if (retained?.viewerUserId === expectedViewerUserId) return { preferredTaxFilingCaseId: retained.taxFilingCaseId };
+    return {};
+  }
+  async function open(expectedViewerUserId: string, admission?: IntakeAdmissionDraft | null) {
+    const load = beginLoad(expectedViewerUserId);
+    if (!load) return;
+    const { actor, epoch, signal } = load;
+    try {
+      const input = openInput(actor);
+      const result = admission === undefined ? await client.open(input, signal) : admission;
+      if (!current(epoch, actor)) return;
+      if (!result || result.kind === 'unavailable') {
+        const code = result?.code ?? 'INTAKE_UNAVAILABLE';
+        throw new IntakeRequestError(code, code === 'FORBIDDEN' ? 403 : code === 'INTAKE_CHANGED' ? 409 : 503);
+      }
+      const exactCase = input.exactTaxFilingCaseId;
+      if (result.kind === 'selected') { accept(result, actor, epoch, exactCase); return; }
+      if (!resultViewer(result, epoch, actor)) return;
+      if (exactCase) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+      update({ phase: 'selecting', drafts: result.drafts, busy: false });
+    } catch (error) { if (current(epoch, actor)) failRead(error); }
+  }
+  async function loadDrafts(expectedViewerUserId: string, view: IntakeListView, admission?: IntakeListResult | null) {
+    const load = beginLoad(expectedViewerUserId);
+    if (!load) return;
+    const { actor, epoch, signal } = load;
     try {
       const result = admission === undefined
         ? await client.list(view === 'dashboard' ? { includeProgress: true } : {}, signal) : admission;
       if (result === null) { failRead(new IntakeRequestError('INTAKE_UNAVAILABLE', 503)); return; }
       if (!resultViewer(result, epoch, actor)) return;
-      if (view === 'dashboard') {
-        update({ phase: 'summary', drafts: result.drafts, busy: false });
-        return;
-      }
-      const selected = retained?.viewerUserId === actor
-        ? result.drafts.find(draft => draft.taxFilingCaseId === retained?.taxFilingCaseId) : undefined;
-      // A list may change after an uncertain write. The exact resource read
-      // must decide current access; otherwise its retry would become stranded.
-      const resumeCase = saveIntent?.viewerUserId === actor ? saveIntent.taxFilingCaseId
-        : (selected ?? (result.drafts.length === 1 ? result.drafts[0] : undefined))?.taxFilingCaseId;
-      update({ phase: 'selecting', drafts: result.drafts, busy: false });
-      if (!current(epoch, actor)) return;
-      if (resumeCase) await read(resumeCase, actor);
+      update({ phase: 'summary', drafts: result.drafts, busy: false });
     } catch (error) { if (current(epoch, actor)) failRead(error); }
   }
-  function open(expectedViewerUserId: string) { return loadDrafts(expectedViewerUserId, 'intake'); }
   async function select(taxFilingCaseId: string) {
     if (disposed || !viewer || state.phase !== 'selecting' || state.busy || saveIntent || createIntent
       || !state.drafts.some(draft => draft.taxFilingCaseId === taxFilingCaseId)) return;
@@ -206,7 +224,8 @@ export function createIntakeController(client: IntakeClient, options: {
       if (!current(epoch, actor)) return false;
       if (error instanceof IntakeRequestError && error.code === 'INTAKE_SELECTION_REQUIRED') {
         createIntent = null;
-        await loadDrafts(actor, dashboard ? 'dashboard' : 'intake');
+        if (dashboard) await loadDrafts(actor, 'dashboard');
+        else await open(actor);
         return false;
       }
       if (denied(error)) { createIntent = null; failRead(error); return false; }
@@ -316,8 +335,9 @@ export function createIntakeController(client: IntakeClient, options: {
   }
   return { getSnapshot: () => state, getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    loadSummary: (expectedViewerUserId: string) => loadDrafts(expectedViewerUserId, 'summary'),
     loadDashboard: (expectedViewerUserId: string, admission?: IntakeListResult | null) => loadDrafts(expectedViewerUserId, 'dashboard', admission),
     openDashboard, usePreparedDashboardIntake, dashboardPendingSaveCaseId,
-    open, select, createOrResume, edit, discardUnsavedAnswers, save, retrySave, reload, conceal, invalidate, dispose };
+    open, openInput, select, createOrResume, edit, discardUnsavedAnswers, save, retrySave, reload, conceal, invalidate, dispose };
 }
 export type IntakeController = ReturnType<typeof createIntakeController>;

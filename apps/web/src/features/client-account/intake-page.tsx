@@ -61,11 +61,11 @@ export function ClientIntakePage() {
           {!uncertain && <Button disabled={state.busy} onClick={createDraft}>{labels.createDraft}</Button>}
         </>}
         {notice && <p role={state.error ? 'alert' : 'status'}>{notice}</p>}
-        {uncertain && <Button disabled={state.busy} onClick={() => {
+        {uncertain && <Button disabled={state.busy} data-intake-activity={state.pendingOperation === 'save' || undefined} onClick={() => {
           if (state.pendingOperation === 'create') createDraft(); else void current.retrySave();
         }}>{labels.retry}</Button>}
       </div>}
-      {state.phase === 'editing' && state.intake && state.answers && <form className='account-intake-form' onSubmit={submit}>
+      {state.phase === 'editing' && state.intake && state.answers && <form className='account-intake-form' data-intake-activity onSubmit={submit}>
         <p>{labels.draftOnly}</p>
         <fieldset disabled={disabled}>
           <div className='account-intake-field'><label htmlFor='intake-tax-year'>{labels.fields.taxYear}</label>

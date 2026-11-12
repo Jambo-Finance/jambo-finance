@@ -3,11 +3,12 @@ import 'server-only';
 import { isAPIError } from 'better-auth/api';
 import type { IntakeErrorCode, IntakeOperation } from '../../features/client-account/intake-contracts';
 import { isSameOriginRequest, privateJson } from '../authentication/session-policy-handler';
-import { createOrResumeOwnIntake, listOwnIntakeDrafts, readOwnIntake, saveOwnIntake } from './intake';
+import { admitOwnIntake } from './intake-admission';
+import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnIntake, saveOwnIntake } from './intake';
 import { readRequestBody } from './request';
 
 const maximumBodyBytes = 2_048;
-const operations = { list: listOwnIntakeDrafts, read: readOwnIntake,
+const operations = { list: listOwnIntakeDrafts, admit: admitOwnIntake, open: openOwnIntake, read: readOwnIntake,
   'create-or-resume': createOrResumeOwnIntake, save: saveOwnIntake };
 const conflictCodes: readonly IntakeErrorCode[] = ['INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED'];
 const failure = (code: IntakeErrorCode, status: number) => privateJson({ code }, status);

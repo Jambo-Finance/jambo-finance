@@ -1,3 +1,6 @@
+import type { AccountProfile } from '../authentication/account-contract';
+import type { SessionPolicyStatus } from '../authentication/session-policy-contract';
+
 /** C1 client/server contract. Draft claims do not establish tax eligibility or identity approval. */
 export type FilingStatus = 'single' | 'marriedFilingJointly' | 'marriedFilingSeparately'
   | 'headOfHousehold' | 'qualifyingSurvivingSpouse';
@@ -25,10 +28,24 @@ export type IntakeRecord = Omit<IntakeDraftSummary, 'answeredCount'> & { answers
 export type IntakeListInput = Record<string, never> | { includeProgress: true };
 export type IntakeListResult = { viewerUserId: string; drafts: IntakeDraftSummary[] };
 export type IntakeResult = { viewerUserId: string; intake: IntakeRecord };
+export type IntakeOpenInput = Record<string, never>
+  | { preferredTaxFilingCaseId: string; exactTaxFilingCaseId?: never }
+  | { exactTaxFilingCaseId: string; preferredTaxFilingCaseId?: never };
+export type IntakeOpenResult = (IntakeListResult & { kind: 'chooser' }) | (IntakeResult & { kind: 'selected' });
+export type IntakeAdmissionInput = { open: IntakeOpenInput; expectedViewerUserId?: string };
+export type IntakeAdmissionDraft = IntakeOpenResult
+  | { kind: 'unavailable'; code: 'FORBIDDEN' | 'INTAKE_CHANGED' | 'INTAKE_UNAVAILABLE' };
+export type IntakeAdmission = {
+  session: SessionPolicyStatus;
+  profile: AccountProfile | null;
+  draft: IntakeAdmissionDraft | null;
+};
 
 /** Types describe input only. Native identity and authority are always server-derived. */
 export type IntakeRequest =
   | { operation: 'list'; input: IntakeListInput }
+  | { operation: 'admit'; input: IntakeAdmissionInput }
+  | { operation: 'open'; input: IntakeOpenInput }
   | { operation: 'read'; input: { taxFilingCaseId: string } }
   | { operation: 'create-or-resume'; input: { taxYear: 2026; requestId: string } }
   | { operation: 'save'; input: {

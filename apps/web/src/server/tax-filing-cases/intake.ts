@@ -7,11 +7,11 @@ import { auditEvent } from '../../database/audit-events';
 import { user } from '../../database/authentication';
 import { taxFilingCaseIntake, taxFilingCaseIntakeCommand } from '../../database/tax-filing-case-intake';
 import { taxFilingCase, taxFilingCaseClientAccess } from '../../database/tax-filing-cases';
-import type { FilingStatus, IntakeAnswers, IntakeDraftSummary, IntakeErrorCode, IntakeListResult, IntakeRecord, IntakeResult } from '../../features/client-account/intake-contracts';
+import type { FilingStatus, IntakeAnswers, IntakeDraftSummary, IntakeErrorCode, IntakeListResult, IntakeOpenInput, IntakeOpenResult, IntakeRecord, IntakeResult } from '../../features/client-account/intake-contracts';
 import { selectAccountSessionPolicy } from '../authentication/account-session-policy';
 import { resolveCurrentSession } from '../authentication/current-session';
 import type { CurrentSessionBinding } from '../authentication/current-session';
-import { recheckSessionAccess } from '../authentication/session-access';
+import { lockDashboardSessionAccess, recheckSessionAccess } from '../authentication/session-access';
 import { getDatabase } from '../database';
 import { lockActor } from './transactions';
 import type { ActorContext, TaxFilingCaseOperationPolicy, TaxFilingCaseTransaction } from './transactions';
@@ -23,8 +23,9 @@ const stateCodes = new Set('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS K
 const emptyAnswers: IntakeAnswers = { filingStatus: null, residenceState: null, dependentCount: null };
 type IntakeRow = typeof taxFilingCaseIntake.$inferSelect;
 type CommandRow = typeof taxFilingCaseIntakeCommand.$inferSelect;
-type FilingRow = typeof taxFilingCase.$inferSelect;
-type IntakeContext = ActorContext & { filing: FilingRow };
+type FilingRow = Pick<typeof taxFilingCase.$inferSelect, 'id' | 'updatedAt'>;
+type IntakeActor = ActorContext & { assertCurrentDraftAccess?: (check: SQL<boolean>) => Promise<unknown> };
+type IntakeContext = IntakeActor & { filing: FilingRow };
 
 function fail(code: IntakeErrorCode, status: 'BAD_REQUEST' | 'FORBIDDEN' | 'CONFLICT' | 'SERVICE_UNAVAILABLE'): never {
   throw new APIError(status, { code });
@@ -71,22 +72,38 @@ function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
 }
 
-/** Account mutations serialize on the user before native session/factor locks.
- * Taking the final strength first avoids a later SHARE-to-writer upgrade. */
-async function intakeActor(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding,
-  write: boolean, policy: TaxFilingCaseOperationPolicy): Promise<ActorContext> {
-  await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-  await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+async function assertIntakeSessionAccess(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding) {
+  // Workspace members retain stricter timing even without case-support eligibility.
+  const policy = await selectAccountSessionPolicy(transaction, binding.userId);
+  await recheckSessionAccess(transaction, binding, { policy, action: 'resource' });
+}
+
+/** Account mutations take their final user lock before native session/factor locks. */
+export async function lockIntakeAccount(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding, write: boolean) {
+  await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
   const [account] = await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId))
     .for(write ? 'no key update' : 'share');
   if (!account) forbidden();
-  return lockActor(transaction, binding, [], { recheckResourceAccess: async (connection, current) => {
-    // This account surface also retains stricter timing for workspace members
-    // without case-support eligibility. Neither selector grants case access.
-    const sessionPolicy = await selectAccountSessionPolicy(connection, current.userId);
-    await recheckSessionAccess(connection, current, { policy: sessionPolicy, action: 'resource' });
-    await policy.recheckResourceAccess?.(connection, current);
-  } });
+}
+
+async function intakeActor(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding,
+  write: boolean, policy: TaxFilingCaseOperationPolicy): Promise<IntakeActor> {
+  await lockIntakeAccount(transaction, binding, write);
+  const recheckResourceAccess = policy.recheckResourceAccess;
+  if (recheckResourceAccess) {
+    // A caller hook can change facts on this connection. Keep the full checks
+    // at every boundary for that contract.
+    return lockActor(transaction, binding, [], { recheckResourceAccess: async (connection, current) => {
+      await assertIntakeSessionAccess(connection, current);
+      await recheckResourceAccess(connection, current);
+    } });
+  }
+  // This Auth guard captures the same Account policy under the user lock and
+  // retains the native session, sign-in policy and factor locks until commit.
+  const { assertCurrent } = await lockDashboardSessionAccess(transaction, binding);
+  if (!assertCurrent) forbidden();
+  return { transaction, actor: binding, assertCurrentDraftAccess: assertCurrent,
+    async assertSessionAccess() { await assertCurrent(); } };
 }
 
 function ownDraftPredicate(userId: string) {
@@ -98,20 +115,38 @@ function ownDraftPredicate(userId: string) {
         AND ${taxFilingCaseClientAccess.revokedAt} IS NULL)`);
 }
 
-/** Re-read predicates after waiting for case locks. A staff grant cannot
- * substitute for the creator's own active client membership. */
-async function assertOwnDraft(context: IntakeContext): Promise<void> {
-  await context.assertSessionAccess();
+async function assertOwnDraftScope(context: IntakeContext): Promise<void> {
   const [allowed] = await context.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
     .where(and(eq(taxFilingCase.id, context.filing.id), ownDraftPredicate(context.actor.userId)));
   if (!allowed) forbidden();
 }
-async function lockOwnDraft(actor: ActorContext, taxFilingCaseId: string, write: boolean): Promise<IntakeContext> {
+
+function ownDraftAccess(userId: string, taxFilingCaseId: string) {
+  return sql<boolean>`EXISTS (SELECT 1 FROM ${taxFilingCase}
+    WHERE ${and(eq(taxFilingCase.id, taxFilingCaseId), ownDraftPredicate(userId))})`;
+}
+
+/** Re-read predicates after waiting for case locks. A staff grant cannot
+ * substitute for the creator's own active client membership. */
+async function assertOwnDraft(context: IntakeContext): Promise<void> {
+  if (context.assertCurrentDraftAccess) {
+    await context.assertCurrentDraftAccess(ownDraftAccess(context.actor.userId, context.filing.id));
+    return;
+  }
+  await context.assertSessionAccess();
+  await assertOwnDraftScope(context);
+}
+async function lockOwnDraft(actor: IntakeActor, taxFilingCaseId: string, write: boolean): Promise<IntakeContext> {
   const [filing] = await actor.transaction.select().from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId))
     .for(write ? 'update' : 'share');
-  // Check native deadlines immediately after a potentially blocking resource lock.
-  await actor.assertSessionAccess();
-  if (!filing) forbidden();
+  return checkLockedDraft(actor, filing);
+}
+
+async function checkLockedDraft(actor: IntakeActor, filing: FilingRow | null | undefined): Promise<IntakeContext> {
+  if (!filing) {
+    await actor.assertSessionAccess();
+    forbidden();
+  }
   // Membership policy writers lock the relevant user first, then this case,
   // before changing membership/revision (the existing case-service protocol).
   // Its case lock protects this read; runtime intentionally cannot UPDATE or
@@ -128,14 +163,15 @@ async function readIntake(context: IntakeContext, write: boolean): Promise<Intak
 }
 
 async function run<Result>(headers: Headers, write: boolean, policy: TaxFilingCaseOperationPolicy,
-  work: (actor: ActorContext) => Promise<Result>): Promise<Result> {
+  work: (actor: IntakeActor) => Promise<Result>,
+  beforeCommit = (actor: IntakeActor) => actor.assertSessionAccess()): Promise<Result> {
   try {
     // Better Auth may clean expired rows. Resolve it before opening our locks.
     const binding = await resolveCurrentSession(new Headers(headers));
     return await getDatabase().transaction(async transaction => {
       const actor = await intakeActor(transaction, binding, write, policy);
       const result = await work(actor);
-      await actor.assertSessionAccess();
+      await beforeCommit(actor);
       return result;
     }, { isolationLevel: 'read committed' });
   } catch (error) {
@@ -159,8 +195,8 @@ async function findOwnDrafts(actor: Pick<ActorContext, 'transaction' | 'actor'>)
   return candidates;
 }
 
-async function listDrafts(actor: ActorContext, includeProgress: boolean): Promise<IntakeListResult> {
-  const candidates = await findOwnDrafts(actor);
+async function summarizeDrafts(actor: IntakeActor, candidates: Awaited<ReturnType<typeof findOwnDrafts>>,
+  includeProgress: boolean): Promise<IntakeListResult> {
   const byId = new Map<string, IntakeDraftSummary>();
   // Stable domain lock order preserves compatibility with other case readers.
   const contexts: IntakeContext[] = [];
@@ -181,7 +217,7 @@ export async function listOwnIntakeDrafts(headers: Headers, value: unknown,
   const includeProgress = Boolean(value && typeof value === 'object' && Object.hasOwn(value, 'includeProgress'));
   const input = fields(value, includeProgress ? ['includeProgress'] : []);
   if (includeProgress && input.includeProgress !== true) invalid();
-  return run(headers, false, policy, actor => listDrafts(actor, includeProgress));
+  return run(headers, false, policy, async actor => summarizeDrafts(actor, await findOwnDrafts(actor), includeProgress));
 }
 
 /** The Dashboard passes a savepoint of the transaction that set the timeouts,
@@ -236,18 +272,70 @@ export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransacti
   }) };
 }
 
+async function readSelectedDraft(actor: IntakeActor, taxFilingCaseId: string): Promise<IntakeResult> {
+  const context = await lockOwnDraft(actor, taxFilingCaseId, false);
+  const intake = await readIntake(context, false);
+  return { viewerUserId: actor.actor.userId, intake };
+}
+
+export function parseIntakeOpenInput(value: unknown): IntakeOpenInput {
+  if (!value || typeof value !== 'object') invalid();
+  const exact = Object.hasOwn(value, 'exactTaxFilingCaseId');
+  const preferred = Object.hasOwn(value, 'preferredTaxFilingCaseId');
+  const input = fields(value, exact ? ['exactTaxFilingCaseId'] : preferred ? ['preferredTaxFilingCaseId'] : []);
+  if (exact) return { exactTaxFilingCaseId: identifier(input.exactTaxFilingCaseId) };
+  if (preferred) return { preferredTaxFilingCaseId: identifier(input.preferredTaxFilingCaseId) };
+  return {};
+}
+
+/** Choose from one bounded snapshot and lock only the selected case. */
+async function lockSelectedIntakeCandidate(actor: ActorContext, preferredId: string | undefined) {
+  const { transaction } = actor;
+  const candidates = transaction.$with('intake_candidate_ids').as(transaction
+    .select({ id: taxFilingCase.id, createdAt: taxFilingCase.createdAt }).from(taxFilingCase)
+    .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51));
+  const selectedId = sql<string>`(SELECT CASE
+    WHEN count(*) = 1 THEN (array_agg(${candidates.id}))[1]
+    WHEN count(*) <= 50 THEN (array_agg(${candidates.id}) FILTER (WHERE ${candidates.id} = ${preferredId ?? null}::uuid))[1]
+    END FROM ${candidates})`;
+  const selected = transaction.$with('intake_locked_candidate').as(transaction
+    .select({ id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt }).from(taxFilingCase)
+    .where(eq(taxFilingCase.id, selectedId)).for('share', { of: taxFilingCase }));
+  const rows = await transaction.with(candidates, selected)
+    .select({ id: candidates.id, createdAt: candidates.createdAt, filing: { id: selected.id, updatedAt: selected.updatedAt } })
+    .from(candidates).leftJoin(selected, eq(selected.id, candidates.id))
+    .orderBy(asc(candidates.createdAt), asc(candidates.id));
+  if (rows.length > 50) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  return rows;
+}
+
+export async function openIntakeInTransaction(actor: IntakeActor, input: IntakeOpenInput): Promise<IntakeOpenResult> {
+  if (input.exactTaxFilingCaseId) return { kind: 'selected', ...await readSelectedDraft(actor, input.exactTaxFilingCaseId) };
+  const drafts = await lockSelectedIntakeCandidate(actor, input.preferredTaxFilingCaseId);
+  const selected = drafts.find(draft => draft.id === input.preferredTaxFilingCaseId) ?? (drafts.length === 1 ? drafts[0] : undefined);
+  if (selected) {
+    // Selection does not grant access. Use a fresh snapshot after the lock
+    // wait and never substitute another draft if the selected one changed.
+    const context = await checkLockedDraft(actor, selected.filing);
+    return { kind: 'selected', viewerUserId: actor.actor.userId, intake: await readIntake(context, false) };
+  }
+  return { kind: 'chooser', ...await summarizeDrafts(actor, drafts, false) };
+}
+
+export async function openOwnIntake(headers: Headers, value: unknown,
+  policy: TaxFilingCaseOperationPolicy = {}): Promise<IntakeOpenResult> {
+  const input = parseIntakeOpenInput(value);
+  return run(headers, false, policy, actor => openIntakeInTransaction(actor, input));
+}
+
 export async function readOwnIntake(headers: Headers, value: unknown,
   policy: TaxFilingCaseOperationPolicy = {}): Promise<IntakeResult> {
   const input = fields(value, ['taxFilingCaseId']);
   const taxFilingCaseId = identifier(input.taxFilingCaseId);
-  return run(headers, false, policy, async actor => {
-    const context = await lockOwnDraft(actor, taxFilingCaseId, false);
-    const intake = await readIntake(context, false);
-    return { viewerUserId: actor.actor.userId, intake };
-  });
+  return run(headers, false, policy, actor => readSelectedDraft(actor, taxFilingCaseId));
 }
 
-async function replay(actor: ActorContext, requestId: string, operation: CommandRow['operation'], payloadHash: string): Promise<IntakeResult | undefined> {
+async function replay(actor: IntakeActor, requestId: string, operation: CommandRow['operation'], payloadHash: string): Promise<IntakeResult | undefined> {
   const [command] = await actor.transaction.select().from(taxFilingCaseIntakeCommand)
     .where(and(eq(taxFilingCaseIntakeCommand.actorUserId, actor.actor.userId), eq(taxFilingCaseIntakeCommand.requestId, requestId)));
   if (!command) return;
@@ -321,7 +409,10 @@ export async function saveOwnIntake(headers: Headers, value: unknown,
     const context = await lockOwnDraft(actor, taxFilingCaseId, true);
     const before = await readIntake(context, true);
     if (before.revision !== expectedRevision || expectedRevision === maximumRevision) changed();
-    await assertOwnDraft(context);
+    // The Intake-row read just checked the scope under the retained case lock.
+    // Keep the clock check immediately before the write.
+    if (policy.recheckResourceAccess) await assertOwnDraft(context);
+    else await context.assertSessionAccess();
     const [saved] = expectedRevision === 0
       ? await actor.transaction.insert(taxFilingCaseIntake).values({ taxFilingCaseId, ...nextAnswers }).returning()
       : await actor.transaction.update(taxFilingCaseIntake).set({ ...nextAnswers, revision: expectedRevision + 1,
@@ -334,7 +425,12 @@ export async function saveOwnIntake(headers: Headers, value: unknown,
       resourceId: taxFilingCaseId, action: expectedRevision === 0 ? 'intake.created' : 'intake.saved', requestId,
       previousRevision: expectedRevision || null, revision: intake.revision });
     await receipt(context, requestId, 'save', payloadHash, intake);
-    await assertOwnDraft(context);
+    // Preserve the full hook path before its final session check.
+    if (policy.recheckResourceAccess) await assertOwnDraft(context);
     return { viewerUserId: actor.actor.userId, intake };
+  }, async actor => {
+    if (actor.assertCurrentDraftAccess) {
+      await actor.assertCurrentDraftAccess(ownDraftAccess(actor.actor.userId, taxFilingCaseId));
+    } else await actor.assertSessionAccess();
   });
 }

@@ -9,13 +9,16 @@ import { URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import { createIntakeFixture, createIntakeRuntime, readRegisteredIntakeMigration } from './tax-filing-case-intake-fixture.mjs';
 
-const { Headers, Request, TextEncoder, ReadableStream } = globalThis;
+const { AbortController, Headers, Request, TextEncoder, ReadableStream } = globalThis;
 const require = createRequire(new URL('../../package.json', import.meta.url));
 const { Pool } = require('pg');
 const { sql } = require('drizzle-orm');
 const role = 'fixture_client_intake_runtime';
 const emptyAnswers = Object.freeze({ filingStatus: null, residenceState: null, dependentCount: null });
 const answers = Object.freeze({ filingStatus: 'single', residenceState: 'CA', dependentCount: 0 });
+const checksSessionClock = query => /\bsession_clock\b/i.test(query?.sql ?? '');
+const checksDraftScope = query => /"tax_filing_case_client_access"/i.test(query?.sql ?? '');
+const checksCurrentDraft = query => checksSessionClock(query) && checksDraftScope(query);
 
 test('registered0010 preserves the reviewed draft and adds only two tables and the intake audit actions', async () => {
   const { statements } = await readRegisteredIntakeMigration();
@@ -85,7 +88,7 @@ test('C1 actual account intake route uses native sessions, restricted services a
       'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
       'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8', ...extras.headers })) headers.set(key, value);
     return new Request(origin + (extras.pathname ?? '/api/account/intake'), {
-      method: 'POST', headers, body: JSON.stringify({ operation, input }),
+      method: 'POST', headers, body: JSON.stringify({ operation, input }), signal: extras.signal,
     });
   }
   function privateResponse(response) {
@@ -108,7 +111,11 @@ test('C1 actual account intake route uses native sessions, restricted services a
     const result = status === 200 ? envelope.data : envelope;
     if (status === 200) assert.deepEqual(Object.keys(envelope), ['data']);
     if (code) assert.deepEqual(result, { code });
-    if (status === 200) assert.equal(result.viewerUserId, actor.userId);
+    if (status === 200 && operation !== 'admit') assert.equal(result.viewerUserId, actor.userId);
+    if (status === 200 && operation === 'admit' && result.profile) {
+      assert.equal(result.profile.viewer.userId, actor.userId);
+      assert.deepEqual(result.profile.session, result.session);
+    }
     for (const privateValue of [actor?.token, 'synthetic-unused-secret', 'synthetic-unused-encrypted-codes']) {
       if (privateValue) assert.ok(!JSON.stringify(result).includes(privateValue));
     }
@@ -155,8 +162,8 @@ test('C1 actual account intake route uses native sessions, restricted services a
     return { pids: new Set([connection.processID]), done: work.then(value => ({ ok: true, value }), error => ({ ok: false, error })) };
   }
   async function gate(table, column, id) {
-    assert.ok(['user', 'session', 'tax_filing_case', 'tax_filing_case_intake'].includes(table));
-    assert.ok(['id', 'tax_filing_case_id'].includes(column));
+    assert.ok(['user', 'session', 'sign_in_policy', 'tax_filing_case', 'tax_filing_case_intake'].includes(table));
+    assert.ok(['id', 'sign_in_id', 'tax_filing_case_id'].includes(column));
     const connection = await owner.connect();
     await connection.query('BEGIN');
     await connection.query(`SELECT "${column}" FROM "${table}" WHERE "${column}"=$1 FOR UPDATE`, [id]);
@@ -260,6 +267,139 @@ test('C1 actual account intake route uses native sessions, restricted services a
       { taxFilingCaseId: id, taxYear: 2026, revision: 0, updatedAt: result.intake.updatedAt, answeredCount: 0 },
     ]);
     assert.deepEqual(await state(id), before, 'Read/list cannot create intake or receipt rows');
+  });
+  await t.test('open returns an authorized chooser or one selected draft and exact never substitutes', async () => {
+    const actor = await person();
+    const foreignId = await legacyCase(await person());
+    const initial = await actorCounts(actor);
+    assert.deepEqual(await api(actor, 'open', {}), { viewerUserId: actor.userId, kind: 'chooser', drafts: [] });
+    assert.deepEqual(await actorCounts(actor), initial);
+    const firstId = await legacyCase(actor);
+    const first = { kind: 'selected', ...await read(actor, firstId) };
+    assert.deepEqual(await api(actor, 'open', {}), first);
+    assert.deepEqual(await api(actor, 'open', { preferredTaxFilingCaseId: foreignId }), first);
+    const secondId = await legacyCase(actor);
+    const before = await actorCounts(actor);
+    const chooser = { kind: 'chooser', ...await api(actor, 'list', {}) };
+    assert.deepEqual(await api(actor, 'open', {}), chooser);
+    assert.deepEqual(await api(actor, 'open', { preferredTaxFilingCaseId: foreignId }), chooser);
+    assert.deepEqual(await api(actor, 'open', { preferredTaxFilingCaseId: firstId }), first);
+    assert.deepEqual(await api(actor, 'open', { exactTaxFilingCaseId: secondId }),
+      { kind: 'selected', ...await read(actor, secondId) });
+    await api(actor, 'open', { exactTaxFilingCaseId: foreignId }, 403, 'FORBIDDEN');
+    assert.deepEqual(await actorCounts(actor), before);
+    for (const input of [{ preferredTaxFilingCaseId: firstId, exactTaxFilingCaseId: secondId },
+      { exactTaxFilingCaseId: 'invalid' }, { viewerUserId: actor.userId }]) {
+      const result = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'open', input)));
+      assert.deepEqual(await routedOutcome(result, 400), { code: 'INVALID_REQUEST' });
+      assert.deepEqual(result.queries, []);
+    }
+  });
+  await t.test('admit binds profile and draft in one transaction, and scopes exact hints to the current viewer', async () => {
+    const actor = await person(), foreign = await person();
+    const denied = await api(null, 'admit', { open: {} });
+    assert.equal(denied.session.state, 'signed-out');
+    assert.deepEqual([denied.profile, denied.draft], [null, null]);
+    const empty = await api(actor, 'admit', { open: {} });
+    assert.equal(empty.profile.viewer.sessionId, actor.sessionId);
+    assert.deepEqual(empty.draft, { kind: 'chooser', viewerUserId: actor.userId, drafts: [] });
+
+    const id = await legacyCase(actor), foreignId = await legacyCase(foreign);
+    const opened = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'admit', { open: {} })));
+    const { data } = await routedOutcome(opened, 200);
+    assert.deepEqual(data.profile.session, data.session);
+    assert.deepEqual(data.draft, { kind: 'selected', ...await read(actor, id) });
+    assert.equal(opened.queries.filter(query => /^begin\b/i.test(query.sql)).length, 1);
+    assert.equal(opened.queries.filter(query => /^savepoint\b/i.test(query.sql)).length, 1);
+    assert.equal(opened.queries.some(query => /^release savepoint\b/i.test(query.sql)), false);
+    assert.equal(opened.queries.filter(query => /^with "intake_candidate_ids".*for share/is.test(query.sql)).length, 1);
+    assert.equal(opened.queries.some(query => /^select.*from "tax_filing_case".*for share/i.test(query.sql)), false);
+    const caseLock = opened.queries.findIndex(query => /^with "intake_candidate_ids".*for share/is.test(query.sql));
+    const intakeLock = opened.queries.findIndex(query => /^select.*from "tax_filing_case_intake".*for share/is.test(query.sql));
+    assert.ok(caseLock >= 0 && intakeLock > caseLock);
+    assert.ok(checksCurrentDraft(opened.queries[caseLock + 1]));
+    assert.ok(checksCurrentDraft(opened.queries[intakeLock + 1]));
+
+    const exact = { exactTaxFilingCaseId: foreignId };
+    const deniedDraft = await api(actor, 'admit', { open: exact, expectedViewerUserId: actor.userId });
+    assert.deepEqual(deniedDraft.draft, { kind: 'unavailable', code: 'FORBIDDEN' });
+    assert.equal(JSON.stringify(deniedDraft).includes(foreignId), false);
+    const switched = await api(actor, 'admit', { open: exact, expectedViewerUserId: foreign.userId });
+    assert.deepEqual(switched.draft, data.draft);
+
+    const busy = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'admit', { open: {} })), async (query, run) => {
+      if (/^with "intake_candidate_ids".*for share/is.test(query.sql)) {
+        throw Object.assign(new Error('Synthetic draft lock timeout'), { code: '55P03' });
+      }
+      return run();
+    });
+    const unavailable = (await routedOutcome(busy, 200)).data;
+    assert.deepEqual(unavailable.draft, { kind: 'unavailable', code: 'INTAKE_CHANGED' });
+    assert.deepEqual(unavailable.profile.session, unavailable.session);
+    assert.ok(busy.queries.some(query => /^rollback to savepoint\b/i.test(query.sql)));
+
+    for (const input of [{ open: null }, { open: {}, viewerUserId: actor.userId },
+      { open: {}, expectedViewerUserId: '' }, { open: { exactTaxFilingCaseId: 'invalid' } }]) {
+      const invalid = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'admit', input)));
+      assert.deepEqual(await routedOutcome(invalid, 400), { code: 'INVALID_REQUEST' });
+      assert.deepEqual(invalid.queries, []);
+    }
+  });
+  await t.test('a preferred admission that loses draft scope during its selected case lock wait never substitutes', async () => {
+    const actor = await person(), preferredId = await legacyCase(actor), otherId = await legacyCase(actor);
+    const writer = await owner.connect();
+    let admission;
+    try {
+      await writer.query('BEGIN');
+      await writer.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [preferredId]);
+      const input = { open: { preferredTaxFilingCaseId: preferredId }, expectedViewerUserId: actor.userId };
+      admission = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'admit', input)));
+      await blocked(admission, writer.processID);
+      await writer.query("UPDATE tax_filing_case SET workflow_state='READY_FOR_STAFF' WHERE id=$1", [preferredId]);
+      await writer.query('COMMIT');
+      const { data } = await routedOutcome(admission, 200);
+      assert.deepEqual(data.draft, { kind: 'unavailable', code: 'FORBIDDEN' });
+      assert.equal(JSON.stringify(data).includes(otherId), false);
+      assert.equal(data.profile.viewer.userId, actor.userId);
+    } finally {
+      try { await writer.query('ROLLBACK'); } finally { writer.release(); }
+      await admission?.done;
+    }
+  });
+  await t.test('a lost Save response uses exact open and exact retry preserves one revision and receipt', async () => {
+    const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
+    await legacyCase(actor); // The recovery read must not substitute the other draft.
+    const command = saveInput(id, 1), before = await state(id);
+    const disconnect = new AbortController();
+    let wroteReceipt = false;
+    const save = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'save', command, { signal: disconnect.signal })),
+      async (query, run) => {
+        const result = await run();
+        if (/^insert into "tax_filing_case_intake_command"/i.test(query.sql)) wroteReceipt = true;
+        if (wroteReceipt && /^commit$/i.test(query.sql)) disconnect.abort();
+        return result;
+      });
+    assert.deepEqual(await routedOutcome(save, 503), { code: 'INTAKE_UNAVAILABLE' });
+    const caseLock = save.queries.findIndex(query => /^select.*from "tax_filing_case".*for update/is.test(query.sql));
+    const intakeLock = save.queries.findIndex(query => /^select.*from "tax_filing_case_intake".*for update/is.test(query.sql));
+    const write = save.queries.findIndex(query => /^update "tax_filing_case_intake"/i.test(query.sql));
+    const receipt = save.queries.findIndex(query => /^insert into "tax_filing_case_intake_command"/i.test(query.sql));
+    assert.ok(caseLock >= 0 && caseLock < intakeLock && intakeLock < write && write < receipt);
+    assert.ok(checksCurrentDraft(save.queries[caseLock + 1]));
+    assert.ok(checksCurrentDraft(save.queries[intakeLock + 1]));
+    assert.ok(checksSessionClock(save.queries[write - 1]) && !checksDraftScope(save.queries[write - 1]));
+    assert.ok(checksCurrentDraft(save.queries[receipt + 1]));
+    assert.match(save.queries[receipt + 2]?.sql ?? '', /^commit$/i);
+    assert.equal(save.queries.filter(checksCurrentDraft).length, 3);
+    assert.equal(save.queries.some(query => checksDraftScope(query) && !checksSessionClock(query)), false);
+    const selected = await api(actor, 'open', { exactTaxFilingCaseId: id });
+    assert.equal(selected.kind, 'selected');
+    assert.equal(selected.intake.revision, 2);
+    assert.deepEqual(await api(actor, 'save', command), { viewerUserId: actor.userId, intake: selected.intake });
+    const after = await state(id);
+    assert.equal(after.intake.revision, 2);
+    assert.equal(after.commands, before.commands + 1);
+    assert.equal(after.audits, before.audits + 1);
   });
   await t.test('new draft creates case, self membership, null intake and atomic viewer-bound receipt', async () => {
     const actor = await person(), requestId = randomUUID();
@@ -489,10 +629,13 @@ test('C1 actual account intake route uses native sessions, restricted services a
       } finally { await held.close(); await dashboard.done; }
     });
   }
-  for (const operation of ['read', 'save']) for (const table of ['user', 'tax_filing_case', 'tax_filing_case_intake']) {
+  const existingDraftCommand = (operation, id) => operation === 'admit' ? { open: {} }
+    : operation === 'open' ? { exactTaxFilingCaseId: id }
+    : operation === 'read' ? { taxFilingCaseId: id } : saveInput(id, 1);
+  for (const operation of ['read', 'open', 'admit', 'save']) for (const table of ['user', 'tax_filing_case', 'tax_filing_case_intake']) {
     await t.test(`post-wait resource policy rejects ${operation} after the ${table} lock crosses native expiry`, async () => {
       const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
-      const command = operation === 'read' ? { taxFilingCaseId: id } : saveInput(id, 1);
+      const command = existingDraftCommand(operation, id);
       const before = await state(id);
       await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [actor.sessionId]);
       const held = await gate(table, table === 'tax_filing_case_intake' ? 'tax_filing_case_id' : 'id', table === 'user' ? actor.userId : id);
@@ -500,7 +643,11 @@ test('C1 actual account intake route uses native sessions, restricted services a
       try {
         intake = runtime.observe(() => runtime.intakeRoute.POST(request(actor, operation, command)));
         await blocked(intake, held.pid); await expired(actor); await held.close();
-        await routedOutcome(intake, 401);
+        if (operation === 'admit') {
+          const { data } = await routedOutcome(intake, 200);
+          assert.equal(data.session.state, 'signed-out');
+          assert.deepEqual([data.profile, data.draft], [null, null]);
+        } else await routedOutcome(intake, 401);
       } finally { await held.close(); await intake?.done; }
       assert.deepEqual(await state(id), before);
     });
@@ -518,10 +665,53 @@ test('C1 actual account intake route uses native sessions, restricted services a
     await routedOutcome(operation, 401); assert.equal(observed, true);
     assert.deepEqual(await state(id), before);
   });
-  for (const operation of ['read', 'save']) for (const first of ['revoke', 'intake']) {
+  await t.test('a supplied resource hook still vetoes Save after the receipt and rolls back all writes', async () => {
+    const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
+    const before = await state(id);
+    let received = false, vetoed = false;
+    const operation = runtime.observe(() => runtime.saveOwnIntake(actor.headers, saveInput(id, 1), {
+      async recheckResourceAccess(transaction, binding) {
+        assert.equal(binding.userId, actor.userId);
+        assert.equal(binding.sessionId, actor.sessionId);
+        assert.equal(typeof transaction.execute, 'function');
+        if (!received) return;
+        vetoed = true;
+        throw Object.assign(new Error('Synthetic late access veto'), { code: '55P03' });
+      },
+    }), async (query, run) => {
+      const result = await run();
+      if (/^insert into "tax_filing_case_intake_command"/i.test(query.sql)) received = true;
+      return result;
+    });
+    const outcome = await operation.done;
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.statusCode, 409);
+    assert.ok(received && vetoed);
+    assert.equal(operation.queries.some(checksCurrentDraft), false);
+    assert.deepEqual(await state(id), before);
+  });
+  await t.test('Save waits for a conflicting Account activity writer and uses the renewed current session', async () => {
+    const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
+    const session = await runtime.readSessionPolicyStatus(actor.headers);
+    const held = await gate('sign_in_policy', 'sign_in_id', session.signInId);
+    let activity, save;
+    try {
+      activity = runtime.observe(() => runtime.recordAccountSessionActivity(actor.headers,
+        { signInId: session.signInId, revision: session.revision }));
+      const activityPid = await blocked(activity, held.pid);
+      save = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'save', saveInput(id, 1))));
+      await blocked(save, activityPid);
+      await held.close();
+      const renewed = await activity.done;
+      assert.equal(renewed.ok, true);
+      assert.notEqual(renewed.value.revision, session.revision);
+      assert.equal((await routedOutcome(save, 200)).data.intake.revision, 2);
+    } finally { await held.close(); await Promise.allSettled([activity?.done, save?.done]); }
+  });
+  for (const operation of ['read', 'open', 'save']) for (const first of ['revoke', 'intake']) {
     await t.test(`membership race ${operation}: ${first} wins the actor/case lock in PostgreSQL`, async () => {
       const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
-      const command = operation === 'read' ? { taxFilingCaseId: id } : saveInput(id, 1);
+      const command = existingDraftCommand(operation, id);
       const before = await state(id), held = await gate('tax_filing_case', 'id', id);
       let intake, revocation;
       try {
@@ -540,14 +730,14 @@ test('C1 actual account intake route uses native sessions, restricted services a
       } finally { await held.close(); await Promise.allSettled([intake?.done, revocation?.done]); }
       await api(actor, operation, command, 403, 'FORBIDDEN');
       const after = await state(id);
-      if (operation === 'read' || first === 'revoke') assert.deepEqual(after, before);
+      if (operation !== 'save' || first === 'revoke') assert.deepEqual(after, before);
       else { assert.equal(after.intake.revision, 2); assert.equal(after.commands, before.commands + 1); assert.equal(after.audits, before.audits + 1); }
     });
   }
-  for (const operation of ['read', 'save']) for (const first of ['revoke', 'intake']) {
+  for (const operation of ['read', 'open', 'save']) for (const first of ['revoke', 'intake']) {
     await t.test(`native session race ${operation}: ${first} wins the actor/session lock in PostgreSQL`, async () => {
       const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
-      const command = operation === 'read' ? { taxFilingCaseId: id } : saveInput(id, 1);
+      const command = existingDraftCommand(operation, id);
       const before = await state(id), held = first === 'revoke'
         ? await gate('session', 'id', actor.sessionId) : await gate('tax_filing_case', 'id', id);
       let intake, revocation;
@@ -567,7 +757,7 @@ test('C1 actual account intake route uses native sessions, restricted services a
       } finally { await held.close(); await Promise.allSettled([intake?.done, revocation?.done]); }
       await api(actor, operation, command, 401, 'UNAUTHORIZED');
       const after = await state(id);
-      if (operation === 'read' || first === 'revoke') assert.deepEqual(after, before);
+      if (operation !== 'save' || first === 'revoke') assert.deepEqual(after, before);
       else { assert.equal(after.intake.revision, 2); assert.equal(after.commands, before.commands + 1); assert.equal(after.audits, before.audits + 1); }
     });
   }

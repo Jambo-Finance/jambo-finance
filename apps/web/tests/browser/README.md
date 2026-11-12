@@ -118,7 +118,11 @@ The retry check fails one session read, holds the Profile response during Retry,
 and checks when the same profile and saved passkey return. The mobile section
 checks English and Swahili in both themes at 320×568 and 390×844, including page
 overflow, the heading position and the 44px Lock now control. The complete
-browser run also covers the wider layouts and existing Account and Intake flows.
+browser run also covers the wider layouts, Dashboard Resume, and direct Intake
+entry and hidden-tab return. The Intake tests expect one combined access and
+draft request on direct entry and return, a concealed form until admission,
+and the same request ID on a deliberate retry of an unconfirmed Save. A held
+Save verifies that the trusted form gesture renews activity after the receipt.
 
 Expect each run to print its own evidence directory under
 `docs/output/client-account-c1-2026-11-09/browser/`. `review.json` records the

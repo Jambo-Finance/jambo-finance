@@ -7,10 +7,11 @@ import type { StaffSessionLabels } from './labels';
 import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */
-export function StaffSessionPanel({ controller, labels, onReauthenticate, enabled = true, checkOnWindowFocus = true }: {
+export function StaffSessionPanel({ controller, labels, onReauthenticate, onActivity, enabled = true, checkOnWindowFocus = true }: {
   controller: StaffSessionController;
   labels: StaffSessionLabels;
   onReauthenticate: () => void;
+  onActivity?: (event: Event) => void;
   enabled?: boolean;
   checkOnWindowFocus?: boolean;
 }) {
@@ -35,7 +36,11 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
         controller.conceal();
       }
     };
-    const activity = (event: Event) => { if (visible() && event.isTrusted) void controller.activity(); };
+    const activity = (event: Event) => {
+      if (!visible() || !event.isTrusted) return;
+      if (onActivity) onActivity(event);
+      else void controller.activity();
+    };
     document.addEventListener('visibilitychange', visibility);
     for (const name of ['keydown', 'pointerdown', 'submit']) document.addEventListener(name, activity, { capture: true });
     let stopChanges = () => {};
@@ -62,7 +67,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, enable
       for (const name of ['keydown', 'pointerdown', 'submit']) document.removeEventListener(name, activity, { capture: true });
       stopChanges(); channel.current?.close(); channel.current = null; controller.conceal();
     };
-  }, [checkOnReturn, controller, enabled]);
+  }, [checkOnReturn, controller, enabled, onActivity]);
   useEffect(() => {
     if (!enabled || !checkOnWindowFocus) return;
     const blur = () => { needsForegroundCheck.current = true; };

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
 import { Button } from '@/components/controls/button';
 import { Link, usePathname, useRouter } from '@/localization/navigation';
@@ -36,6 +36,9 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const reauthenticationKey = state.reauthenticationKey;
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
+  const recordActivity = useCallback((event: Event) => {
+    controller.recordActivity(event.target instanceof Element && Boolean(event.target.closest('[data-intake-activity]')));
+  }, [controller]);
   const dashboardPage = pathname === '/dashboard';
   const dashboard = dashboardLabels[locale];
   const signingOut = state.phase === 'signing-out' || state.phase === 'logout-unconfirmed' || state.phase === 'signed-out';
@@ -115,7 +118,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
       {!signingOut && reauthenticationKey === null && <div className='account-session' data-checking={showAccessProgress || undefined} hidden={recoveringDashboard}>
         <div hidden={showAccessProgress || Boolean(sessionProblem)}>
           <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticate}
-            checkOnWindowFocus={!dashboardPage} />
+            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} />
         </div>
         {showAccessProgress && <div className='staff-session-toolbar account-access-check'>
           <AccountAccessStatus label={accessProgressLabel} />

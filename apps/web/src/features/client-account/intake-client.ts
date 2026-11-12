@@ -1,5 +1,8 @@
+import { readAccountSessionStatus } from '../staff-session/http-client';
+import { readAccountProfile } from './account-client';
 import type {
-  IntakeAnswers, IntakeListInput, IntakeListResult, IntakeResult,
+  IntakeAdmission, IntakeAdmissionDraft, IntakeAdmissionInput, IntakeAnswers, IntakeListInput, IntakeListResult,
+  IntakeOpenInput, IntakeOpenResult, IntakeOperation, IntakeResult,
 } from './intake-contracts';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -21,6 +24,8 @@ export class IntakeRequestError extends Error {
 
 export type IntakeClient = {
   list(input: IntakeListInput, signal: AbortSignal): Promise<IntakeListResult>;
+  admit(input: IntakeAdmissionInput, signal: AbortSignal): Promise<IntakeAdmission>;
+  open(input: IntakeOpenInput, signal: AbortSignal): Promise<IntakeOpenResult>;
   read(input: { taxFilingCaseId: string }, signal: AbortSignal): Promise<IntakeResult>;
   createOrResume(input: { taxYear: 2026; requestId: string }, signal: AbortSignal): Promise<IntakeResult>;
   save(input: { taxFilingCaseId: string; expectedRevision: number; requestId: string; answers: IntakeAnswers }, signal: AbortSignal): Promise<IntakeResult>;
@@ -29,7 +34,8 @@ export type IntakeClient = {
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, unknown> => record(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
-const identifier = (value: unknown) => typeof value === 'string' && uuid.test(value);
+const identifier = (value: unknown): value is string => typeof value === 'string' && uuid.test(value);
+const viewerId = (value: unknown): value is string => typeof value === 'string' && !!value.trim() && value.length <= 256;
 const revision = (value: unknown) => Number.isInteger(value) && typeof value === 'number' && value >= 0 && value <= 2_147_483_647;
 const instant = (value: unknown) => typeof value === 'string' && value.length <= 40
   && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
@@ -42,7 +48,7 @@ function answers(value: unknown): value is IntakeAnswers {
 }
 function validResult(value: unknown, list: boolean, includeProgress: boolean): boolean {
   if (!exact(value, list ? ['viewerUserId', 'drafts'] : ['viewerUserId', 'intake'])
-    || typeof value.viewerUserId !== 'string' || !value.viewerUserId.trim() || value.viewerUserId.length > 256) return false;
+    || !viewerId(value.viewerUserId)) return false;
   const keys = ['taxFilingCaseId', 'taxYear', 'revision', 'updatedAt'];
   if (!list) keys.push('answers');
   if (includeProgress) keys.push('answeredCount');
@@ -57,6 +63,47 @@ function validResult(value: unknown, list: boolean, includeProgress: boolean): b
 }
 export function isIntakeListResult(value: unknown, includeProgress: boolean): value is IntakeListResult {
   return validResult(value, true, includeProgress);
+}
+function validOpenResult(value: unknown): value is IntakeOpenResult {
+  if (!record(value)) return false;
+  const { kind, ...projection } = value;
+  if (kind === 'chooser') return validResult(projection, true, false);
+  return kind === 'selected' && validResult(projection, false, false);
+}
+function unavailableDraft(value: unknown): value is Extract<IntakeAdmissionDraft, { kind: 'unavailable' }> {
+  return exact(value, ['kind', 'code']) && value.kind === 'unavailable'
+    && (value.code === 'FORBIDDEN' || value.code === 'INTAKE_CHANGED' || value.code === 'INTAKE_UNAVAILABLE');
+}
+function readAdmission(value: unknown): IntakeAdmission {
+  try {
+    if (exact(value, ['session', 'profile', 'draft'])) {
+      const session = readAccountSessionStatus(value.session);
+      if (session.state !== 'active' && session.state !== 'warning') {
+        if (value.profile === null && value.draft === null) return { session, profile: null, draft: null };
+      } else {
+        const profile = readAccountProfile(value.profile);
+        const keys = Object.keys(session) as (keyof typeof session)[];
+        const { draft } = value;
+        if (keys.every(key => session[key] === profile.session[key])
+          && (draft === null || unavailableDraft(draft) || validOpenResult(draft) && draft.viewerUserId === profile.viewer.userId)) {
+          return { session, profile, draft };
+        }
+      }
+    }
+  } catch {
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+}
+function readOpenInput(input: IntakeOpenInput): IntakeOpenInput {
+  if (record(input) && Object.keys(input).length === 0) return {};
+  if (exact(input, ['preferredTaxFilingCaseId']) && identifier(input.preferredTaxFilingCaseId)) {
+    return { preferredTaxFilingCaseId: input.preferredTaxFilingCaseId };
+  }
+  if (exact(input, ['exactTaxFilingCaseId']) && identifier(input.exactTaxFilingCaseId)) {
+    return { exactTaxFilingCaseId: input.exactTaxFilingCaseId };
+  }
+  throw new IntakeRequestError('INVALID_REQUEST', 400);
 }
 function fallback(status: number) {
   return status === 401 ? 'UNAUTHORIZED' : status === 403 ? 'FORBIDDEN'
@@ -81,7 +128,7 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) throw new Error('A same-origin absolute intake path is required.');
   const timeout = options.timeoutMilliseconds ?? 15_000;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30_000) throw new Error('A bounded intake deadline is required.');
-  async function request<T>(operation: string, input: object, parent: AbortSignal): Promise<T> {
+  async function request<T>(operation: IntakeOperation, input: object, parent: AbortSignal): Promise<T> {
     if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
     let response: Response;
@@ -136,7 +183,11 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
     }
     const list = operation === 'list';
     const includeProgress = list && 'includeProgress' in input;
-    if (!exact(value, ['data']) || !validResult(value.data, list, includeProgress)) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    if (!exact(value, ['data'])) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    if (operation === 'admit') return readAdmission(value.data) as T;
+    if (!(operation === 'open' ? validOpenResult(value.data) : validResult(value.data, list, includeProgress))) {
+      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    }
     return value.data as T;
   }
   function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
@@ -145,6 +196,12 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
       requireInput(input.includeProgress === undefined || input.includeProgress === true);
       return request('list', input.includeProgress === true ? { includeProgress: true } : {}, signal);
     },
+    admit: (input, signal) => {
+      const { expectedViewerUserId } = input;
+      requireInput(expectedViewerUserId === undefined || viewerId(expectedViewerUserId));
+      return request('admit', { open: readOpenInput(input.open), expectedViewerUserId }, signal);
+    },
+    open: (input, signal) => request('open', readOpenInput(input), signal),
     read: (input, signal) => { requireInput(identifier(input.taxFilingCaseId)); return request('read', { taxFilingCaseId: input.taxFilingCaseId }, signal); },
     createOrResume: (input, signal) => { requireInput(input.taxYear === 2026 && identifier(input.requestId));
       return request('create-or-resume', { taxYear: 2026, requestId: input.requestId }, signal); },

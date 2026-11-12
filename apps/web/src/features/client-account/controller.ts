@@ -10,6 +10,7 @@ import { createAccountSessionHttpPort } from '../staff-session/http-client';
 import { createAccountClient, AccountRequestError, type AccountClient } from './account-client';
 import { createIntakeClient, type IntakeClient } from './intake-client';
 import { createIntakeController } from './intake-controller';
+import type { IntakeAdmission } from './intake-contracts';
 
 type Snapshot = Readonly<{
   phase: 'checking' | 'active' | 'concealed' | 'unavailable' | 'signing-out' | 'logout-unconfirmed' | 'signed-out';
@@ -21,7 +22,8 @@ type Snapshot = Readonly<{
   reauthenticationMode: 'inline' | 'dialog' | null;
   reauthenticationOpen: boolean;
 }>;
-type IntakeView = 'dashboard' | 'intake' | null;
+type IntakeView = 'summary' | 'dashboard' | 'intake' | null;
+type PageAdmission = { view: 'dashboard'; data: DashboardAdmission } | { view: 'intake'; data: IntakeAdmission };
 type DashboardIntakeNavigation = {
   viewer: AccountProfile['viewer'];
   sourceCaseId: string | null;
@@ -31,6 +33,7 @@ type DashboardIntakeNavigation = {
 const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, staffAccess: null, error: null, refreshing: false,
   reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
 const allowed = (phase: string) => phase === 'ready' || phase === 'warning';
+const intakeActivityDelayMs = 180;
 
 /** In-memory account boundary. Services still authorize every protected action. */
 export function createClientAccountController(options: {
@@ -49,14 +52,18 @@ export function createClientAccountController(options: {
   let viewer: string | null = null;
   let intakeView: IntakeView | undefined;
   let dashboardIntakeNavigation: DashboardIntakeNavigation | null = null;
-  let dashboardAdmission: DashboardAdmission | null = null;
+  let pageAdmission: PageAdmission | null = null;
+  let applyingIntakeAdmission = false;
+  let pendingIntakeActivity = false;
+  let intakeActivityTimer: ReturnType<typeof setTimeout> | undefined;
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
   let announcedSession: string | null = null;
   let logoutPromise: Promise<boolean> | undefined;
   let sessionRecheck: Promise<void> | undefined;
   const listeners = new Set<() => void>();
-  const intake = createIntakeController(options.intake ?? createIntakeClient(), { onViewerChanged: () => deny() });
+  const intakeClient = options.intake ?? createIntakeClient();
+  const intake = createIntakeController(intakeClient, { onViewerChanged: () => deny() });
   const logoutState = () => snapshot.phase === 'signing-out' || snapshot.phase === 'logout-unconfirmed' || snapshot.phase === 'signed-out';
   function update(patch: Partial<Snapshot>) {
     if (disposed) return;
@@ -65,8 +72,9 @@ export function createClientAccountController(options: {
   }
   function conceal() {
     epoch++; request?.abort(); request = undefined;
+    clearIntakeActivity();
     dashboardIntakeNavigation = null;
-    dashboardAdmission = null;
+    pageAdmission = null;
     intake.conceal();
     // Session-panel cleanup also conceals. It cannot erase the native logout
     // outcome or remount an admission path after an uncertain/confirmed logout.
@@ -78,15 +86,23 @@ export function createClientAccountController(options: {
   const session = createAccountSessionController({
     ...sessionPort,
     async status(signal) {
-      if (!dashboard || intakeView !== 'dashboard' || logoutState() || snapshot.reauthenticationKey !== null) {
-        return sessionPort.status(signal);
+      if (!logoutState() && snapshot.reauthenticationKey === null) {
+        const view = intakeView;
+        let admission: PageAdmission | undefined;
+        if (view === 'dashboard' && dashboard) admission = { view, data: await dashboard.read(signal) };
+        if (view === 'intake') {
+          const open = viewer ? intake.openInput(viewer) : {};
+          const expectedViewerUserId = open.exactTaxFilingCaseId || open.preferredTaxFilingCaseId ? viewer ?? undefined : undefined;
+          admission = { view, data: await intakeClient.admit({ open, expectedViewerUserId }, signal) };
+        }
+        if (admission) {
+          signal.throwIfAborted();
+          // The session controller still owns the request epoch, deadline and lock gate.
+          if (intakeView === view) pageAdmission = admission;
+          return admission.data.session;
+        }
       }
-      const admission = await dashboard.read(signal);
-      signal.throwIfAborted();
-      // The session controller still owns the request epoch, deadline and lock gate.
-      // Its admission listener consumes the payload only after applying this status.
-      if (intakeView === 'dashboard') dashboardAdmission = admission;
-      return admission.session;
+      return sessionPort.status(signal);
     },
   }, {
     onConceal() {
@@ -96,6 +112,43 @@ export function createClientAccountController(options: {
       if (!logoutState() && (phase === 'denied' || phase === 'unavailable')) update({ phase: 'unavailable', error: 'ACCOUNT_UNAVAILABLE' });
     },
   });
+  function clearIntakeActivity() {
+    pendingIntakeActivity = false;
+    clearTimeout(intakeActivityTimer);
+    intakeActivityTimer = undefined;
+  }
+  function flushIntakeActivity() {
+    if (!pendingIntakeActivity) return;
+    const phase = session.getSnapshot().phase;
+    if (intakeView !== 'intake' || !admittedIntakeViewer()
+      || typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      clearIntakeActivity();
+      return;
+    }
+    if (phase === 'ready' && intake.getSnapshot().saveState === 'saving') return;
+    clearIntakeActivity();
+    void session.activity();
+  }
+  function scheduleIntakeActivity() {
+    intakeActivityTimer = setTimeout(() => {
+      intakeActivityTimer = undefined;
+      flushIntakeActivity();
+    }, intakeActivityDelayMs);
+  }
+  function recordActivity(inIntakeForm: boolean) {
+    const delay = session.nextCheckDelay();
+    if (!inIntakeForm || intakeView !== 'intake' || session.getSnapshot().phase !== 'ready'
+      || delay === null || delay <= 1000) {
+      clearIntakeActivity();
+      void session.activity();
+      return;
+    }
+    if (pendingIntakeActivity) return;
+    // The trusted event may be the start of a Save gesture. Keep one normal
+    // renewal pending while Save is in flight, with no change to local expiry.
+    pendingIntakeActivity = true;
+    scheduleIntakeActivity();
+  }
   function recheckSession() {
     if (sessionRecheck) return sessionRecheck;
     conceal();
@@ -113,6 +166,7 @@ export function createClientAccountController(options: {
     return sessionRecheck;
   }
   function loadIntake(userId: string) {
+    if (intakeView === 'summary') return intake.loadSummary(userId);
     if (intakeView === 'dashboard') return intake.loadDashboard(userId);
     if (intakeView === 'intake') return intake.open(userId);
   }
@@ -128,6 +182,7 @@ export function createClientAccountController(options: {
     if (disposed || intakeView === view) return;
     const previousView = intakeView;
     intakeView = view;
+    clearIntakeActivity();
     const navigation = dashboardIntakeNavigation;
     if (previousView === 'dashboard' && view === 'intake' && navigation && !navigation.entered
       && currentIntakeViewer(navigation.viewer) && intake.usePreparedDashboardIntake(navigation.viewer.userId)) {
@@ -137,12 +192,15 @@ export function createClientAccountController(options: {
     }
     const returningFromIntake = previousView === 'intake' && view === 'dashboard' && navigation?.entered;
     if (!returningFromIntake) dashboardIntakeNavigation = null;
-    dashboardAdmission = null;
+    pageAdmission = null;
     intake.conceal();
     const admitted = admittedIntakeViewer();
     // The session panel starts the first read. Later route entries supersede
     // any access read that began on another Account page.
-    if (view === 'dashboard' && dashboard && (previousView !== undefined || admitted)
+    const pageChecksAccess = view === 'intake' || view === 'dashboard' && dashboard;
+    const pendingPageCheck = session.getSnapshot().phase === 'checking'
+      && (previousView === 'intake' || previousView === 'dashboard' && dashboard);
+    if ((pageChecksAccess || pendingPageCheck) && (previousView !== undefined || admitted)
       && !logoutState() && snapshot.reauthenticationKey === null) {
       void session.refresh();
       // The return focus is usable only after the same viewer's draft is admitted again.
@@ -193,12 +251,12 @@ export function createClientAccountController(options: {
     lastAdmission = { userId: profile.viewer.userId, sessionId: profile.viewer.sessionId, signInId: profile.session.signInId! };
     update({ phase: 'active', profile, staffAccess, error: null });
   }
-  async function admit(admission?: DashboardAdmission) {
+  async function admit(admission?: PageAdmission) {
     if (disposed || logoutPromise || logoutState() || snapshot.reauthenticationKey !== null || !allowed(session.getSnapshot().phase)) return;
     request?.abort(); const active = request = new AbortController(), started = ++epoch;
     update({ phase: 'checking', profile: null, error: null, refreshing: false });
     try {
-      const profile = admission ? admission.profile : await account.profile(active.signal);
+      const profile = admission ? admission.data.profile : await account.profile(active.signal);
       if (disposed || active.signal.aborted || started !== epoch || !allowed(session.getSnapshot().phase)) return;
       if (!profile) throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
       if (profile.session.signInId !== session.getSnapshot().status?.signInId
@@ -208,10 +266,16 @@ export function createClientAccountController(options: {
         if (admission) throw new AccountRequestError('ACCOUNT_UNAVAILABLE', 502);
         session.invalidate(); await session.resume(); return;
       }
-      acceptProfile(profile, admission?.staffAccess ?? null);
+      acceptProfile(profile, admission?.view === 'dashboard' ? admission.data.staffAccess : null);
       if (disposed || started !== epoch || snapshot.phase !== 'active') return;
-      if (admission && intakeView === 'dashboard') await intake.loadDashboard(profile.viewer.userId, admission.drafts);
-      else await loadIntake(profile.viewer.userId);
+      if (admission?.view === 'dashboard' && intakeView === 'dashboard') {
+        await intake.loadDashboard(profile.viewer.userId, admission.data.drafts);
+      } else if (admission?.view === 'intake' && intakeView === 'intake') {
+        // A case-only denial here already includes a fresh Account access check.
+        applyingIntakeAdmission = true;
+        try { void intake.open(profile.viewer.userId, admission.data.draft); }
+        finally { applyingIntakeAdmission = false; }
+      } else await loadIntake(profile.viewer.userId);
     } catch (error) {
       if (disposed || active.signal.aborted || started !== epoch) return;
       intake.conceal();
@@ -226,19 +290,22 @@ export function createClientAccountController(options: {
     const active = allowed(session.getSnapshot().phase);
     if (active && !wasAllowed) {
       wasAllowed = true;
-      const admission = dashboardAdmission;
-      dashboardAdmission = null;
+      const admission = pageAdmission;
+      pageAdmission = null;
       if (admission || !sessionRecheck) void admit(admission ?? undefined);
     }
     else if (!active) wasAllowed = false;
+    if (session.getSnapshot().phase === 'warning') flushIntakeActivity();
   });
   const stopIntake = intake.subscribe(() => {
     const value = intake.getSnapshot();
-    if (snapshot.phase === 'active' && value.phase === 'unavailable'
+    if (!applyingIntakeAdmission && snapshot.phase === 'active' && value.phase === 'unavailable'
       && (value.error === 'UNAUTHORIZED' || value.error === 'FORBIDDEN')) {
       // Recheck account access after a private operation loses access. A case
       // revocation may leave the own account usable; a session lock must conceal it.
       void recheckSession();
+    } else if (pendingIntakeActivity && intakeActivityTimer === undefined && value.saveState !== 'saving') {
+      scheduleIntakeActivity();
     }
   });
   async function refreshProfile(): Promise<AccountProfile | null> {
@@ -341,7 +408,7 @@ export function createClientAccountController(options: {
     getSnapshot: () => snapshot,
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    conceal, invalidate, deny, refreshProfile, signOut,
+    conceal, invalidate, deny, refreshProfile, signOut, recordActivity,
     refreshAccess: recheckSession,
     reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
       if (disposed || logoutPromise || logoutState()) return;

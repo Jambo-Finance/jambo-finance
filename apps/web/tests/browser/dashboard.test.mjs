@@ -604,12 +604,13 @@ describe('Dashboard draft actions', () => {
     const intakeTable = { taxFilingCaseId: 'case-id' };
     const membershipTable = { taxFilingCaseId: 'case-id', userId: 'member', revokedAt: 'revoked' };
 
-    for (const denyAfter of [null, 'intake lock', 'ownership']) {
+    for (const denyAt of [null, 2, 3, 4]) {
       const events = [];
-      async function checkAccess() {
-        const denied = events.includes('intake lock') && events.at(-1) === denyAfter;
-        events.push('access');
-        if (denied) throw new APIError('FORBIDDEN', { code: 'SESSION_IDLE_EXPIRED' });
+      let checks = 0;
+      async function checkAccess(predicate) {
+        if (predicate !== undefined) assert.equal(typeof predicate.getSQL, 'function');
+        events.push(predicate === undefined ? 'access' : 'access and ownership');
+        if (++checks === denyAt) throw new APIError('FORBIDDEN', { code: 'SESSION_IDLE_EXPIRED' });
       }
       const transaction = {
         async execute() {},
@@ -623,11 +624,8 @@ describe('Dashboard draft actions', () => {
             return [{ ...answer.answers, revision: answer.revision, updatedAt: new Date(answer.updatedAt) }];
           },
           then(resolve, reject) {
-            return Promise.resolve().then(() => {
-              assert.equal(table, caseTable);
-              events.push('ownership');
-              return [{ id: caseA }];
-            }).then(resolve, reject);
+            return Promise.resolve().then(() => assert.fail('Ordinary Resume checks draft scope with the bound session clock.'))
+              .then(resolve, reject);
           },
         }) }) }),
       };
@@ -638,23 +636,20 @@ describe('Dashboard draft actions', () => {
         '../../database/tax-filing-cases': { taxFilingCase: caseTable, taxFilingCaseClientAccess: membershipTable },
         '../authentication/account-session-policy': { selectAccountSessionPolicy: async () => 'client' },
         '../authentication/current-session': { resolveCurrentSession: async () => binding },
-        '../authentication/session-access': { recheckSessionAccess: checkAccess },
-        '../database': { getDatabase: () => ({ transaction: work => work(transaction) }) },
-        './transactions': { async lockActor(connection, actor, _userIds, policy) {
-          const assertSessionAccess = () => policy.recheckResourceAccess(connection, actor);
-          await assertSessionAccess();
-          return { transaction: connection, actor, assertSessionAccess };
+        '../authentication/session-access': { async lockDashboardSessionAccess() {
+          await checkAccess();
+          return { assertCurrent: checkAccess };
         } },
+        '../database': { getDatabase: () => ({ transaction: work => work(transaction) }) },
+        './transactions': { lockActor() { assert.fail('The ordinary Intake read uses the bound Account guard.'); } },
       });
       const read = readOwnIntake(new globalThis.Headers(), { taxFilingCaseId: caseA });
-      if (denyAfter === null) assert.deepEqual(await read, { viewerUserId: userId, intake: answer });
+      if (denyAt === null) assert.deepEqual(await read, { viewerUserId: userId, intake: answer });
       else await assert.rejects(read, { statusCode: 403 });
-      const intakeLock = events.indexOf('intake lock');
-      const afterCaseLock = events.slice(events.indexOf('case lock') + 1, intakeLock);
-      assert.equal(afterCaseLock[0], 'access');
-      assert.equal(afterCaseLock.at(-1), 'ownership');
-      const afterIntakeLock = denyAfter === 'intake lock' ? ['access'] : ['access', 'ownership', 'access'];
-      assert.deepEqual(events.slice(intakeLock + 1), afterIntakeLock);
+      const throughCase = ['access', 'case lock', 'access and ownership'];
+      const throughIntake = [...throughCase, 'intake lock', 'access and ownership'];
+      const expected = denyAt === 2 ? throughCase : denyAt === 3 ? throughIntake : [...throughIntake, 'access'];
+      assert.deepEqual(events, expected);
     }
   });
 

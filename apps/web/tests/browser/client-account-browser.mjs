@@ -6,6 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
+import { Browser, Page } from '../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs';
 import { startWorkspaceHost } from './workspace-host.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
@@ -109,7 +110,7 @@ function backend() {
   const state = { viewer: 'synthetic-client-a', policy: 'client', active: true, locked: false, lastActivity: started,
     policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
     nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, identitySchemaAvailable: true,
-    dialogDecision: false, profileGate: null, draftListGate: null };
+    dialogDecision: false, profileGate: null, draftOpenGate: null, saveGate: null, identityGate: null };
   const calls = [], activityBodies = [], saveBodies = [], receipts = new Map();
   const intake = (taxFilingCaseId = caseId) => ({ taxFilingCaseId, taxYear: 2026, revision: state.revision,
     answers: { ...state.answers }, updatedAt: new Date(started + state.revision * 1000).toISOString() });
@@ -131,6 +132,15 @@ function backend() {
     if (!state.draft) return [];
     return (state.extraDraft ? [caseId, secondCaseId] : [caseId]).map(taxFilingCaseId => ({ taxFilingCaseId, taxYear: 2026,
       revision: state.revision, updatedAt: intake().updatedAt }));
+  }
+  function openDraft({ exactTaxFilingCaseId, preferredTaxFilingCaseId }) {
+    const currentDrafts = drafts();
+    const preferred = currentDrafts.find(draft => draft.taxFilingCaseId === preferredTaxFilingCaseId);
+    const selected = exactTaxFilingCaseId ?? preferred?.taxFilingCaseId
+      ?? (currentDrafts.length === 1 ? currentDrafts[0].taxFilingCaseId : null);
+    if (!selected) return { viewerUserId: state.viewer, kind: 'chooser', drafts: currentDrafts };
+    if (!currentDrafts.some(draft => draft.taxFilingCaseId === selected)) return { kind: 'unavailable', code: 'FORBIDDEN' };
+    return { viewerUserId: state.viewer, intake: intake(selected), kind: 'selected' };
   }
   async function handle(request) {
     const url = new URL(request.url);
@@ -154,6 +164,14 @@ function backend() {
       if (state.nextSignOut === 'unconfirmed') return reply({ code: 'REQUEST_UNCONFIRMED' }, 503);
       state.active = false; return reply({ success: true });
     }
+    if (url.pathname === '/api/account/intake' && input.operation === 'admit') {
+      if (state.draftOpenGate) await state.draftOpenGate.promise;
+      const session = policy();
+      if (session.state !== 'active') return reply({ data: { session, profile: null, draft: null } });
+      const { expectedViewerUserId, open } = input.input;
+      return reply({ data: { session, profile: profile(session),
+        draft: openDraft(!expectedViewerUserId || state.viewer === expectedViewerUserId ? open : {}) } });
+    }
     if (!state.active || state.locked) return reply({ code: 'UNAUTHORIZED' }, 401);
     if (url.pathname === '/api/account/profile') {
       if (state.profileGate) await state.profileGate.promise;
@@ -172,14 +190,20 @@ function backend() {
     if (url.pathname === '/api/account/identity-review' && request.method === 'GET') {
       const taxFilingCaseId = url.searchParams.get('taxFilingCaseId');
       assert.ok(drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId));
+      if (state.identityGate) await state.identityGate.promise;
       if (!state.identitySchemaAvailable) return reply({ code: 'IDENTITY_UNAVAILABLE' }, 503);
       return reply({ data: { viewerUserId: state.viewer, taxFilingCaseId, taxYear: 2026, subjectId: null, inputRevision: 0,
         state: 'not-submitted', submission: null, collectionEnabled: false, taxDocumentUploadEnabled: false } });
     }
     if (url.pathname !== '/api/account/intake') return reply({ code: 'FIXTURE_CLOSED' }, 503);
     const envelope = (taxFilingCaseId = caseId) => ({ data: { viewerUserId: state.viewer, intake: intake(taxFilingCaseId) } });
-    if (input.operation === 'list' && state.draftListGate) await state.draftListGate.promise;
     if (input.operation === 'list') return reply({ data: { viewerUserId: state.viewer, drafts: drafts() } });
+    if (input.operation === 'open') {
+      if (state.draftOpenGate) await state.draftOpenGate.promise;
+      if (!state.active || state.locked) return reply({ code: 'UNAUTHORIZED' }, 401);
+      const draft = openDraft(input.input);
+      return draft.kind === 'unavailable' ? reply({ code: draft.code }, 403) : reply({ data: draft });
+    }
     if (input.operation === 'read') {
       assert.ok(input.input.taxFilingCaseId === caseId || state.extraDraft && input.input.taxFilingCaseId === secondCaseId);
       return reply(envelope(input.input.taxFilingCaseId));
@@ -189,6 +213,7 @@ function backend() {
       state.draft = true; return reply(envelope());
     }
     assert.equal(input.operation, 'save'); saveBodies.push(request.postData);
+    if (state.saveGate) await state.saveGate.promise;
     const fingerprint = JSON.stringify(input.input), prior = receipts.get(input.input.requestId);
     if (prior) return prior.fingerprint === fingerprint ? reply(prior.result) : reply({ code: 'REQUEST_KEY_REUSED' }, 409);
     if (state.nextSave === 'conflict') {
@@ -264,7 +289,7 @@ async function setVisibility(page, visibility) {
   }, visibility);
 }
 
-async function run({ publicOrigin, child }, selection, Browser) {
+async function run({ publicOrigin, child }, selection) {
   await mkdir(outputRoot, { recursive: true });
   const output = await mkdtemp(path.join(outputRoot, 'run-'));
   process.stdout.write(`Account browser evidence: ${output}\n`);
@@ -272,10 +297,10 @@ async function run({ publicOrigin, child }, selection, Browser) {
   const receipt = { selection, scope: 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
     limits: ['No real Auth, credentials, account, database, provider, mail or migration.',
       'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
-      'Visibility, focus, select changes and Keep working activation are synthetic. Lock, retry, save and number typing use browser input.',
+      'Intake tab return uses native visibility. Other visibility, focus, select changes and Keep working activation are synthetic.',
       'No physical passkey, device, assistive-technology, performance or native-language acceptance.'],
     node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
-    dialogs: [], externalRequests: [], errors: [] };
+    dialogs: [], canceledRequests: [], externalRequests: [], errors: [] };
   let browser;
   async function scenario(theme = 'light', width = 1440, height = 900) {
     const model = backend();
@@ -288,6 +313,11 @@ async function run({ publicOrigin, child }, selection, Browser) {
       receipt.dialogs.push({ type: event.type, message: event.message, accepted: model.state.dialogDecision });
     });
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
+    await page.send('Network.enable');
+    const canceled = new Set();
+    const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
+      if (event.canceled) canceled.add(event.requestId);
+    });
     await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
       void (async () => {
@@ -300,15 +330,26 @@ async function run({ publicOrigin, child }, selection, Browser) {
         await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
           responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
           body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
-      })().catch(error => { receipt.errors.push({ kind: 'fixture-handler', message: error.message,
-        method: event.request.method, path: new URL(event.request.url).pathname }); });
+      })().catch(async error => {
+        // An Intake concealment can abort an intercepted request before the
+        // synthetic handler replies. Match that cancellation to the same request.
+        if (error.message === 'Invalid InterceptionId.' && event.networkId) {
+          await delay(0);
+          if (canceled.has(event.networkId)) {
+            receipt.canceledRequests.push(new URL(event.request.url).pathname);
+            return;
+          }
+        }
+        receipt.errors.push({ kind: 'fixture-handler', message: error.message,
+          method: event.request.method, path: new URL(event.request.url).pathname });
+      });
     });
     async function goto(pathname) {
       await page.goto(publicOrigin + pathname, { settleMs: 100 });
       await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-fixture-destination],.staff-session-panel,.client-dashboard'));
     }
     return { page, model, goto, async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
-      stopFetch(); stopDialog(); await page.close(); } };
+      stopFetch(); stopDialog(); await page.close(); stopNetwork(); } };
   }
 
   async function renderLayouts() {
@@ -442,8 +483,9 @@ async function run({ publicOrigin, child }, selection, Browser) {
       receipt.flows.push({ name: 'explicit selection between two authorized draft DTOs focuses first editable answer' });
     } finally { await selected.close(); }
 
-    const saved = await scenario();
+    const saved = await scenario(), identity = deferred();
     saved.model.state.identitySchemaAvailable = false;
+    saved.model.state.identityGate = identity;
     try {
       const intakeRequests = () => saved.model.calls.filter(call => call.path === '/api/account/intake').map(call => call.operation);
       await saved.goto('/en/account');
@@ -454,8 +496,12 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await waitFor(saved.page, selector => Boolean(document.querySelector(selector)), draft);
       assert.deepEqual(intakeRequests(), []);
       await click(saved.page, draft);
-      await waitFor(saved.page, () => location.pathname === '/en/account/intake' && !!document.querySelector('#intake-dependents'));
+      await waitFor(saved.page, () => location.pathname === '/en/account/intake'
+        && !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
       assert.deepEqual(intakeRequests(), ['read']);
+      assert.equal(await saved.page.eval(() => document.querySelector('.client-identity')?.getAttribute('aria-busy')), 'true');
+      saved.model.state.identityGate = null;
+      identity.resolve();
       await waitFor(saved.page, text => document.querySelector('.client-identity [role="alert"]')?.textContent === text,
         catalog.en.identity.unavailable);
       assert.equal(await saved.page.eval(() => document.querySelector('.client-identity input[type="file"]')), null);
@@ -469,6 +515,7 @@ async function run({ publicOrigin, child }, selection, Browser) {
       assert.equal(saved.model.saveBodies.length, 2); assert.equal(saved.model.saveBodies[0], saved.model.saveBodies[1]);
       await saved.page.send('Page.reload', { ignoreCache: true });
       await waitFor(saved.page, () => document.querySelector('#intake-dependents')?.value === '2');
+      assert.deepEqual(intakeRequests(), ['read', 'save', 'save', 'admit']);
       await waitFor(saved.page, text => document.querySelector('.client-identity [role="alert"]')?.textContent === text,
         catalog.en.identity.unavailable);
       receipt.flows.push({ name: 'Dashboard handoff, exact save retry and draft reload while identity status is unavailable',
@@ -494,7 +541,26 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await waitFor(saved.page, () => location.pathname === '/sw/forgot-password'
         && Boolean(document.querySelector('[data-fixture-destination="forgot-password"]')));
       receipt.flows.push({ name: 'Dirty Intake guards Dashboard, Account and locale navigation, then restores the acknowledged draft and opens password reset from Account' });
-    } finally { await saved.close(); }
+    } finally { identity.resolve(); await saved.close(); }
+
+    const saving = await scenario(), saveGate = deferred();
+    saving.model.state.saveGate = saveGate;
+    try {
+      await saving.goto('/en/account/intake');
+      await waitFor(saving.page, () => !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
+      await choose(saving.page, '#intake-filing-status', 'single');
+      await clickText(saving.page, catalog.en.intake.save);
+      await waitFor(saving.page, text => document.querySelector('.account-status')?.textContent === text, catalog.en.intake.saving);
+      await delay(275);
+      assert.equal(saving.model.saveBodies.length, 1);
+      assert.equal(saving.model.activityBodies.length, 0, 'The trusted Save gesture must not start a competing activity request.');
+      saveGate.resolve();
+      await waitFor(saving.page, text => document.querySelector('.account-status')?.textContent === text, catalog.en.intake.saved);
+      const deadline = Date.now() + 3000;
+      while (saving.model.activityBodies.length === 0 && Date.now() < deadline) await delay(50);
+      assert.equal(saving.model.activityBodies.length, 1, 'The genuine input still renews the admitted session after Save.');
+      receipt.flows.push({ name: 'trusted Save defers routine activity until the saved receipt' });
+    } finally { saveGate.resolve(); await saving.close(); }
 
     const conflict = await scenario();
     try {
@@ -510,7 +576,8 @@ async function run({ publicOrigin, child }, selection, Browser) {
     } finally { await conflict.close(); }
 
     const hidden = await scenario('light', 390, 650);
-    const profile = deferred(), drafts = deferred();
+    const admission = deferred();
+    let covering;
     const layout = () => hidden.page.eval(() => ({ scroll: window.scrollY,
       heading: document.querySelector('.account-heading').getBoundingClientRect().top + window.scrollY,
       toolbar: document.querySelector('.account-session').getBoundingClientRect().height }));
@@ -524,24 +591,26 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await hidden.page.eval(async () => { await document.fonts.ready; window.scrollTo(0, 400); });
       const admittedLayout = await layout();
       assert.ok(admittedLayout.scroll > 0);
-      await setVisibility(hidden.page, 'hidden');
-      await waitFor(hidden.page, () => !document.querySelector('#profile,.account-intake-form'));
-      const statusReads = () => hidden.model.calls.filter(call => call.path === '/api/account/session/status').length;
-      const beforeReturn = statusReads();
-      hidden.model.state.profileGate = profile;
-      hidden.model.state.draftListGate = drafts;
-      await setVisibility(hidden.page, 'visible');
+      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      covering = new Page(browser, targetId, sessionId);
+      await covering.send('Page.bringToFront');
+      await waitFor(hidden.page, () => document.visibilityState === 'hidden' && !document.querySelector('#profile,.account-intake-form'));
+      const startCalls = hidden.model.calls.length;
+      hidden.model.state.draftOpenGate = admission;
+      await hidden.page.send('Page.bringToFront');
+      await waitFor(hidden.page, () => document.visibilityState === 'visible');
       await waitForProgress(catalog.en.overview.access.loading);
       await hidden.page.eval(() => window.dispatchEvent(new Event('focus')));
       assert.equal(await hidden.page.eval(() => !!document.querySelector('.account-intake-form')), false);
       assert.deepEqual(await layout(), admittedLayout);
-      hidden.model.state.profileGate = null; profile.resolve();
-      await waitForProgress(catalog.en.intake.loading);
-      assert.deepEqual(await layout(), admittedLayout);
-      hidden.model.state.draftListGate = null; drafts.resolve();
+      hidden.model.state.draftOpenGate = null; admission.resolve();
       await waitFor(hidden.page, () => document.querySelector('#intake-dependents')?.value === '3');
       assert.deepEqual(await layout(), admittedLayout);
-      assert.equal(statusReads() - beforeReturn, 1, 'Visibility followed by focus checks access once.');
+      assert.deepEqual(hidden.model.calls.slice(startCalls)
+        .filter(call => ['/api/account/session/status', '/api/account/profile', '/api/account/intake'].includes(call.path))
+        .map(({ path, operation }) => [path, operation]), [['/api/account/intake', 'admit']],
+      'Visibility followed by focus checks Account and Intake together once.');
       await clickText(hidden.page, catalog.en.overview.session.lockNow);
       await waitFor(hidden.page, text => !document.querySelector('.account-intake-form') && document.body.innerText.includes(text), catalog.en.overview.session.lockedTitle);
       const dialogs = receipt.dialogs.length;
@@ -551,8 +620,8 @@ async function run({ publicOrigin, child }, selection, Browser) {
       await choose(hidden.page, '.account-preferences select', 'sw', 'en');
       assert.equal(receipt.dialogs.length, dialogs + 2);
       assert.equal(await hidden.page.eval(() => location.pathname), '/en/account/intake');
-      receipt.flows.push({ name: 'synthetic hidden-tab conceal and stable held-profile restore; actual Lock now; retained-draft logo/locale guard after lock' });
-    } finally { profile.resolve(); drafts.resolve(); await hidden.close(); }
+      receipt.flows.push({ name: 'native hidden-tab conceal, one combined Intake admission, stable restore and retained-draft navigation guard after lock' });
+    } finally { admission.resolve(); await covering?.close(); await hidden.close(); }
 
     const signedOut = await scenario();
     const returningProfile = deferred();
@@ -649,6 +718,5 @@ if (!mode || mode === '--help') {
   process.stderr.write(`${usage}\n`);
   process.exitCode = 2;
 } else {
-  const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
-  await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: options => run(options, selection, Browser) });
+  await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: options => run(options, selection) });
 }

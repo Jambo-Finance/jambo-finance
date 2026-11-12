@@ -65,13 +65,13 @@ describe('Account home', async () => {
     }
     function fixture(options = {}) {
       const server = { viewer: 'client-a', policy: 'client', signInId: groups.a, nativeSession: 'client-a-native-session' };
-      const calls = { profiles: [], status: [], intake: [], intakeReads: [], logout: [], hints: [] };
+      const calls = { profiles: [], status: [], activity: [], intake: [], intakeAdmissions: [], intakeReads: [], intakeSaves: [], logout: [], hints: [] };
       const events = [];
       const currentPolicy = () => policy({ policy: server.policy, signInId: server.signInId });
       const ports = {
         session: {
           async status(signal) { calls.status.push(signal); return options.status ? options.status(signal, calls.status.length, server) : currentPolicy(); },
-          async activity() { return currentPolicy(); },
+          async activity(input) { calls.activity.push(input); return currentPolicy(); },
           async lock() { return { ...currentPolicy(), state: 'locked', reason: 'SESSION_LOCKED' }; },
         },
         async signOut() { calls.logout.push(true); events.push('native-logout-start');
@@ -89,13 +89,25 @@ describe('Account home', async () => {
       const intake = { async list(input, signal) {
         calls.intake.push({ input, signal, viewer: server.viewer });
         return options.intakeList ? options.intakeList(input, signal, server) : { viewerUserId: server.viewer, drafts: [] };
+      }, async admit(input, signal) {
+        calls.intakeAdmissions.push({ input, signal });
+        const session = currentPolicy();
+        const ownProfile = profile(server.viewer, session, server.nativeSession);
+        if (options.intakeAdmission) return options.intakeAdmission(input, signal, { session, profile: ownProfile });
+        const draft = options.intakeOpen ? options.intakeOpen(input.open, signal, server)
+          : { viewerUserId: server.viewer, kind: 'chooser', drafts: [] };
+        return { session, profile: ownProfile, draft };
       }, async read(input, signal) {
         calls.intakeReads.push({ input, signal });
         assert.ok(options.intakeRead, 'Unexpected full draft read');
         return options.intakeRead(input, signal, server);
+      }, async save(input, signal) {
+        calls.intakeSaves.push({ input, signal });
+        assert.ok(options.intakeSave, 'Unexpected Intake write');
+        return options.intakeSave(input, signal, server);
       } };
       const controller = modules('client-account/controller').createClientAccountController({ origin: 'https://account.example.invalid', account, intake });
-      controller.setIntakeView('intake');
+      controller.setIntakeView(options.view ?? 'summary');
       return { controller, server, calls, events, AccountRequestError };
     }
     async function settle() { await setImmediate(); }
@@ -118,37 +130,126 @@ describe('Account home', async () => {
       }
     });
 
-    test('My Account defers draft reads until Intake opens and retains same-viewer unsaved answers', async () => {
+    test('Home loads summaries, Intake loads the draft, and unrelated views skip both', async () => {
       const draft = { taxFilingCaseId: groups.a, taxYear: 2026, revision: 0, updatedAt: new Date().toISOString() };
-      const { controller, calls } = fixture({
+      const f = fixture({
         intakeList: (_input, _signal, server) => ({ viewerUserId: server.viewer, drafts: [draft] }),
-        intakeRead: (_input, _signal, server) => ({ viewerUserId: server.viewer,
+        intakeOpen: (_input, _signal, server) => ({ viewerUserId: server.viewer, kind: 'selected',
           intake: { ...draft, answers: { filingStatus: null, residenceState: null, dependentCount: null } } }),
       });
-
-      controller.setIntakeView(null);
+      const { controller, calls } = f;
       await ready(controller);
-      assert.equal(calls.intake.length, 0);
+      assert.equal(controller.intake.getSnapshot().phase, 'summary');
+      assert.deepEqual(controller.intake.getSnapshot().drafts, [draft]);
+      assert.equal(controller.intake.getSnapshot().answers, null);
       assert.equal(calls.intakeReads.length, 0);
 
-      controller.setIntakeView('intake');
-      await settle();
-      assert.deepEqual(calls.intakeReads.map(call => call.input), [{ taxFilingCaseId: groups.a }]);
+      controller.setIntakeView('intake'); await settle();
+      assert.deepEqual(calls.intakeAdmissions.map(call => call.input.open), [{}]);
+      assert.equal(calls.intakeReads.length, 0);
       controller.intake.edit({ dependentCount: 2 });
-
-      controller.setIntakeView(null);
-      await ready(controller);
-      assert.equal(controller.intake.getSnapshot().phase, 'concealed');
+      controller.setIntakeView('summary'); await settle();
       assert.equal(controller.intake.getSnapshot().answers, null);
       assert.equal(controller.intake.getSnapshot().hasUnsavedWork, true);
-      assert.equal(calls.intake.length, 1);
-      assert.equal(calls.intakeReads.length, 1);
+      assert.equal(calls.intakeAdmissions.length, 1);
 
-      controller.setIntakeView('intake');
-      await settle();
+      controller.setIntakeView(null); await ready(controller);
+      assert.equal(controller.intake.getSnapshot().phase, 'concealed');
+      assert.equal(calls.intake.length, 2);
+      assert.equal(calls.intakeAdmissions.length, 1);
+
+      controller.setIntakeView('intake'); await settle();
       assert.equal(controller.intake.getSnapshot().answers.dependentCount, 2);
-      assert.equal(calls.intakeReads.length, 2);
+      assert.deepEqual(calls.intakeAdmissions.map(call => call.input.open), [{}, { preferredTaxFilingCaseId: groups.a }]);
+      assert.equal(calls.intakeReads.length, 0);
       controller.dispose();
+    });
+
+    test('direct Intake and foreground return admit once and ignore a late reply after concealment', async () => {
+      const gate = deferred();
+      const calls = [];
+      const f = fixture({ view: 'intake', async intakeAdmission(input, signal, admission) {
+        calls.push(input);
+        if (calls.length === 2) await gate.promise;
+        return { ...admission, draft: { kind: 'selected', viewerUserId: admission.profile.viewer.userId,
+          intake: { taxFilingCaseId: groups.a, taxYear: 2026, revision: 0, updatedAt: admission.session.serverNow,
+            answers: { filingStatus: null, residenceState: null, dependentCount: null } } } };
+      } });
+      await ready(f.controller);
+      f.controller.intake.edit({ dependentCount: 3 });
+      f.controller.session.conceal();
+      hidden(f.controller);
+      const returning = f.controller.session.resume();
+      assert.equal(f.controller.getSnapshot().profile, null);
+      f.controller.session.conceal();
+      assert.equal(f.calls.intakeAdmissions[1].signal.aborted, true);
+      gate.resolve();
+      await returning;
+      hidden(f.controller);
+      await ready(f.controller);
+      assert.equal(f.controller.intake.getSnapshot().answers.dependentCount, 3);
+      assert.deepEqual(calls, [
+        { open: {}, expectedViewerUserId: undefined },
+        { open: { preferredTaxFilingCaseId: groups.a }, expectedViewerUserId: 'client-a' },
+        { open: { preferredTaxFilingCaseId: groups.a }, expectedViewerUserId: 'client-a' },
+      ]);
+      assert.deepEqual([f.calls.status, f.calls.profiles, f.calls.intakeReads], [[], [], []]);
+      f.controller.dispose();
+    });
+
+    test('an Intake-only denial preserves the admitted Account and does not repeat admission', async () => {
+      const f = fixture({ view: 'intake', intakeAdmission(_input, _signal, admission) {
+        return { ...admission, draft: { kind: 'unavailable', code: 'FORBIDDEN' } };
+      } });
+      await ready(f.controller);
+      assert.equal(f.controller.getSnapshot().phase, 'active');
+      assert.equal(f.controller.intake.getSnapshot().error, 'FORBIDDEN');
+      assert.equal(f.controller.intake.getSnapshot().answers, null);
+      assert.equal(f.calls.intakeAdmissions.length, 1);
+      assert.deepEqual([f.calls.status, f.calls.profiles], [[], []]);
+      f.controller.dispose();
+    });
+
+    test('returning after an unconfirmed Save admits the same draft without replaying the write', async () => {
+      const f = fixture({ view: 'intake',
+        intakeOpen(_input, _signal, server) {
+          return { kind: 'selected', viewerUserId: server.viewer,
+            intake: { taxFilingCaseId: groups.a, taxYear: 2026, revision: 0, updatedAt: new Date().toISOString(),
+              answers: { filingStatus: null, residenceState: null, dependentCount: null } } };
+        },
+        intakeSave() { throw new Error('Synthetic lost receipt'); },
+      });
+      await ready(f.controller);
+      f.controller.intake.edit({ dependentCount: 3 });
+      await f.controller.intake.save();
+      f.controller.session.conceal();
+      await ready(f.controller);
+      assert.deepEqual(f.calls.intakeAdmissions[1].input, {
+        open: { exactTaxFilingCaseId: groups.a }, expectedViewerUserId: 'client-a',
+      });
+      assert.equal(f.controller.intake.getSnapshot().saveState, 'unconfirmed');
+      assert.equal(f.controller.intake.getSnapshot().answers.dependentCount, 3);
+      assert.equal(f.calls.intakeSaves.length, 1);
+      await f.controller.intake.retrySave();
+      assert.deepEqual(f.calls.intakeSaves[0].input, f.calls.intakeSaves[1].input);
+      f.controller.dispose();
+    });
+
+    test('ordinary Intake input renews activity once and concealment discards queued activity', async () => {
+      for (const conceal of [false, true]) {
+        const f = fixture({ view: 'intake' });
+        await ready(f.controller);
+        f.controller.recordActivity(true);
+        f.controller.recordActivity(true);
+        assert.equal(f.calls.activity.length, 0);
+        if (conceal) {
+          f.controller.session.conceal();
+          await ready(f.controller);
+        }
+        await new Promise(resolve => setTimeout(resolve, 250));
+        assert.equal(f.calls.activity.length, conceal ? 0 : 1);
+        f.controller.dispose();
+      }
     });
 
     test('profile401 and refresh401 conceal the account before reconciling the authoritative session', async () => {
@@ -1285,6 +1386,23 @@ describe('Account intake', async () => {
     await readFile(new URL('../../src/features/client-account/intake-client.ts', import.meta.url), 'utf8'),
     { compilerOptions },
   ).outputText;
+  const clientDependencies = new Map(await Promise.all([
+    ['../staff-session/http-client', 'staff-session/http-client'], ['./account-client', 'client-account/account-client'],
+  ].map(async ([request, name]) => {
+    const filename = new URL(`../../src/features/${name}.ts`, import.meta.url);
+    const source = ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions }).outputText;
+    const loaded = { exports: {} };
+    new Function('module', 'exports', source)(loaded, loaded.exports);
+    return [request, loaded.exports];
+  })));
+  function loadIntakeClient(fetch = globalThis.fetch) {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'fetch', 'require', intakeClientSource)(loaded, loaded.exports, fetch, request => {
+      assert.ok(clientDependencies.has(request), 'Unexpected Intake client import: ' + request);
+      return clientDependencies.get(request);
+    });
+    return loaded.exports;
+  }
 
   describe('Controller', async () => {
     const { structuredClone } = globalThis;
@@ -1293,14 +1411,13 @@ describe('Account intake', async () => {
       await readFile(new URL('../../src/features/client-account/intake-controller.ts', import.meta.url), 'utf8'),
       { compilerOptions },
     ).outputText;
-    const clientModule = { exports: {} };
-    new Function('module', 'exports', intakeClientSource)(clientModule, clientModule.exports);
+    const intakeClient = loadIntakeClient();
     const controllerModule = { exports: {} };
     new Function('module', 'exports', 'require', intakeControllerSource)(controllerModule, controllerModule.exports, name => {
-      assert.equal(name, './intake-client'); return clientModule.exports;
+      assert.equal(name, './intake-client'); return intakeClient;
     });
     const { createIntakeController } = controllerModule.exports;
-    const { IntakeRequestError } = clientModule.exports;
+    const { IntakeRequestError } = intakeClient;
     const caseA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const caseB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const empty = () => ({ filingStatus: null, residenceState: null, dependentCount: null });
@@ -1314,9 +1431,16 @@ describe('Account intake', async () => {
     function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
     function fixture(overrides = {}, options = {}) {
       const server = { viewer: 'client-a', intake: record(), drafts: [summary(record())] };
-      const calls = { list: [], read: [], create: [], save: [] };
+      const calls = { list: [], open: [], read: [], create: [], save: [] };
       const client = {
         async list(input, signal) { calls.list.push({ input: clone(input), signal }); return { viewerUserId: server.viewer, drafts: clone(server.drafts) }; },
+        async open(input, signal) {
+          calls.open.push({ input: clone(input), signal });
+          const selected = input.exactTaxFilingCaseId || server.drafts.some(draft => draft.taxFilingCaseId === input.preferredTaxFilingCaseId)
+            || server.drafts.length === 1;
+          return selected ? { viewerUserId: server.viewer, kind: 'selected', intake: clone(server.intake) }
+            : { viewerUserId: server.viewer, kind: 'chooser', drafts: clone(server.drafts) };
+        },
         async read(input, signal) { calls.read.push({ input: clone(input), signal }); return { viewerUserId: server.viewer, intake: clone(server.intake) }; },
         async createOrResume(input, signal) { calls.create.push({ input: clone(input), signal }); return { viewerUserId: server.viewer, intake: clone(server.intake) }; },
         async save(input, signal) { calls.save.push({ input: clone(input), signal }); server.intake = record(input.taxFilingCaseId, input.expectedRevision + 1, clone(input.answers));
@@ -1339,7 +1463,8 @@ describe('Account intake', async () => {
     test('one authorized revision-zero draft opens; empty/multiple lists wait for an explicit action', async () => {
       const first = fixture(); await first.controller.open('client-a');
       assert.equal(first.controller.getSnapshot().phase, 'editing'); assert.equal(first.controller.getSnapshot().intake.revision, 0);
-      assert.deepEqual(first.calls.list[0].input, {}); assert.equal(first.calls.create.length, 0);
+      assert.deepEqual(first.calls.open[0].input, {});
+      assert.equal(first.calls.list.length, 0); assert.equal(first.calls.read.length, 0); assert.equal(first.calls.create.length, 0);
       const none = fixture(); none.server.drafts = []; await none.controller.open('client-a');
       assert.equal(none.controller.getSnapshot().phase, 'selecting'); assert.equal(none.calls.read.length, 0);
       await none.controller.createOrResume(); assert.equal(none.calls.create.length, 1);
@@ -1351,23 +1476,26 @@ describe('Account intake', async () => {
 
     test('old account success and denial cannot replace a newer account', async () => {
       for (const reject of [false, true]) {
-        const gate = deferred(); let lists = 0;
-        const f = fixture({ list: async (_input, _signal, server) => ++lists === 1 ? gate.promise : { viewerUserId: server.viewer, drafts: [] } });
+        const gate = deferred(); let opens = 0;
+        const f = fixture({ open: async (_input, _signal, server) => ++opens === 1 ? gate.promise
+          : { viewerUserId: server.viewer, kind: 'chooser', drafts: [] } });
         const old = f.controller.open('client-a'); f.server.viewer = 'client-b'; await f.controller.open('client-b');
-        if (reject) gate.reject(failure(403)); else gate.resolve({ viewerUserId: 'client-a', drafts: [summary(record())] });
+        if (reject) gate.reject(failure(403)); else gate.resolve({ viewerUserId: 'client-a', kind: 'selected', intake: record() });
         await old; assert.equal(f.controller.getSnapshot().viewerUserId, 'client-b'); assert.equal(f.controller.getSnapshot().phase, 'selecting');
-        assert.equal(f.calls.read.length, 0); assert.equal(f.calls.list[0].signal.aborted, true);
+        assert.equal(f.calls.read.length, 0); assert.equal(f.calls.open[0].signal.aborted, true);
       }
     });
 
-    test('mismatched viewer in list/read/create/save clears before the reentrant parent callback', async () => {
-      for (const operation of ['list', 'read', 'createOrResume', 'save']) {
+    test('mismatched viewer in list/open/read/create/save clears before the reentrant parent callback', async () => {
+      for (const operation of ['list', 'open', 'read', 'createOrResume', 'save']) {
         let changed = 0, controller;
-        const f = fixture({ [operation]: async () => ({ viewerUserId: 'client-b', drafts: [summary(record())], intake: record(caseA, 1) }) }, {
+        const f = fixture({ [operation]: async () => ({ viewerUserId: 'client-b', kind: 'selected', drafts: [summary(record())], intake: record(caseA, 1) }) }, {
           onViewerChanged() { changed++; concealed(controller); controller.conceal(); },
         }); controller = f.controller;
         if (operation === 'createOrResume') f.server.drafts = [];
-        await controller.open('client-a');
+        if (operation === 'list') await controller.loadSummary('client-a');
+        else await controller.open('client-a');
+        if (operation === 'read') await controller.reload();
         if (operation === 'createOrResume') await controller.createOrResume();
         if (operation === 'save') { controller.edit({ filingStatus: 'single' }); await controller.save(); }
         concealed(controller); assert.equal(changed, 1);
@@ -1375,11 +1503,12 @@ describe('Account intake', async () => {
     });
 
     test('conceal aborts late reads and same-viewer restore alone may recover a dirty memory draft', async () => {
-      const gate = deferred(); let reads = 0;
-      const f = fixture({ read: async () => ++reads === 1 ? gate.promise : { viewerUserId: f.server.viewer, intake: clone(f.server.intake) } });
+      const gate = deferred(); let opens = 0;
+      const f = fixture({ open: async () => ++opens === 1 ? gate.promise
+        : { viewerUserId: f.server.viewer, kind: 'selected', intake: clone(f.server.intake) } });
       const opening = f.controller.open('client-a'); await Promise.resolve(); await Promise.resolve();
-      f.controller.conceal(); gate.resolve({ viewerUserId: 'client-a', intake: record() }); await opening; concealed(f.controller);
-      assert.equal(f.calls.read[0].signal.aborted, true);
+      f.controller.conceal(); gate.resolve({ viewerUserId: 'client-a', kind: 'selected', intake: record() }); await opening; concealed(f.controller);
+      assert.equal(f.calls.open[0].signal.aborted, true);
       await f.controller.open('client-a'); f.controller.edit({ dependentCount: 2 }); f.controller.conceal(); concealed(f.controller);
       await f.controller.open('client-a'); assert.equal(f.controller.getSnapshot().answers.dependentCount, 2);
       f.controller.conceal(); f.server.viewer = 'client-b'; await f.controller.open('client-b');
@@ -1387,11 +1516,12 @@ describe('Account intake', async () => {
     });
 
     test('a listener concealing selection prevents a subsequent read; disposed hosts stay empty', async () => {
-      const f = fixture(); f.controller.subscribe(() => { if (f.controller.getSnapshot().phase === 'selecting') f.controller.conceal(); });
+      const f = fixture(); f.server.drafts.push(summary(record(caseB)));
+      f.controller.subscribe(() => { if (f.controller.getSnapshot().phase === 'selecting') f.controller.conceal(); });
       await f.controller.open('client-a'); concealed(f.controller); assert.equal(f.calls.read.length, 0);
-      const gate = deferred(); const second = fixture({ list: () => gate.promise });
+      const gate = deferred(); const second = fixture({ open: () => gate.promise });
       const old = second.controller.open('client-a'); second.controller.dispose(); const snapshot = second.controller.getSnapshot();
-      gate.resolve({ viewerUserId: 'client-a', drafts: [summary(record())] }); await old;
+      gate.resolve({ viewerUserId: 'client-a', kind: 'chooser', drafts: [summary(record())] }); await old;
       assert.equal(second.controller.getSnapshot(), snapshot); assert.equal(second.calls.read.length, 0);
     });
 
@@ -1437,14 +1567,15 @@ describe('Account intake', async () => {
     });
 
     test('a changed list cannot strand an uncertain save; the exact read rechecks resource access', async () => {
-      let reads = 0;
-      const f = fixture({ read: async () => {
-        if (++reads > 1) throw failure(403, 'FORBIDDEN');
-        return { viewerUserId: 'client-a', intake: record() };
+      const f = fixture({ open: async input => {
+        if (input.exactTaxFilingCaseId) throw failure(403, 'FORBIDDEN');
+        return { viewerUserId: 'client-a', kind: 'selected', intake: record() };
       }, save: async () => { throw failure(503); } });
       await f.controller.open('client-a'); f.controller.edit({ dependentCount: 1 }); await f.controller.save();
       f.controller.conceal(); f.server.drafts = []; await f.controller.open('client-a');
-      assert.equal(f.calls.read.length, 2); assert.equal(f.controller.getSnapshot().phase, 'unavailable');
+      assert.deepEqual(f.calls.open.map(call => call.input), [{}, { exactTaxFilingCaseId: caseA }]);
+      assert.equal(f.calls.list.length, 0); assert.equal(f.calls.read.length, 0);
+      assert.equal(f.controller.getSnapshot().phase, 'unavailable');
       assert.equal(f.controller.getSnapshot().answers, null); assert.equal(f.controller.getSnapshot().pendingOperation, null);
       await f.controller.retrySave(); assert.equal(f.calls.save.length, 1);
     });
@@ -1496,8 +1627,12 @@ describe('Account intake', async () => {
     });
 
     test('wrong-case and non-acknowledging save responses fail without claiming success', async () => {
-      const wrong = fixture({ read: async () => ({ viewerUserId: 'client-a', intake: record(caseB) }) });
-      await wrong.controller.open('client-a'); assert.equal(wrong.controller.getSnapshot().phase, 'unavailable');
+      const wrong = fixture({ open: async input => ({ viewerUserId: 'client-a', kind: 'selected',
+        intake: record(input.exactTaxFilingCaseId ? caseB : caseA) }), save: async () => { throw failure(503); } });
+      await wrong.controller.open('client-a'); wrong.controller.edit({ dependentCount: 1 }); await wrong.controller.save();
+      wrong.controller.conceal(); await wrong.controller.open('client-a');
+      assert.equal(wrong.controller.getSnapshot().phase, 'unavailable');
+      assert.equal(wrong.controller.getSnapshot().intake, null);
       for (const result of [record(caseA, 0), record(caseB, 1), record(caseA, 1, { ...empty(), dependentCount: 9 })]) {
         const f = fixture({ save: async () => ({ viewerUserId: 'client-a', intake: result }) });
         await f.controller.open('client-a'); f.controller.edit({ dependentCount: 2 }); await f.controller.save();
@@ -1586,11 +1721,7 @@ describe('Account intake', async () => {
     const result = () => ({ viewerUserId: 'client-a', intake: intake() });
     const list = () => ({ viewerUserId: 'client-a', drafts: [{ taxFilingCaseId: caseId, taxYear: 2026, revision: 0, updatedAt: intake().updatedAt }] });
     const response = (data, options = {}) => Response.json({ data }, options);
-    function fixture(fetch) {
-      const loaded = { exports: {} };
-      new Function('module', 'exports', 'fetch', intakeClientSource)(loaded, loaded.exports, fetch);
-      return loaded.exports;
-    }
+    const fixture = loadIntakeClient;
     function safeFailure(statusCode, code) {
       return error => {
         assert.equal(error.statusCode, statusCode); if (code) assert.equal(error.code, code);
@@ -1598,18 +1729,26 @@ describe('Account intake', async () => {
       };
     }
 
-    test('client projects the four exact operations without actor/credential fields', async () => {
+    test('client projects the exact operations without actor/credential fields', async () => {
       const calls = [];
       const client = fixture(async (endpoint, options) => { calls.push({ endpoint, options });
-        return response(JSON.parse(options.body).operation === 'list' ? list() : result());
+        const { operation, input } = JSON.parse(options.body);
+        if (operation === 'open') return response(Object.keys(input).length === 0
+          ? { ...list(), kind: 'chooser' } : { ...result(), kind: 'selected' });
+        return response(operation === 'list' ? list() : result());
       }).createIntakeClient();
       const extras = { viewerUserId: 'forged', actorUserId: 'forged', role: 'founder', token: 'PRIVATE_TOKEN' };
       await client.list(extras, signal());
+      assert.deepEqual(await client.open({}, signal()), { ...list(), kind: 'chooser' });
+      assert.deepEqual(await client.open({ preferredTaxFilingCaseId: caseId }, signal()), { ...result(), kind: 'selected' });
+      assert.deepEqual(await client.open({ exactTaxFilingCaseId: caseId }, signal()), { ...result(), kind: 'selected' });
       await client.read({ taxFilingCaseId: caseId, ...extras }, signal());
       await client.createOrResume({ taxYear: 2026, requestId, ...extras }, signal());
       await client.save({ taxFilingCaseId: caseId, expectedRevision: 0, requestId, answers: answers(), ...extras }, signal());
       assert.deepEqual(calls.map(call => JSON.parse(call.options.body)), [
-        { operation: 'list', input: {} }, { operation: 'read', input: { taxFilingCaseId: caseId } },
+        { operation: 'list', input: {} }, { operation: 'open', input: {} },
+        { operation: 'open', input: { preferredTaxFilingCaseId: caseId } }, { operation: 'open', input: { exactTaxFilingCaseId: caseId } },
+        { operation: 'read', input: { taxFilingCaseId: caseId } },
         { operation: 'create-or-resume', input: { taxYear: 2026, requestId } },
         { operation: 'save', input: { taxFilingCaseId: caseId, expectedRevision: 0, requestId, answers: answers() } },
       ]);
@@ -1618,6 +1757,36 @@ describe('Account intake', async () => {
         assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
         assert.deepEqual(options.headers, { accept: 'application/json', 'content-type': 'application/json' });
         assert.ok(options.signal instanceof AbortSignal); assert.ok(!options.body.includes('PRIVATE'));
+      }
+    });
+
+    test('admission validates the shared session and draft viewer before returning private data', async () => {
+      const session = { state: 'active', policy: 'client', reason: null, signInId: caseId, revision: requestId,
+        serverNow: '2026-11-09T12:00:00.000Z', warningAt: '2026-11-09T12:14:00.000Z',
+        idleExpiresAt: '2026-11-09T12:15:00.000Z', absoluteExpiresAt: '2026-11-09T20:00:00.000Z' };
+      const profile = { session, viewer: { userId: 'client-a', sessionId: 'synthetic-session' },
+        account: { id: 'client-a', name: 'Example', email: 'client@example.invalid', emailVerified: true },
+        security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
+      const admitted = { session, profile, draft: { ...result(), kind: 'selected' } };
+      const denied = { session: { ...session, state: 'locked', reason: 'SESSION_LOCKED' }, profile: null, draft: null };
+      let data = admitted;
+      const client = fixture(async (_endpoint, options) => {
+        assert.deepEqual(JSON.parse(options.body), { operation: 'admit', input: { open: { exactTaxFilingCaseId: caseId }, expectedViewerUserId: 'client-a' } });
+        return response(data);
+      }).createIntakeClient();
+      const read = () => client.admit({ open: { exactTaxFilingCaseId: caseId }, expectedViewerUserId: 'client-a' }, signal());
+      assert.deepEqual(await read(), admitted);
+      data = denied; assert.deepEqual(await read(), denied);
+      data = { ...admitted, draft: { kind: 'unavailable', code: 'FORBIDDEN' } };
+      assert.deepEqual(await read(), data);
+      for (const invalid of [
+        { ...denied, draft: admitted.draft },
+        { ...admitted, draft: { ...admitted.draft, viewerUserId: 'client-b' } },
+        { ...admitted, profile: { ...profile, session: { ...session, revision: caseId } } },
+        { ...admitted, draft: { kind: 'unavailable', code: 'FORBIDDEN', detail: 'PRIVATE' } },
+      ]) {
+        data = invalid;
+        await assert.rejects(read(), safeFailure(502, 'INTAKE_UNAVAILABLE'));
       }
     });
 
@@ -1630,6 +1799,10 @@ describe('Account intake', async () => {
 
     test('invalid outgoing answers/IDs/revisions are rejected locally', () => {
       const client = fixture(() => assert.fail('No fetch for invalid input')).createIntakeClient();
+      for (const input of [{ preferredTaxFilingCaseId: caseId, exactTaxFilingCaseId: caseId },
+        { preferredTaxFilingCaseId: 'wrong' }, { exactTaxFilingCaseId: caseId, viewerUserId: 'forged' }]) {
+        assert.throws(() => client.open(input, signal()), safeFailure(400, 'INVALID_REQUEST'));
+      }
       for (const input of [{ taxFilingCaseId: 'wrong' }, { taxFilingCaseId: ' ' + caseId }]) {
         assert.throws(() => client.read(input, signal()), safeFailure(400, 'INVALID_REQUEST'));
       }
