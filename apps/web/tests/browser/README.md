@@ -108,6 +108,7 @@ and Chrome, Edge, or Chromium installed, select an Account browser section in
 pnpm test account browser
 pnpm test account browser-keep-working
 pnpm test account browser-session-retry
+pnpm test account browser-password-reset
 pnpm test account browser-mobile
 ```
 
@@ -123,6 +124,13 @@ entry and hidden-tab return. The Intake tests expect one combined access and
 draft request on direct entry and return, a concealed form until admission,
 and the same request ID on a deliberate retry of an unconfirmed Save. A held
 Save verifies that the trusted form gesture renews activity after the receipt.
+
+The password reset section opens the inline Account Security panel in desktop
+English and tablet-width Swahili. It checks that opening and canceling stay in
+Account, the verified address is fixed, and explicit submission makes one native
+request with the localized reset callback. The synthetic responses cover an
+acknowledged request, throttling, an unconfirmed response and a response received
+after Account conceals the panel. The fixture sends no email.
 
 Expect each run to print its own evidence directory under
 `docs/output/client-account-c1-2026-11-09/browser/`. `review.json` records the

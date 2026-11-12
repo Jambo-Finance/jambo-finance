@@ -34,6 +34,7 @@ const webSuites = {
       browser: 'All rendered Account checks',
       'browser-keep-working': 'Account Keep working in the browser',
       'browser-session-retry': 'Account session retry in the browser',
+      'browser-password-reset': 'Account password reset request in the browser',
       'browser-mobile': 'Account mobile layout in the browser',
     },
   },

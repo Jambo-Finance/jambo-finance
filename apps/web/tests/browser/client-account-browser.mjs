@@ -17,6 +17,11 @@ const { AbortSignal, Buffer, fetch } = globalThis;
 const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const passwordResetPath = '/api/auth/request-password-reset';
+const passwordResetRow = '[data-account-password-reset]';
+const passwordResetTrigger = `${passwordResetRow} button[aria-expanded][aria-controls]`;
+const passwordResetSubmit = `${passwordResetRow} form button[type="submit"]`;
+const passwordResetDismiss = `${passwordResetRow} button[type="button"]:not([aria-controls])`;
 const requestRevision = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
 const sourceFolders = ['src/features/client-account', 'src/features/account-settings', 'src/features/staff-session',
   'src/features/client-dashboard', 'src/features/client-identity',
@@ -107,11 +112,12 @@ export default function Page(){return <SyntheticDestination destination='public-
 
 function backend() {
   const started = Date.now();
-  const state = { viewer: 'synthetic-client-a', policy: 'client', active: true, locked: false, lastActivity: started,
+  const state = { viewer: 'synthetic-client-a', email: 'client@example.invalid', policy: 'client', active: true, locked: false, lastActivity: started,
     policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
     nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, identitySchemaAvailable: true,
-    dialogDecision: false, profileGate: null, draftOpenGate: null, saveGate: null, identityGate: null };
-  const calls = [], activityBodies = [], saveBodies = [], receipts = new Map();
+    dialogDecision: false, profileGate: null, draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
+    passwordResetResponse: { status: 200, value: { status: true } } };
+  const calls = [], activityBodies = [], saveBodies = [], passwordResetRequests = [], receipts = new Map();
   const intake = (taxFilingCaseId = caseId) => ({ taxFilingCaseId, taxYear: 2026, revision: state.revision,
     answers: { ...state.answers }, updatedAt: new Date(started + state.revision * 1000).toISOString() });
   function policy() {
@@ -125,7 +131,7 @@ function backend() {
   }
   function profile(session = policy()) {
     return { viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' },
-      account: { id: state.viewer, name: 'Amina Example', email: 'client@example.invalid', emailVerified: true },
+      account: { id: state.viewer, name: 'Amina Example', email: state.email, emailVerified: true },
       security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: true }, session };
   }
   function drafts() {
@@ -147,6 +153,14 @@ function backend() {
     const input = request.postData ? JSON.parse(request.postData) : null;
     calls.push({ path: url.pathname, method: request.method, operation: input?.operation ?? null });
     const reply = (value, status = 200) => ({ value, status });
+    if (url.pathname === passwordResetPath) {
+      assert.equal(request.method, 'POST');
+      const locale = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-jambo-finance-locale')?.[1];
+      passwordResetRequests.push({ body: input, locale });
+      const { passwordResetGate, passwordResetResponse } = state;
+      if (passwordResetGate) await passwordResetGate.promise;
+      return passwordResetResponse;
+    }
     if (url.pathname === '/api/account/session/status') {
       if (state.failNextStatus) {
         state.failNextStatus = false;
@@ -226,7 +240,7 @@ function backend() {
     if (state.nextSave === 'commit-unconfirmed') { state.nextSave = 'normal'; return { fail: true }; }
     return reply(result);
   }
-  return { state, calls, activityBodies, saveBodies, handle };
+  return { state, calls, activityBodies, saveBodies, passwordResetRequests, handle };
 }
 
 async function waitFor(page, fn, argument, timeout = 15_000) {
@@ -297,11 +311,21 @@ async function run({ publicOrigin, child }, selection) {
   const receipt = { selection, scope: 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
     limits: ['No real Auth, credentials, account, database, provider, mail or migration.',
       'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
-      'Intake tab return uses native visibility. Other visibility, focus, select changes and Keep working activation are synthetic.',
+      'Password reset and Intake tab return use native visibility. Other visibility, focus, select changes and Keep working activation are synthetic.',
       'No physical passkey, device, assistive-technology, performance or native-language acceptance.'],
     node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
     dialogs: [], canceledRequests: [], externalRequests: [], errors: [] };
   let browser;
+  async function coverPage(page, selector) {
+    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+    const covering = new Page(browser, targetId, sessionId);
+    try {
+      await covering.send('Page.bringToFront');
+      await waitFor(page, selector => document.visibilityState === 'hidden' && !document.querySelector(selector), selector);
+      return covering;
+    } catch (error) { await covering.close(); throw error; }
+  }
   async function scenario(theme = 'light', width = 1440, height = 900) {
     const model = backend();
     const page = await browser.newPage({ width, height });
@@ -328,7 +352,8 @@ async function run({ publicOrigin, child }, selection) {
         const result = await model.handle(event.request);
         if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
         await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
-          responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' },
+            ...(result.headers ?? [])],
           body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
       })().catch(async error => {
         // An Intake concealment can abort an intercepted request before the
@@ -464,6 +489,106 @@ async function run({ publicOrigin, child }, selection) {
     } finally { profile.resolve(); await retry.close(); }
   }
 
+  async function requestPasswordReset() {
+    const email = 'client+reset@example.invalid';
+    const expectedRequest = locale => ({ body: { email, redirectTo: `${publicOrigin}/${locale}/reset-password` }, locale });
+    const expanded = (page, value) => waitFor(page, ({ selector, value }) =>
+      document.querySelector(selector)?.getAttribute('aria-expanded') === value, { selector: passwordResetTrigger, value });
+    const message = (page, role, text) => waitFor(page, ({ selector, text }) =>
+      [...document.querySelectorAll(selector)].some(node => node.textContent.trim() === text && node.getClientRects().length),
+    { selector: `${passwordResetRow} [role="${role}"]`, text });
+    const panelLocation = page => page.eval(() => location.pathname + location.search + location.hash);
+    async function expectRequests(model, locale, count) {
+      const deadline = Date.now() + 5_000;
+      while (model.passwordResetRequests.length < count && Date.now() < deadline) await delay(50);
+      assert.deepEqual(model.passwordResetRequests, Array.from({ length: count }, () => expectedRequest(locale)));
+    }
+    const desktop = await scenario();
+    const pendingRequest = deferred();
+    try {
+      const { page, model } = desktop;
+      model.state.email = email;
+      await desktop.goto('/en/account#security');
+      await waitFor(page, () => document.querySelector('.passkey-list h5')?.textContent === 'Example passkey');
+      await expanded(page, 'false');
+      const accessReads = () => model.calls.filter(call => ['/api/account/session/status', '/api/account/profile'].includes(call.path)).length;
+      const initialReads = accessReads();
+      await page.eval(selector => document.querySelector(selector).focus(), passwordResetTrigger);
+      const enterKey = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enterKey, text: '\r', unmodifiedText: '\r' });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enterKey });
+      await expanded(page, 'true');
+      assert.equal(await page.eval(({ selector, email }) => {
+        const row = document.querySelector(selector);
+        return row.innerText.includes(email) && !row.querySelector('input,textarea,[contenteditable="true"]');
+      }, { selector: passwordResetRow, email }), true);
+      await click(page, passwordResetDismiss);
+      await expanded(page, 'false');
+      await waitFor(page, selector => document.activeElement === document.querySelector(selector), passwordResetTrigger);
+      assert.deepEqual(model.passwordResetRequests, []);
+      assert.equal(accessReads(), initialReads, 'Opening and canceling the panel must not refresh admission or profile.');
+      assert.equal(await panelLocation(page), '/en/account#security');
+
+      await click(page, passwordResetTrigger);
+      model.state.passwordResetGate = pendingRequest;
+      await click(page, passwordResetSubmit);
+      await waitFor(page, selector => document.querySelector(selector)?.disabled === true, passwordResetSubmit);
+      await page.eval(selector => document.querySelector(selector).closest('form').requestSubmit(), passwordResetSubmit);
+      await expectRequests(model, 'en', 1);
+      pendingRequest.resolve();
+      await message(page, 'status', catalog.en.overview.passwordReset.requested);
+      assert.deepEqual(model.passwordResetRequests, [expectedRequest('en')]);
+      assert.equal(await panelLocation(page), '/en/account#security');
+      await click(page, passwordResetDismiss);
+      await expanded(page, 'false');
+      receipt.flows.push({ name: 'English Account reset disclosure, verified destination, one request and acknowledgement in place', locale: 'en', width: 1440 });
+    } finally { pendingRequest.resolve(); await desktop.close(); }
+
+    const tablet = await scenario('light', 768, 1024);
+    const lateRequest = deferred();
+    let covering;
+    try {
+      const { page, model } = tablet;
+      const labels = catalog.sw.overview.passwordReset;
+      model.state.email = email;
+      await tablet.goto('/sw/account#security');
+      await click(page, passwordResetTrigger);
+      await expanded(page, 'true');
+      assert.equal(await page.eval(() => document.documentElement.scrollWidth <= innerWidth), true);
+      model.state.passwordResetResponse = { status: 429, value: { code: 'TOO_MANY_REQUESTS' }, headers: [{ name: 'Retry-After', value: '3' }] };
+      await click(page, passwordResetSubmit);
+      await message(page, 'alert', labels.rateLimited);
+      assert.equal(await page.eval(selector => document.querySelector(selector).disabled, passwordResetSubmit), true);
+      await waitFor(page, selector => document.querySelector(selector)?.disabled === false, passwordResetSubmit);
+      assert.deepEqual(model.passwordResetRequests, [expectedRequest('sw')]);
+      model.state.passwordResetResponse = { status: 200, value: { accepted: true } };
+      await click(page, passwordResetSubmit);
+      await message(page, 'alert', labels.requestUnconfirmed);
+      assert.equal(await panelLocation(page), '/sw/account#security');
+
+      model.state.passwordResetResponse = { status: 200, value: { status: true } };
+      model.state.passwordResetGate = lateRequest;
+      await click(page, passwordResetSubmit);
+      await waitFor(page, selector => document.querySelector(selector)?.disabled === true, passwordResetSubmit);
+      await expectRequests(model, 'sw', 3);
+      covering = await coverPage(page, passwordResetRow);
+      await page.send('Page.bringToFront');
+      await expanded(page, 'false');
+      await click(page, passwordResetTrigger);
+      await expanded(page, 'true');
+      const url = publicOrigin + passwordResetPath;
+      const completed = await page.eval(url => window.performance.getEntriesByName(url).length, url);
+      lateRequest.resolve();
+      await waitFor(page, ({ url, completed }) => window.performance.getEntriesByName(url).length > completed, { url, completed });
+      await page.eval(() => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve))));
+      assert.equal(await page.eval(({ selector, text }) => document.querySelector(selector).innerText.includes(text),
+        { selector: passwordResetRow, text: labels.requested }), false);
+      assert.equal(await page.eval(selector => document.querySelector(selector)?.disabled, passwordResetSubmit), false);
+      assert.deepEqual(model.passwordResetRequests, Array.from({ length: 3 }, () => expectedRequest('sw')));
+      receipt.flows.push({ name: 'Swahili Account reset throttling, unconfirmed receipt and late response after real tab concealment', locale: 'sw', width: 768 });
+    } finally { lateRequest.resolve(); await covering?.close(); await tablet.close(); }
+  }
+
   async function runExistingFlows() {
     const created = await scenario(); created.model.state.draft = false;
     try {
@@ -538,9 +663,10 @@ async function run({ publicOrigin, child }, selection) {
       await click(saved.page, '.client-account-navigation a[href="/sw/account"]');
       await waitFor(saved.page, () => location.pathname === '/sw/account' && Boolean(document.querySelector('#profile')));
       await clickText(saved.page, catalog.sw.settings.security.resetPassword);
-      await waitFor(saved.page, () => location.pathname === '/sw/forgot-password'
-        && Boolean(document.querySelector('[data-fixture-destination="forgot-password"]')));
-      receipt.flows.push({ name: 'Dirty Intake guards Dashboard, Account and locale navigation, then restores the acknowledged draft and opens password reset from Account' });
+      await waitFor(saved.page, selector => location.pathname === '/sw/account'
+        && document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', passwordResetTrigger);
+      assert.deepEqual(saved.model.passwordResetRequests, []);
+      receipt.flows.push({ name: 'Dirty Intake guards Dashboard, Account and locale navigation, then restores the acknowledged draft and opens password reset in Account' });
     } finally { identity.resolve(); await saved.close(); }
 
     const saving = await scenario(), saveGate = deferred();
@@ -654,17 +780,20 @@ async function run({ publicOrigin, child }, selection) {
       assert.deepEqual(reads().map((count, index) => count - beforeReturn[index]), [1, 1, 1],
         'Focus followed by visibility checks access, reads Profile and loads saved passkeys once.');
       receipt.flows.push({ name: 'paired focus and visibility return conceals private Account content and performs one status, Profile and saved-passkey read' });
-      await click(signedOut.page, '#security button[aria-controls]');
-      await waitFor(signedOut.page, () => {
-        const button = document.querySelector('#security button[aria-controls]');
-        return button?.getAttribute('aria-expanded') === 'true' && !document.getElementById(button.getAttribute('aria-controls'))?.hidden;
-      });
+      const passkeyTrigger = '#security .account-passkeys > button[aria-controls]';
+      await click(signedOut.page, passkeyTrigger);
+      await waitFor(signedOut.page, selector => {
+        const button = document.querySelector(selector);
+        const panel = document.getElementById(button?.getAttribute('aria-controls'));
+        return button?.getAttribute('aria-expanded') === 'true' && !panel?.hidden
+          && Boolean(panel?.querySelector('input[name="passkeyName"]'));
+      }, passkeyTrigger);
       await clickText(signedOut.page, catalog.en.settings.security.cancelPasskey);
-      await waitFor(signedOut.page, () => {
-        const button = document.querySelector('#security button[aria-controls]');
+      await waitFor(signedOut.page, selector => {
+        const button = document.querySelector(selector);
         return button?.getAttribute('aria-expanded') === 'false' && document.activeElement === button
           && !document.querySelector('input[name="passkeyName"]');
-      });
+      }, passkeyTrigger);
       assert.equal(signedOut.model.calls.filter(call => call.path.includes('/passkey/')).length, 0);
       receipt.flows.push({ name: 'passkey disclosure opens with aria-expanded/controls; Cancel unmounts inputs and returns focus; no enrollment endpoint or ceremony' });
       signedOut.model.state.nextSignOut = 'unconfirmed'; await clickText(signedOut.page, catalog.en.settings.security.signOut);
@@ -692,6 +821,7 @@ async function run({ publicOrigin, child }, selection) {
     const runFlows = selection === 'all' || selection === '--flows-only';
     if (runFlows || selection === 'keep-working') await keepWorking();
     if (runFlows || selection === 'session-retry') await retrySession();
+    if (runFlows || selection === 'password-reset') await requestPasswordReset();
     if (runFlows) await runExistingFlows();
     assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
     const after = await hashes();
@@ -711,10 +841,10 @@ async function run({ publicOrigin, child }, selection) {
 }
 
 const [mode, selection = 'all', ...extra] = process.argv.slice(2);
-const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-mobile]';
+const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-password-reset | browser-mobile]';
 if (!mode || mode === '--help') {
   process.stdout.write(`${usage}\n`);
-} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'mobile', '--flows-only'].includes(selection)) {
+} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'password-reset', 'mobile', '--flows-only'].includes(selection)) {
   process.stderr.write(`${usage}\n`);
   process.exitCode = 2;
 } else {

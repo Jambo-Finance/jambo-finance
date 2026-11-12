@@ -35,9 +35,10 @@ export function AccountProfile({ account, labels }: {
   </section>;
 }
 
-export function AccountSecurity({ security, labels, onAddPasskey, passkeyDisclosure, passkeyManager, onLock, onSignOut, onBeforeNavigate, busy = false, children }: {
+export function AccountSecurity({ security, labels, passwordReset, onAddPasskey, passkeyDisclosure, passkeyManager, onLock, onSignOut, onBeforeNavigate, busy = false, children }: {
   security: AccountSecurityView;
   labels: AccountSettingsLabels['security'];
+  passwordReset?: ReactNode;
   onAddPasskey?: () => void;
   passkeyDisclosure?: { panelId: string; expanded: boolean; buttonRef: Ref<HTMLButtonElement> };
   passkeyManager?: ReactNode;
@@ -49,10 +50,10 @@ export function AccountSecurity({ security, labels, onAddPasskey, passkeyDisclos
 }) {
   return <section id='security' tabIndex={-1} className='account-settings-section' aria-labelledby='account-security-title'>
     <h2 id='account-security-title'>{labels.title}</h2>
-    <div className='account-security-row'>
+    <div className='account-security-row' data-account-password-reset={passwordReset ? true : undefined}>
       <div><h3>{labels.passwordTitle}</h3><p>{labels.passwordDescription}</p></div>
-      <Button asChild variant='secondary'><Link href='/forgot-password'
-        onClick={event => { if (onBeforeNavigate && !onBeforeNavigate()) event.preventDefault(); }}>{labels.resetPassword}</Link></Button>
+      {passwordReset ?? <Button asChild variant='secondary'><Link href='/forgot-password'
+        onClick={event => { if (onBeforeNavigate && !onBeforeNavigate()) event.preventDefault(); }}>{labels.resetPassword}</Link></Button>}
     </div>
     <div className='account-security-row'>
       <div><h3>{labels.authenticatorTitle}</h3>
