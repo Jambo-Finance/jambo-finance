@@ -45,11 +45,12 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
     return result.rows.length;
   }
 
-  async claim(deliveryId: string): Promise<DeliveryRecord | null> {
+  async claim(deliveryId: string): ReturnType<DeliveryRepository['claim']> {
     return transaction(this.pool, async client => {
-      const found = await client.query<DeliveryRecord>(`SELECT ${projection},clock_timestamp() AS "databaseNow"
+      const found = await client.query<DeliveryRecord & { databaseNow: Date; lastFailureCode: DeliveryFailureCode | null }>(
+        `SELECT ${projection},clock_timestamp() AS "databaseNow",last_failure_code AS "lastFailureCode"
         FROM mail_delivery WHERE id=$1 FOR UPDATE`, [deliveryId]);
-      const row = found.rows[0] as (DeliveryRecord & { databaseNow: Date }) | undefined;
+      const row = found.rows[0];
       if (!row) return null;
       // Expiry cleanup runs before terminal handling. It clears only ciphertext,
       // never another live attempt's state/token or retained outcome metadata.
@@ -57,10 +58,18 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
         await client.query(`UPDATE mail_delivery SET encrypted_payload=NULL,payload_purged_at=clock_timestamp(),payload_purge_reason='expired',
           revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [deliveryId]);
       }
+      if (row.state === 'failed' && row.lastFailureCode === 'transport-failed') return 'review-required';
       if (['accepted', 'skipped', 'failed'].includes(row.state)) return null;
       if (['proof-code', 'case-reply'].includes(row.kind) && row.expiresAt && row.expiresAt <= row.databaseNow
         && row.state === 'sending' && row.leaseExpiresAt && row.leaseExpiresAt > row.databaseNow) return null;
       if (row.state === 'sending' && row.leaseExpiresAt && row.leaseExpiresAt > row.databaseNow) throw new Error('Mail delivery already has a live attempt.');
+      // A crashed attempt has no trustworthy provider receipt. Older workers
+      // also left ambiguous transport failures pending for automatic retry.
+      if (row.state === 'sending' || row.lastFailureCode === 'transport-failed') {
+        await client.query(`UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='transport-failed',
+          attempt_token=NULL,lease_expires_at=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [deliveryId]);
+        return 'review-required';
+      }
       if (row.attempts >= deliveryMaximumAttempts) {
         await client.query(`UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='attempts-exhausted',
           attempt_token=NULL,lease_expires_at=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [deliveryId]);

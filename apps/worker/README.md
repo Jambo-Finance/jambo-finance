@@ -7,7 +7,7 @@ During a drain, pg-boss and the delivery repository each use a pool capped at tw
 connections. The worker stops pg-boss and closes both pools before reporting
 idle. The socket stays available, and reading its status performs zero SQL.
 
-Configure `DATABASE_URL`, SES settings, the independent base64
+Configure `DATABASE_URL`, the ZeptoMail settings below, the independent base64
 `MAIL_DELIVERY_KEY`, canonical `PUBLIC_APP_ORIGIN`, and these private process
 settings before running `pnpm --filter @jambo-finance/worker start`:
 
@@ -16,7 +16,20 @@ settings before running `pnpm --filter @jambo-finance/worker start`:
 | `MAIL_WAKE_SOCKET_PATH` | Absolute normalized Unix socket path, at most 100 bytes. The containing directory belongs to the worker and has mode 0700. The socket has mode 0600. Share the worker UID and socket directory with the deployed web process. |
 | `MAIL_POLL_SECONDS` | Explicit integer 1–300. Used for a due row that cannot yet be claimed, and as the basis for failure backoff. An empty queue schedules no poll. |
 | `MAIL_WORKER_CONCURRENCY` | Integer 1–32, default 1. Limits concurrent queue jobs in the one process. |
-| `MAIL_SEND_STARTS_PER_SECOND` | Integer 1–100, default 1. Spaces all SES submission starts across jobs and drains. |
+| `MAIL_SEND_STARTS_PER_SECOND` | Integer 1–100, default 1. Spaces all ZeptoMail submission starts across jobs and drains. |
+
+The web sender and worker use the same ZeptoMail configuration contract.
+
+| Setting | Accepted values and use |
+| --- | --- |
+| `ZEPTOMAIL_API_URL` | The documented HTTPS send URL for the selected Agent, such as `https://cpaas.zoho.com/v1.1/email`. |
+| `ZEPTOMAIL_SEND_TOKEN` | The raw Agent send token, supplied privately at runtime. The adapter adds the authorization prefix. |
+| `ZEPTOMAIL_FROM_ADDRESS` | One sender address authorized for the selected Agent. Carry forward the current From address. |
+| `ZEPTOMAIL_REPLY_TO_ADDRESS` | Optional human reply mailbox. Carry forward the existing monitored Lark Reply-To when set. When absent, replies use the From address. |
+
+Use matching mail settings for both paths. The release checks and environment
+templates define the ZeptoMail settings. Validate the Agent, inbox delivery, Lark replies,
+and founder-owned feedback and suppression before switching live traffic.
 
 All configured local, ngrok and deployed producers use the same outbound
 `PUBLIC_APP_ORIGIN`. The deployed producer and operator replay use the private
@@ -33,7 +46,7 @@ Before activation, the deployment/migrator owner must separately install the
 reviewed queue schema/version, standard `application-mail` queue, delivery/guest
 tables and narrow roles against the explicit target. Worker startup
 uses `migrate:false`/`createSchema:false`; it does not create tables or grants.
-Run one sender replica and set the rate within the verified SES allocation after
+Run one sender replica and set the rate within the verified Agent limits after
 allowing capacity for Auth mail. The worker reads tuning at startup. To apply
 new values, use the owner-controlled worker runtime environment and a supervised
 restart. The private status snapshot exposes effective values, phase, the last
@@ -42,9 +55,10 @@ allows both current Admins to read this snapshot. Keep the dated queue
 observation separate from current process liveness.
 
 Processing commits a short delivery-row claim/token/60second lease, performs
-bounded current source/contact/proof reads, renders, rechecks and invokes SES
-with SDK retries disabled and a10second abort deadline. No Auth/ticket/proof lock
-or database transaction spans SES I/O. Receipt/failure writes require the same
+bounded current source/contact/proof reads, renders, rechecks and invokes
+ZeptoMail over HTTPS with a 10-second abort deadline. The adapter makes one
+fetch call and the queue owns retries. No Auth, ticket, or proof lock or database
+transaction spans the provider request. Receipt and failure writes require the same
 attempt token, so a stale worker cannot replace a newer outcome. The network call
 cannot be atomic with revocation; a code sent just before expiry/revocation still
 must pass the independent live proof checks and grants no account authority.
@@ -54,20 +68,43 @@ starting at 30 seconds and capped at 900 seconds, and bounded row leases provide
 recovery. SIGTERM/SIGINT stops wake admission and fetching, aborts current attempts
 and closes the socket and pools. A killed worker recovers through queue and row
 expiry. A saved acceptance makes a lost queue acknowledgement harmless.
-Acceptance without a saved receipt is **ambiguous** and may duplicate on retry.
+An uncertain response or failed receipt write holds the delivery for review.
+Recovery also holds expired sending leases and older pending transport failures.
+A crash before submission can leave the same evidence, so the worker holds it
+until an operator can establish what happened. Automatic retries continue for
+failures known to occur before submission.
+New receipts use `zeptomail:<request_id>`. The opaque delivery UUID is the
+`client_reference` for Agent log lookup. It gives operators a correlation value
+and carries no provider deduplication guarantee.
 No claim of inbox delivery or exactly-once email is made.
 
 Logs contain event/category/deliveryID only, without addresses, ticket IDs/text,
 codes/ciphertext, credentials, provider errors or SQL parameters. `review inspect`
-lists at most100 failed or ambiguous records and failed-job correlations. It is
+lists up to 100 failed or ambiguous records and their queue correlations. It is
 an operator command, not a web dashboard or background replay. `review replay
 <delivery-uuid> <expected-revision> <review-uuid> --acknowledge-duplicate-risk`
 only atomically requeues failed or expired ambiguous notices after explicit review;
-the queue must contain a settled failed job and no live/queued attempt. Codes use resend.
+the queue must retain a failed job or a completed job with the review marker,
+with no live or queued attempt. Codes use resend.
 Use the reviewed operator role and confirm target independently before execution.
 No runtime worker grant implies replay permission.
 
 ## Recorded local verification
+
+For the current offline transport and worker checks, build Mail before the worker
+in a dedicated check checkout and use synthetic data and a fake HTTP response.
+
+```sh
+pnpm --filter @jambo-finance/mail build
+pnpm --filter @jambo-finance/mail test
+pnpm --filter @jambo-finance/worker build
+pnpm --filter @jambo-finance/worker test
+pnpm --filter @jambo-finance/web exec node --test tests/authentication/email-sender.test.mjs
+```
+
+The checks verify the request, Reply-To, acceptance and current eligibility,
+failure, retry and cancellation behavior. The dated receipts below describe the
+earlier SES release rehearsal.
 
 Root ran the checks serially. The [12 worker pure tests](../../docs/output/general-support-foundation-2026-11-08/g1c-worker-pure.log)
 and [five mail tests](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-pure.log)
@@ -79,11 +116,11 @@ saved-migration entries: 48 including parent tests, plus the earlier
 The [delivery log](../../docs/output/general-support-foundation-2026-11-08/g1c-delivery.log)
 records transactional intent/job rollback, actual pg-boss fetch/complete, pending
 NULL-expiry proof, retry bounds, concurrent claims/stale tokens, consumed/expired
-ciphertext purge, reviewed replay, metadata privacy and the documented duplicate
+ciphertext purge, reviewed replay, metadata privacy and ambiguous acceptance
 window. The [guest/native log](../../docs/output/general-support-foundation-2026-11-08/g1c-guest-pg.log)
 includes current verified recipient checks and restricted role boundaries. The
 [worker lifecycle test](../../docs/output/general-support-foundation-2026-11-08/g1c-worker-pg.log)
-processes real queued work under the candidate restricted role with fake SES.
+processes real queued work under the candidate restricted role with a synthetic sender.
 The [saved-migration rehearsal](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-migration.log)
 preserves populated history and the unmodified active journal; it does not
 register/apply candidates to a retained target. [Cleanup evidence](../../docs/output/general-support-foundation-2026-11-08/g1c-database-cleanup.json)

@@ -32,7 +32,7 @@ test('case worker sends authenticated snapshot and accepted acknowledgement retr
   const f = fixture();
   assert.equal((await f.process(base.id)).state, 'accepted');
   assert.equal((await f.process(base.id)).state, 'already-terminal');
-  assert.deepEqual(f.calls.sent, [{ to: base.recipientEmail, ...payload }]);
+  assert.deepEqual(f.calls.sent, [{ to: base.recipientEmail, ...payload, clientReference: base.id }]);
   assert.equal(f.calls.eligibility, 2);
   const logs = JSON.stringify(f.calls.logs);
   for (const privateValue of [base.recipientEmail, 'Private message', base.taxFilingCaseId, base.encryptedPayload, 'synthetic-provider']) assert.ok(!logs.includes(privateValue));
@@ -45,7 +45,7 @@ test('case recipient revocation after snapshot preparation cancels before the ex
   assert.equal(f.calls.sent.length, 0);
 });
 
-test('expired or differently bound case payload never reaches SES', async () => {
+test('expired or differently bound case payload never reaches the sender', async () => {
   const expired = fixture({ expiresAt: new Date('2029-12-31T23:59:59Z') });
   assert.equal((await expired.process(base.id)).reason, 'expired');
   assert.equal(expired.calls.sent.length, 0);
@@ -57,10 +57,10 @@ test('expired or differently bound case payload never reaches SES', async () => 
   }
 });
 
-test('ambiguous case transport failure retains retry state without claiming delivery', async () => {
+test('ambiguous case transport failure holds the delivery for review', async () => {
   const f = fixture(); f.setSend(async () => { throw new Error('Synthetic acceptance timeout'); });
-  await assert.rejects(f.process(base.id), /requires retry or review/);
-  assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: false }]);
+  assert.equal((await f.process(base.id)).state, 'failed');
+  assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
   assert.ok(!f.calls.logs.some(value => value.state === 'accepted'));
 });
 

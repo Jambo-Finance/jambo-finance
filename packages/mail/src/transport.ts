@@ -1,39 +1,120 @@
-import { SendEmailCommand, SESv2Client, type SendEmailCommandInput } from '@aws-sdk/client-sesv2';
+import { Buffer } from 'node:buffer';
 
-export type EmailMessage = Readonly<{ to: string; subject: string; text: string; html?: string }>;
-export type SesSettings = Readonly<{
-  region: string; fromAddress: string; configurationSetName: string;
-  replyToAddress?: string; feedbackAddress?: string;
+export type EmailMessage = Readonly<{
+  to: string;
+  subject: string;
+  text: string;
+  html?: string;
+  clientReference?: string;
 }>;
-export type SesClient = Readonly<{ send(command: SendEmailCommand, options?: { abortSignal?: AbortSignal }): Promise<{ MessageId?: string }> }>;
 
-/** Preserve the web sender's settings and the default SDK credential chain. */
-export function readSesSettings(environment: NodeJS.ProcessEnv): SesSettings {
-  const region = environment.AWS_REGION?.trim();
-  const fromAddress = environment.SES_FROM_ADDRESS?.trim();
-  const configurationSetName = environment.SES_CONFIGURATION_SET?.trim();
-  if (!region) throw new Error('AWS_REGION is required for email sending.');
-  if (!fromAddress) throw new Error('SES_FROM_ADDRESS is required for email sending.');
-  if (!configurationSetName) throw new Error('SES_CONFIGURATION_SET is required for email sending.');
-  return { region, fromAddress, configurationSetName,
-    replyToAddress: environment.SES_REPLY_TO_ADDRESS?.trim(),
-    feedbackAddress: environment.SES_FEEDBACK_ADDRESS?.trim() };
+export type ZeptoMailSettings = Readonly<{
+  apiUrl: string;
+  sendToken: string;
+  fromAddress: string;
+  replyToAddress?: string;
+}>;
+
+const sendEndpoints = new Set([
+  'https://cpaas.zoho.com/v1.1/email',
+  'https://cpaas.zoho.eu/v1.1/email',
+  'https://cpaas.zoho.com.au/v1.1/email',
+  'https://cpaas.zoho.in/v1.1/email',
+  'https://cpaas.zoho.com.cn/v1.1/email',
+  'https://cpaas.zoho.jp/v1.1/email',
+  'https://api.zeptomail.com/v1.1/email',
+]);
+const singleAddress = /^[^@\s,;<>\p{Cc}]+@[^@\s,;<>\p{Cc}]+\.[^@\s,;<>\p{Cc}]+$/u;
+const receiptPrefix = 'zeptomail:';
+const maximumResponseBytes = 16_384;
+
+export function readZeptoMailSettings(environment: NodeJS.ProcessEnv): ZeptoMailSettings {
+  const apiUrl = environment.ZEPTOMAIL_API_URL?.trim();
+  const sendToken = environment.ZEPTOMAIL_SEND_TOKEN?.trim();
+  const fromAddress = environment.ZEPTOMAIL_FROM_ADDRESS?.trim();
+  const replyToAddress = environment.ZEPTOMAIL_REPLY_TO_ADDRESS?.trim() || undefined;
+  if (!apiUrl || !sendEndpoints.has(apiUrl)) {
+    throw new Error('ZEPTOMAIL_API_URL must be a documented ZeptoMail send endpoint.');
+  }
+  if (!sendToken || !/^[\x21-\x7e]+$/.test(sendToken)) {
+    throw new Error('ZEPTOMAIL_SEND_TOKEN must contain the raw Agent send token.');
+  }
+  if (!fromAddress || !singleAddress.test(fromAddress)) {
+    throw new Error('ZEPTOMAIL_FROM_ADDRESS must contain one sender address.');
+  }
+  if (replyToAddress && !singleAddress.test(replyToAddress)) {
+    throw new Error('ZEPTOMAIL_REPLY_TO_ADDRESS must contain one mailbox address.');
+  }
+  return { apiUrl, sendToken, fromAddress, replyToAddress };
 }
-export function createSesSender(settings: SesSettings, client: SesClient = new SESv2Client({ region: settings.region })) {
-  return async ({ to, subject, text, html }: EmailMessage, signal?: AbortSignal): Promise<string | undefined> => {
-    const input: SendEmailCommandInput = {
-      FromEmailAddress: settings.fromAddress,
-      FeedbackForwardingEmailAddress: settings.feedbackAddress,
-      Destination: { ToAddresses: [to] },
-      ReplyToAddresses: settings.replyToAddress ? [settings.replyToAddress] : undefined,
-      ConfigurationSetName: settings.configurationSetName,
-      Content: { Simple: { Subject: { Data: subject, Charset: 'UTF-8' }, Body: {
-        Text: { Data: text, Charset: 'UTF-8' }, Html: html ? { Data: html, Charset: 'UTF-8' } : undefined,
-      } } },
-      ConfigurationOverrides: { Tracking: { OpenTrackingEnabled: 'DISABLED', ClickTrackingEnabled: 'DISABLED' } },
-    };
-    const response = await client.send(new SendEmailCommand(input), signal ? { abortSignal: signal } : undefined);
-    // Provider acceptance correlation, not inbox delivery evidence.
-    return response.MessageId;
+
+async function readReceipt(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.body) throw new Error('Missing ZeptoMail response body.');
+  const reader = response.body.getReader();
+  try {
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    while (true) {
+      signal.throwIfAborted();
+      const part = await reader.read();
+      if (part.done) break;
+      bytes += part.value.byteLength;
+      if (bytes > maximumResponseBytes) throw new Error('ZeptoMail response exceeded its size limit.');
+      chunks.push(part.value);
+    }
+    signal.throwIfAborted();
+    return JSON.parse(Buffer.concat(chunks, bytes).toString('utf8')) as unknown;
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+export function createZeptoMailSender(settings: ZeptoMailSettings, request = globalThis.fetch) {
+  return async ({ to, subject, text, html, clientReference }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+    const timeout = AbortSignal.timeout(10_000);
+    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    let response: Response;
+    try {
+      requestSignal.throwIfAborted();
+      response = await request(settings.apiUrl, {
+        method: 'POST', cache: 'no-store', redirect: 'error', signal: requestSignal,
+        headers: {
+          Authorization: `Zoho-enczapikey ${settings.sendToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          from: { address: settings.fromAddress },
+          to: [{ email_address: { address: to } }],
+          subject, textbody: text, htmlbody: html || undefined,
+          reply_to: settings.replyToAddress ? [{ address: settings.replyToAddress }] : undefined,
+          client_reference: clientReference,
+          track_opens: false,
+          track_clicks: false,
+        }),
+      });
+    } catch {
+      throw new Error('ZeptoMail request did not return a confirmation.');
+    }
+    if (response.status !== 200) {
+      void response.body?.cancel().catch(() => {});
+      throw new Error(`ZeptoMail returned HTTP ${response.status}.`);
+    }
+
+    let receipt: { data?: { code?: unknown }[]; request_id?: unknown } | null;
+    try {
+      receipt = await readReceipt(response, requestSignal) as typeof receipt;
+    } catch {
+      throw new Error('ZeptoMail returned an unreadable receipt.');
+    }
+    const requestId = receipt?.request_id;
+    if (!Array.isArray(receipt?.data) || receipt.data.length !== 1 || receipt.data[0]?.code !== 'EM_104'
+      || typeof requestId !== 'string' || requestId.length > 512 - receiptPrefix.length
+      || !/^[A-Za-z0-9._:-]+$/.test(requestId)) {
+      throw new Error('ZeptoMail did not return a valid acceptance receipt.');
+    }
+    // Preserve provider provenance alongside historical SES message IDs.
+    return `${receiptPrefix}${requestId}`;
   };
 }

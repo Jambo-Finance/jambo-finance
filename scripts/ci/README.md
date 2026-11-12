@@ -97,8 +97,8 @@ owner privately populates `/etc/jambo-finance/runtime/web.env`, root0600 under a
 root0700 directory, using the **existing development database and compatible Auth
 secret**. Do not edit the tracked example to hold real values. Use raw `KEY=value`
 lines: no `export`, no shell quoting/interpolation, and no multiline values. Literal
-dollars/quotes remain part of the value. AWS credentials/provider permissions remain
-an explicit owner prerequisite; Mac `aws login` is not a VPS machine identity.
+dollars and quotes remain part of the value. The owner supplies the raw
+ZeptoMail Agent send token privately and verifies the Agent can send.
 
 `web.env` identifies the Compose service receiving these settings. It is not a
 special Next.js filename. Next's `.env.production` convention is also valid, but
@@ -121,25 +121,23 @@ The checker rejects malformed keys and obvious key reuse, without printing them.
 It cannot prove independent generation or decrypt existing queued records. Keep
 the existing Auth secret; deployments must never generate replacement keys.
 Rotation needs a separately reviewed pending-proof/mail drain or invalidation plan.
-Historical rollback snapshots remain valid with their own old images/checkers;
-the helper's allowlist permits these new names without requiring them in old
-snapshots. Restoring settings cannot undo delivered mail or make ciphertext
-encrypted by a different key readable.
+The helper records `MAIL_TRANSPORT=zeptomail` in new release metadata and
+validates unmarked saved snapshots under the prior SES contract. The saved
+images and Compose files keep their matching configuration. A failed first
+ZeptoMail release restores the old web and proxy with its SES worker paused.
+Recovery to an accepted ZeptoMail release restores its matching worker too.
 
 For each candidate release, the helper validates file protection and the exact
 allowed keys before Docker sees it. This rejects unsafe startup overrides such as
 `NODE_OPTIONS`. It copies a private `web.env` snapshot next to that release's saved
 Compose files. Compose2.30+ reads that relative snapshot using `format: raw` and
 injects the process environment; Node need not read a root-only mounted file.
-The external VPS disables EC2 metadata credential lookup. No new credential
-provider, role or privilege is provisioned by these changes.
-
 The consumed `apps/web/scripts/check-runtime.mjs` is copied beside standalone
 `server.js`. Next's documented `serverExternalPackages` includes the existing
-PostgreSQL/SES packages so that the checker can resolve its runtime dependencies.
-No new package is installed. Its `config` mode checks setting shape; `readiness`
-also verifies TLS and a bounded read-only database identity/role check, then resolves
-the AWS credential provider without a send or SES service API. Output contains
+PostgreSQL package so the checker can resolve its runtime dependency. Its
+`config` mode checks settings, including the approved ZeptoMail endpoint,
+sender and raw token shape. `readiness` also verifies TLS and runs a bounded
+read-only database identity and role check. Output contains
 fixed labels/booleans, never input values or raw provider errors. The helper removes
 the temporary checker container even after a timeout. Failure prevents replacement
 of either running service.
@@ -160,23 +158,22 @@ bootstrap is a separate administrator operation. The naming-only
 command. Current/previous secret snapshots require protected off-host backups;
 rollback cannot restore an expired/revoked credential or undo data writes/mail.
 
-CI runs `node --test scripts/ci/check-runtime.test.mjs` using synthetic settings and
-injected clients. Quiet Compose validation uses `--no-env-resolution`, keeping real
+CI runs the runtime and saved-release checks using synthetic settings,
+injected database clients and a simulated Compose command. Quiet Compose validation uses `--no-env-resolution`, keeping real
 runtime settings out of CI builds/caches. No real DB, provider or account is used.
 
 The [logging regression](../../apps/nginx/README.md) checks synthetic requests in
 both access and error logs. `smoke-containers.sh` separately checks the finished
-image's runtime checker and PostgreSQL/SES imports in a read-only container with
-networking disabled, then checks the pair, routes, TLS and compression. The import
-check supplies no private settings and neither connects to a database nor sends
-email. Both suites use disposable containers/networks and run
+image's runtime checker and PostgreSQL import in a read-only container with
+networking disabled, then checks the pair, routes, TLS and compression. The
+offline check uses synthetic ZeptoMail settings and verifies a missing token fails. Both suites use disposable containers/networks and run
 before every main image publication and during pull-request packaging checks.
 
 ## Mail worker deployment
 
 The worker gets its own protected `worker.env` with `jambo_mail_worker`, verified
-TLS and permitted SES settings. It shares the mail delivery key and outbound
-origin with web. The web alone gets Auth, proof and wake-relay keys. A named Docker
+TLS and its approved ZeptoMail settings. The endpoint, From address, optional
+monitored Lark Reply-To, mail delivery key and outbound origin match web. The web alone gets Auth, proof and wake-relay keys. A named Docker
 volume shares the worker-owned socket with web through a read-only mount. The
 health probe requests status from the socket without querying Neon.
 

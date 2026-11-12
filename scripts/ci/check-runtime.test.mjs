@@ -13,10 +13,10 @@ const valid = () => ({
   MAIL_DELIVERY_KEY: Buffer.alloc(32, 7).toString('base64'),
   GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 9).toString('base64'),
   DATABASE_URL: `postgresql://fixture_runtime:${encodeURIComponent(marker)}@ep-fixture-123-pooler.us-east-1.aws.neon.tech/fixture_db?sslmode=verify-full&channel_binding=require`,
-  AWS_REGION: 'us-east-2', SES_FROM_ADDRESS: 'accounts@jambofinance.com',
-  SES_CONFIGURATION_SET: 'fixture-set',
+  ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+  ZEPTOMAIL_FROM_ADDRESS: 'accounts@jambofinance.com',
+  ZEPTOMAIL_SEND_TOKEN: marker,
 });
-const credential = () => ({ accessKeyId: 'DISPOSABLE_ACCESS_KEY', secretAccessKey: marker });
 const script = fileURLToPath(new URL('../../apps/web/scripts/check-runtime.mjs', import.meta.url));
 
 function fixture({ failAt, row = {}, tls = true, closeFails = false } = {}) {
@@ -44,7 +44,6 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false } = {}) {
   return { calls, client, get options() { return options; },
     dependencies: {
       createDatabaseClient(value) { options = value; return client; },
-      async resolveCredentials() { calls.push('CREDENTIALS'); return credential(); },
     },
   };
 }
@@ -53,14 +52,13 @@ test('minimal config is valid but makes no network/readiness claim', () => {
   const result = validateRuntime(valid());
   assert.equal(result.ok, true);
   assert.equal(result.mode, 'config');
-  assert.equal(result.credentialSource, 'external-provider-required');
-  assert.equal(result.checks.credentialsResolved, undefined);
+  assert.equal(result.checks.databaseConnection, undefined);
   assert.match(result.limits.join(' '), /do not prove/);
   assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_runtime|ep-fixture/);
 });
 
 for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'PUBLIC_APP_ORIGIN', 'MAIL_DELIVERY_KEY',
-  'GENERAL_SUPPORT_PROOF_KEY', 'DATABASE_URL', 'AWS_REGION', 'SES_FROM_ADDRESS', 'SES_CONFIGURATION_SET']) {
+  'GENERAL_SUPPORT_PROOF_KEY', 'DATABASE_URL', 'ZEPTOMAIL_API_URL', 'ZEPTOMAIL_FROM_ADDRESS', 'ZEPTOMAIL_SEND_TOKEN']) {
   test(`missing ${key} is rejected without its value`, () => {
     const env = valid(); delete env[key];
     const result = validateRuntime(env);
@@ -181,45 +179,39 @@ for (const key of ['JAMBO_LOCAL_AUTH_ENABLED', 'JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN
   });
 }
 
-for (const fields of [{ AWS_ACCESS_KEY_ID: marker }, { AWS_SECRET_ACCESS_KEY: marker },
-  { AWS_SESSION_TOKEN: marker }, { AWS_ACCESS_KEY_ID: '', AWS_SECRET_ACCESS_KEY: '' },
-  { AWS_ACCESS_KEY_ID: marker, AWS_SECRET_ACCESS_KEY: marker, AWS_SESSION_TOKEN: '' }]) {
-  test('incomplete configured AWS environment credentials are rejected', () => {
-    assert.ok(validateRuntime({ ...valid(), ...fields }).errors.includes('AWS_ENV_CREDENTIALS_INCOMPLETE'));
-  });
-}
-
-test('complete environment credentials do not establish sending permission', () => {
-  const result = validateRuntime({ ...valid(), AWS_ACCESS_KEY_ID: marker, AWS_SECRET_ACCESS_KEY: marker });
-  assert.equal(result.ok, true);
-  assert.equal(result.credentialSource, 'environment-pair');
-  assert.match(result.limits.join(' '), /SES authorization/);
-});
-
-test('mail configuration rejects wrong Region/sender, malformed set and header injection', () => {
-  for (const fields of [{ AWS_REGION: 'us-east-1' }, { SES_FROM_ADDRESS: 'other@example.com' },
-    { SES_CONFIGURATION_SET: 'set with spaces' }, { SES_FEEDBACK_ADDRESS: 'one@example.com\nBcc: other@example.com' },
-    { SES_REPLY_TO_ADDRESS: 'one@example.com,two@example.com' }]) {
-    assert.equal(validateRuntime({ ...valid(), ...fields }).ok, false);
+test('ZeptoMail configuration checks only the approved endpoint, sender and raw token shape', () => {
+  for (const fields of [
+    { ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email?secret=fixture' },
+    { ZEPTOMAIL_API_URL: 'https://unapproved.example/v1.1/email' },
+    { ZEPTOMAIL_FROM_ADDRESS: 'other@example.com' },
+    { ZEPTOMAIL_SEND_TOKEN: 'Zoho-enczapikey ' + marker },
+    { ZEPTOMAIL_SEND_TOKEN: marker + '\n' },
+    { ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.com,other@example.com' },
+    { ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.com\nBcc: other@example.com' },
+  ]) {
+    const result = validateRuntime({ ...valid(), ...fields });
+    assert.equal(result.ok, false);
+    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|secret=fixture/);
   }
-  assert.equal(validateRuntime({ ...valid(), SES_REPLY_TO_ADDRESS: 'replies@example.com', SES_FEEDBACK_ADDRESS: 'feedback@example.com' }).ok, true);
+  const result = validateRuntime({ ...valid(), ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.com' });
+  assert.equal(result.ok, true);
+  assert.match(result.limits.join(' '), /ZeptoMail token authorization/);
 });
 
-test('readiness uses verified TLS, bounded read-only SQL and closes before resolving credentials', async () => {
+test('readiness uses verified TLS, bounded read-only SQL and closes the database client', async () => {
   const fake = fixture();
   const result = await checkReadiness(valid(), fake.dependencies);
   assert.equal(result.ok, true);
-  assert.deepEqual(fake.calls, ['CONNECT', 'BEGIN READ ONLY', 'SELECT 1 AS ready', 'IDENTITY', 'ROLLBACK', 'END', 'CREDENTIALS']);
+  assert.deepEqual(fake.calls, ['CONNECT', 'BEGIN READ ONLY', 'SELECT 1 AS ready', 'IDENTITY', 'ROLLBACK', 'END']);
   assert.deepEqual(fake.options.ssl, { rejectUnauthorized: true, servername: 'ep-fixture-123-pooler.us-east-1.aws.neon.tech' });
   assert.equal(fake.options.connectionTimeoutMillis, 5000);
   assert.equal(fake.options.query_timeout, 5000);
   assert.equal(fake.options.statement_timeout, 5000);
   assert.equal(fake.options.enableChannelBinding, true);
-  assert.equal(result.checks.credentialsResolved, true);
   assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_db|fixture_runtime|ep-fixture/);
 });
 
-test('invalid config stops before any database or credential operation', async () => {
+test('invalid config stops before any database operation', async () => {
   const fake = fixture();
   const result = await checkReadiness({}, fake.dependencies);
   assert.equal(result.ok, false);
@@ -227,12 +219,11 @@ test('invalid config stops before any database or credential operation', async (
 });
 
 for (const failAt of ['CONNECT', 'BEGIN READ ONLY', 'SELECT 1 AS ready', 'IDENTITY', 'ROLLBACK', 'IDLE_ERROR']) {
-  test('database failure is sanitized and closes without credential work: ' + failAt, async () => {
+  test('database failure is sanitized and closes: ' + failAt, async () => {
     const fake = fixture({ failAt });
     const result = await checkReadiness(valid(), fake.dependencies);
     assert.equal(result.ok, false);
     assert.equal(fake.calls.at(-1), 'END');
-    assert.equal(fake.calls.includes('CREDENTIALS'), false);
     assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
   });
 }
@@ -244,7 +235,6 @@ for (const row of [{ database_name: 'unexpected_db' }, { role_name: 'unexpected_
     const result = await checkReadiness(valid(), fake.dependencies);
     assert.equal(result.ok, false);
     assert.ok(result.errors.includes('DATABASE_READINESS_FAILED'));
-    assert.equal(fake.calls.includes('CREDENTIALS'), false);
   });
 }
 
@@ -252,34 +242,7 @@ test('unverified database TLS and cleanup failure cannot report readiness', asyn
   for (const options of [{ tls: false }, { closeFails: true }]) {
     const fake = fixture(options);
     assert.equal((await checkReadiness(valid(), fake.dependencies)).ok, false);
-    assert.equal(fake.calls.includes('CREDENTIALS'), false);
   }
-});
-
-for (const resolved of [null, {}, { accessKeyId: 'only-access' },
-  { ...credential(), expiration: new Date('invalid') },
-  { ...credential(), expiration: new Date(999) },
-  { ...credential(), expiration: new Date(1000) },
-  { ...credential(), sessionToken: marker + '\n' }]) {
-  test('unresolved, malformed or expired credentials cannot report readiness', async () => {
-    const fake = fixture();
-    const result = await checkReadiness(valid(), { ...fake.dependencies, now: () => 1000,
-      resolveCredentials: async () => resolved });
-    assert.equal(result.ok, false);
-    assert.ok(result.errors.includes('AWS_CREDENTIAL_RESOLUTION_FAILED'));
-    assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER/);
-  });
-}
-
-test('credential provider errors are sanitized and future expiry is allowed', async () => {
-  const fake = fixture();
-  const failure = await checkReadiness(valid(), { ...fake.dependencies,
-    resolveCredentials: async () => { throw new Error(marker); } });
-  assert.equal(failure.ok, false);
-  assert.doesNotMatch(JSON.stringify(failure), /DISPOSABLE_PRIVATE_MARKER/);
-  const success = await checkReadiness(valid(), { ...fixture().dependencies, now: () => 1000,
-    resolveCredentials: async () => ({ ...credential(), expiration: new Date(1001) }) });
-  assert.equal(success.ok, true);
 });
 
 test('actual config CLI succeeds/fails with safe output and refuses arbitrary modes', () => {

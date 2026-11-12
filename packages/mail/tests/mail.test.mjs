@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSesSender, readSesSettings } from '../dist/transport.js';
+import { createZeptoMailSender, readZeptoMailSettings } from '../dist/transport.js';
 import { encryptProofCode, decryptProofCode, readDeliveryKey } from '../dist/crypto.js';
 import { canonicalOrigin } from '../dist/config.js';
 import { createDeliveryQueue } from '../dist/queue.js';
@@ -37,18 +37,79 @@ test('delivery key and configured origin reject ambiguous configuration', () => 
   for (const value of ['https://example.invalid/', 'https://x:y@example.invalid', 'http://example.invalid', 'http://localhost']) assert.throws(() => canonicalOrigin(value));
 });
 
-test('portable SES transport preserves independent From, human Reply-To, feedback and disabled tracking', async () => {
-  const settings = readSesSettings({ AWS_REGION: ' us-east-2 ', SES_FROM_ADDRESS: ' app@example.invalid ',
-    SES_CONFIGURATION_SET: ' synthetic ', SES_REPLY_TO_ADDRESS: ' replies@example.invalid ', SES_FEEDBACK_ADDRESS: ' feedback@example.invalid ' });
-  let actual;
-  const sender = createSesSender(settings, { async send(command) { actual = command.input; return { MessageId: 'synthetic-submission' }; } });
-  assert.equal(await sender({ to: record.recipientEmail, subject: 'Synthetic', text: 'Text', html: '<p>Text</p>' }), 'synthetic-submission');
-  assert.equal(actual.FromEmailAddress, 'app@example.invalid');
-  assert.deepEqual(actual.ReplyToAddresses, ['replies@example.invalid']);
-  assert.equal(actual.FeedbackForwardingEmailAddress, 'feedback@example.invalid');
-  assert.deepEqual(actual.ConfigurationOverrides.Tracking, { OpenTrackingEnabled: 'DISABLED', ClickTrackingEnabled: 'DISABLED' });
-  assert.equal(actual.Content.Simple.Body.Text.Data, 'Text');
-  assert.throws(() => readSesSettings({}), /AWS_REGION/);
+const zeptoEnvironment = {
+  ZEPTOMAIL_API_URL: ' https://cpaas.zoho.com/v1.1/email ',
+  ZEPTOMAIL_SEND_TOKEN: ' synthetic-key ',
+  ZEPTOMAIL_FROM_ADDRESS: ' app@example.invalid ',
+  ZEPTOMAIL_REPLY_TO_ADDRESS: ' accounts@jambofinance.com ',
+};
+const syntheticMail = {
+  to: record.recipientEmail, subject: 'Ujumbe wa majaribio', text: 'Asante kwa kujibu.',
+  html: '<p>Asante kwa kujibu.</p>', clientReference: record.id,
+};
+
+test('ZeptoMail sends one message with the configured Lark Reply-To and tracking off', async () => {
+  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (url, request) => {
+    assert.equal(url, 'https://cpaas.zoho.com/v1.1/email');
+    assert.equal(request.method, 'POST');
+    assert.equal(request.redirect, 'error');
+    assert.equal(request.cache, 'no-store');
+    assert.equal(request.headers.Authorization, 'Zoho-enczapikey synthetic-key');
+    assert.deepEqual(JSON.parse(request.body), {
+      from: { address: 'app@example.invalid' },
+      to: [{ email_address: { address: record.recipientEmail } }],
+      subject: syntheticMail.subject, textbody: syntheticMail.text, htmlbody: syntheticMail.html,
+      reply_to: [{ address: 'accounts@jambofinance.com' }], client_reference: record.id,
+      track_opens: false, track_clicks: false,
+    });
+    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+  });
+  assert.equal(await sender(syntheticMail), 'zeptomail:req-synthetic');
+});
+
+test('ZeptoMail settings reject an unapproved endpoint, malformed token or multiple mailboxes', () => {
+  for (const value of ['https://cpaas.zoho.com.example.invalid/v1.1/email', 'http://cpaas.zoho.com/v1.1/email',
+    'https://cpaas.zoho.com/v1.1/email?test=1', 'https://private@cpaas.zoho.com/v1.1/email', undefined]) {
+    assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: value }), /ZEPTOMAIL_API_URL/);
+  }
+  for (const [name, value] of [['ZEPTOMAIL_SEND_TOKEN', 'Zoho-enczapikey synthetic-key'],
+    ['ZEPTOMAIL_FROM_ADDRESS', 'sender\0@example.invalid'],
+    ['ZEPTOMAIL_REPLY_TO_ADDRESS', 'one@example.invalid,two@example.invalid']]) {
+    assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, [name]: value }), new RegExp(name));
+  }
+  assert.equal(readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: 'https://cpaas.zoho.eu/v1.1/email' }).apiUrl,
+    'https://cpaas.zoho.eu/v1.1/email');
+});
+
+test('ZeptoMail rejects failed, oversized and malformed receipts without retrying or leaking the body', async () => {
+  for (const [response, error] of [
+    [new Response('synthetic-private-marker', { status: 429 }), /HTTP 429/],
+    [new Response('synthetic-private-marker'), /unreadable receipt/],
+    [Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic', padding: 'x'.repeat(16_384) }), /unreadable receipt/],
+    [Response.json({ data: [{ code: 'EM_104' }] }), /valid acceptance receipt/],
+    [Response.json({ data: [{ code: 'EM_104' }], request_id: 'synthetic-private-marker\n' }), /valid acceptance receipt/],
+    [Response.json({ data: [{ code: 'EM_105' }], request_id: 'req-synthetic' }), /valid acceptance receipt/],
+  ]) {
+    let calls = 0;
+    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => { calls++; return response; });
+    await assert.rejects(sender(syntheticMail), failure => error.test(failure.message) && !String(failure).includes('synthetic-private-marker'));
+    assert.equal(calls, 1);
+  }
+});
+
+test('ZeptoMail honors cancellation before submission and while awaiting confirmation', async () => {
+  let calls = 0;
+  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (_, { signal }) => {
+    calls++;
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  await assert.rejects(sender(syntheticMail, AbortSignal.abort()), /did not return a confirmation/);
+  assert.equal(calls, 0);
+  const controller = new AbortController();
+  const attempt = sender(syntheticMail, controller.signal);
+  controller.abort(new Error('synthetic-private-marker'));
+  await assert.rejects(attempt, { message: 'ZeptoMail request did not return a confirmation.' });
+  assert.equal(calls, 1);
 });
 
 test('atomic producer places only delivery IDs in immediate and delayed pg-boss jobs', async () => {

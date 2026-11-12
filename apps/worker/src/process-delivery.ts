@@ -1,6 +1,6 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
-import { deliveryMaximumAttempts, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, deliveryReviewReason, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderDeliveryEmail } from '@jambo-finance/mail/render';
 import type { EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
@@ -25,8 +25,18 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
   return async (deliveryId: string, signal?: AbortSignal, finalQueueAttempt = false): Promise<DeliveryOutcome> => {
     requireUuid(deliveryId);
     signal?.throwIfAborted();
+    const reviewOutcome = (): DeliveryOutcome => {
+      options.log?.({ event: 'mail.outcome', deliveryId, state: 'failed', reason: deliveryReviewReason });
+      return { deliveryId, state: 'failed', reason: 'transport-failed' };
+    };
     const record = await options.repository.claim(deliveryId);
+    if (record === 'review-required') return reviewOutcome();
     if (!record) return { deliveryId, state: 'already-terminal' };
+    const holdForReview = async (): Promise<DeliveryOutcome> => {
+      // A failed hold write leaves the sending lease for claim recovery.
+      if (!await options.repository.failed(record, 'transport-failed', true)) throw new DeliveryAttemptError();
+      return reviewOutcome();
+    };
     const terminalAttempt = finalQueueAttempt || record.attempts >= deliveryMaximumAttempts;
     const expired = () => ['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now());
     const checkEligibility = async () => {
@@ -54,7 +64,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       const rendered = record.kind === 'case-reply'
         ? decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey)
         : await renderDeliveryEmail(record, now(), code);
-      message = { to: record.recipientEmail, ...rendered };
+      message = { to: record.recipientEmail, ...rendered, clientReference: record.id };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();
       options.log?.({ event: 'mail.outcome', deliveryId, state: 'failed', reason: 'payload-invalid' });
@@ -85,13 +95,14 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
           return code <= 31 || code === 127;
         })) throw new DeliveryAttemptError();
       } catch {
-        await options.repository.failed(record, 'transport-failed', terminalAttempt);
-        options.log?.({ event: 'mail.attempt-failed', deliveryId, reason: 'transport-failed' });
-        // Transport timeout can follow provider acceptance. Retry may duplicate a notice.
-        throw new DeliveryAttemptError();
+        return holdForReview();
       }
-      // A receipt-persistence error can follow provider acceptance.
-      if (!await options.repository.accepted(record, providerId)) throw new DeliveryAttemptError();
+      try {
+        if (!await options.repository.accepted(record, providerId)) throw new DeliveryAttemptError();
+      } catch {
+        // The attempt-token guard preserves a receipt if its write committed.
+        return holdForReview();
+      }
       options.log?.({ event: 'mail.outcome', deliveryId, state: 'accepted' });
       return { deliveryId, state: 'accepted' };
     };

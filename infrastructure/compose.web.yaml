@@ -15,9 +15,6 @@ services:
       - path: ./web.env
         required: true
         format: raw
-    environment:
-      # This external VPS has no AWS EC2 instance-profile metadata provider.
-      AWS_EC2_METADATA_DISABLED: 'true'
 
     cap_drop:
       - ALL

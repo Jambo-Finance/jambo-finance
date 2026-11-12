@@ -44,3 +44,4 @@ export type DeliveryOutcome = Readonly<{
 
 export const deliveryQueueName = 'application-mail';
 export const deliveryMaximumAttempts = 6;
+export const deliveryReviewReason = 'provider-acceptance-uncertain';

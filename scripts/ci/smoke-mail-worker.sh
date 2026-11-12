@@ -78,9 +78,9 @@ YAML
 : > "$temporary_directory/web.env"
 cat > "$temporary_directory/worker.env" <<'ENV'
 DATABASE_URL=postgresql://fixture_mail_worker:synthetic-worker-password@fixture-db/postgres
-AWS_REGION=us-east-2
-SES_FROM_ADDRESS=fixture@example.invalid
-SES_CONFIGURATION_SET=fixture
+ZEPTOMAIL_API_URL=https://cpaas.zoho.com/v1.1/email
+ZEPTOMAIL_FROM_ADDRESS=fixture@example.invalid
+ZEPTOMAIL_SEND_TOKEN=synthetic-key
 MAIL_DELIVERY_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 PUBLIC_APP_ORIGIN=https://example.invalid
 MAIL_POLL_SECONDS=1

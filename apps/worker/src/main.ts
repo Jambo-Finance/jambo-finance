@@ -1,7 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
-import { SESv2Client } from '@aws-sdk/client-sesv2';
-import { createSesSender } from '@jambo-finance/mail/transport';
+import { createZeptoMailSender } from '@jambo-finance/mail/transport';
 import type { MailWorkerSnapshot } from '@jambo-finance/mail/wake';
 import { readWorkerSettings } from './settings.js';
 import { createSendPacer } from './rate-limit.js';
@@ -17,17 +16,7 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   const settings = readWorkerSettings(environment);
   const lifetime = new AbortController();
   const pace = createSendPacer(settings.sendStartsPerSecond);
-  let client: SESv2Client | undefined;
-  let sender = dependencies.send;
-  const send: MailSender = (message, signal) => {
-    // Create the provider client only when an eligible delivery is ready.
-    if (!sender) {
-      client = new SESv2Client({ region: settings.ses.region, maxAttempts: 1,
-        requestHandler: { connectionTimeout: 2000, requestTimeout: 10_000 } });
-      sender = createSesSender(settings.ses, client);
-    }
-    return sender(message, signal);
-  };
+  const send = dependencies.send ?? createZeptoMailSender(settings.zeptoMail);
   let current: MailWorkerSnapshot = { phase: 'starting', concurrency: settings.concurrency,
     sendStartsPerSecond: settings.sendStartsPerSecond, observedAt: null, queuedCount: null,
     oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
@@ -85,9 +74,6 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
       schedule(retryMs);
       retryMs = Math.min(retryMs * 2, 30_000);
     } finally {
-      client?.destroy();
-      client = undefined;
-      sender = dependencies.send;
       active = undefined;
     }
   };

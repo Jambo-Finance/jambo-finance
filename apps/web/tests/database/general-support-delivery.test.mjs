@@ -7,7 +7,7 @@ import { buildGeneralSupportGrantStatements } from '../../scripts/general-suppor
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import { createGeneralSupportMailFixture } from './general-support-mail-fixture.mjs';
 import { createGeneralSupportRuntime } from './general-support-runtime.mjs';
-import { deliveryQueueName } from '@jambo-finance/mail/contracts';
+import { deliveryQueueName, deliveryReviewReason } from '@jambo-finance/mail/contracts';
 import { decryptProofCode, readDeliveryKey } from '@jambo-finance/mail/crypto';
 import { createDeliveryQueue, enqueueSupportNotice, fromDrizzle, replayDelivery } from '@jambo-finance/mail/queue';
 import { readMailWorkerSnapshot } from '@jambo-finance/mail/wake';
@@ -213,57 +213,78 @@ describe('Delivery', () => {
       for (const privateValue of [value.input.code, value.input.recipientEmail, value.input.challengeId, value.input.ticketId, 'synthetic-ses-acceptance']) assert.ok(!logs.includes(privateValue));
     });
 
-    await scenario('a transport failure persists retry metadata and a later current attempt can accept', async () => {
-      const value = await notice(await thread()); let submissions = 0;
-      const work = processor({ sender() { if (++submissions === 1) throw new Error('Synthetic private transport detail'); return 'synthetic-second-acceptance'; } });
-      await assert.rejects(work.process(value.id), /retry or review/);
-      const failed = await delivery(value.id);
-      assert.equal(failed.state, 'pending'); assert.equal(failed.attempts, 1); assert.equal(failed.last_failure_code, 'transport-failed');
-      assert.equal(failed.failed_at, null); assert.equal(failed.attempt_token, null);
-      assert.equal((await work.process(value.id)).state, 'accepted');
-      assert.equal((await delivery(value.id)).attempts, 2); assert.equal(submissions, 2);
+    await scenario('a provider timeout holds the notice and duplicate queue work does not send it', async () => {
+      const value = await notice(await thread());
+      const work = processor({ sender() { throw new Error('Synthetic private transport detail'); } });
+      assert.equal((await work.process(value.id)).state, 'failed');
+      const held = await delivery(value.id);
+      assert.equal(held.state, 'failed'); assert.equal(held.attempts, 1);
+      assert.equal(held.last_failure_code, 'transport-failed'); assert.ok(held.failed_at);
+      assert.equal(held.attempt_token, null);
+      assert.equal((await work.process(value.id)).state, 'failed');
+      assert.equal(work.messages.length, 1);
     });
 
-    await scenario('bounded automatic attempts stop after six transport failures', async () => {
-      const value = await notice(await thread()), work = processor({ sender() { throw new Error('Synthetic transport interruption'); } });
+    await scenario('known pre-send failures retain their bounded retry budget', async () => {
+      const value = await notice(await thread());
+      const work = processor({ customRepository: {
+        claim: id => repository.claim(id),
+        async eligibility() { throw new Error('Synthetic eligibility interruption'); },
+        failed: (record, code, terminal) => repository.failed(record, code, terminal),
+      } });
       for (let attempt = 0; attempt < 6; attempt++) await assert.rejects(work.process(value.id), /retry or review/);
       const row = await delivery(value.id); assert.equal(row.state, 'failed'); assert.equal(row.attempts, 6);
-      assert.equal(row.last_failure_code, 'transport-failed'); assert.ok(row.failed_at);
-      assert.equal((await work.process(value.id)).state, 'already-terminal'); assert.equal(work.messages.length, 6);
+      assert.equal(row.last_failure_code, 'eligibility-unavailable'); assert.ok(row.failed_at);
+      assert.equal((await work.process(value.id)).state, 'already-terminal'); assert.equal(work.messages.length, 0);
     });
 
-    await scenario('acceptance lost before receipt persistence exposes the documented duplicate window', async () => {
+    await scenario('receipt and hold write loss recover through an expired lease without resending', async () => {
       const value = await notice(await thread());
       const interrupted = processor({ customRepository: {
         claim: id => repository.claim(id), eligibility: record => repository.eligibility(record),
         skipped: (record, reason) => repository.skipped(record, reason),
-        failed: (record, code, terminal) => repository.failed(record, code, terminal),
+        async failed() { throw new Error('Synthetic hold write unavailable'); },
         async accepted() { throw new Error('Synthetic acceptance-receipt interruption'); },
       } });
-      await assert.rejects(interrupted.process(value.id), /acceptance-receipt interruption/);
+      await assert.rejects(interrupted.process(value.id), /hold write unavailable/);
       const ambiguous = await delivery(value.id); assert.equal(ambiguous.state, 'sending');
       assert.equal(ambiguous.provider_message_id, null); assert.equal(ambiguous.last_failure_code, null);
       assert.equal(interrupted.messages.length, 1); assert.ok(!interrupted.logs.some(row => row.state === 'accepted'));
       await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
-      const recovery = processor(); assert.equal((await recovery.process(value.id)).state, 'accepted');
-      assert.equal(recovery.messages.length + interrupted.messages.length, 2, 'External acceptance cannot be made exactly once by the database');
-      assert.equal((await delivery(value.id)).attempts, 2);
+      const recovery = processor(); assert.equal((await recovery.process(value.id)).state, 'failed');
+      assert.equal(recovery.messages.length, 0);
+      const held = await delivery(value.id);
+      assert.equal(held.attempts, 1); assert.equal(held.last_failure_code, 'transport-failed');
     });
 
-    await scenario('concurrent claims serialize and expired-lease replacement fences every old receipt', async () => {
+    await scenario('a committed receipt survives a lost database acknowledgement', async () => {
+      const value = await notice(await thread());
+      const work = processor({ customRepository: {
+        claim: id => repository.claim(id), eligibility: record => repository.eligibility(record),
+        failed: (record, code, terminal) => repository.failed(record, code, terminal),
+        async accepted(record, id) {
+          assert.equal(await repository.accepted(record, id), true);
+          throw new Error('Synthetic acknowledgement lost after commit');
+        },
+      } });
+      await assert.rejects(work.process(value.id), /retry or review/);
+      assert.equal((await work.process(value.id)).state, 'already-terminal');
+      assert.equal((await delivery(value.id)).state, 'accepted'); assert.equal(work.messages.length, 1);
+    });
+
+    await scenario('concurrent claims serialize and an expired lease is held while old writes stay fenced', async () => {
       const value = await notice(await thread());
       const claims = await Promise.allSettled([repository.claim(value.id), repository.claim(value.id)]);
       assert.equal(claims.filter(result => result.status === 'fulfilled').length, 1);
       assert.equal(claims.filter(result => result.status === 'rejected').length, 1);
       const original = claims.find(result => result.status === 'fulfilled').value;
       await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
-      const replacement = await repository.claim(value.id);
-      assert.notEqual(replacement.attemptToken, original.attemptToken);
+      assert.equal(await repository.claim(value.id), 'review-required');
       assert.equal(await repository.accepted(original, 'stale-provider-id'), false);
       assert.equal(await repository.failed(original, 'transport-failed', true), false);
       assert.equal(await repository.skipped(original, 'recipient-unavailable'), false);
-      assert.equal((await delivery(value.id)).attempt_token, replacement.attemptToken);
-      assert.equal(await repository.accepted(replacement, 'current-provider-id'), true);
+      assert.equal((await delivery(value.id)).attempt_token, null);
+      assert.equal((await delivery(value.id)).state, 'failed');
     });
 
     await scenario('expired, superseded, consumed and ineligible challenges are skipped without SES', async () => {
@@ -297,7 +318,8 @@ describe('Delivery', () => {
         const value = await proof({ expired: true }), token = randomUUID();
         if (state === 'failed') await pool.query("UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='transport-failed' WHERE id=$1", [value.id]);
         else await pool.query("UPDATE mail_delivery SET state='sending',attempts=1,attempt_token=$2,lease_expires_at=clock_timestamp()+interval '1 minute',last_attempt_at=clock_timestamp() WHERE id=$1", [value.id, token]);
-        const before = await delivery(value.id); assert.equal(await repository.claim(value.id), null);
+        const before = await delivery(value.id);
+        assert.equal(await repository.claim(value.id), state === 'failed' ? 'review-required' : null);
         const after = await delivery(value.id); assert.equal(after.encrypted_payload, null); assert.equal(after.payload_purge_reason, 'expired');
         assert.equal(after.state, before.state); assert.equal(after.attempt_token, before.attempt_token);
         assert.deepEqual(after.lease_expires_at, before.lease_expires_at); assert.deepEqual(after.failed_at, before.failed_at);
@@ -318,7 +340,16 @@ describe('Delivery', () => {
       const row = await delivery(value.id); assert.equal(row.state, 'sending'); assert.equal(row.attempt_token, claimed.attemptToken);
       assert.equal(row.payload_purge_reason, 'consumed'); assert.equal(row.encrypted_payload, null);
       await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
-      const work = processor(); assert.equal((await work.process(value.id)).reason, 'consumed'); assert.equal(work.messages.length, 0);
+      const work = processor();
+      // Consumption proves the code is unusable. It does not establish what
+      // happened to the previous provider request.
+      assert.equal((await work.process(value.id)).reason, 'transport-failed');
+      assert.equal(work.messages.length, 0);
+      const held = await delivery(value.id);
+      assert.equal(held.state, 'failed');
+      assert.equal(held.attempt_token, null);
+      assert.equal(held.encrypted_payload, null);
+      assert.equal(held.payload_purge_reason, 'consumed');
     });
 
     await scenario('guest notice uses exact retained verified contact even after browser access closes', async () => {
@@ -375,6 +406,24 @@ describe('Delivery', () => {
       assert.deepEqual((await pool.query('SELECT data FROM application_jobs.job WHERE name=$1 AND id=$2', [deliveryQueueName, jobId])).rows[0].data, { deliveryId: value.id });
       await assert.rejects(review(row), /not eligible/);
       const work = processor(); assert.equal((await work.process(value.id)).state, 'accepted');
+    });
+
+    await scenario('only a queue settlement with the review marker admits replay of a held delivery', async () => {
+      for (const reason of ['ordinary-completion', deliveryReviewReason]) {
+        const value = await notice(await thread());
+        const work = processor({ sender() { throw new Error('Synthetic ambiguous acceptance'); } });
+        assert.equal((await work.process(value.id)).state, 'failed');
+        const jobs = await boss.fetch(deliveryQueueName, { batchSize: 100, includeMetadata: true });
+        const job = jobs.find(row => row.id === value.id);
+        assert.ok(job);
+        await boss.complete(deliveryQueueName, { id: job.id, retryCount: job.retryCount }, { reason });
+        const queue = (await pool.query('SELECT state,output FROM application_jobs.job WHERE id=$1', [value.id])).rows[0];
+        assert.deepEqual(queue, { state: 'completed', output: { reason } });
+        const held = await delivery(value.id);
+        if (reason === deliveryReviewReason) assert.notEqual(await review(held), value.id);
+        else await assert.rejects(review(held), /not eligible/);
+        assert.equal(work.messages.length, 1);
+      }
     });
 
     await scenario('proof-code replay is refused and inspection contains only safe failure metadata', async () => {
@@ -779,8 +828,8 @@ describe('Supervised worker', () => {
     databaseUrl.searchParams.set('port', String(owner.options.port));
     const workerEnvironment = { ...keys, DATABASE_URL: databaseUrl.href,
       MAIL_POLL_SECONDS: '1', MAIL_WORKER_CONCURRENCY: '2',
-      MAIL_SEND_STARTS_PER_SECOND: '2', AWS_REGION: 'us-east-2',
-      SES_FROM_ADDRESS: 'worker@example.invalid', SES_CONFIGURATION_SET: 'synthetic' };
+      MAIL_SEND_STARTS_PER_SECOND: '2', ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+      ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'disposable-worker-token' };
 
     await t.test('the worker rejects a queue with an incompatible schema version', async () => {
       const changed = await owner.query('UPDATE application_jobs.version SET version=47 WHERE version=46');
@@ -809,12 +858,14 @@ describe('Supervised worker', () => {
     const messages = [];
     const sendConnections = [];
     let producerExit;
+    let interruptSubmission = false;
     worker = await startWorker(workerEnvironment, () => {}, {
       async send(message) {
         if (producerExit) await producerExit;
         const { rows } = await owner.query('SELECT DISTINCT application_name FROM pg_stat_activity WHERE usename=$1 ORDER BY application_name', [workerRole]);
         sendConnections.push(rows.map(row => row.application_name));
         messages.push(message);
+        if (interruptSubmission) throw new Error('Synthetic response lost after submission');
         return 'synthetic-worker-acceptance';
       },
     });
@@ -1010,5 +1061,23 @@ describe('Supervised worker', () => {
     assert.deepEqual((await owner.query('SELECT kind,state FROM mail_delivery WHERE ticket_id=$1', [oldTicketId])).rows,
       [{ kind: 'staff-reply', state: 'accepted' }]);
     assert.equal(messages.length, earlierSends + 1);
+
+    interruptSubmission = true;
+    process.env.MAIL_WAKE_SOCKET_PATH = socketPath;
+    try {
+      await support.replyAsStaff(staff.headers, { ticketId: oldTicketId, body: 'Synthetic mail review check.',
+        requestId: randomUUID(), staffRevision: 1, membershipRevision: 1, expectedViewerUserId: staff.userId });
+    } finally {
+      if (priorSocket === undefined) delete process.env.MAIL_WAKE_SOCKET_PATH;
+      else process.env.MAIL_WAKE_SOCKET_PATH = priorSocket;
+    }
+    const held = await until(async () => (await owner.query(`SELECT m.state,m.attempts,m.last_failure_code,j.output
+      FROM mail_delivery m JOIN application_jobs.job j ON j.id=m.id AND j.name=$2
+      WHERE m.ticket_id=$1 AND m.state='failed' AND j.state='completed'`, [oldTicketId, deliveryQueueName])).rows[0],
+    'Worker must settle an uncertain submission with its review marker');
+    assert.deepEqual(held, { state: 'failed', attempts: 1, last_failure_code: 'transport-failed',
+      output: { reason: deliveryReviewReason } });
+    await idle();
+    assert.equal(messages.length, earlierSends + 2);
   });
 });

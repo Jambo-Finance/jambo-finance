@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { Pool } from 'pg';
 import { PgBoss, type JobWithMetadata } from 'pg-boss';
-import { deliveryMaximumAttempts, deliveryQueueName } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { mailQueueSchema } from '@jambo-finance/mail/migrations';
 import { mailWakeLock } from '@jambo-finance/mail/wake';
 import type { MailSender, SafeLog } from './contracts.js';
@@ -88,8 +88,9 @@ export async function drainMail(options: DrainOptions) {
     const expiresInMs = job.expireInSeconds * 1000 - Math.ceil(performance.now() - fetchStarted);
     if (expiresInMs <= 0) return; // Native supervision will recover it.
     const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(Math.min(maxAttemptMs, expiresInMs))]);
+    let outcome: DeliveryOutcome;
     try {
-      await processDelivery(job.data.deliveryId, attemptSignal,
+      outcome = await processDelivery(job.data.deliveryId, attemptSignal,
         job.retryCount >= Math.min(job.retryLimit, deliveryMaximumAttempts - 1));
     } catch {
       await boss.fail(deliveryQueueName, attempt, retryJob);
@@ -97,7 +98,8 @@ export async function drainMail(options: DrainOptions) {
     }
     // A connection loss during settlement can be ambiguous. If complete fails,
     // leave native expiry recovery to reconcile the attempt.
-    await boss.complete(deliveryQueueName, attempt);
+    const review = outcome.state === 'failed' && outcome.reason === 'transport-failed';
+    await boss.complete(deliveryQueueName, attempt, review ? { reason: deliveryReviewReason } : undefined);
   };
 
   const drainLane = async () => {

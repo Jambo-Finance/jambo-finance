@@ -3,7 +3,7 @@ import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -188,13 +188,16 @@ export async function replayDelivery(db: Db, input: {
       AND (kind!='case-reply' OR (payload_purged_at IS NULL AND expires_at>clock_timestamp()))
       AND (state='failed' OR (state='sending' AND lease_expires_at<=clock_timestamp()))
       AND EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
-        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state='failed'
+        AND j.data->>'deliveryId'=mail_delivery.id::text
+        AND (j.state='failed' OR (j.state='completed' AND j.output->>'reason'=$5
+          AND mail_delivery.state='failed' AND mail_delivery.last_failure_code='transport-failed'))
         AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
       AND NOT EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
         AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state IN ('created','retry','active')
         AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
-    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId, derivedJobId('case-expire', input.deliveryId.toLowerCase())]);
+    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId,
+    derivedJobId('case-expire', input.deliveryId.toLowerCase()), deliveryReviewReason]);
   if (result.rows.length !== 1) throw new Error('Delivery is not eligible for reviewed replay.');
-  // A new job UUID is necessary after the original job is retained as failed.
+  // The original settled job remains as review evidence.
   return schedule(db, derivedJobId(`replay:${input.reviewId}`, input.deliveryId), input.deliveryId);
 }

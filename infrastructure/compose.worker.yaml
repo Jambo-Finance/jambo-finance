@@ -15,7 +15,6 @@ services:
         required: true
         format: raw
     environment:
-      AWS_EC2_METADATA_DISABLED: 'true'
       MAIL_WAKE_SOCKET_PATH: /run/jambo-finance-mail/worker.sock
 
     cap_drop:
