@@ -1,11 +1,8 @@
 # Jambo Finance web
 
-`@jambo-finance/web` is the Next.js App Router application. It contains the bilingual
-public homepage, Blog and error pages, configured-instance authentication/account setup,
-three staff session-control API entries, and reusable case-conversation UI/services.
-The case conversation feature is not yet a routed client portal or Staff Workspace.
-Preparation assignment, general support tickets, document custody, signing and
-mail workers are separate work; source presence does not establish their completion.
+`@jambo-finance/web` is the Next.js App Router application. It contains bilingual
+public pages, authentication and account setup, and the Account, Staff Workspace
+and guest support pages in the [route index](#route-index).
 
 Start with the root [project instructions](../../AGENTS.md) and local
 [execution board](../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board).
@@ -32,20 +29,95 @@ commands change caches/build files and may start a listener. Coordinate shared
 runtime/build ownership before execution. A build is not a database migration.
 See [package.json](package.json) and the root lockfile for actual versions.
 
-## Client Dashboard and public entry
+## Route index
 
-The client Dashboard and public homepage are available in English and Swahili.
+Add `/en` or `/sw` before the paths below, as in `/en/account/intake`.
+Segments in brackets stand for values such as case or ticket IDs.
 
-- `/dashboard` opens the client Dashboard with the welcome, tax-question progress,
-  draft selection and session recovery.
+### Public pages
+
+- `/` opens the locale homepage. A request without a locale follows next-intl routing.
+- `/home` opens the same homepage through its alias.
+- `/about` describes Jambo Finance and its founders.
+- `/blog` opens the Blog index.
+
+The homepage and its alias link to Dashboard when the current session allows access.
+
+### Sign-in and account setup
+
+- `/sign-in`
+- `/register`
+- `/verify-email`
+- `/forgot-password`
+- `/reset-password`
+- `/challenge`
+- `/setup-authenticator`
+- `/replace-authenticator`
+- `/setup-passkey`
+- `/recovery-codes`
+- `/setup-complete`
+- `/staff-invitation`
+
+See the [Auth guide](src/features/authentication/README.md) and the
+[Staff Workspace guide](src/features/staff-workspace/README.md) for invitation handling.
+
+### `/dashboard`
+
+- `/dashboard` shows tax-question progress and draft selection and supports session recovery.
 - Opening the Dashboard or returning after the browser hid it makes one private
   `GET /api/account/dashboard` request. The response contains current session access
   and the authorized draft summary. Window focus alone triggers no request.
-- Bare `/` follows next-intl's locale routing. The localized public homepage and
-  its `/home` alias link to Dashboard once the current session is admitted.
 
 See the [Dashboard route](src/app/%5Blocale%5D/%28client%29/dashboard) and
 [Dashboard checks](tests/browser/README.md#focused-automated-checks).
+
+### `/account`
+
+- `/account` opens Account home.
+- `/account/intake` opens tax filing case intake.
+- `/account/tax-filing-cases/[caseId]/conversation` opens the client's case conversation.
+- `/account/support` lists the client's support tickets.
+- `/account/support/[ticketId]` opens a signed-in support ticket.
+
+See the [Account route files](src/app/%5Blocale%5D/%28client%29/account),
+[Auth guide](src/features/authentication/README.md),
+[case conversation guide](src/features/tax-filing-cases/README.md),
+[support guide](src/features/general-support/README.md) and
+[Account tests](tests/browser/account.test.mjs).
+
+### `/staff`
+
+- `/staff` opens the Staff Workspace overview.
+- `/staff/account` opens profile and security settings.
+- `/staff/administration/invitations`
+- `/staff/administration/members`
+- `/staff/administration/removal-requests`
+- `/staff/work/conversations` lists case conversations.
+- `/staff/work/conversations/[caseId]` opens a case conversation.
+- `/staff/work/general-support` opens the general support queue.
+- `/staff/work/general-support/[ticketId]` opens a general support ticket.
+
+See the [Staff route files](src/app/%5Blocale%5D/%28staff%29/staff),
+[Staff Workspace guide](src/features/staff-workspace/README.md),
+[case conversation guide](src/features/tax-filing-cases/README.md),
+[support guide](src/features/general-support/README.md) and
+[Staff tests](tests/browser/staff.test.mjs).
+
+### `/support`
+
+- `/support` starts a guest support request.
+- `/support/[ticketId]` opens the ticket after guest verification.
+
+See the [guest support route files](src/app/%5Blocale%5D/%28public%29/support),
+[guest support guide](src/features/general-support/README.md#g1c-guest-screens)
+and [guest support tests](tests/browser/support.test.mjs). The
+[browser test guide](tests/browser/README.md#focused-automated-checks) lists
+commands for running the route suites and named sections.
+
+### Recovery and development preview
+
+- `/[...rest]` shows the localized not-found page for unmatched paths.
+- `/preview/slideshow` previews the Auth layout in development.
 
 ## Find the behavior
 
@@ -55,7 +127,7 @@ src/app/[locale]/
   (public)/page.tsx                   homepage composition
   (public)/_components/              route-private hero, journey and continuation
   (public)/blog/                     Blog index, local messages loader and page styles
-  (authentication)/                  eight explicit account/sign-in pages and layout
+  (authentication)/                  authentication and account setup pages and layout
   error.tsx, not-found.tsx            localized native recovery boundaries
 src/app/api/
   auth/[...all]/route.ts              admitted Better Auth operations
@@ -148,6 +220,10 @@ assume a test filename means it contacts no existing database.
 
 The root local `docs/` pack is excluded from Git and Docker; runtime/build/CI must
 not depend on it. It preserves masters, licenses, dated reports and design sources.
+With that pack present, run `node docs/scripts/check_architecture.mjs` from the
+repository root to check the route index and local links. List each page once as
+a bullet starting with its path in backticks, without the locale prefix.
+
 The exact former restoration ZIP is unavailable. Current source changes do not
 refresh old PDF/ZIP snapshots or certify language, accessibility, real devices,
 field performance, live mail or tax readiness. The board and dated receipts record

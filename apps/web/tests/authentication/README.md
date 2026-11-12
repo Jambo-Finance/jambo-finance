@@ -12,6 +12,7 @@ From the repository root:
 
 ```sh
 pnpm --filter @jambo-finance/web test:auth
+pnpm --filter @jambo-finance/web test:auth --menu
 pnpm --filter @jambo-finance/web test:auth logout
 pnpm --filter @jambo-finance/web test:auth onboarding
 pnpm --filter @jambo-finance/web test:auth policy
@@ -24,6 +25,8 @@ Selections are `verification`, `cancellation`, `challenges`, `versions`, `sessio
 `recovery-codes`, `logout`, `passkeys`, `password-reset`, `email-otp`, `account`, `onboarding`, `policy`, or default `all`.
 The historical `onboarding` selection name remains a script compatibility string;
 its source now uses authentication/account-setup terminology.
+The menu lists the same selections in an interactive terminal. Press Enter at
+the prompt to cancel. Opening or cancelling it does not start PostgreSQL.
 
 The runner requires existing PostgreSQL server tools even for its combined
 selection setup. It checks `pg_config`, then conventional installations;
@@ -124,7 +127,7 @@ native recovery and metadata limits.
 
 ## Browser, local and Neon boundaries
 
-The current [connected browser guide](../browser/connected-auth-case.md) distinguishes
+The current [connected browser guide](../browser/README.md#connected-native-auth-and-cases) distinguishes
 owned disposable clusters from the explicit existing-development-Neon mode. Both
 capture mail for planned synthetic actors; the real app sender is not replaced.
 Never run empty-baseline synthetic tooling against retained manual demo accounts.

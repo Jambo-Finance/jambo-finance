@@ -166,6 +166,6 @@ measured limits remain in the dated handoff, not renewed current acceptance.
 | Verification wording or HTML/text | email catalogs, `src/email`, server Auth email callback |
 
 [Test instructions](../../../tests/authentication/README.md) own commands and their
-limits. [Connected browser review](../../../tests/browser/connected-auth-case.md)
+limits. [Connected browser review](../../../tests/browser/README.md#connected-native-auth-and-cases)
 owns disposable and explicit Neon modes. Do not infer current physical-device,
 live-mail, deployed ingress or full recovery acceptance from source or old reports.

@@ -257,7 +257,7 @@ distinct and that an explicit retry after an unconfirmed assignment sends the
 original request bytes.
 See [browser checks](../../../tests/browser/README.md) for section names and
 [database suites](../../../tests/database/README.md) for exact isolation and effects.
-The current [connected runner](../../../tests/browser/connected-auth-case.md) supports
+The current [connected runner](../../../tests/browser/README.md#connected-native-auth-and-cases) supports
 owned disposable PostgreSQL and explicit reviewed development-Neon modes. It captures
 mail and authenticates through native forms/cookies; its selector is only a test
 input hint. Never run empty-baseline modes against retained manual demo records.

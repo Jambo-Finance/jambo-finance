@@ -1,0 +1,91 @@
+{
+  "sourceHashes": {
+    "apps/web/migrations/0000_authentication.sql": "09dfb2b7da1f6d696ec8ac54585c9650a3321efe80a5caeec92e29593bbc862b",
+    "apps/web/migrations/meta/0000_snapshot.json": "33737bd1a1f836d7c9976245649cb4cc04862560537065100e2a0348056186f2",
+    "apps/web/migrations/0001_authentication_evidence.sql": "11ee1caa8f026a911972309daaa51754bd93e6b5bda75491b85404a34340e330",
+    "apps/web/migrations/meta/0001_snapshot.json": "7cfa77f1ff9b5e2b9a8b5fb846b02b789d9814375218861a6aa609f18fbb1a06",
+    "apps/web/migrations/0002_authenticator_version.sql": "e97f68796005f6c008e59cec30e7768a7294d2afe08d2acbd21aa45ba2a3d13a",
+    "apps/web/migrations/meta/0002_snapshot.json": "734197e28c393671c2b63fa079ed7c35365677259be3a64da246da7f142c3185",
+    "apps/web/migrations/0003_session_references.sql": "84f224b8b0fef255fb8b5026af76b02d90d619066313a5f7fe2b9ab352efb7ae",
+    "apps/web/migrations/meta/0003_snapshot.json": "c5f5c29f95d5d27a8c3ad43b59605cd86dc8d11ac201fc087c2c79e04b806f06",
+    "apps/web/migrations/0004_case_foundation.sql": "104a822d0894e5bdce1d100249e9dc0fa39d547f9e92a6c6d784d1fed54e70b4",
+    "apps/web/migrations/meta/0004_snapshot.json": "89b402b0f709efcd3053313c6d2fe21bde47ab12182f0f5e9b098576d0c1bcb2",
+    "apps/web/migrations/0005_filing_request_names.sql": "09b95209423247ec53cd6cbc4a56d1d92956b10db87d04c856d73452688ec9d3",
+    "apps/web/migrations/meta/0005_snapshot.json": "882f24ea506e85955b8345f143e6c947905396b8b0b6a0f52e9c2f8f91cd003c",
+    "apps/web/migrations/0006_tax_filing_case_names.sql": "7c207d86b3cee90b5945c99b79e6e69fee7686c8f12c0d4fff9d66a777799488",
+    "apps/web/migrations/meta/0006_snapshot.json": "2650718cbab267d1b00958770b5b083451d042f026ecf984e5c52f9099fd0f05",
+    "apps/web/migrations/0007_passkey_credential_uniqueness.sql": "a2b862af9f747da1a8dc72701bcd36f696ad8b19a00316b429bfcf621f325552",
+    "apps/web/migrations/meta/0007_snapshot.json": "0290388392be5af53a1a9eacb531129a7b62eb6720006fedb74541d7ad82a8ab",
+    "apps/web/migrations/0008_session_access_policy.sql": "a6ce7c326bfcab3659defb76886899de1ac5032fb8c55b043d668ab813d46ada",
+    "apps/web/migrations/meta/0008_snapshot.json": "aafa7cf205381bfc5289014a6218829b894d94a686e2f06026dca127ad6b7ec4",
+    "apps/web/drizzle.config.ts": "2d4aa01f4552919a8d74df819cdbc36e25e61645010ea067eeed43c1b2cf3fac",
+    "apps/web/migrations/0009_staff_workspace.sql": "53c1a2c0a78acc77e07b58bcc1492fbaa75579e1e64269af74a322a8d5eed490",
+    "apps/web/migrations/meta/0009_snapshot.json": "8acb786825ccf8178670f8cb998785e140620f665853eb008a0742e769c4405c",
+    "apps/web/migrations/meta/_journal.json": "659e52fd89ebeff369b0f4151f0e7233dfa2323315e304f4252e4cf03080c461"
+  },
+  "journalBefore": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1792515253895,
+      "tag": "0000_authentication",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1792620613887,
+      "tag": "0001_authentication_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1794035387401,
+      "tag": "0002_authenticator_version",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1794064252307,
+      "tag": "0003_session_references",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1794068213937,
+      "tag": "0004_case_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1794083514249,
+      "tag": "0005_filing_request_names",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1794086958492,
+      "tag": "0006_tax_filing_case_names",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1794088604261,
+      "tag": "0007_passkey_credential_uniqueness",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1794112164162,
+      "tag": "0008_session_access_policy",
+      "breakpoints": true
+    }
+  ]
+}

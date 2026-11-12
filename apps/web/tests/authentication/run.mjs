@@ -54,8 +54,45 @@ const webSuites = {
       'guest-http-client': 'Guest HTTP client',
     },
   },
+  cases: {
+    label: 'Tax filing case database',
+    file: 'tests/database/tax-filing-case-services.test.mjs',
+    sections: {
+      'client-writes': 'Client writes',
+      'staff-writes': 'Staff writes',
+      inbox: 'Inbox',
+      'support-team': 'Support team',
+    },
+  },
+  'support-http': {
+    label: 'Support HTTP and proof',
+    file: 'tests/database/general-support-http.test.mjs',
+    sections: {
+      'signed-in': 'Signed-in support HTTP',
+      guest: 'Guest support HTTP',
+      'guest-proof': 'Guest proof',
+    },
+  },
 };
 
+const suites = {
+  verification: '--authenticator-race',
+  cancellation: '--authenticator-disable',
+  replacement: '--authenticator-replacement',
+  challenges: '--pending-challenge',
+  versions: '--authenticator-version',
+  session: '--current-session',
+  'recovery-codes': '--exact-batch-disposable',
+  logout: '--logout-confirmation',
+  passkeys: '--passkey-policy',
+  'password-reset': '--password-reset',
+  'email-otp': '--email-verification-otp',
+  account: '--account-access',
+};
+
+const authChoices = Object.fromEntries(['all', ...Object.keys(suites), 'onboarding', 'policy']
+  .map(name => [name, name === 'all' ? 'All authentication checks' : name.replaceAll('-', ' ')]));
+const authUsage = `Usage: pnpm test:auth [--menu | ${Object.keys(authChoices).join(' | ')}]`;
 const webUsage = [
   'Usage: pnpm test [--menu | suite [section]]',
   ...Object.entries(webSuites).map(([name, suite]) => `  ${name}: ${Object.keys({ ...suite.sections, ...suite.browserSections }).join(', ')}`),
@@ -141,33 +178,26 @@ async function runWeb(args) {
   process.exitCode = result.status ?? 1;
 }
 
-if (process.argv[2] === '--web') {
-  await runWeb(process.argv.slice(3));
-  process.exit(process.exitCode ?? 0);
+async function selectAuth(args) {
+  const [name = 'all'] = args;
+  if (args.length === 1 && name === '--help') {
+    console.log(authUsage);
+    return null;
+  }
+  if (args.length === 1 && name === '--menu') {
+    return withMenu(authUsage, choose => choose('Authentication checks', authChoices));
+  }
+  if (args.length > 1 || !Object.hasOwn(authChoices, name)) return usageError('Unknown authentication selection.', authUsage);
+  return name;
 }
 
-const suites = {
-  verification: '--authenticator-race',
-  cancellation: '--authenticator-disable',
-  replacement: '--authenticator-replacement',
-  challenges: '--pending-challenge',
-  versions: '--authenticator-version',
-  session: '--current-session',
-  'recovery-codes': '--exact-batch-disposable',
-  logout: '--logout-confirmation',
-  passkeys: '--passkey-policy',
-  'password-reset': '--password-reset',
-  'email-otp': '--email-verification-otp',
-  account: '--account-access',
-};
-const [selection = 'all', ...extra] = process.argv.slice(2);
-assert(extra.length === 0 && (selection === 'all' || selection === 'onboarding' || selection === 'policy' || Object.hasOwn(suites, selection)),
-  `Usage: pnpm test:auth [all|${Object.keys(suites).join('|')}|onboarding|policy]`);
+const args = process.argv.slice(2);
+let selection = null;
+if (args[0] === '--web') await runWeb(args.slice(1));
+else selection = await selectAuth(args);
 
 const runtime = fileURLToPath(new URL('./runtime.mjs', import.meta.url));
 const reports = path.join(app, 'test-results/authentication');
-mkdirSync(reports, { recursive: true });
-assert.equal(realpathSync(reports), reports, 'Test output must not be a symlink');
 
 function postgresBinaries() {
   const candidates = [];
@@ -192,8 +222,12 @@ function postgresBinaries() {
   throw new Error('PostgreSQL server tools are required. Set AUTH_TEST_POSTGRES_BIN to an existing installation.');
 }
 
-const binaries = postgresBinaries();
+const binaries = selection ? postgresBinaries() : null;
 const selected = selection === 'all' ? Object.entries(suites) : Object.hasOwn(suites, selection) ? [[selection, suites[selection]]] : [];
+if (selected.length > 0) {
+  mkdirSync(reports, { recursive: true });
+  assert.equal(realpathSync(reports), reports, 'Test output must not be a symlink');
+}
 for (const [name, mode] of selected) {
   // Validate selection before making temporary data. A private Unix socket is
   // the only listener; no DATABASE_URL or application environment is inherited.

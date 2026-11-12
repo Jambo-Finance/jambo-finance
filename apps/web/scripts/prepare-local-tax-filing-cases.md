@@ -3,7 +3,8 @@
 This operator script targets the exact reviewed owner-local 0007 PostgreSQL
 snapshot used by the earlier browser milestone. It is not the current connected
 launcher, nor permission to weaken its validator or operate on newer data. The
-current disposable/explicit Neon flow is in `../tests/browser/connected-auth-case.md`.
+current disposable and explicit Neon modes are in the
+[connected browser guide](../tests/browser/README.md#connected-native-auth-and-cases).
 
 Within that historical target it prepares case runtime permissions. It reuses the current migration history, native
 Better Auth account/session operations and controlled founder-provisioning tool.
