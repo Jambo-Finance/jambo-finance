@@ -1,8 +1,10 @@
 'use client';
 
+import { ChevronDown } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/components/controls/dialog';
+import { NavigationPopover } from '@/components/controls/navigation-popover';
 import { Logo } from '@/components/branding/logo';
 import { LanguageSelector } from '@/components/navigation/language-selector';
 import { ThemeSwitch } from '@/components/theme/theme-switch';
@@ -23,6 +25,8 @@ import { useWorkspace } from './context';
 import './workspace.css';
 import '@/features/authentication/screens.css';
 
+type DesktopMenu = 'work' | 'administration' | 'profile';
+
 export function WorkspaceFrame({ children, navigationLabels, authenticationMessages }: {
   children: ReactNode; navigationLabels: { home: string; language: string; toNight: string; toDay: string };
   authenticationMessages: AuthenticationMessages;
@@ -30,6 +34,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const { controller, labels, locale, state, origin } = useWorkspace();
   const pathname = usePathname(), router = useRouter();
   const [drawerEpoch, setDrawerEpoch] = useState<number | null>(null);
+  const [desktopMenu, setDesktopMenu] = useState<{ name: DesktopMenu; epoch: number; pathname: string } | null>(null);
+  const lastOpenedDesktopMenu = useRef<DesktopMenu | null>(null);
   const drawerOpenedEpoch = useRef<number | null>(null);
   const reopen = useRef<HTMLButtonElement>(null);
   const [logoutPending, setLogoutPending] = useState(false);
@@ -38,6 +44,17 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
   const fullSignInHref = withAuthenticationContinuation('/sign-in?notice=session-ended', authenticationContinuationForPathname(pathname));
   const allowed = state.phase === 'active' && !!state.admission && !logoutPending && reauthenticationKey === null;
+  const openDesktopMenu = allowed && desktopMenu && desktopMenu.epoch === state.epoch && desktopMenu.pathname === pathname
+    ? desktopMenu.name : null;
+  if (desktopMenu && !openDesktopMenu) setDesktopMenu(null);
+  useEffect(() => {
+    if (!openDesktopMenu) return;
+    const sidebar = window.matchMedia('(max-width: 64rem)');
+    const closeOnSidebar = () => { if (sidebar.matches) setDesktopMenu(null); };
+    closeOnSidebar();
+    sidebar.addEventListener('change', closeOnSidebar);
+    return () => sidebar.removeEventListener('change', closeOnSidebar);
+  }, [openDesktopMenu]);
   useSessionRedirect({ controller: controller.session, disabled: logoutPending || reauthenticationKey !== null,
     onReauthenticate: () => controller.reauthenticate('dialog') });
   const admission = allowed ? state.admission : null;
@@ -55,25 +72,38 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   }
   const close = () => setDrawerEpoch(null);
   const reauthenticate = () => controller.reauthenticate();
+  function changeDesktopMenu(name: DesktopMenu, open: boolean) {
+    if (open) {
+      lastOpenedDesktopMenu.current = name;
+      setDesktopMenu({ name, epoch: state.epoch, pathname });
+    } else setDesktopMenu(current => current?.name === name ? null : current);
+  }
+  function restoreDesktopFocus(name: DesktopMenu, event: Event) {
+    // The previous panel's delayed focus return can close its newly opened sibling.
+    const current = controller.getSnapshot();
+    if (lastOpenedDesktopMenu.current !== name || current.phase !== 'active' || current.epoch !== state.epoch) {
+      event.preventDefault();
+    }
+  }
   const link = (href: string, text: string) => <Link key={href} href={href} onClick={close}
     aria-current={pathname === href || href !== '/staff' && pathname.startsWith(href + '/') ? 'page' : undefined}
     className='workspace-nav-link'>{text}</Link>;
   const groups = admission ? [
-    ...(admission.capabilities.caseConversations || admission.capabilities.generalSupport ? [{ label: labels.nav.work,
+    ...(admission.capabilities.caseConversations || admission.capabilities.generalSupport ? [{ name: 'work' as const, label: labels.nav.work,
       links: [
         ...(admission.capabilities.caseConversations ? [{ href: '/staff/work/conversations', label: labels.nav.caseConversations }] : []),
         ...(admission.capabilities.generalSupport ? [{ href: '/staff/work/general-support', label: generalSupportLabels[locale].nav.staff }] : []),
       ] }] : []),
-    ...(admission.membership.role === 'admin' ? [{ label: labels.nav.administration,
+    ...(admission.membership.role === 'admin' ? [{ name: 'administration' as const, label: labels.nav.administration,
       links: [{ href: '/staff/administration/members', label: labels.nav.staffDirectory },
         { href: '/staff/administration/invitations', label: labels.nav.staffInvitations },
         { href: '/staff/administration/removal-requests', label: labels.removal.title }] }] : []),
   ] : [];
-  function navigation(mode: 'top' | 'side') {
-    return <nav aria-label={labels.title} className={'workspace-nav workspace-nav-' + mode}>
+  function sidebarNavigation() {
+    return <nav aria-label={labels.title} className='workspace-nav workspace-nav-side'>
       {link('/staff', labels.nav.overview)}
-      {groups.map(group => <details key={group.label} open={mode === 'side'} className='workspace-nav-group'>
-        <summary>{group.label}<span aria-hidden='true'>⌄</span></summary>
+      {groups.map(group => <details key={group.name} open className='workspace-nav-group'>
+        <summary>{group.label}<ChevronDown size={16} aria-hidden='true' /></summary>
         <div>{group.links.map(item => link(item.href, item.label))}</div>
       </details>)}
       {link('/staff/account', labels.nav.myAccount)}
@@ -100,11 +130,25 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     <div className='staff-workspace' data-admitted={allowed}>
     <a className='workspace-skip' href='#staff-content'>{labels.common.skipToContent}</a>
     <header className='workspace-desktop-header'><div className='workspace-desktop-masthead'>{brand()}
-      {admission ? <details className='workspace-profile'><summary><strong>{admission.viewer.fullName ?? admission.viewer.email}</strong>
-        <span>{labels.roles[admission.membership.role]} ⌄</span></summary><div>{account()}</div></details> : preferences()}</div>
-      {allowed && navigation('top')}
+      {admission ? <NavigationPopover aria-label={labels.account.title} className='workspace-popover workspace-popover-profile' align='end' sideOffset={6}
+        open={openDesktopMenu === 'profile'} onOpenChange={open => changeDesktopMenu('profile', open)}
+        onCloseAutoFocus={event => restoreDesktopFocus('profile', event)}
+        trigger={<button type='button' className='workspace-profile-trigger'><strong>{admission.viewer.fullName ?? admission.viewer.email}</strong>
+          <span className='workspace-profile-role'>{labels.roles[admission.membership.role]}<ChevronDown size={16} aria-hidden='true' /></span></button>}>
+        {account()}
+      </NavigationPopover> : preferences()}</div>
+      {allowed && <nav aria-label={labels.title} className='workspace-nav workspace-nav-top'>
+        {link('/staff', labels.nav.overview)}
+        {groups.map(group => <NavigationPopover key={group.name} aria-label={group.label} className='workspace-popover' align='start' sideOffset={6}
+          open={openDesktopMenu === group.name} onOpenChange={open => changeDesktopMenu(group.name, open)}
+          onCloseAutoFocus={event => restoreDesktopFocus(group.name, event)}
+          trigger={<button type='button' className='workspace-nav-trigger'><span>{group.label}</span><ChevronDown size={16} aria-hidden='true' /></button>}>
+          {group.links.map(item => link(item.href, item.label))}
+        </NavigationPopover>)}
+        {link('/staff/account', labels.nav.myAccount)}
+      </nav>}
     </header>
-    {allowed && <aside className='workspace-sidebar'>{brand()}{navigation('side')}{account()}</aside>}
+    {allowed && <aside className='workspace-sidebar'>{brand()}{sidebarNavigation()}{account()}</aside>}
     <div className='workspace-content-column'>
       <header className='workspace-mobile-header'>
         {allowed && <DialogTrigger asChild><Button variant='secondary' aria-label={labels.common.menu}>
@@ -145,7 +189,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     }}>
       <DialogTitle className='sr-only'>{labels.common.menu}</DialogTitle>
       <div className='workspace-drawer-header'>{brand()}<Button variant='secondary' onClick={close}>{labels.common.closeMenu}</Button></div>
-      {allowed && <>{navigation('side')}{account()}</>}
+      {allowed && <>{sidebarNavigation()}{account()}</>}
     </DialogContent>
     {dialog && <ReauthenticationDialog key={reauthenticationKey} open={state.reauthenticationOpen} intentKey={reauthenticationKey} origin={origin} locale={locale}
       messages={authenticationMessages} fullSignInHref={fullSignInHref} onClose={() => controller.closeReauthentication()}
