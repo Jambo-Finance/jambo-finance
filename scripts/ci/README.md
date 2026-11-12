@@ -8,7 +8,8 @@ is approved automation, not permission for agent server access. See the root
 
 The [workflow](../../.github/workflows/ci.yml) has three jobs:
 
-1. **Validate** installs locked dependencies, checks lint/types and validates Compose.
+1. **Validate** installs locked dependencies, checks lint/types and Compose, and tests
+   runtime settings and saved-release recovery.
 2. **Publish** builds web, Nginx and the mail worker. It tests web and Nginx
    together, both Nginx log channels, and the worker with its matching web
    image and disposable PostgreSQL. Then it pushes the tested images to private GHCR.
@@ -96,9 +97,13 @@ the existing administrator bootstrap and private configuration before deployment
 owner privately populates `/etc/jambo-finance/runtime/web.env`, root0600 under a
 root0700 directory, using the **existing development database and compatible Auth
 secret**. Do not edit the tracked example to hold real values. Use raw `KEY=value`
-lines: no `export`, no shell quoting/interpolation, and no multiline values. Literal
-dollars and quotes remain part of the value. The owner supplies the raw
-ZeptoMail Agent send token privately and verifies the Agent can send.
+lines. Avoid `export`, shell quoting, interpolation and multiline values. Literal
+dollars and quotes remain part of the value. For current app mail, supply the
+approved `ZEPTOMAIL_API_URL`, `ZEPTOMAIL_FROM_ADDRESS`, private raw
+`ZEPTOMAIL_SEND_TOKEN`, and the optional monitored Lark `ZEPTOMAIL_REPLY_TO_ADDRESS`.
+Use the tracked runtime examples and the configuration checker bundled with the
+image being released.
+[ZeptoMail release settings](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
 
 `web.env` identifies the Compose service receiving these settings. It is not a
 special Next.js filename. Next's `.env.production` convention is also valid, but
@@ -121,22 +126,22 @@ The checker rejects malformed keys and obvious key reuse, without printing them.
 It cannot prove independent generation or decrypt existing queued records. Keep
 the existing Auth secret; deployments must never generate replacement keys.
 Rotation needs a separately reviewed pending-proof/mail drain or invalidation plan.
-The helper records `MAIL_TRANSPORT=zeptomail` in new release metadata and
-validates unmarked saved snapshots under the prior SES contract. The saved
-images and Compose files keep their matching configuration. A failed first
-ZeptoMail release restores the old web and proxy with its SES worker paused.
-Recovery to an accepted ZeptoMail release restores its matching worker too.
+The release helper records `MAIL_TRANSPORT=zeptomail` for the new runtime and
+validates unmarked saved snapshots using their earlier SES settings. A rollback
+uses the saved images, Compose files and matching settings. A failed first
+ZeptoMail release restores the previous web and proxy with the SES worker paused.
+Recovery to an accepted ZeptoMail release restores its matching worker.
 
 For each candidate release, the helper validates file protection and the exact
 allowed keys before Docker sees it. This rejects unsafe startup overrides such as
 `NODE_OPTIONS`. It copies a private `web.env` snapshot next to that release's saved
 Compose files. Compose2.30+ reads that relative snapshot using `format: raw` and
-injects the process environment; Node need not read a root-only mounted file.
+injects the process environment without mounting the root-only file into Node.
+
 The consumed `apps/web/scripts/check-runtime.mjs` is copied beside standalone
-`server.js`. Next's documented `serverExternalPackages` includes the existing
-PostgreSQL package so the checker can resolve its runtime dependency. Its
-`config` mode checks settings, including the approved ZeptoMail endpoint,
-sender and raw token shape. `readiness` also verifies TLS and runs a bounded
+`server.js`. The release includes the PostgreSQL package for the checker.
+Its `config` mode checks the approved ZeptoMail endpoint and the shape of From,
+token and optional Reply-To. `readiness` also verifies TLS and runs a bounded
 read-only database identity and role check. Output contains
 fixed labels/booleans, never input values or raw provider errors. The helper removes
 the temporary checker container even after a timeout. Failure prevents replacement
@@ -158,24 +163,34 @@ bootstrap is a separate administrator operation. The naming-only
 command. Current/previous secret snapshots require protected off-host backups;
 rollback cannot restore an expired/revoked credential or undo data writes/mail.
 
-CI runs the runtime and saved-release checks using synthetic settings,
-injected database clients and a simulated Compose command. Quiet Compose validation uses `--no-env-resolution`, keeping real
+CI runs the runtime and saved-release checks with synthetic settings, injected
+clients and simulated Compose calls. Quiet Compose validation uses
+`--no-env-resolution`, keeping real
 runtime settings out of CI builds/caches. No real DB, provider or account is used.
 
 The [logging regression](../../apps/nginx/README.md) checks synthetic requests in
 both access and error logs. `smoke-containers.sh` separately checks the finished
 image's runtime checker and PostgreSQL import in a read-only container with
 networking disabled, then checks the pair, routes, TLS and compression. The
-offline check uses synthetic ZeptoMail settings and verifies a missing token fails. Both suites use disposable containers/networks and run
+offline smoke check uses synthetic ZeptoMail settings and verifies that a missing
+token fails. Both suites use disposable containers and networks and run
 before every main image publication and during pull-request packaging checks.
 
 ## Mail worker deployment
 
 The worker gets its own protected `worker.env` with `jambo_mail_worker`, verified
-TLS and its approved ZeptoMail settings. The endpoint, From address, optional
-monitored Lark Reply-To, mail delivery key and outbound origin match web. The web alone gets Auth, proof and wake-relay keys. A named Docker
+TLS and approved ZeptoMail settings. The endpoint, From, optional Lark Reply-To,
+mail delivery key and outbound origin match web. The web alone gets Auth, proof
+and wake-relay keys. A named Docker
 volume shares the worker-owned socket with web through a read-only mount. The
 health probe requests status from the socket without querying Neon.
+
+Release `7bed92c` routes human replies to General Support notices to
+`support@jambofinance.com` in Lark. Case and Staff invitations keep the configured
+Lark Reply-To. Auth and signed-out support proof omit it. Use the owner receipt
+to distinguish scoped delivery and reply observations from the pending live Auth
+and Case inbox, raw headers, and feedback checks.
+[Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
 
 The restricted receiver accepts an optional digest from the exact worker package.
 New worker releases require web and worker images from the same revision. The

@@ -371,15 +371,20 @@ test('actual case message/audit/queue and restricted fake-SES worker compose sec
     assert.ok(!sent.html.includes('Reply to this email'));
     assert.ok(!Object.hasOwn(sent, 'attachments'));
   });
-  await t.test('ambiguous external acceptance remains retryable and may duplicate, with no second domain intent', async () => {
+  await t.test('ambiguous external acceptance holds the notice without resending or creating a second domain intent', async () => {
     const filing = await newCase([client]); const command = staffCommand(filing);
     await runtime.replyAsStaff(staff.headers, command, policy); const [row] = await deliveries(filing);
     const before = await state(filing); let calls = 0;
-    mail.setTransport(async () => { calls++; if (calls === 1) throw new Error('Synthetic accepted-send response lost'); return 'synthetic-accepted-after-uncertainty'; });
+    mail.setTransport(async () => { calls++; throw new Error('Synthetic accepted-send response lost'); });
     try {
-      await assert.rejects(() => mail.processor(row.id));
-      assert.equal((await deliveries(filing))[0].state, 'pending');
-      assert.equal((await mail.processor(row.id)).state, 'accepted'); assert.equal(calls, 2);
+      const expected = { deliveryId: row.id, state: 'failed', reason: 'transport-failed' };
+      assert.deepEqual(await mail.processor(row.id), expected);
+      const { rows: [held] } = await owner.query(`SELECT state, attempts, last_failure_code, provider_message_id, attempt_token
+        FROM mail_delivery WHERE id=$1`, [row.id]);
+      assert.deepEqual(held, { state: 'failed', attempts: 1, last_failure_code: 'transport-failed',
+        provider_message_id: null, attempt_token: null });
+      assert.deepEqual(await mail.processor(row.id), expected);
+      assert.equal(calls, 1);
       assert.deepEqual(await state(filing), before);
     } finally { mail.setTransport(async message => { mail.captured.push(message); return `synthetic-ses-${mail.captured.length}`; }); }
   });

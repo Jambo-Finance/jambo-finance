@@ -1,6 +1,6 @@
 ARG NODE_IMAGE=node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205
 
-FROM ghcr.io/pnpm/pnpm:12.15.0@sha256:d6148daf3ad2af8fa4ecd1aa06db73da32b2e37f63088987eea2fb375ee7f320 AS pnpm
+FROM ghcr.io/pnpm/pnpm:12.18.0@sha256:41c39d1c734b0a810669c07587888aa7dbe9ef9b4c8e98b346b3654f7b269b6d AS pnpm
 FROM ${NODE_IMAGE} AS base
 
 RUN apt-get update \
@@ -15,7 +15,7 @@ ENV PATH="/opt/pnpm:/pnpm/bin:$PATH"
 COPY --from=pnpm /opt/pnpm /opt/pnpm
 
 RUN test "$(node --version)" = "v24.22.1" \
-    && test "$(pnpm --version)" = "12.15.0"
+    && test "$(pnpm --version)" = "12.18.0"
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json ./apps/web/

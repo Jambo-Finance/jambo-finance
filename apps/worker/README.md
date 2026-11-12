@@ -25,11 +25,20 @@ The web sender and worker use the same ZeptoMail configuration contract.
 | `ZEPTOMAIL_API_URL` | The documented HTTPS send URL for the selected Agent, such as `https://cpaas.zoho.com/v1.1/email`. |
 | `ZEPTOMAIL_SEND_TOKEN` | The raw Agent send token, supplied privately at runtime. The adapter adds the authorization prefix. |
 | `ZEPTOMAIL_FROM_ADDRESS` | One sender address authorized for the selected Agent. Carry forward the current From address. |
-| `ZEPTOMAIL_REPLY_TO_ADDRESS` | Optional human reply mailbox. Carry forward the existing monitored Lark Reply-To when set. When absent, replies use the From address. |
+| `ZEPTOMAIL_REPLY_TO_ADDRESS` | Optional default human reply mailbox in Lark. Without a default or a message-specific override, the sender omits Reply-To. |
 
-Use matching mail settings for both paths. The release checks and environment
-templates define the ZeptoMail settings. Validate the Agent, inbox delivery, Lark replies,
-and founder-owned feedback and suppression before switching live traffic.
+The accepted `7bed92c` release uses protected ZeptoMail settings for web and
+worker. General Support receipt, staff reply and resolution notices route
+human replies to the Lark `support@jambofinance.com` mailbox and retain the
+configured From. Case notices use the configured Lark Reply-To when set.
+Signed-out proof codes omit Reply-To. The deployment helper uses the transport
+and settings saved with each release during recovery.
+[Release settings and recovery](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
+
+The owner reported one General Support receipt and its reply reaching Lark.
+Its raw headers and matching Agent event remain open. Live Auth and Case inbox
+evidence, the Case reply to Lark, and founder-owned feedback and suppression
+remain separate checks. [Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
 
 All configured local, ngrok and deployed producers use the same outbound
 `PUBLIC_APP_ORIGIN`. The deployed producer and operator replay use the private
@@ -68,11 +77,10 @@ starting at 30 seconds and capped at 900 seconds, and bounded row leases provide
 recovery. SIGTERM/SIGINT stops wake admission and fetching, aborts current attempts
 and closes the socket and pools. A killed worker recovers through queue and row
 expiry. A saved acceptance makes a lost queue acknowledgement harmless.
-An uncertain response or failed receipt write holds the delivery for review.
-Recovery also holds expired sending leases and older pending transport failures.
-A crash before submission can leave the same evidence, so the worker holds it
-until an operator can establish what happened. Automatic retries continue for
-failures known to occur before submission.
+An uncertain provider response or failed receipt write holds the attempt for
+review. Recovery also holds expired sending leases and
+older pending transport failures. Automatic retries continue for failures known
+to occur before submission.
 New receipts use `zeptomail:<request_id>`. The opaque delivery UUID is the
 `client_reference` for Agent log lookup. It gives operators a correlation value
 and carries no provider deduplication guarantee.
@@ -83,9 +91,9 @@ codes/ciphertext, credentials, provider errors or SQL parameters. `review inspec
 lists up to 100 failed or ambiguous records and their queue correlations. It is
 an operator command, not a web dashboard or background replay. `review replay
 <delivery-uuid> <expected-revision> <review-uuid> --acknowledge-duplicate-risk`
-only atomically requeues failed or expired ambiguous notices after explicit review;
-the queue must retain a failed job or a completed job with the review marker,
-with no live or queued attempt. Codes use resend.
+atomically requeues failed or expired ambiguous notices after explicit review.
+The queue must retain a failed job or a completed job with the review marker.
+Replay requires no live or queued attempt. Codes use resend.
 Use the reviewed operator role and confirm target independently before execution.
 No runtime worker grant implies replay permission.
 
@@ -116,11 +124,11 @@ saved-migration entries: 48 including parent tests, plus the earlier
 The [delivery log](../../docs/output/general-support-foundation-2026-11-08/g1c-delivery.log)
 records transactional intent/job rollback, actual pg-boss fetch/complete, pending
 NULL-expiry proof, retry bounds, concurrent claims/stale tokens, consumed/expired
-ciphertext purge, reviewed replay, metadata privacy and ambiguous acceptance
+ciphertext purge, reviewed replay, metadata privacy and the documented duplicate
 window. The [guest/native log](../../docs/output/general-support-foundation-2026-11-08/g1c-guest-pg.log)
 includes current verified recipient checks and restricted role boundaries. The
 [worker lifecycle test](../../docs/output/general-support-foundation-2026-11-08/g1c-worker-pg.log)
-processes real queued work under the candidate restricted role with a synthetic sender.
+processes real queued work under the candidate restricted role with fake SES.
 The [saved-migration rehearsal](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-migration.log)
 preserves populated history and the unmodified active journal; it does not
 register/apply candidates to a retained target. [Cleanup evidence](../../docs/output/general-support-foundation-2026-11-08/g1c-database-cleanup.json)
@@ -135,10 +143,9 @@ composition passes18 contexts with inspected screenshots. The final G1c receipt
 records exact scope and limitations.
 These checks changed no real environment or grants, contacted no mail provider,
 sent no actual mail and performed no VPS operation or deployment. Live
-credential/inbox/feedback acceptance, native-language,
-screen-reader and physical-device review remain separate. Wakeup cadence/cost,
-single-worker supervision, actual sandbox recipients/quotas and a tested monitored
-feedback/suppression process remain activation gates.
+credential, inbox and feedback acceptance, native-language review, screen-reader
+checks and physical-device review were outside that rehearsal. Use the current
+owner acceptance receipt above for the ZeptoMail checks.
 
 The current native integration log is `g1c-origin-pg.log` (eight entries), replacing
 the seven native entries inside the earlier combined23-entry guest log. Counts
