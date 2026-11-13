@@ -45,7 +45,7 @@
       "saving": "Saving name…",
       "cancel": "Cancel",
       "removeTitle": "Remove passkey",
-      "removeWarning": "This passkey will no longer sign in to your account. If you used it for this session, you will need to sign in again. Your password and authenticator app will still work.",
+      "removeWarning": "This passkey will no longer work for sign-in. If you used it for this session, you’ll need to sign in again. If it still appears in your password manager, you can delete it there.",
       "removing": "Removing passkey…",
       "renamed": "Passkey name saved.",
       "removed": "Passkey removed from your account.",

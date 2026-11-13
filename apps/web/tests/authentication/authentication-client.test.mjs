@@ -315,7 +315,7 @@ async function registerClientChecks() {
     }
   });
 
-  test('known error meanings survive HTTP status overlap and unknown codes use a generic catalog key', () => {
+  test('known error meanings survive HTTP status overlap and unknown codes use a generic catalog key', async () => {
     const { mapNativeAuthenticationError: map } = fixture();
     assert.equal(map({ error: { code: 'INVALID_CODE', status: 401 } }, 'code'), 'native.codeInvalid');
     assert.equal(map({ error: { code: 'EMAIL_NOT_VERIFIED', status: 403 } }), 'native.emailUnverified');
@@ -323,7 +323,17 @@ async function registerClientChecks() {
     assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'password'), 'native.passwordInvalid');
     assert.equal(map({ error: { code: 'RECOVERY_CODES_CHANGED', status: 409 } }), 'native.setupChanged');
     assert.equal(map({ error: { code: 'SESSION_EXPIRED', status: 401 } }), 'native.signInRequired');
-    assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 401 } }, 'passkey-sign-in'), 'native.passkeyNotRecognized');
+    const stalePasskeyMessage = map({ error: { code: 'PASSKEY_NOT_FOUND', status: 401 } }, 'passkey-sign-in');
+    assert.equal(stalePasskeyMessage, 'native.passkeyNotRecognized');
+    const { createTranslator } = require('next-intl');
+    for (const [locale, cleanup] of [
+      ['en', 'you can delete it from your password manager.'],
+      ['sw', 'unaweza kuifuta kwenye programu unayotumia kuhifadhi manenosiri.'],
+    ]) {
+      const messages = JSON.parse(await readFile(path.join(app, `message-catalogs/authentication/shared/${locale}.json`), 'utf8'));
+      const translate = createTranslator({ locale, messages: messages.Onboarding });
+      assert.ok(translate(stalePasskeyMessage).endsWith(cleanup));
+    }
     assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 401 } }, 'passkey'), 'native.passkeyUnavailable');
     assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 404 } }, 'passkey-sign-in'), 'native.passkeyUnavailable');
     assert.equal(map({ error: { code: 'AUTH_CANCELLED', status: 400 } }, 'passkey-sign-in'), 'native.passkeyCancelled');

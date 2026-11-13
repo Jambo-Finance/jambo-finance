@@ -62,7 +62,7 @@
       "unavailable": "We could not check your account setup. Try again.",
       "passkeyCancelled": "The passkey request did not finish. Try again or choose another available option.",
       "passkeyUnavailable": "Passkeys are not available for this request. Try another device or use another available option.",
-      "passkeyNotRecognized": "We don’t recognize that passkey. Try another passkey or sign in with your password and authenticator code.",
+      "passkeyNotRecognized": "We don’t recognize that passkey. Try another passkey or sign in with your password and authenticator code. If you already removed this passkey from your account, you can delete it from your password manager.",
       "passkeyDuplicate": "This passkey is already registered. Use another passkey or continue with your current account setup.",
       "logoutUnconfirmed": "Sign-out is not confirmed. Try again before leaving this device.",
       "passwordLabel": "Password",

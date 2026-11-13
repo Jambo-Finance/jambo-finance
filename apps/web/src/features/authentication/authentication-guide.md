@@ -402,6 +402,14 @@ for `signalUnknownCredential`, outside the removal confirmation and without
 another HTTP request or SQL query. Apple platforms skip the signal while the
 [cross-account Apple Passwords report](https://bugs.webkit.org/show_bug.cgi?id=322267)
 is open. Other platforms require a secure context and support for the API.
+Account Security explains how to remove an entry that still appears in the
+password manager. Sign-in gives the same guidance after the server rejects an
+unrecognized passkey, while keeping another device and password plus authenticator
+available. Server revocation applies on every platform.
+The November 13 copy follow-up passed the named `authentication-client`,
+`account home` and `account passkey-management` runs (314, 74 and 20 checks)
+in a disposable source snapshot. The focused lint and both English Vale checks
+passed. Those checks do not establish native password-manager cleanup.
 The optional `passkeyManagement` runtime profile describes name-update/delete
 rights but its renderer does not apply them. The separate November9 owner-selected
 `scripts/passkey-permissions.mjs` activation has now granted and verified those
