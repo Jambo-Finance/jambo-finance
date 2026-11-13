@@ -27,7 +27,7 @@ const pages = {
   'passkey-setup': 'setup-passkey', 'setup-complete': 'setup-complete',
   'forgot-password': 'forgot-password', 'reset-password': 'reset-password',
 };
-const artworkPages = new Set(['registration', 'email-verification', 'authenticator-setup', 'recovery-codes', 'passkey-setup', 'setup-complete']);
+const artworkPages = new Set(['registration', 'email-verification', 'authenticator-setup', 'recovery-codes', 'passkey-setup']);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const decode = value => value.replace(/&quot;/g, '"').replace(/&#x27;|&#39;|&apos;/g, "'")
   .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -103,14 +103,21 @@ export async function checkAuthenticationProduction({ base, canonicalOrigin, ena
       const pathname = `/${locale}/${route}`;
       const response = await request(base, pathname, canonicalOrigin);
       const parsed = documentMarkup(await response.text());
-      const expected = enabled ? 200 : 404;
+      const redirectsToDashboard = enabled && screen === 'setup-complete';
+      const expected = enabled ? (redirectsToDashboard ? 307 : 200) : 404;
       const item = { path: pathname, status: response.status, expected, title: parsed.titles,
         authenticationPanelPresent: /\bid="authentication-content"/.test(parsed.markup),
         referrerPolicy: response.headers.get('referrer-policy'),
         head: { title: parsed.titles, description: parsed.descriptions, metadata: parsed.metadata, markup: parsed.headMarkup } };
       result.routes.push(item);
       assert.equal(response.status, expected, `${pathname}: runtime configuration must control the built route.`);
-      assert.equal(item.authenticationPanelPresent, enabled, `${pathname}: actual Auth frame must follow runtime admission.`);
+      assert.equal(item.authenticationPanelPresent, enabled && !redirectsToDashboard,
+        `${pathname}: only admitted Auth pages render the Auth frame.`);
+      if (redirectsToDashboard) {
+        item.location = response.headers.get('location');
+        assert.equal(item.location, `/${locale}/dashboard`, `${pathname}: legacy bookmarks redirect to the localized Dashboard.`);
+        continue;
+      }
       if (!enabled) continue;
       if (screen === 'reset-password') {
         assert.equal(item.referrerPolicy, 'no-referrer', 'Reset privacy must apply before parsing the document.');
