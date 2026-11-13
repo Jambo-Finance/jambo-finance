@@ -233,6 +233,7 @@ pnpm test account browser-session-retry
 pnpm test account browser-intake-recovery
 pnpm test account browser-password-reset
 pnpm test account browser-access-layout
+pnpm test account browser-auth-access-layout
 pnpm test account browser-mobile
 ```
 
@@ -253,7 +254,10 @@ and session controls, shrinks after a simulated visual viewport resize, and
 conceals the composer during tab return. The test checks that scrolling history
 leaves the page still and leaving detail releases the height constraint. The
 synthetic composer check is separate from the Case and Support layouts and
-device keyboard tests. The mobile section
+device keyboard tests. The Auth access layout check uses
+the same prerequisites and fictional responses to verify the authenticated
+setup panel stays concealed and in place until its status returns. It also
+checks a signed-out response leads to sign-in. The mobile section
 checks English and Swahili in both themes at 320×568 and 390×844, including page
 overflow, the heading position and the 44px Lock now control. The complete
 browser run also covers the wider layouts, Dashboard Resume, and direct Intake

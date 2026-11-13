@@ -58,6 +58,7 @@ const webSuites = {
       'browser-session-retry': 'Account session retry in the browser',
       'browser-intake-recovery': 'Phone Intake recovery after sign-in',
       'browser-access-layout': 'Dashboard and Account access layout in the browser',
+      'browser-auth-access-layout': 'Authenticated setup access layout in the browser',
       'browser-password-reset': 'Account password reset request in the browser',
       'browser-mobile': 'Account mobile layout in the browser',
     },
@@ -239,7 +240,10 @@ async function runWeb(args) {
     .find(([name, label]) => name === section || label === section)?.[0];
   if (browserSection) {
     const selection = browserSection === 'browser' ? 'all' : browserSection.slice('browser-'.length);
-    const result = spawnSync(process.execPath, ['tests/browser/client-account-browser.mjs', '--run', selection],
+    const browserArgs = selection === 'auth-access-layout'
+      ? ['tests/browser/auth-session-browser.mjs', '--run', '--access-layout']
+      : ['tests/browser/client-account-browser.mjs', '--run', selection];
+    const result = spawnSync(process.execPath, browserArgs,
       { cwd: app, stdio: 'inherit' });
     if (result.error) throw result.error;
     process.exitCode = result.status ?? 1;
