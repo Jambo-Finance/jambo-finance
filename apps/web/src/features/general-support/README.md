@@ -32,6 +32,19 @@ they never imply complete history. The page restores focus to the composer or
 heading only while the original identity/admission is current, and focuses exact
 Retry for uncertain writes. Nothing is persisted in browser draft storage.
 
+### Reading position after a tab switch
+
+Client and Staff ticket views keep the first visible message and its offset in
+memory while the tab is hidden. The view restores that position after a fresh
+session check and selected-ticket read for the same sign-in, ticket and Staff
+grant. The normal authorized cursor refills any pages needed to reach the saved
+message. A denied ticket clears the saved position.
+
+Run `pnpm test support browser-signed-in --run` to check both signed-in ticket
+views with synthetic HTTP responses in Chrome. The existing loopback driver
+holds the session check and ticket read separately. The thread remains concealed
+during both checks and restores the saved position when both succeed.
+
 ## Identity and authority
 
 Verified account requesters create, list, read, reply to and explicitly reopen

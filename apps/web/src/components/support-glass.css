@@ -1,0 +1,22 @@
+.support-glass {
+  --support-glass-opacity: 72%;
+  background: var(--support-glass-surface, var(--landing-surface));
+}
+
+.support-glass-reading {
+  --support-glass-opacity: 88%;
+}
+
+@supports (backdrop-filter: blur(12px)) {
+  .support-glass {
+    background: color-mix(in srgb, var(--support-glass-surface, var(--landing-surface)) var(--support-glass-opacity), transparent);
+    backdrop-filter: blur(12px) saturate(1.18);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .support-glass {
+    background: var(--support-glass-surface, var(--landing-surface));
+    backdrop-filter: none;
+  }
+}

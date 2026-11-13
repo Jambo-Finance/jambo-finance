@@ -1,6 +1,7 @@
 'use client';
 
 import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import Image from 'next/image';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
 import { Skeleton } from '@/components/feedback/skeleton';
@@ -23,7 +24,7 @@ type FocusTarget = 'email' | 'code' | 'subject' | 'composer' | 'heading';
 type Perform = (target: FocusTarget, action: () => Promise<GuestOutcome | null>) => Promise<GuestOutcome | null>;
 
 function GuestSupportSkeleton({ exactReference, thread, labels }: { exactReference: boolean; thread: boolean; labels: GuestSupportLabels }) {
-  if (thread) return <div data-guest-support-skeleton='thread' aria-hidden='true'>
+  if (thread) return <div className='guest-support-panel support-glass support-glass-reading' data-guest-support-skeleton='thread' aria-hidden='true'>
     <div className='guest-support-access'>
       <Skeleton className='h-5 w-56' />
       <Skeleton className='h-5 w-4/5' />
@@ -37,18 +38,25 @@ function GuestSupportSkeleton({ exactReference, thread, labels }: { exactReferen
         <div className='support-facts'><Skeleton className='h-12 w-24' /><Skeleton className='h-12 w-24' /></div>
       </div>
       <div className='support-message grid gap-3'><Skeleton className='h-5 w-36' /><Skeleton className='h-6 w-3/4' /></div>
-      <div className='guest-support-step'>
+      <div className='guest-support-step guest-support-reply'>
         <Skeleton className='h-5 w-20' />
-        <Skeleton className='h-36' />
+        <Skeleton className='h-16' />
         <Skeleton className='h-11 w-32 rounded-lg' />
       </div>
     </div>
   </div>;
-  return <div className='guest-support-step' data-guest-support-skeleton='contact' aria-hidden='true'>
-    {exactReference ? <GuestContactFieldSkeleton hint={labels.referenceHint} /> : <div className='grid gap-2'>
-      <Skeleton className='h-6 w-40' />
-      <div className='guest-support-choice'><Skeleton className='h-11 w-32' /><Skeleton className='h-11 w-32' /></div>
-    </div>}
+  return <div className='guest-support-step guest-support-panel support-glass support-glass-reading' data-guest-support-skeleton='contact' aria-hidden='true'>
+    {exactReference ? <GuestContactFieldSkeleton hint={labels.referenceHint} /> : <fieldset className='guest-support-choice'>
+      <legend className='relative'><span className='invisible'>{labels.chooseRequest}</span>
+        <Skeleton className='absolute inset-x-0 top-1/2 h-4 -translate-y-1/2' />
+      </legend>
+      {[labels.newRequest, labels.returnRequest].map(label => <span key={label} className='guest-support-choice-placeholder'>
+        <Skeleton className='size-5 shrink-0 rounded-full' />
+        <span className='relative'><span className='invisible'>{label}</span>
+          <Skeleton className='absolute inset-x-0 top-1/2 h-4 -translate-y-1/2' />
+        </span>
+      </span>)}
+    </fieldset>}
     <GuestContactFieldSkeleton hint={exactReference ? labels.emailHint : labels.newEmailHint} />
     <Skeleton className='h-11 w-36 rounded-lg' />
   </div>;
@@ -72,6 +80,9 @@ export function GuestSupportPage({ locale, ticketId, publicLabels }: {
     <a className='guest-support-skip' href='#guest-support-title'>{labels.skip}</a>
     <PublicHeader currentLocale={locale} labels={publicLabels.header} appearance='surface' howItWorksHref={`/${locale}#welcome-begin`} />
     <main className='guest-support-main' aria-labelledby='guest-support-title'>
+      <div className='guest-support-backdrop' aria-hidden='true'>
+        <Image src='/images/help/guide-write-request-wide.webp' fill unoptimized alt='' />
+      </div>
       <GuestSupportFlow key={`${locale}:${ticketId ?? 'new-request'}`} locale={locale} ticketId={ticketId} />
     </main>
     <PublicFooter labels={publicLabels.footer} currentLocale={locale} homeLabel={publicLabels.header.home}
@@ -187,13 +198,13 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
   const saved = state.notice === 'savedRequest' || state.notice === 'savedReply' || state.notice === 'savedReopen' || state.notice === 'closed' || state.notice === 'codeNotice';
   return <section className='general-support guest-support-flow' data-guest-support-phase={state.phase}
     aria-busy={state.busy || state.loadingMore}>
-    <header className='guest-support-heading'><h1 ref={heading} id='guest-support-title' tabIndex={-1}>{labels.title}</h1>
+    <header className='guest-support-heading guest-support-panel support-glass support-glass-reading'><h1 ref={heading} id='guest-support-title' tabIndex={-1}>{labels.title}</h1>
       <p>{labels.intro}</p><p className='support-secondary'>{labels.scope}</p>
       <Link href='/account/support' className='support-back'>{labels.accountLink}</Link>
     </header>
     <span className='sr-only' role='status'>{pending ? generalSupportLabels[locale].loading : ''}</span>
-    {state.busy ? <p role='status'>{labels.working}</p>
-      : state.loadingMore && <p role='status'>{generalSupportLabels[locale].loading}</p>}
+    {state.busy ? <p className='support-notice' role='status'>{labels.working}</p>
+      : state.loadingMore && <p className='support-notice' role='status'>{generalSupportLabels[locale].loading}</p>}
     {state.notice && state.notice !== 'codeNotice' && <p className='support-notice' role={saved ? 'status' : 'alert'}>{labels[state.notice]}</p>}
     {state.uncertain && <div role='alert' className='support-notice'><p>{state.pendingOperation === 'close' ? labels.closeUncertain : labels.uncertain}</p>
       <div className='support-actions'><Button ref={retryButton} disabled={state.busy} onClick={() => {
@@ -206,7 +217,7 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
     <div ref={bodySlot} className='guest-support-content' data-pending={pending || undefined} aria-busy={pending}
       hidden={!visiblePhase && !pending}>
       {pending && <GuestSupportSkeleton exactReference={Boolean(ticketId)} thread={hasRenderedThread || state.ticketCreated} labels={labels} />}
-      <div ref={content} className='flow-root' hidden={!visiblePhase}>
+      <div ref={content} className='flow-root guest-support-panel support-glass support-glass-reading' hidden={!visiblePhase}>
         {state.phase === 'required' && <ContactForm state={state} controller={controller} labels={labels} fixedReference={ticketId}
           disabled={disabled} perform={perform} />}
         {state.phase === 'challenge' && <CodeForm state={state} controller={controller} labels={labels} locale={locale}
@@ -301,15 +312,15 @@ function GuestThread({ state, controller, labels, locale, disabled, perform }: {
       const gap = BigInt(message.number) > previous + BigInt(1);
       return <Fragment key={message.id}>{gap && <li className='support-message-gap'><p>{labels.historyGap}</p>
         {view.nextAfter && <Button variant='secondary' disabled={disabled} onClick={() => void controller.moreMessages()}>{labels.moreMessages}</Button>}</li>}
-        <li className='support-message'><header><Author message={message} labels={labels} /><Timestamp value={message.createdAt} locale={locale} /></header>
+        <li className='support-message' data-own={message.author.role === 'guest'}><header><Author message={message} labels={labels} /><Timestamp value={message.createdAt} locale={locale} /></header>
           <p className='support-message-body'>{message.body}</p></li></Fragment>;
     })}</ol>
     {!view.messages.length && <p>{labels.noMessages}</p>}
     {view.nextAfter && <Button variant='secondary' disabled={disabled} onClick={() => void controller.moreMessages()}>{labels.moreMessages}</Button>}
     {view.ticket.status === 'resolved' && <><p className='support-secondary'>{labels.resolvedHint}</p>
       <Button disabled={disabled} onClick={() => void perform('heading', () => controller.reopen())}>{labels.reopen}</Button></>}
-    <form name='general-support-guest-reply' className='guest-support-step' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
-      <MessageField data-guest-focus='composer' label={labels.reply} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
+    <form name='general-support-guest-reply' className='guest-support-step guest-support-reply' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
+      <MessageField data-guest-focus='composer' label={labels.reply} rows={2} value={state.body} disabled={disabled} onChange={body => controller.edit({ body })} />
       <p className='support-secondary'>{labels.privacy}</p><p className='support-secondary'>{labels.replyHere}</p>
       <Button type='submit' disabled={disabled}>{labels.sendReply}</Button>
     </form>

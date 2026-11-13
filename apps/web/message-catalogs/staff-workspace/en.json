@@ -3,6 +3,13 @@
   "Metadata": {
     "title": "Staff Workspace"
   },
+  "slideshow": {
+    "title": "Background photos",
+    "previous": "Previous photo",
+    "next": "Next photo",
+    "pause": "Pause slideshow",
+    "play": "Play slideshow"
+  },
   "nav": {
     "overview": "Overview",
     "work": "Work",
@@ -106,7 +113,11 @@
       "expires": "This invitation link expires after 48 hours."
     },
     "deliveryUnconfirmed": "The invitation is saved, but we could not confirm that its email was sent. You can resend the invitation.",
-    "emailNotSent": "The invitation is saved. Its email has not been sent."
+    "emailNotSent": "The invitation is saved. Its email has not been sent.",
+    "emailSubmitted": "The invitation email was submitted for delivery.",
+    "emailUnconfirmedTitle": "Invitation email unconfirmed",
+    "emailNotSentTitle": "Invitation email not sent",
+    "requestRecorded": "Invitation request already recorded."
   },
   "acceptance": {
     "title": "Staff invitation",

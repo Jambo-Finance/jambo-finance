@@ -47,6 +47,16 @@ async function runStaffPageChecks() {
   }
 
   describe('Staff workspace', () => {
+    function find(element, predicate) {
+      if (!element || typeof element !== 'object') return null;
+      if (predicate(element)) return element;
+      for (const child of [element.props?.children].flat(Infinity)) {
+        const result = find(child, predicate);
+        if (result) return result;
+      }
+      return null;
+    }
+
     test('Staff Account Security keeps its localized password reset link', async () => {
       const jsxRuntime = requireApp('react/jsx-runtime');
       const Button = () => null, Link = () => null;
@@ -444,11 +454,14 @@ async function runStaffPageChecks() {
         fileName: 'frame.tsx', compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
       }).outputText;
       const Button = () => null, component = () => null;
-      function find(element, predicate) {
-        if (!element || typeof element !== 'object') return null;
-        if (predicate(element)) return element;
-        for (const child of [element.props?.children].flat(Infinity)) { const result = find(child, predicate); if (result) return result; }
-        return null;
+      const SlideshowControls = () => null;
+      const WorkspaceBackdrop = ({ active, children }) => children(active ? { type: SlideshowControls, props: {} } : null);
+
+      function expandBackdrop(element) {
+        if (Array.isArray(element)) return element.map(expandBackdrop);
+        if (!element?.props) return element;
+        if (element.type === WorkspaceBackdrop) return expandBackdrop(WorkspaceBackdrop(element.props));
+        return { ...element, props: { ...element.props, children: expandBackdrop(element.props.children) } };
       }
       function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
       function fixture() {
@@ -484,6 +497,7 @@ async function runStaffPageChecks() {
           '@/features/authentication/continuation': { authenticationContinuationForPathname: () => '/staff', withAuthenticationContinuation: path => path },
           'next-intl': { NextIntlClientProvider: component },
           './context': { useWorkspace: () => ({ controller, labels, locale: 'en', state, origin: 'https://fixture.invalid' }) },
+          './workspace-backdrop': { WorkspaceBackdrop },
           './workspace.css': {}, '@/features/authentication/screens.css': {},
         };
         const loaded = { exports: {} };
@@ -491,13 +505,23 @@ async function runStaffPageChecks() {
           assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Workspace frame dependency: ' + name); return dependencies[name];
         });
         return { events,
-          render() { cursor = 0; tree = loaded.exports.WorkspaceFrame({ children: 'PRIVATE_WORKSPACE',
-            navigationLabels: { home: 'Home', language: 'Language', toNight: 'Dark', toDay: 'Light' }, authenticationMessages: {} }); return tree; },
+          render() { cursor = 0; tree = expandBackdrop(loaded.exports.WorkspaceFrame({ children: 'PRIVATE_WORKSPACE',
+            navigationLabels: { home: 'Home', language: 'Language', toNight: 'Dark', toDay: 'Light' }, authenticationMessages: {} })); return tree; },
           clickSignOut() { const button = find(tree, element => element.type === Button && element.props.children === labels.common.signOut);
             assert.ok(button, 'Current Workspace logout/retry control is rendered.'); button.props.onClick(); },
           resolve(value) { pending.resolve(value); }, retry() { pending = deferred(); },
         };
       }
+
+      test('Staff desktop links sit beside the logo and slideshow controls stay in the session row', () => {
+        const tree = fixture().render();
+        const masthead = find(tree, element => element.props?.className === 'workspace-desktop-masthead');
+        const children = [masthead?.props.children].flat(Infinity);
+        const brand = children.findIndex(child => child?.props?.className === 'workspace-brand');
+        const nav = children.findIndex(child => child?.props?.className === 'workspace-nav workspace-nav-top');
+        assert.ok(brand >= 0 && nav === brand + 1);
+        assert.ok(find(tree, child => child.type === SlideshowControls));
+      });
 
       test('Workspace logout conceals while pending and never broadcasts confirmed success for failed/malformed results', async () => {
         for (const result of [{ error: { code: 'REQUEST_UNCONFIRMED' } }, { data: { success: false } }, { data: { status: true } }, { data: { success: 1 } }]) {
@@ -519,6 +543,90 @@ async function runStaffPageChecks() {
         assert.equal(f.events.filter(value => value === 'confirmed-hint').length, 1);
         assert.equal(f.events.filter(value => value === 'native-start').length, 2);
         assert.equal(JSON.stringify(f.render()).includes('PRIVATE_WORKSPACE'), false);
+      });
+    });
+
+    describe('Administration', () => {
+      test('Staff invitation receipts distinguish submitted delivery, saved delivery problems and replay', async () => {
+        const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+        const jsxRuntime = requireApp('react/jsx-runtime');
+        const Button = () => null;
+        async function compileFeature(filename) {
+          const source = await readFile(new URL('../../src/features/' + filename, import.meta.url), 'utf8');
+          return ts.transpileModule(source, { fileName: filename, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+        }
+        function loadFeature(source, dependencies) {
+          const loaded = { exports: {} };
+          new Function('module', 'exports', 'require', source)(loaded, loaded.exports, name => {
+            assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Staff feature dependency: ' + name);
+            return dependencies[name];
+          });
+          return loaded.exports;
+        }
+        const [administrationSource, identifierSource] = await Promise.all([
+          compileFeature('staff-workspace/administration.tsx'), compileFeature('../lib/route-identifiers.ts'),
+        ]);
+        const routeIdentifiers = loadFeature(identifierSource, {});
+        const now = new Date().toISOString();
+        const invitation = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'invitee@example.invalid',
+          role: 'staff', state: 'pending', revision: 1, expiresAt: now, createdAt: now, canHandleCaseConversations: false,
+          invitedByUserId: 'admin-a', acceptedByUserId: null };
+        const viewer = { userId: 'admin-a', sessionId: 'session-a' };
+        const state = { phase: 'active', epoch: 1, admission: { viewer, membership: { role: 'admin' } } };
+        const MutationDialog = () => null;
+
+        const text = labels.invitations;
+        for (const [deliveryState, variant, title, guidance] of [
+          ['submitted', 'success', text.updated, null],
+          ['failed', 'error', text.emailUnconfirmedTitle, text.deliveryUnconfirmed],
+          ['not_sent', 'info', text.emailNotSentTitle, text.emailNotSent],
+          ['replayed', 'info', text.requestRecorded, null],
+        ]) {
+          const toasts = [], slots = [];
+          let index = 0, refreshes = 0;
+          const records = { loading: false, rows: [invitation], error: null, nextAfter: null, refresh() { refreshes++; }, loadMore() {} };
+          const { StaffInvitationsPage } = loadFeature(administrationSource, {
+            'react/jsx-runtime': jsxRuntime, react: {
+              useId: () => 'id', useRef: value => ({ current: value }), useState(value) {
+                const slot = slots[index] ??= { value };
+                index++;
+                return [slot.value, next => { slot.value = next; }];
+              },
+            },
+            '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+            '@/lib/route-identifiers': routeIdentifiers,
+            './context': { useWorkspace: () => ({ state, labels, controller: {} }) },
+            './action-feedback': { useWorkspaceActionToast: () => input => { toasts.push(input); } },
+            './data': { useWorkspaceList: () => records }, './mutation-dialog': { MutationDialog },
+          });
+          function render() { index = 0; const page = StaffInvitationsPage(); return page.type(page.props); }
+          const opener = {};
+          const resend = find(render(), child => child.type === Button && child.props.children === labels.invitations.resend);
+          assert.ok(resend);
+          resend.props.onClick({ currentTarget: opener });
+          const dialog = find(render(), child => child.type === MutationDialog);
+          assert.equal(dialog.props.operation, 'resendInvitation');
+          assert.equal(dialog.props.returnFocus.opener, opener);
+          assert.deepEqual(dialog.props.input(), { invitationId: invitation.id, expectedRevision: invitation.revision });
+          assert.equal(dialog.props.onSuccess({ invitation: { ...invitation, id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', revision: 2 },
+            replayed: false, deliveryState: 'submitted' }), false);
+          assert.deepEqual(toasts, []);
+          assert.equal(refreshes, 0);
+
+          const replayed = deliveryState === 'replayed';
+          const result = { invitation: { ...invitation, ...(replayed ? { state: 'accepted', revision: 3 } : { revision: 2 }) },
+            replayed, deliveryState };
+          assert.equal(dialog.props.onSuccess(result), true);
+          assert.equal(refreshes, 1);
+          assert.equal(toasts.length, 1);
+          assert.equal(toasts[0].variant, variant);
+          assert.ok(typeof title === 'string' && title.trim());
+          assert.equal(toasts[0].title, title);
+          assert.doesNotMatch(JSON.stringify(toasts[0]), /invitee@example\.invalid|aaaaaaaa-aaaa/);
+          if (deliveryState === 'submitted') assert.equal(toasts[0].description, text.emailSubmitted);
+          if (guidance) assert.ok(find(render(), child => child.props?.children === guidance));
+          else assert.equal(find(render(), child => child.props?.role === 'status' && child.props.children === toasts[0].title), null);
+        }
       });
     });
   });

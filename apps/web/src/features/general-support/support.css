@@ -33,6 +33,9 @@
 .support-facts dd { margin: 0; overflow-wrap: anywhere; }
 .support-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
 .support-conversation { min-inline-size: 0; display: grid; gap: 1rem; }
+.support-history { max-block-size: 52dvh; overflow-y: auto; }
+.support-history:focus-visible { outline: 3px solid var(--ring); outline-offset: .25rem; }
+.support-history > button { margin-block-start: 1rem; }
 .support-message { padding: 1.125rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--card); }
 .support-message header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .375rem .75rem; margin-block-end: .75rem; font-size: .9375rem; line-height: 1.5; }
 .support-message header span, .support-message time { color: var(--muted-foreground); }

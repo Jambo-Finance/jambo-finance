@@ -22,6 +22,7 @@ import type { AuthenticationMessages } from '@/features/authentication/messages'
 import { generalSupportLabels } from '@/features/general-support/labels';
 import { NextIntlClientProvider } from 'next-intl';
 import { useWorkspace } from './context';
+import { WorkspaceBackdrop } from './workspace-backdrop';
 import './workspace.css';
 import '@/features/authentication/screens.css';
 
@@ -129,14 +130,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     onOpenChange={open => setDrawerEpoch(open && allowed ? state.epoch : null)}>
     <div className='staff-workspace' data-admitted={allowed}>
     <a className='workspace-skip' href='#staff-content'>{labels.common.skipToContent}</a>
+    <WorkspaceBackdrop labels={labels.slideshow} active={allowed}>{slideshowControls => <>
     <header className='workspace-desktop-header'><div className='workspace-desktop-masthead'>{brand()}
-      {admission ? <NavigationPopover aria-label={labels.account.title} className='workspace-popover workspace-popover-profile' align='end' sideOffset={6}
-        open={openDesktopMenu === 'profile'} onOpenChange={open => changeDesktopMenu('profile', open)}
-        onCloseAutoFocus={event => restoreDesktopFocus('profile', event)}
-        trigger={<button type='button' className='workspace-profile-trigger'><strong>{admission.viewer.fullName ?? admission.viewer.email}</strong>
-          <span className='workspace-profile-role'>{labels.roles[admission.membership.role]}<ChevronDown size={16} aria-hidden='true' /></span></button>}>
-        {account()}
-      </NavigationPopover> : preferences()}</div>
       {allowed && <nav aria-label={labels.title} className='workspace-nav workspace-nav-top'>
         {link('/staff', labels.nav.overview)}
         {groups.map(group => <NavigationPopover key={group.name} aria-label={group.label} className='workspace-popover' align='start' sideOffset={6}
@@ -147,6 +142,13 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
         </NavigationPopover>)}
         {link('/staff/account', labels.nav.myAccount)}
       </nav>}
+      {admission ? <NavigationPopover aria-label={labels.account.title} className='workspace-popover workspace-popover-profile' align='end' sideOffset={6}
+        open={openDesktopMenu === 'profile'} onOpenChange={open => changeDesktopMenu('profile', open)}
+        onCloseAutoFocus={event => restoreDesktopFocus('profile', event)}
+        trigger={<button type='button' className='workspace-profile-trigger'><strong>{admission.viewer.fullName ?? admission.viewer.email}</strong>
+          <span className='workspace-profile-role'>{labels.roles[admission.membership.role]}<ChevronDown size={16} aria-hidden='true' /></span></button>}>
+        {account()}
+      </NavigationPopover> : preferences()}</div>
     </header>
     {allowed && <aside className='workspace-sidebar'>{brand()}{sidebarNavigation()}{account()}</aside>}
     <div className='workspace-content-column'>
@@ -155,8 +157,11 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
           {labels.common.menu}</Button></DialogTrigger>}
         {brand()}
       </header>
-      <div className='workspace-session'><StaffSessionPanel controller={controller.session} labels={staffSessionLabels[locale]}
-        enabled={!logoutPending && reauthenticationKey === null} onReauthenticate={reauthenticate} /></div>
+      <div className='workspace-session'>
+        {slideshowControls}
+        <StaffSessionPanel controller={controller.session} labels={staffSessionLabels[locale]}
+          enabled={!logoutPending && reauthenticationKey === null} onReauthenticate={reauthenticate} />
+      </div>
       <main id='staff-content' className='workspace-main'>
         {logoutPending ? <section className='workspace-access'><h1>{labels.common.signOut}</h1>
           {logoutFailed && <><p role='alert'>{labels.account.signOutUnconfirmed}</p>
@@ -183,6 +188,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
           </section>}
       </main>
     </div>
+    </>}</WorkspaceBackdrop>
     <DialogContent className='workspace-drawer' lang={locale} aria-describedby={undefined}
       onOpenAutoFocus={() => { drawerOpenedEpoch.current = state.epoch; }} onCloseAutoFocus={event => {
       if (controller.getSnapshot().phase !== 'active' || controller.getSnapshot().epoch !== drawerOpenedEpoch.current) event.preventDefault();

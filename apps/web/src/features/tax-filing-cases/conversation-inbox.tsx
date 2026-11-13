@@ -51,7 +51,7 @@ export function CaseConversationInbox({ conversations, conversation, labels, lis
 
   return <div className='conversation-inbox' data-view={selectedId ? 'thread' : 'list'}>
     <div className='conversation-inbox-panes'>
-      <div className='conversation-inbox-queue'>
+      <div className={'conversation-inbox-queue' + (selectedId ? ' support-glass' : '')}>
         {active && (list.phase !== 'ready' || currentList) ? <CaseConversationList controller={conversations} labels={listLabels}
           workflowStates={labels.workflowStates} unknownStatus={labels.unknownStatus}
           presentation='inbox' selectedId={selectedId} headingLevel={selectedId ? 2 : 1} disabled={blocked}

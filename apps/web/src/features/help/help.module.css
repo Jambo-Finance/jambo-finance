@@ -57,9 +57,14 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: .625rem;
+  border-radius: .625rem;
+  background:
+    radial-gradient(ellipse at 18% 100%, color-mix(in srgb, var(--primary) 21%, transparent), transparent 57%),
+    radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--primary) 15%, transparent), transparent 53%);
 }
 
-.task {
+.tasks .task {
+  --support-glass-opacity: 78%;
   position: relative;
   display: grid;
   align-content: start;
@@ -68,7 +73,6 @@
   padding: .9375rem 2rem .9375rem 1rem;
   border: 1px solid var(--border);
   border-radius: .625rem;
-  background: var(--landing-surface);
   color: inherit;
   text-decoration: none;
 }
@@ -76,7 +80,7 @@
 .task strong { font-size: 1.0625rem; font-weight: 600; line-height: 1.3; }
 .task span { color: var(--muted-foreground); font-size: .9375rem; line-height: 1.45; }
 .taskArrow { position: absolute; inset-block-start: .875rem; inset-inline-end: .625rem; color: var(--primary); }
-.task:hover { border-color: var(--primary); }
+.tasks .task:hover { border-color: var(--primary); }
 .task:hover strong { text-decoration: underline; text-underline-offset: .2em; }
 
 .main :is(a, summary, h1, h2, h3):focus-visible {
@@ -164,10 +168,18 @@
 .contactItems {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: start;
   gap: clamp(1rem, 2vw, 1.5rem);
   margin-block-start: 1.125rem;
+  background: radial-gradient(ellipse 24% 10rem at 20% 55%, color-mix(in srgb, var(--primary) 17%, transparent), transparent);
 }
 .contactItems article { min-width: 0; padding-block-start: .6875rem; border-block-start: 1px solid var(--border); }
+.contactItems .accountContact {
+  --support-glass-opacity: 78%;
+  padding: .6875rem .875rem .875rem;
+  border: 1px solid var(--border);
+  border-radius: .625rem;
+}
 .contactItems h3 { font-size: 1.125rem; font-weight: 600; line-height: 1.3; }
 .contactItems p, .contactItems address { margin-block-start: .4375rem; font-size: .9375rem; }
 .contactItems address { font-style: normal; }
@@ -188,7 +200,8 @@
 
 @media (max-width: 670px) {
   .openingGrid, .tasks, .reading, .contactItems { grid-template-columns: minmax(0, 1fr); }
+  .contactItems { background-position: 0 0; background-size: 100% 17rem; background-repeat: no-repeat; }
   .heroImage { grid-area: auto; aspect-ratio: 2 / 1; }
   .guideImage { aspect-ratio: 16 / 9; }
-  .task { padding-block: .6875rem; }
+  .tasks .task { padding-block: .6875rem; }
 }

@@ -1,7 +1,9 @@
 'use client';
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/controls/button';
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import { useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
@@ -11,7 +13,7 @@ import { createClientConversationClient } from './client-conversation-client';
 import { createClientConversationController, sameClientConversationBinding, type ClientConversationController } from './client-conversation-controller';
 import type { ClientConversationState } from './client-conversation-contracts';
 import { clientConversationLabels, type ClientConversationLabels } from './client-conversation-labels';
-import { ClientConversationBodySkeleton, ClientConversationHeading } from './client-conversation-skeleton';
+import { ClientConversationBack, ClientConversationBodySkeleton } from './client-conversation-skeleton';
 import { conversationLabels } from './conversation-labels';
 import { CaseReference } from './case-reference';
 import { MessageEmailDelivery } from './message-email-delivery';
@@ -93,16 +95,25 @@ export function ClientConversationView({ state, locale, labels, controller, visi
   onSend(): Promise<unknown>; onRetry(): void;
 }) {
   const replyId = useId(), headingId = useId(), hintId = useId();
+  const [detailsContainer, setDetailsContainer] = useState<HTMLDivElement | null>(null);
   const workspace = state.workspace, busy = state.sending || state.loadingMore;
   const loading = state.phase === 'idle' || state.phase === 'loading' || state.phase === 'concealed';
   const frozen = busy || state.uncertain || state.notice === 'changed';
   const date = (value: string) => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC',
   }).format(new Date(value));
-  const workflowStates: Record<string, string> = conversationLabels[locale].workflowStates;
+  const caseLabels = conversationLabels[locale];
+  const workflowStates: Record<string, string> = caseLabels.workflowStates;
   const workflow = workspace ? workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus : '';
+  const showConversation = visible && workspace;
+  const canRefresh = Boolean(showConversation) && !busy && !state.uncertain;
   return <section className='client-conversation' data-client-resource-pending={loading || undefined} aria-busy={busy}>
-    <ClientConversationHeading locale={locale} labels={labels} blocked={state.sending || state.uncertain} />
+    <div className='client-conversation-actions'>
+      <ClientConversationBack locale={locale} blocked={state.sending || state.uncertain} />
+      <Button variant='secondary' size='icon' aria-label={labels.refresh} aria-disabled={!canRefresh || undefined}
+        onClick={() => { if (canRefresh) void controller.refresh(); }}><RefreshCw aria-hidden='true' /></Button>
+    </div>
+    {!showConversation && <h1 className='sr-only'>{labels.title}</h1>}
     <span className='sr-only' role='status'>{loading ? labels.loading : ''}</span>
     {loading && <div className='client-conversation-pending' aria-busy='true'>
       <ClientConversationBodySkeleton labels={labels} />
@@ -110,16 +121,29 @@ export function ClientConversationView({ state, locale, labels, controller, visi
     {state.notice && <p className='client-conversation-notice' role={state.notice === 'replySaved' ? 'status' : 'alert'}>{labels[state.notice]}</p>}
     {(state.phase === 'error' || state.phase === 'unavailable') && <Button variant='secondary' onClick={onRetry}>{labels.retry}</Button>}
     <div ref={contentRef} hidden={!visible} className='client-conversation-private'>
-      {visible && workspace && <>
-        <div className='client-conversation-summary'>
-          <dl>
-            <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
-            <div><dt>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
-            <div><dt>{labels.status}</dt><dd>{workflow}</dd></div>
-          </dl>
-          <Button variant='secondary' disabled={busy || state.uncertain} onClick={() => void controller.refresh()}>{labels.refresh}</Button>
-        </div>
-        <section className='client-conversation-thread account-sheet' aria-labelledby={headingId}>
+      {showConversation && <>
+        <section className='client-conversation-thread support-glass support-glass-reading' aria-labelledby={headingId}>
+          <header className='client-conversation-header'>
+            <Dialog key={`${state.binding?.userId}:${state.binding?.sessionId}:${workspace.taxFilingCase.id}`}>
+              <h1><DialogTrigger type='button' className='client-conversation-title' aria-label={`${labels.title}. ${labels.details}`}>
+                {labels.title}<ChevronDown aria-hidden='true' size={18} />
+              </DialogTrigger></h1>
+              {detailsContainer && <DialogContent container={detailsContainer}
+                className='client-conversation-dialog support-glass support-glass-reading' aria-describedby={undefined}>
+                <DialogTitle>{labels.details}</DialogTitle>
+                <dl>
+                  <div><dt>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
+                  <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
+                  <div><dt>{labels.status}</dt><dd>{workflow}</dd></div>
+                </dl>
+                <DialogClose asChild><Button variant='secondary'>{caseLabels.close}</Button></DialogClose>
+              </DialogContent>}
+            </Dialog>
+            <div className='client-conversation-meta'>
+              <span><span className='sr-only'>{labels.caseReference} </span><CaseReference value={workspace.taxFilingCase.id} /></span>
+              <span className='client-conversation-status'><span className='sr-only'>{labels.status} </span>{workflow}</span>
+            </div>
+          </header>
           <h2 id={headingId}>{labels.messages}</h2>
           <div className='client-conversation-history' role='region' aria-labelledby={headingId}
             tabIndex={workspace.messages.length ? 0 : undefined}>
@@ -152,6 +176,8 @@ export function ClientConversationView({ state, locale, labels, controller, visi
               <Button variant='secondary' disabled={busy} onClick={() => void controller.checkConversation()}>{labels.checkConversation}</Button></div>
           </div>}
         </section>
+        {/* Keep portaled details inside the content hidden synchronously on concealment. */}
+        <div ref={setDetailsContainer} />
       </>}
     </div>
   </section>;

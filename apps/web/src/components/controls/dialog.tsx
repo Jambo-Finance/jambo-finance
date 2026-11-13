@@ -17,6 +17,7 @@ export type DialogFocusReturn = {
 };
 
 type DialogContentProps = ComponentProps<typeof Primitive.Content> & {
+  container?: HTMLElement;
   overlayClassName?: string;
   dismissOnInteractOutside?: boolean;
   returnFocus?: DialogFocusReturn;
@@ -31,9 +32,9 @@ function focusTarget(target: HTMLElement | null) {
 
 /** Shared presentation over the same Radix primitive used by shadcn Dialog.
  * Dialogs without a Trigger can provide an opener and a stable fallback. */
-export function DialogContent({ className, overlayClassName, dismissOnInteractOutside = false, returnFocus,
+export function DialogContent({ className, container, overlayClassName, dismissOnInteractOutside = false, returnFocus,
   onCloseAutoFocus, onInteractOutside, ...props }: DialogContentProps) {
-  return <Primitive.Portal>
+  return <Primitive.Portal container={container}>
     <Primitive.Overlay className={mergeTailwindClassNames('dialog-overlay', overlayClassName)} />
     <Primitive.Content {...props} className={mergeTailwindClassNames('dialog-content', className)}
       onCloseAutoFocus={event => {

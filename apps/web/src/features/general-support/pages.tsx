@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
 import { Timestamp } from '@/components/formatting/timestamp';
@@ -12,6 +12,7 @@ import { useClientAccount } from '../client-account/context';
 import { connectGeneralSupportBoundary, type SupportParent } from './boundary';
 import type { AccessMember, Binding, Message, StaffIdentity } from './contracts';
 import { createGeneralSupportController, type GeneralSupportController, type SupportSnapshot } from './controller';
+import { clearSupportHistory, rememberSupportHistory, restoreSupportHistory } from './history-position';
 import { createGeneralSupportClient } from './http-client';
 import { generalSupportLabels, type GeneralSupportLabels } from './labels';
 import './support.css';
@@ -23,9 +24,22 @@ function sameBinding(a: Binding | null, b: Binding | null) {
 }
 type Perform = (target: 'composer' | 'heading', action: () => Promise<unknown>, confirmed?: boolean) => Promise<void>;
 
+type SupportPageParent = SupportParent & { historyOwner: object; signInId(): string | null };
+
+function historyScope(parent: SupportPageParent, state: SupportSnapshot, locale: Locale, ticketId?: string) {
+  const { binding, view } = state;
+  const signInId = parent.signInId();
+  if (!ticketId || state.phase !== 'ready' || !view || view.ticket.id !== ticketId || !binding || !signInId
+    || !sameBinding(parent.binding(), binding)) return null;
+  return JSON.stringify([locale, ticketId, binding.mode, binding.userId, binding.sessionId, signInId,
+    binding.manageAccess, view.permissions.staffRevision, view.permissions.membershipRevision]);
+}
+
 export function StaffGeneralSupportPage({ ticketId }: { ticketId?: string }) {
   const { controller, locale, state: workspaceState } = useWorkspace();
-  const parent = useMemo<SupportParent>(() => ({
+  const parent = useMemo<SupportPageParent>(() => ({
+    historyOwner: controller,
+    signInId: () => controller.getSnapshot().admission?.sessionPolicy.signInId ?? null,
     binding() {
       const state = controller.getSnapshot(), session = controller.session.getSnapshot();
       const admission = state.admission;
@@ -49,7 +63,9 @@ export function StaffGeneralSupportPage({ ticketId }: { ticketId?: string }) {
 
 export function CustomerGeneralSupportPage({ ticketId }: { ticketId?: string }) {
   const { controller, locale, intakeLabels } = useClientAccount();
-  const parent = useMemo<SupportParent>(() => ({
+  const parent = useMemo<SupportPageParent>(() => ({
+    historyOwner: controller,
+    signInId: () => controller.getSnapshot().profile?.session.signInId ?? null,
     binding() {
       const state = controller.getSnapshot(), session = controller.session.getSnapshot();
       if (state.phase !== 'active' || state.reauthenticationKey !== null || !state.profile || !currentSession(session.phase)) return null;
@@ -65,10 +81,11 @@ export function CustomerGeneralSupportPage({ ticketId }: { ticketId?: string }) 
 }
 
 function SupportPage({ parent, locale, mode, ticketId }: {
-  parent: SupportParent; locale: Locale; mode: Binding['mode']; ticketId?: string;
+  parent: SupportPageParent; locale: Locale; mode: Binding['mode']; ticketId?: string;
 }) {
   const router = useRouter();
   const privateContent = useRef<HTMLDivElement>(null);
+  const history = useRef<HTMLElement>(null);
   const retryButton = useRef<HTMLButtonElement>(null);
   const focusIntent = useRef<{ binding: Binding; target: 'composer' | 'heading'; boundary: number } | null>(null);
   const focusBoundary = useRef(0);
@@ -81,17 +98,38 @@ function SupportPage({ parent, locale, mode, ticketId }: {
   useLayoutEffect(() => controller.subscribe(() => {
     const current = controller.getSnapshot();
     if (current.phase !== 'ready' && privateContent.current) privateContent.current.hidden = true;
+    if (current.phase === 'unavailable') clearSupportHistory(parent.historyOwner);
     if (current.phase === 'concealed' || current.phase === 'unavailable') {
       focusBoundary.current++; focusIntent.current = null;
     }
-  }), [controller]);
+  }), [controller, parent]);
+  useLayoutEffect(() => {
+    if (!ticketId) clearSupportHistory(parent.historyOwner);
+    function rememberBeforeConcealment() {
+      const region = history.current;
+      if (!document.hidden || !region || privateContent.current?.hidden !== false) return;
+      const scope = historyScope(parent, controller.getSnapshot(), locale, ticketId);
+      if (scope) rememberSupportHistory(parent.historyOwner, scope, region);
+    }
+    document.addEventListener('visibilitychange', rememberBeforeConcealment, true);
+    return () => document.removeEventListener('visibilitychange', rememberBeforeConcealment, true);
+  }, [controller, parent, locale, ticketId]);
   useEffect(() => connectGeneralSupportBoundary(parent, controller, ticketId, document), [parent, controller, ticketId]);
   useLayoutEffect(() => {
-    const current = parent.binding(), bound = state.binding;
-    if (privateContent.current) privateContent.current.hidden = !(state.phase === 'ready' && current && bound
-      && !document.hidden && current.userId === bound.userId && current.sessionId === bound.sessionId
-      && current.generation === bound.generation && current.mode === bound.mode && current.manageAccess === bound.manageAccess);
+    if (privateContent.current) privateContent.current.hidden = !(state.phase === 'ready'
+      && !document.hidden && sameBinding(parent.binding(), state.binding));
   }, [parent, state.phase, state.binding]);
+  useLayoutEffect(() => {
+    const region = history.current;
+    if (!region || document.hidden || privateContent.current?.hidden !== false || controller.getSnapshot() !== state
+      || state.busy || state.loadingMore || state.uncertain || state.refreshRequired) return;
+    const scope = historyScope(parent, state, locale, ticketId);
+    if (!scope) return;
+    // Refill a previously visited page through the normal authorized cursor.
+    if (restoreSupportHistory(parent.historyOwner, scope, region, state.notice ? null : state.view?.nextAfter ?? null) === 'more') {
+      void controller.moreMessages();
+    }
+  }, [controller, parent, state, locale, ticketId]);
   useLayoutEffect(() => {
     const intent = focusIntent.current;
     if (!intent) return;
@@ -155,7 +193,8 @@ function SupportPage({ parent, locale, mode, ticketId }: {
             {state.accessOpen ? labels.closeAccess : labels.manageAccess}</Button>}
         </div>
         {state.accessOpen && <AccessPanel state={state} controller={controller} labels={labels} disabled={busy} perform={perform} />}
-        {state.view ? <TicketDetail state={state} controller={controller} labels={labels} locale={locale} disabled={busy} perform={perform} /> : <>
+        {state.view ? <TicketDetail state={state} controller={controller} labels={labels} locale={locale}
+          disabled={busy} perform={perform} history={history} /> : <>
           {mode === 'requester' && <CreateRequest state={state} controller={controller} labels={labels} disabled={busy}
             onCreate={() => void perform('composer', () => controller.create())} />}
           <section className='support-list-section' aria-labelledby='general-support-list-title'>
@@ -209,8 +248,9 @@ function CreateRequest({ state, controller, labels, disabled, onCreate }: {
     </form>
   </section>;
 }
-function TicketDetail({ state, controller, labels, locale, disabled, perform }: {
+function TicketDetail({ state, controller, labels, locale, disabled, perform, history }: {
   state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; locale: Locale; disabled: boolean; perform: Perform;
+  history: RefObject<HTMLElement | null>;
 }) {
   const view = state.view!;
   const assignmentId = useId();
@@ -225,25 +265,27 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform }: 
           <div><dt>{labels.assignedTo}</dt><dd><StaffName person={view.ticket.assignee} labels={labels} /></dd></div></>}
       </dl>
     </header>
-    <div className='support-detail-grid'><section className='support-conversation' aria-label={labels.message}>
-      <ol className='support-messages'>{view.messages.flatMap((message, index) => {
-        const previous = view.messages[index - 1];
-        const gap = previous && BigInt(message.number) > BigInt(previous.number) + BigInt(1);
-        return [gap && <li key={`gap-${previous.number}-${message.number}`} className='support-message-gap'>
-          <Button variant='secondary' disabled={disabled || !view.nextAfter} onClick={() => void controller.moreMessages()}>{labels.earlierMessages}</Button>
-        </li>, <li key={message.id} className='support-message'>
-          <header><MessageAuthor message={message} viewer={state.binding!.userId} labels={labels} />
-            <Timestamp value={message.createdAt} locale={locale} /></header><p className='support-message-body'>{message.body}</p>
-        </li>];
-      })}</ol>
-      {view.nextAfter && !hasGaps && <Button variant='secondary' disabled={disabled} onClick={() => void controller.moreMessages()}>{labels.earlierMessages}</Button>}
+    <div className='support-detail-grid'><div className='support-conversation'>
+      <section ref={history} className='support-history' tabIndex={0} aria-label={labels.message}>
+        <ol className='support-messages'>{view.messages.flatMap((message, index) => {
+          const previous = view.messages[index - 1];
+          const gap = previous && BigInt(message.number) > BigInt(previous.number) + BigInt(1);
+          return [gap && <li key={`gap-${previous.number}-${message.number}`} className='support-message-gap'>
+            <Button variant='secondary' disabled={disabled || !view.nextAfter} onClick={() => void controller.moreMessages()}>{labels.earlierMessages}</Button>
+          </li>, <li key={message.id} className='support-message' data-support-message-number={message.number}>
+            <header><MessageAuthor message={message} viewer={state.binding!.userId} labels={labels} />
+              <Timestamp value={message.createdAt} locale={locale} /></header><p className='support-message-body'>{message.body}</p>
+          </li>];
+        })}</ol>
+        {view.nextAfter && !hasGaps && <Button variant='secondary' disabled={disabled} onClick={() => void controller.moreMessages()}>{labels.earlierMessages}</Button>}
+      </section>
       {view.ticket.status === 'resolved' && <p className='support-secondary'>{labels.resolvedHint}</p>}
       <form name='general-support-reply' className='support-compose' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
         <MessageField label={labels.reply} value={state.body} disabled={disabled} data-support-focus='composer' onChange={body => controller.edit({ body })} />
         <p className='support-secondary'>{labels.privacy}</p>
         <Button type='submit' disabled={disabled}>{state.busy ? labels.saving : labels.sendReply}</Button>
       </form>
-    </section>
+    </div>
       <aside className='support-ticket-actions' aria-label={labels.actions}>
         {state.binding?.mode === 'staff' && view.permissions.resolve && view.ticket.status === 'open'
           && <Button disabled={disabled} onClick={() => void perform('heading', () => controller.resolve())}>{labels.resolve}</Button>}

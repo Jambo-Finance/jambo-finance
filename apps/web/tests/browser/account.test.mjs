@@ -2696,8 +2696,12 @@ async function runAccountPageChecks() {
       const controls = {
         Button: props => React.createElement('button', { type: props.type, disabled: props.disabled, onClick: props.onClick, ref: props.ref }, props.children),
       };
+      const { Dialog } = require('radix-ui');
       const mapped = {
         react: React, 'react/jsx-runtime': require('react/jsx-runtime'), '@/components/controls/button': controls,
+        'lucide-react': require('lucide-react'),
+        '@/components/controls/dialog': { Dialog: Dialog.Root, DialogTrigger: Dialog.Trigger, DialogClose: Dialog.Close,
+          DialogContent: Dialog.Content, DialogTitle: Dialog.Title },
         '@/localization/navigation': { Link: ({ children, ...props }) => {
           delete props.prefetch;
           return React.createElement('a', props, children);
@@ -2748,7 +2752,7 @@ async function runAccountPageChecks() {
       test('both client locales render one heading, actual author, escaped text and an accessible composer without staff tools', () => {
         for (const locale of ['en', 'sw']) {
           const html = render(locale);
-          assert.equal((html.match(/<h1>/g) ?? []).length, 1);
+          assert.equal((html.match(/<h1\b/g) ?? []).length, 1);
           assert.ok(html.includes(catalogs[locale].title)); assert.match(html, /Synthetic Support Full Name/);
           assert.match(html, /<label for="[^"]+">/); assert.match(html, /<textarea[^>]+aria-describedby=/);
           assert.match(html, /datetime="2026-11-09T12:00:00.000Z"/i);
@@ -2764,8 +2768,19 @@ async function runAccountPageChecks() {
           assert.ok(!html.includes(catalogs[locale].concealed));
           assert.match(html, /href="\/dashboard"/);
           assert.match(html, /aria-busy="true"/);
-          assert.match(html, /class="client-conversation-thread account-sheet"/);
+          assert.match(html, /class="client-conversation-thread support-glass support-glass-reading"/);
+          assert.doesNotMatch(html, /aria-haspopup="dialog"/);
           assert.match(html, /hidden=""/);
+        }
+      });
+
+      test('an admitted client can open localized Case details from the glass thread heading', () => {
+        for (const locale of ['en', 'sw']) {
+          const html = render(locale);
+          assert.match(html, /<h1><button[^>]+aria-haspopup="dialog"/);
+          assert.ok(html.includes(catalogs[locale].details));
+          assert.ok(html.includes(caseId));
+          assert.match(html, /class="client-conversation-status"/);
         }
       });
 

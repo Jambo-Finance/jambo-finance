@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
 import { Button } from '@/components/controls/button';
-import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
+import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import type { ConversationController } from './conversation-controller';
 import type { ConversationLabels, ConversationState, SupportTeamPage } from './conversation-contracts';
 import { CaseReference } from './case-reference';
@@ -84,6 +84,11 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
 
   const workspace = state.workspace;
   const team = workspace.supportTeam;
+  const primary = team?.members.find(member => member.supportRole === 'primary');
+  const status = labels.workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus;
+  const detailsLabel = clientConversationLabels[locale === 'sw' ? 'sw' : 'en'].details;
+  const facts = embedded && <CaseConversationFacts record={workspace.taxFilingCase} labels={labels} status={status}
+    primary={primary ? primary.fullName ?? labels.missingName : undefined} />;
   const canReply = Boolean(workspace.permissions.staffReply);
   const canonicalDraft = state.draft.replace(/\r\n?/g, '\n').trim();
   const frozenReply = state.sending || state.replyUncertain;
@@ -103,7 +108,11 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
 
   return (
     <section className={'filing-workspace' + (embedded ? ' filing-workspace-embedded' : '')} lang={locale} data-phase='ready' data-testid='workspace'>
-      <div className='filing-workspace-content' data-testid='workspace-content'>
+      {embedded && <aside className='filing-workspace-details support-glass support-glass-reading' aria-label={detailsLabel}>
+        <h2>{detailsLabel}</h2>
+        {facts}
+      </aside>}
+      <div className={'filing-workspace-content' + (embedded ? ' support-glass support-glass-reading' : '')} data-testid='workspace-content'>
         <header className='filing-workspace-header'>
           <div className='filing-workspace-toolbar'>
             {backNavigation && <div className='filing-workspace-back'>{backNavigation}</div>}
@@ -112,15 +121,17 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
               trigger={teamTrigger} />}
           </div>
           <div className='filing-workspace-title'>
-            <h1>{labels.caseReference}</h1>
-            <span className='filing-workspace-status'>{labels.workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus}</span>
+            {embedded ? <CaseConversationDetails key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
+              reference={workspace.taxFilingCase.id} label={detailsLabel} closeLabel={labels.close}>{facts}</CaseConversationDetails>
+              : <h1>{labels.caseReference}</h1>}
+            <span className='filing-workspace-status'>{status}</span>
           </div>
-          <dl className='filing-workspace-metadata'>
+          {!embedded && <dl className='filing-workspace-metadata'>
             <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
             <div className='filing-workspace-reference'><dt className='filing-case-visually-hidden'>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
-          </dl>
-          {team?.members.some(member => member.supportRole === 'primary') && <p className='filing-workspace-primary'>
-            <span>{labels.primary}: </span><strong>{team.members.find(member => member.supportRole === 'primary')!.fullName ?? labels.missingName}</strong>
+          </dl>}
+          {!embedded && primary && <p className='filing-workspace-primary'>
+            <span>{labels.primary}: </span><strong>{primary.fullName ?? labels.missingName}</strong>
           </p>}
         </header>
 
@@ -169,7 +180,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
             }}>
               <h2 ref={replyHeading} tabIndex={-1}>{labels.reply}</h2>
               <label className='filing-case-visually-hidden' htmlFor={id + '-reply'}>{labels.reply}</label>
-              <textarea id={id + '-reply'} value={state.draft} rows={4} placeholder={labels.replyPlaceholder}
+              <textarea id={id + '-reply'} value={state.draft} rows={embedded ? 2 : 4} placeholder={labels.replyPlaceholder}
                 disabled={!canReply || frozenReply || Boolean(state.revocation.target) || state.picker.uncertain} required aria-invalid={Boolean(draftError)}
                 aria-describedby={draftError ? id + '-reply-error' : undefined}
                 onChange={(event) => controller.setDraft(event.target.value)} data-testid='reply-body' />
@@ -194,6 +205,39 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
       </div>
     </section>
   );
+}
+
+function CaseConversationFacts({ record, labels, status, primary }: {
+  record: NonNullable<ConversationState['workspace']>['taxFilingCase'];
+  labels: ConversationLabels; status: string; primary: string | undefined;
+}) {
+  return <dl className='filing-workspace-details-facts'>
+    <div><dt>{labels.caseReference}</dt><dd><CaseReference value={record.id} /></dd></div>
+    <div><dt>{labels.status}</dt><dd>{status}</dd></div>
+    <div><dt>{labels.taxYear}</dt><dd>{record.taxYear}</dd></div>
+    <div><dt>{labels.primary}</dt><dd>{primary ?? labels.noSupport}</dd></div>
+  </dl>;
+}
+
+function CaseConversationDetails({ reference, label, closeLabel, children }: {
+  reference: string; label: string; closeLabel: string; children: ReactNode;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [container, setContainer] = useState<HTMLElement | null>(null);
+
+  return <Dialog open={container !== null} onOpenChange={open => {
+    setContainer(open ? trigger.current?.closest<HTMLElement>('.filing-workspace-embedded') ?? null : null);
+  }}>
+    <h1><DialogTrigger ref={trigger} className='filing-workspace-details-trigger'>
+      <span className='filing-case-visually-hidden'>{label}: </span><CaseReference value={reference} />
+      <span className='filing-workspace-details-chevron' aria-hidden='true' />
+    </DialogTrigger></h1>
+    {container && <DialogContent container={container} className='filing-workspace filing-workspace-details-dialog support-glass support-glass-reading'
+      overlayClassName='filing-workspace-details-overlay' aria-describedby={undefined}>
+      <header><DialogTitle>{label}</DialogTitle><DialogClose asChild><Button variant='secondary'>{closeLabel}</Button></DialogClose></header>
+      {children}
+    </DialogContent>}
+  </Dialog>;
 }
 
 function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger }: {

@@ -5107,7 +5107,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
     const started = Date.now();
     const state = { viewer: role === 'client' ? 'synthetic-requester' : `synthetic-${role}`, role,
       sessionId: 'synthetic-native-session', active: true, locked: false, generalSupport: true,
-      lastActivity: started, policyRevision: 1, nextWrite: 'normal', readGate: null,
+      lastActivity: started, policyRevision: 1, nextWrite: 'normal', readGate: null, statusGate: null,
       staffAccess: false, accessRevision: 0 };
     const calls = [], writeBodies = [], receipts = new Map();
     const tickets = new Map([[ticketId, { id: ticketId, subject: 'I need help opening my account settings', status: 'open', revision: 1,
@@ -5137,8 +5137,9 @@ export default async function Layout({children,params}:{children:ReactNode;param
       const url = new URL(request.url);
       const envelope = request.postData ? JSON.parse(request.postData) : null;
       const input = envelope?.input ?? {};
-      calls.push({ path: url.pathname, method: request.method, operation: envelope?.operation ?? null });
+      calls.push({ path: url.pathname, method: request.method, operation: envelope?.operation ?? null, after: input.after ?? null });
       if (/\/api\/(?:account|staff-workspace)\/session\/(?:status|activity|lock)$/.test(url.pathname)) {
+        if (url.pathname.endsWith('/status') && state.statusGate) await state.statusGate.promise;
         if (url.pathname.endsWith('/activity')) { state.lastActivity = Date.now(); state.policyRevision++; }
         if (url.pathname.endsWith('/lock')) { state.locked = true; state.policyRevision++; }
         return { value: policy(), status: 200 };
@@ -5274,7 +5275,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
     const before = await hashes();
     const receipt = { scope: 'Actual routed general-support React module composed in real Account/Staff frames; synthetic HTTP DTOs only.',
       limits: ['No native Auth ceremony, account, database, permissions activation, email, provider or deployment.',
-        'Visibility events and select changes are synthetic; text entry, clicks and Tab keys use browser CDP input.',
+        'Tab returns use actual Chrome visibility. Select changes are synthetic; text entry, clicks and Tab keys use browser CDP input.',
         'No screen reader, physical device, native-language, performance or live notification acceptance.'],
       node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flowScreenshots: [], flows: [],
       resources: { publicOrigin, temporaryDirectory, serverPid: child.pid, browserProfile: null,
@@ -5316,6 +5317,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
       return { model, page, goto, async close() {
         closing = true; stopFetch();
         model.state.readGate?.resolve(); model.state.readGate = null;
+        model.state.statusGate?.resolve(); model.state.statusGate = null;
         await page.send('Fetch.disable');
         await Promise.allSettled([...outstanding]);
         receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
@@ -5498,35 +5500,83 @@ export default async function Layout({children,params}:{children:ReactNode;param
           receipt.flows.push({ name: 'expected-viewer rejection conceals ticket facts and prevents stale account write' });
         } finally { await mismatch.close(); }
 
-        const guarded = await scenario({ role: 'client' });
-        try {
-          await guarded.goto('/en/account/support/' + ticketId);
-          await waitFor(guarded.page, () => !!document.querySelector('form[name="general-support-reply"]'));
-          // Native Tab key moves focus among rendered usable controls.
-          await guarded.page.eval(() => document.querySelector('form[name="general-support-reply"] textarea').focus());
-          await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-          await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-          const focus = await guarded.page.eval(() => { const node = document.activeElement; const rect = node.getBoundingClientRect();
-            return { tag: node.tagName, disabled: !!node.disabled, visible: rect.width > 0 && rect.height > 0 }; });
-          assert.equal(focus.visible, true); assert.equal(focus.disabled, false); assert.notEqual(focus.tag, 'BODY');
-          await guarded.page.eval(() => {
-            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
-            Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
-            document.dispatchEvent(new Event('visibilitychange'));
-          });
-          await waitFor(guarded.page, selector => !document.querySelector(selector), moduleSelector);
-          const gate = deferred(); guarded.model.state.readGate = gate;
-          await guarded.page.eval(() => {
-            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
-            Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-            document.dispatchEvent(new Event('visibilitychange'));
-          });
-          await delay(150);
-          assert.equal(await guarded.page.eval(() => !!document.querySelector('form[name="general-support-reply"]')), false);
-          guarded.model.state.readGate = null; gate.resolve();
-          await waitFor(guarded.page, () => !!document.querySelector('form[name="general-support-reply"]'));
-          receipt.flows.push({ name: 'real Tab focus; hidden-tab conceal; held-read restore', focus });
-        } finally { await guarded.close(); }
+        function readingPosition(top) {
+          const history = document.querySelector('.support-history');
+          if (!history?.getClientRects().length) return null;
+          if (top !== undefined) history.scrollTop = top;
+          const edge = history.getBoundingClientRect().top;
+          const visible = [...history.querySelectorAll('[data-support-message-number]')]
+            .find(message => message.getBoundingClientRect().bottom > edge);
+          return { top: history.scrollTop, message: visible?.dataset.supportMessageNumber,
+            offset: visible && Math.round(visible.getBoundingClientRect().top - edge) };
+        }
+
+        for (const [role, width, height] of [['client', 1440, 900], ['staff', 390, 844]]) {
+          const guarded = await scenario({ role, width, height });
+          const parentPath = role === 'client' ? '/api/account/session/status' : '/api/staff-workspace/session/status';
+          const operation = role === 'client' ? 'read' : 'readStaff';
+          const base = role === 'client' ? '/en/account/support' : '/en/staff/work/general-support';
+          const messages = guarded.model.messages.get(ticketId);
+          for (let number = 2; number <= 50; number++) {
+            messages.push({ ...messages[0], id: identifier(number), number: String(number),
+              body: `Synthetic history message ${number}.` });
+          }
+          const statusGate = deferred(), readGate = deferred();
+          let covering;
+          try {
+            await guarded.goto(`${base}/${ticketId}`);
+            const composer = 'form[name="general-support-reply"] textarea';
+            await waitFor(guarded.page, selector => !!document.querySelector(selector), composer);
+            await guarded.page.eval(selector => document.querySelector(selector).focus(), composer);
+            await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+            await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+            assert.equal(await guarded.page.eval(() => document.activeElement !== document.body
+              && !document.activeElement.disabled && document.activeElement.getClientRects().length > 0), true);
+            if (role === 'staff') {
+              await clickText(guarded.page, catalog.en.earlierMessages);
+              await waitFor(guarded.page, () => !!document.querySelector('[data-support-message-number="50"]'));
+            }
+            const position = await guarded.page.eval(readingPosition, role === 'staff' ? 100_000 : 140);
+            if (role === 'staff') assert.ok(Number(position.message) > 25);
+            else assert.equal(position.top, 140);
+
+            ({ targetId: covering } = await browser.send('Target.createTarget',
+              { url: 'about:blank', newWindow: false, background: false }));
+            await browser.send('Target.activateTarget', { targetId: covering });
+            await waitFor(guarded.page, () => document.hidden && !document.querySelector('.support-history')?.getClientRects().length);
+
+            const firstCall = guarded.model.calls.length;
+            const returnCalls = () => guarded.model.calls.slice(firstCall);
+            guarded.model.state.statusGate = statusGate;
+            guarded.model.state.readGate = readGate;
+            await guarded.page.send('Page.bringToFront');
+            for (let deadline = Date.now() + 10_000; !returnCalls().some(call => call.path === parentPath)
+              && Date.now() < deadline; ) await delay(20);
+            assert.equal(returnCalls().some(call => call.path === parentPath), true);
+            assert.equal(returnCalls().some(call => call.operation === operation), false);
+            assert.equal(await guarded.page.eval(readingPosition), null);
+
+            guarded.model.state.statusGate = null; statusGate.resolve();
+            for (let deadline = Date.now() + 10_000; !returnCalls().some(call => call.operation === operation)
+              && Date.now() < deadline; ) await delay(20);
+            assert.equal(returnCalls().some(call => call.operation === operation), true);
+            assert.equal(await guarded.page.eval(readingPosition), null);
+
+            guarded.model.state.readGate = null; readGate.resolve();
+            await waitFor(guarded.page, number => !!document.querySelector(
+              `[data-support-message-number="${number}"]`)?.getClientRects().length, position.message);
+            assert.deepEqual(await guarded.page.eval(readingPosition), position);
+            assert.equal(returnCalls().filter(call => call.path === parentPath).length, 1);
+            assert.deepEqual(returnCalls().filter(call => call.operation === operation).map(call => call.after),
+              role === 'staff' ? [null, '25'] : [null]);
+            receipt.flows.push({ name: 'real tab return restores the ticket reading position after both access checks',
+              role, width, height, position });
+          } finally {
+            statusGate.resolve(); readGate.resolve();
+            if (covering) await browser.send('Target.closeTarget', { targetId: covering });
+            await guarded.close();
+          }
+        }
       }
       assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
       const after = await hashes(); receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);

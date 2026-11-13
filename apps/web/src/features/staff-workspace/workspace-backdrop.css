@@ -1,0 +1,68 @@
+.workspace-backdrop {
+  position: fixed;
+  z-index: -1;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.workspace-backdrop::after {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  background: light-dark(rgb(69 37 65 / .02), rgb(25 13 35 / .23));
+}
+
+.workspace-backdrop-photo {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+}
+
+.workspace-backdrop-photo[data-current] {
+  z-index: 1;
+  opacity: 1;
+}
+
+.workspace-backdrop-photo[data-previous] {
+  opacity: 1;
+}
+
+.workspace-backdrop-photo img {
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  object-position: var(--workspace-photo-position, 32% 57%);
+}
+
+.workspace-backdrop-photo[data-photo='team'] { --workspace-photo-position: 37% 53%; }
+.workspace-backdrop-photo[data-photo='review'] { --workspace-photo-position: 53% 48%; }
+.workspace-backdrop-photo[data-photo='planning'] { --workspace-photo-position: 38% 49%; }
+.workspace-backdrop-photo[data-photo='evening'] { --workspace-photo-position: 23% 55%; }
+
+.workspace-slideshow-controls {
+  display: flex;
+  align-items: center;
+  justify-self: start;
+  inline-size: fit-content;
+  border-radius: .75rem;
+}
+
+.workspace-slideshow-controls > button {
+  border-color: transparent;
+  background: transparent;
+  color: inherit;
+}
+
+.workspace-slideshow-controls > button:hover { background: color-mix(in srgb, var(--primary) 12%, transparent); }
+.workspace-slideshow-controls > button svg { inline-size: 1rem; block-size: 1rem; }
+.workspace-slideshow-count { white-space: nowrap; font-size: .8125rem; font-variant-numeric: tabular-nums; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .workspace-backdrop-photo { transition: opacity .65s ease; }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .workspace-backdrop, .workspace-slideshow-controls { display: none; }
+}

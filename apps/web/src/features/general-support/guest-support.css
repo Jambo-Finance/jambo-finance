@@ -1,23 +1,68 @@
 .guest-support-page { min-block-size: 100dvh; background: var(--background); color: var(--foreground); }
-.guest-support-main { inline-size: min(100%, 62rem); margin-inline: auto; padding: clamp(1.25rem, 4vw, 3rem); padding-block-end: 4rem; }
-.guest-support-flow { min-inline-size: 0; }
+.guest-support-main { position: relative; isolation: isolate; padding: clamp(1.25rem, 4vw, 3rem); padding-block-end: 4rem; }
+.guest-support-backdrop {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: -1;
+  block-size: min(100%, 37rem);
+  pointer-events: none;
+  mask-image: linear-gradient(#000 35%, transparent);
+}
+.guest-support-backdrop img { object-fit: cover; object-position: 50% 48%; }
+.guest-support-flow { inline-size: min(100%, 56rem); margin-inline: auto; }
+.guest-support-panel {
+  min-inline-size: 0;
+  padding: clamp(1rem, 2.4vw, 1.625rem);
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  --form-field-surface: var(--landing-surface);
+}
+.guest-support-content { inline-size: min(100%, 42rem); justify-self: center; }
 .guest-support-content[data-pending] { block-size: var(--guest-support-content-height, auto); overflow: clip; overflow-anchor: none; }
 .guest-support-content[data-pending] > [data-guest-support-skeleton] { position: sticky; inset-block-start: 1rem; }
-.guest-support-heading { display: grid; gap: .875rem; margin-block-end: .5rem; }
+.guest-support-heading { display: grid; gap: .875rem; margin-block-end: .5rem; inline-size: min(100%, 34rem); }
 .guest-support-heading p { max-inline-size: 65ch; }
+.guest-support-flow > .support-back { padding-inline: .75rem; border-radius: .625rem; background: var(--background); }
+.guest-support-flow > .support-notice, .guest-support-flow > button { justify-self: start; }
 .guest-support-step { display: grid; gap: 1.125rem; min-inline-size: 0; }
 .guest-support-step form { display: grid; gap: 1rem; }
 .guest-support-step button { justify-self: start; }
 .guest-support-choice { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .75rem 1.5rem; }
 .guest-support-choice legend { font-weight: 500; margin-block-end: .5rem; line-height: 1.5; }
-.guest-support-choice label { min-block-size: 2.75rem; display: flex; align-items: center; gap: .625rem; cursor: pointer; line-height: 1.5; }
+.guest-support-choice :is(label, .guest-support-choice-placeholder) { min-block-size: 2.75rem; display: flex; align-items: center; gap: .625rem; line-height: 1.5; }
+.guest-support-choice label { cursor: pointer; }
 .guest-support-choice input { inline-size: 1.25rem; block-size: 1.25rem; accent-color: var(--primary); }
 .guest-support-choice input:focus-visible { outline: 3px solid var(--ring); outline-offset: 2px; }
 .guest-support-access { display: grid; gap: .625rem; border-block: 1px solid var(--border); padding-block: 1.125rem; margin-block-end: .5rem; }
 .guest-support-access .support-actions { margin-block-end: 0; }
+.guest-support-flow .support-compose { margin-block-end: 0; }
+.guest-support-flow .support-message { inline-size: fit-content; max-inline-size: min(100%, 48ch); }
+.guest-support-flow .support-message[data-own='true'] {
+  justify-self: end;
+  background: color-mix(in srgb, var(--landing-surface) 87%, var(--primary));
+}
+.guest-support-reply {
+  gap: .5rem;
+  padding: .75rem;
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  background: var(--landing-surface);
+}
+.guest-support-reply textarea { max-block-size: 25dvh; padding-block: .5rem; }
+.guest-support-reply .support-secondary { font-size: .875rem; line-height: 1.4; }
+@media (min-height: 34rem) {
+  form.guest-support-reply {
+    position: sticky;
+    inset-block-end: max(.5rem, env(safe-area-inset-bottom));
+    z-index: 1;
+  }
+}
 .guest-support-reference { display: grid; gap: .375rem; }
 .guest-support-reference code { user-select: all; overflow-wrap: anywhere; font-size: .9375rem; }
 .guest-support-skip { position: absolute; inset-block-start: .5rem; inset-inline-start: .5rem; transform: translateY(-200%); padding: .75rem 1rem; background: var(--background); color: var(--foreground); }
 .guest-support-skip:focus { transform: none; z-index: 10; outline: 3px solid var(--ring); outline-offset: 2px; }
 .guest-support-flow [data-guest-focus='heading']:focus, .guest-support-flow h1:focus { outline: 3px solid var(--ring); outline-offset: .25rem; }
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .guest-support-backdrop { display: none; }
+}
 @media (forced-colors: active) { .guest-support-access { border-color: CanvasText; } }

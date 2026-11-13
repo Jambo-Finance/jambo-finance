@@ -3,13 +3,32 @@
 .conversation-inbox-queue,.conversation-inbox-detail{min-width:0}
 .conversation-inbox[data-view=thread] .conversation-inbox-queue,
 .conversation-inbox[data-view=list] .conversation-inbox-detail{display:none}
+.conversation-inbox[data-view=thread] .conversation-inbox-panes {
+ position:relative;
+ padding:clamp(.625rem,1.7cqi,1.25rem);
+}
+.conversation-inbox[data-view=thread] .conversation-inbox-panes > * {position:relative}
 .conversation-inbox-closed{display:grid;gap:1rem;align-content:start;min-height:14rem}
 .conversation-inbox-back{display:inline-flex;align-items:center;min-height:2.75rem;padding:.5rem 0;color:var(--foreground);text-decoration:none;font-size:.875rem;line-height:1.5}
 .conversation-inbox-back:hover{color:var(--primary);text-decoration:underline;text-underline-offset:.25rem}
 .conversation-inbox-back[aria-disabled=true]{opacity:.55;cursor:not-allowed}
+
 @container conversation-inbox (min-width:42.5rem){
- .conversation-inbox[data-view=thread] .conversation-inbox-panes{display:grid;grid-template-columns:minmax(15.25rem,18rem) minmax(0,1fr);align-items:stretch;min-height:35rem;border:1px solid var(--border);border-radius:.625rem;overflow:clip;background:var(--muted)}
- .conversation-inbox[data-view=thread] .conversation-inbox-queue{display:block;padding:.75rem;border-inline-end:1px solid var(--border)}
- .conversation-inbox[data-view=thread] .conversation-inbox-detail{padding:1.125rem 1.5rem 1.5rem}
+ .conversation-inbox[data-view=thread] .conversation-inbox-panes{display:grid;grid-template-columns:clamp(13rem,22cqi,16rem) minmax(0,1fr);gap:clamp(.75rem,1.5cqi,1.25rem);align-items:start;min-height:35rem}
+ .conversation-inbox[data-view=thread] .conversation-inbox-queue{display:block;padding:.875rem;border-radius:1rem}
  .conversation-inbox[data-view=thread] .conversation-inbox-back{display:none}
+ .conversation-inbox[data-view=thread] .case-conversation-list-heading{gap:.5rem;padding-block-end:.75rem}
+ .conversation-inbox[data-view=thread] .case-conversation-list-rows{gap:.25rem}
+ .conversation-inbox[data-view=thread] .case-conversation-list-row{padding:.5rem .625rem}
+}
+
+@container conversation-inbox (min-width:60rem){
+ .conversation-inbox[data-view=thread] .filing-workspace-embedded {
+  display:grid;
+  grid-template-columns:clamp(10rem,17cqi,13rem) minmax(0,1fr);
+  gap:clamp(.75rem,1.5cqi,1.25rem);
+  align-items:start;
+ }
+ .conversation-inbox[data-view=thread] .filing-workspace-details {display:block}
+ .conversation-inbox[data-view=thread] .filing-workspace-embedded > .filing-workspace-closed {grid-column:1/-1}
 }

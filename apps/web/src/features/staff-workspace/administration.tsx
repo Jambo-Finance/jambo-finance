@@ -3,7 +3,9 @@
 import { useId, useRef, useState, type ReactNode, type Ref } from 'react';
 import { Button } from '@/components/controls/button';
 import { Timestamp as FormattedTimestamp } from '@/components/formatting/timestamp';
+import { isUuid } from '@/lib/route-identifiers';
 import type { AdminRemoval, Invitation, WorkspaceMember } from '@/server/staff-workspace/contracts';
+import { useWorkspaceActionToast } from './action-feedback';
 import { useWorkspace } from './context';
 import { useWorkspaceList } from './data';
 import { MutationDialog } from './mutation-dialog';
@@ -41,17 +43,18 @@ function Page({ title, headingRef, receipt, children }: {
 }
 
 export function AdminMembersPage() {
-  const { state, labels } = useWorkspace();
+  const { controller, state, labels } = useWorkspace();
+  const notify = useWorkspaceActionToast(controller);
   const records = useWorkspaceList<WorkspaceMember>('listMembers', 'members');
   const heading = useRef<HTMLHeadingElement>(null);
   const [selected, setSelected] = useState<{ member: WorkspaceMember; opener: HTMLButtonElement } | null>(null);
-  const [reason, setReason] = useState(''), [receipt, setReceipt] = useState<string | null>(null);
+  const [reason, setReason] = useState('');
   if (state.phase !== 'active' || state.admission?.membership.role !== 'admin') return null;
   const viewer = state.admission.viewer.userId;
   function close() { setSelected(null); setReason(''); }
   function refresh() { close(); records.refresh(); }
   const removingAdmin = selected?.member.role === 'admin';
-  return <Page title={labels.members.title} headingRef={heading} receipt={receipt}>
+  return <Page title={labels.members.title} headingRef={heading}>
     {records.rows.length > 0 && <div className="workspace-table-wrap"><table className="workspace-table">
       <thead><tr><th scope="col">{labels.members.member}</th><th scope="col">{labels.common.role}</th>
         <th scope="col">{labels.members.workAccess}</th><th scope="col">{labels.permissions.caseConversations}</th>
@@ -62,7 +65,7 @@ export function AdminMembersPage() {
         <td data-label={labels.permissions.caseConversations}>{member.canHandleCaseConversations ? labels.permissions.enabled : labels.permissions.notEnabled}</td>
         <td data-label={labels.common.actions}>{member.state === 'active' && (member.role === 'staff' || member.userId !== viewer) &&
           <Button type="button" variant="secondary" onClick={event => {
-            setReason(''); setReceipt(null); setSelected({ member, opener: event.currentTarget });
+            setReason(''); setSelected({ member, opener: event.currentTarget });
           }}>
             {member.role === 'staff' ? labels.members.revokeStaff : labels.removal.request}
           </Button>}</td>
@@ -75,8 +78,20 @@ export function AdminMembersPage() {
       input={() => ({ targetUserId: selected.member.userId, expectedRevision: selected.member.revision, reason })}
       submitLabel={removingAdmin ? labels.removal.request : labels.members.confirmRevoke}
       busyLabel={removingAdmin ? labels.removal.submitting : labels.members.revoking} destructive={!removingAdmin}
-      onClose={close} onRefresh={refresh} onSuccess={() => {
-        setReceipt(removingAdmin ? labels.removal.requested : labels.members.revoked); refresh();
+      onClose={close} onRefresh={refresh} onSuccess={result => {
+        const member = selected.member;
+        if (removingAdmin) {
+          const receipt = result as AdminRemoval | null;
+          if (typeof receipt?.id !== 'string' || !isUuid(receipt.id) || receipt.targetUserId !== member.userId
+            || receipt.targetMembershipRevision !== member.revision || receipt.requestedByUserId !== viewer
+            || !['pending', 'accepted', 'rejected'].includes(receipt.state ?? '')) return false;
+        } else {
+          const revoked = result as { userId?: string; state?: string; revision?: number } | null;
+          if (revoked?.userId !== member.userId || revoked.state !== 'revoked' || revoked.revision !== member.revision + 1) return false;
+        }
+        notify({ title: removingAdmin ? labels.removal.requested : labels.members.revoked, variant: 'success' });
+        refresh();
+        return true;
       }}>
       <Identity member={selected.member} />
       <Reason label={removingAdmin ? labels.removal.reason : labels.members.revokeReason} value={reason} onChange={setReason} />
@@ -88,7 +103,8 @@ type InvitationAction = { kind: 'invite' } | { kind: 'resend' | 'cancel'; invita
 type IssuedInvitation = { invitation: Invitation; replayed: boolean; deliveryState: 'not_sent' | 'submitted' | 'failed' | 'replayed' };
 
 export function StaffInvitationsPage() {
-  const { state, labels } = useWorkspace();
+  const { controller, state, labels } = useWorkspace();
+  const notify = useWorkspaceActionToast(controller);
   const records = useWorkspaceList<Invitation>('listInvitations', 'invitations');
   const heading = useRef<HTMLHeadingElement>(null);
   const [selected, setSelected] = useState<(InvitationAction & { opener: HTMLButtonElement }) | null>(null);
@@ -132,14 +148,46 @@ export function StaffInvitationsPage() {
         : { invitationId: selected.invitation.id, expectedRevision: selected.invitation.revision }}
       submitLabel={submitLabel} busyLabel={busyLabel} destructive={action === 'cancel'} onClose={close} onRefresh={refresh}
       onSuccess={result => {
-        if (action === 'cancel') setReceipt(labels.invitations.cancelled);
-        else {
-          const issued = result as IssuedInvitation;
-          setReceipt(issued.deliveryState === 'failed' ? labels.invitations.deliveryUnconfirmed
-            : issued.deliveryState === 'not_sent' ? labels.invitations.emailNotSent
-            : action === 'invite' ? labels.invitations.created : labels.invitations.updated);
+        const text = labels.invitations;
+        if (selected.kind === 'cancel') {
+          const cancelled = result as Invitation | null;
+          if (cancelled?.id !== selected.invitation.id || cancelled.state !== 'cancelled'
+            || cancelled.revision !== selected.invitation.revision + 1) return false;
+          notify({ title: text.cancelled, variant: 'success' });
+        } else {
+          const issued = result as IssuedInvitation | null;
+          const invitation = issued?.invitation;
+          const expectedRevision = selected.kind === 'invite' ? 1 : selected.invitation.revision + 1;
+          const expectedEmail = selected.kind === 'invite' ? recipient.trim().toLowerCase() : selected.invitation.email;
+          if (!issued || typeof issued.replayed !== 'boolean' || issued.replayed !== (issued.deliveryState === 'replayed')
+            || typeof invitation?.id !== 'string' || !isUuid(invitation.id) || invitation.role !== 'staff'
+            || !['pending', 'accepted', 'cancelled', 'expired'].includes(invitation.state)
+            || invitation.email !== expectedEmail || !Number.isSafeInteger(invitation.revision)
+            || (selected.kind === 'resend' && invitation.id !== selected.invitation.id)
+            || (issued.replayed ? invitation.revision < expectedRevision
+              : invitation.revision !== expectedRevision || invitation.state !== 'pending')) return false;
+          switch (issued.deliveryState) {
+            case 'submitted':
+              notify({ title: selected.kind === 'invite' ? text.created : text.updated,
+                description: text.emailSubmitted, variant: 'success' });
+              break;
+            case 'failed':
+              setReceipt(text.deliveryUnconfirmed);
+              notify({ title: text.emailUnconfirmedTitle, variant: 'error' });
+              break;
+            case 'not_sent':
+              setReceipt(text.emailNotSent);
+              notify({ title: text.emailNotSentTitle, variant: 'info' });
+              break;
+            case 'replayed':
+              notify({ title: text.requestRecorded, variant: 'info' });
+              break;
+            default:
+              return false;
+          }
         }
         refresh();
+        return true;
       }}>
       {selected.kind === 'invite' ? <>
         <label className="workspace-field" htmlFor={emailId}>{labels.common.emailAddress}<input id={emailId} type="email" autoComplete="off"
@@ -154,15 +202,15 @@ export function StaffInvitationsPage() {
 
 export function AdminRemovalRequestsPage() {
   const { state, controller, labels } = useWorkspace();
+  const notify = useWorkspaceActionToast(controller);
   const records = useWorkspaceList<AdminRemoval>('listAdminRemovalRequests', 'requests');
   const heading = useRef<HTMLHeadingElement>(null);
   const [selected, setSelected] = useState<{ request: AdminRemoval; consent: boolean; opener: HTMLButtonElement } | null>(null);
-  const [receipt, setReceipt] = useState<string | null>(null);
   if (state.phase !== 'active' || state.admission?.membership.role !== 'admin') return null;
   const viewer = state.admission.viewer.userId;
   function close() { setSelected(null); }
   function refresh() { close(); records.refresh(); }
-  return <Page title={labels.removal.title} headingRef={heading} receipt={receipt}>
+  return <Page title={labels.removal.title} headingRef={heading}>
     {records.rows.map(request => <article className="workspace-panel" key={request.id}>
       <dl>
         <dt>{labels.removal.target}</dt><dd><Identity member={request.target} /></dd>
@@ -173,8 +221,8 @@ export function AdminRemovalRequestsPage() {
           ? labels.removal.awaitingYourConfirmation : labels.states.removal[request.state]}</dd>
       </dl>
       {request.state === 'pending' && request.targetUserId === viewer && <div className="workspace-actions">
-        <Button type="button" variant="secondary" className="workspace-danger" onClick={event => { setReceipt(null); setSelected({ request, consent: true, opener: event.currentTarget }); }}>{labels.removal.confirmMyRemoval}</Button>
-        <Button type="button" variant="secondary" onClick={event => { setReceipt(null); setSelected({ request, consent: false, opener: event.currentTarget }); }}>{labels.removal.decline}</Button>
+        <Button type="button" variant="secondary" className="workspace-danger" onClick={event => setSelected({ request, consent: true, opener: event.currentTarget })}>{labels.removal.confirmMyRemoval}</Button>
+        <Button type="button" variant="secondary" onClick={event => setSelected({ request, consent: false, opener: event.currentTarget })}>{labels.removal.decline}</Button>
       </div>}
     </article>)}
     <ListControls records={records} />
@@ -184,9 +232,17 @@ export function AdminRemovalRequestsPage() {
         expectedRevision: selected.request.revision, consent: selected.consent })}
       submitLabel={selected.consent ? labels.removal.confirmMyRemoval : labels.removal.decline}
       busyLabel={selected.consent ? labels.removal.confirming : labels.common.loading} destructive={selected.consent}
-      onClose={close} onRefresh={refresh} onSuccess={() => {
-        if (selected.consent) { controller.denied(); return; }
-        setReceipt(labels.removal.declined); refresh();
+      onClose={close} onRefresh={refresh} onSuccess={result => {
+        const response = result as AdminRemoval | null;
+        if (response?.id !== selected.request.id || response.targetUserId !== viewer
+          || response.state !== (selected.consent ? 'accepted' : 'rejected')
+          || response.revision !== selected.request.revision + 1) return false;
+        if (selected.consent) controller.denied();
+        else {
+          notify({ title: labels.removal.declined, variant: 'success' });
+          refresh();
+        }
+        return true;
       }}>
       <dl><dt>{labels.removal.target}</dt><dd><Identity member={selected.request.target} /></dd>
         <dt>{labels.removal.requestedBy}</dt><dd><Identity member={selected.request.requestedBy} /></dd>

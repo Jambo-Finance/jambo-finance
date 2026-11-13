@@ -9,7 +9,7 @@ import { WorkspaceRequestError } from './http-client';
 export function MutationDialog({ title, operation, input, submitLabel, busyLabel, children, destructive = false,
   returnFocus, onSuccess, onClose, onRefresh }: {
   title: string; operation: string; input: () => object; submitLabel: string; busyLabel: string;
-  children: ReactNode; destructive?: boolean; returnFocus: DialogFocusReturn; onSuccess: (result: unknown) => void;
+  children: ReactNode; destructive?: boolean; returnFocus: DialogFocusReturn; onSuccess: (result: unknown) => boolean;
   onClose: () => void; onRefresh: () => void;
 }) {
   const { controller, state, locale, labels } = useWorkspace();
@@ -18,6 +18,7 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
   const [phase, setPhase] = useState<'idle' | 'pending' | 'uncertain'>('idle');
   const [error, setError] = useState<string | null>(null);
   const epoch = state.epoch, frozen = phase !== 'idle';
+  const viewer = state.admission?.viewer;
 
   useEffect(() => {
     return () => { activeRequest.current?.abort(); };
@@ -31,8 +32,12 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
     const abort = new AbortController();
     activeRequest.current = abort;
     setPhase('pending'); setError(null);
-    const current = () => !abort.signal.aborted && controller.getSnapshot().phase === 'active'
-      && controller.getSnapshot().epoch === epoch;
+    const current = () => {
+      const snapshot = controller.getSnapshot();
+      return !abort.signal.aborted && !document.hidden && snapshot.phase === 'active' && snapshot.epoch === epoch
+        && snapshot.admission?.membership.role === 'admin'
+        && snapshot.admission.viewer.userId === viewer?.userId && snapshot.admission.viewer.sessionId === viewer?.sessionId;
+    };
     let result: unknown;
     try {
       result = await controller.client.request(operation, body.current, abort.signal, locale);
@@ -44,7 +49,7 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
       else { body.current = null; setPhase('idle'); setError(workspaceError(labels, failure)); }
       return;
     } finally { if (activeRequest.current === abort) activeRequest.current = null; }
-    if (current()) onSuccess(result);
+    if (current() && !onSuccess(result)) setPhase('uncertain');
   }
 
   return <Dialog open onOpenChange={open => { if (!open && !frozen) onClose(); }}>

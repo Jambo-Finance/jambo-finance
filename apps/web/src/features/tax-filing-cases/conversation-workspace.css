@@ -8,13 +8,16 @@
   --filing-workspace-accent: var(--primary, #4b0082);
   --filing-workspace-error: var(--destructive, #b42318);
   color: var(--filing-workspace-ink);
-  background: var(--filing-workspace-ground);
   font-family: var(--font-jambo-finance-sans), Arial, sans-serif;
   font-size: 1.0625rem;
   font-weight: 450;
   line-height: 1.65;
   min-inline-size: 0;
   container: filing-workspace / inline-size;
+}
+
+.filing-workspace:not(.support-glass) {
+  background: var(--filing-workspace-ground);
 }
 
 .filing-workspace *,
@@ -61,13 +64,97 @@
   border-block-end: 1px solid var(--filing-workspace-line);
 }
 
-.filing-workspace-embedded {
+.filing-workspace-embedded.filing-workspace {
   background: transparent;
 }
 
 .filing-workspace-embedded .filing-workspace-content {
   max-inline-size: none;
-  padding: 0;
+  min-inline-size: 0;
+  margin-inline: 0;
+  padding: clamp(.75rem, 2cqi, 1.25rem);
+  border-radius: 1rem;
+  font-size: .9375rem;
+}
+
+.filing-workspace-details {
+  display: none;
+  min-inline-size: 0;
+  padding: .875rem;
+  border-radius: 1rem;
+}
+
+.filing-workspace-details-facts {
+  display: grid;
+  gap: .625rem;
+  padding-block-start: .625rem;
+  font-size: .875rem;
+  line-height: 1.45;
+}
+
+.filing-workspace-details-facts dt {
+  color: var(--filing-workspace-muted);
+}
+
+.filing-workspace-details-facts dd {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.filing-workspace .filing-workspace-details-trigger {
+  display: inline-flex;
+  gap: .625rem;
+  align-items: center;
+  justify-content: start;
+  padding-block: .125rem;
+  padding-inline: .125rem .625rem;
+  border: 0;
+  border-radius: .5rem;
+  max-inline-size: 100%;
+  min-block-size: 2.75rem;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.filing-workspace .filing-workspace-details-trigger:hover {
+  background: var(--muted);
+}
+
+.filing-workspace-details-chevron {
+  flex: none;
+  inline-size: .5rem;
+  block-size: .5rem;
+  margin-block-start: -.25rem;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.dialog-content.filing-workspace-details-dialog {
+  inline-size: min(27rem, calc(100% - 2rem));
+  max-block-size: calc(100dvh - 2rem);
+  padding: 1rem;
+  overflow-y: auto;
+  border-radius: 1rem;
+}
+
+.filing-workspace-details-dialog > header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: .5rem;
+}
+
+.filing-workspace-details-dialog .filing-workspace-details-facts {
+  margin-block-start: .5rem;
+  padding: .75rem;
+  border: 1px solid var(--filing-workspace-line);
+  border-radius: .625rem;
+  background: var(--filing-workspace-surface);
 }
 
 .filing-workspace-toolbar,
@@ -376,7 +463,7 @@
 .filing-workspace-messages > li[data-own='true'] {
   justify-self: end;
   border-radius: .875rem .375rem .875rem .875rem;
-  background: var(--accent);
+  background: var(--landing-field);
 }
 
 .filing-workspace-message-heading {
@@ -413,6 +500,57 @@
 
 .filing-workspace-composer textarea {
   min-block-size: 7rem;
+}
+
+.filing-workspace-embedded .filing-workspace-header {
+  gap: .25rem;
+  padding-block-end: .625rem;
+}
+
+.filing-workspace-embedded .filing-workspace-title {
+  justify-content: start;
+  column-gap: .625rem;
+}
+
+.filing-workspace-embedded .filing-workspace-body {
+  padding-block-start: .625rem;
+}
+
+.filing-workspace-embedded .filing-workspace-composer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: .25rem .5rem;
+  margin-block-start: .625rem;
+  padding-block-start: .625rem;
+}
+
+.filing-workspace-embedded .filing-workspace-composer > :not(textarea,.filing-workspace-actions) {
+  grid-column: 1 / -1;
+}
+
+.filing-workspace-embedded .filing-workspace-composer > h2 {
+  font-size: .875rem;
+  font-weight: 500;
+}
+
+.filing-workspace-embedded .filing-workspace-composer > .filing-workspace-actions {
+  margin-block-start: 0;
+}
+
+.filing-workspace-embedded .filing-workspace-composer:not(:has(.filing-workspace-actions)) > textarea {
+  grid-column: 1 / -1;
+}
+
+.filing-workspace-embedded .filing-workspace-composer textarea {
+  min-block-size: 3.25rem;
+  padding: .5rem;
+}
+
+@container filing-workspace (max-width: 20rem) {
+  .filing-workspace-embedded .filing-workspace-composer {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] {

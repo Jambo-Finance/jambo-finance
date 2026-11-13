@@ -3,6 +3,13 @@
   "Metadata": {
     "title": "Sehemu ya kazi ya wafanyakazi"
   },
+  "slideshow": {
+    "title": "Picha za mandharinyuma",
+    "previous": "Picha iliyotangulia",
+    "next": "Picha inayofuata",
+    "pause": "Sitisha mfululizo wa picha",
+    "play": "Endeleza mfululizo wa picha"
+  },
   "nav": {
     "overview": "Muhtasari",
     "work": "Kazi",
@@ -106,7 +113,11 @@
       "expires": "Kiungo hiki cha mwaliko kinatumika kwa saa 48."
     },
     "deliveryUnconfirmed": "Mwaliko umehifadhiwa, lakini hatukuweza kuthibitisha kuwa barua pepe yake imetumwa. Unaweza kutuma mwaliko tena.",
-    "emailNotSent": "Mwaliko umehifadhiwa. Barua pepe yake haijatumwa."
+    "emailNotSent": "Mwaliko umehifadhiwa. Barua pepe yake haijatumwa.",
+    "emailSubmitted": "Tumewasilisha ombi la kutuma mwaliko kwa barua pepe.",
+    "emailUnconfirmedTitle": "Hatukuthibitisha utumaji wa mwaliko",
+    "emailNotSentTitle": "Barua pepe ya mwaliko haijatumwa",
+    "requestRecorded": "Ombi la mwaliko lilishahifadhiwa."
   },
   "acceptance": {
     "title": "Mwaliko wa mfanyakazi",

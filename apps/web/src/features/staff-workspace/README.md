@@ -7,6 +7,27 @@ full-height docked tablet sidebar and a full-height mobile navigation drawer.
 Admin and Staff share one frame. Current navigation exposes implemented routes;
 new modules join this layout rather than create another dashboard or Auth flow.
 
+## Workspace photography and glass
+
+Desktop navigation follows the logo in the same row. The five-photo backdrop
+persists across Staff routes and advances every nine seconds while visible and
+admitted. Use Previous and Next to choose a photo and pause rotation, or Play
+to resume. Reduced motion keeps manual controls. Reduced transparency and
+forced colors use solid surfaces.
+
+The photo has a light plum tint. Foreground panels use their existing theme
+colors and 12 px backdrop blur. Overview shares a 93% opaque panel across its
+heading, counts, Next actions and My account. Desktop columns have vertical
+dividers and stacked sections have horizontal dividers.
+
+The morning, team and evening scenes are from the reviewed design. The review
+and planning scenes are original ImageGen images featuring men and women.
+Their original files are `exec-c418fd0a-5a79-4b23-92a3-dc342ec63833.png` and
+`exec-d4f37a23-00df-4b4f-a869-d9b2e7961ed4.png`. Five pairs of lossy 480 and
+960 px WebPs are in `public/images/staff-workspace/`. The first photo is
+24,534 bytes on narrow screens and 66,236 bytes on wider screens. Later photos
+load as requested.
+
 ## How the source connects
 
 - The staff route layout supplies the configured origin, locale, owned catalogs,
@@ -29,6 +50,10 @@ new modules join this layout rather than create another dashboard or Auth flow.
   invitations and target-consented removal. Mutations use current revisions;
   uncertain results retain the exact body/request ID for retry. Refresh closes
   the action and reloads records. Concealment unmounts private pages.
+- Staff administration uses the shared toast for confirmed invitation and
+  access outcomes. Invitation notices distinguish a saved record, submitted
+  email and replay. Delivery problems keep recovery guidance on the page.
+  Toasts omit recipient details and clear on page exit or concealment.
 - `account.tsx` reads the safe own-account profile and matches its viewer and
   sign-in policy before displaying read-only name/email and native security
   status. It reuses the shared profile/security sections, password-reset action

@@ -56,7 +56,7 @@ export function HelpPage({ locale, messages, location }: {
             <ul className={styles.tasks} role="list">
               {tasks.map(({ id, target }) => (
                 <li key={id}>
-                  <a href={`#${target}`} className={styles.task}>
+                  <a href={`#${target}`} className={`${styles.task} support-glass support-glass-reading`}>
                     <strong>{Tasks[id].label}</strong>
                     <span>{Tasks[id].description}</span>
                     <ArrowDownRight aria-hidden="true" className={styles.taskArrow} size={18} />
@@ -128,7 +128,7 @@ export function HelpPage({ locale, messages, location }: {
           <div className={styles.wrap}>
             <h2 id="help-contact" tabIndex={-1}>{Contact.heading}</h2>
             <div className={styles.contactItems}>
-              <article aria-labelledby="help-account">
+              <article aria-labelledby="help-account" className={`${styles.accountContact} support-glass support-glass-reading`}>
                 <h3 id="help-account" tabIndex={-1}>{Contact.account.heading}</h3>
                 <p>{Contact.account.description}</p>
                 <ul role="list" className={styles.contactLinks}>
