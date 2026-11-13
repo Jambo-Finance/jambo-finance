@@ -76,11 +76,13 @@ const webSuites = {
     },
   },
   support: {
-    label: 'Guest support pages',
+    label: 'Support pages and shared ticket clients',
     file: 'tests/browser/support.test.mjs',
     sections: {
       'guest-controller': 'Guest controller',
       'guest-http-client': 'Guest HTTP client',
+      'signed-in-controller': 'Signed-in controller',
+      'signed-in-http-client': 'Signed-in HTTP client',
     },
   },
   identity: {
@@ -117,6 +119,30 @@ const webSuites = {
       'signed-in': 'Signed-in support HTTP',
       guest: 'Guest support HTTP',
       'guest-proof': 'Guest proof',
+      'mail-origin': 'Mail origin',
+    },
+  },
+  'support-migrations': {
+    label: 'Support and mail migrations',
+    file: 'tests/database/support-mail-migrations.test.mjs',
+    sections: {
+      'registered-schema': 'registered0011–0014 preserve the frozen prefix',
+      'registered-upgrade': 'maintained migrator preserves populated0010',
+      'historical-support': 'Historical General Support draft',
+      'historical-mail': 'Historical General mail draft',
+    },
+  },
+  'support-db': {
+    label: 'General Support database and delivery',
+    file: 'tests/database/general-support-services.test.mjs',
+    sections: {
+      'signed-in': 'Signed-in service',
+      guest: 'Guest service',
+      'base-schema': 'Base schema',
+      'guest-schema': 'Guest schema',
+      delivery: 'Delivery',
+      notifications: 'Notifications',
+      worker: 'Supervised worker',
     },
   },
 };

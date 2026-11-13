@@ -162,7 +162,7 @@ Child routes, locales, and dynamic record IDs share the same file.
 | `/dashboard` | `dashboard.test.mjs` | Dashboard draft actions, Dashboard session recovery |
 | `/account` | `account.test.mjs` | Account home and settings, plus the legacy client filing routes |
 | `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail, Staff identity route |
-| `/support` | `support.test.mjs` | Guest support, including ticket detail |
+| `/support` | `support.test.mjs` | Guest support and shared signed-in ticket clients |
 
 Run `pnpm test` from the repository root for all five page suites. Use
 `pnpm test --menu` to choose a suite and section in a terminal. Use
@@ -188,12 +188,14 @@ pnpm exec node --test --test-name-pattern='Account intake' tests/browser/account
 pnpm exec node --test --test-name-pattern='Staff case detail' tests/browser/staff.test.mjs
 pnpm exec node --test --test-name-pattern='Passkey enrollment' tests/browser/account.test.mjs
 pnpm exec node --test --test-name-pattern='Guest HTTP client' tests/browser/support.test.mjs
+pnpm exec node --test --test-name-pattern='Signed-in controller' tests/browser/support.test.mjs
 pnpm exec node --test --test-name-pattern='Route entries' tests/database/tax-filing-case-services.test.mjs
 ```
 
-The shared `general-support-controller.test.mjs` suite exercises the signed-in
-controller and HTTP client used by both Account and Staff. General Support's
-rendered browser drivers exercise the distinct Staff, Account, and guest route entries.
+Use `pnpm test support signed-in-controller` and
+`pnpm test support signed-in-http-client` for the shared Account and Staff
+ticket client. The rendered browser drivers exercise the distinct Staff,
+Account and guest route entries.
 The shared `staff-session-controller.test.mjs` covers the session controller.
 The [Staff guide](../../src/features/staff-workspace/README.md#verification)
 lists the named mounted HTTP, session request, and HTTP client sections.
@@ -293,7 +295,7 @@ start after `/{locale}`.
 | --- | --- | --- |
 | Staff Case | `/staff/work/conversations/[caseId]` | Disposable Case host. Focused sections `pnpm test staff case-list` and `pnpm test staff case-detail`. |
 | Client Case | `/dashboard/tax-filing-cases/[caseId]/conversation` | Same disposable Case host. Focused section `pnpm test account case-conversation`. |
-| Staff General Support | `/staff/work/general-support/[ticketId]` | Signed-in General Support flow driver and shared `general-support-controller.test.mjs`. |
+| Staff General Support | `/staff/work/general-support/[ticketId]` | Signed-in General Support flow driver and `pnpm test support signed-in-controller`. |
 | Requester General Support | `/account/support/[ticketId]` | Same signed-in General Support driver and controller checks. |
 
 Run these commands from the repository root of the pinned candidate during

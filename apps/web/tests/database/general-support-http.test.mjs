@@ -14,9 +14,11 @@ const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, ReadableStre
 const files = ['configuration/authentication-access', 'server/general-support/http-handler',
   'server/general-support/route-handler', 'app/api/general-support/route',
   'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
-  'app/api/general-support/guest/route', 'server/general-support/guest-proof'];
-const source = new Map(await Promise.all(files.map(async file => [file,
-  ts.transpileModule(await readFile(path.join(app, 'src', `${file}.ts`), 'utf8'), {
+  'app/api/general-support/guest/route', 'server/general-support/guest-proof', 'server/general-support/mail-origin'];
+const sourcePaths = files.map(file => [file, path.join(app, 'src', `${file}.ts`)]);
+sourcePaths.push(['mail/config', new URL('../../../../packages/mail/src/config.ts', import.meta.url)]);
+const source = new Map(await Promise.all(sourcePaths.map(async ([name, file]) => [name,
+  ts.transpileModule(await readFile(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText])));
 const profiles = {
@@ -52,6 +54,34 @@ function transportFixture(profile, environment, immediateDeadline, extraProtecte
   const config = evaluate('configuration/authentication-access', specifier => { assert.equal(specifier, 'node:net'); return { isIP }; });
   return { config, evaluate };
 }
+
+describe('Mail origin', () => {
+  const { evaluate } = transportFixture('local', {}, false, []);
+  const mailConfig = evaluate('mail/config', specifier => assert.fail(`Unexpected mail configuration dependency ${specifier}`));
+  const { generalSupportMailOrigin } = evaluate('server/general-support/mail-origin', specifier => {
+    if (specifier === 'server-only') return {};
+    if (specifier === '@jambo-finance/mail/config') return mailConfig;
+    assert.fail(`Mail origin must not load Auth, a database or another dependency: ${specifier}`);
+  });
+
+  test('actual mail-origin helper reads only the explicit outbound portal setting', () => {
+    for (const origin of ['https://shared-support-portal.example.invalid', 'http://localhost:43001']) {
+      const environment = { PUBLIC_APP_ORIGIN: origin };
+      for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'MAIL_DELIVERY_KEY', 'AWS_PROFILE']) {
+        Object.defineProperty(environment, key, { get() { return assert.fail(`Outbound origin must not read ${key}`); } });
+      }
+      assert.equal(generalSupportMailOrigin(environment), origin);
+    }
+  });
+
+  test('actual mail-origin helper rejects missing and noncanonical outbound configuration without an Auth fallback', () => {
+    for (const PUBLIC_APP_ORIGIN of [undefined, '', 'https://portal.example.invalid/', 'https://portal.example.invalid/support',
+      'https://portal.example.invalid?ticket=1', 'https://portal.example.invalid#ticket', 'https://user:password@portal.example.invalid',
+      'http://portal.example.invalid', 'file:///private']) {
+      assert.throws(() => generalSupportMailOrigin({ PUBLIC_APP_ORIGIN, BETTER_AUTH_URL: 'https://otherwise-valid-auth.example.invalid' }));
+    }
+  });
+});
 
 function requestHandler(entries, profile, { pathname, operation, headers: defaults }) {
   return async (options = {}) => {

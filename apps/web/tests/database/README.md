@@ -37,10 +37,9 @@ and revoked case access. The list makes no intake writes.
 | `migration-chain.test.mjs` | Saved ordered SQL/journal, current snapshot agreement, restricted migrator/runtime/operator roles and actual case flow; no existing DB. |
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
 | `tax-filing-case-services.test.mjs` | `Client writes`, `Staff writes`, `Inbox` and `Support team` cover Case services. `Conversation facade`, `Staff route` and `Account route` use native cookies and restricted disposable logins. `HTTP transport` uses synthetic dependencies. |
-| `general-support-services.test.mjs` | `Signed-in` and `Guest` cover the separate service and proof boundaries. |
-| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, and `Guest proof` sections cover the HTTP and proof boundaries. |
-| `general-support-schema.test.mjs` | `Base` and `Guest` verify the generated ticket schema and the isolated three-table guest schema. |
-| `general-support-delivery.test.mjs` | `Delivery`, `Notifications`, and `Supervised worker` exercise the durable queue and fake provider. Use the existing compiled mail and worker packages. |
+| `general-support-services.test.mjs` | `Signed-in service` and `Guest service` cover admission and proof. `Base schema` and `Guest schema` check generated constraints. `Delivery`, `Notifications` and `Supervised worker` exercise durable mail with a fake provider. |
+| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, `Guest proof` and `Mail origin` cover transport, proof and outbound portal configuration. |
+| `support-mail-migrations.test.mjs` | Registered schema and populated upgrade checks, followed by the historical General Support draft and General mail draft. Each populated rehearsal owns its private cluster. |
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
 | `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
 | `identity-review-services.test.mjs` | `Identity review policy` runs offline. The service section checks mounted routes, native sessions and restricted rights on the reviewed 0010 baseline with the saved draft SQL. |
@@ -63,7 +62,26 @@ pnpm test cases staff-route
 pnpm test cases account-route
 pnpm test cases http
 pnpm test support-http guest-proof
+pnpm test support-http mail-origin
+pnpm test support-db signed-in
+pnpm test support-db guest-schema
+pnpm test support-db notifications
+pnpm test support-migrations registered-schema
+pnpm test support-migrations registered-upgrade
+pnpm test support-migrations historical-support
+pnpm test support-migrations historical-mail
 ```
+
+The mail-origin and registered-schema sections run offline from source.
+Support database sections need the disposable PostgreSQL tools. The delivery,
+notifications and worker sections also need the compiled Mail and worker packages.
+Each section owns its fixture and closes it after its checks.
+
+The registered-upgrade and historical sections require PostgreSQL 18 for the
+combined rehearsal. Build the existing Mail package before running
+`historical-mail` or all Support migration sections. Expect the saved
+chain, the isolated historical rollback checks and the separate queue
+installation to preserve synthetic records and leave the registered files intact.
 
 Run `pnpm test cases` for all eight Case sections. The seven native sections
 start and close their own fixtures. `cases http` needs only the workspace
@@ -73,7 +91,7 @@ From `apps/web`, choose a file and pass a section name as plain text:
 
 ```sh
 pnpm exec node --test --test-name-pattern='Client writes' tests/database/tax-filing-case-services.test.mjs
-pnpm exec node --test --test-name-pattern='Guest' tests/database/general-support-services.test.mjs
+pnpm exec node --test --test-name-pattern='Guest service' tests/database/general-support-services.test.mjs
 pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-workspace-services.test.mjs
 ```
 
@@ -97,15 +115,13 @@ pnpm exec node --test --test-concurrency=1 tests/database/identity-review-servic
 The suite first checks Intake on the registered 0010 baseline. It applies the
 Identity review draft only inside the disposable fixture for the remaining checks.
 
-Run the consolidated Case, General Support, and Staff suites serially with the
+Run the consolidated Case, General Support and Staff suites serially with the
 existing server tools and compiled mail and worker packages:
 
 ```sh
 pnpm exec node --test --test-concurrency=1 \
   tests/database/tax-filing-case-services.test.mjs \
   tests/database/general-support-services.test.mjs \
-  tests/database/general-support-schema.test.mjs \
-  tests/database/general-support-delivery.test.mjs \
   tests/database/staff-workspace-services.test.mjs
 ```
 
