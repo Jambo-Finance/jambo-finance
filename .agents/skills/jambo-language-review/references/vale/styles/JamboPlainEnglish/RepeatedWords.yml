@@ -1,0 +1,7 @@
+extends: repetition
+message: "Check the repeated word '%s'; remove a duplicate only if unintended."
+level: warning
+alpha: true
+ignorecase: true
+tokens:
+  - '[^\s.!?\uFFFC]+'

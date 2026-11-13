@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { parseCatalog, flattenCatalog, inspectPair } from './mechanical.mjs';
-import {lintEnglishCatalogs} from './vale.mjs';
+import {lintEnglishCatalogs,lintEnglishText} from './vale.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SKILL = path.dirname(HERE);
@@ -483,8 +483,16 @@ function args(argv) {
   }
   return {command,opts};
 }
-export function vale({root:inputRoot,scope,keys,binary}) {
+export function vale({root:inputRoot,scope,keys,binary,textFile}) {
   const root=fs.realpathSync(inputRoot??process.cwd());
+  if(textFile!==undefined){
+    if(scope!==undefined||keys!==undefined)fail('Choose either --text-file or catalog --scope/--keys');
+    const selected=safePath(root,textFile);
+    if(!fs.statSync(selected).isFile()||!['.txt','.md'].includes(path.extname(selected)))fail('Plain English input must be a .txt or .md file');
+    const text=read(selected),file=rel(root,selected);
+    if(!text.trim())fail('No English text selected');
+    return {...lintEnglishText(text,{file,binary}),inputs:[{file,sha256:sha(text)}]};
+  }
   if(scope){
     const selected=safePath(root,scope);
     if(fs.statSync(selected).isFile()&&path.basename(selected)!=='en.json')fail('Vale checks English en.json catalogs only');
@@ -502,7 +510,7 @@ export function vale({root:inputRoot,scope,keys,binary}) {
 }
 export function main(argv=process.argv.slice(2)) {
   const {command,opts}=args(argv);
-  const options={prepare:['root','scope','out','keys','brief','changedSince'],prethink:['root','scope','out','keys','brief','changedSince'],assess:['run','assessment'],challenge:['run','assessment'],adjudicate:['run','assessment'],propose:['run','changes'],approve:['run','ids','statement','by'],apply:['run'],verify:['run'],africomet:['run','python','model','timeout'],vale:['root','scope','keys','binary'],calibration:['labels','predictions'],references:['root']};
+  const options={prepare:['root','scope','out','keys','brief','changedSince'],prethink:['root','scope','out','keys','brief','changedSince'],assess:['run','assessment'],challenge:['run','assessment'],adjudicate:['run','assessment'],propose:['run','changes'],approve:['run','ids','statement','by'],apply:['run'],verify:['run'],africomet:['run','python','model','timeout'],vale:['root','scope','keys','binary','textFile'],calibration:['labels','predictions'],references:['root']};
   if(options[command]&&Object.keys(opts).some(k=>!options[command].includes(k)))fail('Unknown option for this command');
   const commands={prepare:()=>prepare(opts),prethink:()=>prepare({...opts,mode:'prethink'}),assess:()=>assess(opts),challenge:()=>challenge(opts),adjudicate:()=>challenge({...opts,adjudicate:true}),propose:()=>propose(opts),approve:()=>approve(opts),apply:()=>apply(opts),verify:()=>verify(opts),africomet:()=>africomet(opts),vale:()=>vale(opts),calibration:()=>calibration(opts),references:()=>{
     const root=fs.realpathSync(opts.root??process.cwd()),state=referenceState(root);return {digest:state.digest,references:state.pack.references,approved:state.glossary.approved,draft:state.glossary.draft,local:state.local};

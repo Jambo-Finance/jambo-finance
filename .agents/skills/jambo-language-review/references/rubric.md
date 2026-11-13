@@ -41,15 +41,38 @@ repetitive slogans and unnatural fragments. Humanizer-style pattern detection is
 a prompt for judgment, not a banned-word regex or permission to rewrite product facts.
 Required statutory or approved terms may be the clearest accurate choice.
 
-Vale's project rules flag a small set of English stock phrases for review. A
-warning may justify clearer wording after checking the actual action and source;
-it never proves a claim false. Preserve legal/security qualifiers and reviewed
-terms. Zero warnings means only that these phrases were not found in checked literals.
+Vale suggests English spelling, repeated-word, wordiness and stock-phrase
+improvements. Whole-text mode adds the pinned Harper grammar/usage rules;
+catalog mode checks isolated ICU literals without those sentence-level rules.
+Use complete-message context when assessing grammar. Labels and placeholders
+are not necessarily sentences, and a rule can be wrong or miss an error.
+
+Treat every severity and suggested replacement as review advice. Preserve
+legal/security qualifiers and reviewed terms; shortening a sentence must not
+change who may act, what happened or what remains uncertain. Zero findings means
+only that the selected checks found no issue. Harper's published comparison with
+its upstream test cases does not measure this project's English accuracy,
+Swahili naturalness or the percentage of human review replaced.
 
 For uncertain delivery, preserve uncertainty and the safe retry behavior without
 exposing idempotency/request-key machinery. Do not invent the cause of an error.
 For destructive or consequential actions, retain the real consequence and recovery
 limits. Avoid blame, pressure or celebratory wording in sensitive states.
+
+## Business correspondence
+
+Make the recipient's task clear in the subject and opening. State the relevant
+business facts once, distinguish documents actually held from documents that
+might be requested, and ask questions the recipient can answer directly. Preserve
+uncertainty: asking whether a document is required and whether it is sufficient
+are separate questions. Do not imply account eligibility, approval, a legal
+conclusion or a provider commitment that the sources do not establish.
+
+Read the subject and body together for a natural, professional voice, useful
+detail and a clear desired reply. Retain necessary jurisdiction/form names and
+expand unfamiliar abbreviations on first use. Review ordinary email placeholders
+as text, not catalog ICU. Keep factual-source notes in the brief unless a source
+helps the recipient answer. Drafting does not establish sending authorization.
 
 ## Metadata, image text and generated content
 

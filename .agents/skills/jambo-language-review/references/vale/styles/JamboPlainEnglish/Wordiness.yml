@@ -1,0 +1,17 @@
+extends: substitution
+message: "Consider %s if it preserves the intended meaning."
+level: suggestion
+ignorecase: true
+action:
+  name: replace
+swap:
+  'in order to': 'to'
+  'at this point in time': 'now'
+  'in the event that': 'if'
+  'due to the fact that': 'because'
+  'for the purpose of': 'to'
+  'at a later date': 'later'
+  'on a monthly basis': 'monthly'
+  'in close proximity to': 'near'
+  'has the ability to': 'can'
+  'utilize': 'use'

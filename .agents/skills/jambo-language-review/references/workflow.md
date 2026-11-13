@@ -1,7 +1,8 @@
 # Operating workflow
 
 Resolve the skill directory from the loaded `SKILL.md`; do not assume a global
-installation path. Pass the actual repository root and one bounded catalog scope.
+installation path. Pass the actual repository root and one bounded catalog scope
+or plain-text file.
 The canonical source lives under `docs/skills/jambo-language-review`; the installed
 project-local copy must remain self-contained. Do not import it into application code.
 
@@ -19,8 +20,9 @@ installed command before claiming future chats receive an update.
 
 ## Normal invocation
 
-Natural requests such as “draft this form,” “make these errors sound human,” or
-“review the Swahili in this screen” can select the skill. Explicit invocation is
+Natural requests such as “draft this form,” “make these errors sound human,”
+“draft an email for Jambo Finance,” or “review the Swahili in this screen” can
+select the skill. Explicit invocation is
 `$jambo-language-review`. UI authoring already authorized by the owner continues
 under that scope. Evaluation alone authorizes compact review artifacts, not source
 corrections or glossary approval. Never force another generic permission question
@@ -58,6 +60,28 @@ before assessment. Record inferred context as inferred; do not silently treat
 existing wording as reviewed policy. If UI source context is absent, mark that
 limitation instead of asserting a complete interface review.
 
+## Business correspondence
+
+For a Jambo Finance email or support inquiry, pre-think the recipient, purpose,
+facts supplied by the owner, current authoritative sources, unresolved questions
+and the reply needed. Keep the brief compact; it may accompany the draft rather
+than use a paired-catalog packet. Do not require a Swahili translation for an
+English-only request. Review the subject and complete body with the
+[correspondence criteria](rubric.md#business-correspondence).
+
+Save the English draft as a UTF-8 `.txt` or `.md` file under the current
+`docs/output/language-review/` run and execute `vale --text-file` as described
+below. This mode requires no catalog or companion translation. Record the exact
+input hash, actual execution/version, findings and any unavailable check beside
+the contextual review. Source documents and unresolved legal/provider questions
+remain separate from editorial findings. No UI/rendered evidence is needed for
+a plain-text email.
+
+Deliver the reviewed draft with any material uncertainty. A draft request does
+not authorize sending, filing or opening an account; tool output cannot establish
+the recipient's answer or approval. Do not include real identifiers or private
+attachments in reusable examples or skill resources.
+
 ## Metadata and generated-copy routing
 
 Use the same pre-think/review process when the task adds metadata, generates OG
@@ -68,7 +92,7 @@ within its recorded scope; newly appended wording needs its own contextual check
 Continue normal already-authorized authoring without a new dialogue for every
 field. A review-driven correction still follows the exact approval contract below.
 
-The CLI scans paired catalogs, not every source literal or image. Record new
+The catalog commands scan paired catalogs, not every source literal or image. Record new
 source-only metadata and catalog-key additions with exact proposed text/paths;
 do not claim the replacement-only helper validated an unsupported addition.
 After authorized implementation, check catalog integrity and the actual EN/SW
@@ -200,33 +224,91 @@ node docs/skills/jambo-language-review/scripts/review.mjs vale --root . --scope 
 ```
 
 Omit `--binary` when Vale is on PATH. `--keys /Metadata,/heading` optionally selects
-JSON-pointer prefixes. The command prints JSON to stdout and writes no files. It
+JSON-pointer prefixes. For an English email, source-only copy or other draft:
+
+```sh
+node docs/skills/jambo-language-review/scripts/review.mjs vale --root . --text-file docs/output/language-review/<run>/draft.txt --binary /opt/homebrew/bin/vale
+```
+
+Choose `--text-file` or catalog `--scope`/`--keys`, never both. The selected file
+must be a nonempty `.txt` or `.md` within `--root`; symlink paths and root escapes
+are rejected. Both extensions are checked as plain English text, including any
+Markdown syntax. No ICU parsing, placeholder removal or companion Swahili catalog
+is involved. Each text finding has `file`, one-based `line`, Vale's `span`, `rule`,
+`match` and `message`. CRLF/CR line endings are normalized to LF for checking;
+the input hash identifies the original decoded UTF-8 text. Spans are Vale-reported
+positions, not JSON offsets. This mode does not detect the input language; select
+English text only. When checking a copied source snippet, coordinates refer to
+the snippet file, not the original application source.
+
+Both modes include the source file/hash and print JSON to stdout without changing
+source or report files. Catalog mode uses owned temporary files to isolate its
+literals in one Vale invocation and removes those files afterward. The command
 does not update earlier review packets, approvals, glossary or application copy.
 If a saved result is wanted, keep it with the current review under
 `docs/output/language-review/`; do not overwrite an earlier receipt.
 
-Only English values are read. A selected `sw.json` is rejected. Existing ICU parsing
+In catalog mode only English values are read. A selected `sw.json` is rejected. Existing ICU parsing
 extracts literal text from each plural/select branch and rich-text body; keys,
 arguments and tag names are excluded. Each finding includes repository-relative
 `file`, escaped JSON-pointer `key`, `branch`, `literal`, `rule`, `match` and
 `literalSpan`. The span is within the extracted literal with newlines replaced by
-spaces, not a JSON source column. Segments are separated, so a phrase split across
-a tag or argument can be missed. Invalid ICU or an unavailable parser is reported
+spaces, not a JSON source column. Each literal has an independent input, so checks
+do not join text across values, branches, tags or arguments. A phrase split across
+those boundaries can be missed. Invalid ICU or an unavailable parser is reported
 in `skipped`, never silently treated as checked. `status: partial` preserves that gap.
 
 `executed: true` and the recorded CLI version establish execution; `complete`
 describes the selected extraction/check only, not language approval. Missing/failing
-Vale returns `unavailable` and exit1. Warnings do not fail the command. These
-project-authored rules suggest contextual review of eight stock phrases; no
-downloaded styles, spelling dictionary, English readability score, AI detector or
-automatic rewrite runs. The helper disables global Vale configuration and uses only
-the skill's local config/rule. [CLI/JSON output](https://docs.vale.sh/topics/cli),
-[existence rules](https://docs.vale.sh/checks/existence) and
-[MIT license](https://github.com/vale-cli/vale/blob/master/LICENSE) describe the tool.
+Vale or unavailable rule resources returns `unavailable` and exit1. Findings at
+`error`, `warning` and `suggestion` levels remain advisory and do not fail the
+command. The result retains available replacement actions/suggestions for review;
+the wrapper never applies them.
 
-Source-only UI/metadata, image pixels, factual support, permissions and native
-Tanzanian Swahili remain separate review work. Every product claim must match
-the verified source/requirements; a style suggestion never supplies a missing fact.
+The two local profiles have deliberately different grammar scope:
+
+- Both use Vale's built-in American English spelling dictionary and project rules
+  for repeated words, wordiness and eight stock phrases. The spelling ignore file
+  contains only the selected project terms, not a translation glossary or blanket
+  approval of names/claims.
+- Whole `--text-file` drafts additionally use the full pinned Harper v0.1.0
+  grammar/usage package: 547 YAML rules plus its part-of-speech dictionary. Run
+  this mode on a complete English message when grammar needs sentence context.
+  The spelling dictionary and Harper's tagger dictionary have different roles.
+- Catalog `--scope` uses the project profile on independent ICU literals. Harper
+  grammar is not run on fragments. Copy/render a complete message into an owned
+  English draft when its full grammar needs checking; findings then refer to
+  that draft rather than the original catalog offsets.
+
+The full bundled package is an installation precondition for both profiles.
+Integrity checks reject missing/corrupt package resources rather than silently
+reducing coverage. Results identify the profile, resource fingerprint and
+actually executed checks. Routine checks use the installed Vale binary and local
+resources only: no `vale sync`, downloads, paid service, application dependency,
+English readability score, AI detector or automatic rewrite. The helper disables
+global Vale configuration and `VALE_*` environment overrides.
+
+Rules can produce false positives and misses. Observed examples with the pinned
+package: it catches the possessive error in `The partnership changed it's policy.`;
+it incorrectly suggests a change for `They doubt it's Tesla this year.` and misses
+`We will filed the return.` These are bounded canaries, not an accuracy benchmark.
+The upstream percentages compare selected Harper test cases; they do not establish
+real English accuracy or how much native/qualified review can be replaced.
+
+[Vale CLI/JSON output](https://docs.vale.sh/topics/cli),
+[spelling](https://docs.vale.sh/checks/spelling),
+[Harper source and limitations](https://github.com/vale-cli/Harper) and its
+[differences](https://github.com/vale-cli/Harper/blob/00bb6b38f95f751901a84dfddc89a38d76bc0699/DIFFERENCES.md)
+describe the upstream behavior. The bundled [pin manifest](vale/harper-package.json),
+[Apache license](vale/Harper.LICENSE) and [notice](vale/Harper.NOTICE) identify the
+retained package. Vale itself remains [MIT-licensed](https://github.com/vale-cli/vale/blob/master/LICENSE).
+
+`prethink`, `prepare`, `assess` and `verify` do not run Vale automatically. Invoke
+this command explicitly for English wording work and retain an honest execution
+receipt. Source-only UI/metadata needs its own selected text input; image pixels,
+factual support, permissions and native Tanzanian Swahili remain separate review
+work. Every product claim must match verified source/requirements; a style
+suggestion never supplies a missing fact.
 
 ## Reference checks and calibration
 

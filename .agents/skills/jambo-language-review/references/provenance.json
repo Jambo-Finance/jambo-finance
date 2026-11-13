@@ -1,18 +1,35 @@
 {
   "schemaVersion": 1,
   "created": "2026-11-07",
-  "method": "Original concise project adaptation; no bulk upstream skill vendoring or runtime dependency. Public GitHub API resolved HEAD to exact commits; raw files at those commits were read and SHA-256 hashed. Required MIT notices retained in upstream-licenses.txt.",
+  "method": "Original concise project adaptation with selected upstream guidance pins. The full Harper Vale rule package, required tagger lexicon and license notices are retained as pinned static tool resources outside application dependencies; no upstream skill/runtime is downloaded during ordinary review.",
   "sources": [
     {
       "id": "reviewing-translations",
       "repository": "https://github.com/BrunoMiguens/translating-products-skill",
       "commit": "b1810d5d5b5626673b0fe0d7cb39a65911adeae9",
       "files": [
-        {"path": "skills/reviewing-translations/SKILL.md", "sha256": "91a19b6b363e483c2155b8340f8759efca2f71cd4df5a90bab791de1dc1c11ee", "bytes": 14078},
-        {"path": "skills/translating-core/SKILL.md", "sha256": "d955637ccfa2a4db55f0776b7057ef179a4e4c0d9cc65573b1c615dda375f2a6", "bytes": 7061},
-        {"path": "skills/localizing-software/SKILL.md", "sha256": "04bbef9140130430505f375e8120b7cfc3ad34d9997814781a19e1d35ce5901c", "bytes": 7654}
+        {
+          "path": "skills/reviewing-translations/SKILL.md",
+          "sha256": "91a19b6b363e483c2155b8340f8759efca2f71cd4df5a90bab791de1dc1c11ee",
+          "bytes": 14078
+        },
+        {
+          "path": "skills/translating-core/SKILL.md",
+          "sha256": "d955637ccfa2a4db55f0776b7057ef179a4e4c0d9cc65573b1c615dda375f2a6",
+          "bytes": 7061
+        },
+        {
+          "path": "skills/localizing-software/SKILL.md",
+          "sha256": "04bbef9140130430505f375e8120b7cfc3ad34d9997814781a19e1d35ce5901c",
+          "bytes": 7654
+        }
       ],
-      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "3b1ba8abdc17edf1da6305d5914e62bc0efe18738b4a13e0f2a9cb466ba2d6bc", "copyright": "2026 Human Translation Skills contributors"},
+      "license": {
+        "spdx": "MIT",
+        "path": "LICENSE",
+        "sha256": "3b1ba8abdc17edf1da6305d5914e62bc0efe18738b4a13e0f2a9cb466ba2d6bc",
+        "copyright": "2026 Human Translation Skills contributors"
+      },
       "application": "Context-first review, target-only naturalness, source/target meaning and actor relationships, semantic groups, terminology/structure checks, blinded challenge and separate human-review provenance.",
       "exclusions": "No upstream orchestrator/config/bootstrap installation. No Swahili or legal specialist is supplied by the pinned suite; no native-quality or measured-coverage claim."
     },
@@ -21,10 +38,23 @@
       "repository": "https://github.com/content-designer/ux-writing-skill",
       "commit": "98cacde4ba2dd10ed28df43a8d53eef1e321c539",
       "files": [
-        {"path": "SKILL.md", "sha256": "67dda2a5ba7e26f69860e1018a37068ca201735ff8ae98199c143138d91b4550", "bytes": 15341},
-        {"path": "references/content-usability-checklist.md", "sha256": "29a7437f542b6ea3215f8cb1ec5295b93955385fc90811d1fbd7bf2e2c96dad3", "bytes": 4888}
+        {
+          "path": "SKILL.md",
+          "sha256": "67dda2a5ba7e26f69860e1018a37068ca201735ff8ae98199c143138d91b4550",
+          "bytes": 15341
+        },
+        {
+          "path": "references/content-usability-checklist.md",
+          "sha256": "29a7437f542b6ea3215f8cb1ec5295b93955385fc90811d1fbd7bf2e2c96dad3",
+          "bytes": 4888
+        }
       ],
-      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "6f3b004f129a7de55824bef23ca8fdde66adda81c5055bb6f357a4b769186a3b", "copyright": "2026 Christopher Greer"},
+      "license": {
+        "spdx": "MIT",
+        "path": "LICENSE",
+        "sha256": "6f3b004f129a7de55824bef23ca8fdde66adda81c5055bb6f357a4b769186a3b",
+        "copyright": "2026 Christopher Greer"
+      },
       "application": "Task-focused English UX review, conversational clarity, action labels, context-sensitive tone and useful error recovery.",
       "exclusions": "No automatic English grade/word-count/article rules for Swahili. No unsupported comprehension percentages, universal CTA lengths, visual changes or inferred legal approval."
     },
@@ -33,21 +63,96 @@
       "repository": "https://github.com/blader/humanizer",
       "commit": "0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0",
       "files": [
-        {"path": "SKILL.md", "sha256": "0612f1dfb1672b0ea9b97e139bf1f06cabe98d8b27424fe8ff01e1fb4cc99cad", "bytes": 32348}
+        {
+          "path": "SKILL.md",
+          "sha256": "0612f1dfb1672b0ea9b97e139bf1f06cabe98d8b27424fe8ff01e1fb4cc99cad",
+          "bytes": 32348
+        }
       ],
-      "license": {"spdx": "MIT", "path": "LICENSE", "sha256": "4ac4810254ab36d45419141aeb8e69bf50652cfafe5b2dab947d06d44e5cbf96", "copyright": "2025 Siqi Chen"},
+      "license": {
+        "spdx": "MIT",
+        "path": "LICENSE",
+        "sha256": "4ac4810254ab36d45419141aeb8e69bf50652cfafe5b2dab947d06d44e5cbf96",
+        "copyright": "2025 Siqi Chen"
+      },
       "application": "Judgment-based detection of formulaic AI phrasing, overstatement, boilerplate and repetitive structure in interface copy.",
       "exclusions": "No AI-authorship detector, evasion claim, compulsory personal voice, fabricated opinion/example, blanket banned-word replacement or presumed Swahili expertise."
     }
   ],
   "localPolicy": [
-    {"path": "docs/skills/taste/PROJECT.md", "read": true, "application": "Plain specific copy and truthful claims; current product/accessibility decisions take precedence.", "exclusions": "No layout/type/motion authoring, public-page quotas, canvas mutation, dependency installation or pinned bundle edit."},
-    {"path": "docs/skills/taste/skills/taste-skill/references/copy.md", "read": true, "application": "Task/action wording, no invented proof and avoidance of generic generated slogans.", "exclusions": "Arbitrary headline/word/line limits do not govern operational English/Swahili text."},
-    {"path": "docs/JAMBO_FINANCE_REQUIREMENTS.md", "sections": ["UX-006", "UX-007"], "application": "English/Tanzanian Swahili, existing next-intl and stage-appropriate native/qualified review."},
-    {"path": "docs/architecture/DEVELOPMENT_HANDOFF.md", "application": "Current implementation evidence and bounded approved historical Tax/CTA wording; no whole-catalog approval inferred."}
+    {
+      "path": "docs/skills/taste/PROJECT.md",
+      "read": true,
+      "application": "Plain specific copy and truthful claims; current product/accessibility decisions take precedence.",
+      "exclusions": "No layout/type/motion authoring, public-page quotas, canvas mutation, dependency installation or pinned bundle edit."
+    },
+    {
+      "path": "docs/skills/taste/skills/taste-skill/references/copy.md",
+      "read": true,
+      "application": "Task/action wording, no invented proof and avoidance of generic generated slogans.",
+      "exclusions": "Arbitrary headline/word/line limits do not govern operational English/Swahili text."
+    },
+    {
+      "path": "docs/JAMBO_FINANCE_REQUIREMENTS.md",
+      "sections": [
+        "UX-006",
+        "UX-007"
+      ],
+      "application": "English/Tanzanian Swahili, existing next-intl and stage-appropriate native/qualified review."
+    },
+    {
+      "path": "docs/architecture/DEVELOPMENT_HANDOFF.md",
+      "application": "Current implementation evidence and bounded approved historical Tax/CTA wording; no whole-catalog approval inferred."
+    }
   ],
   "localTools": [
-    {"id":"vale","selectedOn":"2026-11-08","repository":"https://github.com/vale-cli/vale","license":{"spdx":"MIT","path":"LICENSE","copyright":"2016 Joseph Kato"},"validatedVersion":"3.26.0","rules":"Original JamboPlainEnglish.StockPhrases; no upstream style files copied","application":"Read-only English catalog literal suggestions with stable path/key/branch and CLI version","limits":"No Swahili, factual, legal, whole-UI or native-language approval; actual per-run execution remains separate from installation"}
+    {
+      "id": "vale",
+      "selectedOn": "2026-11-08",
+      "repository": "https://github.com/vale-cli/vale",
+      "license": {
+        "spdx": "MIT",
+        "path": "LICENSE",
+        "copyright": "2016 Joseph Kato"
+      },
+      "validatedVersion": "3.26.0",
+      "rules": "Original project spelling, repeated-word, wordiness and stock-phrase rules; full pinned Harper v0.1.0 package in whole-text profile.",
+      "application": "Explicit read-only English catalog-literal or whole-text checks with input/configuration hashes, actual profile/CLI identity and advisory findings/actions. Independent catalog inputs avoid cross-literal matches.",
+      "limits": "Built-in American English spelling is separate from Harper part-of-speech dictionary. Harper grammar is not run on ICU fragments. Known misses/false positives; no Swahili/factual/legal/native approval, accuracy or coverage percentage. No automatic replacement."
+    },
+    {
+      "id": "vale-harper",
+      "selectedOn": "2026-11-08",
+      "repository": "https://github.com/vale-cli/Harper",
+      "commit": "00bb6b38f95f751901a84dfddc89a38d76bc0699",
+      "release": "v0.1.0",
+      "archive": {
+        "url": "https://github.com/vale-cli/Harper/releases/download/v0.1.0/Harper.zip",
+        "sha256": "bfab282e7abd8906f8656c240ccd4d873679878ed8e0c42d683ad7e2798c436c"
+      },
+      "manifest": {
+        "path": "references/vale/harper-package.json",
+        "sha256": "2116c037d0dd358e937bcb985b529962c652f292b3f9be77fb4ec30498730193"
+      },
+      "license": {
+        "spdx": "Apache-2.0",
+        "path": "references/vale/Harper.LICENSE",
+        "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "notice": "references/vale/Harper.NOTICE",
+        "noticeSha256": "7f83fea02e3579742cdda06ee8e64424805b782f4f58a240cfdf2ea782dfd291"
+      },
+      "resources": {
+        "yamlRules": 547,
+        "taggerDictionary": {
+          "path": "references/vale/styles/config/dictionaries/harper.dict",
+          "bytes": 1867154,
+          "sha256": "48c6abcd0a7a199ef2efd255a717f888690756e450734a84d798ad23c67508c8"
+        },
+        "minimumVale": "3.16.0"
+      },
+      "application": "Free local static Vale resources, whole-English-draft grammar/usage suggestions; full package integrity is an installation precondition, active profile recorded. No application runtime/package dependency.",
+      "limits": "A Vale port of selected Harper linters, not full Harper or universal English correctness. Published agreement against upstream fixture findings is not natural-language accuracy or native/legal review coverage. Routine use stays offline, with no auto-application or synchronization."
+    }
   ],
   "preservation": "Update pins only in a separately selected maintenance change after reviewing actual upstream differences. Routine review does not download or follow upstream main.",
   "validationLimit": "File hashes and license records establish retrieved source identity. They do not establish translation quality, legal correctness, model independence or 80% review coverage."

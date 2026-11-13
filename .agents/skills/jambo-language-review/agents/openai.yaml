@@ -1,6 +1,6 @@
 interface:
-  display_name: "Jambo UI language review"
-  short_description: "Draft and review natural English and Swahili UI copy"
-  default_prompt: "Use $jambo-language-review to pre-think or review this Jambo UI copy for natural English and Tanzanian Swahili, preserving product and legal meaning."
+  display_name: "Jambo Finance language review"
+  short_description: "Review English and Swahili copy and business emails"
+  default_prompt: "Use $jambo-language-review to draft or review this Jambo Finance copy or correspondence in the requested language, preserving facts and legal meaning and running the applicable Vale check."
 policy:
   allow_implicit_invocation: true
