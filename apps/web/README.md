@@ -208,7 +208,7 @@ independent root-crash document keeps its minimal, provider-free recovery design
 Outfit supplies UI/brand text and primary actions; original Finger Paint400 is only
 for the bronze greeting. Keep the official logo artwork intact, standard next-themes
 startup, and React-owned theme favicons. See the
-[error-page guide](src/components/error-pages/README.md) for native fallback limits.
+[error-page guide](tests/error-pages/README.md#native-behavior-and-limits) for native fallback limits.
 
 Journey pictures use documented `getImageProps`, responsive optimizer AVIF sources
 and prepared WebP recovery. Selected qualities are Register95, Verify90,
