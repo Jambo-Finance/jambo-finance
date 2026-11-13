@@ -29,7 +29,15 @@ describe('Route provider', async () => {
     return loaded.exports;
   }
 
-  const continuation = evaluate(await compiled('src/features/authentication/continuation.ts'), {});
+  const identifiers = evaluate(await compiled('src/lib/route-identifiers.ts'), {});
+  const clientRoutes = evaluate(await compiled('src/features/tax-filing-cases/client-routes.ts'), {
+    '../../lib/route-identifiers': identifiers,
+  });
+  const continuation = evaluate(await compiled('src/features/authentication/continuation.ts'), {
+    '../tax-filing-cases/client-routes': clientRoutes,
+  });
+  const recoverySource = await compiled('src/features/authentication/client-session-recovery.ts');
+  const reauthenticationState = evaluate(await compiled('src/features/authentication/reauthentication-state.ts'), {});
   const setup = evaluate(await compiled('src/features/authentication/setup-state.ts'), {});
   const routes = evaluate(await compiled('src/features/authentication/routes.ts'), { './setup-state': setup });
   const reset = evaluate(await compiled('src/features/authentication/password-reset-state.ts'), {});
@@ -48,6 +56,15 @@ describe('Route provider', async () => {
     const channels = [];
     const sequence = [];
     const toasts = [];
+    const storage = new Map();
+    const recovery = evaluate(recoverySource, { './continuation': continuation, '../../lib/route-identifiers': identifiers,
+      '../tax-filing-cases/client-routes': clientRoutes }, {
+      sessionStorage: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+        removeItem: key => storage.delete(key),
+      },
+    });
     class HintChannel {
       constructor(name) {
         sequence.push(['open', name]);
@@ -96,6 +113,8 @@ describe('Route provider', async () => {
       './password-reset-state': reset,
       './authenticator-replacement-contract': replacement,
       './continuation': continuation,
+      './client-session-recovery': recovery,
+      './reauthentication-state': reauthenticationState,
       '@/features/general-support/sign-in-entry': { GeneralSupportSignInEntry: () => null },
     };
     const loaded = evaluate(routeSource, dependencies, {}, broadcast === 'missing' ? undefined : HintChannel);
@@ -121,7 +140,7 @@ describe('Route provider', async () => {
       const element = selector.LanguageSelector({ currentLocale: state.locale, label: 'Language', className: '', preserveSearchParams: true });
       element.props.children[0].props.onChange({ target: { value: locale } });
     }
-    return { state, calls, channels, sequence, toasts, provider, navigate, switchLocale, FlowProvider, dependencies, messages,
+    return { state, calls, channels, sequence, toasts, provider, navigate, switchLocale, FlowProvider, dependencies, messages, recovery, storage,
       flushEffects() { for (const effect of effects.splice(0)) effect(); } };
   }
 
@@ -133,7 +152,7 @@ describe('Route provider', async () => {
       assert.equal(provider.props.completeExistingSession, true);
       f.flushEffects();
       assert.deepEqual(f.toasts, [{ id: 'session-ended', title: 'Session ended', description: 'Sign in again.' }]);
-      assert.equal(f.calls[0].destination, '/sign-in?next=%2Faccount%2Fintake');
+      assert.equal(f.calls[0].destination, '/sign-in?next=%2Fdashboard%2Fintake');
       assert.equal(f.calls[0].locale, locale);
       f.provider(); f.flushEffects();
       assert.equal(f.toasts.length, 1, 'A consumed notice cannot reappear on rerender.');
@@ -162,6 +181,74 @@ describe('Route provider', async () => {
     }
   });
 
+  test('same-tab recovery reaches only the previous viewer’s selected work after strong sign-in', () => {
+    const draftId = '11111111-1111-4111-8111-111111111111';
+    const pathname = clientRoutes.clientCaseIntakePath(draftId);
+    for (const [viewer, factorMethod, expected] of [
+      ['client-a', 'passkey', pathname],
+      ['client-b', 'totp', '/dashboard'],
+      ['client-a', 'recovery-code', '/dashboard'],
+    ]) {
+      const f = fixture({ locale: 'sw', search: 'notice=session-ended&resume=1&next=/account&token=private' });
+      assert.equal(f.recovery.rememberClientRecovery({ pathname, draftId, viewerUserId: 'client-a' }), true);
+      const provider = f.provider();
+      assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in&resume=1');
+      assert.equal(provider.props.reauthenticationKey, 'session-ended');
+      assert.equal(f.recovery.readAdmittedClientRecovery(pathname, 'client-a'), null);
+      f.flushEffects();
+      assert.equal(f.calls[0].destination, '/sign-in?resume=1');
+      f.state.native.screen = 'challenge';
+      f.navigate();
+      assert.deepEqual([...new URLSearchParams(f.state.search)], [['resume', '1']]);
+      f.provider().props.onComplete({ state: 'authenticated', setupComplete: true,
+        account: { id: viewer }, session: { id: 'fresh-native-session', factorMethod } });
+      assert.deepEqual(f.calls.at(-1), { method: 'push', destination: expected, locale: 'sw' });
+      const admitted = f.recovery.readAdmittedClientRecovery(pathname, 'client-a');
+      if (expected === pathname) {
+        assert.equal(admitted.draftId, draftId);
+        assert.equal(f.recovery.readAdmittedClientRecovery(pathname, 'client-b'), null);
+        assert.deepEqual(Object.keys(JSON.parse([...f.storage.values()][0])).sort(),
+          ['draftId', 'expiresAt', 'pathname', 'state', 'viewerUserId'].sort());
+        f.recovery.clearClientRecovery(admitted);
+      } else assert.equal(admitted, null);
+      assert.equal(f.storage.size, 0);
+    }
+  });
+
+  test('stored legacy recovery preserves the selected draft and rejects a mismatched exact case', () => {
+    const draftId = '11111111-1111-4111-8111-111111111111';
+    const f = fixture({ search: 'resume=1', locale: 'sw' });
+    const pathname = clientRoutes.clientCaseIntakePath(draftId);
+    const viewerUserId = 'client-a';
+    assert.equal(f.recovery.rememberClientRecovery({ pathname, viewerUserId }), true);
+    const [key, encoded] = [...f.storage.entries()][0];
+    f.storage.set(key, JSON.stringify({ ...JSON.parse(encoded), pathname: '/account/intake' }));
+    assert.equal(f.recovery.completeClientRecovery(viewerUserId), '/dashboard/intake');
+    assert.equal(f.recovery.readAdmittedClientRecovery('/dashboard/intake', viewerUserId)?.draftId, draftId);
+    assert.equal(f.recovery.rememberClientRecovery({ pathname, viewerUserId,
+      draftId: '22222222-2222-4222-8222-222222222222' }), false);
+    assert.equal(f.storage.size, 0);
+  });
+
+  test('missing, malformed and expired same-tab return targets fall back to Dashboard', () => {
+    for (const scenario of ['missing', 'malformed', 'expired', 'invalid path', 'invalid draft']) {
+      const f = fixture({ search: 'resume=1&next=/account/intake' });
+      assert.equal(f.recovery.rememberClientRecovery({ pathname: '/account/intake',
+        viewerUserId: 'client-a', draftId: '11111111-1111-4111-8111-111111111111' }), true);
+      const [key, encoded] = [...f.storage.entries()][0];
+      const record = JSON.parse(encoded);
+      if (scenario === 'missing') f.storage.delete(key);
+      if (scenario === 'malformed') f.storage.set(key, '{');
+      if (scenario === 'expired') f.storage.set(key, JSON.stringify({ ...record, expiresAt: Date.now() - 1 }));
+      if (scenario === 'invalid path') f.storage.set(key, JSON.stringify({ ...record, pathname: '/account' }));
+      if (scenario === 'invalid draft') f.storage.set(key, JSON.stringify({ ...record, draftId: 'another-draft' }));
+      f.provider().props.onComplete({ state: 'authenticated', setupComplete: true,
+        account: { id: 'client-a' }, session: { id: 'fresh-native-session', factorMethod: 'totp' } });
+      assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard', locale: 'en' }], scenario);
+      assert.equal(f.storage.size, 0, scenario);
+    }
+  });
+
   test('terminal setup state does not navigate through the retired summary page', () => {
     for (const locale of ['en', 'sw']) {
       const f = fixture({ pathname: '/setup-passkey', locale, search: 'next=/account/intake' });
@@ -169,7 +256,7 @@ describe('Route provider', async () => {
       f.navigate();
       assert.deepEqual(f.calls, []);
       f.provider().props.onComplete({ state: 'authenticated' });
-      assert.deepEqual(f.calls, [{ method: 'push', destination: '/account/intake', locale }]);
+      assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard/intake', locale }]);
     }
   });
 
@@ -419,7 +506,7 @@ describe('Sign-in completion', async () => {
       'react/jsx-runtime': requireApp('react/jsx-runtime'),
       react: {
         useRef: value => ({ current: value }),
-        useState: value => [typeof value === 'function' ? value() : value],
+        useState: value => [typeof value === 'function' ? value() : value, () => {}],
         useCallback: callback => callback,
         useSyncExternalStore: () => snapshot,
         useEffect: callback => { effects.push(callback); },
