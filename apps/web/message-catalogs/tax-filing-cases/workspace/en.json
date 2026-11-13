@@ -28,6 +28,11 @@
   "team": "Support team",
   "viewSupportTeam": "View support team",
   "assignSupportStaff": "Assign support staff",
+  "phoneActions": {
+    "backToConversations": "Back to case conversations",
+    "team": "Team",
+    "assign": "Assign"
+  },
   "primary": "Primary support",
   "additional": "Additional support",
   "founder": "Contributing founder",

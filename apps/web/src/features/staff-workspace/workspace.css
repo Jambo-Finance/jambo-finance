@@ -161,6 +161,8 @@
  .workspace-mobile-header .brand>span{font-size:.875rem}
  .workspace-mobile-header .brand img{height:1.75rem}
  .workspace-main{padding:1.2rem 1rem 1.5rem}
+ .workspace-main:has(.conversation-inbox[data-view=thread]){padding:.5rem 0}
+ .staff-workspace .filing-workspace-embedded .filing-workspace-content{padding:.5rem}
  .workspace-session{padding:.75rem 1rem 0}
  .workspace-main h1{font-size:1.5rem}
  .workspace-summary-strip{grid-auto-flow:row}

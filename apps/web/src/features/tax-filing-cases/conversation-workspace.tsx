@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react';
+import { ClipboardList, FileText, LoaderCircle, Send, UserRound, UsersRound } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
 import type { ConversationController } from './conversation-controller';
@@ -100,6 +101,12 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
     timeZone: 'UTC', timeZoneName: 'short',
   });
   const positiveNotice = state.notice === 'sent' || state.notice === 'assigned' || state.notice === 'revoked';
+  const moreMessages = workspace.nextAfter && (
+    <Button variant='secondary' disabled={state.loadingMessages || state.sending || state.picker.submitting || Boolean(state.revocation.target)}
+      onClick={() => void controller.loadMoreMessages()} data-testid='load-more-messages'>
+      {state.loadingMessages ? labels.loading : labels.moreMessages}
+    </Button>
+  );
   const author = (userId: string) => {
     if (userId === state.viewerUserId) return labels.you;
     const member = team?.members.find((person) => person.userId === userId);
@@ -116,16 +123,20 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
         <header className='filing-workspace-header'>
           <div className='filing-workspace-toolbar'>
             {backNavigation && <div className='filing-workspace-back'>{backNavigation}</div>}
+            {embedded && <div className='filing-workspace-title'>
+              <CaseConversationDetails key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
+                reference={workspace.taxFilingCase.id} label={detailsLabel} closeLabel={labels.close}
+                conversationLabel={labels.conversation} status={status}>{facts}</CaseConversationDetails>
+              <span className='filing-workspace-status'>{status}</span>
+            </div>}
             {team && <SupportTeamPanel key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
               id={id + '-support'} controller={controller} state={state} team={team} labels={labels} locale={locale}
-              trigger={teamTrigger} />}
+              trigger={teamTrigger} embedded={embedded} />}
           </div>
-          <div className='filing-workspace-title'>
-            {embedded ? <CaseConversationDetails key={state.viewerUserId + ':' + workspace.taxFilingCase.id}
-              reference={workspace.taxFilingCase.id} label={detailsLabel} closeLabel={labels.close}>{facts}</CaseConversationDetails>
-              : <h1>{labels.caseReference}</h1>}
+          {!embedded && <div className='filing-workspace-title'>
+            <h1>{labels.caseReference}</h1>
             <span className='filing-workspace-status'>{status}</span>
-          </div>
+          </div>}
           {!embedded && <dl className='filing-workspace-metadata'>
             <div><dt>{labels.taxYear}</dt><dd>{workspace.taxFilingCase.taxYear}</dd></div>
             <div className='filing-workspace-reference'><dt className='filing-case-visually-hidden'>{labels.caseReference}</dt><dd><CaseReference value={workspace.taxFilingCase.id} /></dd></div>
@@ -165,14 +176,10 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
                   </li>
                 ))}
                 </ol>
+                {embedded && moreMessages}
               </div>
             ) : <p className='filing-workspace-empty'>{labels.noMessages}</p>}
-            {workspace.nextAfter && (
-              <Button variant='secondary' disabled={state.loadingMessages || state.sending || state.picker.submitting || Boolean(state.revocation.target)}
-                onClick={() => void controller.loadMoreMessages()} data-testid='load-more-messages'>
-                {state.loadingMessages ? labels.loading : labels.moreMessages}
-              </Button>
-            )}
+            {(!embedded || !workspace.messages.length) && moreMessages}
 
             <form className='filing-workspace-composer' data-testid='reply-composer' onSubmit={(event) => {
               event.preventDefault();
@@ -195,7 +202,10 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
               ) : (
                 <div className='filing-workspace-actions'>
                   <Button type='submit' disabled={!canReply || !validDraft || state.sending || state.loadingMessages || state.picker.submitting || state.picker.uncertain || Boolean(state.revocation.target)} data-testid='send-reply'>
-                    {state.sending ? labels.sending : labels.send}
+                    <span className='filing-workspace-send-label'>{state.sending ? labels.sending : labels.send}</span>
+                    {embedded && <span className='filing-workspace-phone-icon' aria-hidden='true'>
+                      {state.sending ? <LoaderCircle className='motion-safe:animate-spin' /> : <Send />}
+                    </span>}
                   </Button>
                 </div>
               )}
@@ -219,8 +229,8 @@ function CaseConversationFacts({ record, labels, status, primary }: {
   </dl>;
 }
 
-function CaseConversationDetails({ reference, label, closeLabel, children }: {
-  reference: string; label: string; closeLabel: string; children: ReactNode;
+function CaseConversationDetails({ reference, label, closeLabel, conversationLabel, status, children }: {
+  reference: string; label: string; closeLabel: string; conversationLabel: string; status: string; children: ReactNode;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const [container, setContainer] = useState<HTMLElement | null>(null);
@@ -229,7 +239,13 @@ function CaseConversationDetails({ reference, label, closeLabel, children }: {
     setContainer(open ? trigger.current?.closest<HTMLElement>('.filing-workspace-embedded') ?? null : null);
   }}>
     <h1><DialogTrigger ref={trigger} className='filing-workspace-details-trigger'>
-      <span className='filing-case-visually-hidden'>{label}: </span><CaseReference value={reference} />
+      <span className='filing-workspace-phone-title'>{conversationLabel}</span>
+      <span className='filing-case-visually-hidden'>{label}: </span>
+      <span className='filing-workspace-detail-reference'>
+        <FileText className='filing-workspace-phone-icon' aria-hidden='true' size={12} />
+        <CaseReference value={reference} />
+        <span className='filing-workspace-phone-status' aria-hidden='true'>· {status}</span>
+      </span>
       <span className='filing-workspace-details-chevron' aria-hidden='true' />
     </DialogTrigger></h1>
     {container && <DialogContent container={container} className='filing-workspace filing-workspace-details-dialog support-glass support-glass-reading'
@@ -240,9 +256,10 @@ function CaseConversationDetails({ reference, label, closeLabel, children }: {
   </Dialog>;
 }
 
-function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger }: {
+function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger, embedded }: {
   id: string; controller: ConversationController; state: ConversationState; team: SupportTeamPage;
   labels: ConversationLabels; locale: string; trigger: RefObject<HTMLButtonElement | null>;
+  embedded: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [assignmentOpener, setAssignmentOpener] = useState<HTMLButtonElement | null>(null);
@@ -272,17 +289,24 @@ function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger
   }}>
     <div className='filing-workspace-team-actions'>
       <DialogTrigger asChild>
-        <Button ref={trigger} variant='secondary' aria-controls={open ? id : undefined} data-testid='open-support-team'>
-          {labels.viewSupportTeam}
+        <Button ref={trigger} variant='secondary' aria-label={labels.viewSupportTeam} aria-controls={open ? id : undefined} data-testid='open-support-team'>
+          <span className='filing-workspace-team-action-label'>{labels.viewSupportTeam}</span>
+          {embedded && <span className='filing-workspace-phone-action' aria-hidden='true'><UsersRound />{labels.phoneActions.team}</span>}
         </Button>
       </DialogTrigger>
-      {canAssign && <Button aria-haspopup='dialog' aria-expanded={open && assignmentOpener !== null}
+      {canAssign && <Button aria-label={labels.assignSupportStaff} aria-haspopup='dialog' aria-expanded={open && assignmentOpener !== null}
         aria-controls={open && assignmentOpener ? id : undefined} disabled={assignmentBlocked}
         onClick={event => {
           setAssignmentOpener(event.currentTarget);
           setOpen(true);
           void controller.openPicker();
-        }} data-testid='assign-support-staff'>{labels.assignSupportStaff}</Button>}
+        }} data-testid='assign-support-staff'>
+          <span className='filing-workspace-team-action-label'>{labels.assignSupportStaff}</span>
+          {embedded && <span className='filing-workspace-phone-action' aria-hidden='true'>
+            <span className='filing-workspace-assign-icon'><ClipboardList /><UserRound className='filing-workspace-assign-person' /></span>
+            {labels.phoneActions.assign}
+          </span>}
+        </Button>}
     </div>
     <DialogContent id={id} lang={locale} className='filing-workspace filing-workspace-dialog'
       overlayClassName='filing-workspace-dialog-overlay' aria-labelledby={id + '-title'} aria-describedby={undefined}

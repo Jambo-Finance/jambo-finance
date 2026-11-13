@@ -111,6 +111,24 @@ links to the native password-reset form and opens `/account` under that account'
 independent access checks. Future modules have no placeholder functional route
 or invented count here.
 
+### Phone case conversation
+
+At the existing 44 rem phone breakpoint, the Staff case thread is 96% of the
+viewport, capped at 30 rem. Back, Case details, Team and Assign share one row.
+Assign opens the existing Support team dialog with its assignment picker
+already open. The labeled actions retain their permission checks and the
+dialogs restore focus to their triggers. Tablet and desktop keep their full
+action labels and the existing navigation.
+
+The reply field starts at one line and uses native `field-sizing` where
+supported. Long drafts scroll inside the field after it reaches its height
+limit. Send sits beside the field, and retry and validation keep their existing
+controls. Run `pnpm test staff case-detail` and use
+`pnpm test cases conversation-preview` for the synthetic browser fixture.
+Chrome verified English and Swahili at 320–704 px, tablet and desktop controls,
+and the existing dialogs and reply flow in the synthetic fixture. Software
+keyboard height was simulated. [Browser receipt](../../../../../docs/output/.tmp/staff-phone-browser.DXOmBQ/receipt.json).
+
 ## Workspace authority
 
 This module adds server-owned workspace membership for the two selected internal

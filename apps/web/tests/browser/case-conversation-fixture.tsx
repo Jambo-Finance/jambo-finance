@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { createConversationController } from '@/features/tax-filing-cases/conversation-controller';
 import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
@@ -362,7 +363,11 @@ export default function TaxFilingWorkspaceFixture() {
         selectedId={caseId} viewerUserId={viewerIds[viewer]} admissionEpoch={viewer === 'founder' ? 1 : viewer === 'staff' ? 2 : 3}
         active={viewer !== 'client'} onOpen={openConversation} onSelect={setCaseId}
         backNavigation={blocked => <Button className='conversation-inbox-back' variant='secondary' disabled={blocked}
-          onClick={() => setCaseId(undefined)}>{locale === 'sw' ? 'Rudi' : 'Back'}</Button>} />
+          aria-label={conversationLabels[locale].phoneActions.backToConversations}
+          onClick={() => setCaseId(undefined)}>
+          <ArrowLeft aria-hidden='true' className='conversation-inbox-back-icon' size={18} />
+          <span>{locale === 'sw' ? 'Rudi' : 'Back'}</span>
+        </Button>} />
     </div>
   </>;
 }

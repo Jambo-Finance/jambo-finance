@@ -28,6 +28,11 @@
   "team": "Timu ya msaada",
   "viewSupportTeam": "Tazama timu ya msaada",
   "assignSupportStaff": "Teua mtu wa kutoa msaada",
+  "phoneActions": {
+    "backToConversations": "Rudi kwenye mazungumzo ya majalada",
+    "team": "Timu",
+    "assign": "Teua"
+  },
   "primary": "Mtoa msaada mkuu",
   "additional": "Msaada wa ziada",
   "founder": "Mwanzilishi anayeshiriki",

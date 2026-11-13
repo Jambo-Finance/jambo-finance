@@ -507,6 +507,24 @@
   padding-block-end: .625rem;
 }
 
+.filing-workspace-embedded .filing-workspace-toolbar {
+  row-gap: .375rem;
+  margin-block-end: 0;
+  reading-flow: flex-visual;
+}
+
+.filing-workspace-embedded .filing-workspace-toolbar > .filing-workspace-title {
+  order: 1;
+  inline-size: 100%;
+}
+
+.filing-workspace-phone-title,
+.filing-workspace-phone-status,
+.filing-workspace-phone-action,
+.filing-workspace-phone-icon {
+  display: none;
+}
+
 .filing-workspace-embedded .filing-workspace-title {
   justify-content: start;
   column-gap: .625rem;
@@ -614,6 +632,169 @@
 
 .filing-workspace-composer > .filing-workspace-actions {
   justify-content: flex-end;
+}
+
+@media (max-width: 44rem) {
+  .filing-workspace-embedded .filing-workspace-content {
+    padding: .5rem;
+  }
+
+  .filing-workspace-embedded .filing-workspace-toolbar {
+    flex-wrap: nowrap;
+    gap: .25rem;
+    margin: 0;
+  }
+
+  .filing-workspace-embedded .filing-workspace-toolbar > .filing-workspace-title {
+    position: relative;
+    order: 0;
+    flex: 1;
+    inline-size: auto;
+  }
+
+  .filing-workspace-embedded .filing-workspace-title > h1 {
+    min-inline-size: 0;
+    inline-size: 100%;
+    letter-spacing: normal;
+  }
+
+  .filing-workspace-embedded .filing-workspace-title > .filing-workspace-status,
+  .filing-workspace-embedded .filing-workspace-send-label,
+  .filing-workspace-embedded .filing-workspace-composer > h2 {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .filing-workspace-embedded .filing-workspace-details-trigger {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .125rem .375rem;
+    inline-size: 100%;
+    padding: .125rem .25rem;
+    font-size: .875rem;
+    line-height: 1.2;
+  }
+
+  .filing-workspace-embedded .filing-workspace-details-chevron {
+    grid-area: 1 / 2;
+    margin-inline-end: .125rem;
+  }
+
+  .filing-workspace-phone-title {
+    display: block;
+    grid-area: 1 / 1;
+    overflow-wrap: anywhere;
+  }
+
+  .filing-workspace-embedded .filing-workspace-detail-reference {
+    display: flex;
+    grid-column: 1 / -1;
+    align-items: center;
+    gap: .25rem;
+    color: var(--filing-workspace-muted);
+    font-size: .75rem;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .filing-workspace-phone-icon {
+    display: block;
+    flex: none;
+  }
+
+  .filing-workspace-phone-status {
+    display: block;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .filing-workspace-embedded .filing-workspace-team-actions {
+    flex: none;
+    flex-wrap: nowrap;
+    gap: .125rem;
+  }
+
+  .filing-workspace-embedded .filing-workspace-team-actions > button {
+    padding: .125rem .25rem;
+  }
+
+  .filing-workspace-embedded .filing-workspace-team-action-label {
+    display: none;
+  }
+
+  .filing-workspace-phone-action {
+    display: grid;
+    justify-items: center;
+    gap: .125rem;
+    font-size: .6875rem;
+    line-height: 1.15;
+  }
+
+  .filing-workspace-assign-icon {
+    position: relative;
+    inline-size: 1.375rem;
+    block-size: 1rem;
+    text-align: start;
+  }
+
+  .filing-workspace-assign-icon > .filing-workspace-assign-person {
+    position: absolute;
+    inset: auto 0 0 auto;
+    inline-size: .75rem;
+    block-size: .75rem;
+    border-radius: .1875rem;
+    background: var(--filing-workspace-surface);
+  }
+
+  .filing-workspace-embedded .filing-workspace-composer {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .filing-workspace-embedded .filing-workspace-composer:has(> h2:focus-visible) {
+    outline: 2px solid var(--ring);
+    outline-offset: .125rem;
+  }
+
+  .filing-workspace-embedded .filing-workspace-content .filing-workspace-composer > textarea {
+    grid-row: 1;
+    block-size: 2.75rem;
+    min-block-size: 2.75rem;
+    max-block-size: clamp(2.75rem, calc(var(--staff-detail-viewport, 100dvh) / 5), 7.25rem);
+    padding: .5625rem .6875rem;
+    overflow-y: auto;
+    resize: none;
+    font-size: 1rem;
+    line-height: 1.375;
+  }
+
+  @supports (field-sizing: content) {
+    .filing-workspace-embedded .filing-workspace-content .filing-workspace-composer > textarea {
+      block-size: auto;
+      field-sizing: content;
+    }
+  }
+
+  .filing-workspace-embedded .filing-workspace-composer textarea::placeholder {
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+
+  .filing-workspace-embedded .filing-workspace-composer > .filing-workspace-actions {
+    grid-area: 1 / 2;
+  }
+
+  .filing-workspace-embedded .filing-workspace-composer > .filing-workspace-actions > button {
+    inline-size: 2.75rem;
+    padding: 0;
+    border-radius: 50%;
+  }
 }
 
 .filing-workspace-muted {

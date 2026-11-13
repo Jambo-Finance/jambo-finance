@@ -12,6 +12,15 @@
 .conversation-inbox-back{display:inline-flex;align-items:center;min-height:2.75rem;padding:.5rem 0;color:var(--foreground);text-decoration:none;font-size:.875rem;line-height:1.5}
 .conversation-inbox-back:hover{color:var(--primary);text-decoration:underline;text-underline-offset:.25rem}
 .conversation-inbox-back[aria-disabled=true]{opacity:.55;cursor:not-allowed}
+.conversation-inbox-back-icon{display:none}
+
+@media (max-width:44rem){
+ .conversation-inbox[data-view=thread]{inline-size:min(96%,30rem);margin-inline:auto}
+ .conversation-inbox[data-view=thread] .conversation-inbox-panes{padding:0}
+ .conversation-inbox[data-view=thread] .conversation-inbox-back:has(.conversation-inbox-back-icon){justify-content:center;padding:0;border-radius:.5rem}
+ .conversation-inbox[data-view=thread] .conversation-inbox-back-icon{display:block}
+ .conversation-inbox[data-view=thread] .conversation-inbox-back:has(.conversation-inbox-back-icon) > span{display:none}
+}
 
 @container conversation-inbox (min-width:42.5rem){
  .conversation-inbox[data-view=thread] .conversation-inbox-panes{display:grid;grid-template-columns:clamp(13rem,22cqi,16rem) minmax(0,1fr);gap:clamp(.75rem,1.5cqi,1.25rem);align-items:start;min-height:35rem}

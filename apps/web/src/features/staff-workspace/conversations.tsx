@@ -1,5 +1,6 @@
 'use client';
 
+import { ArrowLeft } from 'lucide-react';
 import { CaseConversationInbox } from '@/features/tax-filing-cases/conversation-inbox';
 import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
@@ -17,8 +18,10 @@ function WorkspaceConversationInbox({ caseId }: { caseId?: string }) {
     onOpen={controller.selectConversation}
     onSelect={id => router.push(`/staff/work/conversations/${encodeURIComponent(id)}`)}
     backNavigation={blocked => <Link href='/staff/work/conversations' className='conversation-inbox-back'
+      aria-label={conversationLabels[locale].phoneActions.backToConversations}
       aria-disabled={blocked || undefined} onClick={event => { if (blocked) event.preventDefault(); }}>
-      {labels.common.back}
+      <ArrowLeft aria-hidden='true' className='conversation-inbox-back-icon' size={18} />
+      <span>{labels.common.back}</span>
     </Link>} />;
 }
 

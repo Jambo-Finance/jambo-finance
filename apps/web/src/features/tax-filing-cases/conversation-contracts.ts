@@ -52,6 +52,7 @@ export type ConversationLabels = {
   workflowStates: Record<string, string>; unknownStatus: string;
   refresh: string; loading: string; unavailable: string; concealed: string; retry: string;
   team: string; viewSupportTeam: string; assignSupportStaff: string;
+  phoneActions: { backToConversations: string; team: string; assign: string };
   primary: string; additional: string; founder: string; founderRole: string; staff: string; missingName: string;
   noSupport: string; moreTeam: string; conversation: string; noMessages: string; participant: string;
   you: string; moreMessages: string; reply: string; replyPlaceholder: string; send: string; sending: string;

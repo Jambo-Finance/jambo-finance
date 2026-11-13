@@ -1992,7 +1992,7 @@ async function runStaffPageChecks() {
             }
           },
         };
-        const dependencies = { react, 'react/jsx-runtime': jsx,
+        const dependencies = { react, 'react/jsx-runtime': jsx, 'lucide-react': appRequire('lucide-react'),
           '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
           '@/components/controls/button': { Button: component }, './case-reference': { CaseReference: component },
           './support-team': { SupportTeam: component }, './support-staff-picker': { SupportStaffPicker: component },
