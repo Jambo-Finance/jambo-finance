@@ -208,7 +208,7 @@ Use the [Support page suite](../../../tests/browser/support.test.mjs) and the
 [database test guide](../../../tests/database/README.md) for the maintained test
 commands and prerequisites. The signed-in service, guest service, base and guest
 schema, delivery, notifications and worker sections are in
-[`general-support-services.test.mjs`](../../../tests/database/general-support-services.test.mjs).
+`pnpm test support-db`.
 Each database section owns a disposable Unix-socket fixture with synthetic data.
 The composed service fixture exercises native current-session checks and real
 Workspace admission and removal. It uses the restricted runtime profile with

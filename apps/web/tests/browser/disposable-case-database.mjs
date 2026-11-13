@@ -62,10 +62,12 @@ async function reviewedComposition() {
     'DISPOSABLE_CASE_SCHEMA_CONFIG_REQUIRED');
   const compiledSources = new Map();
   const schemaDirectory = path.join(app, 'src/database');
+  const mailDeliverySchema = path.resolve(app, '../../packages/mail/src/delivery-schema.ts');
   for (const relative of config.schema) {
     requireThat(typeof relative === 'string', 'DISPOSABLE_CASE_SCHEMA_CONFIG_REQUIRED');
     const filename = path.resolve(app, relative);
-    requireThat(path.dirname(filename) === schemaDirectory && filename.endsWith('.ts'),
+    requireThat((path.dirname(filename) === schemaDirectory && filename.endsWith('.ts'))
+      || (relative === '../../packages/mail/src/delivery-schema.ts' && filename === mailDeliverySchema),
       'DISPOSABLE_CASE_SCHEMA_CONFIG_REQUIRED');
     compiledSources.set(filename, await source(filename));
   }

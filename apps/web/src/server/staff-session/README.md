@@ -81,7 +81,7 @@ The `Resource admission` section of `tests/authentication/authentication-client.
 checks all three configured transports, rejection before private settings, request preservation and origin
 pinning even for paths beginning with `//`. The saved route files, shared route
 module and actual HTTP facade run together in
-`tests/authentication/session-policy-routes.test.mjs`; only eligibility and
+`pnpm test staff session-policy-routes`; only eligibility and
 database-policy services are replaced. These are offline wiring checks, not
 actual staff approval, PostgreSQL revocation or deployed Next dispatch evidence.
 

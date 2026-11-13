@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, access, copyFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { fileURLToPath, URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
 import { inspectProvisioningTarget, provisionFounders } from '../../scripts/provision-founders.mjs';
-import { createFixture, currentSchemaSnapshot } from './fixture.mjs';
+import { createFixture, currentSchemaSnapshot, taxFilingCaseTables } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
+import { Buffer } from 'node:buffer';
+import { execFileSync } from 'node:child_process';
+import process from 'node:process';
+import { migrateWorkspace } from '../../scripts/migrate-staff-workspace.mjs';
+import { operatorGrantStatements } from '../../scripts/apply-neon-development.mjs';
+import { inspectWorkspaceProvisioningTarget, provisionWorkspaceAdmins } from '../../scripts/provision-workspace-admins.mjs';
+import { buildWorkspaceOperatorGrantStatements } from '../../scripts/staff-workspace-permissions.mjs';
+import { currentGeneralSupportSchemaSnapshot, generalSupportTables } from './general-support-fixture.mjs';
+import { copyIntakeMigrationPrefix, intakeMigrationTags } from './migration-prefix.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(path.join(app, 'package.json'));
@@ -783,5 +792,1812 @@ test('real migration chain and restricted-role tax filing case flow', { timeout:
     assert.deepEqual(history.slice(0, 10), readMigrationFiles({ migrationsFolder: workspaceFolder })
       .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     assert.deepEqual(await authShape(currentAuthTables), currentAuth);
+  });
+});
+
+describe('Case schema', () => {
+  test('browser-tax filing case schema in a disposable PostgreSQL cluster', { timeout: 120000 }, async (t) => {
+    const fixture = await createFixture();
+    t.after(() => fixture.close());
+    const { pool } = fixture;
+    t.diagnostic(`Private socket fixture: ${fixture.directory}; ${fixture.statementCount} in-memory DDL statements`);
+
+    // These identifiers and values are synthetic; no application account is read.
+    const founder = 'fixture-founder';
+    const agent = 'fixture-agent';
+    const secondAgent = 'fixture-second-agent';
+    const versionedAgent = 'fixture-versioned-agent';
+    const client = 'fixture-client';
+    const otherClient = 'fixture-other-client';
+
+    function identifier(value) {
+      assert.match(value, /^[a-z_]+$/);
+      return `"${value}"`;
+    }
+    async function insert(table, fields) {
+      const columns = Object.keys(fields);
+      const placeholders = columns.map((_, i) => `$${i + 1}`).join(', ');
+      const result = await pool.query(
+        `INSERT INTO ${identifier(table)} (${columns.map(identifier).join(', ')}) VALUES (${placeholders}) RETURNING *`,
+        Object.values(fields),
+      );
+      return result.rows[0];
+    }
+    function newTaxFilingCase(fields = {}) {
+      return insert('tax_filing_case', {
+        tax_year: 2026, created_by_user_id: client,
+        creation_request_id: randomUUID(), ...fields,
+      });
+    }
+    function membership(taxFilingCaseId, fields = {}) {
+      return insert('tax_filing_case_client_access', {
+        tax_filing_case_id: taxFilingCaseId, user_id: client, granted_by_user_id: founder, ...fields,
+      });
+    }
+    function grant(taxFilingCaseId, fields = {}) {
+      return insert('tax_filing_case_support_grant', {
+        tax_filing_case_id: taxFilingCaseId, staff_user_id: agent, staff_revision: 1,
+        kind: 'primary', granted_by_user_id: founder,
+        grant_reason: 'Synthetic assignment', ...fields,
+      });
+    }
+    function message(taxFilingCaseId, fields = {}) {
+      return insert('tax_filing_case_message', {
+        tax_filing_case_id: taxFilingCaseId, message_number: 1, author_user_id: agent,
+        client_request_id: randomUUID(), body: 'Synthetic reply', ...fields,
+      });
+    }
+    function audit(fields = {}) {
+      return insert('audit_event', {
+        actor_kind: 'user', actor_user_id: founder,
+        actor_session_id: 'fixture-session-correlation',
+        action: 'tax_filing_case.created', request_id: randomUUID(), ...fields,
+      });
+    }
+    async function rejected(operation, code, constraint) {
+      await assert.rejects(operation, (error) => {
+        assert.equal(error.code, code, error.message);
+        if (constraint) assert.equal(error.constraint, constraint, error.message);
+        return true;
+      });
+    }
+    async function effectiveGrant(taxFilingCaseId, userId) {
+      const result = await pool.query(`
+      SELECT g.id FROM tax_filing_case_support_grant g
+      JOIN staff_access s ON s.user_id = g.staff_user_id
+      WHERE g.tax_filing_case_id = $1 AND g.staff_user_id = $2 AND g.revoked_at IS NULL
+        AND s.status = 'active' AND s.can_handle_support
+        AND g.staff_revision = s.revision
+    `, [taxFilingCaseId, userId]);
+      return result.rows;
+    }
+
+    for (const user of [founder, agent, secondAgent, versionedAgent, client, otherClient]) {
+      await insert('user', { id: user, name: user, email: `${user}@example.invalid` });
+    }
+    for (const user of [founder, agent, secondAgent, versionedAgent]) {
+      await insert('staff_access', {
+        user_id: user, status: 'active', can_handle_support: true,
+        can_manage_support: user === founder,
+      });
+    }
+
+    await t.test('staff eligibility defaults closed and rejects malformed capability states', async () => {
+      const row = await insert('staff_access', { user_id: otherClient });
+      assert.equal(row.status, 'suspended');
+      assert.equal(row.can_handle_support, false);
+      assert.equal(row.can_manage_support, false);
+      assert.equal(row.revision, 1);
+      await rejected(() => insert('staff_access', { user_id: 'missing-user' }), '23503');
+      for (const [fields, constraint] of [
+        [{ status: 'unknown' }, 'staff_status_ck'],
+        [{ revision: 0 }, 'staff_revision_ck'],
+        [{ can_manage_support: true }, 'staff_manager_handler_ck'],
+      ]) {
+        const entries = Object.entries(fields);
+        await rejected(() => pool.query(`UPDATE staff_access SET ${entries.map(([key], i) => `${identifier(key)} = $${i + 1}`).join(', ')} WHERE user_id = $${entries.length + 1}`,
+          [...entries.map(([, value]) => value), otherClient]), '23514', constraint);
+      }
+    });
+
+    await t.test('tax filing case creation retries are unique without restricting a client to one tax filing case', async () => {
+      const row = await newTaxFilingCase();
+      assert.equal(row.workflow_state, 'DRAFT');
+      assert.equal(row.last_message_number, '0');
+      await rejected(() => newTaxFilingCase({ creation_request_id: row.creation_request_id }), '23505', 'tax_filing_case_creation_request_uq');
+      const additional = await newTaxFilingCase();
+      assert.notEqual(row.id, additional.id);
+      await newTaxFilingCase({ created_by_user_id: otherClient, creation_request_id: row.creation_request_id });
+    });
+
+    await t.test('tax filing case year, service, workflow, revision and counter checks run in PostgreSQL', async () => {
+      for (const [fields, constraint] of [
+        [{ tax_year: 1899 }, 'tax_filing_case_tax_year_ck'],
+        [{ tax_year: 10000 }, 'tax_filing_case_tax_year_ck'],
+        [{ service_code: 'business_return' }, 'tax_filing_case_service_ck'],
+        [{ workflow_state: 'FILED' }, 'tax_filing_case_state_ck'],
+        [{ revision: 0 }, 'tax_filing_case_revision_ck'],
+        [{ last_message_number: -1 }, 'tax_filing_case_message_number_ck'],
+      ]) await rejected(() => newTaxFilingCase(fields), '23514', constraint);
+      await rejected(() => newTaxFilingCase({ created_by_user_id: 'missing-user' }), '23503');
+      await rejected(() => newTaxFilingCase({ creation_request_id: null }), '23502');
+      // Every proposed workflow state is accepted by the actual SQL CHECK.
+      for (const state of [
+        'DRAFT', 'COLLECTING_DOCUMENTS', 'READY_FOR_STAFF', 'STAFF_REVIEW',
+        'CLIENT_ACTION_REQUIRED', 'READY_FOR_MANUAL_PREP', 'PREP_IN_PROGRESS',
+        'QA_REVIEW', 'AWAITING_SIGNATURE', 'READY_FOR_ERO_RELEASE',
+        'FILING_MONITORING', 'COMPLETED', 'CANCELLED', 'OUT_OF_SCOPE',
+      ]) await newTaxFilingCase({ workflow_state: state });
+    });
+
+    await t.test('client membership is unique per tax filing case and user, with valid references', async () => {
+      const row = await newTaxFilingCase();
+      await membership(row.id);
+      await rejected(() => membership(row.id), '23505', 'tax_filing_case_client_pk');
+      await membership(row.id, { user_id: otherClient });
+      await rejected(() => membership(randomUUID()), '23503');
+      await rejected(() => membership(row.id, { user_id: 'missing-user' }), '23503');
+      await rejected(() => membership(row.id, { user_id: agent, revision: 0 }), '23514', 'tax_filing_case_client_revision_ck');
+    });
+
+    await t.test('client revocation requires actor, time and a bounded reason together', async () => {
+      for (const fields of [
+        { revoked_at: new Date() },
+        { revoked_by_user_id: founder },
+        { revocation_reason: 'Only a reason' },
+        { revoked_at: '2026-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: 'Earlier than grant' },
+        { revoked_at: '2027-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: ' \t\n' },
+        { revoked_at: '2027-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1025) },
+      ]) {
+        const row = await newTaxFilingCase();
+        await rejected(() => membership(row.id, { granted_at: '2026-06-01T00:00:00Z', ...fields }), '23514', 'tax_filing_case_client_revocation_ck');
+      }
+      const row = await newTaxFilingCase();
+      await membership(row.id, {
+        granted_at: '2026-06-01T00:00:00Z', revoked_at: '2026-06-02T00:00:00Z',
+        revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1024), revision: 2,
+      });
+      const result = await pool.query('SELECT * FROM tax_filing_case_client_access WHERE tax_filing_case_id = $1 AND revoked_at IS NULL', [row.id]);
+      assert.equal(result.rowCount, 0);
+    });
+
+    await t.test('support assignment requires a staff record and bounded grant metadata', async () => {
+      const row = await newTaxFilingCase();
+      await rejected(() => grant(row.id, { staff_user_id: client }), '23503');
+      for (const [fields, constraint] of [
+        [{ kind: 'observer' }, 'support_kind_ck'],
+        [{ staff_revision: 0 }, 'support_staff_revision_ck'],
+        [{ grant_reason: ' \t\n' }, 'support_grant_reason_ck'],
+        [{ grant_reason: 'x'.repeat(1025) }, 'support_grant_reason_ck'],
+      ]) await rejected(() => grant(row.id, fields), '23514', constraint);
+      await grant(row.id, { grant_reason: 'x'.repeat(1024) });
+    });
+
+    await t.test('one unrevoked assignee row per user and one unrevoked primary per tax filing case', async () => {
+      const row = await newTaxFilingCase();
+      await grant(row.id);
+      await rejected(() => grant(row.id, { kind: 'escalation' }), '23505', 'support_unrevoked_user_uq');
+      await rejected(() => grant(row.id, { staff_user_id: secondAgent }), '23505', 'support_unrevoked_primary_uq');
+      await grant(row.id, { staff_user_id: secondAgent, kind: 'escalation' });
+    });
+
+    await t.test('simultaneous primary inserts cannot both claim the tax filing case', async () => {
+      const row = await newTaxFilingCase();
+      const outcomes = await Promise.allSettled([
+        grant(row.id), grant(row.id, { staff_user_id: secondAgent }),
+      ]);
+      assert.equal(outcomes.filter((result) => result.status === 'fulfilled').length, 1);
+      const failure = outcomes.find((result) => result.status === 'rejected');
+      assert.equal(failure.reason.code, '23505');
+      assert.equal(failure.reason.constraint, 'support_unrevoked_primary_uq');
+    });
+
+    await t.test('support revocation preserves history and frees the assignment slot', async () => {
+      const row = await newTaxFilingCase();
+      const original = await grant(row.id);
+      for (const fields of [
+        { revoked_at: new Date() },
+        { revoked_by_user_id: founder },
+        { revocation_reason: 'Only a reason' },
+        { revoked_at: '1900-01-01T00:00:00Z', revoked_by_user_id: founder, revocation_reason: 'Earlier' },
+        { revoked_at: new Date(), revoked_by_user_id: founder, revocation_reason: '\t\n' },
+        { revoked_at: new Date(), revoked_by_user_id: founder, revocation_reason: 'x'.repeat(1025) },
+      ]) {
+        const entries = Object.entries(fields);
+        await rejected(() => pool.query(`UPDATE tax_filing_case_support_grant SET ${entries.map(([key], i) => `${identifier(key)} = $${i + 1}`).join(', ')} WHERE id = $${entries.length + 1}`,
+          [...entries.map(([, value]) => value), original.id]), '23514', 'support_revocation_ck');
+      }
+      await pool.query(`UPDATE tax_filing_case_support_grant SET revoked_at = clock_timestamp(),
+      revoked_by_user_id = $1, revocation_reason = 'Reassigned' WHERE id = $2`, [founder, original.id]);
+      const replacement = await grant(row.id);
+      assert.notEqual(replacement.id, original.id);
+      const history = await pool.query('SELECT * FROM tax_filing_case_support_grant WHERE tax_filing_case_id = $1', [row.id]);
+      assert.equal(history.rowCount, 2);
+      assert.equal(history.rows.filter((item) => item.revoked_at === null).length, 1);
+    });
+
+    await t.test('suspension and reactivation do not revive an older eligibility generation', async () => {
+      const row = await newTaxFilingCase();
+      const original = await grant(row.id, { staff_user_id: versionedAgent });
+      assert.equal((await effectiveGrant(row.id, versionedAgent)).length, 1);
+      await pool.query("UPDATE staff_access SET status = 'suspended', revision = revision + 1 WHERE user_id = $1", [versionedAgent]);
+      assert.equal((await effectiveGrant(row.id, versionedAgent)).length, 0);
+      await pool.query("UPDATE staff_access SET status = 'active', revision = revision + 1 WHERE user_id = $1", [versionedAgent]);
+      assert.equal((await effectiveGrant(row.id, versionedAgent)).length, 0);
+      // A stale grant still occupies the unrevoked primary slot until explicitly revoked.
+      await rejected(() => grant(row.id, { staff_user_id: secondAgent }), '23505', 'support_unrevoked_primary_uq');
+      await pool.query(`UPDATE tax_filing_case_support_grant SET revoked_at = clock_timestamp(),
+      revoked_by_user_id = $1, revocation_reason = 'Fresh approval required' WHERE id = $2`, [founder, original.id]);
+      const current = await grant(row.id, { staff_user_id: versionedAgent, staff_revision: 3 });
+      assert.deepEqual(await effectiveGrant(row.id, versionedAgent), [{ id: current.id }]);
+    });
+
+    await t.test('message ordering and client retry keys have independent uniqueness', async () => {
+      const row = await newTaxFilingCase();
+      const original = await message(row.id);
+      await rejected(() => message(row.id), '23505', 'message_tax_filing_case_number_uq');
+      await rejected(() => message(row.id, { message_number: 2, client_request_id: original.client_request_id }), '23505', 'message_request_uq');
+      await message(row.id, { message_number: 2, author_user_id: client, client_request_id: original.client_request_id });
+      await message((await newTaxFilingCase()).id, { client_request_id: original.client_request_id });
+      await rejected(() => message(row.id, { message_number: 0 }), '23514', 'message_number_ck');
+      await rejected(() => message(randomUUID()), '23503');
+      await rejected(() => message(row.id, { message_number: 3, author_user_id: 'missing-user' }), '23503');
+    });
+
+    await t.test('message body limits count UTF-8 bytes and reject blank content', async () => {
+      for (const body of ['', ' \t\n', 'x'.repeat(32769), 'é'.repeat(16385)]) {
+        await rejected(() => messageForBody(body), '23514', 'message_body_ck');
+      }
+      async function messageForBody(body) { return message((await newTaxFilingCase()).id, { body }); }
+      const ascii = await messageForBody('x'.repeat(32768));
+      const unicode = await messageForBody('é'.repeat(16384));
+      assert.equal(Buffer.byteLength(ascii.body), 32768);
+      assert.equal(Buffer.byteLength(unicode.body), 32768);
+    });
+
+    await t.test('bigint counters remain exact beyond JavaScript safe integers', async () => {
+      const sequence = '9007199254740993';
+      const row = await newTaxFilingCase({ last_message_number: sequence });
+      const reply = await message(row.id, { message_number: sequence });
+      assert.equal(row.last_message_number, sequence);
+      assert.equal(reply.message_number, sequence);
+    });
+
+    await t.test('audit actors distinguish current-user operations from explicit bootstrap', async () => {
+      await audit();
+      await audit({ actor_kind: 'bootstrap', actor_user_id: null, actor_session_id: null,
+        subject_user_id: founder, action: 'staff.bootstrap' });
+      for (const fields of [
+        { actor_user_id: null }, { actor_session_id: null }, { action: 'staff.bootstrap' },
+        { actor_kind: 'bootstrap', action: 'staff.bootstrap', subject_user_id: founder },
+        { actor_kind: 'bootstrap', actor_user_id: null, actor_session_id: null, action: 'staff.bootstrap' },
+      ]) await rejected(() => audit(fields), '23514', 'audit_actor_ck');
+      await rejected(() => audit({ actor_kind: 'robot' }), '23514');
+      await rejected(() => audit({ action: 'arbitrary.action' }), '23514', 'audit_action_ck');
+    });
+
+    await t.test('typed audit change columns reject malformed revisions, statuses and sequence values', async () => {
+      for (const [fields, constraint] of [
+        [{ previous_revision: 0 }, 'audit_previous_revision_ck'],
+        [{ revision: -1 }, 'audit_revision_ck'],
+        [{ staff_status: 'deleted' }, 'audit_staff_status_ck'],
+        [{ grant_kind: 'observer' }, 'audit_grant_kind_ck'],
+        [{ message_number: 0 }, 'audit_message_number_ck'],
+      ]) await rejected(() => audit(fields), '23514', constraint);
+      await rejected(() => audit({ can_handle_support: 'not-a-boolean' }), '22P02');
+      await audit({ previous_revision: 1, revision: 2, staff_status: 'active',
+        can_handle_support: true, can_manage_support: false, grant_kind: 'escalation', message_number: 1 });
+      const columns = await pool.query("SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'audit_event'");
+      assert.equal(columns.rows.some((row) => ['changes', 'metadata'].includes(row.column_name)), false);
+    });
+
+    await t.test('deleting an Auth session preserves its audit correlation', async () => {
+      const sessionId = 'fixture-deleted-session';
+      await insert('session', { id: sessionId, token: 'synthetic-unused-token', user_id: founder,
+        expires_at: '2027-01-01T00:00:00Z', updated_at: new Date() });
+      const event = await audit({ actor_session_id: sessionId });
+      await pool.query('DELETE FROM session WHERE id = $1', [sessionId]);
+      const retained = await pool.query('SELECT actor_session_id FROM audit_event WHERE id = $1', [event.id]);
+      assert.equal(retained.rows[0].actor_session_id, sessionId);
+      // This checks retention, not session revocation authorization or race handling.
+    });
+
+    await t.test('tax filing case foreign keys restrict deletion and inbox indexes remain partial', async () => {
+      const constraints = await pool.query(`SELECT c.confdeltype FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = 'public' AND c.contype = 'f' AND r.relname = ANY($1::text[])`, [taxFilingCaseTables]);
+      assert.ok(constraints.rowCount > 0);
+      assert.ok(constraints.rows.every((row) => row.confdeltype === 'r'));
+      await rejected(() => pool.query('DELETE FROM "user" WHERE id = $1', [client]), '23503');
+      const row = await newTaxFilingCase();
+      await message(row.id);
+      await rejected(() => pool.query('DELETE FROM tax_filing_case WHERE id = $1', [row.id]), '23503');
+      const indexes = await pool.query(`SELECT indexname, indexdef FROM pg_indexes
+      WHERE schemaname = 'public' AND indexname = ANY($1::text[])`, [[
+        'tax_filing_case_client_inbox_ix', 'support_staff_inbox_ix',
+        'support_unrevoked_user_uq', 'support_unrevoked_primary_uq',
+      ]]);
+      assert.equal(indexes.rowCount, 4);
+      assert.ok(indexes.rows.every((item) => /WHERE/.test(item.indexdef) && /revoked_at IS NULL/.test(item.indexdef)));
+    });
+
+  });
+});
+
+describe('Case migration history', () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const require = createRequire(path.join(app, 'package.json'));
+  const { Pool } = require('pg');
+  const { drizzle } = require('drizzle-orm/node-postgres');
+  const { migrate } = require('drizzle-orm/node-postgres/migrator');
+  const { readMigrationFiles } = require('drizzle-orm/migrator');
+  const migrationsFolder = path.join(app, 'migrations');
+  const readerRole = 'fixture_rename_reader';
+  const tableNames = {
+    filing_case: 'filing_request',
+    case_client_access: 'filing_request_client_access',
+    case_support_grant: 'filing_request_support_grant',
+    case_message: 'filing_request_message',
+  };
+  const shortenedConstraints = {
+    case_client_access_case_id_filing_case_id_fk: 'filing_request_client_access_request_fk',
+    case_support_grant_case_id_filing_case_id_fk: 'filing_request_support_grant_request_fk',
+    case_support_grant_staff_user_id_staff_access_user_id_fk: 'filing_request_support_grant_staff_fk',
+  };
+  const id = {
+    request: '10000000-0000-4000-8000-000000000001',
+    creation: '10000000-0000-4000-8000-000000000002',
+    grant: '10000000-0000-4000-8000-000000000003',
+    message: '10000000-0000-4000-8000-000000000004',
+    reply: '10000000-0000-4000-8000-000000000005',
+    createdAudit: '10000000-0000-4000-8000-000000000006',
+    replyAudit: '10000000-0000-4000-8000-000000000007',
+    createdAction: '10000000-0000-4000-8000-000000000008',
+    replyAction: '10000000-0000-4000-8000-000000000009',
+    missing: '10000000-0000-4000-8000-000000000099',
+  };
+  const timestamp = '2026-11-07T10:11:12.123456Z';
+  const body = 'Synthetic retained reply — habari.\nKeep its exact UTF-8 bytes.';
+
+  function historicalIdentifier(value) {
+    return shortenedConstraints[value] ?? value.replaceAll('filing_case', 'filing_request').replaceAll('case', 'filing_request');
+  }
+
+  const finalConstraintNames = {
+    filing_request_client_access_request_fk: 'tax_filing_case_client_access_case_fk',
+    filing_request_support_grant_request_fk: 'tax_filing_case_support_grant_case_fk',
+    filing_request_support_grant_staff_fk: 'tax_filing_case_support_grant_staff_fk',
+    filing_request_message_filing_request_id_filing_request_id_fk: 'tax_filing_case_message_case_fk',
+  };
+  const stages = [
+    {
+      tag: '0005_filing_request_names', count: 6, tables: tableNames,
+      oldColumn: 'case_id', column: 'filing_request_id',
+      oldAction: 'case.created', action: 'filing_request.created',
+      renameIdentifier: historicalIdentifier,
+      renameDefinition: (value) => value.replaceAll('filing_case', 'filing_request').replaceAll('case_id', 'filing_request_id'),
+      hasOldName: (value) => value.includes('case'),
+    },
+    {
+      tag: '0006_tax_filing_case_names', count: 7,
+      tables: Object.fromEntries(Object.values(tableNames).map((name) => [name, name.replace('filing_request', 'tax_filing_case')])),
+      oldColumn: 'filing_request_id', column: 'tax_filing_case_id',
+      oldAction: 'filing_request.created', action: 'tax_filing_case.created',
+      renameIdentifier: (value) => finalConstraintNames[value] ?? value.replaceAll('filing_request', 'tax_filing_case'),
+      renameDefinition: (value) => value.replaceAll('filing_request', 'tax_filing_case'),
+      hasOldName: (value) => value.includes('filing_request'),
+    },
+  ];
+
+  function sqlState(expected) {
+    return (error) => {
+      for (let current = error; current; current = current.cause) {
+        if (current.code === expected) return true;
+      }
+      return false;
+    };
+  }
+
+  test('0004→0005→0006 preserve populated tax filing cases, atomicity and privileges', { timeout: 120000 }, async (t) => {
+    const fixture = await createFixture({ schema: 'empty' });
+    const { pool: owner } = fixture;
+    const pools = [];
+    t.after(async () => {
+      let timer;
+      try {
+        const results = await Promise.race([
+          Promise.allSettled(pools.map((pool) => pool.end())),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Rename fixture connections did not drain')), 3000);
+          }),
+        ]);
+        const errors = results.filter((result) => result.status === 'rejected').map((result) => result.reason);
+        if (errors.length) throw new AggregateError(errors, 'Rename fixture connection cleanup failed');
+      } finally {
+        clearTimeout(timer);
+        await fixture.close();
+        await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+        t.diagnostic(`Removed disposable fixture: ${fixture.directory}`);
+      }
+    });
+    t.diagnostic(`Disposable fixture: ${fixture.directory}; Unix socket only; no application credentials`);
+    const database = drizzle({ client: owner });
+    const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+    assert.deepEqual(journal.entries.map((entry) => entry.tag), [
+      '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
+      '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
+      '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness', '0008_session_access_policy',
+    ]);
+    assert.equal(journal.entries[6].tag, stages.at(-1).tag);
+    async function prefix(count) {
+      const folder = path.join(fixture.directory, `prefix-${count}`);
+      await mkdir(path.join(folder, 'meta'), { recursive: true });
+      await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }));
+      for (const entry of journal.entries.slice(0, count)) {
+        await writeFile(path.join(folder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+      }
+      return folder;
+    }
+    const prefixFolder = await prefix(5);
+    async function history() {
+      return (await owner.query('SELECT id, hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    }
+    async function rows(table) {
+      // JSONB retains PostgreSQL's microsecond timestamps; pg Date decoding would not.
+      return (await owner.query(`SELECT to_jsonb(t) AS row FROM public."${table}" t ORDER BY to_jsonb(t)::text`)).rows.map((entry) => entry.row);
+    }
+    async function allRows(names) {
+      const result = {};
+      for (const name of names) result[name] = await rows(name);
+      return result;
+    }
+    async function catalog() {
+      const relations = (await owner.query(`SELECT c.oid::text AS oid, c.relname AS name,
+      c.relkind AS kind, c.relowner::text AS owner, c.relacl::text AS acl
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relkind IN ('r','i') ORDER BY c.oid`)).rows;
+      const columns = (await owner.query(`SELECT c.oid::text AS relation, a.attnum AS number,
+      a.attname AS name, a.atttypid::text AS type, a.attnotnull AS required,
+      a.attacl::text AS acl, pg_get_expr(d.adbin,d.adrelid) AS default
+      FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+      JOIN pg_namespace n ON n.oid=c.relnamespace
+      LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+      WHERE n.nspname='public' AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
+      ORDER BY c.oid,a.attnum`)).rows;
+      const constraints = (await owner.query(`SELECT k.oid::text AS oid, k.conname AS name,
+      k.conrelid::text AS relation, k.contype AS type, k.conkey AS columns,
+      k.confrelid::text AS referenced_relation, k.confkey AS referenced_columns,
+      k.convalidated AS validated, pg_get_constraintdef(k.oid) AS definition
+      FROM pg_constraint k JOIN pg_namespace n ON n.oid=k.connamespace
+      WHERE n.nspname='public' ORDER BY k.oid`)).rows;
+      return { relations, columns, constraints };
+    }
+    let names;
+    let beforeRows;
+    let beforeCatalog;
+    let beforeHistory;
+    let reader;
+
+    await t.test('actual 0000–0004 seed linked records and a SELECT-only reader', async () => {
+      await migrate(database, { migrationsFolder: prefixFolder });
+      names = (await owner.query("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")).rows.map((row) => row.tablename);
+      assert.equal(names.length, 14);
+      await owner.query(`INSERT INTO "user"(id,name,email,email_verified,created_at,updated_at)
+      VALUES ('rename-client','Synthetic client','rename-client@example.invalid',true,$1,$1),
+        ('rename-founder','Synthetic founder','rename-founder@example.invalid',true,$1,$1)`, [timestamp]);
+      await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support,created_at,updated_at)
+      VALUES ('rename-founder','active',true,true,$1,$1)`, [timestamp]);
+      await owner.query(`INSERT INTO filing_case(id,tax_year,created_by_user_id,creation_request_id,
+      revision,last_message_number,created_at,updated_at) VALUES ($1,2026,'rename-client',$2,2,1,$3,$3)`, [id.request, id.creation, timestamp]);
+      await owner.query(`INSERT INTO case_client_access(case_id,user_id,granted_by_user_id,granted_at)
+      VALUES ($1,'rename-client','rename-client',$2)`, [id.request, timestamp]);
+      await owner.query(`INSERT INTO case_support_grant(id,case_id,staff_user_id,staff_revision,kind,
+      granted_by_user_id,granted_at,grant_reason) VALUES ($1,$2,'rename-founder',1,'primary',
+        'rename-founder',$3,'Synthetic retained assignment')`, [id.grant, id.request, timestamp]);
+      await owner.query(`INSERT INTO case_message(id,case_id,message_number,author_user_id,client_request_id,body,created_at)
+      VALUES ($1,$2,1,'rename-founder',$3,$4,$5)`, [id.message, id.request, id.reply, body, timestamp]);
+      await owner.query(`INSERT INTO audit_event(id,actor_kind,actor_user_id,actor_session_id,
+      subject_user_id,case_id,resource_id,action,request_id,revision,message_number,occurred_at)
+      VALUES ($1,'user','rename-client','synthetic-closed-session','rename-client',$3,$3,'case.created',$4,1,NULL,$7),
+        ($2,'user','rename-founder','synthetic-founder-session','rename-client',$3,$5,'message.created',$6,2,1,$7)`,
+      [id.createdAudit, id.replyAudit, id.request, id.createdAction, id.message, id.replyAction, timestamp]);
+      await owner.query(`CREATE ROLE ${readerRole} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      await owner.query(`GRANT CONNECT ON DATABASE postgres TO ${readerRole}`);
+      await owner.query(`GRANT USAGE ON SCHEMA public TO ${readerRole}`);
+      await owner.query(`GRANT SELECT ON staff_access, filing_case, case_client_access, case_support_grant, case_message, audit_event TO ${readerRole}`);
+      await owner.query(`GRANT SELECT (case_id) ON audit_event TO ${readerRole}`);
+      reader = new Pool({ host: fixture.directory, port: owner.options.port, user: readerRole,
+        database: 'postgres', password: () => '', ssl: false, max: 1,
+        connectionTimeoutMillis: 5000, statement_timeout: 5000, query_timeout: 10000 });
+      pools.push(reader);
+      assert.equal((await reader.query('SELECT body FROM case_message')).rows[0].body, body);
+      await assert.rejects(reader.query('UPDATE audit_event SET action=action'), sqlState('42501'));
+      beforeRows = await allRows(names);
+      beforeCatalog = await catalog();
+      beforeHistory = await history();
+      assert.equal(beforeHistory.length, 5);
+      assert.match(beforeRows.case_message[0].created_at, /\.123456/);
+    });
+
+    for (const stage of stages) {
+      // This populated rehearsal owns0005/0006 only; later Auth migrations must
+      // not run as a side effect of the final historical rename stage.
+      const stageFolder = await prefix(stage.count);
+      const stageId = stage.tag.slice(0, 4);
+      // Capture the populated prior stage, including microseconds and column grants.
+      beforeRows = await allRows(names);
+      beforeCatalog = await catalog();
+      beforeHistory = await history();
+      assert.equal(beforeHistory.length, stage.count - 1);
+
+      await t.test(`${stageId}: audit conversion failure rolls back every rename and journal write`, async () => {
+        await owner.query(`CREATE FUNCTION fixture_reject_audit_rename() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF OLD.action='${stage.oldAction}' AND NEW.action='${stage.action}' THEN
+            RAISE EXCEPTION 'Synthetic audit conversion rejection' USING ERRCODE='P0001';
+          END IF;
+          RETURN NEW;
+        END $$`);
+        await owner.query(`CREATE TRIGGER fixture_reject_audit_rename BEFORE UPDATE OF action ON audit_event
+        FOR EACH ROW EXECUTE FUNCTION fixture_reject_audit_rename()`);
+        await assert.rejects(migrate(database, { migrationsFolder: stageFolder }), sqlState('P0001'));
+        assert.deepEqual(await history(), beforeHistory);
+        assert.deepEqual(await allRows(names), beforeRows);
+        assert.deepEqual(await catalog(), beforeCatalog);
+        const target = Object.values(stage.tables)[0];
+        assert.equal((await owner.query('SELECT to_regclass($1) AS renamed', [`public.${target}`])).rows[0].renamed, null);
+        await owner.query('DROP TRIGGER fixture_reject_audit_rename ON audit_event');
+        await owner.query('DROP FUNCTION fixture_reject_audit_rename()');
+      });
+
+      await t.test(`${stageId}: retry changes only the authorized names and one audit label`, async () => {
+        await migrate(database, { migrationsFolder: stageFolder });
+        const expectedRows = {};
+        for (const [name, tableRows] of Object.entries(beforeRows)) {
+          expectedRows[stage.tables[name] ?? name] = tableRows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => [
+            key === stage.oldColumn ? stage.column : key,
+            key === 'action' && value === stage.oldAction ? stage.action : value,
+          ])));
+        }
+        names = names.map((name) => stage.tables[name] ?? name);
+        assert.deepEqual(await allRows(names), expectedRows);
+        assert.equal((await owner.query("SELECT count(*)::int AS n FROM pg_tables WHERE schemaname='public'")).rows[0].n, 14);
+        for (const oldName of Object.keys(stage.tables)) {
+          assert.equal((await owner.query('SELECT to_regclass($1) AS old', [`public.${oldName}`])).rows[0].old, null);
+        }
+        const actual = (await history()).map(({ hash, createdAt }) => ({ hash, createdAt }));
+        assert.deepEqual(actual, readMigrationFiles({ migrationsFolder: stageFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+        const sql = await readFile(path.join(migrationsFolder, `${stage.tag}.sql`));
+        assert.equal(actual.at(-1).hash, createHash('sha256').update(sql).digest('hex'));
+      });
+
+      await t.test(`${stageId}: OIDs, column positions, owners, grants and retained constraints survive`, async () => {
+        const after = await catalog();
+        assert.deepEqual(after.relations, beforeCatalog.relations.map((row) => ({ ...row, name: stage.renameIdentifier(row.name) })));
+        assert.deepEqual(after.columns, beforeCatalog.columns.map((row) => ({ ...row, name: row.name === stage.oldColumn ? stage.column : row.name })));
+        const expectedConstraints = beforeCatalog.constraints.filter((row) => row.name !== 'audit_action_ck').map((row) => ({
+          ...row, name: stage.renameIdentifier(row.name), definition: stage.renameDefinition(row.definition),
+        }));
+        assert.deepEqual(after.constraints.filter((row) => row.name !== 'audit_action_ck'), expectedConstraints);
+        const oldAction = beforeCatalog.constraints.find((row) => row.name === 'audit_action_ck');
+        const newAction = after.constraints.find((row) => row.name === 'audit_action_ck');
+        assert.notEqual(newAction.oid, oldAction.oid, 'Only the action whitelist is deliberately recreated');
+        assert.deepEqual({ ...newAction, oid: oldAction.oid }, {
+          ...oldAction, definition: oldAction.definition.replaceAll(stage.oldAction, stage.action),
+        });
+        assert.ok(after.relations.every((row) => !stage.hasOldName(row.name)));
+        assert.ok(after.columns.every((row) => row.name !== stage.oldColumn));
+        assert.ok(after.constraints.every((row) => !stage.hasOldName(row.name) && row.validated));
+        assert.ok([...after.relations, ...after.constraints].every((row) => Buffer.byteLength(row.name) <= 63));
+      });
+
+      const filingTable = Object.values(stage.tables)[0];
+      const membershipTable = Object.values(stage.tables)[1];
+      const supportTable = Object.values(stage.tables)[2];
+      const messageTable = Object.values(stage.tables)[3];
+      await t.test(`${stageId}: table and column grants survive without acquiring audit writes`, async () => {
+        const identity = (await reader.query('SELECT current_user AS role, inet_server_addr() AS address')).rows[0];
+        assert.deepEqual(identity, { role: readerRole, address: null });
+        assert.equal((await reader.query(`SELECT body FROM "${messageTable}"`)).rows[0].body, body);
+        for (const table of ['staff_access', ...Object.values(stage.tables), 'audit_event']) {
+          assert.ok((await reader.query(`SELECT count(*)::int AS n FROM "${table}"`)).rows[0].n > 0);
+        }
+        const privileges = (await reader.query(`SELECT has_table_privilege(current_user,'audit_event','UPDATE') AS audit_write,
+        has_column_privilege(current_user,'audit_event',$2,'SELECT') AS read_link,
+        pg_has_role(current_user,$1,'MEMBER') AS owner_member`, [owner.options.user, stage.column])).rows[0];
+        assert.deepEqual(privileges, { audit_write: false, read_link: true, owner_member: false });
+        await assert.rejects(reader.query('UPDATE audit_event SET action=action'), sqlState('42501'));
+      });
+
+      await t.test(`${stageId}: foreign keys, checks, uniqueness and restricted grants reject invalid writes`, async () => {
+        await assert.rejects(owner.query(`UPDATE "${filingTable}" SET tax_year=1899 WHERE id=$1`, [id.request]), sqlState('23514'));
+        await assert.rejects(owner.query(`UPDATE "${membershipTable}" SET "${stage.column}"=$1`, [id.missing]), sqlState('23503'));
+        await assert.rejects(owner.query(`INSERT INTO "${supportTable}"("${stage.column}",staff_user_id,
+        staff_revision,kind,granted_by_user_id,grant_reason)
+        VALUES ($1,'rename-founder',1,'primary','rename-founder','Duplicate active assignment')`, [id.request]), sqlState('23505'));
+        await assert.rejects(owner.query('UPDATE audit_event SET action=$1 WHERE id=$2', [stage.oldAction, id.createdAudit]), sqlState('23514'));
+        await assert.rejects(owner.query(`DELETE FROM "${filingTable}" WHERE id=$1`, [id.request]), sqlState('23503'));
+        await assert.rejects(reader.query(`DELETE FROM "${messageTable}"`), sqlState('42501'));
+        assert.equal((await owner.query('SELECT count(*)::int AS n FROM audit_event')).rows[0].n, 2);
+      });
+
+      await t.test(`${stageId}: repeated official migration preserves rows, catalog and ${stage.count} exact hashes`, async () => {
+        const savedRows = await allRows(names);
+        const savedCatalog = await catalog();
+        const savedHistory = await history();
+        assert.equal(savedHistory.length, stage.count);
+        await migrate(database, { migrationsFolder: stageFolder });
+        assert.deepEqual(await allRows(names), savedRows);
+        assert.deepEqual(await catalog(), savedCatalog);
+        assert.deepEqual(await history(), savedHistory);
+      });
+    }
+  });
+});
+
+describe('Staff migration command', () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url)), repo = path.resolve(app, '../..');
+  const requireApp = createRequire(path.join(app, 'package.json'));
+  const { Client } = requireApp('pg'), { drizzle } = requireApp('drizzle-orm/node-postgres');
+  const { migrate } = requireApp('drizzle-orm/node-postgres/migrator');
+  const script = path.join(app, 'scripts/migrate-staff-workspace.mjs');
+  const reviewPath = 'apps/web/scripts/staff-workspace-0009-review.json';
+  const configPath = 'apps/web/drizzle.config.ts';
+  const journalPath = 'apps/web/migrations/meta/_journal.json';
+  const reviewedConfig = new URL('./fixtures/staff-workspace-0009/drizzle.config.txt', import.meta.url);
+  const role = 'fixture_workspace_command_migrator', outsider = 'fixture_workspace_command_outsider';
+  const lock = 'jambo.neon.development.release.v1';
+  const tables = ['staff_workspace_membership', 'staff_workspace_invitation', 'staff_workspace_admin_removal', 'staff_workspace_event'];
+
+  async function setup(t) {
+    const fixture = await createFixture({ schema: 'empty' }), { pool } = fixture;
+    t.after(async () => { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); });
+    await pool.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS`);
+    await pool.query(`CREATE ROLE ${outsider} NOLOGIN`);
+    await pool.query(`GRANT CONNECT,CREATE ON DATABASE postgres TO ${role}`);
+    await pool.query(`GRANT USAGE,CREATE ON SCHEMA public TO ${role}`);
+    async function client() {
+      const value = new Client({ host: fixture.directory, port: pool.options.port, user: role, database: 'postgres',
+        password: () => '', ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
+      await value.connect(); return value;
+    }
+    const journal = JSON.parse(await readFile(path.join(repo, journalPath), 'utf8'));
+    const review = JSON.parse(await readFile(path.join(repo, reviewPath), 'utf8'));
+    const prefix = path.join(fixture.directory, 'prefix'); await mkdir(path.join(prefix, 'meta'), { recursive: true });
+    await writeFile(path.join(prefix, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 9) }));
+    for (const entry of journal.entries.slice(0, 9)) await copyFile(path.join(app, 'migrations', entry.tag + '.sql'), path.join(prefix, entry.tag + '.sql'));
+    const baseline = await client();
+    try { await migrate(drizzle({ client: baseline }), { migrationsFolder: prefix }); }
+    finally { await baseline.end(); }
+    await pool.query(`INSERT INTO public."user"(id,name,email,email_verified) VALUES('retained-client','Synthetic client','retained@example.invalid',true)`);
+    async function history() { return (await pool.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY created_at,id')).rows; }
+    async function workspaceCount() { return (await pool.query(`SELECT count(*)::int AS n FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY($1::text[])`, [tables])).rows[0].n; }
+    async function reviewedCopy(name) {
+      const root = path.join(fixture.directory, name);
+      const files = [reviewPath, ...Object.keys(review.sourceHashes).filter(file => file !== configPath && file !== journalPath)];
+      for (const file of files) { await mkdir(path.dirname(path.join(root, file)), { recursive: true }); await copyFile(path.join(repo, file), path.join(root, file)); }
+      await copyFile(reviewedConfig, path.join(root, configPath));
+      await writeFile(path.join(root, journalPath), JSON.stringify({ ...journal, entries: journal.entries.slice(0, 10) }, null, 2));
+      return root;
+    }
+    const user = (await pool.query('SELECT to_jsonb(u) AS row FROM public."user" u')).rows;
+    const reviewedRoot = await reviewedCopy('reviewed-0009');
+    return { ...fixture, client, history, workspaceCount, reviewedCopy, reviewedRoot, retainedUser: user };
+  }
+  function observe(client) {
+    const statements = [], original = client.query.bind(client);
+    client.query = (...args) => { statements.push(typeof args[0] === 'string' ? args[0] : args[0].text); return original(...args); };
+    return statements;
+  }
+  function noDdl(statements) { assert.ok(statements.every(sql => !/^\s*(CREATE|ALTER|INSERT|UPDATE|DELETE|GRANT|REVOKE|DROP|TRUNCATE)\b/i.test(sql))); }
+
+  test('walkthrough no-argument/help modes never connect and invalid CLI overrides are rejected', () => {
+    for (const args of [[], ['--help']]) {
+      const output = execFileSync(process.execPath, [script, ...args], { encoding: 'utf8', env: {}, timeout: 10000 });
+      assert.match(output, /With no arguments, the command makes no connection/);
+    }
+    assert.throws(() => execFileSync(process.execPath, [script, '--apply', '--root', '/tmp/foreign'],
+      { encoding: 'utf8', env: {}, timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }), error => {
+      assert.match(error.stderr, /WORKSPACE_MIGRATION_INVALID_ARGUMENTS/); assert.doesNotMatch(error.stderr, /password|secret|neon\.tech/); return true;
+    });
+  });
+
+  test('owner migration command is preview-first and applies only the frozen reviewed0009', { timeout: 120000 }, async t => {
+    const fixture = await setup(t), before = await fixture.history();
+    await t.test('preview does no DDL, retains exact9prefix and closes the supplied connection', async () => {
+      const client = await fixture.client(), statements = observe(client);
+      const result = await migrateWorkspace(client, { root: fixture.reviewedRoot });
+      assert.equal(result.mode, 'preview'); assert.equal(result.writesPerformed, false); noDdl(statements);
+      assert.ok(statements.some(sql => sql === 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY'));
+      assert.deepEqual(await fixture.history(), before); assert.equal(await fixture.workspaceCount(), 0);
+      await assert.rejects(client.query('SELECT 1'), /closed|not queryable/i);
+    });
+    await t.test('unreviewed global and public-schema default table grants refuse before migration', async () => {
+      for (const scope of ['', ' IN SCHEMA public']) {
+        await fixture.pool.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${role}${scope} GRANT SELECT ON TABLES TO ${outsider}`);
+        try {
+          const client = await fixture.client(), statements = observe(client);
+          await assert.rejects(migrateWorkspace(client, { mode: 'apply', root: fixture.reviewedRoot }), error => error.code === 'DEFAULT_PRIVILEGES_NOT_CONFIRMED' && !error.migrationMayHaveApplied);
+          noDdl(statements); assert.equal(await fixture.workspaceCount(), 0);
+        } finally { await fixture.pool.query(`ALTER DEFAULT PRIVILEGES FOR ROLE ${role}${scope} REVOKE SELECT ON TABLES FROM ${outsider}`); }
+      }
+    });
+    await t.test('existing migration lease refuses without DDL or an unbounded wait', async () => {
+      const holder = await fixture.client();
+      try {
+        await holder.query('SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1,0))', [lock]);
+        const client = await fixture.client(), statements = observe(client);
+        await assert.rejects(migrateWorkspace(client, { mode: 'apply', root: fixture.reviewedRoot }), error => error.code === 'MIGRATION_BUSY'); noDdl(statements);
+      } finally { await holder.end(); }
+    });
+    await t.test('changed SQL, review plan or journal refuses before database work', async () => {
+      for (const kind of ['checksum', 'review', 'later']) {
+        const root = await fixture.reviewedCopy(kind);
+        const file = path.join(root, kind === 'checksum' ? 'apps/web/migrations/0009_staff_workspace.sql'
+          : kind === 'review' ? reviewPath : journalPath);
+        await writeFile(file, (await readFile(file, 'utf8')) + (kind === 'checksum' ? '\n-- changed\n' : '\n '));
+        if (kind === 'later') {
+          const journal = JSON.parse(await readFile(file, 'utf8')); journal.entries.push({ ...journal.entries.at(-1), idx: 10, tag: '0010_unreviewed', when: journal.entries.at(-1).when + 1 });
+          await writeFile(file, JSON.stringify(journal));
+        }
+        const client = await fixture.client(), statements = observe(client);
+        await assert.rejects(migrateWorkspace(client, { mode: 'apply', root }), error => error.code === 'SOURCE_NOT_CONFIRMED'); assert.deepEqual(statements, []);
+      }
+    });
+    await t.test('partial existing workspace schema refuses without automatic repair', async () => {
+      await fixture.pool.query('CREATE TABLE public.staff_workspace_membership(dummy int)');
+      try {
+        const client = await fixture.client(), statements = observe(client);
+        await assert.rejects(migrateWorkspace(client, { mode: 'apply', root: fixture.reviewedRoot }), error => error.code === 'PRECHECK_NOT_CONFIRMED'); noDdl(statements);
+      } finally { await fixture.pool.query('DROP TABLE public.staff_workspace_membership'); }
+    });
+    await t.test('apply uses the maintained transaction once and preserves identity with no grants', async () => {
+      const root = await fixture.reviewedCopy('apply');
+      await writeFile(path.join(root, 'apps/web/migrations/0010_unreviewed.sql'), 'CREATE TABLE public.must_not_exist(id int);');
+      const client = await fixture.client(), statements = observe(client), result = await migrateWorkspace(client, { mode: 'apply', root });
+      assert.equal(result.historyMatches0009, true); assert.equal(result.noNewNonOwnerGrants, true); assert.equal(result.accountsChanged, false);
+      assert.equal(await fixture.workspaceCount(), 4); assert.equal((await fixture.history()).length, 10);
+      assert.deepEqual((await fixture.history()).slice(0, 9), before);
+      assert.deepEqual((await fixture.pool.query('SELECT to_jsonb(u) AS row FROM public."user" u')).rows, fixture.retainedUser);
+      assert.equal((await fixture.pool.query("SELECT to_regclass('public.must_not_exist') AS name")).rows[0].name, null);
+      assert.equal(statements.filter(sql => /^begin$/i.test(sql.trim())).length, 1, 'No outer transaction around Drizzle');
+      assert.equal(statements.filter(sql => /^commit$/i.test(sql.trim())).length, 1);
+      assert.ok(statements.every(sql => !/^\s*(GRANT|REVOKE|CREATE ROLE|ALTER ROLE|INSERT INTO public\."user")/i.test(sql)));
+      assert.ok(statements.indexOf('SET search_path TO public') < statements.findIndex(sql => /^CREATE TABLE/.test(sql.trim())));
+      await assert.rejects(migrateWorkspace(await fixture.client(), { mode: 'apply', root }), error => error.code === 'PRECHECK_NOT_CONFIRMED' && !error.migrationMayHaveApplied);
+    });
+  });
+
+  test('lost COMMIT response is explicitly unconfirmed and triggers no inspection, retry or repair', { timeout: 120000 }, async t => {
+    const fixture = await setup(t), client = await fixture.client(), original = client.query.bind(client), statements = [];
+    let committed = false;
+    client.query = async (...args) => {
+      const sql = typeof args[0] === 'string' ? args[0] : args[0].text; statements.push(sql);
+      const value = await original(...args);
+      if (/^commit$/i.test(sql.trim())) { committed = true; throw new Error('Synthetic lost response with private driver text'); }
+      return value;
+    };
+    await assert.rejects(migrateWorkspace(client, { mode: 'apply', root: fixture.reviewedRoot }), error => {
+      assert.equal(error.code, 'APPLY_NOT_CONFIRMED'); assert.equal(error.migrationMayHaveApplied, true);
+      assert.doesNotMatch(error.message, /private driver/); return true;
+    });
+    assert.equal(committed, true); assert.equal(await fixture.workspaceCount(), 4); assert.equal((await fixture.history()).length, 10);
+    const afterCommit = statements.slice(statements.findIndex(sql => /^commit$/i.test(sql.trim())) + 1);
+    assert.ok(afterCommit.every(sql => /^rollback$/i.test(sql.trim()) || sql.includes('pg_advisory_unlock')));
+    assert.ok(statements.every(sql => !/^\s*(DROP|TRUNCATE|GRANT|REVOKE)\b/i.test(sql)));
+  });
+});
+
+describe('Staff workspace upgrade', () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const require = createRequire(path.join(app, 'package.json'));
+  const { Client } = require('pg');
+  const { drizzle } = require('drizzle-orm/node-postgres');
+  const { migrate } = require('drizzle-orm/node-postgres/migrator');
+  const { readMigrationFiles } = require('drizzle-orm/migrator');
+  const migrationsFolder = path.join(app, 'migrations');
+  const workspaceMigrationTags = ['0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
+    '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
+    '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness', '0008_session_access_policy', '0009_staff_workspace'];
+  const runtimeRole = 'fixture_workspace_web';
+  const founderRole = 'jambo_founder_operator';
+  const operatorRole = 'fixture_workspace_operator';
+  const previewRole = 'fixture_workspace_preview';
+
+  test('operator grant plan rejects unsafe role identifiers and misspelled preview options', () => {
+    for (const role of ['web; GRANT ALL', '"web"', '', 'a'.repeat(64), null]) {
+      assert.throws(() => buildWorkspaceOperatorGrantStatements(role), /INVALID_WORKSPACE_OPERATOR_ROLE/);
+    }
+    for (const options of [null, [], { preview: true }, { previewOnly: 'true' }]) {
+      assert.throws(() => buildWorkspaceOperatorGrantStatements(operatorRole, options), /INVALID_WORKSPACE_OPERATOR_OPTIONS/);
+    }
+  });
+
+  test('saved workspace upgrade and single-initial Admin preserve the existing client identity', { timeout: 120000 }, async t => {
+    const fixture = await createFixture({ schema: 'empty' });
+    const { pool } = fixture;
+    const clients = new Set();
+    t.after(async () => {
+      try { await Promise.allSettled([...clients].map(client => client.end())); }
+      finally { await fixture.close(); }
+    });
+    const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+    assert.deepEqual(journal.entries.slice(0, 10).map(entry => entry.tag), workspaceMigrationTags);
+    assert.ok(journal.entries.slice(0, 10).every((entry, index) => entry.idx === index
+      && Number.isSafeInteger(entry.when) && entry.when > 0
+      && (index === 0 || entry.when > journal.entries[index - 1].when)));
+    async function migrationPrefix(count) {
+      const prefix = { ...journal, entries: journal.entries.slice(0, count) };
+      const folder = path.join(fixture.directory, `migration-prefix-${count}`);
+      await mkdir(path.join(folder, 'meta'), { recursive: true });
+      await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify(prefix));
+      for (const entry of prefix.entries) await writeFile(path.join(folder, `${entry.tag}.sql`),
+        await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+      return folder;
+    }
+    const baselineFolder = await migrationPrefix(9);
+    const workspaceFolder = await migrationPrefix(10);
+    const expectedHistory = readMigrationFiles({ migrationsFolder: workspaceFolder })
+      .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) }));
+    assert.equal(expectedHistory.length, 10);
+    assert.equal(expectedHistory[9].hash, createHash('sha256')
+      .update(await readFile(path.join(migrationsFolder, '0009_staff_workspace.sql'))).digest('hex'));
+    assert.equal(expectedHistory[9].createdAt, String(journal.entries[9].when));
+    const database = drizzle({ client: pool });
+    await migrate(database, { migrationsFolder: baselineFolder });
+    const authenticator = randomUUID(), recovery = randomUUID(), caseId = randomUUID();
+    await pool.query(`INSERT INTO "user"(id,name,email,email_verified,two_factor_enabled,
+    authenticator_version,recovery_codes_version,recovery_codes_acknowledged_version)
+    VALUES ('single-founder','Synthetic client and founder','one@example.invalid',true,true,$1,$2,$2),
+      ('untouched-founder','Synthetic other founder','two@example.invalid',false,false,NULL,NULL,NULL)`, [authenticator, recovery]);
+    await pool.query(`INSERT INTO account(id,account_id,provider_id,user_id,password,updated_at)
+    VALUES ('retained-credential','single-founder','credential','single-founder','SYNTHETIC-NOT-A-REAL-HASH',now())`);
+    await pool.query(`INSERT INTO session(id,user_id,token,expires_at,updated_at)
+    VALUES ('retained-native-session','single-founder','SYNTHETIC-NOT-A-REAL-TOKEN',now()+interval '1 hour',now())`);
+    await pool.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+    VALUES ('retained-factor','single-founder','SYNTHETIC-NOT-A-REAL-SECRET','SYNTHETIC-NOT-REAL-CODES',true)`);
+    await pool.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id)
+    VALUES ($1,2026,'single-founder',$2)`, [caseId, randomUUID()]);
+    await pool.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+    VALUES ($1,'single-founder','single-founder')`, [caseId]);
+
+    async function retainedIdentity() {
+      const result = {};
+      for (const table of ['user', 'account', 'session', 'two_factor', 'tax_filing_case', 'tax_filing_case_client_access']) {
+        result[table] = (await pool.query(`SELECT to_jsonb(t) AS row FROM public."${table}" t ORDER BY to_jsonb(t)::text`)).rows;
+      }
+      return result;
+    }
+    const before = await retainedIdentity();
+    const beforeHistory = (await pool.query('SELECT * FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    assert.equal(beforeHistory.length, 9);
+    assert.deepEqual(beforeHistory.map(entry => ({ hash: entry.hash, createdAt: String(entry.created_at) })),
+      expectedHistory.slice(0, 9));
+    await t.test('the maintained migrator adds only the saved workspace migration and retains populated records', async () => {
+      await migrate(database, { migrationsFolder: workspaceFolder });
+      const history = (await pool.query('SELECT * FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+      assert.equal(history.length, 10);
+      assert.deepEqual(history.slice(0, 9), beforeHistory);
+      assert.deepEqual(history.map(entry => ({ hash: entry.hash, createdAt: String(entry.created_at) })), expectedHistory);
+      assert.deepEqual(await retainedIdentity(), before);
+      await migrate(database, { migrationsFolder: workspaceFolder });
+      assert.deepEqual((await pool.query('SELECT * FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
+    });
+    await pool.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    for (const role of [runtimeRole, founderRole, operatorRole, previewRole]) {
+      await pool.query(`CREATE ROLE "${role}" LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+    }
+    for (const sql of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true })) await pool.query(sql);
+    for (const sql of operatorGrantStatements(founderRole)) await pool.query(sql);
+    // Existing release grants public USAGE to the founder operator separately.
+    await pool.query(`GRANT USAGE ON SCHEMA public TO "${founderRole}"`);
+    for (const sql of buildWorkspaceOperatorGrantStatements(operatorRole)) await pool.query(sql);
+    for (const sql of buildWorkspaceOperatorGrantStatements(previewRole, { previewOnly: true })) await pool.query(sql);
+
+    async function as(role, work) {
+      const client = new Client({ host: fixture.directory, port: 59438, database: 'postgres', user: role,
+        password: () => '', ssl: false, connectionTimeoutMillis: 5000, query_timeout: 10000 });
+      clients.add(client);
+      try { await client.connect(); return await work(client); }
+      finally { await client.end(); clients.delete(client); }
+    }
+    async function manifest(role, inspector, requestId = randomUUID()) {
+      const inspected = await as(role, inspector);
+      return { version: 2, stage: 'single-initial', requestId, founderUserId: 'single-founder', target: {
+        host: fixture.directory, port: 59438, transport: 'unix', database: 'postgres', role, ...inspected,
+      } };
+    }
+    await t.test('only the explicitly selected existing account gains founder evidence and Admin membership', async () => {
+      const founderManifest = await manifest(founderRole, inspectProvisioningTarget);
+      await as(founderRole, client => provisionFounders(client, founderManifest, { mode: 'apply' }));
+      const input = await manifest(operatorRole, inspectWorkspaceProvisioningTarget);
+      await as(operatorRole, async client => {
+        assert.equal((await provisionWorkspaceAdmins(client, input)).status, 'ready');
+        assert.equal((await provisionWorkspaceAdmins(client, input, { mode: 'apply' })).status, 'provisioned');
+        assert.equal((await provisionWorkspaceAdmins(client, input, { mode: 'apply' })).status, 'already_provisioned');
+      });
+      assert.deepEqual((await pool.query('SELECT user_id,role,state,revision FROM staff_workspace_membership ORDER BY user_id')).rows,
+        [{ user_id: 'single-founder', role: 'admin', state: 'active', revision: 1 }]);
+      assert.deepEqual((await pool.query('SELECT user_id,status,can_handle_support,can_manage_support FROM staff_access ORDER BY user_id')).rows,
+        [{ user_id: 'single-founder', status: 'active', can_handle_support: true, can_manage_support: true }]);
+      const evidence = (await pool.query(`SELECT subject_user_id FROM audit_event WHERE action='staff.bootstrap'`)).rows;
+      assert.deepEqual(evidence, [{ subject_user_id: 'single-founder' }]);
+      const events = (await pool.query('SELECT actor_kind,operator_role,target_user_id FROM staff_workspace_event')).rows;
+      assert.deepEqual(events, [{ actor_kind: 'operator', operator_role: operatorRole, target_user_id: 'single-founder' }]);
+      assert.deepEqual(await retainedIdentity(), before);
+    });
+    await t.test('runtime cannot appoint Admins, forge operator events or change management eligibility', async () => {
+      await as(runtimeRole, async client => {
+        for (const sql of [
+          `UPDATE staff_workspace_membership SET role='staff' WHERE user_id='single-founder'`,
+          `INSERT INTO staff_workspace_membership(user_id,role,state) VALUES('untouched-founder','admin','active')`,
+          `UPDATE staff_access SET can_manage_support=false WHERE user_id='single-founder'`,
+          `UPDATE staff_workspace_event SET operator_role='forged'`,
+          `DELETE FROM staff_workspace_membership WHERE user_id='single-founder'`,
+        ]) await assert.rejects(() => client.query(sql), error => error.code === '42501');
+      });
+      await as(previewRole, async client => {
+        await assert.rejects(() => client.query(`INSERT INTO staff_workspace_membership(user_id,state) VALUES('untouched-founder','active')`),
+          error => error.code === '42501');
+      });
+      for (const role of [previewRole, operatorRole]) await as(role, async client => {
+        for (const sql of ['SELECT secret FROM two_factor', 'SELECT backup_codes FROM two_factor', 'SELECT password FROM account']) {
+          await assert.rejects(() => client.query(sql), error => error.code === '42501');
+        }
+      });
+      assert.deepEqual(await retainedIdentity(), before);
+    });
+  });
+});
+
+describe('Support and mail migrations', () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const migrations = path.join(app, 'migrations');
+  const require = createRequire(path.join(app, 'package.json'));
+  const ts = require('typescript');
+  const { Pool } = require('pg');
+  const { drizzle } = require('drizzle-orm/node-postgres');
+  const { migrate } = require('drizzle-orm/node-postgres/migrator');
+  const { readMigrationFiles } = require('drizzle-orm/migrator');
+  const { generateDrizzleJson, generateMigration } = require('drizzle-kit/api');
+  const addedTags = ['0011_general_support', '0012_general_support_mail',
+    '0013_tax_filing_case_notifications', '0014_case_mail_delivery'];
+  const caseColumns = ['case_message_id', 'case_payload_hash', 'membership_revision', 'tax_filing_case_id'];
+  const read = name => readFile(path.join(migrations, name), 'utf8');
+  const snapshot = async index => JSON.parse(await read(`meta/${String(index).padStart(4, '0')}_snapshot.json`));
+  const statements = text => text.split('--> statement-breakpoint').map(value => value.trim()).filter(Boolean);
+  const normalized = text => text.replace(/^--[^\n]*(?:\n|$)/gm, '').replace(/\s+/g, ' ')
+    .replace(/;+/g, ';').replace(/;\s*;/g, ';').trim();
+
+  // Inspect only selected additive schemas and their explicit FK dependencies.
+  // Frozen0010 supplies the historical base; unrelated live Staff/Auth schema WIP
+  // is neither loaded nor adopted by this activation test.
+  async function selectedSchemaSnapshot() {
+    const dependencies = ['authentication', 'staff-access', 'tax-filing-cases'];
+    const selected = ['general-support', 'general-support-access', 'general-support-notifications',
+      'tax-filing-case-notifications'];
+    const files = new Map([...dependencies, ...selected].map(name =>
+      [name, path.join(app, 'src/database', `${name}.ts`)]));
+    files.set('mail-delivery', path.resolve(app, '../../packages/mail/src/delivery-schema.ts'));
+    const compiled = new Map();
+    for (const [name, filename] of files) compiled.set(name, ts.transpileModule(await readFile(filename, 'utf8'), {
+      fileName: filename, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText);
+    const modules = new Map();
+    function load(name) {
+      if (modules.has(name)) return modules.get(name).exports;
+      assert.ok(compiled.has(name), `Unselected migration schema import: ${name}`);
+      const entry = { exports: {} }; modules.set(name, entry);
+      new Function('require', 'module', 'exports', compiled.get(name))(specifier => {
+        if (specifier.startsWith('.')) return load(path.basename(specifier));
+        assert.ok(['drizzle-orm', 'drizzle-orm/pg-core'].includes(specifier));
+        return require(specifier);
+      }, entry, entry.exports);
+      return entry.exports;
+    }
+    const base = await snapshot(10);
+    const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign({},
+      ...[...selected, 'mail-delivery'].map(load)))));
+    assert.equal(Object.keys(additions.tables).length, 10);
+    for (const name of Object.keys(additions.tables)) assert.ok(!Object.hasOwn(base.tables, name));
+    return { ...base, tables: { ...base.tables, ...additions.tables } };
+  }
+
+  test('registered0011–0014 preserve the frozen prefix and reproduce only the selected support/mail schemas', async () => {
+    const journal = JSON.parse(await read('meta/_journal.json'));
+    assert.deepEqual(journal.entries.map(entry => entry.tag), [...intakeMigrationTags, ...addedTags]);
+    for (const [index, entry] of journal.entries.entries()) {
+      assert.equal(entry.idx, index); assert.equal(entry.version, '7'); assert.equal(entry.breakpoints, true);
+      assert.ok(Number.isSafeInteger(entry.when));
+      if (index) assert.ok(entry.when > journal.entries[index - 1].when);
+    }
+    let previous = await snapshot(10);
+    for (const [offset, tag] of addedTags.entries()) {
+      const current = await snapshot(11 + offset), sql = await read(`${tag}.sql`);
+      assert.equal(current.prevId, previous.id); assert.notEqual(current.id, previous.id);
+      assert.equal(Object.keys(current.tables).length, [25, 30, 31, 31][offset]);
+      for (const [name, table] of Object.entries(previous.tables)) {
+        if (offset !== 3 || name !== 'public.mail_delivery') assert.deepEqual(current.tables[name], table, name);
+      }
+      assert.deepEqual(statements(sql), (await generateMigration(previous, current)).map(value => value.trim()));
+      assert.doesNotMatch(sql, /\b(?:BEGIN|COMMIT|GRANT|REVOKE|TRUNCATE)\b|application_jobs|DROP TABLE|DROP COLUMN/i);
+      previous = current;
+    }
+    assert.equal(await read('0011_general_support.sql'), await read('drafts/general-support.sql'));
+    assert.equal(await read('0012_general_support_mail.sql'), await read('drafts/general-support-mail.sql'));
+    assert.equal(await read('meta/0011_snapshot.json'), await read('drafts/general-support.snapshot.json'));
+    assert.equal(await read('meta/0012_snapshot.json'), await read('drafts/general-support-mail.snapshot.json'));
+    assert.equal(normalized(await read('0013_tax_filing_case_notifications.sql')),
+      normalized(await read('drafts/tax-filing-case-notifications.sql')));
+    assert.equal(normalized(await read('0014_case_mail_delivery.sql')),
+      normalized(await read('drafts/case-mail-delivery.sql')));
+    const current = await selectedSchemaSnapshot();
+    assert.deepEqual(previous.tables, current.tables);
+    assert.deepEqual(await generateMigration(previous, current), []);
+    const configuration = await readFile(path.join(app, 'drizzle.config.ts'), 'utf8');
+    for (const name of ['general-support', 'general-support-access', 'general-support-notifications', 'tax-filing-case-notifications']) {
+      assert.ok(configuration.includes(`'./src/database/${name}.ts'`));
+    }
+    assert.ok(configuration.includes("'../../packages/mail/src/delivery-schema.ts'"));
+    assert.doesNotMatch(configuration, /identity-review|application-jobs|src\/database\/\*/);
+  });
+
+  test('maintained migrator preserves populated0010 and General mail through additive registration, failure and no-op replay', { timeout: 120000 }, async t => {
+    const fixture = await createFixture({ schema: 'empty' });
+    const owner = fixture.pool, role = 'fixture_support_mail_migration_owner';
+    let pool;
+    t.after(async () => {
+      let timer;
+      try {
+        if (pool) await Promise.race([
+          pool.end(),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Auxiliary migration pool did not drain')), 3000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        await fixture.close();
+      }
+    });
+    t.diagnostic(`Owned socket fixture ${fixture.directory}; no private environment, retained database, provider or worker`);
+    assert.match((await owner.query('SHOW server_version')).rows[0].server_version, /^18\./);
+    await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    await owner.query(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+    await owner.query(`GRANT CREATE ON DATABASE postgres TO ${role}`);
+    await owner.query(`GRANT CREATE ON SCHEMA public TO ${role}`);
+    pool = new Pool({ ...owner.options, user: role, max: 2, application_name: 'support_mail_migration_fixture' });
+    const identity = (await pool.query(`SELECT current_user AS role,session_user AS login,
+    current_database() AS database,inet_server_addr() AS address,
+    rolsuper,rolcreatedb,rolcreaterole,rolinherit,rolreplication,rolbypassrls
+    FROM pg_roles WHERE rolname=current_user`)).rows;
+    assert.deepEqual(identity, [{ role, login: role, database: 'postgres', address: null,
+      rolsuper: false, rolcreatedb: false, rolcreaterole: false, rolinherit: false,
+      rolreplication: false, rolbypassrls: false }]);
+    const database = drizzle({ client: pool });
+    const prefix = await copyIntakeMigrationPrefix(fixture.directory);
+    const journal = JSON.parse(await read('meta/_journal.json'));
+    async function copyStage(count, fail = false) {
+      const folder = path.join(fixture.directory, `registered-stage-${count}${fail ? '-failure' : ''}`);
+      await mkdir(path.join(folder, 'meta'), { recursive: true });
+      await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }));
+      for (const entry of journal.entries.slice(0, count)) {
+        let sql = await read(`${entry.tag}.sql`);
+        if (fail && entry.idx === count - 1) sql += '\n--> statement-breakpoint\nSELECT 1/0;\n';
+        await writeFile(path.join(folder, `${entry.tag}.sql`), sql);
+      }
+      return folder;
+    }
+    const history = () => owner.query('SELECT id,hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id').then(result => result.rows);
+    async function retained(tables) {
+      const relations = (await owner.query(`SELECT c.relname,c.oid::text,
+      pg_get_userbyid(c.relowner) AS owner FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname`, [tables])).rows;
+      const columns = (await owner.query(`SELECT c.relname,a.attnum,a.attname,format_type(a.atttypid,a.atttypmod) AS type,
+      a.attnotnull,pg_get_expr(d.adbin,d.adrelid) AS default_value FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attnum`, [tables])).rows;
+      const constraints = (await owner.query(`SELECT c.relname,k.conname,pg_get_constraintdef(k.oid) AS definition
+      FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname,k.conname`, [tables])).rows;
+      const indexes = (await owner.query('SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname=$1 AND tablename=ANY($2::text[]) ORDER BY tablename,indexname', ['public', tables])).rows;
+      const rows = {};
+      for (const name of tables) {
+        assert.match(name, /^[a-z_]+$/);
+        rows[name] = (await owner.query(`SELECT to_jsonb(t) AS row FROM "${name}" t ORDER BY to_jsonb(t)::text`)).rows;
+      }
+      return { relations, columns, constraints, indexes, rows };
+    }
+    await migrate(database, { migrationsFolder: prefix });
+    const userId = 'registered-support-client', caseId = randomUUID();
+    await pool.query('INSERT INTO "user"(id,name,email,email_verified) VALUES($1,$2,$3,true)', [userId, 'Synthetic retained client', 'retained@example.invalid']);
+    await pool.query(`INSERT INTO account(id,account_id,provider_id,user_id,password,updated_at)
+    VALUES('retained-support-account',$1,'credential',$1,'SYNTHETIC-NOT-A-REAL-HASH',clock_timestamp())`, [userId]);
+    await pool.query(`INSERT INTO session(id,user_id,token,expires_at,updated_at)
+    VALUES('retained-support-session',$1,'SYNTHETIC-NOT-A-REAL-TOKEN',clock_timestamp()+interval '1 hour',clock_timestamp())`, [userId]);
+    await pool.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'admin','active')`, [userId]);
+    await pool.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id) VALUES($1,2026,$2,$3)`, [caseId, userId, randomUUID()]);
+    await pool.query('INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id) VALUES($1,$2,$2)', [caseId, userId]);
+    await pool.query(`INSERT INTO tax_filing_case_intake(tax_filing_case_id,filing_status,residence_state,dependent_count) VALUES($1,'single','CA',0)`, [caseId]);
+    const baseTables = Object.keys((await snapshot(10)).tables).map(name => name.slice(7)).sort();
+    const before = await retained(baseTables), oldHistory = await history();
+    const generalStage = await copyStage(13);
+    await migrate(database, { migrationsFolder: generalStage });
+    assert.deepEqual(await retained(baseTables), before);
+    assert.deepEqual((await history()).slice(0, 11), oldHistory);
+    const ticketId = randomUUID();
+    await pool.query(`INSERT INTO general_support_ticket(id,requester_user_id,requester_email,subject,creation_request_id)
+    VALUES($1,$2,'retained@example.invalid','Synthetic retained support',$3)`, [ticketId, userId, randomUUID()]);
+    await pool.query(`INSERT INTO general_support_notification_preference(ticket_id,locale) VALUES($1,'sw')`, [ticketId]);
+    for (const kind of ['proof-code', 'received', 'staff-reply', 'resolved']) {
+      await pool.query(`INSERT INTO mail_delivery(id,kind,source_id,ticket_id,requester_user_id,requester_guest_id,
+      recipient_email,locale,origin,challenge_generation,encrypted_payload,expires_at)
+      VALUES($1,$2,$3,$4,$5,$6,'retained@example.invalid','sw','https://example.invalid',$7,$8,$9)`,
+      [randomUUID(), kind, randomUUID(), ticketId, kind === 'proof-code' ? null : userId,
+        kind === 'proof-code' ? randomUUID() : null, kind === 'proof-code' ? 1 : null,
+        kind === 'proof-code' ? 'v1.synthetic-retained-ciphertext' : null,
+        kind === 'proof-code' ? new Date(Date.now() + 600000) : null]);
+    }
+    const generalTables = Object.keys((await snapshot(12)).tables).map(name => name.slice(7)).sort();
+    const beforeCase = await retained(generalTables), generalHistory = await history();
+    const unchangedGeneralTables = generalTables.filter(name => name !== 'mail_delivery');
+    const unchangedGeneral = await retained(unchangedGeneralTables);
+    const mailRows = () => owner.query(`SELECT id,xmin::text,ctid::text,(to_jsonb(d)-$1::text[])::text AS retained
+    FROM mail_delivery d ORDER BY id`, [caseColumns]).then(result => result.rows);
+    const beforeMail = await mailRows();
+    await assert.rejects(migrate(database, { migrationsFolder: await copyStage(15, true) }),
+      error => error.cause?.code === '22012');
+    assert.deepEqual(await retained(generalTables), beforeCase);
+    assert.deepEqual(await history(), generalHistory);
+    assert.equal((await owner.query("SELECT to_regclass('public.tax_filing_case_notification_preference') AS name")).rows[0].name, null);
+    await migrate(database, { migrationsFolder: migrations });
+    assert.deepEqual(await retained(baseTables), before);
+    assert.deepEqual(await retained(unchangedGeneralTables), unchangedGeneral);
+    assert.deepEqual(await mailRows(), beforeMail);
+    const accepted = await history();
+    assert.equal(accepted.length, 15); assert.deepEqual(accepted.slice(0, 13), generalHistory);
+    assert.deepEqual(accepted.map(({ hash, createdAt }) => ({ hash, createdAt })),
+      readMigrationFiles({ migrationsFolder: migrations }).map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+    assert.equal((await owner.query("SELECT count(*)::int AS count FROM pg_tables WHERE schemaname='public'")).rows[0].count, 31);
+    assert.equal((await owner.query("SELECT to_regnamespace('application_jobs') AS name")).rows[0].name, null,
+      'Application migrations never construct or grant the separately reviewed queue schema');
+    await migrate(database, { migrationsFolder: migrations });
+    assert.deepEqual(await history(), accepted); assert.deepEqual(await mailRows(), beforeMail);
+    assert.deepEqual(await retained(baseTables), before);
+  });
+
+  test('Historical General Support draft preserves the populated 0010 baseline', { timeout: 120000 }, async (t) => {
+    const journalFile = path.join(migrations, 'meta/_journal.json');
+    const activeJournalSource = await readFile(journalFile, 'utf8');
+    const activeJournal = JSON.parse(activeJournalSource);
+    const previous = JSON.parse(await readFile(path.join(migrations, 'meta/0010_snapshot.json'), 'utf8'));
+    const draft = JSON.parse(await read('drafts/general-support.snapshot.json'));
+    const source = JSON.parse(JSON.stringify(await currentGeneralSupportSchemaSnapshot()));
+    const draftSql = await read('drafts/general-support.sql');
+    const draftStatements = statements(draftSql);
+    const baselineTables = Object.keys(previous.tables).map((name) => name.replace(/^public\./, '')).sort();
+
+    assert.equal(baselineTables.length, 21);
+    assert.equal(Object.keys(draft.tables).length, 25);
+    assert.equal(draft.prevId, previous.id);
+    for (const [name, table] of Object.entries(previous.tables)) {
+      assert.deepEqual(draft.tables[name], table, `Retain saved baseline definition ${name}`);
+    }
+    assert.deepEqual(Object.keys(draft.tables).filter((name) => !Object.hasOwn(previous.tables, name)).sort(),
+      generalSupportTables.map((name) => `public.${name}`).sort());
+    assert.deepEqual(await generateMigration(draft, source), [], 'Draft snapshot matches the current trusted source');
+    assert.deepEqual(draftStatements, (await generateMigration(previous, draft)).map((statement) => statement.trim()),
+      'Rehearse the exact saved Drizzle-generated draft');
+    assert.equal(draftStatements.filter((statement) => statement.startsWith('CREATE TABLE')).length, 4);
+    for (const statement of draftStatements) {
+      assert.match(statement, /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|ALTER TABLE)/);
+      const target = statement.match(/^(?:CREATE TABLE|ALTER TABLE) "([^"]+)"/)?.[1]
+        ?? statement.match(/^CREATE (?:UNIQUE )?INDEX "[^"]+" ON "([^"]+)"/)?.[1];
+      assert.ok(generalSupportTables.includes(target), `Only new general-support tables may be changed: ${target}`);
+      if (statement.startsWith('ALTER TABLE')) assert.match(statement, / ADD CONSTRAINT .+ FOREIGN KEY /);
+    }
+
+    // Protect the active chain/configuration; this test writes only its private fixture copy.
+    const retainedFiles = new Map([[journalFile, activeJournalSource]]);
+    for (const entry of activeJournal.entries) {
+      for (const filename of [`${entry.tag}.sql`, `meta/${String(entry.idx).padStart(4, '0')}_snapshot.json`]) {
+        const file = path.join(migrations, filename);
+        retainedFiles.set(file, await readFile(file, 'utf8'));
+      }
+    }
+    const configurationFile = path.join(app, 'drizzle.config.ts');
+    const configuration = await readFile(configurationFile, 'utf8');
+    // Registration is covered separately. This historical rehearsal must leave
+    // the active configuration unchanged while using only its copied prefix.
+    retainedFiles.set(configurationFile, configuration);
+
+    const fixture = await createFixture({ schema: 'empty' });
+    t.after(() => fixture.close());
+    t.diagnostic(`Private socket fixture: ${fixture.directory}; no application environment or target database`);
+    const { pool } = fixture;
+    const prefixFolder = await copyIntakeMigrationPrefix(fixture.directory);
+    const database = drizzle({ client: pool });
+    let baseline;
+    let baselineHistory;
+
+    function identifier(value) {
+      assert.match(value, /^[a-z_]+$/);
+      return `"${value}"`;
+    }
+
+    async function tables() {
+      return (await pool.query("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"))
+        .rows.map((row) => row.tablename);
+    }
+    async function history() {
+      return (await pool.query('SELECT id, hash, created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    }
+    async function baselineState() {
+      const relations = (await pool.query(`SELECT c.oid::text AS oid, c.relname AS name,
+      c.relkind AS kind, c.relowner::text AS owner, c.relacl::text AS acl
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])
+      ORDER BY c.oid`, [baselineTables])).rows;
+      const columns = (await pool.query(`SELECT c.oid::text AS relation, a.attnum AS number,
+      a.attname AS name, a.atttypid::text AS type, a.atttypmod AS type_modifier, a.attnotnull AS required,
+      a.attacl::text AS acl, a.attidentity AS identity, a.attgenerated AS generated,
+      pg_get_expr(d.adbin, d.adrelid) AS default_value
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+      WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname = ANY($1::text[])
+        AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.oid, a.attnum`, [baselineTables])).rows;
+      const constraints = (await pool.query(`SELECT k.oid::text AS oid, k.conname AS name,
+      k.conrelid::text AS relation, k.contype AS type, k.conkey AS columns,
+      k.confrelid::text AS referenced_relation, k.confkey AS referenced_columns,
+      k.convalidated AS validated, pg_get_constraintdef(k.oid) AS definition
+      FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = ANY($1::text[]) ORDER BY k.oid`, [baselineTables])).rows;
+      const indexes = (await pool.query(`SELECT i.indexrelid::text AS oid,
+      i.indrelid::text AS relation, i.indisunique AS is_unique, i.indisvalid AS valid,
+      pg_get_indexdef(i.indexrelid) AS definition
+      FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relname = ANY($1::text[]) ORDER BY i.indexrelid`, [baselineTables])).rows;
+      const rows = {};
+      for (const name of baselineTables) {
+        rows[name] = (await pool.query(`SELECT to_jsonb(t) AS row FROM public.${identifier(name)} t ORDER BY to_jsonb(t)::text`))
+          .rows.map((entry) => entry.row);
+      }
+      return { relations, columns, constraints, indexes, rows };
+    }
+    async function applyDraft({ injectFailure = false } = {}) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (let i = 0; i < draftStatements.length; i += 1) {
+          await client.query(draftStatements[i]);
+          // Fail after all new tables and the first FK exist inside the transaction.
+          if (injectFailure && i === 4) await client.query('SELECT 1 / 0');
+        }
+        await client.query('COMMIT');
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    }
+
+    await t.test('the actual saved prefix creates twenty-one baseline tables with retained synthetic records', async () => {
+      await migrate(database, { migrationsFolder: prefixFolder });
+      assert.deepEqual(await tables(), baselineTables);
+      await pool.query(`INSERT INTO "user"(id, name, email, email_verified)
+      VALUES ('draft-founder', 'Synthetic founder', 'draft-founder@example.invalid', true),
+        ('draft-client', 'Synthetic client', 'draft-client@example.invalid', true),
+        ('draft-other-admin', 'Synthetic other Admin', 'draft-other-admin@example.invalid', true),
+        ('draft-staff', 'Synthetic Staff', 'draft-staff@example.invalid', true)`);
+      await pool.query(`INSERT INTO session(id, user_id, token, expires_at, updated_at)
+      VALUES ('draft-retained-session', 'draft-founder', 'synthetic-unused-draft-token',
+        '2027-01-01T00:00:00Z', '2026-11-08T01:00:00Z')`);
+      await pool.query(`INSERT INTO sign_in_policy(sign_in_id, user_id, signed_in_at,
+      absolute_expires_at, last_activity_at, revision)
+      VALUES ($1, 'draft-founder', '2026-11-08T00:00:00Z', '2026-11-08T08:00:00Z',
+        '2026-11-08T01:00:00Z', $2)`, [randomUUID(), randomUUID()]);
+      await pool.query(`INSERT INTO staff_access(user_id, status, can_handle_support, can_manage_support)
+      VALUES ('draft-founder', 'active', true, true)`);
+      const caseId = randomUUID();
+      await pool.query(`INSERT INTO tax_filing_case(id, tax_year, created_by_user_id,
+      creation_request_id, last_message_number) VALUES ($1, 2026, 'draft-client', $2, 1)`, [caseId, randomUUID()]);
+      await pool.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id, user_id, granted_by_user_id)
+      VALUES ($1, 'draft-client', 'draft-founder')`, [caseId]);
+      await pool.query(`INSERT INTO tax_filing_case_support_grant(tax_filing_case_id, staff_user_id,
+      staff_revision, kind, granted_by_user_id, grant_reason)
+      VALUES ($1, 'draft-founder', 1, 'primary', 'draft-founder', 'Synthetic retained support')`, [caseId]);
+      await pool.query(`INSERT INTO tax_filing_case_message(tax_filing_case_id, message_number,
+      author_user_id, client_request_id, body)
+      VALUES ($1, 1, 'draft-client', $2, 'Synthetic retained case message — habari.')`, [caseId, randomUUID()]);
+      await pool.query(`INSERT INTO audit_event(actor_kind, actor_user_id, actor_session_id,
+      tax_filing_case_id, action, request_id, revision)
+      VALUES ('user', 'draft-founder', 'draft-retained-session', $1,
+        'tax_filing_case.created', $2, 1)`, [caseId, randomUUID()]);
+      await pool.query(`INSERT INTO staff_workspace_membership(user_id, role, state)
+      VALUES ('draft-founder', 'admin', 'active'), ('draft-other-admin', 'admin', 'active'),
+        ('draft-staff', 'staff', 'active')`);
+      const invitationId = randomUUID();
+      await pool.query(`INSERT INTO staff_workspace_invitation(id, email, token_hash, invited_by_user_id, expires_at)
+      VALUES ($1, 'draft-invited@example.invalid', $2, 'draft-founder', '2027-01-01T00:00:00Z')`,
+      [invitationId, 'a'.repeat(64)]);
+      await pool.query(`INSERT INTO staff_workspace_admin_removal(requested_by_user_id, target_user_id,
+      target_membership_revision, reason) VALUES ('draft-founder', 'draft-other-admin', 1, 'Synthetic retained removal request')`);
+      await pool.query(`INSERT INTO staff_workspace_event(actor_kind, actor_user_id, actor_session_id,
+      action, request_id, payload_hash, resource_id, revision)
+      VALUES ('user', 'draft-founder', 'draft-retained-session', 'invitation.created', $1, $2, $3, 1)`,
+      [randomUUID(), 'b'.repeat(64), invitationId]);
+      await pool.query(`INSERT INTO tax_filing_case_intake(tax_filing_case_id, filing_status, residence_state, dependent_count)
+      VALUES ($1, 'single', 'CA', 0)`, [caseId]);
+      await pool.query(`INSERT INTO tax_filing_case_intake_command(actor_user_id, request_id, operation, payload_hash,
+      tax_filing_case_id, result_revision, result_filing_status, result_residence_state, result_dependent_count, result_updated_at)
+      VALUES ('draft-client', $1, 'save', $2, $3, 1, 'single', 'CA', 0, clock_timestamp())`,
+      [randomUUID(), 'c'.repeat(64), caseId]);
+      baseline = await baselineState();
+      baselineHistory = await history();
+      assert.equal(baselineHistory.length, 11);
+      assert.deepEqual(baselineHistory.map(({ hash, createdAt }) => ({ hash, createdAt })),
+        readMigrationFiles({ migrationsFolder: prefixFolder }).map((entry) => ({
+          hash: entry.hash, createdAt: String(entry.folderMillis),
+        })));
+    });
+
+    await t.test('partial draft DDL rolls back without changing retained schema, data or journal', async () => {
+      await assert.rejects(() => applyDraft({ injectFailure: true }), (error) => error.code === '22012');
+      assert.deepEqual(await tables(), baselineTables);
+      for (const name of generalSupportTables) {
+        const { rows: [entry] } = await pool.query('SELECT to_regclass($1) AS name', [`public.${name}`]);
+        assert.equal(entry.name, null);
+      }
+      assert.deepEqual(await baselineState(), baseline);
+      assert.deepEqual(await history(), baselineHistory);
+    });
+
+    await t.test('the saved draft adds exactly four usable tables while preserving the populated baseline', async () => {
+      await applyDraft();
+      assert.deepEqual(await tables(), [...baselineTables, ...generalSupportTables].sort());
+      assert.deepEqual(await baselineState(), baseline);
+      assert.deepEqual(await history(), baselineHistory);
+      await pool.query(`INSERT INTO general_support_staff_access(user_id, status, membership_revision)
+      VALUES ('draft-staff', 'active', 1)`);
+      const ticketId = randomUUID();
+      const messageId = randomUUID();
+      const requestId = randomUUID();
+      await pool.query(`INSERT INTO general_support_ticket(id, requester_user_id, requester_email,
+      subject, creation_request_id, assignee_user_id, assignee_role, assignee_staff_revision,
+      assignee_membership_revision, last_message_number)
+      VALUES ($1, 'draft-client', 'draft-client@example.invalid', 'Synthetic technical question',
+        $2, 'draft-founder', 'admin', 1, 1, 1)`, [ticketId, requestId]);
+      await pool.query(`INSERT INTO general_support_message(id, ticket_id, message_number,
+      author_user_id, author_role, request_id, body)
+      VALUES ($1, $2, 1, 'draft-client', 'requester', $3, 'Synthetic general support message')`, [messageId, ticketId, requestId]);
+      await pool.query(`INSERT INTO general_support_event(ticket_id, actor_kind, actor_user_id,
+      actor_session_id, request_id, action, revision, message_id)
+      VALUES ($1, 'user', 'draft-client', 'synthetic-ticket-session-correlation',
+        $2, 'ticket.created', 1, $3)`, [ticketId, requestId, messageId]);
+      for (const name of generalSupportTables) {
+        const { rows: [entry] } = await pool.query(`SELECT count(*)::integer AS count FROM ${identifier(name)}`);
+        assert.equal(entry.count, 1);
+      }
+      assert.deepEqual(await baselineState(), baseline);
+    });
+
+    await t.test('the saved prefix stays an eleven-entry no-op and active source history/configuration remains untouched', async () => {
+      await migrate(database, { migrationsFolder: prefixFolder });
+      assert.deepEqual(await history(), baselineHistory);
+      assert.deepEqual(await baselineState(), baseline);
+      assert.deepEqual(await tables(), [...baselineTables, ...generalSupportTables].sort());
+      for (const [file, retained] of retainedFiles) {
+        assert.equal(await readFile(file, 'utf8'), retained, `Preserve active source file ${path.relative(app, file)}`);
+      }
+      assert.deepEqual(JSON.parse(await readFile(journalFile, 'utf8')), activeJournal);
+      // Fixture-owner execution does not establish application runtime grants or a real release.
+    });
+  });
+
+  test('Historical General mail draft and queue installer preserve populated history', { timeout: 30000 }, async t => {
+    const { renderQueueConstruction } = await import('@jambo-finance/mail/migrations');
+    const { currentGeneralSupportMailSnapshot } = await import('./general-support-mail-fixture.mjs');
+    const fixture = await createFixture({ schema: 'empty' });
+    t.after(() => fixture.close());
+    const pool = fixture.pool;
+    t.diagnostic(`Owned socket fixture ${fixture.directory}; saved SQL only, no retained target`);
+    const activeJournal = await read('meta/_journal.json');
+    const prefix = await copyIntakeMigrationPrefix(fixture.directory);
+    await migrate(drizzle({ client: pool }), { migrationsFolder: prefix });
+    for (const statement of statements(await read('drafts/general-support.sql'))) await pool.query(statement);
+    const { rows: oldTables } = await pool.query(`SELECT c.relname,c.oid::text FROM pg_class c
+    JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p') ORDER BY c.relname`);
+    assert.equal(oldTables.length, 25);
+    const names = oldTables.map(row => row.relname);
+    async function shape() {
+      const tables = (await pool.query(`SELECT c.relname,c.oid::text FROM pg_class c
+      JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname`, [names])).rows;
+      const columns = (await pool.query(`SELECT c.relname,a.attnum,a.attname,a.atttypid::text,a.atttypmod,a.attnotnull,
+      pg_get_expr(d.adbin,d.adrelid) AS default_value FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_attribute a ON a.attrelid=c.oid LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) AND a.attnum>0 AND NOT a.attisdropped ORDER BY c.relname,a.attnum`, [names])).rows;
+      const constraints = (await pool.query(`SELECT c.relname,k.conname,pg_get_constraintdef(k.oid) AS definition
+      FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relname=ANY($1::text[]) ORDER BY c.relname,k.conname`, [names])).rows;
+      const indexes = (await pool.query('SELECT tablename,indexname,indexdef FROM pg_indexes WHERE schemaname=$1 AND tablename=ANY($2::text[]) ORDER BY tablename,indexname', ['public', names])).rows;
+      return { tables, columns, constraints, indexes };
+    }
+    const userId = 'g1c-retained-synthetic-user', ticketId = randomUUID(), guestId = randomUUID(), messageId = randomUUID();
+    await pool.query('INSERT INTO "user"(id,name,email,email_verified) VALUES($1,$2,$3,true)', [userId, 'Retained Synthetic', 'retained@example.invalid']);
+    await pool.query(`INSERT INTO general_support_ticket(id,requester_guest_id,requester_email,subject,creation_request_id,last_message_number)
+    VALUES($1,$2,'guest@example.invalid','Retained synthetic ticket',$3,1)`, [ticketId, guestId, randomUUID()]);
+    await pool.query(`INSERT INTO general_support_message(id,ticket_id,message_number,author_guest_id,author_role,request_id,body)
+    VALUES($1,$2,1,$3,'guest',$4,'Retained synthetic text')`, [messageId, ticketId, guestId, randomUUID()]);
+    await pool.query(`INSERT INTO general_support_event(ticket_id,actor_kind,actor_guest_id,actor_proof_id,request_id,action,revision,message_id)
+    VALUES($1,'guest',$2,$3,$4,'ticket.created',1,$5)`, [ticketId, guestId, randomUUID(), randomUUID(), messageId]);
+    async function data() {
+      const result = {};
+      for (const table of ['user', 'general_support_ticket', 'general_support_message', 'general_support_event']) {
+        result[table] = (await pool.query(`SELECT to_jsonb(t) AS row FROM "${table}" t ORDER BY id`)).rows;
+      }
+      return result;
+    }
+    const beforeShape = await shape(), beforeData = await data();
+    const history = (await pool.query('SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    assert.equal(history.length, 11);
+    const applicationSql = await read('drafts/general-support-mail.sql'), applicationStatements = statements(applicationSql);
+    const queueSql = await read('drafts/application-jobs.sql');
+
+    await t.test('saved historical General SQL matches its frozen mail table and all29 other current tables; Case upgrade separately verifies the current mail table', async () => {
+      const { baseline, snapshot } = await currentGeneralSupportMailSnapshot();
+      const saved = JSON.parse(await read('drafts/general-support-mail.snapshot.json'));
+      const frozenMail = JSON.parse(await read('drafts/case-mail-delivery.general.snapshot.json'));
+      assert.deepEqual(frozenMail.tables['public.mail_delivery'], saved.tables['public.mail_delivery'],
+        'The later Case upgrade must begin from the exact historical General mail table');
+      // Current portable source deliberately extends this one shared table. Keep
+      // the historical General draft immutable; case-mail-upgrade.test compares
+      // the additive upgrade with the actual current mail schema and populated rows.
+      const historical = { ...snapshot, tables: { ...snapshot.tables,
+        'public.mail_delivery': frozenMail.tables['public.mail_delivery'] } };
+      assert.equal(Object.keys(historical.tables).length, 30);
+      assert.equal(saved.prevId, baseline.id);
+      assert.deepEqual(saved.tables, historical.tables);
+      const actual = await generateMigration(baseline, historical);
+      assert.deepEqual(applicationStatements, actual.map(part => part.trim()));
+      assert.equal(applicationStatements.length, 14);
+      for (const statement of applicationStatements) assert.match(statement, /^(CREATE TABLE|CREATE (UNIQUE )?INDEX|ALTER TABLE)/);
+      assert.equal(queueSql, renderQueueConstruction()+"\nSELECT application_jobs.create_queue('application-mail','{\"policy\":\"standard\",\"notify\":false}'::jsonb);\n");
+    });
+    await t.test('partial application DDL failure rolls back without altering retained objects or rows', async () => {
+      await pool.query('BEGIN');
+      try {
+        await pool.query(applicationStatements[0]);
+        await assert.rejects(pool.query('SELECT 1/0'), error => error.code === '22012');
+      } finally { await pool.query('ROLLBACK'); }
+      assert.equal((await pool.query("SELECT to_regclass('public.general_support_guest_access') AS name")).rows[0].name, null);
+      assert.deepEqual(await shape(), beforeShape); assert.deepEqual(await data(), beforeData);
+    });
+    await t.test('saved domain migration preserves all25 existing tables, definitions and populated history', async () => {
+      await pool.query('BEGIN');
+      try { for (const statement of applicationStatements) await pool.query(statement); await pool.query('COMMIT'); }
+      catch (error) { await pool.query('ROLLBACK'); throw error; }
+      assert.deepEqual(await shape(), beforeShape); assert.deepEqual(await data(), beforeData);
+      assert.equal((await pool.query("SELECT count(*)::int AS count FROM pg_tables WHERE schemaname='public'")).rows[0].count, 30);
+      assert.equal((await pool.query('SELECT count(*)::int AS count FROM mail_delivery')).rows[0].count, 0, 'No historical notification backfill');
+    });
+    await t.test('pinned library installer owns its separate transaction and precreates the standard queue', async () => {
+      // Library SQL contains BEGIN/COMMIT: execute it as its own reviewed step,
+      // never nest it inside a Drizzle application migration transaction.
+      assert.match(queueSql, /BEGIN;/); assert.match(queueSql, /COMMIT;/);
+      await pool.query(queueSql);
+      assert.equal((await pool.query('SELECT version FROM application_jobs.version')).rows[0].version, 46);
+      const queue = (await pool.query('SELECT name,policy,notify FROM application_jobs.queue')).rows;
+      assert.deepEqual(queue, [{ name: 'application-mail', policy: 'standard', notify: false }]);
+      assert.equal((await pool.query('SELECT count(*)::int AS count FROM application_jobs.job')).rows[0].count, 0);
+      assert.deepEqual(await shape(), beforeShape); assert.deepEqual(await data(), beforeData);
+    });
+    await t.test('draft rehearsal leaves the eleven-entry application journal unchanged', async () => {
+      assert.deepEqual((await pool.query('SELECT id,hash,created_at FROM drizzle.__drizzle_migrations ORDER BY id')).rows, history);
+      assert.equal(await read('meta/_journal.json'), activeJournal);
+    });
+  });
+});
+
+describe('Case mail upgrade', () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const requireApp = createRequire(path.join(app, 'package.json'));
+  const ts = requireApp('typescript');
+  const { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
+  const draft = path.join(app, 'migrations/drafts');
+  const addedColumns = ['case_message_id', 'case_payload_hash', 'membership_revision', 'tax_filing_case_id'];
+  const statements = sql => sql.split('--> statement-breakpoint')
+    .map(value => value.replace(/^--[^\n]*(?:\n|$)/gm, '').trim()).filter(Boolean);
+  async function currentDeliverySnapshot() {
+    const filename = path.resolve(app, '../../packages/mail/src/delivery-schema.ts');
+    const compiled = ts.transpileModule(await readFile(filename, 'utf8'), {
+      fileName: filename, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const loaded = { exports: {} };
+    new Function('require', 'module', 'exports', compiled)(name => {
+      assert.ok(['drizzle-orm', 'drizzle-orm/pg-core'].includes(name), 'Only trusted schema libraries are imported');
+      return requireApp(name);
+    }, loaded, loaded.exports);
+    return generateDrizzleJson(loaded.exports);
+  }
+  async function artifacts() {
+    const [before, after, sql] = await Promise.all([
+      readFile(path.join(draft, 'case-mail-delivery.general.snapshot.json'), 'utf8').then(JSON.parse),
+      readFile(path.join(draft, 'case-mail-delivery.case.snapshot.json'), 'utf8').then(JSON.parse),
+      readFile(path.join(draft, 'case-mail-delivery.sql'), 'utf8'),
+    ]);
+    return { before, after, sql: statements(sql) };
+  }
+
+  test('additive draft matches the frozen General baseline and current Case mail schema', async () => {
+    const { before, after, sql } = await artifacts();
+    assert.deepEqual(Object.keys(before.tables), ['public.mail_delivery']);
+    assert.deepEqual(Object.keys(after.tables), ['public.mail_delivery']);
+    assert.equal(after.prevId, before.id);
+    const old = before.tables['public.mail_delivery'], current = after.tables['public.mail_delivery'];
+    assert.deepEqual(Object.keys(current.columns).filter(key => !Object.hasOwn(old.columns, key)).sort(), addedColumns);
+    for (const [name, column] of Object.entries(old.columns)) {
+      assert.deepEqual(current.columns[name], name === 'ticket_id' ? { ...column, notNull: false } : column,
+        `Existing ${name} retains its complete definition except reviewed ticket nullability`);
+    }
+    assert.deepEqual(sql, (await generateMigration(before, after)).map(value => value.trim()));
+    assert.deepEqual(await generateMigration(after, await currentDeliverySnapshot()), []);
+    assert.equal(sql.filter(value => value.includes(' ADD COLUMN ')).length, 4);
+    assert.ok(sql.some(value => value.includes('ALTER COLUMN "ticket_id" DROP NOT NULL')));
+    assert.ok(sql.some(value => value.startsWith('CREATE UNIQUE INDEX "mail_delivery_case_recipient_uq"')));
+    assert.ok(sql.some(value => value.startsWith('CREATE INDEX "mail_delivery_case_expiry_ix"')));
+    for (const value of sql) {
+      assert.match(value, /^(ALTER TABLE "mail_delivery"|CREATE (UNIQUE )?INDEX)/);
+      assert.doesNotMatch(value, /DROP TABLE|DROP COLUMN|TRUNCATE|^INSERT|^UPDATE|^DELETE/);
+    }
+  });
+
+  const columns = {
+    id: 'id', kind: 'kind', sourceId: 'source_id', ticketId: 'ticket_id', requesterUserId: 'requester_user_id',
+    requesterGuestId: 'requester_guest_id', recipientEmail: 'recipient_email', locale: 'locale', origin: 'origin',
+    challengeGeneration: 'challenge_generation', encryptedPayload: 'encrypted_payload', expiresAt: 'expires_at',
+    taxFilingCaseId: 'tax_filing_case_id', caseMessageId: 'case_message_id', membershipRevision: 'membership_revision',
+    casePayloadHash: 'case_payload_hash', createdAt: 'created_at', state: 'state', payloadPurgedAt: 'payload_purged_at',
+    payloadPurgeReason: 'payload_purge_reason', acceptedAt: 'accepted_at', providerMessageId: 'provider_message_id',
+  };
+  async function insert(client, values) {
+    const entries = Object.entries(values);
+    for (const [key] of entries) assert.ok(Object.hasOwn(columns, key), 'Test insert fields are explicitly bounded');
+    return client.query(`INSERT INTO mail_delivery (${entries.map(([key]) => `"${columns[key]}"`).join(',')})
+    VALUES (${entries.map((_, index) => `$${index + 1}`).join(',')}) RETURNING id`, entries.map(([, value]) => value));
+  }
+
+  test('populated General mail rows survive the private additive upgrade and Case constraints reject invalid data', { timeout: 120000 }, async t => {
+    const fixture = await createFixture({ schema: 'empty' });
+    const client = await fixture.pool.connect();
+    try {
+      const version = (await client.query('SHOW server_version')).rows[0].server_version;
+      assert.match(version, /^18\./, 'Use existing PostgreSQL18 server tools for this planned acceptance');
+      const { before, sql } = await artifacts();
+      for (const statement of await generateMigration(generateDrizzleJson({}), before)) await client.query(statement);
+      const now = (await client.query('SELECT clock_timestamp() AS now')).rows[0].now;
+      const oldRows = [];
+      for (const kind of ['proof-code', 'received', 'staff-reply', 'resolved']) {
+        const row = { id: randomUUID(), kind, sourceId: randomUUID(), ticketId: randomUUID(), recipientEmail: 'synthetic@example.invalid',
+          locale: 'en', origin: 'https://example.invalid', createdAt: now,
+          ...(kind === 'proof-code' ? { requesterGuestId: randomUUID(), challengeGeneration: 1,
+            encryptedPayload: 'v1.synthetic-private-code', expiresAt: new Date(now.getTime() + 600000) }
+            : { requesterUserId: 'synthetic-client' }) };
+        await insert(client, row); oldRows.push(row);
+      }
+      const originals = async () => (await client.query(`SELECT id,xmin::text,ctid::text,
+      (to_jsonb(d)-$1::text[])::text AS retained FROM mail_delivery d WHERE id=ANY($2::uuid[]) ORDER BY id`,
+      [addedColumns, oldRows.map(row => row.id)])).rows;
+      const retained = await originals();
+      await client.query('BEGIN');
+      try { for (const statement of sql) await client.query(statement); await client.query('COMMIT'); }
+      catch (error) { await client.query('ROLLBACK'); throw error; }
+      await t.test('General values, row versions, physical rows and single-requester uniqueness remain intact', async () => {
+        assert.deepEqual(await originals(), retained);
+        assert.equal((await client.query('SELECT count(*)::integer AS count FROM mail_delivery')).rows[0].count, 4);
+        const previous = oldRows.find(row => row.kind === 'received');
+        await assert.rejects(insert(client, { ...previous, id: randomUUID() }), error => error.code === '23505');
+      });
+      const caseRow = changes => ({ id: randomUUID(), kind: 'case-reply', sourceId: randomUUID(), ticketId: null,
+        requesterUserId: 'synthetic-client', recipientEmail: 'synthetic@example.invalid', locale: 'sw', origin: 'https://example.invalid',
+        taxFilingCaseId: randomUUID(), caseMessageId: randomUUID(), membershipRevision: 1, casePayloadHash: 'a'.repeat(64),
+        encryptedPayload: 'case-v1.synthetic-ciphertext', expiresAt: new Date(now.getTime() + 3600000), createdAt: now, ...changes });
+      await t.test('one canonical message may notify two explicitly separate client participants', async () => {
+        const row = caseRow(); await insert(client, row);
+        await insert(client, { ...row, id: randomUUID(), sourceId: randomUUID(), requesterUserId: 'synthetic-spouse', recipientEmail: 'synthetic+spouse@example.invalid' });
+        await assert.rejects(insert(client, { ...row, id: randomUUID(), sourceId: randomUUID() }), error => error.code === '23505');
+      });
+      await t.test('Case fields are mandatory, positive and separate from General ticket fields', async () => {
+        for (const change of [{ taxFilingCaseId: null }, { caseMessageId: null }, { membershipRevision: null }, { membershipRevision: 0 },
+          { casePayloadHash: null }, { casePayloadHash: 'invalid' }, { ticketId: randomUUID() }, { requesterUserId: null },
+          { requesterGuestId: randomUUID() }, { challengeGeneration: 1 }, { expiresAt: null }]) {
+          await assert.rejects(insert(client, caseRow(change)), error => error.code === '23514', JSON.stringify(change));
+        }
+        const previous = oldRows.find(row => row.kind === 'received');
+        await assert.rejects(insert(client, { ...previous, id: randomUUID(), sourceId: randomUUID(), taxFilingCaseId: randomUUID() }), error => error.code === '23514');
+      });
+      await t.test('Case ciphertext accepts its exact bounded maximum and rejects overflow or overlong retention', async () => {
+        await insert(client, caseRow({ encryptedPayload: 'x'.repeat(786432) }));
+        for (const change of [{ encryptedPayload: 'x'.repeat(786433) }, { expiresAt: new Date(now.getTime() + 604800001) },
+          { expiresAt: new Date(now.getTime() - 1) }]) {
+          await assert.rejects(insert(client, caseRow(change)), error => error.code === '23514');
+        }
+      });
+      await t.test('Case payload purging retains only honest outcome metadata', async () => {
+        await insert(client, caseRow({ state: 'accepted', encryptedPayload: null, payloadPurgedAt: new Date(now.getTime() + 1),
+          payloadPurgeReason: 'accepted', acceptedAt: new Date(now.getTime() + 1), providerMessageId: 'synthetic-provider' }));
+        for (const change of [{ encryptedPayload: null }, { encryptedPayload: null, payloadPurgedAt: now, payloadPurgeReason: 'consumed' },
+          { encryptedPayload: null, payloadPurgedAt: now, payloadPurgeReason: 'expired' }]) {
+          await assert.rejects(insert(client, caseRow(change)), error => error.code === '23514');
+        }
+        assert.deepEqual(await originals(), retained);
+      });
+    } finally { client.release(); await fixture.close(); }
+  });
+});
+
+describe('Passkey migration', () => {
+  const app = fileURLToPath(new URL('../..', import.meta.url));
+  const require = createRequire(path.join(app, 'package.json'));
+  const { drizzle } = require('drizzle-orm/node-postgres');
+  const { migrate } = require('drizzle-orm/node-postgres/migrator');
+  const { readMigrationFiles } = require('drizzle-orm/migrator');
+  const migrationsFolder = path.join(app, 'migrations');
+  const reportsFolder = path.join(app, '../../docs/output/.tmp/authentication');
+  const credentialId = Buffer.from('Synthetic duplicate credential for migration rehearsal').toString('base64url');
+  const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+  function duplicateCredential(error) {
+    const seen = new Set();
+    for (let current = error; current && !seen.has(current); current = current.cause) {
+      seen.add(current);
+      if (current.code === '23505') return true;
+    }
+    return false;
+  }
+
+  test('0007 refuses existing duplicate passkeys atomically and succeeds after explicit fixture repair', { timeout: 120000 }, async (t) => {
+    const fixture = await createFixture({ schema: 'empty' });
+    const { pool } = fixture;
+    const database = drizzle({ client: pool });
+    const cases = [];
+    let testsComplete = false;
+    let fixtureRemoved = false;
+    let sourceHashes;
+    t.after(async () => {
+      try {
+        await fixture.close();
+        await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+        fixtureRemoved = true;
+        t.diagnostic(`Stopped and removed disposable passkey migration fixture: ${fixture.directory}`);
+      } finally {
+        await mkdir(reportsFolder, { recursive: true });
+        await writeFile(path.join(reportsFolder, 'passkey-migration-postgresql-probe.json'), JSON.stringify({
+          status: testsComplete && fixtureRemoved ? 'PASS' : 'FAIL',
+          checkedAt: new Date().toISOString(), node: process.version,
+          count: cases.length, cases, sourceSha256: sourceHashes,
+          fixtureDirectory: fixture.directory, fixtureStoppedAndRemoved: fixtureRemoved,
+          method: 'Real installed Drizzle migrator and saved SQL on a guarded disposable Unix-socket PostgreSQL cluster. Duplicate rows are synthetic migration data, not accepted WebAuthn credentials.',
+          limitations: ['No existing application database, private settings, runtime Auth request, browser, email or provider is accessed. Native registration races are covered separately.'],
+        }, null, 2) + '\n');
+      }
+    });
+    t.diagnostic(`Disposable passkey migration fixture: ${fixture.directory}; TCP disabled`);
+    async function check(name, work) {
+      await t.test(name, async () => {
+        await work();
+        cases.push({ name, passed: true });
+      });
+    }
+    const journal = JSON.parse(await readFile(path.join(migrationsFolder, 'meta/_journal.json'), 'utf8'));
+    assert.deepEqual(journal.entries.slice(0, 8).map((entry) => entry.tag), [
+      '0000_authentication', '0001_authentication_evidence', '0002_authenticator_version',
+      '0003_session_references', '0004_case_foundation', '0005_filing_request_names',
+      '0006_tax_filing_case_names', '0007_passkey_credential_uniqueness',
+    ]);
+    const guardedSources = journal.entries.slice(0, 8).flatMap((entry) => [
+      `${entry.tag}.sql`, `meta/${String(entry.idx).padStart(4, '0')}_snapshot.json`,
+    ]);
+    async function hashes() {
+      return Object.fromEntries(await Promise.all(guardedSources.map(async (name) => [
+        `apps/web/migrations/${name}`, sha256(await readFile(path.join(migrationsFolder, name))),
+      ])));
+    }
+    sourceHashes = await hashes();
+    const prefixFolder = path.join(fixture.directory, 'through-0006');
+    const upgradeFolder = path.join(fixture.directory, 'through-0007');
+    // Keep this regression scoped to the actual 0007 upgrade. Later migrations
+    // belong to the separate current-chain suite and must not change this fixture.
+    for (const [folder, entries] of [[prefixFolder, journal.entries.slice(0, 7)], [upgradeFolder, journal.entries.slice(0, 8)]]) {
+      await mkdir(path.join(folder, 'meta'), { recursive: true });
+      await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+      for (const entry of entries) {
+        await writeFile(path.join(folder, `${entry.tag}.sql`), await readFile(path.join(migrationsFolder, `${entry.tag}.sql`)));
+      }
+    }
+    async function history() {
+      return (await pool.query('SELECT id,hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    }
+    async function rows() {
+      return (await pool.query('SELECT to_jsonb(p)::text AS row FROM public.passkey p ORDER BY id')).rows;
+    }
+    async function catalog() {
+      return (await pool.query(`SELECT c.oid::text AS oid,c.relname AS name,c.relkind AS kind,
+      pg_get_userbyid(c.relowner) AS owner,c.relacl::text AS acl,
+      (SELECT json_agg(json_build_object('name',k.conname,'definition',pg_get_constraintdef(k.oid)) ORDER BY k.conname)
+       FROM pg_constraint k WHERE k.conrelid=c.oid) AS constraints,
+      CASE WHEN c.relkind='i' THEN pg_get_indexdef(c.oid) END AS index_definition
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      WHERE n.nspname='public' AND c.relkind IN ('r','i','S') ORDER BY c.oid`)).rows;
+    }
+    async function indexState() {
+      return (await pool.query(`SELECT to_regclass('public."passkey_credentialID_idx"') IS NOT NULL AS ordinary_index,
+      EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='public.passkey'::regclass
+        AND conname='passkey_credential_id_unique' AND contype='u' AND convalidated) AS unique_constraint,
+      to_regclass('public.passkey_credential_id_unique') IS NOT NULL AS unique_index`)).rows[0];
+    }
+    let beforeRows;
+    let beforeCatalog;
+    let beforeHistory;
+    await check('actual0000–0006 accepts two synthetic rows sharing a credential ID', async () => {
+      await migrate(database, { migrationsFolder: prefixFolder });
+      await pool.query(`INSERT INTO public."user"(id,name,email) VALUES
+      ('passkey-migration-owner-A','Synthetic A','passkey-migration-A@example.invalid'),
+      ('passkey-migration-owner-B','Synthetic B','passkey-migration-B@example.invalid')`);
+      await pool.query(`INSERT INTO public.passkey(id,public_key,user_id,credential_id,counter,device_type,backed_up,created_at)
+      VALUES ('passkey-migration-A','synthetic-public-key-A','passkey-migration-owner-A',$1,7,'singleDevice',false,$2),
+      ('passkey-migration-B','synthetic-public-key-B','passkey-migration-owner-B',$1,11,'singleDevice',false,$2)`,
+      [credentialId, '2026-11-07T10:11:12.123456Z']);
+      beforeRows = await rows();
+      beforeCatalog = await catalog();
+      beforeHistory = await history();
+      assert.equal(beforeRows.length, 2);
+      assert.equal(beforeHistory.length, 7);
+      assert.deepEqual(await indexState(), { ordinary_index: true, unique_constraint: false, unique_index: false });
+    });
+    await check('duplicate failure restores the old index and preserves rows, owners, keys and journal', async () => {
+      await assert.rejects(migrate(database, { migrationsFolder: upgradeFolder }), duplicateCredential);
+      assert.deepEqual(await rows(), beforeRows);
+      assert.deepEqual(await catalog(), beforeCatalog, 'Transactional DROP INDEX must roll back, including its original OID');
+      assert.deepEqual(await history(), beforeHistory);
+      assert.deepEqual(await indexState(), { ordinary_index: true, unique_constraint: false, unique_index: false });
+    });
+    let repairedRows;
+    await check('explicit fixture-only duplicate removal permits0007 without rewriting the retained credential', async () => {
+      const removed = await pool.query('DELETE FROM public.passkey WHERE id=$1', ['passkey-migration-B']);
+      assert.equal(removed.rowCount, 1);
+      repairedRows = beforeRows.filter((entry) => JSON.parse(entry.row).id === 'passkey-migration-A');
+      assert.deepEqual(await rows(), repairedRows);
+      await migrate(database, { migrationsFolder: upgradeFolder });
+      assert.deepEqual(await rows(), repairedRows);
+      assert.deepEqual(await indexState(), { ordinary_index: false, unique_constraint: true, unique_index: true });
+      const actual = (await history()).map(({ hash, createdAt }) => ({ hash, createdAt }));
+      assert.deepEqual(actual, readMigrationFiles({ migrationsFolder: upgradeFolder }).map((entry) => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+      assert.equal(actual.length, 8);
+    });
+    await check('the installed constraint rejects duplicate IDs within and across accounts', async () => {
+      for (const userId of ['passkey-migration-owner-A', 'passkey-migration-owner-B']) {
+        await assert.rejects(pool.query(`INSERT INTO public.passkey(id,public_key,user_id,credential_id,counter,device_type,backed_up)
+        VALUES ($1,'synthetic-rejected-key',$2,$3,0,'singleDevice',false)`,
+        [`duplicate-${userId}`, userId, credentialId]), (error) =>
+          error.code === '23505' && error.constraint === 'passkey_credential_id_unique');
+        assert.deepEqual(await rows(), repairedRows);
+      }
+    });
+    await check('official migration rerun is a no-op and historical source bytes remain unchanged', async () => {
+      const savedHistory = await history();
+      const savedCatalog = await catalog();
+      await migrate(database, { migrationsFolder: upgradeFolder });
+      assert.deepEqual(await history(), savedHistory);
+      assert.deepEqual(await catalog(), savedCatalog);
+      assert.deepEqual(await rows(), repairedRows);
+      assert.deepEqual(await hashes(), sourceHashes);
+    });
+    assert.equal(cases.length, 5);
+    testsComplete = true;
   });
 });

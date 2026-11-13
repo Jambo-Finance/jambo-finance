@@ -7,11 +7,11 @@ Neon; keep that boundary visible. No test result here establishes live tax readi
 
 ## Disposable source and migration checks
 
-From `apps/web`:
+From the repository root:
 
 ```sh
-pnpm exec node --test tests/database/tax-filing-case-schema.test.mjs
-pnpm exec node --test tests/database/migration-chain.test.mjs tests/database/tax-filing-case-migrations.test.mjs
+pnpm test migrations case-schema
+pnpm test migrations case-history
 ```
 
 The fixture checks `pg_config`, then conventional PostgreSQL installations.
@@ -26,7 +26,8 @@ to match the development target. Set `TAX_FILING_CASE_SCHEMA_POSTGRES_BIN` to an
 existing directory containing `postgres`, `initdb` and `pg_ctl`, then run:
 
 ```sh
-pnpm exec node --test --test-concurrency=1 tests/database/migration-chain.test.mjs tests/database/tax-filing-case-intake.test.mjs
+pnpm test migrations chain
+pnpm test account intake-db
 ```
 
 The intake checks exercise the Dashboard's opt-in progress count with the
@@ -38,32 +39,26 @@ server; an installed PostgreSQL17 server is not a substitute for this rehearsal.
 Tests do not download or install tools. The operator-local tool prefix and its
 provenance are recorded in `docs/output/client-account-c1-2026-11-09/postgres18-tooling.json`.
 
-| Suite/family | Distinct purpose |
+| Named run | What it verifies |
 |---|---|
-| `tax-filing-case-schema.test.mjs` | Current generated schema constraints and integrity; not proof that migrations reproduce that schema. |
-| `migration-chain.test.mjs` | Saved ordered SQL/journal, current snapshot agreement, restricted migrator/runtime/operator roles and actual case flow; no existing DB. |
-| `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
-| `tax-filing-case-services.test.mjs` | `Client writes`, `Staff writes`, `Inbox` and `Support team` cover Case services. `Conversation facade`, `Staff route` and `Account route` use native cookies and restricted disposable logins. `HTTP transport` uses synthetic dependencies. |
-| `general-support-services.test.mjs` | `Signed-in service` and `Guest service` cover admission and proof. `Base schema` and `Guest schema` check generated constraints. `Delivery`, `Notifications` and `Supervised worker` exercise durable mail with a fake provider. |
-| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, `Guest proof`, `Mail origin` and `Mail worker control` sections cover the HTTP, proof, relay, and Admin access boundaries. |
-| `support-mail-migrations.test.mjs` | Registered schema and populated upgrade checks, followed by the historical General Support draft and General mail draft. Each populated rehearsal owns its private cluster. |
-| `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
-| `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
-| `identity-review-services.test.mjs` | `Identity review policy` runs offline. The service section checks mounted routes, native sessions and restricted rights on the reviewed 0010 baseline with the saved draft SQL. |
-| `passkey-management-profile.test.mjs` | `Passkey runtime profile` checks the generated grants. `Passkey permission operator` checks CLI arguments and transaction handling with a simulated connection. |
-| `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
-| `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
-| Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
-| Neon profile/preflight/release tests | Pure grant profile plus owned-fixture TLS/schema/ACL/release behavior; not blanket remote acceptance. |
+| `migrations case-schema`, `migrations chain`, `migrations case-history` | Generated schema constraints, the saved migration chain with restricted roles, and populated 0004–0006 history with atomic rollback and retry. |
+| `migrations staff-command`, `migrations staff-upgrade`, `migrations passkey` | Reviewed Staff 0009 command and populated upgrade, and the atomic passkey 0007 preflight and repair. |
+| `migrations support-mail`, `migrations case-mail` | Registered and historical upgrades with separate populated clusters. |
+| `cases` | Case writes, inbox, team, mounted facade and routes, HTTP transport, notifications and client conversation requests. |
+| `support-http`, `support-db` | Offline HTTP, proof and worker controls, plus disposable PostgreSQL admission, schema and mail delivery. |
+| `staff workspace-db` | Workspace services, provisioning and effective grants. `staff workspace-grants` narrows to runtime profile checks. |
+| `identity policy`, `identity services` | Offline policy and the mounted review routes on a disposable 0010 baseline with the saved draft. |
+| `passkey-permissions`, `runtime-profile` | Grant rendering, simulated operator transactions, and explicit restricted-role rehearsals. |
+| `founders`, `neon-release` | Provisioning preview/apply on owned fixtures, offline target and credential guards, and disposable Auth runtime checks. |
+| `synthetic-browser targets`, `synthetic-browser ledger`, `synthetic-browser database` | Target validation, native request tracking and disposable database ownership and cleanup. |
 
 Run `pnpm test support-http mail-worker` from the repository root after installing the workspace dependencies. The section verifies signed wake admission, replay and proxy rejection, and current Admin-only access to the worker snapshot using in-memory fixtures.
 
-To run the Staff migration and Identity review checks from `apps/web`:
+Run the Staff migration and Identity review checks from the repository root.
 
 ```sh
-pnpm exec node --test --test-concurrency=1 \
-  tests/database/staff-workspace-migration-command.test.mjs \
-  tests/database/identity-review-services.test.mjs
+pnpm test migrations staff-command
+pnpm test identity services
 ```
 
 Both suites use disposable PostgreSQL. Staff uses the reviewed 0009 source hashes
@@ -110,28 +105,18 @@ combined rehearsal. Build the existing Mail package before running
 chain, the isolated historical rollback checks and the separate queue
 installation to preserve synthetic records and leave the registered files intact.
 
-Run `pnpm test cases` for all eight Case sections. The seven native sections
-start and close their own fixtures. `cases http` needs only the workspace
-dependencies. From `apps/web`, Node also accepts plain section names:
+Run the Case, General Support and Staff suites serially with the existing
+PostgreSQL tools and compiled Mail and worker packages.
 
 ```sh
-pnpm exec node --test --test-name-pattern='Client writes' tests/database/tax-filing-case-services.test.mjs
-pnpm exec node --test --test-name-pattern='Guest service' tests/database/general-support-services.test.mjs
-pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-workspace-services.test.mjs
+pnpm test cases
+pnpm test support-db
+pnpm test staff workspace-db
 ```
 
-Omit the name filter to run every check in that suite. Select
-`Runtime profile definitions` in the Staff suite for the offline grant comparison.
-
-Run the consolidated Case, General Support and Staff suites serially with the
-existing server tools and compiled mail and worker packages:
-
-```sh
-pnpm exec node --test --test-concurrency=1 \
-  tests/database/tax-filing-case-services.test.mjs \
-  tests/database/general-support-services.test.mjs \
-  tests/database/staff-workspace-services.test.mjs
-```
+`cases http`, `cases conversation-requests`, and `support-http` use synthetic
+dependencies and run offline. `cases notification-content` uses the compiled
+Mail package. The native sections each start and close their own fixture.
 
 `fixture.mjs` owns cluster lifecycle and schema generation. `runtime.mjs` compiles
 trusted source, supplies fixture database/Auth entries and observes SQL/backend IDs

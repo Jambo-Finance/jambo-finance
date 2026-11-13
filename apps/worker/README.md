@@ -107,7 +107,7 @@ pnpm --filter @jambo-finance/mail build
 pnpm --filter @jambo-finance/mail test
 pnpm --filter @jambo-finance/worker build
 pnpm --filter @jambo-finance/worker test
-pnpm --filter @jambo-finance/web exec node --test tests/authentication/email-sender.test.mjs
+pnpm test authentication-client web-email-sender
 ```
 
 The checks verify the request, Reply-To, acceptance and current eligibility,

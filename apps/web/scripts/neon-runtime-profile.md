@@ -119,7 +119,7 @@ grants, migration, account, membership or mail action is performed here.
 From the repository root:
 
 ```sh
-node_modules/.bin/node --test --test-name-pattern='Runtime profile' apps/web/tests/database/staff-workspace-services.test.mjs
+pnpm test staff workspace-grants
 ```
 
 The dedicated test compares both old descriptor/SQL modes byte for byte, reads

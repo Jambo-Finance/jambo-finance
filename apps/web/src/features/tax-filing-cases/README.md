@@ -334,7 +334,7 @@ links, preparation, custody, export and signing retain their own permissions.
 Whole-host normal RAM remains a measurement target.
 [Case reply import](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/validator.md#local-case-reply-slice).
 
-`tests/browser/client-case-conversation-host.mjs --preview` describes the bounded
+`pnpm test cases conversation-host --preview` describes the bounded
 composition without starting it; `--run` is the explicit disposable native
 Account/Staff/Case host with a fake mail sender. It does not read private environment files
 or connect to retained databases. Its factor evidence is seeded and does not

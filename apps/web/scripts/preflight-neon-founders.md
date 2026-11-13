@@ -141,7 +141,7 @@ recovery and factor assurance. Document/preparation/export/signing remain separa
 ## Disposable verification
 
 ```sh
-pnpm exec node --test tests/database/neon-founder-preflight.test.mjs
+pnpm test founders preflight
 ```
 
 Tests apply the current saved migration chain in a private socket-only PostgreSQL

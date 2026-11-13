@@ -65,7 +65,7 @@ jobs:
           test "pnpm@$(pnpm --version)" = "$(node -p 'require("./package.json").packageManager')"
 
       - name: Test runtime configuration validation
-        run: node --test scripts/ci/check-runtime.test.mjs scripts/ci/check-deploy-mail.test.mjs
+        run: node --test scripts/ci/check-runtime.test.mjs
 
       - name: Install the locked dependencies
         run: pnpm install --frozen-lockfile --no-runtime

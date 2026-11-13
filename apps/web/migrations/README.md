@@ -54,7 +54,7 @@ The [chain test](../tests/database/migration-chain.test.mjs) covers the historic
 rename prefixes and current0000–0008 chain under a non-superuser migration owner
 in fresh private fixtures. Restricted roles then
 run founder preview/provisioning, creation, assignment, replies, workspace reads
-and scoped lists. The [populated upgrade suite](../tests/database/tax-filing-case-migrations.test.mjs)
+and scoped lists. The [populated upgrade suite](../tests/database/migration-chain.test.mjs)
 rehearses both0004→0005 and0005→0006 with synthetic retained records. It injects a
 conversion failure to prove complete rollback, then checks successful retry,
 physical identities, grants, constraints and an exact journal/no-op rerun.

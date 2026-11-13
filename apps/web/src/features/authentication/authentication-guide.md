@@ -151,7 +151,7 @@ The browser decides how to present the phone option. Password and authenticator
 sign-in stay available, and credential-manager entries stay under the user's control.
 
 With workspace dependencies installed, run the existing
-`pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-options-offline.mjs`
+`pnpm test authentication-client passkey-options`
 check. The regular options retain their existing fields and the explicit
 nearby-device request adds the chooser hint without changing the challenge
 cookie. Use the native `test:auth passkeys` fixture for verification and
@@ -529,24 +529,16 @@ the owned fixture. Shutdown is confirmed before its data is removed; failure ret
 the fixture for investigation. Child timeouts still trigger cleanup attempts.
 
 Generated bundles disappear with fixtures. Latest source-hashed results and cleanup
-receipts go to ignored `test-results/authentication/`; preserve useful accepted
+receipts go to `docs/output/.tmp/authentication/`; preserve useful accepted
 results before overwriting/clearing them. Reports are evidence for their exact source,
 not a certificate for later renamed/changed files.
 
-### Password reset email and Staff bridge
+### Password reset email
 
-Run these sections from the repository root after installing workspace dependencies.
-Both are also available through `pnpm test --menu`.
-
-```sh
-pnpm test password-reset email
-pnpm test password-reset staff-bridge
-```
-
-The email section checks the selected template, locale and recipient. The Staff
-bridge uses Better Auth's memory adapter and a simulated transaction to check
-link capture, delivery after commit, replay and rate limiting. The native Staff
-reset suite covers PostgreSQL rollback.
+Run `pnpm test password-reset email` from the repository root or choose
+**Password reset email** in the test menu. It checks the selected template,
+locale and recipient. Native Staff reset and its bridge have separate
+source and acceptance work.
 
 ### What the layers establish
 
@@ -556,7 +548,7 @@ reset suite covers PostgreSQL rollback.
 | Account setup | `the Account setup progression and Authentication flow state sections and the account-setup server fixture | UI progression is not server authorization; status fixtures are not device ceremonies. |
 | Request/route admission | Configured localhost/ngrok/HTTPS ingress, explicit method/path, canonical URL preservation and rejection before private runtime imports | Offline requests/module substitutions are not live Next/Nginx/Cloudflare acceptance. |
 | Session policy | Current factor/generation, group deadlines/locks, recovery restrictions and post-wait rechecks on a real owned DB fixture | Not full client/staff dashboard integration, physical-device or all future resource consumers. |
-| ZeptoMail sender | Fake HTTPS responses check From, the Lark reply default, Auth Reply-To omission, tracking, acceptance and errors. Run `pnpm exec node --test tests/authentication/email-sender.test.mjs` from `apps/web`. | Synthetic requests only. Inbox and Lark receipt require live acceptance. |
+| ZeptoMail sender | Fake HTTPS responses check From, the Lark reply default, Auth Reply-To omission, tracking, acceptance and errors. Run `pnpm test authentication-client web-email-sender` from the repository root. | Synthetic requests only. Inbox and Lark receipt require live acceptance. |
 | Password reset | Native reset links/single-use/password hashing, all-session and old-challenge revocation, retained factors, stale sign-in snapshots, both lock orders and SQL rollback; offline email/UI/route/limiter checks join onboarding | Captured email is not live delivery. Browser response fixtures do not change credentials; the native PostgreSQL selection does. |
 | Signup email OTP | Native issue/hash/consume, committed wrong-attempt accounting, duplicate/signup/resend/verification contention, user-before-expired-cleanup locking, partial signup receipts and enabled database quotas under a restricted runtime login | Captured codes are not inbox delivery. Named races and separate quota cases do not establish load or physical-device/autofill acceptance. |
 | Own account and credential addition | Safe own-account projection, server-selected founder/Admin30, Staff5 or client15 idle timing, revocation/lock checks and five-minute full-sign-in requirement around native passkey enrollment | Disposable restricted runtime only; controlled current eligibility selects timing, never admission. Software credentials and in-process HTTP do not establish physical-device or final client-page acceptance. |
@@ -586,19 +578,21 @@ pnpm test authentication-client passkey-capability
 pnpm test authentication-client ingress
 pnpm test authentication-client routes
 pnpm test authentication-client redirects
-pnpm --filter @jambo-finance/web exec node --test tests/authentication/session-policy-routes.test.mjs
-pnpm --filter @jambo-finance/web exec node --test tests/browser/staff-session-request.test.mjs tests/browser/staff-session-http.test.mjs tests/browser/staff-session-controller.test.mjs
+pnpm test staff session-policy-routes
+pnpm test staff session-controller
+pnpm test staff session-request
+pnpm test staff session-http
 ```
 
-From `apps/web`, run a section by name:
+From the repository root, run a section by name.
 
 ```sh
-pnpm exec node --test --test-name-pattern='Resource admission' tests/authentication/authentication-client.test.mjs
-pnpm exec node --test --test-name-pattern='Legacy setup redirect' tests/authentication/authentication-client.test.mjs
-pnpm exec node --test --test-name-pattern='Logout' tests/browser/staff.test.mjs
+pnpm test authentication-client resource-admission
+pnpm test authentication-client legacy-setup-redirect
+pnpm test staff logout
 ```
 
-Omit the name filter to run its whole suite. `test:auth onboarding`
+Omit the section to run the suite's default checks. `test:auth onboarding`
 also runs these checks. The named passkey capability section in the Auth
 client suite checks secure context, absent browser APIs, unavailable built-in
 verification, probe failures, and the native method receiver with simulated
@@ -610,13 +604,13 @@ The session-control wiring executes real route entries/dispatcher/facade with
 explicit eligibility/database replacements. Exact body/method/Origin/Fetch Metadata
 checks prove transport selection; they do not grant an identity or case permission.
 
-Separate offline contract helpers retain recording-adapter/SQL coverage:
+Named offline contracts retain recording-adapter and SQL coverage.
 
 ```sh
-pnpm --filter @jambo-finance/web exec node tests/authentication/session-reference-offline.mjs
-pnpm --filter @jambo-finance/web exec node tests/authentication/group-logout-offline.mjs
-pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-options-offline.mjs
-pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-credentials-offline.mjs
+pnpm test authentication-client session-reference
+pnpm test authentication-client group-logout
+pnpm test authentication-client passkey-options
+pnpm test authentication-client passkey-credentials
 ```
 
 These compile actual modules using existing tooling, block external network and do
@@ -629,7 +623,7 @@ connection selection. Test infrastructure has no product import path.
 After a coordinated production build:
 
 ```sh
-pnpm --filter @jambo-finance/web exec node tests/authentication/authentication-production.mjs
+pnpm test authentication-client production
 ```
 
 The runner checks configured enabled and unconfigured/denied pages/API methods,

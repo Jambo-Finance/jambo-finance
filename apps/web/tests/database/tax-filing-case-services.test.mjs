@@ -10,9 +10,29 @@ import { clearTimeout, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
-import { clientConversationPreferenceStatements, createClientCaseConversationRuntime } from './client-case-conversation-runtime.mjs';
+import {
+  clientConversationPreferenceStatements,
+  createClientCaseConversationRuntime,
+} from './client-case-conversation-runtime.mjs';
 import { createFixture } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
+import { Buffer } from 'node:buffer';
+import { buildGeneralSupportMailGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
+import { buildCaseNotificationGrantStatements } from '../../scripts/case-notification-permissions.mjs';
+import { createGeneralSupportFixture } from './general-support-fixture.mjs';
+import { loadCaseNotificationEngine, prepareCaseNotificationMail } from './case-notification-runtime.mjs';
+import { readFileSync, existsSync } from 'node:fs';
+import { createClientConversationRequestHandler } from '../browser/client-conversation-request.mjs';
+
+const [mode, ...modeArguments] = process.argv.slice(2);
+if (mode) {
+  switch (mode) {
+    case '--conversation-host': await conversationHost(modeArguments); break;
+    case '--conversation-preview': await conversationPreview(modeArguments); break;
+    default: throw new Error('Unknown fixture mode: ' + mode);
+  }
+  process.exit(process.exitCode ?? 0);
+}
 
 const { Headers } = globalThis;
 
@@ -4489,3 +4509,819 @@ describe('HTTP transport', async () => {
     });
   });
 });
+
+describe('Case notifications', () => {
+  const require = createRequire(new URL('../../package.json', import.meta.url));
+  const { Pool } = require('pg');
+  const { Headers } = globalThis;
+  const runtimeRole = 'fixture_case_notification_web';
+
+  test('actual case message/audit/queue and restricted fake-SES worker compose securely', { timeout: 150000 }, async t => {
+    // Resolve the already-built engine before starting an owned database. Missing
+    // integration/build prerequisites fail without allocating a fixture cluster.
+    const engine = await loadCaseNotificationEngine();
+    const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
+    let pool, runtime, mail;
+    t.after(async () => {
+      try { await mail?.close(); }
+      finally {
+        runtime?.close();
+        try { if (pool) await pool.end(); }
+        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
+      }
+    });
+    await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+    for (const statement of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true, intake: true })) await owner.query(statement);
+    mail = await prepareCaseNotificationMail({ owner, runtimeRole }, { engine });
+    pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_notification_web_fixture' });
+    runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, ...mail.runtimeOptions });
+    const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
+    t.diagnostic('Actual native case/queue/worker code, owned socket PostgreSQL, synthetic factor facts and fake SES only; provider acceptance is not delivery.');
+
+    async function person(name, support = false) {
+      const actor = await runtime.seed();
+      const authenticator = randomUUID(), recovery = randomUUID();
+      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
+      recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+      factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      if (support) {
+        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)`, [actor.userId]);
+        await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'admin','active')`, [actor.userId]);
+        await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,revision,staff_status,can_handle_support,can_manage_support)
+        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
+      }
+      return actor;
+    }
+    const client = await person('Synthetic First Client Full Name');
+    const spouse = await person('Synthetic Second Client Full Name');
+    const staff = await person('Synthetic Support Full Name', true);
+    const extraClient = await person('Synthetic Additional Test Client');
+    function binding(actor) { return { expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId }; }
+    async function newCase(members = [client, spouse]) {
+      const filing = (await runtime.createTaxFilingCase(members[0].headers, {
+        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+      }, policy)).taxFilingCase;
+      for (const actor of members.slice(1)) await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+      VALUES($1,$2,$3)`, [filing.id, actor.userId, staff.userId]);
+      const grant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: staff.userId,
+        kind: 'primary', expectedTaxFilingCaseRevision: filing.revision, reason: 'Synthetic notification support assignment', requestId: randomUUID() }, policy);
+      return { ...filing, grantId: grant.grantId };
+    }
+    function staffCommand(filing, body = 'Synthetic full case reply') {
+      return { taxFilingCaseId: filing.id, grantId: filing.grantId, clientRequestId: randomUUID(), body };
+    }
+    async function state(filing) {
+      return (await owner.query(`SELECT last_message_number,
+      (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
+      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits,
+      (SELECT count(*)::int FROM mail_delivery WHERE tax_filing_case_id=$1) AS deliveries,
+      (SELECT count(*)::int FROM application_jobs.job j JOIN mail_delivery d ON j.data->>'deliveryId'=d.id::text WHERE d.tax_filing_case_id=$1) AS jobs
+      FROM tax_filing_case WHERE id=$1`, [filing.id])).rows[0];
+    }
+    const deliveries = filing => owner.query(`SELECT id,requester_user_id,recipient_email,locale,state,source_id,
+    membership_revision,encrypted_payload,case_payload_hash,expires_at,payload_purge_reason
+    FROM mail_delivery WHERE tax_filing_case_id=$1 ORDER BY requester_user_id`, [filing.id]).then(value => value.rows);
+    async function blockedState(actor, filing, mutate) {
+      const connection = await owner.connect();
+      try {
+        await connection.query('BEGIN');
+        await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [actor.userId]);
+        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+        await mutate(connection); await connection.query('COMMIT');
+      } finally { try { await connection.query('ROLLBACK'); } finally { connection.release(); } }
+    }
+
+    await t.test('actual worker role has narrow case correlation reads and denies canonical bodies, names, intake, grants, sessions, factors and schema/write access', async () => {
+      for (const statement of ['SELECT body FROM tax_filing_case_message LIMIT 1', 'SELECT name FROM "user" LIMIT 1',
+        'SELECT * FROM session LIMIT 1', 'SELECT * FROM two_factor LIMIT 1', 'SELECT * FROM tax_filing_case_intake LIMIT 1',
+        'SELECT * FROM tax_filing_case_support_grant LIMIT 1', 'SELECT * FROM tax_filing_case LIMIT 1',
+        'UPDATE tax_filing_case_message SET body=body WHERE false', 'DELETE FROM tax_filing_case_client_access WHERE false',
+        'CREATE TABLE public.forbidden_case_worker(id integer)']) await assert.rejects(() => mail.workerPool.query(statement), error => error.code === '42501');
+      const flags = (await mail.workerPool.query(`SELECT has_column_privilege(current_user,'tax_filing_case_message','id','SELECT') AS id,
+      has_column_privilege(current_user,'tax_filing_case_message','body','SELECT') AS body,
+      has_column_privilege(current_user,'tax_filing_case_client_access','revision','SELECT') AS revision,
+      has_table_privilege(current_user,'tax_filing_case_client_access','UPDATE') AS membership_write`)).rows[0];
+      assert.deepEqual(flags, { id: true, body: false, revision: true, membership_write: false });
+    });
+    await t.test('native PgBoss worker fetch dispatches a case delivery and completes its exact attempt without resending', async () => {
+      const filing = await newCase([client]);
+      const message = await runtime.replyAsStaff(staff.headers, staffCommand(filing, 'Synthetic native queue-dispatch reply'), policy);
+      const [delivery] = await deliveries(filing), beforeCalls = mail.captured.length;
+      const queueName = engine.mail.get('@jambo-finance/mail/contracts').deliveryQueueName;
+      const queueSchema = engine.mail.get('@jambo-finance/mail/migrations').mailQueueSchema;
+      const queueErrors = [];
+      // Only this worker test starts the installed library lifecycle. The actual
+      // web producer above enqueued on its own transaction without starting it.
+      // Reuse the verified restricted worker pool; no new connection target,
+      // schema creation, migration, scheduler, supervisor or remote provider.
+      const boss = new engine.PgBoss({ schema: queueSchema,
+        db: { executeSql: (text, values) => mail.workerPool.query(text, values) },
+        migrate: false, createSchema: false, schedule: false, supervise: false,
+        registerInstance: false, useListenNotify: false, persistWarnings: false });
+      boss.on('error', () => { queueErrors.push('queue-error'); });
+      try {
+        await boss.start({ attempts: 1 });
+        assert.equal(await boss.schemaVersion(), 46);
+        const jobs = await boss.fetch(queueName, { batchSize: 1, includeMetadata: true });
+        assert.equal(jobs.length, 1, 'The first case send job is ready; expiry cleanup remains delayed');
+        const [job] = jobs;
+        assert.equal(job.id, delivery.id); assert.deepEqual(job.data, { deliveryId: delivery.id });
+        assert.equal(job.state, 'active'); assert.equal(message.emailDelivery, 'queued');
+        const outcome = await mail.processor(job.data.deliveryId);
+        assert.equal(outcome.state, 'accepted');
+        const attempt = { id: job.id, retryCount: job.retryCount };
+        await boss.complete(queueName, attempt, outcome);
+        const completed = (await owner.query('SELECT state FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, job.id])).rows[0];
+        assert.equal(completed.state, 'completed');
+        assert.equal(mail.captured.length, beforeCalls + 1);
+        const accepted = (await deliveries(filing))[0];
+        assert.equal(accepted.state, 'accepted'); assert.equal(accepted.encrypted_payload, null);
+        assert.equal(accepted.payload_purge_reason, 'accepted');
+        await boss.complete(queueName, attempt, outcome);
+        assert.equal((await mail.processor(job.data.deliveryId)).state, 'already-terminal');
+        assert.equal(mail.captured.length, beforeCalls + 1, 'A repeated exact queue acknowledgement cannot send another email');
+        assert.deepEqual(await boss.fetch(queueName, { batchSize: 1 }), [], 'Future payload-cleanup job must not be fetched early');
+      } finally { await boss.stop({ graceful: true, timeout: 5000 }); }
+      assert.deepEqual(queueErrors, []);
+    });
+    await t.test('restricted reviewed replay supports General and Case sends while retaining Case cleanup and refusing expired/purged payloads without ciphertext rights', async () => {
+      const operatorRole = 'fixture_case_notification_operator';
+      await owner.query(`CREATE ROLE ${operatorRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+      for (const statement of buildGeneralSupportMailGrantStatements(operatorRole, 'operator')) await owner.query(statement);
+      const supplement = buildCaseNotificationGrantStatements(operatorRole, 'operator');
+      assert.deepEqual(supplement, [`GRANT SELECT ("payload_purged_at", "expires_at") ON TABLE "public"."mail_delivery" TO "${operatorRole}"`]);
+      for (const statement of supplement) await owner.query(statement);
+      const operator = new Pool({ ...owner.options, user: operatorRole, max: 1, application_name: 'case_notification_operator_fixture' });
+      const { enqueueSupportNotice, replayDelivery } = engine.mail.get('@jambo-finance/mail/queue');
+      const queueName = engine.mail.get('@jambo-finance/mail/contracts').deliveryQueueName;
+      const row = async id => (await owner.query(`SELECT id,state,revision,replay_count,payload_purged_at,expires_at
+      FROM mail_delivery WHERE id=$1`, [id])).rows[0];
+      const jobs = async id => (await owner.query(`SELECT id,state,data,start_after FROM application_jobs.job
+      WHERE name=$1 AND data->>'deliveryId'=$2 ORDER BY id`, [queueName, id])).rows;
+      async function review(delivery) {
+        const connection = await operator.connect();
+        try {
+          await connection.query('BEGIN');
+          const id = await replayDelivery({ executeSql: (text, values) => connection.query(text, values) }, {
+            deliveryId: delivery.id, expectedRevision: delivery.revision, reviewId: randomUUID(), acknowledgeDuplicateRisk: true,
+          });
+          await connection.query('COMMIT'); return id;
+        } catch (error) { await connection.query('ROLLBACK'); throw error; }
+        finally { connection.release(); }
+      }
+      async function failed(id) {
+        const claimed = await mail.repository.claim(id); assert.ok(claimed);
+        assert.equal(await mail.repository.failed(claimed, 'transport-failed', true), true);
+        // Retained settled queue failure is explicit synthetic fixture setup.
+        // Actual fetch/attempt acknowledgement is exercised in the preceding test;
+        // every replay below executes the real API on the restricted operator.
+        await owner.query(`UPDATE application_jobs.job SET state='failed',completed_on=clock_timestamp()
+        WHERE name=$1 AND id=$2`, [queueName, id]);
+        return row(id);
+      }
+      async function failedCase() {
+        const filing = await newCase([client]);
+        await runtime.replyAsStaff(staff.headers, staffCommand(filing, 'Synthetic reviewed-replay case reply'), policy);
+        const [delivery] = await deliveries(filing);
+        return failed(delivery.id);
+      }
+      async function refusedUnchanged(delivery) {
+        const before = { delivery: await row(delivery.id), jobs: await jobs(delivery.id) };
+        await assert.rejects(() => review(delivery), /not eligible for reviewed replay/);
+        assert.deepEqual({ delivery: await row(delivery.id), jobs: await jobs(delivery.id) }, before);
+      }
+      try {
+        const identity = (await operator.query(`SELECT current_user AS role,session_user AS login,inet_server_addr() AS address,
+        r.rolsuper,r.rolcreatedb,r.rolcreaterole,r.rolreplication,r.rolbypassrls,r.rolinherit,
+        has_schema_privilege(current_user,'public','CREATE') AS can_create,
+        pg_has_role(current_user,'tax_filing_case_schema_fixture','MEMBER') AS owner_member
+        FROM pg_roles r WHERE r.rolname=current_user`)).rows[0];
+        assert.equal(identity.role, operatorRole); assert.equal(identity.login, operatorRole); assert.equal(identity.address, null);
+        for (const flag of ['rolsuper', 'rolcreatedb', 'rolcreaterole', 'rolreplication', 'rolbypassrls', 'rolinherit', 'can_create', 'owner_member']) assert.equal(identity[flag], false, flag);
+        for (const statement of ['SELECT encrypted_payload FROM mail_delivery LIMIT 1', 'SELECT recipient_email FROM mail_delivery LIMIT 1',
+          'SELECT body FROM tax_filing_case_message LIMIT 1', 'SELECT * FROM session LIMIT 1',
+          'UPDATE mail_delivery SET encrypted_payload=NULL WHERE false']) await assert.rejects(() => operator.query(statement), error => error.code === '42501');
+        const rights = (await operator.query(`SELECT
+        has_column_privilege(current_user,'mail_delivery','payload_purged_at','SELECT') AS purged,
+        has_column_privilege(current_user,'mail_delivery','expires_at','SELECT') AS expiry,
+        has_column_privilege(current_user,'mail_delivery','encrypted_payload','SELECT') AS ciphertext,
+        has_column_privilege(current_user,'mail_delivery','recipient_email','SELECT') AS recipient`)).rows[0];
+        assert.deepEqual(rights, { purged: true, expiry: true, ciphertext: false, recipient: false });
+
+        // Retain a valid synthetic General source, rather than manufacturing a
+        // mail row or using the Case namespace to stand in for the other domain.
+        const generalId = randomUUID(), ticketId = randomUUID(), messageId = randomUUID(), eventId = randomUUID(), requestId = randomUUID();
+        const email = (await owner.query('SELECT email FROM "user" WHERE id=$1', [client.userId])).rows[0].email;
+        const source = await owner.connect();
+        try {
+          await source.query('BEGIN');
+          await source.query(`INSERT INTO general_support_ticket(id,requester_user_id,requester_email,subject,creation_request_id,last_message_number)
+          VALUES($1,$2,$3,'Synthetic operator replay support ticket',$4,1)`, [ticketId, client.userId, email, requestId]);
+          await source.query(`INSERT INTO general_support_message(id,ticket_id,message_number,author_user_id,author_role,request_id,body)
+          VALUES($1,$2,1,$3,'requester',$4,'Synthetic operator replay support request')`, [messageId, ticketId, client.userId, requestId]);
+          await source.query(`INSERT INTO general_support_event(id,ticket_id,actor_kind,actor_user_id,actor_session_id,request_id,action,revision,message_id)
+          VALUES($1,$2,'user',$3,$4,$5,'ticket.created',1,$6)`, [eventId, ticketId, client.userId, client.sessionId, requestId, messageId]);
+          await enqueueSupportNotice({ executeSql: (text, values) => source.query(text, values) }, {
+            deliveryId: generalId, eventId, ticketId, recipient: { userId: client.userId, guestId: null },
+            recipientEmail: email, locale: 'en', origin: runtime.caseRequestOrigin, kind: 'received',
+          });
+          await source.query('COMMIT');
+        } catch (error) { await source.query('ROLLBACK'); throw error; }
+        finally { source.release(); }
+        const general = await failed(generalId), generalReplay = await review(general);
+        assert.notEqual(generalReplay, generalId);
+        assert.equal((await row(generalId)).state, 'pending'); assert.equal((await row(generalId)).replay_count, 1);
+        assert.deepEqual((await jobs(generalId)).find(job => job.id === generalReplay).data, { deliveryId: generalId });
+
+        const live = await failedCase(), originalJobs = await jobs(live.id);
+        const cleanup = originalJobs.find(job => job.id !== live.id);
+        assert.equal(cleanup.state, 'created'); assert.ok(cleanup.start_after > new Date());
+        // Only the purpose-derived expiry job is exempt. An unrelated ready job
+        // for the same delivery must still prevent a second send from being queued.
+        const blocker = randomUUID();
+        await owner.query(`INSERT INTO application_jobs.job(id,name,data,policy)
+        VALUES($1,$2,$3::jsonb,'standard')`, [blocker, queueName, JSON.stringify({ deliveryId: live.id })]);
+        await refusedUnchanged(live);
+        await owner.query('DELETE FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, blocker]);
+        const replayId = await review(live), replayed = await row(live.id);
+        assert.equal(replayed.state, 'pending'); assert.equal(replayed.replay_count, 1);
+        assert.equal(replayed.revision, live.revision + 1);
+        const replayJobs = await jobs(live.id);
+        assert.equal(replayJobs.length, 3); assert.deepEqual(replayJobs.find(job => job.id === cleanup.id), cleanup);
+        assert.deepEqual(replayJobs.find(job => job.id === replayId).data, { deliveryId: live.id });
+        assert.equal((await mail.processor(live.id)).state, 'accepted');
+        const purged = await row(live.id); assert.ok(purged.payload_purged_at);
+        await refusedUnchanged(purged);
+
+        const expired = await failedCase();
+        await owner.query(`WITH fixture_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+        UPDATE mail_delivery SET created_at=fixture_clock.checked_at-interval '7 days',
+        expires_at=fixture_clock.checked_at-interval '1 day' FROM fixture_clock WHERE id=$1`, [expired.id]);
+        await refusedUnchanged(await row(expired.id));
+        // The real recovery cleanup purges this failed payload without changing
+        // its failed state. Its old review revision and its current one both fail.
+        assert.ok(await mail.repository.purgeExpiredCasePayloads(100) >= 1);
+        const scrubbed = await row(expired.id);
+        assert.equal(scrubbed.state, 'failed'); assert.ok(scrubbed.payload_purged_at);
+        await refusedUnchanged(expired);
+        await refusedUnchanged(await row(expired.id));
+      } finally { await operator.end(); }
+    });
+    await t.test('new staff reply commits one message/audit and isolated encrypted per-recipient delivery plus ID-only jobs; exact retry adds nothing', async () => {
+      const filing = await newCase(); const before = await state(filing), command = staffCommand(filing, 'PRIVATE CASE BODY — retained only in protected history/encrypted delivery');
+      const first = await runtime.replyAsStaff(staff.headers, command, policy);
+      assert.equal(first.emailDelivery, 'queued');
+      const rows = await deliveries(filing); assert.equal(rows.length, 2);
+      assert.deepEqual(new Set(rows.map(row => row.requester_user_id)), new Set([client.userId, spouse.userId]));
+      assert.equal(new Set(rows.map(row => row.source_id)).size, 2); assert.ok(rows.every(row => row.locale === 'en'));
+      assert.ok(rows.every(row => row.encrypted_payload.startsWith('case-v1.') && !row.encrypted_payload.includes(command.body)));
+      const jobs = (await owner.query(`SELECT j.data FROM application_jobs.job j JOIN mail_delivery d ON j.data->>'deliveryId'=d.id::text WHERE d.tax_filing_case_id=$1`, [filing.id])).rows;
+      assert.equal(jobs.length, 4, 'Each recipient has one send job and one expiry-cleanup job');
+      assert.ok(jobs.every(row => Object.keys(row.data).length === 1 && typeof row.data.deliveryId === 'string'));
+      assert.ok(!JSON.stringify(jobs).includes(command.body));
+      const committed = await state(filing);
+      assert.equal(committed.messages, before.messages + 1); assert.equal(committed.audits, before.audits + 1);
+      await runtime.replyAsStaff(staff.headers, command, policy); assert.deepEqual(await state(filing), committed);
+      await assert.rejects(() => runtime.replyAsStaff(staff.headers, { ...command, body: 'Changed exact retry' }, policy), error => error.statusCode === 409);
+      assert.deepEqual(await state(filing), committed);
+    });
+    await t.test('job insertion failure rolls back allocated message number, message, audit and delivery intent together', async () => {
+      const filing = await newCase(); const before = await state(filing);
+      await owner.query(`CREATE FUNCTION fail_case_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'Synthetic queue insertion failure'; END$$`);
+      await owner.query('CREATE TRIGGER fail_case_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_queue_fixture()');
+      try { await assert.rejects(() => runtime.replyAsStaff(staff.headers, staffCommand(filing), policy), error => error.statusCode === 500); }
+      finally { await owner.query('DROP TRIGGER fail_case_queue_fixture ON application_jobs.job'); await owner.query('DROP FUNCTION fail_case_queue_fixture()'); }
+      assert.deepEqual(await state(filing), before);
+    });
+    await t.test('verified recipients and their own exact-generation locale are selected; a client author is excluded', async () => {
+      const filing = await newCase([client, spouse, extraClient]);
+      await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [extraClient.userId]);
+      try {
+        await runtime.readClientCaseConversation(new Headers({ ...Object.fromEntries(spouse.headers), 'x-jambo-finance-locale': 'sw' }),
+          { taxFilingCaseId: filing.id, ...binding(spouse) });
+        await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
+        const rows = await deliveries(filing);
+        assert.equal(rows.length, 2); assert.equal(rows.find(row => row.requester_user_id === spouse.userId).locale, 'sw');
+        assert.equal(rows.find(row => row.requester_user_id === client.userId).locale, 'en');
+        const reply = await runtime.replyToClientCaseConversation(client.headers, { taxFilingCaseId: filing.id, ...binding(client),
+          membershipRevision: 1, clientRequestId: randomUUID(), body: 'Client reply to the shared case conversation' });
+        const copied = (await owner.query('SELECT requester_user_id FROM mail_delivery WHERE case_message_id=$1', [reply.message.id])).rows;
+        assert.deepEqual(copied, [{ requester_user_id: spouse.userId }]);
+      } finally { await owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [extraClient.userId]); }
+    });
+    await t.test('worker acceptance purges derived payload, repeat job acknowledgement does not send again, UI progress exposes no recipient metadata', async () => {
+      const filing = await newCase(); const saved = await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
+      const rows = await deliveries(filing), calls = mail.captured.length;
+      for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'accepted');
+      assert.equal(mail.captured.length, calls + 2);
+      for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'already-terminal');
+      assert.equal(mail.captured.length, calls + 2);
+      assert.ok((await deliveries(filing)).every(row => row.state === 'accepted' && row.encrypted_payload === null && row.payload_purge_reason === 'accepted'));
+      const clientView = await runtime.readClientCaseConversation(client.headers, { taxFilingCaseId: filing.id, ...binding(client) });
+      assert.equal(clientView.workspace.messages.find(row => row.id === saved.id).emailDelivery, 'accepted');
+      const serialized = JSON.stringify(clientView);
+      for (const row of rows) assert.ok(!serialized.includes(row.recipient_email) && !serialized.includes(row.id));
+      assert.ok(mail.safeLogs.every(entry => Object.keys(entry).every(key => ['event', 'deliveryId', 'state', 'reason'].includes(key))));
+    });
+    await t.test('changed email, verification removal and revoke/regrant cancel their unsent copies without following the new address', async () => {
+      for (const mode of ['email', 'unverified', 'regrant']) {
+        const target = await person(`Synthetic eligibility ${mode}`), filing = await newCase([target]);
+        await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
+        const [row] = await deliveries(filing), calls = mail.captured.length;
+        await blockedState(target, filing, async connection => {
+          if (mode === 'email') await connection.query('UPDATE "user" SET email=$2 WHERE id=$1', [target.userId, `changed-${randomUUID()}@example.invalid`]);
+          if (mode === 'unverified') await connection.query('UPDATE "user" SET email_verified=false WHERE id=$1', [target.userId]);
+          if (mode === 'regrant') await connection.query('UPDATE tax_filing_case_client_access SET revision=revision+2 WHERE tax_filing_case_id=$1 AND user_id=$2', [filing.id, target.userId]);
+        });
+        const outcome = await mail.processor(row.id);
+        assert.equal(outcome.state, 'skipped'); assert.equal(outcome.reason, mode === 'regrant' ? 'revoked' : 'recipient-unavailable');
+        assert.equal(mail.captured.length, calls);
+        assert.equal((await deliveries(filing))[0].encrypted_payload, null);
+      }
+    });
+    await t.test('database expiry rejects derived case payload even when the process clock lags', async () => {
+      const filing = await newCase([client]); await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
+      const [row] = await deliveries(filing);
+      // Move this owned fixture's derived payload timestamps together to preserve
+      // the real schema constraints while the test process intentionally lags.
+      await owner.query(`WITH fixture_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
+      UPDATE mail_delivery SET created_at=fixture_clock.checked_at-interval '7 days',
+      expires_at=fixture_clock.checked_at-interval '1 day' FROM fixture_clock WHERE id=$1`, [row.id]);
+      const processor = engine.createDeliveryProcessor({ repository: mail.repository, deliveryKey: mail.deliveryKey,
+        origin: runtime.caseRequestOrigin, now: () => new Date('2020-01-01T00:00:00Z'),
+        send: async () => { assert.fail('Expired case payload must not reach fake SES'); } });
+      assert.equal((await processor(row.id)).state, 'skipped');
+      const expired = (await deliveries(filing))[0];
+      assert.equal(expired.encrypted_payload, null); assert.equal(expired.payload_purge_reason, 'skipped');
+    });
+    await t.test('the actual renderer/queue/processor preserves a full32KiB escaped body and a permission-checked locale portal CTA', async () => {
+      const filing = await newCase([client]); const body = '"&<>'.repeat(8192);
+      assert.equal(Buffer.byteLength(body, 'utf8'), 32768);
+      await runtime.replyAsStaff(staff.headers, staffCommand(filing, body), policy);
+      const [row] = await deliveries(filing);
+      assert.equal((await mail.processor(row.id)).state, 'accepted');
+      const sent = mail.captured.at(-1);
+      assert.ok(sent.text.includes(body)); assert.ok(sent.html.includes('&amp;') && sent.html.includes('&lt;'));
+      assert.ok(sent.text.includes(`/en/account/tax-filing-cases/${filing.id}/conversation`));
+      assert.ok(!sent.html.includes('Reply to this email'));
+      assert.ok(!Object.hasOwn(sent, 'attachments'));
+    });
+    await t.test('ambiguous external acceptance holds the notice without resending or creating a second domain intent', async () => {
+      const filing = await newCase([client]); const command = staffCommand(filing);
+      await runtime.replyAsStaff(staff.headers, command, policy); const [row] = await deliveries(filing);
+      const before = await state(filing); let calls = 0;
+      mail.setTransport(async () => { calls++; throw new Error('Synthetic accepted-send response lost'); });
+      try {
+        const expected = { deliveryId: row.id, state: 'failed', reason: 'transport-failed' };
+        assert.deepEqual(await mail.processor(row.id), expected);
+        const { rows: [held] } = await owner.query(`SELECT state, attempts, last_failure_code, provider_message_id, attempt_token
+        FROM mail_delivery WHERE id=$1`, [row.id]);
+        assert.deepEqual(held, { state: 'failed', attempts: 1, last_failure_code: 'transport-failed',
+          provider_message_id: null, attempt_token: null });
+        assert.deepEqual(await mail.processor(row.id), expected);
+        assert.equal(calls, 1);
+        assert.deepEqual(await state(filing), before);
+      } finally { mail.setTransport(async message => { mail.captured.push(message); return `synthetic-ses-${mail.captured.length}`; }); }
+    });
+    await t.test('native expiry at the queued intent boundary rolls back message/audit/delivery/jobs, and a revoked session cannot retry', async () => {
+      const actor = await person('Synthetic expiry author', true), filing = await newCase([client]);
+      const grant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: actor.userId,
+        kind: 'escalation', expectedTaxFilingCaseRevision: 2, reason: 'Synthetic expiry scope', requestId: randomUUID() }, policy);
+      const command = { ...staffCommand(filing), grantId: grant.grantId };
+      const before = await state(filing);
+      await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [actor.sessionId]);
+      let queued = false;
+      const pending = runtime.observe(() => runtime.replyAsStaff(actor.headers, command, policy), async (query, run) => {
+        const result = await run();
+        if (!queued && /insert into application_jobs\.job/i.test(query.sql)) {
+          // Observe the database clock with an ordinary MVCC read on the owner
+          // pool. Updating/revoking the locked native session here would wait on
+          // this reply's SHARE lock and deadlock the test. Elapsed expiry needs
+          // no conflicting write and is rechecked before protected completion.
+          queued = true; const deadline = Date.now() + 5000; let expired = false;
+          while (Date.now() < deadline) {
+            expired = (await owner.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1', [actor.sessionId])).rows[0]?.expired;
+            if (expired) break; await delay(5);
+          }
+          assert.equal(expired, true);
+        }
+        return result;
+      });
+      const result = await pending.done;
+      assert.equal(queued, true); assert.equal(result.ok, false); assert.equal(result.error.statusCode, 401);
+      assert.deepEqual(await state(filing), before);
+      const revoked = await person('Synthetic revoked author', true);
+      const revokedGrant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: revoked.userId,
+        kind: 'escalation', expectedTaxFilingCaseRevision: 3, reason: 'Synthetic revoked scope', requestId: randomUUID() }, policy);
+      assert.equal((await runtime.native('revoke-session', revoked)).status, 200);
+      const afterGrant = await state(filing);
+      await assert.rejects(() => runtime.replyAsStaff(revoked.headers, { ...command, grantId: revokedGrant.grantId }, policy), error => error.statusCode === 401);
+      assert.deepEqual(await state(filing), afterGrant);
+    });
+  });
+});
+
+describe('Case notification content', () => {
+  const app = fileURLToPath(new URL('../..', import.meta.url));
+  const requireApp = createRequire(path.join(app, 'package.json'));
+  const ts = requireApp('typescript');
+  const mailSource = path.resolve(app, '../../packages/mail/src');
+  const cache = new Map();
+  function load(file) {
+    if (file.endsWith('.json')) return JSON.parse(readFileSync(file, 'utf8'));
+    if (cache.has(file)) return cache.get(file).exports;
+    assert.ok(file.startsWith(path.join(app, 'src') + path.sep) || file.startsWith(mailSource + path.sep),
+      'Only trusted application and shared rendering source is compiled');
+    const compiled = ts.transpileModule(readFileSync(file, 'utf8'), { fileName: file,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true, resolveJsonModule: true } }).outputText;
+    const entry = { exports: {} }; cache.set(file, entry);
+    new Function('require', 'module', 'exports', compiled)(specifier => {
+      if (specifier === '@jambo-finance/mail/types') return load(path.join(mailSource, 'types.ts'));
+      if (specifier === '@jambo-finance/mail/components/guiding-thread-email') {
+        return load(path.join(mailSource, 'components/guiding-thread-email.tsx'));
+      }
+      if (!specifier.startsWith('.')) return requireApp(specifier);
+      const target = path.resolve(path.dirname(file), specifier);
+      const resolved = [target, `${target}.ts`, `${target}.tsx`, path.join(target, 'index.tsx')]
+        .find(value => existsSync(value) && (value.endsWith('.ts') || value.endsWith('.tsx') || value.endsWith('.json')));
+      assert.ok(resolved, `Missing trusted render dependency: ${specifier}`);
+      return load(resolved);
+    }, entry, entry.exports);
+    return entry.exports;
+  }
+  const { renderCaseReplyNotification } = load(path.join(app, 'src/server/tax-filing-cases/notification-content.ts'));
+  const { caseEmailDelivery } = load(path.join(app, 'src/server/tax-filing-cases/notification-state.ts'));
+  const { decryptCaseReply, encryptCaseReply, hashCaseReply } = load(path.join(mailSource, 'crypto.ts'));
+  const input = { taxFilingCaseId: '11111111-1111-4111-8111-111111111111',
+    senderName: 'Synthetic Full Sender Name', senderKind: 'support', body: 'Synthetic case reply.',
+    locale: 'en', origin: 'https://portal.example.invalid', sentAt: new Date('2026-11-09T12:00:00Z') };
+
+  for (const locale of ['en', 'sw']) for (const senderKind of ['support', 'client']) {
+    test(`${locale} ${senderKind} copy preserves the full escaped reply and a protected portal destination`, async () => {
+      const body = 'First line <script>doNotRun()</script> & evidence\n\nSecond line: {literal} — taarifa.\n' + 'X'.repeat(3000);
+      const result = await renderCaseReplyNotification({ ...input, locale, senderKind, body });
+      assert.ok(result.text.includes(body), 'Complete plain-text public body is retained');
+      assert.ok(result.html.includes('&lt;script&gt;doNotRun()&lt;/script&gt;'));
+      assert.ok(!result.html.includes('<script>doNotRun()'));
+      const actionUrl = `https://portal.example.invalid/${locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`;
+      assert.ok(result.text.includes(actionUrl));
+      assert.ok(result.html.includes(actionUrl));
+      assert.ok(result.text.includes(input.senderName));
+      const [portalInstruction, signOff] = locale === 'sw'
+        ? ['Fungua mazungumzo kwenye akaunti yako ili kujibu.', 'Timu ya Jambo Finance.']
+        : ['Open the conversation in your account to reply.', 'The Jambo Finance team.'];
+      for (const content of [result.html, result.text]) {
+        assert.ok(content.includes(portalInstruction), 'Reply instructions point to the portal');
+        assert.ok(content.includes(signOff), 'The case reply keeps the team sign-off');
+        assert.ok(!/reply to this email|you can reply by email|jibu barua pepe hii|unaweza kujibu kwa barua pepe/i.test(content),
+          'The case reply never offers replies by email');
+      }
+      assert.doesNotMatch(result.html, /data:application\/pdf|Content-Disposition: attachment/);
+    });
+  }
+
+  test('missing display name stays honest and a maximum-sized body is never truncated', async () => {
+    const body = 'X'.repeat(32768);
+    const result = await renderCaseReplyNotification({ ...input, senderName: null, body });
+    assert.ok(result.text.includes(body));
+    assert.ok(!result.text.includes('undefined'));
+  });
+
+  test('rendered Case notices retain the exact route accepted by the queued mail format', async () => {
+    const key = Buffer.alloc(32, 0x42);
+    for (const locale of ['en', 'sw']) {
+      const rendered = await renderCaseReplyNotification({ ...input, locale });
+      const context = {
+        id: 'synthetic-delivery', sourceId: 'synthetic-source', taxFilingCaseId: input.taxFilingCaseId,
+        caseMessageId: 'synthetic-message', requesterUserId: 'synthetic-client', membershipRevision: 1,
+        recipientEmail: 'client@example.invalid', locale, origin: input.origin,
+        expiresAt: new Date('2026-11-16T12:00:00Z'), casePayloadHash: hashCaseReply(rendered),
+      };
+      assert.deepEqual(decryptCaseReply(encryptCaseReply(rendered, context, key), context, key), rendered);
+    }
+  });
+
+  test('real bilingual rendering bounds worst-case escaped maximum replies without truncation', async t => {
+    let maximumBytes = 0;
+    for (const locale of ['en', 'sw']) {
+      for (const body of ['"'.repeat(32768), '\\'.repeat(32768), '\u0001'.repeat(32768), 'X' + '\n'.repeat(32766) + 'X']) {
+        const rendered = await renderCaseReplyNotification({ ...input, locale, body });
+        assert.ok(rendered.text.includes(body));
+        const size = Buffer.byteLength(JSON.stringify(rendered), 'utf8');
+        maximumBytes = Math.max(maximumBytes, size);
+        assert.ok(size <= 524288, `Bounded encrypted case envelope must preserve the full ${size}-byte rendering`);
+      }
+    }
+    t.diagnostic(`Largest real HTML/text/subject envelope: ${maximumBytes} bytes; reviewed cap 524288 bytes.`);
+  });
+
+  test('malformed IDs, unsafe destinations and invalid or oversized bodies fail closed', async () => {
+    for (const override of [{ taxFilingCaseId: input.taxFilingCaseId + '\n' },
+      { taxFilingCaseId: '11111111-1111-3111-8111-111111111111' },
+      { origin: 'https://portal.example.invalid/path' }, { origin: 'https://user:secret@portal.example.invalid' },
+      { origin: 'http://foreign.invalid' }, { body: '' }, { body: '   ' },
+      { body: 'X'.repeat(32769) }, { body: '\ud800' }, { body: 'hidden\u0000value' }, { locale: 'unknown' }]) {
+      await assert.rejects(renderCaseReplyNotification({ ...input, ...override }));
+    }
+  });
+
+  test('case delivery state never promotes a pending, skipped or failed copy to accepted', () => {
+    for (const [states, expected] of [[[], 'not-requested'], [['pending'], 'queued'], [['sending'], 'queued'],
+      [['accepted', 'pending'], 'queued'], [['accepted', 'accepted'], 'accepted'], [['skipped'], 'not-sent'],
+      [['accepted', 'skipped'], 'not-sent'], [['failed', 'accepted'], 'failed'], [['failed', 'pending'], 'failed']]) {
+      assert.equal(caseEmailDelivery(states), expected);
+    }
+  });
+
+  test('unknown delivery states fail closed rather than inventing delivered status', () => {
+    assert.throws(() => caseEmailDelivery(['delivered']));
+  });
+});
+
+describe('Client conversation requests', () => {
+  const { Request, ReadableStream } = globalThis;
+
+  const origin = 'http://localhost:3417';
+  function fixture() {
+    const calls = [], policy = { recheckResourceAccess: async () => {} };
+    const snapshot = { taxFilingCase: { id: 'synthetic-case', taxYear: 2026, workflowState: 'DRAFT' },
+      access: { kind: 'client', membershipRevision: 3 },
+      permissions: { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 3 }, pickSupportStaff: false },
+      supportTeam: { privateStaff: 'must-not-return' }, messages: [{ id: 'message', number: '1',
+        authorUserId: 'native-client', body: 'Synthetic reply', createdAt: '2026-11-08T00:00:00.000Z', secret: 'must-not-return' }], nextAfter: null };
+    const runtime = {
+      async resolveCurrentSession(headers) { calls.push(['resolve', headers]); return { userId: 'native-client' }; },
+      async readTaxFilingCaseConversation(headers, input, selectedPolicy) { calls.push(['read', headers, input, selectedPolicy]); return snapshot; },
+      async replyAsClient(headers, input, selectedPolicy) { calls.push(['reply', headers, input, selectedPolicy]); return snapshot.messages[0]; },
+    };
+    return { calls, policy, snapshot, runtime, handle: createClientConversationRequestHandler({ origin, runtime, policy }) };
+  }
+  function request(payload = { operation: 'read', input: { taxFilingCaseId: 'synthetic-case' } }, options = {}) {
+    const { headers: overrides = {}, ...rest } = options;
+    return new Request(origin + '/api/client-workspace', { method: 'POST',
+      headers: { origin, host: new URL(origin).host, 'content-type': 'application/json', cookie: 'synthetic-cookie', ...overrides },
+      body: JSON.stringify(payload), ...rest });
+  }
+
+  test('client-only read returns a server-derived viewer and omits internal projections', async () => {
+    const { handle, calls, policy } = fixture();
+    const response = await handle(request());
+    assert.equal(response.status, 200);
+    const value = await response.json();
+    assert.equal(value.viewerUserId, 'native-client');
+    assert.deepEqual(value.workspace.permissions, { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 3 } });
+    assert.equal(value.workspace.access.membershipRevision, 3);
+    assert.ok(!JSON.stringify(value).includes('must-not-return'));
+    assert.deepEqual(calls.map(call => call[0]), ['resolve', 'read']);
+    assert.equal(calls[1][1].get('cookie'), 'synthetic-cookie');
+    assert.deepEqual(calls[1][2], { taxFilingCaseId: 'synthetic-case' });
+    assert.equal(calls[1][3].recheckResourceAccess, policy.recheckResourceAccess);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+  });
+
+  test('reply delegates the exact client membership generation, body and retry key to its real service', async () => {
+    const { handle, calls, policy } = fixture();
+    const input = { taxFilingCaseId: 'synthetic-case', membershipRevision: 3, clientRequestId: 'synthetic-request', body: 'Original body' };
+    const response = await handle(request({ operation: 'reply', input }));
+    assert.equal(response.status, 200); assert.ok(!JSON.stringify(await response.json()).includes('must-not-return'));
+    assert.equal((await handle(request({ operation: 'reply', input }))).status, 200);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(call => call[0] === 'reply' && call[3].recheckResourceAccess === policy.recheckResourceAccess));
+    assert.deepEqual(calls[0][2], input); assert.deepEqual(calls[1][2], input);
+  });
+
+  test('staff/manager snapshots and raw service errors never become client responses', async () => {
+    for (const kind of ['staff', 'manager']) {
+      const { handle, snapshot } = fixture(); snapshot.access.kind = kind;
+      const response = await handle(request());
+      assert.equal(response.status, 403); assert.deepEqual(await response.json(), { code: 'FORBIDDEN' });
+    }
+    for (const statusCode of [400, 401, 403, 409, 429, 500, 502]) {
+      const { handle, runtime } = fixture();
+      runtime.readTaxFilingCaseConversation = async () => { throw Object.assign(new Error('private SQL token details'), { statusCode }); };
+      const response = await handle(request());
+      assert.equal(response.status, [400, 401, 403, 409, 429].includes(statusCode) ? statusCode : 500);
+      assert.ok(!JSON.stringify(await response.json()).includes('private'));
+    }
+  });
+
+  test('origin/host/method/encoding guards reject before any native service access', async () => {
+    const variants = [
+      [{ headers: { origin: 'https://foreign.invalid' } }, 403], [{ headers: { host: 'foreign.invalid' } }, 403],
+      [{ headers: { 'sec-fetch-site': 'cross-site' } }, 403], [{ headers: { 'sec-fetch-site': 'none' } }, 403],
+      [{ method: 'PUT' }, 405], [{ headers: { 'content-type': 'text/plain' } }, 415],
+      [{ headers: { 'content-encoding': 'gzip' } }, 415], [{ headers: { 'content-length': '204801' } }, 413],
+    ];
+    for (const [options, status] of variants) {
+      const { handle, calls } = fixture();
+      assert.equal((await handle(request(undefined, options))).status, status); assert.equal(calls.length, 0);
+    }
+  });
+
+  test('unknown operations, browser authority fields and oversized chunked bodies are rejected before delegation', async () => {
+    for (const payload of [null, [], { operation: 'assign', input: {} },
+      { operation: 'read', userId: 'founder', input: { taxFilingCaseId: 'synthetic-case' } },
+      { operation: 'read', input: { taxFilingCaseId: 'synthetic-case', role: 'manager' } },
+      { operation: 'reply', input: { taxFilingCaseId: 'synthetic-case', grantId: 'staff-grant', membershipRevision: 3, clientRequestId: 'r', body: 'b' } },
+      { operation: 'reply', input: { taxFilingCaseId: 'synthetic-case', membershipRevision: 3, body: 'b' } }]) {
+      const { handle, calls } = fixture();
+      assert.equal((await handle(request(payload))).status, 400); assert.equal(calls.length, 0);
+    }
+    const { handle, calls } = fixture();
+    const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(204_801)); controller.close(); } });
+    assert.equal((await handle(request(undefined, { body, duplex: 'half' }))).status, 400);
+    assert.equal(calls.length, 0);
+  });
+});
+
+async function conversationHost(args) {
+  const { default: assert } = await import('node:assert/strict');
+  const { Buffer } = await import('node:buffer');
+  const { default: console } = await import('node:console');
+  const { randomBytes } = await import('node:crypto');
+  const { appendFile, mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { default: http } = await import('node:http');
+  const { default: net } = await import('node:net');
+  const { default: path } = await import('node:path');
+  const { fileURLToPath, URL } = await import('node:url');
+  const { createClientCaseConversationBrowserFixture } = await import('./client-case-conversation-browser-fixture.mjs');
+  const { prepareCaseNotificationMail } = await import('./case-notification-runtime.mjs');
+  const { readLocalBody } = await import('../browser/local-http.mjs');
+  const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
+
+  const { Headers, Request, Response } = globalThis;
+  const app = fileURLToPath(new URL('../..', import.meta.url));
+  const fixtureFile = fileURLToPath(new URL('../browser/client-case-conversation-fixture.tsx', import.meta.url));
+  assert.ok(args.length <= 1 && (!args.length || ['--preview', '--run'].includes(args[0])), 'Use --preview (default) or --run.');
+  const plan = { mode: 'owned-disposable-only', privateEnvironmentRead: false, retainedDatabase: false,
+    liveEmail: false, applicationRoutesChanged: false,
+    ui: 'Actual client Account and Staff Workspace providers/frames and conversation page bodies',
+    identity: 'One real native fixture Auth runtime and signed cookies, explicitly seeded factor evidence',
+    handlers: 'Actual Account profile/session, Workspace admission/session and mounted client/staff case APIs',
+    mail: 'Actual disposable PostgreSQL delivery/queue schema and reviewed Case producer/processor with fake SES only',
+    launch: 'pnpm test cases conversation-host --run' };
+  if (args[0] !== '--run') { console.log(JSON.stringify(plan, null, 2)); return; }
+
+  async function freePort() {
+    const server = net.createServer();
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const address = server.address(); assert.ok(address && typeof address !== 'string');
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    return address.port;
+  }
+  async function preparePages({ temporaryDirectory, appDirectory, publicOrigin }) {
+    const layoutPath = path.join(appDirectory, 'layout.tsx');
+    const layout = await readFile(layoutPath, 'utf8');
+    assert.ok(layout.includes('<html lang="en"'));
+    await writeFile(layoutPath, layout.replace('<html lang="en"', '<html lang="en" suppressHydrationWarning'));
+    for (const [scope, wrapper] of [['dashboard', 'ClientCaseAccountFrame'], ['staff', 'ClientCaseStaffFrame']]) {
+      const root = path.join(appDirectory, '[locale]', scope);
+      await mkdir(root, { recursive: true });
+      await writeFile(path.join(root, 'layout.tsx'), `import type {ReactNode} from 'react';
+import {notFound} from 'next/navigation';
+import {${wrapper}} from ${JSON.stringify(fixtureFile)};
+import {getAuthenticationMessages} from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}){
+ const {locale}=await params;if(locale!=='en'&&locale!=='sw')notFound();
+ return <${wrapper} locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}>{children}</${wrapper}>;
+}\n`);
+    }
+    for (const [target, source] of [
+      ['[locale]/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx', 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx'],
+      ['[locale]/staff/work/conversations/page.tsx', 'src/app/[locale]/(staff)/staff/work/conversations/page.tsx'],
+      ['[locale]/staff/work/conversations/[caseId]/page.tsx', 'src/app/[locale]/(staff)/staff/work/conversations/[caseId]/page.tsx'],
+    ]) {
+      const filename = path.join(appDirectory, target); await mkdir(path.dirname(filename), { recursive: true });
+      await writeFile(filename, `export {default} from ${JSON.stringify(path.join(app, source))};\n`);
+    }
+    // Explicit markers for navigation outside this bounded conversation review.
+    for (const target of ['[locale]/account/page.tsx', '[locale]/dashboard/page.tsx', '[locale]/dashboard/intake/page.tsx',
+      '[locale]/staff/page.tsx', '[locale]/sign-in/page.tsx']) {
+      const filename = path.join(appDirectory, target); await mkdir(path.dirname(filename), { recursive: true });
+      await writeFile(filename, `export default function Page(){return <main data-fixture-destination=${JSON.stringify(target)}>Synthetic destination outside this conversation check. Return to the fixture operator at /.</main>;}\n`);
+    }
+    await appendFile(path.join(temporaryDirectory, 'app/review.css'), `\n@source ${JSON.stringify(path.join(app, 'src/features/client-account'))};\n@source ${JSON.stringify(path.join(app, 'src/features/staff-workspace'))};\n`);
+  }
+
+  let fixture, bridge, failure;
+  const active = new Set();
+  let operatorQueue = Promise.resolve();
+  try {
+    const port = await freePort(), publicOrigin = `http://localhost:${port}`;
+    fixture = await createClientCaseConversationBrowserFixture({
+      prepareMail: context => prepareCaseNotificationMail(context, { origin: publicOrigin }),
+    });
+    const capability = randomBytes(32).toString('base64url');
+    const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
+    const json = (value, status = 200) => Response.json(value, { status, headers: privateHeaders });
+    const paths = new Set(['/api/account/profile', '/api/account/session/status', '/api/account/session/activity', '/api/account/session/lock',
+      '/api/staff-workspace', '/api/staff-workspace/session/status', '/api/staff-workspace/session/activity', '/api/staff-workspace/session/lock',
+      '/api/tax-filing-cases/conversation', '/api/tax-filing-cases/workspace', '/api/tax-filing-cases/inbox']);
+
+    async function operator(body) {
+      const input = JSON.parse(body.toString('utf8'));
+      assert.ok(input && typeof input === 'object' && !Array.isArray(input)
+        && Object.keys(input).length === 2 && ['operation', 'actor'].every(key => typeof input[key] === 'string'));
+      assert.ok(Object.hasOwn(fixture.actors, input.actor));
+      if (input.operation === 'session') {
+        const session = await fixture.freshSession(input.actor);
+        const cookies = (session.headers.get('cookie') ?? '').split(';').map(value => value.trim())
+          .filter(value => /^(?:__Secure-)?better-auth\.session_token=/.test(value));
+        assert.equal(cookies.length, 1);
+        const response = json({ ready: true });
+        for (const cookie of cookies) response.headers.append('set-cookie', `${cookie}; Path=/; HttpOnly; SameSite=Lax${cookie.startsWith('__Secure-') ? '; Secure' : ''}`);
+        return response;
+      }
+      if (input.operation === 'revoke-membership') { await fixture.revokeMembership(input.actor); return json({ completed: true }); }
+      if (input.operation === 'revoke-session') { await fixture.revokeSession(input.actor); return json({ completed: true }); }
+      if (input.operation === 'mail-step' && fixture.mail.enabled && fixture.mail.step) return json(await fixture.mail.step());
+      if (input.operation === 'mail-inspect' && fixture.mail.enabled && fixture.mail.inspect) return json(await fixture.mail.inspect());
+      return json({ code: 'NOT_FOUND' }, 404);
+    }
+    async function handle(incoming) {
+      const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+      if (!['127.0.0.1', '::ffff:127.0.0.1'].includes(incoming.socket.remoteAddress)
+        || incoming.headers.host !== new URL(bridgeOrigin).host
+        || incoming.headers['x-jambo-local-capability'] !== capability) return json({ code: 'FORBIDDEN' }, 403);
+      const url = new URL(incoming.url, bridgeOrigin), method = incoming.method;
+      if (url.origin !== bridgeOrigin || url.search || url.hash || !['GET', 'POST'].includes(method)
+        || (incoming.headers.origin !== publicOrigin && !(method === 'GET' && incoming.headers['sec-fetch-site'] === 'same-origin'))) return json({ code: 'FORBIDDEN' }, 403);
+      if (url.pathname !== '/api/fixture-operator' && !paths.has(url.pathname)) return json({ code: 'NOT_FOUND' }, 404);
+      const allowedGet = ['/api/account/profile', '/api/account/session/status', '/api/staff-workspace/session/status'].includes(url.pathname);
+      if (method === 'GET' && !allowedGet) return json({ code: 'NOT_FOUND' }, 404);
+      const body = method === 'POST' ? await readLocalBody(incoming) : undefined;
+      if (url.pathname === '/api/fixture-operator') {
+        if (method !== 'POST' || incoming.headers['content-type'] !== 'application/json') return json({ code: 'INVALID_REQUEST' }, 400);
+        const action = operatorQueue.then(() => operator(body)); operatorQueue = action.catch(() => {}); return action;
+      }
+      const headers = new Headers();
+      for (const name of ['cookie', 'content-type', 'content-encoding', 'user-agent', 'accept', 'x-jambo-finance-locale']) {
+        const value = incoming.headers[name]; if (typeof value === 'string') headers.set(name, value);
+      }
+      const location = new URL(fixture.origin);
+      // Restore only this private native fixture's configured public origin. The
+      // incoming hop must already prove the exact loopback host/origin/capability.
+      for (const [name, value] of Object.entries({ host: location.host, origin: location.origin, 'sec-fetch-site': 'same-origin',
+        'x-forwarded-host': location.host, 'x-forwarded-proto': location.protocol.slice(0, -1),
+        'x-forwarded-port': location.port || '443', 'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' })) headers.set(name, value);
+      return fixture.dispatch(new Request(location.origin + url.pathname, { method, headers, ...(body ? { body } : {}) }));
+    }
+    bridge = http.createServer((incoming, outgoing) => {
+      const task = (async () => {
+        try {
+          const response = await handle(incoming);
+          const headers = Object.fromEntries(response.headers), cookies = response.headers.getSetCookie();
+          if (cookies.length) headers['set-cookie'] = cookies;
+          outgoing.writeHead(response.status, headers); outgoing.end(Buffer.from(await response.arrayBuffer()));
+        } catch { outgoing.writeHead(503, privateHeaders); outgoing.end('{"code":"FIXTURE_UNAVAILABLE"}'); }
+      })();
+      active.add(task); void task.finally(() => active.delete(task));
+    });
+    bridge.headersTimeout = 6000; bridge.requestTimeout = 10000; bridge.keepAliveTimeout = 1000;
+    await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+    const bridgeOrigin = `http://127.0.0.1:${bridge.address().port}`;
+    await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, nativeAuth: true,
+      pageProps: { actors: Object.entries(fixture.actors).map(([key, actor]) => ({ key, name: actor.name, kind: actor.kind })),
+        taxFilingCaseId: fixture.taxFilingCase.id, mailEnabled: fixture.mail.enabled },
+      bridge: { origin: bridgeOrigin, capability }, prepare: preparePages,
+      onReady({ publicOrigin, temporaryDirectory, child }) {
+        console.log(JSON.stringify({ status: 'owned-client-case-browser-ready', publicOrigin,
+          operator: publicOrigin + '/', client: `${publicOrigin}/en/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
+          swClient: `${publicOrigin}/sw/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
+          staff: publicOrigin + '/en/staff/work/conversations', launcherPid: process.pid,
+          serverPid: child.pid, temporaryDirectory, nativeAccountProfile: true, seededFactors: true,
+          mailPluginConnected: fixture.mail.enabled, liveMail: false }));
+      } });
+  } catch (error) { failure = error; }
+  finally {
+    if (bridge) {
+      bridge.closeAllConnections();
+      await new Promise(resolve => bridge.close(resolve));
+    }
+    await Promise.allSettled([...active]); await operatorQueue;
+    try { await fixture?.close(); } catch (error) { failure ??= error; }
+    console.log(JSON.stringify({ status: 'owned-client-case-browser-closed', fixtureClosed: Boolean(fixture) }));
+  }
+  if (failure) throw failure;
+}
+
+async function conversationPreview(args) {
+  const { default: assert } = await import('node:assert/strict');
+  const { fileURLToPath, URL } = await import('node:url');
+  const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
+
+  let port = 0;
+  if (args.length) {
+    assert.equal(args.length, 2, 'Use only --port NUMBER.');
+    assert.equal(args[0], '--port');
+    port = Number(args[1]);
+    assert.ok(Number.isInteger(port) && port >= 1024 && port <= 65535);
+  }
+  await startWorkspaceHost({
+    fixtureFile: fileURLToPath(new URL('../browser/case-conversation-fixture.tsx', import.meta.url)), port,
+  });
+}

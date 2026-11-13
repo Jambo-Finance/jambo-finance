@@ -155,16 +155,12 @@ No command here connects to Neon. Supply existing PostgreSQL18 tools explicitly;
 the fixtures never install tools or accept a database URL. From the project root:
 
 ```sh
-TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin \
-  pnpm --filter @jambo-finance/web exec node --test --test-concurrency=1 \
-  tests/database/neon-runtime-profile.test.mjs \
-  tests/database/migration-chain.test.mjs \
-  tests/database/disposable-case-browser.test.mjs \
-  tests/authentication/restricted-runtime-profile.test.mjs
-
-TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin \
-  pnpm --filter @jambo-finance/web exec node --test --test-concurrency=1 \
-  --test-name-pattern='Conversation facade' tests/database/tax-filing-case-services.test.mjs
+export TAX_FILING_CASE_SCHEMA_POSTGRES_BIN=/absolute/path/to/postgresql18/bin
+pnpm test runtime-profile effective-grants
+pnpm test runtime-profile restricted-auth
+pnpm test migrations chain
+pnpm test synthetic-browser database
+pnpm test cases conversation-facade
 ```
 
 The dedicated18 baseline test fails if the actual server is another major.

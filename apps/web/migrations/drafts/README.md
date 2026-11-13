@@ -17,7 +17,7 @@ send time rather than inferred from the author's later account role. Do not run
 this SQL against the development Neon branch or another existing application
 database as part of this source batch.
 
-The [Historical General Support draft rehearsal](../../tests/database/support-mail-migrations.test.mjs)
+The [Historical General Support draft rehearsal](../../tests/database/migration-chain.test.mjs)
 uses a fresh private Unix-socket PostgreSQL fixture. It copies and applies the
 actual saved `0000`–`0010` migrator prefix, seeds synthetic retained records,
 applies the saved draft within a transaction and checks preservation of the

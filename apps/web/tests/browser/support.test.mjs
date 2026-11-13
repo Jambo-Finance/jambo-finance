@@ -1,927 +1,5550 @@
+/* global BroadcastChannel, Event, document, getComputedStyle, innerWidth, localStorage, location, sessionStorage */
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { Buffer } from 'node:buffer';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
+import path, { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import process from 'node:process';
 import test, { describe } from 'node:test';
-import { URL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { URL, fileURLToPath } from 'node:url';
 
-const require = createRequire(import.meta.url);
-const ts = require('typescript');
-const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
-async function compileSource(name) {
-  const source = await readFile(new URL(`../../src/features/general-support/${name}.ts`, import.meta.url), 'utf8');
-  return ts.transpileModule(source, { compilerOptions }).outputText;
+const sections = {
+  page: runSupportPageChecks,
+  'support-http': runSupportHttpChecks,
+  'support-db': runSupportDatabaseChecks,
+};
+
+const section = process.env.JAMBO_TEST_SECTION ?? 'page';
+const [option, mode, ...args] = process.argv.slice(2);
+
+if (option === '--browser') {
+  const browserModes = {
+    'guest': runGuestSupportBrowser,
+    'signed-in': runSignedInSupportBrowser,
+  };
+  assert.ok(Object.hasOwn(browserModes, mode), 'Select a support browser mode (guest, signed-in).');
+  const { startWorkspaceHost } = await import('./workspace-host.mjs');
+  await browserModes[mode](args, startWorkspaceHost);
+} else {
+  assert.ok(Object.hasOwn(sections, section), `Unknown support test section: ${section}`);
+  await sections[section]();
 }
 
-describe('Guest support', () => {
-  describe('Guest controller', async () => {
-    const compiled = new Map();
-    for (const name of ['guest-http-client', 'guest-controller']) compiled.set(name, await compileSource(name));
-    const modules = new Map();
-    function load(name) {
-      if (modules.has(name)) return modules.get(name).exports;
-      assert.ok(compiled.has(name)); const entry = { exports: {} }; modules.set(name, entry);
-      new Function('require', 'module', 'exports', compiled.get(name))(specifier => load(specifier.replace('./', '')), entry, entry.exports);
-      return entry.exports;
-    }
-    const { createGuestSupportController } = load('guest-controller');
-    const { GuestSupportRequestError } = load('guest-http-client');
-    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-    const identifier = n => `cccccccc-cccc-4ccc-8ccc-${String(n).padStart(12, '0')}`;
-    const clone = value => JSON.parse(JSON.stringify(value));
-    const baseTime = Date.parse('2026-11-09T12:00:00.000Z');
-    function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
-    const failure = (code = 'GENERAL_GUEST_UNAVAILABLE', status = 503) => new GuestSupportRequestError(code, status);
+async function runSupportPageChecks() {
+  const require = createRequire(import.meta.url);
+  const ts = require('typescript');
+  const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
+  async function compileSource(name) {
+    const source = await readFile(new URL(`../../src/features/general-support/${name}.ts`, import.meta.url), 'utf8');
+    return ts.transpileModule(source, { compilerOptions }).outputText;
+  }
 
-    /** Synthetic HTTP port only; native proof, cookies and SQL are backend tests. */
-    function fixture(overrides = {}, options = {}) {
-      let clock = 0, sequence = 0;
-      const server = { binding: null, challenge: null, created: false, status: 'open', revision: 1, messages: [], nonce: false };
-      const calls = [], receipts = new Map();
-      const date = delta => new Date(baseTime + clock + delta).toISOString();
-      const status = () => ({ scope: 'general-support-guest', state: server.binding ? 'active' : server.challenge ? 'challenge' : 'required',
-        serverNow: date(0), binding: clone(server.binding), challenge: clone(server.challenge), ticketCreated: !!server.binding && server.created });
-      const message = (number, body = `Synthetic guest message ${number}`) => ({ id: identifier(1000 + number), number: String(number), body,
-        author: { fullName: null, role: 'guest' }, createdAt: date(0) });
-      function result(operation, input) {
-        if (operation === 'status') {
-          server.nonce = true;
-          return input.includeThread && server.created && server.binding?.ticketId === input.ticketId
-            ? result('read', { ticketId: input.ticketId }) : status();
-        }
-        if (operation === 'challenge') {
-          assert.equal(server.nonce, true, 'Status bootstraps the browser before a challenge.');
-          server.challenge = { id: identifier(100 + ++sequence), expiresAt: date(600000), resendAt: date(60000) }; return status();
-        }
-        if (operation === 'verify') {
-          server.binding = { viewerId: identifier(200), ticketId: id, revision: 1, expiresAt: date(1800000) };
-          server.challenge = null; return status();
-        }
-        if (operation === 'close') { server.binding = null; server.challenge = null; server.nonce = false; return status(); }
-        if (!server.binding) throw failure('GENERAL_GUEST_ACCESS_REQUIRED', 403);
-        if (operation === 'read') {
-          const remaining = server.messages.filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
-          const page = remaining.slice(0, input.limit ?? 25);
-          return { ...status(), ticket: { id: server.binding.ticketId, subject: 'Synthetic request', status: server.status, revision: server.revision,
-            requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: date(0), updatedAt: date(0), resolvedAt: server.status === 'resolved' ? date(0) : null },
-            messages: clone(page), nextAfter: remaining.length > page.length ? page.at(-1).number : null };
-        }
-        const fingerprint = JSON.stringify({ operation, input }), previous = receipts.get(input.requestId);
-        if (previous) { assert.equal(previous.fingerprint, fingerprint); return clone(previous.value); }
-        if (operation === 'create') { server.created = true; server.revision = 1; }
-        else server.revision++;
-        let appended;
-        if (operation === 'create' || operation === 'reply') { appended = message(server.messages.length + 1, input.body); server.messages.push(appended); }
-        if (operation === 'reopen') server.status = 'open';
-        const value = { ...status(), ticketId: server.binding.ticketId, eventId: identifier(500 + ++sequence), revision: server.revision,
-          action: operation === 'create' ? 'ticket.created' : operation === 'reply' ? 'message.created' : 'ticket.reopened', occurredAt: date(0),
-          ...(appended ? { message: clone(appended) } : {}) };
-        receipts.set(input.requestId, { fingerprint, value: clone(value) }); return value;
+  describe('Guest support', () => {
+    describe('Guest controller', async () => {
+      const compiled = new Map();
+      for (const name of ['guest-http-client', 'guest-controller']) compiled.set(name, await compileSource(name));
+      const modules = new Map();
+      function load(name) {
+        if (modules.has(name)) return modules.get(name).exports;
+        assert.ok(compiled.has(name)); const entry = { exports: {} }; modules.set(name, entry);
+        new Function('require', 'module', 'exports', compiled.get(name))(specifier => load(specifier.replace('./', '')), entry, entry.exports);
+        return entry.exports;
       }
-      const port = { async request(operation, input, signal) { calls.push({ operation, input: clone(input), signal });
-        return overrides[operation] ? overrides[operation](input, signal, server, result) : result(operation, input); } };
-      const controller = createGuestSupportController(port, { locale: 'sw', now: () => clock,
-        requestId: () => identifier(++sequence), ...options });
-      function active(created = true) {
-        server.binding = { viewerId: identifier(200), ticketId: id, revision: 1, expiresAt: date(1800000) }; server.created = created;
-        if (created && !server.messages.length) server.messages.push(message(1));
+      const { createGuestSupportController } = load('guest-controller');
+      const { GuestSupportRequestError } = load('guest-http-client');
+      const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const identifier = n => `cccccccc-cccc-4ccc-8ccc-${String(n).padStart(12, '0')}`;
+      const clone = value => JSON.parse(JSON.stringify(value));
+      const baseTime = Date.parse('2026-11-09T12:00:00.000Z');
+      function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
+      const failure = (code = 'GENERAL_GUEST_UNAVAILABLE', status = 503) => new GuestSupportRequestError(code, status);
+
+      /** Synthetic HTTP port only; native proof, cookies and SQL are backend tests. */
+      function fixture(overrides = {}, options = {}) {
+        let clock = 0, sequence = 0;
+        const server = { binding: null, challenge: null, created: false, status: 'open', revision: 1, messages: [], nonce: false };
+        const calls = [], receipts = new Map();
+        const date = delta => new Date(baseTime + clock + delta).toISOString();
+        const status = () => ({ scope: 'general-support-guest', state: server.binding ? 'active' : server.challenge ? 'challenge' : 'required',
+          serverNow: date(0), binding: clone(server.binding), challenge: clone(server.challenge), ticketCreated: !!server.binding && server.created });
+        const message = (number, body = `Synthetic guest message ${number}`) => ({ id: identifier(1000 + number), number: String(number), body,
+          author: { fullName: null, role: 'guest' }, createdAt: date(0) });
+        function result(operation, input) {
+          if (operation === 'status') {
+            server.nonce = true;
+            return input.includeThread && server.created && server.binding?.ticketId === input.ticketId
+              ? result('read', { ticketId: input.ticketId }) : status();
+          }
+          if (operation === 'challenge') {
+            assert.equal(server.nonce, true, 'Status bootstraps the browser before a challenge.');
+            server.challenge = { id: identifier(100 + ++sequence), expiresAt: date(600000), resendAt: date(60000) }; return status();
+          }
+          if (operation === 'verify') {
+            server.binding = { viewerId: identifier(200), ticketId: id, revision: 1, expiresAt: date(1800000) };
+            server.challenge = null; return status();
+          }
+          if (operation === 'close') { server.binding = null; server.challenge = null; server.nonce = false; return status(); }
+          if (!server.binding) throw failure('GENERAL_GUEST_ACCESS_REQUIRED', 403);
+          if (operation === 'read') {
+            const remaining = server.messages.filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
+            const page = remaining.slice(0, input.limit ?? 25);
+            return { ...status(), ticket: { id: server.binding.ticketId, subject: 'Synthetic request', status: server.status, revision: server.revision,
+              requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: date(0), updatedAt: date(0), resolvedAt: server.status === 'resolved' ? date(0) : null },
+              messages: clone(page), nextAfter: remaining.length > page.length ? page.at(-1).number : null };
+          }
+          const fingerprint = JSON.stringify({ operation, input }), previous = receipts.get(input.requestId);
+          if (previous) { assert.equal(previous.fingerprint, fingerprint); return clone(previous.value); }
+          if (operation === 'create') { server.created = true; server.revision = 1; }
+          else server.revision++;
+          let appended;
+          if (operation === 'create' || operation === 'reply') { appended = message(server.messages.length + 1, input.body); server.messages.push(appended); }
+          if (operation === 'reopen') server.status = 'open';
+          const value = { ...status(), ticketId: server.binding.ticketId, eventId: identifier(500 + ++sequence), revision: server.revision,
+            action: operation === 'create' ? 'ticket.created' : operation === 'reply' ? 'message.created' : 'ticket.reopened', occurredAt: date(0),
+            ...(appended ? { message: clone(appended) } : {}) };
+          receipts.set(input.requestId, { fingerprint, value: clone(value) }); return value;
+        }
+        const port = { async request(operation, input, signal) { calls.push({ operation, input: clone(input), signal });
+          return overrides[operation] ? overrides[operation](input, signal, server, result) : result(operation, input); } };
+        const controller = createGuestSupportController(port, { locale: 'sw', now: () => clock,
+          requestId: () => identifier(++sequence), ...options });
+        function active(created = true) {
+          server.binding = { viewerId: identifier(200), ticketId: id, revision: 1, expiresAt: date(1800000) }; server.created = created;
+          if (created && !server.messages.length) server.messages.push(message(1));
+        }
+        async function verified() {
+          await controller.refresh(); controller.edit({ email: 'guest@example.invalid' }); await controller.sendCode();
+          controller.edit({ code: '123456' }); await controller.verify();
+        }
+        return { controller, server, calls, receipts, result, status, message, active, verified, advance: milliseconds => { clock += milliseconds; } };
       }
-      async function verified() {
-        await controller.refresh(); controller.edit({ email: 'guest@example.invalid' }); await controller.sendCode();
-        controller.edit({ code: '123456' }); await controller.verify();
+      function concealed(controller) {
+        const value = controller.getSnapshot(); assert.equal(value.binding, null); assert.equal(value.view, null);
+        assert.equal(value.email, ''); assert.equal(value.code, ''); assert.equal(value.body, ''); assert.equal(value.subject, '');
       }
-      return { controller, server, calls, receipts, result, status, message, active, verified, advance: milliseconds => { clock += milliseconds; } };
-    }
-    function concealed(controller) {
-      const value = controller.getSnapshot(); assert.equal(value.binding, null); assert.equal(value.view, null);
-      assert.equal(value.email, ''); assert.equal(value.code, ''); assert.equal(value.body, ''); assert.equal(value.subject, '');
-    }
 
-    test('guest contact proof precedes ticket creation and every write binds one non-native context', async () => {
-      const f = fixture(); await f.controller.create(); assert.equal(f.calls.length, 0);
-      await f.verified(); assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.server.created, false);
-      f.controller.edit({ subject: 'An account question', body: 'Please help with settings.' });
-      const created = await f.controller.create(); assert.equal(created.ticketId, id); assert.equal(f.server.messages.length, 1);
-      assert.equal(f.controller.isCurrent(created), true);
-      assert.equal(f.controller.getSnapshot().notice, 'savedRequest'); assert.equal(f.controller.getSnapshot().view, null);
-      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'verify', 'create']);
-      f.server.status = 'resolved'; await f.controller.refresh();
-      f.controller.edit({ body: 'One more question.' }); await f.controller.reply(); assert.equal(f.server.status, 'resolved');
-      await f.controller.reopen(); assert.equal(f.server.status, 'open');
-      const sent = f.calls.find(call => call.operation === 'create').input;
-      assert.deepEqual(sent.expectedBinding, f.server.binding); assert.doesNotMatch(JSON.stringify(f.calls.map(call => call.input)), /userId|sessionId|actorUser|native/);
-      assert.deepEqual(f.calls.slice(0, 3).map(call => call.operation), ['status', 'challenge', 'verify']);
-    });
+      test('guest contact proof precedes ticket creation and every write binds one non-native context', async () => {
+        const f = fixture(); await f.controller.create(); assert.equal(f.calls.length, 0);
+        await f.verified(); assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.server.created, false);
+        f.controller.edit({ subject: 'An account question', body: 'Please help with settings.' });
+        const created = await f.controller.create(); assert.equal(created.ticketId, id); assert.equal(f.server.messages.length, 1);
+        assert.equal(f.controller.isCurrent(created), true);
+        assert.equal(f.controller.getSnapshot().notice, 'savedRequest'); assert.equal(f.controller.getSnapshot().view, null);
+        assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'verify', 'create']);
+        f.server.status = 'resolved'; await f.controller.refresh();
+        f.controller.edit({ body: 'One more question.' }); await f.controller.reply(); assert.equal(f.server.status, 'resolved');
+        await f.controller.reopen(); assert.equal(f.server.status, 'open');
+        const sent = f.calls.find(call => call.operation === 'create').input;
+        assert.deepEqual(sent.expectedBinding, f.server.binding); assert.doesNotMatch(JSON.stringify(f.calls.map(call => call.input)), /userId|sessionId|actorUser|native/);
+        assert.deepEqual(f.calls.slice(0, 3).map(call => call.operation), ['status', 'challenge', 'verify']);
+      });
 
-    test('a different current proof cannot reveal facts for the requested route', async () => {
-      const f = fixture({}, { ticketId: otherId }); f.active(); await f.controller.refresh();
-      assert.deepEqual(f.calls[0].input, { ticketId: otherId, includeThread: true });
-      assert.equal(f.controller.getSnapshot().phase, 'mismatch'); assert.equal(f.controller.getSnapshot().view, null);
-      assert.equal(f.calls.some(call => call.operation === 'read'), false);
-      await f.controller.reply(); assert.equal(f.calls.some(call => call.operation === 'reply'), false);
-      const prior = clone(f.server.binding); await f.controller.close();
-      assert.deepEqual(f.calls.find(call => call.operation === 'close').input.expectedBinding, prior);
-      assert.deepEqual(f.calls.slice(-2).map(call => call.operation), ['close', 'status']);
-      assert.equal(f.server.nonce, true); assert.equal(f.controller.getSnapshot().reference, otherId);
-    });
+      test('a different current proof cannot reveal facts for the requested route', async () => {
+        const f = fixture({}, { ticketId: otherId }); f.active(); await f.controller.refresh();
+        assert.deepEqual(f.calls[0].input, { ticketId: otherId, includeThread: true });
+        assert.equal(f.controller.getSnapshot().phase, 'mismatch'); assert.equal(f.controller.getSnapshot().view, null);
+        assert.equal(f.calls.some(call => call.operation === 'read'), false);
+        await f.controller.reply(); assert.equal(f.calls.some(call => call.operation === 'reply'), false);
+        const prior = clone(f.server.binding); await f.controller.close();
+        assert.deepEqual(f.calls.find(call => call.operation === 'close').input.expectedBinding, prior);
+        assert.deepEqual(f.calls.slice(-2).map(call => call.operation), ['close', 'status']);
+        assert.equal(f.server.nonce, true); assert.equal(f.controller.getSnapshot().reference, otherId);
+      });
 
-    test('an explicit ticket uses one status request for the first authorized page and the same pagination cursor', async () => {
-      const f = fixture({}, { ticketId: id }); f.active();
-      f.server.messages = Array.from({ length: 26 }, (_, index) => f.message(index + 1));
-      await f.controller.refresh(); const first = f.controller.getSnapshot();
-      assert.equal(first.phase, 'ticket'); assert.equal(first.view.messages.length, 25); assert.equal(first.view.nextAfter, '25');
-      assert.deepEqual(f.calls.map(call => [call.operation, call.input]), [['status', { ticketId: id, includeThread: true }]]);
-      await f.controller.moreMessages(); assert.equal(f.controller.getSnapshot().view.messages.length, 26);
-      assert.deepEqual(f.calls[1].input, { ticketId: id, after: '25' });
-    });
+      test('an explicit ticket uses one status request for the first authorized page and the same pagination cursor', async () => {
+        const f = fixture({}, { ticketId: id }); f.active();
+        f.server.messages = Array.from({ length: 26 }, (_, index) => f.message(index + 1));
+        await f.controller.refresh(); const first = f.controller.getSnapshot();
+        assert.equal(first.phase, 'ticket'); assert.equal(first.view.messages.length, 25); assert.equal(first.view.nextAfter, '25');
+        assert.deepEqual(f.calls.map(call => [call.operation, call.input]), [['status', { ticketId: id, includeThread: true }]]);
+        await f.controller.moreMessages(); assert.equal(f.controller.getSnapshot().view.messages.length, 26);
+        assert.deepEqual(f.calls[1].input, { ticketId: id, after: '25' });
+      });
 
-    test('a bundled page must match both the requested route and the current proof', async () => {
-      const f = fixture({ status: (_input, _signal, _server, result) => {
-        const view = result('read', { ticketId: id }); return { ...view, ticket: { ...view.ticket, id: otherId } };
-      } }, { ticketId: id });
-      f.active(); await f.controller.refresh(); concealed(f.controller);
-      assert.equal(f.controller.getSnapshot().notice, 'bindingChanged');
-      assert.deepEqual(f.calls.map(call => call.operation), ['status']);
-    });
+      test('a bundled page must match both the requested route and the current proof', async () => {
+        const f = fixture({ status: (_input, _signal, _server, result) => {
+          const view = result('read', { ticketId: id }); return { ...view, ticket: { ...view.ticket, id: otherId } };
+        } }, { ticketId: id });
+        f.active(); await f.controller.refresh(); concealed(f.controller);
+        assert.equal(f.controller.getSnapshot().notice, 'bindingChanged');
+        assert.deepEqual(f.calls.map(call => call.operation), ['status']);
+      });
 
-    test('cooldown, code expiry and exhausted-code recovery use bounded local deadlines', async () => {
-      const f = fixture({ verify: async () => { throw failure('GENERAL_GUEST_CODE_EXHAUSTED', 400); } });
-      await f.controller.refresh(); f.controller.edit({ email: 'guest@example.invalid' }); await f.controller.sendCode();
-      await f.controller.sendCode(); assert.equal(f.calls.filter(call => call.operation === 'challenge').length, 1);
-      f.advance(60000); f.controller.tick(); assert.equal(f.controller.getSnapshot().resendReady, true);
-      f.controller.edit({ code: '123456' }); await f.controller.verify(); assert.equal(f.controller.getSnapshot().codeExpired, true);
-      f.controller.tick(); assert.equal(f.controller.getSnapshot().codeExpired, true);
-      await f.controller.verify(); assert.equal(f.calls.filter(call => call.operation === 'verify').length, 1);
-      await f.controller.sendCode(); assert.equal(f.controller.getSnapshot().codeExpired, false);
-      f.advance(600001); f.controller.tick(); assert.equal(f.controller.getSnapshot().notice, 'codeExpired');
-    });
+      test('cooldown, code expiry and exhausted-code recovery use bounded local deadlines', async () => {
+        const f = fixture({ verify: async () => { throw failure('GENERAL_GUEST_CODE_EXHAUSTED', 400); } });
+        await f.controller.refresh(); f.controller.edit({ email: 'guest@example.invalid' }); await f.controller.sendCode();
+        await f.controller.sendCode(); assert.equal(f.calls.filter(call => call.operation === 'challenge').length, 1);
+        f.advance(60000); f.controller.tick(); assert.equal(f.controller.getSnapshot().resendReady, true);
+        f.controller.edit({ code: '123456' }); await f.controller.verify(); assert.equal(f.controller.getSnapshot().codeExpired, true);
+        f.controller.tick(); assert.equal(f.controller.getSnapshot().codeExpired, true);
+        await f.controller.verify(); assert.equal(f.calls.filter(call => call.operation === 'verify').length, 1);
+        await f.controller.sendCode(); assert.equal(f.controller.getSnapshot().codeExpired, false);
+        f.advance(600001); f.controller.tick(); assert.equal(f.controller.getSnapshot().notice, 'codeExpired');
+      });
 
-    test('a lost verification response freezes the exact code and request for explicit retry', async () => {
-      let attempts = 0;
-      const f = fixture({ verify: (input, _signal, _server, result) => {
-        const value = result('verify', input); if (++attempts === 1) throw failure(); return value;
-      } });
-      await f.controller.refresh(); f.controller.edit({ email: 'guest@example.invalid' }); await f.controller.sendCode();
-      f.controller.edit({ code: '123456' }); await f.controller.verify(); assert.equal(f.controller.getSnapshot().uncertain, true);
-      f.controller.edit({ code: '654321' }); await f.controller.verify(); assert.equal(f.calls.filter(call => call.operation === 'verify').length, 1);
-      await f.controller.retry(); const sent = f.calls.filter(call => call.operation === 'verify');
-      assert.deepEqual(sent[0].input, sent[1].input); assert.equal(sent[0].input.code, '123456');
-      assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.controller.getSnapshot().code, '');
-    });
+      test('a lost verification response freezes the exact code and request for explicit retry', async () => {
+        let attempts = 0;
+        const f = fixture({ verify: (input, _signal, _server, result) => {
+          const value = result('verify', input); if (++attempts === 1) throw failure(); return value;
+        } });
+        await f.controller.refresh(); f.controller.edit({ email: 'guest@example.invalid' }); await f.controller.sendCode();
+        f.controller.edit({ code: '123456' }); await f.controller.verify(); assert.equal(f.controller.getSnapshot().uncertain, true);
+        f.controller.edit({ code: '654321' }); await f.controller.verify(); assert.equal(f.calls.filter(call => call.operation === 'verify').length, 1);
+        await f.controller.retry(); const sent = f.calls.filter(call => call.operation === 'verify');
+        assert.deepEqual(sent[0].input, sent[1].input); assert.equal(sent[0].input.code, '123456');
+        assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.controller.getSnapshot().code, '');
+      });
 
-    test('a lost committed challenge response restores the original challenge without requesting another code', async () => {
-      let committedRequestId, originalChallengeId;
-      const f = fixture({
-        challenge: (input, _signal, _server, result) => {
-          committedRequestId = input.requestId;
-          originalChallengeId = result('challenge', input).challenge.id;
-          f.advance(25_000);
-          throw failure();
-        },
-        status: (input, _signal, _server, result) => {
-          if (input.challengeRequestId) assert.equal(input.challengeRequestId, committedRequestId);
+      test('a lost committed challenge response restores the original challenge without requesting another code', async () => {
+        let committedRequestId, originalChallengeId;
+        const f = fixture({
+          challenge: (input, _signal, _server, result) => {
+            committedRequestId = input.requestId;
+            originalChallengeId = result('challenge', input).challenge.id;
+            f.advance(25_000);
+            throw failure();
+          },
+          status: (input, _signal, _server, result) => {
+            if (input.challengeRequestId) assert.equal(input.challengeRequestId, committedRequestId);
+            return result('status', input);
+          },
+          verify: (input, _signal, _server, result) => {
+            assert.equal(input.challengeId, originalChallengeId);
+            return result('verify', input);
+          },
+        });
+        await f.controller.refresh();
+        f.controller.edit({ email: 'guest@example.invalid' });
+        await f.controller.sendCode();
+        assert.equal(f.controller.getSnapshot().phase, 'challenge');
+        assert.equal(f.controller.getSnapshot().challenge.id, originalChallengeId);
+        assert.equal(f.controller.getSnapshot().uncertain, false);
+        assert.equal(f.controller.nextDelay(), 35_000);
+        f.advance(34_999);
+        f.controller.tick();
+        assert.equal(f.controller.getSnapshot().resendReady, false);
+        f.advance(1);
+        f.controller.tick();
+        assert.equal(f.controller.getSnapshot().resendReady, true);
+        assert.equal(f.controller.nextDelay(), 540_000);
+        f.controller.edit({ code: '123456' });
+        await f.controller.verify();
+        assert.equal(f.controller.getSnapshot().phase, 'compose');
+        assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'verify']);
+      });
+
+      test('concealment aborts a challenge recovery probe and a late result cannot replace a newer challenge', async () => {
+        const probe = deferred(), entered = deferred();
+        const f = fixture({
+          challenge: (input, _signal, _server, result) => { result('challenge', input); throw failure(); },
+          status: (input, signal, _server, result) => {
+            if (!input.challengeRequestId) return result('status', input);
+            entered.resolve(signal);
+            return probe.promise;
+          },
+        });
+        await f.controller.refresh();
+        f.controller.edit({ email: 'guest@example.invalid' });
+        const sending = f.controller.sendCode(), signal = await entered.promise;
+        const original = f.status(), newerChallengeId = identifier(900);
+        f.controller.conceal('bindingChanged');
+        concealed(f.controller);
+        assert.equal(signal.aborted, true);
+        f.server.challenge = { ...f.server.challenge, id: newerChallengeId };
+        await f.controller.refresh();
+        probe.resolve(original);
+        assert.equal(await sending, null);
+        assert.equal(f.controller.getSnapshot().challenge.id, newerChallengeId);
+        assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'status']);
+      });
+
+      test('concealment aborts old reads and late success or denial cannot replace a newer proof', async () => {
+        for (const reject of [false, true]) {
+          const gate = deferred(), entered = deferred(); let reads = 0;
+          const f = fixture({ read: (input, _signal, _server, result) => {
+            if (++reads === 1) { entered.resolve(); return gate.promise; } return result('read', input);
+          } }); f.active();
+          const before = clone(f.server.binding), opening = f.controller.refresh(); await entered.promise;
+          f.controller.conceal('bindingChanged'); concealed(f.controller);
+          f.server.binding = { ...f.server.binding, revision: 2 }; await f.controller.refresh();
+          if (reject) gate.reject(failure('GENERAL_GUEST_ACCESS_REQUIRED', 403));
+          else gate.resolve({ ...f.result('read', { ticketId: id }), binding: before });
+          await opening;
+          assert.equal(f.controller.getSnapshot().binding.revision, 2); assert.equal(f.controller.getSnapshot().phase, 'ticket');
+          assert.equal(f.calls.find(call => call.operation === 'read').signal.aborted, true);
+        }
+      });
+
+      test('private content remains hidden during a bundled page request and expiry keeps it concealed', async () => {
+        const gate = deferred(); const f = fixture({ status: () => gate.promise }, { ticketId: id }); f.active();
+        const value = f.result('read', { ticketId: id }), reading = f.controller.refresh(); concealed(f.controller);
+        assert.equal(f.calls.some(call => call.operation === 'read'), false);
+        f.advance(1800001); gate.resolve(value); await reading; concealed(f.controller);
+        assert.equal(f.controller.getSnapshot().notice, 'expired'); assert.equal(f.calls.some(call => call.operation === 'read'), false);
+      });
+
+      test('concealment aborts a bundled page and an older proof cannot replace a freshly admitted one', async () => {
+        const gate = deferred(); let initial = true;
+        const f = fixture({ status: (input, _signal, _server, result) => {
+          if (initial) { initial = false; return gate.promise; }
           return result('status', input);
-        },
-        verify: (input, _signal, _server, result) => {
-          assert.equal(input.challengeId, originalChallengeId);
-          return result('verify', input);
-        },
-      });
-      await f.controller.refresh();
-      f.controller.edit({ email: 'guest@example.invalid' });
-      await f.controller.sendCode();
-      assert.equal(f.controller.getSnapshot().phase, 'challenge');
-      assert.equal(f.controller.getSnapshot().challenge.id, originalChallengeId);
-      assert.equal(f.controller.getSnapshot().uncertain, false);
-      assert.equal(f.controller.nextDelay(), 35_000);
-      f.advance(34_999);
-      f.controller.tick();
-      assert.equal(f.controller.getSnapshot().resendReady, false);
-      f.advance(1);
-      f.controller.tick();
-      assert.equal(f.controller.getSnapshot().resendReady, true);
-      assert.equal(f.controller.nextDelay(), 540_000);
-      f.controller.edit({ code: '123456' });
-      await f.controller.verify();
-      assert.equal(f.controller.getSnapshot().phase, 'compose');
-      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'verify']);
-    });
-
-    test('concealment aborts a challenge recovery probe and a late result cannot replace a newer challenge', async () => {
-      const probe = deferred(), entered = deferred();
-      const f = fixture({
-        challenge: (input, _signal, _server, result) => { result('challenge', input); throw failure(); },
-        status: (input, signal, _server, result) => {
-          if (!input.challengeRequestId) return result('status', input);
-          entered.resolve(signal);
-          return probe.promise;
-        },
-      });
-      await f.controller.refresh();
-      f.controller.edit({ email: 'guest@example.invalid' });
-      const sending = f.controller.sendCode(), signal = await entered.promise;
-      const original = f.status(), newerChallengeId = identifier(900);
-      f.controller.conceal('bindingChanged');
-      concealed(f.controller);
-      assert.equal(signal.aborted, true);
-      f.server.challenge = { ...f.server.challenge, id: newerChallengeId };
-      await f.controller.refresh();
-      probe.resolve(original);
-      assert.equal(await sending, null);
-      assert.equal(f.controller.getSnapshot().challenge.id, newerChallengeId);
-      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'status', 'status']);
-    });
-
-    test('concealment aborts old reads and late success or denial cannot replace a newer proof', async () => {
-      for (const reject of [false, true]) {
-        const gate = deferred(), entered = deferred(); let reads = 0;
-        const f = fixture({ read: (input, _signal, _server, result) => {
-          if (++reads === 1) { entered.resolve(); return gate.promise; } return result('read', input);
-        } }); f.active();
-        const before = clone(f.server.binding), opening = f.controller.refresh(); await entered.promise;
+        } }, { ticketId: id });
+        f.active(); const old = f.result('read', { ticketId: id }), reading = f.controller.refresh();
         f.controller.conceal('bindingChanged'); concealed(f.controller);
         f.server.binding = { ...f.server.binding, revision: 2 }; await f.controller.refresh();
-        if (reject) gate.reject(failure('GENERAL_GUEST_ACCESS_REQUIRED', 403));
-        else gate.resolve({ ...f.result('read', { ticketId: id }), binding: before });
-        await opening;
-        assert.equal(f.controller.getSnapshot().binding.revision, 2); assert.equal(f.controller.getSnapshot().phase, 'ticket');
-        assert.equal(f.calls.find(call => call.operation === 'read').signal.aborted, true);
-      }
-    });
-
-    test('private content remains hidden during a bundled page request and expiry keeps it concealed', async () => {
-      const gate = deferred(); const f = fixture({ status: () => gate.promise }, { ticketId: id }); f.active();
-      const value = f.result('read', { ticketId: id }), reading = f.controller.refresh(); concealed(f.controller);
-      assert.equal(f.calls.some(call => call.operation === 'read'), false);
-      f.advance(1800001); gate.resolve(value); await reading; concealed(f.controller);
-      assert.equal(f.controller.getSnapshot().notice, 'expired'); assert.equal(f.calls.some(call => call.operation === 'read'), false);
-    });
-
-    test('concealment aborts a bundled page and an older proof cannot replace a freshly admitted one', async () => {
-      const gate = deferred(); let initial = true;
-      const f = fixture({ status: (input, _signal, _server, result) => {
-        if (initial) { initial = false; return gate.promise; }
-        return result('status', input);
-      } }, { ticketId: id });
-      f.active(); const old = f.result('read', { ticketId: id }), reading = f.controller.refresh();
-      f.controller.conceal('bindingChanged'); concealed(f.controller);
-      f.server.binding = { ...f.server.binding, revision: 2 }; await f.controller.refresh();
-      gate.resolve(old); await reading;
-      assert.equal(f.controller.getSnapshot().view.binding.revision, 2);
-      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'status']);
-      assert.equal(f.calls[0].signal.aborted, true);
-    });
-
-    test('concealment during local clock update prevents a bundled page from becoming visible', async () => {
-      const f = fixture({}, { ticketId: id }); f.active();
-      const stop = f.controller.subscribe(() => {
-        if (f.controller.getSnapshot().clockRevision > 0) f.controller.conceal('bindingChanged');
+        gate.resolve(old); await reading;
+        assert.equal(f.controller.getSnapshot().view.binding.revision, 2);
+        assert.deepEqual(f.calls.map(call => call.operation), ['status', 'status']);
+        assert.equal(f.calls[0].signal.aborted, true);
       });
-      assert.equal(await f.controller.refresh(), null); concealed(f.controller);
-      assert.deepEqual(f.calls.map(call => call.operation), ['status']); stop();
+
+      test('concealment during local clock update prevents a bundled page from becoming visible', async () => {
+        const f = fixture({}, { ticketId: id }); f.active();
+        const stop = f.controller.subscribe(() => {
+          if (f.controller.getSnapshot().clockRevision > 0) f.controller.conceal('bindingChanged');
+        });
+        assert.equal(await f.controller.refresh(), null); concealed(f.controller);
+        assert.deepEqual(f.calls.map(call => call.operation), ['status']); stop();
+      });
+
+      test('known reply success followed by a failed refresh stays confirmed and cannot resend', async () => {
+        let failRead = false;
+        const f = fixture({ read: (input, _signal, _server, result) => { if (failRead) throw failure(); return result('read', input); } });
+        f.active(); await f.controller.refresh(); f.controller.edit({ body: 'A confirmed reply.' }); failRead = true;
+        await f.controller.reply(); const state = f.controller.getSnapshot();
+        assert.equal(state.uncertain, false); assert.equal(state.refreshRequired, true); assert.equal(state.notice, 'refreshFailed');
+        assert.equal(state.view.messages.at(-1).body, 'A confirmed reply.');
+        await f.controller.retry(); await f.controller.reply(); assert.equal(f.calls.filter(call => call.operation === 'reply').length, 1);
+        failRead = false; await f.controller.refresh(); assert.equal(f.controller.getSnapshot().refreshRequired, false);
+      });
+
+      test('long history retains an acknowledged reply and advances each gap cursor', async () => {
+        const f = fixture(); f.active(); f.server.messages = Array.from({ length: 100 }, (_, index) => f.message(index + 1));
+        await f.controller.refresh(); assert.equal(f.controller.getSnapshot().view.messages.length, 25);
+        f.controller.edit({ body: 'The newest reply remains visible.' }); await f.controller.reply();
+        assert.equal(f.controller.getSnapshot().view.messages.at(-1).number, '101');
+        let previous = '0';
+        for (let attempt = 0; attempt < 5 && f.controller.getSnapshot().view.nextAfter; attempt++) {
+          const next = f.controller.getSnapshot().view.nextAfter; assert.ok(BigInt(next) > BigInt(previous)); previous = next;
+          await f.controller.moreMessages();
+        }
+        assert.equal(f.controller.getSnapshot().view.nextAfter, null); assert.equal(f.controller.getSnapshot().view.messages.length, 101);
+      });
+
+      test('close conceals immediately, retries only its frozen intent and bootstraps a fresh browser', async () => {
+        let attempts = 0;
+        const f = fixture({ close: (input, _signal, _server, result) => {
+          const value = result('close', input); if (++attempts === 1) throw failure(); return value;
+        } }); f.active(); await f.controller.refresh(); const before = clone(f.server.binding);
+        await f.controller.close(); concealed(f.controller); assert.equal(f.controller.getSnapshot().uncertain, true);
+        await f.controller.retry(); const sent = f.calls.filter(call => call.operation === 'close');
+        assert.deepEqual(sent[0].input, sent[1].input); assert.deepEqual(sent[0].input.expectedBinding, before);
+        assert.equal(f.controller.getSnapshot().phase, 'required'); assert.equal(f.controller.getSnapshot().notice, 'closed'); assert.equal(f.server.nonce, true);
+      });
+
+      test('an old creation receipt cannot navigate under a newer proof', async () => {
+        const gate = deferred(), entered = deferred();
+        const f = fixture({ create: (input, _signal, _server, result) => {
+          entered.resolve(result('create', input)); return gate.promise;
+        } });
+        f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'Old proof request', body: 'An old creation.' });
+        const creating = f.controller.create(), receipt = await entered.promise;
+        const old = clone(f.server.binding); f.controller.conceal(); f.server.binding = { ...old, revision: 2 };
+        await f.controller.refresh(); gate.resolve(receipt);
+        assert.equal(await creating, null); assert.equal(f.controller.getSnapshot().binding.revision, 2);
+      });
+
+      test('an exact create retry returns the existing ticket receipt without reading before navigation', async () => {
+        let attempts = 0;
+        const f = fixture({ create: (input, _signal, _server, result) => {
+          const value = result('create', input); if (++attempts === 1) throw failure(); return value;
+        } });
+        f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'One request', body: 'Keep this request unchanged.' });
+        assert.equal(await f.controller.create(), null); assert.equal(f.controller.getSnapshot().uncertain, true);
+        f.controller.edit({ body: 'An attempted edit.' });
+        const receipt = await f.controller.retry();
+        assert.equal(receipt.ticketId, id); assert.equal(f.controller.isCurrent(receipt), true);
+        assert.deepEqual(f.calls.map(call => call.operation), ['status', 'create', 'create']);
+        assert.deepEqual(f.calls[1].input, f.calls[2].input); assert.equal(f.server.messages.length, 1);
+        assert.equal(f.controller.getSnapshot().view, null);
+      });
+
+      test('a confirmed close with failed bootstrap cannot be replayed as an uncertain close', async () => {
+        let failStatus = false;
+        const f = fixture({ status: (input, _signal, _server, result) => { if (failStatus) throw failure(); return result('status', input); } });
+        f.active(); await f.controller.refresh(); failStatus = true; await f.controller.close();
+        assert.equal(f.controller.getSnapshot().uncertain, false); assert.equal(f.controller.getSnapshot().notice, 'closed');
+        assert.equal(f.controller.getSnapshot().phase, 'unavailable'); await f.controller.retry();
+        assert.equal(f.calls.filter(call => call.operation === 'close').length, 1);
+        failStatus = false; await f.controller.refresh(); assert.equal(f.controller.getSnapshot().phase, 'required'); assert.equal(f.server.nonce, true);
+      });
     });
 
-    test('known reply success followed by a failed refresh stays confirmed and cannot resend', async () => {
-      let failRead = false;
-      const f = fixture({ read: (input, _signal, _server, result) => { if (failRead) throw failure(); return result('read', input); } });
-      f.active(); await f.controller.refresh(); f.controller.edit({ body: 'A confirmed reply.' }); failRead = true;
-      await f.controller.reply(); const state = f.controller.getSnapshot();
-      assert.equal(state.uncertain, false); assert.equal(state.refreshRequired, true); assert.equal(state.notice, 'refreshFailed');
-      assert.equal(state.view.messages.at(-1).body, 'A confirmed reply.');
-      await f.controller.retry(); await f.controller.reply(); assert.equal(f.calls.filter(call => call.operation === 'reply').length, 1);
-      failRead = false; await f.controller.refresh(); assert.equal(f.controller.getSnapshot().refreshRequired, false);
-    });
+    describe('Guest HTTP client', { concurrency: false }, async () => {
+      const loaded = { exports: {} };
+      new Function('module', 'exports', await compileSource('guest-http-client'))(loaded, loaded.exports);
+      const { createGuestSupportClient, validateGuestSupportResult, GuestSupportRequestError } = loaded.exports;
+      const { AbortController, Response, ReadableStream, Headers } = globalThis;
+      const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const binding = { viewerId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', ticketId: id, revision: 1, expiresAt: '2026-11-09T12:30:00.000Z' };
+      const status = (state = 'active') => ({ scope: 'general-support-guest', state, serverNow: '2026-11-09T12:00:00.000Z',
+        binding: state === 'active' ? { ...binding } : null,
+        challenge: state === 'challenge' ? { id: otherId, expiresAt: '2026-11-09T12:10:00.000Z', resendAt: '2026-11-09T12:01:00.000Z' } : null,
+        ticketCreated: state === 'active' });
+      const message = () => ({ id: otherId, number: '1', body: 'A synthetic guest message', author: { fullName: null, role: 'guest' },
+        createdAt: '2026-11-09T12:00:00.000Z' });
+      const ticket = () => ({ id, subject: 'Synthetic technical request', status: 'open', revision: 1,
+        requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: '2026-11-09T12:00:00.000Z',
+        updatedAt: '2026-11-09T12:00:00.000Z', resolvedAt: null });
+      const view = () => ({ ...status(), ticket: ticket(), messages: [message()], nextAfter: null });
+      const receipt = () => ({ ...status(), ticketId: id, eventId: otherId, revision: 2, action: 'message.created',
+        occurredAt: '2026-11-09T12:00:00.000Z', message: message() });
 
-    test('long history retains an acknowledged reply and advances each gap cursor', async () => {
-      const f = fixture(); f.active(); f.server.messages = Array.from({ length: 100 }, (_, index) => f.message(index + 1));
-      await f.controller.refresh(); assert.equal(f.controller.getSnapshot().view.messages.length, 25);
-      f.controller.edit({ body: 'The newest reply remains visible.' }); await f.controller.reply();
-      assert.equal(f.controller.getSnapshot().view.messages.at(-1).number, '101');
-      let previous = '0';
-      for (let attempt = 0; attempt < 5 && f.controller.getSnapshot().view.nextAfter; attempt++) {
-        const next = f.controller.getSnapshot().view.nextAfter; assert.ok(BigInt(next) > BigInt(previous)); previous = next;
-        await f.controller.moreMessages();
+      function fakeFetch(t, handler) {
+        const original = globalThis.fetch; globalThis.fetch = handler; t.after(() => { globalThis.fetch = original; });
       }
-      assert.equal(f.controller.getSnapshot().view.nextAfter, null); assert.equal(f.controller.getSnapshot().view.messages.length, 101);
-    });
 
-    test('close conceals immediately, retries only its frozen intent and bootstraps a fresh browser', async () => {
-      let attempts = 0;
-      const f = fixture({ close: (input, _signal, _server, result) => {
-        const value = result('close', input); if (++attempts === 1) throw failure(); return value;
-      } }); f.active(); await f.controller.refresh(); const before = clone(f.server.binding);
-      await f.controller.close(); concealed(f.controller); assert.equal(f.controller.getSnapshot().uncertain, true);
-      await f.controller.retry(); const sent = f.calls.filter(call => call.operation === 'close');
-      assert.deepEqual(sent[0].input, sent[1].input); assert.deepEqual(sent[0].input.expectedBinding, before);
-      assert.equal(f.controller.getSnapshot().phase, 'required'); assert.equal(f.controller.getSnapshot().notice, 'closed'); assert.equal(f.server.nonce, true);
-    });
+      test('guest results have a distinct scope, exact private boundary and no native identity fields', () => {
+        for (const state of ['required', 'challenge', 'active']) validateGuestSupportResult('status', status(state));
+        validateGuestSupportResult('read', view()); validateGuestSupportResult('reply', receipt());
+        for (const value of [{ ...status(), scope: 'account' }, { ...status(), viewerUserId: 'native-user' },
+          { ...status(), binding: { ...binding, sessionId: 'native-session' } },
+          { ...status('required'), binding }, { ...status('active'), challenge: status('challenge').challenge }]) {
+          assert.throws(() => validateGuestSupportResult('status', value), GuestSupportRequestError);
+        }
+        for (const value of [
+          { ...view(), ticket: { ...ticket(), requester: { fullName: null, role: 'guest', userId: 'native-user' } } },
+          { ...view(), messages: [{ ...message(), author: { ...message().author, userId: 'native-user' } }] },
+          { ...view(), ticket: { ...ticket(), id: otherId } }, { ...view(), ticketCreated: false },
+          { ...view(), messages: [{ ...message(), number: '9223372036854775808' }] },
+        ]) assert.throws(() => validateGuestSupportResult('read', value), GuestSupportRequestError);
+        assert.throws(() => validateGuestSupportResult('reply', { ...receipt(), action: 'ticket.created' }), GuestSupportRequestError);
+      });
 
-    test('an old creation receipt cannot navigate under a newer proof', async () => {
-      const gate = deferred(), entered = deferred();
-      const f = fixture({ create: (input, _signal, _server, result) => {
-        entered.resolve(result('create', input)); return gate.promise;
-      } });
-      f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'Old proof request', body: 'An old creation.' });
-      const creating = f.controller.create(), receipt = await entered.promise;
-      const old = clone(f.server.binding); f.controller.conceal(); f.server.binding = { ...old, revision: 2 };
-      await f.controller.refresh(); gate.resolve(receipt);
-      assert.equal(await creating, null); assert.equal(f.controller.getSnapshot().binding.revision, 2);
-    });
+      test('guest transport projects its own input fields and binds locale without a native viewer', async t => {
+        const calls = [];
+        fakeFetch(t, async (url, options) => { calls.push({ url, options }); return Response.json({ data: receipt() }); });
+        await createGuestSupportClient('/api/general-support/guest', 'sw').request('reply', { ticketId: id, body: message().body,
+          requestId: otherId, expectedBinding: { ...binding, nativeUserId: 'forged' }, actorUserId: 'forged', role: 'admin' });
+        assert.equal(calls.length, 1); assert.equal(calls[0].url, '/api/general-support/guest');
+        assert.equal(calls[0].options.credentials, 'same-origin'); assert.equal(calls[0].options.cache, 'no-store');
+        assert.equal(calls[0].options.redirect, 'error'); assert.equal(calls[0].options.headers['x-jambo-finance-locale'], 'sw');
+        assert.deepEqual(JSON.parse(calls[0].options.body), { operation: 'reply', input: { ticketId: id, body: message().body,
+          requestId: otherId, expectedBinding: binding } });
+        for (const endpoint of ['https://other.invalid/api/general-support/guest', '//other.invalid', '/api/general-support/guest?token=private', '/api/../guest']) {
+          assert.throws(() => createGuestSupportClient(endpoint));
+        }
+      });
 
-    test('an exact create retry returns the existing ticket receipt without reading before navigation', async () => {
-      let attempts = 0;
-      const f = fixture({ create: (input, _signal, _server, result) => {
-        const value = result('create', input); if (++attempts === 1) throw failure(); return value;
-      } });
-      f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'One request', body: 'Keep this request unchanged.' });
-      assert.equal(await f.controller.create(), null); assert.equal(f.controller.getSnapshot().uncertain, true);
-      f.controller.edit({ body: 'An attempted edit.' });
-      const receipt = await f.controller.retry();
-      assert.equal(receipt.ticketId, id); assert.equal(f.controller.isCurrent(receipt), true);
-      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'create', 'create']);
-      assert.deepEqual(f.calls[1].input, f.calls[2].input); assert.equal(f.server.messages.length, 1);
-      assert.equal(f.controller.getSnapshot().view, null);
-    });
+      test('only opted-in status for the requested ticket can carry a first page', async t => {
+        let data = view();
+        const requests = [];
+        fakeFetch(t, async (_url, options) => { requests.push(JSON.parse(options.body)); return Response.json({ data }); });
+        const client = createGuestSupportClient();
+        const input = { ticketId: id, includeThread: true };
+        assert.deepEqual(await client.request('status', { ...input, limit: 50, viewerUserId: 'forged' }), view());
+        assert.deepEqual(requests[0], { operation: 'status', input });
+        for (const unsupported of [{ ticketId: id }, { ticketId: otherId, includeThread: true },
+          { ...input, challengeRequestId: otherId }]) {
+          await assert.rejects(client.request('status', unsupported), error => error.statusCode === 502);
+        }
+        data = { ...view(), messages: Array.from({ length: 26 }, message) };
+        await assert.rejects(client.request('status', input), error => error.statusCode === 502);
+        data = status('challenge');
+        assert.deepEqual(await client.request('status', input), data);
+      });
 
-    test('a confirmed close with failed bootstrap cannot be replayed as an uncertain close', async () => {
-      let failStatus = false;
-      const f = fixture({ status: (input, _signal, _server, result) => { if (failStatus) throw failure(); return result('status', input); } });
-      f.active(); await f.controller.refresh(); failStatus = true; await f.controller.close();
-      assert.equal(f.controller.getSnapshot().uncertain, false); assert.equal(f.controller.getSnapshot().notice, 'closed');
-      assert.equal(f.controller.getSnapshot().phase, 'unavailable'); await f.controller.retry();
-      assert.equal(f.calls.filter(call => call.operation === 'close').length, 1);
-      failStatus = false; await f.controller.refresh(); assert.equal(f.controller.getSnapshot().phase, 'required'); assert.equal(f.server.nonce, true);
+      test('the maximum escaped guest message page fits the bounded wire reader', async t => {
+        const value = view();
+        value.messages = Array.from({ length: 50 }, (_, index) => ({ ...message(),
+          id: `dddddddd-dddd-4ddd-8ddd-${String(index + 1).padStart(12, '0')}`, number: String(index + 1),
+          body: '\u0001'.repeat(32767) + 'x', author: { fullName: '\u0001'.repeat(4095) + 'N', role: 'staff' } }));
+        fakeFetch(t, async () => Response.json({ data: value }));
+        const result = await createGuestSupportClient().request('read', { ticketId: id });
+        assert.equal(result.messages.length, 50); assert.equal(result.messages[49].number, '50');
+      });
+
+      test('bad JSON, content types, redirects and oversized responses fail closed', async t => {
+        const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
+        for (const response of [new Response('not-json', { headers: { 'content-type': 'application/json' } }),
+          new Response(new Uint8Array([255]), { headers: { 'content-type': 'application/json' } }),
+          new Response(JSON.stringify({ data: status() }), { headers: { 'content-type': 'text/html' } }),
+          { redirected: true, headers: new Headers({ 'content-type': 'application/json' }), body: null },
+          new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(12_582_913)); controller.close(); } }),
+            { headers: { 'content-type': 'application/json' } }),
+        ]) {
+          globalThis.fetch = async () => response;
+          await assert.rejects(createGuestSupportClient().request('status', {}), error => error instanceof GuestSupportRequestError && error.statusCode === 502);
+        }
+      });
+
+      test('rate limits retain only bounded retry metadata and safe public errors', async t => {
+        fakeFetch(t, async () => Response.json({ code: 'GENERAL_GUEST_RATE_LIMITED' }, { status: 429, headers: { 'retry-after': '60' } }));
+        await assert.rejects(createGuestSupportClient().request('status', {}), error => error.code === 'GENERAL_GUEST_RATE_LIMITED'
+          && error.retryAfterMs === 60000 && error.message === 'The support action could not be confirmed.');
+      });
+
+      test('aborted reads cannot publish a late guest context', async t => {
+        let resolve; const gate = new Promise(done => { resolve = done; });
+        fakeFetch(t, async () => { await gate; return Response.json({ data: status() }); });
+        const abort = new AbortController(), request = createGuestSupportClient().request('status', {}, abort.signal);
+        abort.abort(); resolve(); await assert.rejects(request, error => error.name === 'AbortError');
+      });
     });
   });
 
-  describe('Guest HTTP client', { concurrency: false }, async () => {
-    const loaded = { exports: {} };
-    new Function('module', 'exports', await compileSource('guest-http-client'))(loaded, loaded.exports);
-    const { createGuestSupportClient, validateGuestSupportResult, GuestSupportRequestError } = loaded.exports;
-    const { AbortController, Response, ReadableStream, Headers } = globalThis;
+  describe('Signed-in controller', async () => {
+    const { structuredClone } = globalThis;
+
+    async function source(name) {
+      const loaded = { exports: {} };
+      const output = await compileSource(name);
+      new Function('module', 'exports', output)(loaded, loaded.exports); return loaded.exports;
+    }
+    const { createGeneralSupportController } = await source('controller');
+    const { connectGeneralSupportBoundary } = await source('boundary');
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-    const binding = { viewerId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', ticketId: id, revision: 1, expiresAt: '2026-11-09T12:30:00.000Z' };
-    const status = (state = 'active') => ({ scope: 'general-support-guest', state, serverNow: '2026-11-09T12:00:00.000Z',
-      binding: state === 'active' ? { ...binding } : null,
-      challenge: state === 'challenge' ? { id: otherId, expiresAt: '2026-11-09T12:10:00.000Z', resendAt: '2026-11-09T12:01:00.000Z' } : null,
-      ticketCreated: state === 'active' });
-    const message = () => ({ id: otherId, number: '1', body: 'A synthetic guest message', author: { fullName: null, role: 'guest' },
-      createdAt: '2026-11-09T12:00:00.000Z' });
-    const ticket = () => ({ id, subject: 'Synthetic technical request', status: 'open', revision: 1,
-      requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: '2026-11-09T12:00:00.000Z',
-      updatedAt: '2026-11-09T12:00:00.000Z', resolvedAt: null });
-    const view = () => ({ ...status(), ticket: ticket(), messages: [message()], nextAfter: null });
-    const receipt = () => ({ ...status(), ticketId: id, eventId: otherId, revision: 2, action: 'message.created',
-      occurredAt: '2026-11-09T12:00:00.000Z', message: message() });
+    const messageId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const clone = value => structuredClone(value);
+    const binding = (mode = 'requester', userId = 'synthetic-a', sessionId = 'synthetic-session-a') =>
+      ({ userId, sessionId, mode, generation: '1', manageAccess: mode === 'staff' });
+    const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+    const fail = statusCode => Object.assign(new Error('Synthetic failure'), { statusCode });
+    const row = () => ({ id, subject: 'Synthetic question', status: 'open', revision: 1,
+      requester: { userId: 'synthetic-a', fullName: 'Synthetic requester', role: 'requester' }, assignee: null,
+      createdAt: '2026-11-09T12:00:00.000Z', updatedAt: '2026-11-09T12:00:00.000Z', resolvedAt: null });
+    const member = () => ({ userId: 'synthetic-staff', fullName: 'Synthetic staff', role: 'staff', membershipRevision: 1, accessRevision: 0, approved: false });
 
-    function fakeFetch(t, handler) {
-      const original = globalThis.fetch; globalThis.fetch = handler; t.after(() => { globalThis.fetch = original; });
-    }
-
-    test('guest results have a distinct scope, exact private boundary and no native identity fields', () => {
-      for (const state of ['required', 'challenge', 'active']) validateGuestSupportResult('status', status(state));
-      validateGuestSupportResult('read', view()); validateGuestSupportResult('reply', receipt());
-      for (const value of [{ ...status(), scope: 'account' }, { ...status(), viewerUserId: 'native-user' },
-        { ...status(), binding: { ...binding, sessionId: 'native-session' } },
-        { ...status('required'), binding }, { ...status('active'), challenge: status('challenge').challenge }]) {
-        assert.throws(() => validateGuestSupportResult('status', value), GuestSupportRequestError);
-      }
-      for (const value of [
-        { ...view(), ticket: { ...ticket(), requester: { fullName: null, role: 'guest', userId: 'native-user' } } },
-        { ...view(), messages: [{ ...message(), author: { ...message().author, userId: 'native-user' } }] },
-        { ...view(), ticket: { ...ticket(), id: otherId } }, { ...view(), ticketCreated: false },
-        { ...view(), messages: [{ ...message(), number: '9223372036854775808' }] },
-      ]) assert.throws(() => validateGuestSupportResult('read', value), GuestSupportRequestError);
-      assert.throws(() => validateGuestSupportResult('reply', { ...receipt(), action: 'ticket.created' }), GuestSupportRequestError);
-    });
-
-    test('guest transport projects its own input fields and binds locale without a native viewer', async t => {
+    function fixture(overrides = {}, options = {}) {
+      const server = { viewerUserId: 'synthetic-a', viewerSessionId: 'synthetic-session-a', ticket: row() };
       const calls = [];
-      fakeFetch(t, async (url, options) => { calls.push({ url, options }); return Response.json({ data: receipt() }); });
-      await createGuestSupportClient('/api/general-support/guest', 'sw').request('reply', { ticketId: id, body: message().body,
-        requestId: otherId, expectedBinding: { ...binding, nativeUserId: 'forged' }, actorUserId: 'forged', role: 'admin' });
-      assert.equal(calls.length, 1); assert.equal(calls[0].url, '/api/general-support/guest');
-      assert.equal(calls[0].options.credentials, 'same-origin'); assert.equal(calls[0].options.cache, 'no-store');
-      assert.equal(calls[0].options.redirect, 'error'); assert.equal(calls[0].options.headers['x-jambo-finance-locale'], 'sw');
-      assert.deepEqual(JSON.parse(calls[0].options.body), { operation: 'reply', input: { ticketId: id, body: message().body,
-        requestId: otherId, expectedBinding: binding } });
-      for (const endpoint of ['https://other.invalid/api/general-support/guest', '//other.invalid', '/api/general-support/guest?token=private', '/api/../guest']) {
-        assert.throws(() => createGuestSupportClient(endpoint));
+      let sequence = 0;
+      function result(operation, input) {
+        const viewer = { viewerUserId: server.viewerUserId, viewerSessionId: server.viewerSessionId };
+        if (operation === 'listOwn' || operation === 'listStaff') return { ...viewer, tickets: [clone(server.ticket)], nextAfterId: null,
+          ...(operation === 'listStaff' ? { staff: { role: 'admin', revision: 1, membershipRevision: 1 } } : {}) };
+        if (operation === 'read' || operation === 'readStaff') return { ...viewer, ticket: clone(server.ticket), messages: [], nextAfter: null,
+          permissions: { requester: operation === 'read', staffRevision: operation === 'readStaff' ? 1 : null,
+            membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff', resolve: operation === 'readStaff' } };
+        if (operation === 'staff') return { ...viewer, staff: [{ userId: 'synthetic-staff', fullName: 'Synthetic staff', role: 'staff', staffRevision: 2, membershipRevision: 3 }], nextAfterUserId: null };
+        if (operation === 'listAccess') return { ...viewer, staff: { role: 'admin', revision: 1, membershipRevision: 1 }, members: [member()], nextAfterUserId: null };
+        if (operation === 'setAccess') return { ...viewer, targetUserId: input.targetUserId, approved: input.approved, revision: 1,
+          membershipRevision: input.targetMembershipRevision, eventId: messageId,
+          action: input.approved ? 'staff.approved' : 'staff.revoked', occurredAt: '2026-11-09T12:00:00.000Z' };
+        return { ...viewer, ticketId: id, eventId: messageId, revision: 2,
+          action: operation === 'create' ? 'ticket.created' : operation === 'assign' ? 'ticket.assigned'
+            : operation === 'resolve' ? 'ticket.resolved' : operation === 'reopen' ? 'ticket.reopened' : 'message.created',
+          occurredAt: '2026-11-09T12:00:00.000Z', ...(input.body ? { message: { id: messageId, number: '1', body: input.body,
+            author: { userId: server.viewerUserId, fullName: 'Synthetic requester', role: 'requester' }, createdAt: '2026-11-09T12:00:00.000Z' } } : {}) };
+      }
+      const port = { async request(operation, input, signal) {
+        calls.push({ operation, input: clone(input), signal });
+        return overrides[operation] ? overrides[operation](input, signal, server, result) : result(operation, input);
+      } };
+      const controller = createGeneralSupportController(port, {
+        newRequestId: () => `11111111-1111-4111-8111-${String(++sequence).padStart(12, '0')}`, ...options,
+      });
+      return { controller, server, calls, result };
+    }
+    function empty(controller) {
+      const value = controller.getSnapshot();
+      assert.equal(value.binding, null); assert.equal(value.view, null); assert.deepEqual(value.tickets, []);
+      assert.equal(value.body, ''); assert.equal(value.subject, ''); assert.equal(value.access, null);
+    }
+
+    test('staff/customer routes use independent reads and requester mutations remain independent of Admin identity', async () => {
+      const staff = fixture(); await staff.controller.open(binding('staff'), id);
+      assert.equal(staff.calls[0].operation, 'readStaff');
+      const customer = fixture({ read: (_input, _signal, _server, result) => {
+        const view = result('read', {}); view.permissions.assign = true; view.permissions.resolve = true; return view;
+      } });
+      customer.server.ticket.status = 'resolved'; await customer.controller.open(binding(), id);
+      await customer.controller.assign(); await customer.controller.resolve();
+      customer.controller.edit({ body: 'An account question' }); await customer.controller.reply(); await customer.controller.reopen();
+      assert.equal(customer.calls.some(call => call.operation === 'assign' || call.operation === 'resolve'), false);
+      assert.ok(customer.calls.some(call => call.operation === 'replyRequester'));
+      assert.ok(customer.calls.some(call => call.operation === 'reopen'));
+      const lost = fixture({ readStaff: async () => { throw fail(403); } });
+      await lost.controller.open(binding('staff'), id); empty(lost.controller);
+      assert.deepEqual(lost.calls.map(call => call.operation), ['readStaff']);
+    });
+
+    test('late success and late denial from an old account cannot replace a current binding', async () => {
+      for (const rejected of [false, true]) {
+        const gate = deferred(); let reads = 0;
+        const f = fixture({ listOwn: (_input, _signal, _server, result) => ++reads === 1 ? gate.promise : result('listOwn', {}) });
+        const old = f.controller.open(binding());
+        f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
+        await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
+        if (rejected) gate.reject(fail(401)); else gate.resolve({ viewerUserId: 'synthetic-a', viewerSessionId: 'synthetic-session-a', tickets: [], nextAfterId: null });
+        await old;
+        assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
+        assert.equal(f.calls[0].signal.aborted, true); assert.equal(f.controller.getSnapshot().phase, 'ready');
       }
     });
 
-    test('only opted-in status for the requested ticket can carry a first page', async t => {
-      let data = view();
-      const requests = [];
-      fakeFetch(t, async (_url, options) => { requests.push(JSON.parse(options.body)); return Response.json({ data }); });
-      const client = createGuestSupportClient();
-      const input = { ticketId: id, includeThread: true };
-      assert.deepEqual(await client.request('status', { ...input, limit: 50, viewerUserId: 'forged' }), view());
-      assert.deepEqual(requests[0], { operation: 'status', input });
-      for (const unsupported of [{ ticketId: id }, { ticketId: otherId, includeThread: true },
-        { ...input, challengeRequestId: otherId }]) {
-        await assert.rejects(client.request('status', unsupported), error => error.statusCode === 502);
-      }
-      data = { ...view(), messages: Array.from({ length: 26 }, message) };
-      await assert.rejects(client.request('status', input), error => error.statusCode === 502);
-      data = status('challenge');
-      assert.deepEqual(await client.request('status', input), data);
-    });
-
-    test('the maximum escaped guest message page fits the bounded wire reader', async t => {
-      const value = view();
-      value.messages = Array.from({ length: 50 }, (_, index) => ({ ...message(),
-        id: `dddddddd-dddd-4ddd-8ddd-${String(index + 1).padStart(12, '0')}`, number: String(index + 1),
-        body: '\u0001'.repeat(32767) + 'x', author: { fullName: '\u0001'.repeat(4095) + 'N', role: 'staff' } }));
-      fakeFetch(t, async () => Response.json({ data: value }));
-      const result = await createGuestSupportClient().request('read', { ticketId: id });
-      assert.equal(result.messages.length, 50); assert.equal(result.messages[49].number, '50');
-    });
-
-    test('bad JSON, content types, redirects and oversized responses fail closed', async t => {
-      const original = globalThis.fetch; t.after(() => { globalThis.fetch = original; });
-      for (const response of [new Response('not-json', { headers: { 'content-type': 'application/json' } }),
-        new Response(new Uint8Array([255]), { headers: { 'content-type': 'application/json' } }),
-        new Response(JSON.stringify({ data: status() }), { headers: { 'content-type': 'text/html' } }),
-        { redirected: true, headers: new Headers({ 'content-type': 'application/json' }), body: null },
-        new Response(new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(12_582_913)); controller.close(); } }),
-          { headers: { 'content-type': 'application/json' } }),
-      ]) {
-        globalThis.fetch = async () => response;
-        await assert.rejects(createGuestSupportClient().request('status', {}), error => error instanceof GuestSupportRequestError && error.statusCode === 502);
+    test('viewer and native-session changes clear content before reentrant parent callbacks', async () => {
+      for (const field of ['viewerUserId', 'viewerSessionId']) {
+        let controller, observed = 0;
+        const f = fixture({ read: (_input, _signal, _server, result) => ({ ...result('read', {}), [field]: 'another-binding' }) }, {
+          onViewerChanged() { observed++; empty(controller); controller.conceal(); },
+        }); controller = f.controller;
+        await controller.open(binding(), id); empty(controller); assert.equal(observed, 1);
       }
     });
 
-    test('rate limits retain only bounded retry metadata and safe public errors', async t => {
-      fakeFetch(t, async () => Response.json({ code: 'GENERAL_GUEST_RATE_LIMITED' }, { status: 429, headers: { 'retry-after': '60' } }));
-      await assert.rejects(createGuestSupportClient().request('status', {}), error => error.code === 'GENERAL_GUEST_RATE_LIMITED'
-        && error.retryAfterMs === 60000 && error.message === 'The support action could not be confirmed.');
+    test('an uncertain write freezes one exact payload and never sends an edited draft or automatic retry', async () => {
+      let attempts = 0;
+      const f = fixture({ replyRequester: (input, _signal, _server, result) => {
+        if (++attempts === 1) throw fail(503); return result('replyRequester', input);
+      } });
+      await f.controller.open(binding(), id); f.controller.edit({ body: '  Original\r\nmessage  ' });
+      await f.controller.reply(); assert.equal(f.controller.getSnapshot().uncertain, true);
+      f.controller.edit({ body: 'Changed after uncertainty' }); await f.controller.reply();
+      assert.equal(f.calls.filter(call => call.operation === 'replyRequester').length, 1);
+      const destination = await f.controller.retry();
+      assert.equal(destination, null, 'A reply retry must not request creation navigation');
+      const sent = f.calls.filter(call => call.operation === 'replyRequester');
+      assert.equal(sent.length, 2); assert.deepEqual(sent[0].input, sent[1].input);
+      assert.equal(sent[0].input.body, 'Original\nmessage'); assert.equal(sent[0].input.expectedViewerUserId, 'synthetic-a');
+      assert.equal(f.controller.getSnapshot().uncertain, false);
     });
 
-    test('aborted reads cannot publish a late guest context', async t => {
-      let resolve; const gate = new Promise(done => { resolve = done; });
-      fakeFetch(t, async () => { await gate; return Response.json({ data: status() }); });
-      const abort = new AbortController(), request = createGuestSupportClient().request('status', {}, abort.signal);
-      abort.abort(); resolve(); await assert.rejects(request, error => error.name === 'AbortError');
+    test('a reply beyond the first page retains loaded history and its acknowledged message with an honest unread cursor', async () => {
+      let count = 100;
+      let replyBody = '';
+      const makeMessage = (number, body = number === 101 && replyBody ? replyBody : `Synthetic retained message ${number}`) => ({ id: `synthetic-message-${number}`,
+        number: String(number), body, author: { userId: 'synthetic-a', fullName: 'Synthetic requester', role: 'requester' },
+        createdAt: '2026-11-09T12:00:00.000Z' });
+      const f = fixture({
+        read: (input, _signal, _server, result) => {
+          const after = Number(input.after ?? 0), end = Math.min(after + 25, count);
+          return { ...result('read', input), messages: Array.from({ length: end - after }, (_, i) => makeMessage(after + i + 1)),
+            nextAfter: end < count ? String(end) : null };
+        },
+        replyRequester: (input, _signal, server, result) => {
+          count++; server.ticket.revision++; replyBody = input.body;
+          return { ...result('replyRequester', input), message: makeMessage(count, input.body) };
+        },
+      });
+      await f.controller.open(binding(), id);
+      assert.equal(f.controller.getSnapshot().view.messages.length, 25);
+      f.controller.edit({ body: 'The acknowledged newest reply' }); await f.controller.reply();
+      let view = f.controller.getSnapshot().view;
+      assert.equal(view.messages.length, 51);
+      assert.equal(view.messages[0].number, '1'); assert.equal(view.messages.at(-1).number, '101');
+      assert.equal(view.messages.at(-1).body, 'The acknowledged newest reply');
+      assert.equal(view.nextAfter, '50', 'The acknowledged tail must not skip unread messages51–100');
+      while (f.controller.getSnapshot().view.nextAfter) await f.controller.moreMessages();
+      view = f.controller.getSnapshot().view;
+      assert.equal(view.messages.length, 101); assert.equal(view.nextAfter, null);
+      assert.deepEqual(view.messages.map(message => message.number), Array.from({ length: 101 }, (_, i) => String(i + 1)));
+      assert.equal(view.messages.filter(message => message.number === '101').length, 1);
+      assert.equal(view.messages.at(-1).body, 'The acknowledged newest reply');
     });
-  });
-});
 
-describe('Signed-in controller', async () => {
-  const { structuredClone } = globalThis;
-
-  async function source(name) {
-    const loaded = { exports: {} };
-    const output = await compileSource(name);
-    new Function('module', 'exports', output)(loaded, loaded.exports); return loaded.exports;
-  }
-  const { createGeneralSupportController } = await source('controller');
-  const { connectGeneralSupportBoundary } = await source('boundary');
-  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-  const otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-  const messageId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-  const clone = value => structuredClone(value);
-  const binding = (mode = 'requester', userId = 'synthetic-a', sessionId = 'synthetic-session-a') =>
-    ({ userId, sessionId, mode, generation: '1', manageAccess: mode === 'staff' });
-  const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
-  const fail = statusCode => Object.assign(new Error('Synthetic failure'), { statusCode });
-  const row = () => ({ id, subject: 'Synthetic question', status: 'open', revision: 1,
-    requester: { userId: 'synthetic-a', fullName: 'Synthetic requester', role: 'requester' }, assignee: null,
-    createdAt: '2026-11-09T12:00:00.000Z', updatedAt: '2026-11-09T12:00:00.000Z', resolvedAt: null });
-  const member = () => ({ userId: 'synthetic-staff', fullName: 'Synthetic staff', role: 'staff', membershipRevision: 1, accessRevision: 0, approved: false });
-
-  function fixture(overrides = {}, options = {}) {
-    const server = { viewerUserId: 'synthetic-a', viewerSessionId: 'synthetic-session-a', ticket: row() };
-    const calls = [];
-    let sequence = 0;
-    function result(operation, input) {
-      const viewer = { viewerUserId: server.viewerUserId, viewerSessionId: server.viewerSessionId };
-      if (operation === 'listOwn' || operation === 'listStaff') return { ...viewer, tickets: [clone(server.ticket)], nextAfterId: null,
-        ...(operation === 'listStaff' ? { staff: { role: 'admin', revision: 1, membershipRevision: 1 } } : {}) };
-      if (operation === 'read' || operation === 'readStaff') return { ...viewer, ticket: clone(server.ticket), messages: [], nextAfter: null,
-        permissions: { requester: operation === 'read', staffRevision: operation === 'readStaff' ? 1 : null,
-          membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff', resolve: operation === 'readStaff' } };
-      if (operation === 'staff') return { ...viewer, staff: [{ userId: 'synthetic-staff', fullName: 'Synthetic staff', role: 'staff', staffRevision: 2, membershipRevision: 3 }], nextAfterUserId: null };
-      if (operation === 'listAccess') return { ...viewer, staff: { role: 'admin', revision: 1, membershipRevision: 1 }, members: [member()], nextAfterUserId: null };
-      if (operation === 'setAccess') return { ...viewer, targetUserId: input.targetUserId, approved: input.approved, revision: 1,
-        membershipRevision: input.targetMembershipRevision, eventId: messageId,
-        action: input.approved ? 'staff.approved' : 'staff.revoked', occurredAt: '2026-11-09T12:00:00.000Z' };
-      return { ...viewer, ticketId: id, eventId: messageId, revision: 2,
-        action: operation === 'create' ? 'ticket.created' : operation === 'assign' ? 'ticket.assigned'
-          : operation === 'resolve' ? 'ticket.resolved' : operation === 'reopen' ? 'ticket.reopened' : 'message.created',
-        occurredAt: '2026-11-09T12:00:00.000Z', ...(input.body ? { message: { id: messageId, number: '1', body: input.body,
-          author: { userId: server.viewerUserId, fullName: 'Synthetic requester', role: 'requester' }, createdAt: '2026-11-09T12:00:00.000Z' } } : {}) };
-    }
-    const port = { async request(operation, input, signal) {
-      calls.push({ operation, input: clone(input), signal });
-      return overrides[operation] ? overrides[operation](input, signal, server, result) : result(operation, input);
-    } };
-    const controller = createGeneralSupportController(port, {
-      newRequestId: () => `11111111-1111-4111-8111-${String(++sequence).padStart(12, '0')}`, ...options,
+    test('failed post-reply refresh preserves the acknowledgement without making the confirmed write uncertain', async () => {
+      let reads = 0;
+      const f = fixture({ read: (input, _signal, _server, result) => {
+        if (++reads === 2) throw fail(503); return result('read', input);
+      } });
+      await f.controller.open(binding(), id);
+      f.controller.edit({ body: 'Confirmed despite refresh failure' }); await f.controller.reply();
+      const state = f.controller.getSnapshot();
+      assert.equal(state.phase, 'ready'); assert.equal(state.uncertain, false); assert.equal(state.refreshRequired, true);
+      assert.equal(state.view.messages.at(-1).body, 'Confirmed despite refresh failure');
+      assert.equal(state.notice, 'unavailable');
+      await f.controller.retry(); f.controller.edit({ body: 'Another draft' }); await f.controller.reply();
+      assert.equal(f.calls.filter(call => call.operation === 'replyRequester').length, 1);
     });
-    return { controller, server, calls, result };
-  }
-  function empty(controller) {
-    const value = controller.getSnapshot();
-    assert.equal(value.binding, null); assert.equal(value.view, null); assert.deepEqual(value.tickets, []);
-    assert.equal(value.body, ''); assert.equal(value.subject, ''); assert.equal(value.access, null);
-  }
 
-  test('staff/customer routes use independent reads and requester mutations remain independent of Admin identity', async () => {
-    const staff = fixture(); await staff.controller.open(binding('staff'), id);
-    assert.equal(staff.calls[0].operation, 'readStaff');
-    const customer = fixture({ read: (_input, _signal, _server, result) => {
-      const view = result('read', {}); view.permissions.assign = true; view.permissions.resolve = true; return view;
-    } });
-    customer.server.ticket.status = 'resolved'; await customer.controller.open(binding(), id);
-    await customer.controller.assign(); await customer.controller.resolve();
-    customer.controller.edit({ body: 'An account question' }); await customer.controller.reply(); await customer.controller.reopen();
-    assert.equal(customer.calls.some(call => call.operation === 'assign' || call.operation === 'resolve'), false);
-    assert.ok(customer.calls.some(call => call.operation === 'replyRequester'));
-    assert.ok(customer.calls.some(call => call.operation === 'reopen'));
-    const lost = fixture({ readStaff: async () => { throw fail(403); } });
-    await lost.controller.open(binding('staff'), id); empty(lost.controller);
-    assert.deepEqual(lost.calls.map(call => call.operation), ['readStaff']);
-  });
-
-  test('late success and late denial from an old account cannot replace a current binding', async () => {
-    for (const rejected of [false, true]) {
-      const gate = deferred(); let reads = 0;
-      const f = fixture({ listOwn: (_input, _signal, _server, result) => ++reads === 1 ? gate.promise : result('listOwn', {}) });
-      const old = f.controller.open(binding());
-      f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
-      await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
-      if (rejected) gate.reject(fail(401)); else gate.resolve({ viewerUserId: 'synthetic-a', viewerSessionId: 'synthetic-session-a', tickets: [], nextAfterId: null });
-      await old;
-      assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
-      assert.equal(f.calls[0].signal.aborted, true); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    }
-  });
-
-  test('viewer and native-session changes clear content before reentrant parent callbacks', async () => {
-    for (const field of ['viewerUserId', 'viewerSessionId']) {
-      let controller, observed = 0;
-      const f = fixture({ read: (_input, _signal, _server, result) => ({ ...result('read', {}), [field]: 'another-binding' }) }, {
-        onViewerChanged() { observed++; empty(controller); controller.conceal(); },
-      }); controller = f.controller;
-      await controller.open(binding(), id); empty(controller); assert.equal(observed, 1);
-    }
-  });
-
-  test('an uncertain write freezes one exact payload and never sends an edited draft or automatic retry', async () => {
-    let attempts = 0;
-    const f = fixture({ replyRequester: (input, _signal, _server, result) => {
-      if (++attempts === 1) throw fail(503); return result('replyRequester', input);
-    } });
-    await f.controller.open(binding(), id); f.controller.edit({ body: '  Original\r\nmessage  ' });
-    await f.controller.reply(); assert.equal(f.controller.getSnapshot().uncertain, true);
-    f.controller.edit({ body: 'Changed after uncertainty' }); await f.controller.reply();
-    assert.equal(f.calls.filter(call => call.operation === 'replyRequester').length, 1);
-    const destination = await f.controller.retry();
-    assert.equal(destination, null, 'A reply retry must not request creation navigation');
-    const sent = f.calls.filter(call => call.operation === 'replyRequester');
-    assert.equal(sent.length, 2); assert.deepEqual(sent[0].input, sent[1].input);
-    assert.equal(sent[0].input.body, 'Original\nmessage'); assert.equal(sent[0].input.expectedViewerUserId, 'synthetic-a');
-    assert.equal(f.controller.getSnapshot().uncertain, false);
-  });
-
-  test('a reply beyond the first page retains loaded history and its acknowledged message with an honest unread cursor', async () => {
-    let count = 100;
-    let replyBody = '';
-    const makeMessage = (number, body = number === 101 && replyBody ? replyBody : `Synthetic retained message ${number}`) => ({ id: `synthetic-message-${number}`,
-      number: String(number), body, author: { userId: 'synthetic-a', fullName: 'Synthetic requester', role: 'requester' },
-      createdAt: '2026-11-09T12:00:00.000Z' });
-    const f = fixture({
-      read: (input, _signal, _server, result) => {
-        const after = Number(input.after ?? 0), end = Math.min(after + 25, count);
-        return { ...result('read', input), messages: Array.from({ length: end - after }, (_, i) => makeMessage(after + i + 1)),
-          nextAfter: end < count ? String(end) : null };
-      },
-      replyRequester: (input, _signal, server, result) => {
-        count++; server.ticket.revision++; replyBody = input.body;
-        return { ...result('replyRequester', input), message: makeMessage(count, input.body) };
-      },
+    test('an admitted requester can compose and create while history is still pending', async () => {
+      const history = deferred();
+      const f = fixture({ listOwn: () => history.promise });
+      const opening = f.controller.open(binding());
+      assert.equal(f.controller.getSnapshot().phase, 'ready');
+      assert.equal(f.controller.getSnapshot().history, 'loading');
+      f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
+      assert.equal(await f.controller.create(), id);
+      assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create']);
+      assert.equal(f.calls[0].signal.aborted, true);
+      history.resolve(f.result('listOwn', {})); await opening;
+      assert.deepEqual(f.controller.getSnapshot().tickets, []);
+      assert.equal(f.controller.getSnapshot().notice, 'saved');
     });
-    await f.controller.open(binding(), id);
-    assert.equal(f.controller.getSnapshot().view.messages.length, 25);
-    f.controller.edit({ body: 'The acknowledged newest reply' }); await f.controller.reply();
-    let view = f.controller.getSnapshot().view;
-    assert.equal(view.messages.length, 51);
-    assert.equal(view.messages[0].number, '1'); assert.equal(view.messages.at(-1).number, '101');
-    assert.equal(view.messages.at(-1).body, 'The acknowledged newest reply');
-    assert.equal(view.nextAfter, '50', 'The acknowledged tail must not skip unread messages51–100');
-    while (f.controller.getSnapshot().view.nextAfter) await f.controller.moreMessages();
-    view = f.controller.getSnapshot().view;
-    assert.equal(view.messages.length, 101); assert.equal(view.nextAfter, null);
-    assert.deepEqual(view.messages.map(message => message.number), Array.from({ length: 101 }, (_, i) => String(i + 1)));
-    assert.equal(view.messages.filter(message => message.number === '101').length, 1);
-    assert.equal(view.messages.at(-1).body, 'The acknowledged newest reply');
-  });
 
-  test('failed post-reply refresh preserves the acknowledgement without making the confirmed write uncertain', async () => {
-    let reads = 0;
-    const f = fixture({ read: (input, _signal, _server, result) => {
-      if (++reads === 2) throw fail(503); return result('read', input);
-    } });
-    await f.controller.open(binding(), id);
-    f.controller.edit({ body: 'Confirmed despite refresh failure' }); await f.controller.reply();
-    const state = f.controller.getSnapshot();
-    assert.equal(state.phase, 'ready'); assert.equal(state.uncertain, false); assert.equal(state.refreshRequired, true);
-    assert.equal(state.view.messages.at(-1).body, 'Confirmed despite refresh failure');
-    assert.equal(state.notice, 'unavailable');
-    await f.controller.retry(); f.controller.edit({ body: 'Another draft' }); await f.controller.reply();
-    assert.equal(f.calls.filter(call => call.operation === 'replyRequester').length, 1);
-  });
+    test('a failed history request can be retried without clearing the current draft, and denial still conceals', async () => {
+      const history = deferred(); let attempts = 0;
+      const f = fixture({ listOwn: (input, _signal, _server, result) => {
+        if (++attempts === 1) return history.promise;
+        if (attempts === 3) throw fail(403);
+        return result('listOwn', input);
+      } });
+      const opening = f.controller.open(binding());
+      f.controller.edit({ subject: 'Unsent subject', body: 'Unsent body' });
+      history.reject(fail(503)); await opening;
+      assert.equal(f.controller.getSnapshot().phase, 'ready');
+      assert.equal(f.controller.getSnapshot().history, 'unavailable');
+      await f.controller.refresh();
+      assert.equal(f.controller.getSnapshot().history, 'ready');
+      assert.equal(f.controller.getSnapshot().subject, 'Unsent subject');
+      assert.equal(f.controller.getSnapshot().body, 'Unsent body');
+      await f.controller.refresh();
+      empty(f.controller);
+      assert.equal(f.controller.getSnapshot().notice, 'accessLost');
+    });
 
-  test('an admitted requester can compose and create while history is still pending', async () => {
-    const history = deferred();
-    const f = fixture({ listOwn: () => history.promise });
-    const opening = f.controller.open(binding());
-    assert.equal(f.controller.getSnapshot().phase, 'ready');
-    assert.equal(f.controller.getSnapshot().history, 'loading');
-    f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
-    assert.equal(await f.controller.create(), id);
-    assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create']);
-    assert.equal(f.calls[0].signal.aborted, true);
-    history.resolve(f.result('listOwn', {})); await opening;
-    assert.deepEqual(f.controller.getSnapshot().tickets, []);
-    assert.equal(f.controller.getSnapshot().notice, 'saved');
-  });
-
-  test('a failed history request can be retried without clearing the current draft, and denial still conceals', async () => {
-    const history = deferred(); let attempts = 0;
-    const f = fixture({ listOwn: (input, _signal, _server, result) => {
-      if (++attempts === 1) return history.promise;
-      if (attempts === 3) throw fail(403);
-      return result('listOwn', input);
-    } });
-    const opening = f.controller.open(binding());
-    f.controller.edit({ subject: 'Unsent subject', body: 'Unsent body' });
-    history.reject(fail(503)); await opening;
-    assert.equal(f.controller.getSnapshot().phase, 'ready');
-    assert.equal(f.controller.getSnapshot().history, 'unavailable');
-    await f.controller.refresh();
-    assert.equal(f.controller.getSnapshot().history, 'ready');
-    assert.equal(f.controller.getSnapshot().subject, 'Unsent subject');
-    assert.equal(f.controller.getSnapshot().body, 'Unsent body');
-    await f.controller.refresh();
-    empty(f.controller);
-    assert.equal(f.controller.getSnapshot().notice, 'accessLost');
-  });
-
-  test('an uncertain creation retry returns its validated new ticket destination without rereading history', async () => {
-    let attempts = 0;
-    const f = fixture({ create: (input, _signal, _server, result) => {
-      if (++attempts === 1) throw fail(503); return result('create', input);
-    } });
-    await f.controller.open(binding());
-    f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
-    assert.equal(await f.controller.create(), null);
-    assert.equal(f.controller.getSnapshot().uncertain, true);
-    assert.equal(await f.controller.retry(), id);
-    assert.equal(f.controller.getSnapshot().phase, 'ready');
-    const sent = f.calls.filter(call => call.operation === 'create');
-    assert.equal(sent.length, 2); assert.deepEqual(sent[0].input, sent[1].input);
-    assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create', 'create']);
-  });
-
-  test('a late create or retry receipt cannot navigate a different account', async () => {
-    for (const retry of [false, true]) {
-      const receipt = deferred(); let attempts = 0, oldResult;
+    test('an uncertain creation retry returns its validated new ticket destination without rereading history', async () => {
+      let attempts = 0;
       const f = fixture({ create: (input, _signal, _server, result) => {
-        if (++attempts === 1 && retry) throw fail(503);
-        oldResult = result('create', input); return receipt.promise;
+        if (++attempts === 1) throw fail(503); return result('create', input);
       } });
       await f.controller.open(binding());
-      f.controller.edit({ subject: 'Synthetic A subject', body: 'Synthetic A body' });
-      const first = f.controller.create();
-      if (retry) assert.equal(await first, null);
-      const creating = retry ? f.controller.retry() : first;
-      const request = f.calls.at(-1);
-      assert.equal(request.operation, 'create');
-      f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
-      f.server.ticket = { ...row(), id: otherId, subject: 'Synthetic B subject',
-        requester: { userId: 'synthetic-b', fullName: 'Synthetic B requester', role: 'requester' } };
-      await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
-      assert.equal(request.signal.aborted, true);
-      receipt.resolve(oldResult);
-      assert.equal(await creating, null, 'A late receipt cannot navigate a newly admitted account');
-      assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
-      assert.equal(f.controller.getSnapshot().tickets[0].id, otherId);
-    }
-  });
+      f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
+      assert.equal(await f.controller.create(), null);
+      assert.equal(f.controller.getSnapshot().uncertain, true);
+      assert.equal(await f.controller.retry(), id);
+      assert.equal(f.controller.getSnapshot().phase, 'ready');
+      const sent = f.calls.filter(call => call.operation === 'create');
+      assert.equal(sent.length, 2); assert.deepEqual(sent[0].input, sent[1].input);
+      assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create', 'create']);
+    });
 
-  test('duplicate submit is blocked and concealment aborts a pending write without replay', async () => {
-    const gate = deferred();
-    const f = fixture({ create: () => gate.promise }); await f.controller.open(binding());
-    f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
-    const creating = f.controller.create(); await f.controller.create();
-    assert.equal(f.calls.filter(call => call.operation === 'create').length, 1);
-    const sent = f.calls.find(call => call.operation === 'create');
-    f.controller.conceal(); empty(f.controller); assert.equal(sent.signal.aborted, true);
-    gate.resolve(f.result('create', sent.input)); await creating; empty(f.controller);
-    await f.controller.open(binding()); assert.equal(f.calls.filter(call => call.operation === 'create').length, 1);
-  });
-
-  test('mismatched mutation action, ticket, access target or approval state is never confirmed', async () => {
-    for (const change of [{ action: 'ticket.resolved' }, { ticketId: otherId }, { ticketId: 'not-a-uuid' }]) {
-      const f = fixture({ replyRequester: (input, _signal, _server, result) => ({ ...result('replyRequester', input), ...change }) });
-      await f.controller.open(binding(), id); f.controller.edit({ body: 'Synthetic body' }); await f.controller.reply(); empty(f.controller);
-      assert.notEqual(f.controller.getSnapshot().notice, 'saved');
-    }
-    for (const change of [{ targetUserId: 'wrong-target' }, { approved: false }, { membershipRevision: 99 }, { action: 'staff.revoked' }]) {
-      const f = fixture({ setAccess: (input, _signal, _server, result) => ({ ...result('setAccess', input), ...change }) });
-      await f.controller.open(binding('staff')); await f.controller.loadAccess();
-      await f.controller.setAccess(f.controller.getSnapshot().access.members[0]); empty(f.controller);
-      assert.notEqual(f.controller.getSnapshot().notice, 'saved');
-    }
-  });
-
-  test('late mutation viewer/session mismatch clears saved drafts and current permissions', async () => {
-    for (const field of ['viewerUserId', 'viewerSessionId']) {
-      const f = fixture({ replyRequester: (input, _signal, _server, result) => ({ ...result('replyRequester', input), [field]: 'changed' }) });
-      await f.controller.open(binding(), id); f.controller.edit({ body: 'Synthetic body' }); await f.controller.reply(); empty(f.controller);
-    }
-  });
-
-  test('conflicts require refresh and do not silently replace the frozen action with current revisions', async () => {
-    const f = fixture({ resolve: async () => { throw fail(409); } }); await f.controller.open(binding('staff'), id);
-    await f.controller.resolve(); assert.equal(f.controller.getSnapshot().notice, 'changed');
-    await f.controller.retry(); await f.controller.resolve();
-    assert.equal(f.calls.filter(call => call.operation === 'resolve').length, 1);
-    await f.controller.refresh(); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    assert.equal(f.controller.getSnapshot().notice, null);
-  });
-
-  test('assignment and eligibility commands bind actor and selected target generations', async () => {
-    const f = fixture(); await f.controller.open(binding('staff'), id); await f.controller.loadStaff();
-    f.controller.edit({ selectedStaff: 'synthetic-staff' }); await f.controller.assign();
-    const assigned = f.calls.find(call => call.operation === 'assign').input;
-    assert.equal(assigned.expectedRevision, 1); assert.equal(assigned.staffRevision, 1); assert.equal(assigned.membershipRevision, 1);
-    assert.equal(assigned.targetStaffRevision, 2); assert.equal(assigned.targetMembershipRevision, 3);
-    await f.controller.open(binding('staff')); await f.controller.loadAccess();
-    const target = f.controller.getSnapshot().access.members[0]; await f.controller.setAccess(target);
-    const changed = f.calls.find(call => call.operation === 'setAccess').input;
-    assert.equal(changed.expectedRevision, 0); assert.equal(changed.targetMembershipRevision, 1); assert.equal(changed.approved, true);
-  });
-
-  test('a parent concealing during loading prevents a subsequent request', async () => {
-    const f = fixture();
-    f.controller.subscribe(() => { if (f.controller.getSnapshot().history === 'loading') f.controller.conceal(); });
-    await f.controller.open(binding()); empty(f.controller); assert.equal(f.calls.length, 0);
-  });
-
-  test('each visibility listener order waits for parent admission and loads only the selected thread', async () => {
-    for (const parentFirst of [true, false]) {
-      const f = fixture(), initial = binding('staff');
-      const listeners = new Set(), visibilityListeners = new Set();
-      let current = initial, admission = deferred(), returns = 0;
-      const visibility = { hidden: false, addEventListener(_type, fn) { visibilityListeners.add(fn); },
-        removeEventListener(_type, fn) { visibilityListeners.delete(fn); } };
-      const publish = binding => { current = binding; listeners.forEach(fn => fn()); };
-      function onParentVisibility() {
-        if (visibility.hidden) publish(null);
-        else { returns++; void admission.promise.then(publish); }
+    test('a late create or retry receipt cannot navigate a different account', async () => {
+      for (const retry of [false, true]) {
+        const receipt = deferred(); let attempts = 0, oldResult;
+        const f = fixture({ create: (input, _signal, _server, result) => {
+          if (++attempts === 1 && retry) throw fail(503);
+          oldResult = result('create', input); return receipt.promise;
+        } });
+        await f.controller.open(binding());
+        f.controller.edit({ subject: 'Synthetic A subject', body: 'Synthetic A body' });
+        const first = f.controller.create();
+        if (retry) assert.equal(await first, null);
+        const creating = retry ? f.controller.retry() : first;
+        const request = f.calls.at(-1);
+        assert.equal(request.operation, 'create');
+        f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
+        f.server.ticket = { ...row(), id: otherId, subject: 'Synthetic B subject',
+          requester: { userId: 'synthetic-b', fullName: 'Synthetic B requester', role: 'requester' } };
+        await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
+        assert.equal(request.signal.aborted, true);
+        receipt.resolve(oldResult);
+        assert.equal(await creating, null, 'A late receipt cannot navigate a newly admitted account');
+        assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
+        assert.equal(f.controller.getSnapshot().tickets[0].id, otherId);
       }
-      const parent = { binding: () => current, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    });
+
+    test('duplicate submit is blocked and concealment aborts a pending write without replay', async () => {
+      const gate = deferred();
+      const f = fixture({ create: () => gate.promise }); await f.controller.open(binding());
+      f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
+      const creating = f.controller.create(); await f.controller.create();
+      assert.equal(f.calls.filter(call => call.operation === 'create').length, 1);
+      const sent = f.calls.find(call => call.operation === 'create');
+      f.controller.conceal(); empty(f.controller); assert.equal(sent.signal.aborted, true);
+      gate.resolve(f.result('create', sent.input)); await creating; empty(f.controller);
+      await f.controller.open(binding()); assert.equal(f.calls.filter(call => call.operation === 'create').length, 1);
+    });
+
+    test('mismatched mutation action, ticket, access target or approval state is never confirmed', async () => {
+      for (const change of [{ action: 'ticket.resolved' }, { ticketId: otherId }, { ticketId: 'not-a-uuid' }]) {
+        const f = fixture({ replyRequester: (input, _signal, _server, result) => ({ ...result('replyRequester', input), ...change }) });
+        await f.controller.open(binding(), id); f.controller.edit({ body: 'Synthetic body' }); await f.controller.reply(); empty(f.controller);
+        assert.notEqual(f.controller.getSnapshot().notice, 'saved');
+      }
+      for (const change of [{ targetUserId: 'wrong-target' }, { approved: false }, { membershipRevision: 99 }, { action: 'staff.revoked' }]) {
+        const f = fixture({ setAccess: (input, _signal, _server, result) => ({ ...result('setAccess', input), ...change }) });
+        await f.controller.open(binding('staff')); await f.controller.loadAccess();
+        await f.controller.setAccess(f.controller.getSnapshot().access.members[0]); empty(f.controller);
+        assert.notEqual(f.controller.getSnapshot().notice, 'saved');
+      }
+    });
+
+    test('late mutation viewer/session mismatch clears saved drafts and current permissions', async () => {
+      for (const field of ['viewerUserId', 'viewerSessionId']) {
+        const f = fixture({ replyRequester: (input, _signal, _server, result) => ({ ...result('replyRequester', input), [field]: 'changed' }) });
+        await f.controller.open(binding(), id); f.controller.edit({ body: 'Synthetic body' }); await f.controller.reply(); empty(f.controller);
+      }
+    });
+
+    test('conflicts require refresh and do not silently replace the frozen action with current revisions', async () => {
+      const f = fixture({ resolve: async () => { throw fail(409); } }); await f.controller.open(binding('staff'), id);
+      await f.controller.resolve(); assert.equal(f.controller.getSnapshot().notice, 'changed');
+      await f.controller.retry(); await f.controller.resolve();
+      assert.equal(f.calls.filter(call => call.operation === 'resolve').length, 1);
+      await f.controller.refresh(); assert.equal(f.controller.getSnapshot().phase, 'ready');
+      assert.equal(f.controller.getSnapshot().notice, null);
+    });
+
+    test('assignment and eligibility commands bind actor and selected target generations', async () => {
+      const f = fixture(); await f.controller.open(binding('staff'), id); await f.controller.loadStaff();
+      f.controller.edit({ selectedStaff: 'synthetic-staff' }); await f.controller.assign();
+      const assigned = f.calls.find(call => call.operation === 'assign').input;
+      assert.equal(assigned.expectedRevision, 1); assert.equal(assigned.staffRevision, 1); assert.equal(assigned.membershipRevision, 1);
+      assert.equal(assigned.targetStaffRevision, 2); assert.equal(assigned.targetMembershipRevision, 3);
+      await f.controller.open(binding('staff')); await f.controller.loadAccess();
+      const target = f.controller.getSnapshot().access.members[0]; await f.controller.setAccess(target);
+      const changed = f.calls.find(call => call.operation === 'setAccess').input;
+      assert.equal(changed.expectedRevision, 0); assert.equal(changed.targetMembershipRevision, 1); assert.equal(changed.approved, true);
+    });
+
+    test('a parent concealing during loading prevents a subsequent request', async () => {
+      const f = fixture();
+      f.controller.subscribe(() => { if (f.controller.getSnapshot().history === 'loading') f.controller.conceal(); });
+      await f.controller.open(binding()); empty(f.controller); assert.equal(f.calls.length, 0);
+    });
+
+    test('each visibility listener order waits for parent admission and loads only the selected thread', async () => {
+      for (const parentFirst of [true, false]) {
+        const f = fixture(), initial = binding('staff');
+        const listeners = new Set(), visibilityListeners = new Set();
+        let current = initial, admission = deferred(), returns = 0;
+        const visibility = { hidden: false, addEventListener(_type, fn) { visibilityListeners.add(fn); },
+          removeEventListener(_type, fn) { visibilityListeners.delete(fn); } };
+        const publish = binding => { current = binding; listeners.forEach(fn => fn()); };
+        function onParentVisibility() {
+          if (visibility.hidden) publish(null);
+          else { returns++; void admission.promise.then(publish); }
+        }
+        const parent = { binding: () => current, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+          conceal() { assert.fail('Support does not own parent concealment'); },
+          async resume() { assert.fail('Support does not request foreground admission'); }, deny() {} };
+        if (parentFirst) visibilityListeners.add(onParentVisibility);
+        const stop = connectGeneralSupportBoundary(parent, f.controller, id, visibility);
+        if (!parentFirst) visibilityListeners.add(onParentVisibility);
+        const flush = () => new Promise(resolve => globalThis.setImmediate(resolve));
+        const show = visible => { visibility.hidden = !visible; visibilityListeners.forEach(fn => fn()); };
+        await flush(); assert.equal(f.controller.getSnapshot().phase, 'ready');
+        show(false); empty(f.controller);
+        show(true); await flush(); empty(f.controller);
+        admission.resolve(null); await flush(); empty(f.controller);
+        assert.deepEqual(f.calls.map(call => call.operation), ['readStaff']);
+
+        admission = deferred();
+        show(false); show(true);
+        admission.resolve(initial); await flush();
+        assert.equal(f.controller.getSnapshot().phase, 'ready');
+        assert.equal(returns, 2);
+        assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['readStaff', id], ['readStaff', id]]);
+        publish(null); empty(f.controller);
+        stop(); empty(f.controller); assert.equal(listeners.size, 0); assert.equal(visibilityListeners.size, 1);
+      }
+    });
+
+    test('a visibility event alone cannot reopen from a cached parent binding', async () => {
+      const f = fixture(); let current = binding(), parentChanged, visibilityChanged;
+      const parent = { binding: () => current, subscribe(fn) { parentChanged = fn; return () => {}; },
         conceal() { assert.fail('Support does not own parent concealment'); },
         async resume() { assert.fail('Support does not request foreground admission'); }, deny() {} };
-      if (parentFirst) visibilityListeners.add(onParentVisibility);
+      const visibility = { hidden: false, addEventListener(_type, fn) { visibilityChanged = fn; }, removeEventListener() {} };
       const stop = connectGeneralSupportBoundary(parent, f.controller, id, visibility);
-      if (!parentFirst) visibilityListeners.add(onParentVisibility);
       const flush = () => new Promise(resolve => globalThis.setImmediate(resolve));
-      const show = visible => { visibility.hidden = !visible; visibilityListeners.forEach(fn => fn()); };
       await flush(); assert.equal(f.controller.getSnapshot().phase, 'ready');
-      show(false); empty(f.controller);
-      show(true); await flush(); empty(f.controller);
-      admission.resolve(null); await flush(); empty(f.controller);
-      assert.deepEqual(f.calls.map(call => call.operation), ['readStaff']);
+      visibility.hidden = true; visibilityChanged(); empty(f.controller);
+      visibility.hidden = false; visibilityChanged(); await flush(); empty(f.controller);
+      assert.equal(f.calls.length, 1);
+      current = null; parentChanged();
+      current = binding(); parentChanged(); await flush();
+      assert.equal(f.controller.getSnapshot().phase, 'ready'); assert.equal(f.calls.length, 2);
+      stop();
+    });
 
-      admission = deferred();
-      show(false); show(true);
-      admission.resolve(initial); await flush();
+    test('a disposed mount cannot open a ticket when the effect is replayed', async () => {
+      const f = fixture(), current = binding();
+      const parent = { binding: () => current, subscribe() { return () => {}; }, conceal() {}, async resume() {}, deny() {} };
+      connectGeneralSupportBoundary(parent, f.controller, id)();
+      const stop = connectGeneralSupportBoundary(parent, f.controller, id);
+      await new Promise(resolve => globalThis.setImmediate(resolve));
+      assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['read', id]]);
       assert.equal(f.controller.getSnapshot().phase, 'ready');
-      assert.equal(returns, 2);
-      assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['readStaff', id], ['readStaff', id]]);
-      publish(null); empty(f.controller);
-      stop(); empty(f.controller); assert.equal(listeners.size, 0); assert.equal(visibilityListeners.size, 1);
+      stop();
+    });
+  });
+
+  describe('Signed-in HTTP client', { concurrency: false }, async () => {
+    const { Response, AbortController, TextEncoder } = globalThis;
+
+    const output = await compileSource('http-client');
+    const loaded = { exports: {} };
+    new Function('module', 'exports', output)(loaded, loaded.exports);
+    const { createGeneralSupportClient, GeneralSupportRequestError } = loaded.exports;
+    const viewer = { viewerUserId: 'synthetic-requester', viewerSessionId: 'synthetic-session' };
+    const list = () => ({ ...viewer, tickets: [], nextAfterId: null });
+    async function withFetch(fetch, work) {
+      const previous = globalThis.fetch; globalThis.fetch = fetch;
+      try { await work(); } finally { globalThis.fetch = previous; }
     }
+    const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+
+    test('support transport keeps cookies on an exact local endpoint and projects operation fields', async () => {
+      for (const endpoint of ['https://example.invalid/api', '//example.invalid/api', '/api/../support', '/api/support?x=1', '/api/support#x']) {
+        assert.throws(() => createGeneralSupportClient(endpoint));
+      }
+      await withFetch(async (url, options) => {
+        assert.equal(url, '/api/general-support');
+        assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
+        assert.deepEqual(JSON.parse(options.body), { operation: 'listOwn', input: { limit: 25 } });
+        return json({ data: list() });
+      }, async () => {
+        const result = await createGeneralSupportClient().request('listOwn', { limit: 25, actorUserId: 'forged', emailVerified: true, role: 'admin' });
+        assert.deepEqual(result, list());
+      });
+    });
+
+    test('every result requires actual viewer user and session binding and the expected DTO', async () => {
+      for (const result of [{ tickets: [], nextAfterId: null }, { ...list(), viewerSessionId: '' },
+        { ...list(), tickets: [{ id: 'malformed' }] }, { ...list(), nativeToken: 'must-not-enter-the-store' }]) {
+        await withFetch(async () => json({ data: result }), async () => {
+          await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
+        });
+      }
+    });
+
+    test('remote error prose never replaces local catalog copy; redirects and HTML fail closed', async () => {
+      await withFetch(async () => json({ code: 'GENERAL_SUPPORT_CHANGED', message: 'untrusted remote prose' }, 409), async () => {
+        await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => {
+          assert.ok(error instanceof GeneralSupportRequestError); assert.equal(error.statusCode, 409);
+          assert.equal(error.code, 'GENERAL_SUPPORT_CHANGED'); assert.doesNotMatch(error.message, /untrusted/); return true;
+        });
+      });
+      for (const response of [new Response('<p>not JSON</p>', { headers: { 'content-type': 'text/html' } }),
+        Object.defineProperty(json({ data: list() }), 'redirected', { value: true })]) {
+        await withFetch(async () => response, async () => {
+          await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
+        });
+      }
+    });
+
+    test('the response reader enforces its JSON expansion budget and honors cancellation', async () => {
+      await withFetch(async () => new Response(new Uint8Array(12_582_913), { headers: { 'content-type': 'application/json' } }), async () => {
+        await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
+      });
+      const abort = new AbortController();
+      await withFetch(async () => { abort.abort(); return json({ data: list() }); }, async () => {
+        await assert.rejects(createGeneralSupportClient().request('listOwn', {}, abort.signal), error => error.name === 'AbortError');
+      });
+    });
+
+    test('a full valid message page remains readable when JSON escapes expand its wire size', async () => {
+      const now = '2026-11-09T12:00:00.000Z';
+      const body = '\u0001'.repeat(32767) + 'x';
+      const author = { userId: viewer.viewerUserId, fullName: '\u0001'.repeat(4095) + 'x', role: 'requester' };
+      const data = { ...viewer,
+        ticket: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', subject: 'Synthetic response size check',
+          status: 'open', revision: 50, requester: author, assignee: null,
+          createdAt: now, updatedAt: now, resolvedAt: null },
+        messages: Array.from({ length: 50 }, (_, index) => ({
+          id: `cccccccc-cccc-4ccc-8ccc-${String(index + 1).padStart(12, '0')}`,
+          number: String(index + 1), body, author, createdAt: now,
+        })), nextAfter: null,
+        permissions: { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false },
+      };
+      const wire = JSON.stringify({ data });
+      assert.ok(new TextEncoder().encode(wire).length > 11_000_000);
+      await withFetch(async () => new Response(wire, { headers: { 'content-type': 'application/json' } }), async () => {
+        const read = await createGeneralSupportClient().request('read', { ticketId: data.ticket.id, limit: 50 });
+        assert.equal(read.messages.length, 50);
+        assert.equal(read.messages[49].body, body);
+      });
+    });
   });
+}
 
-  test('a visibility event alone cannot reopen from a cached parent binding', async () => {
-    const f = fixture(); let current = binding(), parentChanged, visibilityChanged;
-    const parent = { binding: () => current, subscribe(fn) { parentChanged = fn; return () => {}; },
-      conceal() { assert.fail('Support does not own parent concealment'); },
-      async resume() { assert.fail('Support does not request foreground admission'); }, deny() {} };
-    const visibility = { hidden: false, addEventListener(_type, fn) { visibilityChanged = fn; }, removeEventListener() {} };
-    const stop = connectGeneralSupportBoundary(parent, f.controller, id, visibility);
-    const flush = () => new Promise(resolve => globalThis.setImmediate(resolve));
-    await flush(); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    visibility.hidden = true; visibilityChanged(); empty(f.controller);
-    visibility.hidden = false; visibilityChanged(); await flush(); empty(f.controller);
-    assert.equal(f.calls.length, 1);
-    current = null; parentChanged();
-    current = binding(); parentChanged(); await flush();
-    assert.equal(f.controller.getSnapshot().phase, 'ready'); assert.equal(f.calls.length, 2);
-    stop();
-  });
-
-  test('a disposed mount cannot open a ticket when the effect is replayed', async () => {
-    const f = fixture(), current = binding();
-    const parent = { binding: () => current, subscribe() { return () => {}; }, conceal() {}, async resume() {}, deny() {} };
-    connectGeneralSupportBoundary(parent, f.controller, id)();
-    const stop = connectGeneralSupportBoundary(parent, f.controller, id);
-    await new Promise(resolve => globalThis.setImmediate(resolve));
-    assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['read', id]]);
-    assert.equal(f.controller.getSnapshot().phase, 'ready');
-    stop();
-  });
-});
-
-describe('Signed-in HTTP client', { concurrency: false }, async () => {
-  const { Response, AbortController, TextEncoder } = globalThis;
-
-  const output = await compileSource('http-client');
-  const loaded = { exports: {} };
-  new Function('module', 'exports', output)(loaded, loaded.exports);
-  const { createGeneralSupportClient, GeneralSupportRequestError } = loaded.exports;
-  const viewer = { viewerUserId: 'synthetic-requester', viewerSessionId: 'synthetic-session' };
-  const list = () => ({ ...viewer, tickets: [], nextAfterId: null });
-  async function withFetch(fetch, work) {
-    const previous = globalThis.fetch; globalThis.fetch = fetch;
-    try { await work(); } finally { globalThis.fetch = previous; }
+async function runSupportHttpChecks() {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const requireApp = createRequire(path.join(app, 'package.json'));
+  const ts = requireApp('typescript');
+  const { APIError, isAPIError } = requireApp('better-auth/api');
+  const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, Response, ReadableStream, AbortController } = globalThis;
+  const files = ['configuration/authentication-access', 'server/general-support/http-handler',
+    'server/general-support/route-handler', 'app/api/general-support/route',
+    'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
+    'app/api/general-support/guest/route', 'server/general-support/guest-proof',
+    'server/general-support/mail-origin',
+    'server/mail-worker/wake-relay', 'app/api/mail-worker/wake/route', 'server/mail-worker/admin-status', 'server/staff-workspace/access'];
+  const sourcePaths = files.map(file => [file, path.join(app, 'src', `${file}.ts`)]);
+  for (const file of ['config', 'wake']) {
+    sourcePaths.push([`mail/${file}`, new URL(`../../../../packages/mail/src/${file}.ts`, import.meta.url)]);
   }
-  const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
+  const source = new Map(await Promise.all(sourcePaths.map(async ([name, file]) => [name,
+    ts.transpileModule(await readFile(file, 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText])));
+  const profiles = {
+    local: { origin: 'http://localhost:3000', transport: 'http://localhost:3000', env: {
+      NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
+    }, forwarding: {} },
+    ngrok: { origin: 'https://support-fixture.ngrok-free.dev', transport: 'https://localhost:3000', env: {
+      NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'https://support-fixture.ngrok-free.dev',
+      JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: 'http://localhost:3000',
+    }, forwarding: { 'x-forwarded-host': 'support-fixture.ngrok-free.dev', 'x-forwarded-proto': 'https',
+      'x-forwarded-port': '3000', 'x-forwarded-for': '2001:db8::19' } },
+    deployed: { origin: 'https://jambofinance.com', transport: 'http://0.0.0.0:3000', env: {
+      NODE_ENV: 'production', BETTER_AUTH_URL: 'https://jambofinance.com', HOSTNAME: '0.0.0.0', PORT: '3000',
+    }, forwarding: { 'x-forwarded-host': 'jambofinance.com', 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
+      'x-forwarded-for': '203.0.113.19', 'x-real-ip': '203.0.113.19' } },
+  };
 
-  test('support transport keeps cookies on an exact local endpoint and projects operation fields', async () => {
-    for (const endpoint of ['https://example.invalid/api', '//example.invalid/api', '/api/../support', '/api/support?x=1', '/api/support#x']) {
-      assert.throws(() => createGeneralSupportClient(endpoint));
+  const protectedSettings = ['DATABASE_URL', 'MIGRATION_DATABASE_URL', 'BETTER_AUTH_SECRET', 'AWS_PROFILE'];
+
+  function transportFixture(profile, environment, immediateDeadline, extraProtectedSettings) {
+    const configuration = { ...profiles[profile].env, ...environment };
+    for (const key of [...protectedSettings, ...extraProtectedSettings]) {
+      Object.defineProperty(configuration, key, { get() { return assert.fail(`Transport must not read ${key}`); } });
     }
-    await withFetch(async (url, options) => {
-      assert.equal(url, '/api/general-support');
-      assert.equal(options.credentials, 'same-origin'); assert.equal(options.cache, 'no-store'); assert.equal(options.redirect, 'error');
-      assert.deepEqual(JSON.parse(options.body), { operation: 'listOwn', input: { limit: 25 } });
-      return json({ data: list() });
-    }, async () => {
-      const result = await createGeneralSupportClient().request('listOwn', { limit: 25, actorUserId: 'forged', emailVerified: true, role: 'admin' });
-      assert.deepEqual(result, list());
-    });
-  });
-
-  test('every result requires actual viewer user and session binding and the expected DTO', async () => {
-    for (const result of [{ tickets: [], nextAfterId: null }, { ...list(), viewerSessionId: '' },
-      { ...list(), tickets: [{ id: 'malformed' }] }, { ...list(), nativeToken: 'must-not-enter-the-store' }]) {
-      await withFetch(async () => json({ data: result }), async () => {
-        await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
-      });
+    function evaluate(file, require, fetch = globalThis.fetch) {
+      const loaded = { exports: {} };
+      new Function('module', 'exports', 'require', 'process', 'setTimeout', 'clearTimeout', 'fetch', source.get(file))(
+        loaded, loaded.exports, require, { env: configuration }, immediateDeadline ? (callback, delay) => {
+          assert.equal(delay, 5000); queueMicrotask(callback); return 0;
+        } : setTimeout, immediateDeadline ? () => {} : clearTimeout, fetch);
+      return loaded.exports;
     }
+    const config = evaluate('configuration/authentication-access', specifier => { assert.equal(specifier, 'node:net'); return { isIP }; });
+    return { config, evaluate };
+  }
+
+  describe('Mail origin', () => {
+    const { evaluate } = transportFixture('local', {}, false, []);
+    const mailConfig = evaluate('mail/config', specifier => assert.fail(`Unexpected mail configuration dependency ${specifier}`));
+    const { generalSupportMailOrigin } = evaluate('server/general-support/mail-origin', specifier => {
+      if (specifier === 'server-only') return {};
+      if (specifier === '@jambo-finance/mail/config') return mailConfig;
+      assert.fail(`Mail origin must not load Auth, a database or another dependency: ${specifier}`);
+    });
+
+    test('actual mail-origin helper reads only the explicit outbound portal setting', () => {
+      for (const origin of ['https://shared-support-portal.example.invalid', 'http://localhost:43001']) {
+        const environment = { PUBLIC_APP_ORIGIN: origin };
+        for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'DATABASE_URL', 'MAIL_DELIVERY_KEY', 'AWS_PROFILE']) {
+          Object.defineProperty(environment, key, { get() { return assert.fail(`Outbound origin must not read ${key}`); } });
+        }
+        assert.equal(generalSupportMailOrigin(environment), origin);
+      }
+    });
+
+    test('actual mail-origin helper rejects missing and noncanonical outbound configuration without an Auth fallback', () => {
+      for (const PUBLIC_APP_ORIGIN of [undefined, '', 'https://portal.example.invalid/', 'https://portal.example.invalid/support',
+        'https://portal.example.invalid?ticket=1', 'https://portal.example.invalid#ticket', 'https://user:password@portal.example.invalid',
+        'http://portal.example.invalid', 'file:///private']) {
+        assert.throws(() => generalSupportMailOrigin({ PUBLIC_APP_ORIGIN, BETTER_AUTH_URL: 'https://otherwise-valid-auth.example.invalid' }));
+      }
+    });
   });
 
-  test('remote error prose never replaces local catalog copy; redirects and HTML fail closed', async () => {
-    await withFetch(async () => json({ code: 'GENERAL_SUPPORT_CHANGED', message: 'untrusted remote prose' }, 409), async () => {
-      await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => {
-        assert.ok(error instanceof GeneralSupportRequestError); assert.equal(error.statusCode, 409);
-        assert.equal(error.code, 'GENERAL_SUPPORT_CHANGED'); assert.doesNotMatch(error.message, /untrusted/); return true;
+  function requestHandler(entries, profile, { pathname, operation, headers: defaults }) {
+    return async (options = {}) => {
+      const method = options.method ?? 'POST', spec = profiles[profile];
+      const headers = new Headers({ host: new URL(spec.origin).host, origin: spec.origin, 'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json', ...defaults, ...spec.forwarding, ...options.headers });
+      for (const key of options.omit ?? []) headers.delete(key);
+      const body = ['GET', 'HEAD'].includes(method) ? undefined : options.body ?? JSON.stringify({ operation, input: {} });
+      const request = new Request(`${options.transport ?? spec.transport}${options.path ?? pathname}`, {
+        method, headers, body, signal: options.signal, ...(body instanceof ReadableStream ? { duplex: 'half' } : {}),
       });
-    });
-    for (const response of [new Response('<p>not JSON</p>', { headers: { 'content-type': 'text/html' } }),
-      Object.defineProperty(json({ data: list() }), 'redirected', { value: true })]) {
-      await withFetch(async () => response, async () => {
-        await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
-      });
-    }
-  });
-
-  test('the response reader enforces its JSON expansion budget and honors cancellation', async () => {
-    await withFetch(async () => new Response(new Uint8Array(12_582_913), { headers: { 'content-type': 'application/json' } }), async () => {
-      await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
-    });
-    const abort = new AbortController();
-    await withFetch(async () => { abort.abort(); return json({ data: list() }); }, async () => {
-      await assert.rejects(createGeneralSupportClient().request('listOwn', {}, abort.signal), error => error.name === 'AbortError');
-    });
-  });
-
-  test('a full valid message page remains readable when JSON escapes expand its wire size', async () => {
-    const now = '2026-11-09T12:00:00.000Z';
-    const body = '\u0001'.repeat(32767) + 'x';
-    const author = { userId: viewer.viewerUserId, fullName: '\u0001'.repeat(4095) + 'x', role: 'requester' };
-    const data = { ...viewer,
-      ticket: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', subject: 'Synthetic response size check',
-        status: 'open', revision: 50, requester: author, assignee: null,
-        createdAt: now, updatedAt: now, resolvedAt: null },
-      messages: Array.from({ length: 50 }, (_, index) => ({
-        id: `cccccccc-cccc-4ccc-8ccc-${String(index + 1).padStart(12, '0')}`,
-        number: String(index + 1), body, author, createdAt: now,
-      })), nextAfter: null,
-      permissions: { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false },
+      return entries[method](request);
     };
-    const wire = JSON.stringify({ data });
-    assert.ok(new TextEncoder().encode(wire).length > 11_000_000);
-    await withFetch(async () => new Response(wire, { headers: { 'content-type': 'application/json' } }), async () => {
-      const read = await createGeneralSupportClient().request('read', { ticketId: data.ticket.id, limit: 50 });
-      assert.equal(read.messages.length, 50);
-      assert.equal(read.messages[49].body, body);
+  }
+
+  describe('Signed-in support HTTP', () => {
+    // Actual route entries, configured transport, HTTP handler and streamed body
+    // reader execute. Recording domain services replace native Auth/database work;
+    // their real transactions are exercised separately in the disposable suite.
+    function fixture(profile = 'local', { environment = {}, service, privateImportError, immediateDeadline = false } = {}) {
+      const { config, evaluate } = transportFixture(profile, environment, immediateDeadline,
+        ['AWS_SECRET_ACCESS_KEY']);
+      const state = { privateImports: 0, calls: [], canceled: 0 };
+      const methods = ['createTicket', 'listOwnTickets', 'listStaffTickets', 'readTicket', 'readStaffTicket', 'replyAsRequester',
+        'replyAsStaff', 'assignTicket', 'resolveTicket', 'reopenTicket', 'listAssignableStaff', 'listAccess', 'setAccess'];
+      const services = Object.fromEntries(methods.map(method => [method, async (headers, input) => {
+        state.calls.push({ method, input, cookie: headers.get('cookie') });
+        return service ? service(method, input) : { viewerUserId: 'native-viewer', viewerSessionId: 'native-session', method };
+      }]));
+      const http = evaluate('server/general-support/http-handler', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === 'better-auth/api') return { isAPIError };
+        if (specifier === './tickets') return { createGeneralSupportServices: () => services };
+        assert.fail(`Unexpected HTTP dependency ${specifier}`);
+      });
+      const route = evaluate('server/general-support/route-handler', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === '@/configuration/authentication-access') return config;
+        if (specifier === './http-handler') {
+          state.privateImports++;
+          if (privateImportError) throw new Error('PRIVATE_CONFIGURATION_MUST_NOT_ESCAPE');
+          return http;
+        }
+        assert.fail(`Unexpected route dependency ${specifier}`);
+      });
+      const entries = evaluate('app/api/general-support/route', specifier => {
+        assert.equal(specifier, '@/server/general-support/route-handler'); return route;
+      });
+      const handle = requestHandler(entries, profile, { pathname: '/api/general-support', operation: 'listOwn',
+        headers: { cookie: 'synthetic-native-cookie=opaque' } });
+      return { state, http, handle };
+    }
+
+    test('real route canonicalizes local/ngrok/deployed transport and preserves the request cookie', async () => {
+      for (const profile of Object.keys(profiles)) {
+        const value = fixture(profile), response = await value.handle();
+        assert.equal(response.status, 200, profile); assert.equal(value.state.privateImports, 1);
+        assert.equal(value.state.calls[0].cookie, 'synthetic-native-cookie=opaque');
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal((await response.json()).data.viewerUserId, 'native-viewer');
+      }
+    });
+
+    test('unselected methods/paths, invalid configuration and cross-site transport close before private service import', async () => {
+      for (const profile of Object.keys(profiles)) {
+        for (const method of ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE']) {
+          const value = fixture(profile); assert.equal((await value.handle({ method })).status, 404); assert.equal(value.state.privateImports, 0);
+        }
+        for (const options of [{ path: '/api/general-support/extra' }, { path: '/api/general-support?private=yes' },
+          { path: '/api/general-support#fragment' }, { headers: { origin: 'https://foreign.invalid' } },
+          { headers: { 'sec-fetch-site': 'cross-site' } }, { headers: { host: 'foreign.invalid' } }, { omit: ['origin'] }]) {
+          const value = fixture(profile); assert.equal((await value.handle(options)).status, 404); assert.equal(value.state.privateImports, 0);
+        }
+        const unavailable = fixture(profile, { environment: { BETTER_AUTH_URL: undefined } });
+        assert.equal((await unavailable.handle()).status, 404); assert.equal(unavailable.state.privateImports, 0);
+      }
+      const value = fixture('deployed', { privateImportError: true }), response = await value.handle();
+      assert.equal(response.status, 503); assert.ok(!(await response.text()).includes('PRIVATE_CONFIGURATION'));
+    });
+
+    test('every public operation delegates only its selected input and requires viewer-bound service output', async () => {
+      const reference = fixture();
+      for (const [operation, method] of Object.entries(reference.http.generalSupportOperations)) {
+        const input = { synthetic: operation }, value = fixture();
+        const response = await value.handle({ body: JSON.stringify({ operation, input }) });
+        assert.equal(response.status, 200); assert.deepEqual(value.state.calls.map(call => [call.method, call.input]), [[method, input]]);
+        const data = (await response.json()).data;
+        assert.equal(data.viewerUserId, 'native-viewer'); assert.equal(data.viewerSessionId, 'native-session');
+        for (const unbound of [{}, { viewerUserId: 'native-viewer' }, { viewerSessionId: 'native-session' },
+          { viewerUserId: '', viewerSessionId: 'native-session' }]) {
+          const closed = fixture('local', { service: () => unbound });
+          assert.equal((await closed.handle({ body: JSON.stringify({ operation, input: {} }) })).status, 503);
+        }
+      }
+    });
+
+    test('guest operations, forged envelopes, malformed JSON/UTF8 and excessive streamed bodies do not dispatch', async () => {
+      for (const payload of [null, [], {}, { operation: 'createGuest', input: {} }, { operation: '__proto__', input: {} },
+        { operation: 'listOwn', input: [] }, { operation: 'listOwn', input: {}, actorUserId: 'forged' }]) {
+        const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify(payload) })).status, 400); assert.equal(value.state.calls.length, 0);
+      }
+      for (const body of ['{invalid', new Uint8Array([0xc3, 0x28]), 'x'.repeat(204801)]) {
+        const value = fixture(); assert.equal((await value.handle({ body })).status, 400); assert.equal(value.state.calls.length, 0);
+      }
+      for (const [headers, status] of [[{ 'content-length': '204801' }, 413], [{ 'content-length': 'bad' }, 413],
+        [{ 'content-type': 'text/plain' }, 415], [{ 'content-encoding': 'gzip' }, 415]]) {
+        const value = fixture(); assert.equal((await value.handle({ headers })).status, status); assert.equal(value.state.calls.length, 0);
+      }
+    });
+
+    test('stalled bodies use the actual five-second policy and cancel without domain work', async () => {
+      const value = fixture('local', { immediateDeadline: true });
+      const stream = new ReadableStream({ cancel() { value.state.canceled++; } });
+      assert.equal((await value.handle({ body: stream })).status, 400);
+      assert.equal(value.state.calls.length, 0); assert.ok(value.state.canceled > 0);
+    });
+
+    test('canceled requests never dispatch and service failures expose safe codes only', async () => {
+      const abort = new AbortController(); abort.abort();
+      const canceled = fixture(); assert.equal((await canceled.handle({ signal: abort.signal })).status, 400);
+      assert.equal(canceled.state.calls.length, 0);
+      for (const [error, status, code] of [[new APIError('FORBIDDEN', { code: 'GENERAL_SUPPORT_ACCESS_DENIED', message: 'SECRET_SQL_TEXT' }), 403, 'GENERAL_SUPPORT_ACCESS_DENIED'],
+        [new APIError('CONFLICT', { code: 'REQUEST_KEY_REUSED' }), 409, 'REQUEST_KEY_REUSED'],
+        [new Error('SECRET_SQL_TEXT'), 503, 'GENERAL_SUPPORT_UNAVAILABLE']]) {
+        const value = fixture('local', { service: () => { throw error; } });
+        const response = await value.handle(); assert.equal(response.status, status);
+        assert.deepEqual(await response.json(), { code });
+      }
+      const value = fixture();
+      for (const origin of ['https://foreign.invalid/path', 'http://localhost:3000/', 'file:///private']) {
+        assert.throws(() => value.http.createGeneralSupportRequestHandler({ origin }));
+      }
     });
   });
-});
+
+  describe('Guest support HTTP', () => {
+    const operations = ['challenge', 'verify', 'status', 'create', 'read', 'reply', 'reopen', 'close'];
+    const required = () => ({ scope: 'general-support-guest', state: 'required', serverNow: '2026-11-09T12:00:00.000Z',
+      binding: null, challenge: null, ticketCreated: false });
+
+    // Actual configured transport, public route entry and streamed HTTP handler run.
+    // Only the guest service factory is replaced: this pure test never starts a DB,
+    // reads private configuration or invokes Auth/mail/provider work.
+    function fixture(profile = 'local', { environment = {}, service, privateImportError, immediateDeadline = false } = {}) {
+      const { config, evaluate } = transportFixture(profile, environment, immediateDeadline,
+        ['GENERAL_SUPPORT_PROOF_KEY', 'MAIL_DELIVERY_KEY']);
+      const state = { privateImports: 0, runtimeImports: 0, calls: [], canceled: 0 };
+      const services = Object.fromEntries(operations.map(operation => [operation, async (headers, input, context) => {
+        state.calls.push({ operation, input, context, cookie: headers.get('cookie'), locale: headers.get('x-jambo-finance-locale') });
+        return service ? service(operation, input) : { data: required(), cookie: 'synthetic-guest-cookie=opaque; HttpOnly; Path=/' };
+      }]));
+      const http = evaluate('server/general-support/guest-handler', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === 'node:net') return { isIP };
+        if (specifier === 'better-auth/api') return { isAPIError };
+        assert.fail(`Unexpected guest HTTP dependency ${specifier}`);
+      });
+      const route = evaluate('server/general-support/guest-route-handler', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === '@/configuration/authentication-access') return config;
+        if (specifier === './guest-handler') { state.privateImports++; return http; }
+        if (specifier === './guest-runtime') {
+          state.runtimeImports++;
+          if (privateImportError) throw new Error('PRIVATE_CONFIGURATION_MUST_NOT_ESCAPE');
+          return { createGuestRuntime: async () => services };
+        }
+        assert.fail(`Unexpected guest route dependency ${specifier}`);
+      });
+      const entries = evaluate('app/api/general-support/guest/route', specifier => {
+        assert.equal(specifier, '@/server/general-support/guest-route-handler'); return route;
+      });
+      const handle = requestHandler(entries, profile, { pathname: '/api/general-support/guest', operation: 'status',
+        headers: { cookie: 'synthetic-guest-cookie=opaque; better-auth.session_token=ignored', 'x-jambo-finance-locale': 'sw' } });
+      return { state, http, handle };
+    }
+
+    test('guest route uses canonical local/ngrok/deployed transport and keeps the cookie out of JSON', async () => {
+      for (const profile of Object.keys(profiles)) {
+        const value = fixture(profile), response = await value.handle();
+        assert.equal(response.status, 200, profile); assert.equal(value.state.privateImports, 1); assert.equal(value.state.runtimeImports, 1);
+        assert.equal(value.state.calls[0].context.origin, profiles[profile].origin);
+        assert.equal(value.state.calls[0].context.clientAddress, profile === 'local' ? 'loopback' : profiles[profile].forwarding['x-forwarded-for']);
+        assert.equal(value.state.calls[0].locale, 'sw');
+        assert.equal(value.state.calls[0].cookie, 'synthetic-guest-cookie=opaque; better-auth.session_token=ignored');
+        assert.equal(response.headers.get('set-cookie'), 'synthetic-guest-cookie=opaque; HttpOnly; Path=/');
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+        assert.deepEqual(await response.json(), { data: required() });
+      }
+    });
+
+    test('guest private runtime stays unloaded for unsupported methods/routes/configuration and foreign transport', async () => {
+      for (const profile of Object.keys(profiles)) {
+        for (const method of ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE']) {
+          const value = fixture(profile); assert.equal((await value.handle({ method })).status, 404); assert.equal(value.state.runtimeImports, 0);
+        }
+        for (const options of [{ path: '/api/general-support/guest/extra' }, { path: '/api/general-support/guest?code=000000' },
+          { path: '/api/general-support/guest#fragment' }, { headers: { origin: 'https://foreign.invalid' } },
+          { headers: { 'sec-fetch-site': 'cross-site' } }, { headers: { host: 'foreign.invalid' } }, { omit: ['origin'] }]) {
+          const value = fixture(profile); assert.equal((await value.handle(options)).status, 404); assert.equal(value.state.runtimeImports, 0);
+        }
+        const value = fixture(profile, { environment: { BETTER_AUTH_URL: undefined } });
+        assert.equal((await value.handle()).status, 404); assert.equal(value.state.privateImports, 0); assert.equal(value.state.runtimeImports, 0);
+      }
+      const unavailable = fixture('deployed', { privateImportError: true }), response = await unavailable.handle();
+      assert.equal(response.status, 503); assert.deepEqual(await response.json(), { code: 'GENERAL_GUEST_UNAVAILABLE' });
+    });
+
+    test('all eight guest operations retain exact input and never dispatch an account or recovery operation', async () => {
+      for (const operation of operations) {
+        const value = fixture(), input = { synthetic: operation }, response = await value.handle({ body: JSON.stringify({ operation, input }) });
+        assert.equal(response.status, 200); assert.deepEqual(value.state.calls.map(call => [call.operation, call.input]), [[operation, input]]);
+        for (const data of [undefined, {}, { scope: 'account', viewerUserId: 'forged' }]) {
+          const invalid = fixture('local', { service: () => ({ data }) });
+          assert.equal((await invalid.handle({ body: JSON.stringify({ operation, input: {} }) })).status, 503);
+        }
+      }
+      for (const operation of ['sign-in', 'sign-up', 'recover', 'reset-password', 'listOwn', 'listStaff', '__proto__']) {
+        const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify({ operation, input: {} }) })).status, 400);
+        assert.equal(value.state.calls.length, 0);
+      }
+    });
+
+    test('an opted-in guest status keeps its explicit ticket and the private transport', async () => {
+      const ticketId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const input = { ticketId, includeThread: true };
+      const value = fixture('deployed', { service(operation, received) {
+        assert.equal(operation, 'status'); assert.deepEqual(received, input);
+        return { data: required() };
+      } });
+      const response = await value.handle({ body: JSON.stringify({ operation: 'status', input }) });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal(response.headers.get('set-cookie'), null);
+      assert.deepEqual(await response.json(), { data: required() });
+      assert.deepEqual(value.state.calls.map(call => call.operation), ['status']);
+    });
+
+    test('guest malformed envelopes, UTF8, oversized bodies and unsupported representations never reach proof services', async () => {
+      for (const payload of [null, [], {}, { operation: 'status', input: [] }, { operation: 'status', input: {}, nativeUserId: 'forged' }]) {
+        const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify(payload) })).status, 400); assert.equal(value.state.calls.length, 0);
+      }
+      for (const body of ['{invalid', new Uint8Array([0xc3, 0x28]), 'x'.repeat(204801)]) {
+        const value = fixture(); assert.equal((await value.handle({ body })).status, 400); assert.equal(value.state.calls.length, 0);
+      }
+      for (const [headers, status] of [[{ 'content-length': '204801' }, 413], [{ 'content-length': 'bad' }, 413],
+        [{ 'content-type': 'text/plain' }, 415], [{ 'content-encoding': 'gzip' }, 415]]) {
+        const value = fixture(); assert.equal((await value.handle({ headers })).status, status); assert.equal(value.state.calls.length, 0);
+      }
+      for (const address of ['', '203.0.113.1, 203.0.113.2', '2001:db8::1%eth0', 'not-an-ip']) {
+        const value = fixture('deployed'); assert.notEqual((await value.handle({ headers: { 'x-forwarded-for': address } })).status, 200);
+        assert.equal(value.state.calls.length, 0);
+      }
+    });
+
+    test('guest streamed deadline and request cancellation prevent private service dispatch', async () => {
+      const value = fixture('local', { immediateDeadline: true }), stream = new ReadableStream({ cancel() { value.state.canceled++; } });
+      assert.equal((await value.handle({ body: stream })).status, 400); assert.equal(value.state.calls.length, 0); assert.ok(value.state.canceled > 0);
+      const abort = new AbortController(); abort.abort();
+      const canceled = fixture(); assert.equal((await canceled.handle({ signal: abort.signal })).status, 400); assert.equal(canceled.state.calls.length, 0);
+    });
+
+    test('guest safe failures preserve current cookie on context rejection and bound rate-limit recovery', async () => {
+      for (const [error, status, code] of [[new APIError('FORBIDDEN', { code: 'GENERAL_GUEST_ACCESS_REQUIRED', message: 'SECRET_SQL_TEXT' }), 403, 'GENERAL_GUEST_ACCESS_REQUIRED'],
+        [new APIError('CONFLICT', { code: 'GENERAL_GUEST_CONTEXT_CHANGED' }), 409, 'GENERAL_GUEST_CONTEXT_CHANGED'],
+        [new APIError('TOO_MANY_REQUESTS', { code: 'GENERAL_GUEST_RATE_LIMITED' }), 429, 'GENERAL_GUEST_RATE_LIMITED'],
+        [new APIError('FORBIDDEN', { code: 'NATIVE_ACCOUNT_ERROR' }), 403, 'GENERAL_GUEST_UNAVAILABLE'],
+        [new Error('SECRET_SQL_TEXT'), 503, 'GENERAL_GUEST_UNAVAILABLE']]) {
+        const value = fixture('local', { service: () => { throw error; } }), response = await value.handle();
+        assert.equal(response.status, status); assert.deepEqual(await response.json(), { code });
+        assert.equal(response.headers.get('set-cookie'), null); assert.equal(response.headers.get('retry-after'), status === 429 ? '60' : null);
+      }
+      const value = fixture();
+      for (const origin of ['https://foreign.invalid/path', 'http://localhost:3000/', 'file:///private']) {
+        assert.throws(() => value.http.createGuestRequestHandler({ origin, services: {} }));
+      }
+    });
+  });
+
+  describe('Guest proof', () => {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'require', source.get('server/general-support/guest-proof'))(loaded, loaded.exports, specifier => {
+      if (specifier === 'server-only') return {};
+      if (specifier === '../../database/general-support-access') return {};
+      if (specifier === '../../database/general-support') return {};
+      if (['node:crypto', 'better-auth/api', 'drizzle-orm'].includes(specifier)) return requireApp(specifier);
+      assert.fail(`Unexpected ticket proof dependency ${specifier}`);
+    });
+    const proof = loaded.exports, key = 'synthetic-general-support-proof-key-32-characters';
+
+    test('proof utilities never use Auth cookies; ticket cookies are host-only and HTTPS protected', () => {
+      const nonce = proof.browserNonce();
+      assert.match(nonce, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal(proof.readBrowserNonce(new Headers({ cookie: 'better-auth.session_token=native-private-value' }), 'https://jambofinance.com'), undefined);
+      const cookie = proof.guestCookie('https://jambofinance.com', nonce);
+      assert.match(cookie, /^__Host-jambo-finance-general-support=/);
+      for (const required of ['Path=/', 'HttpOnly', 'SameSite=Strict', 'Max-Age=1800', 'Secure']) assert.ok(cookie.includes(required));
+      assert.ok(!cookie.includes('Domain='));
+      assert.equal(proof.readBrowserNonce(new Headers({ cookie }), 'https://jambofinance.com'), nonce);
+      const local = proof.guestCookie('http://localhost:3000', nonce);
+      assert.ok(!local.startsWith('__Host-')); assert.ok(!local.includes('; Secure')); assert.ok(local.includes('HttpOnly'));
+      assert.match(proof.guestCookie('https://jambofinance.com', '', 0), /Max-Age=0/);
+      assert.throws(() => proof.readBrowserNonce(new Headers({ cookie: `${cookie}; __Host-jambo-finance-general-support=${proof.browserNonce()}` }),
+        'https://jambofinance.com'), error => error.body.code === 'GENERAL_GUEST_BROWSER_REQUIRED');
+    });
+
+    test('HMAC domains separate codes, verification retries and hashed budgets', () => {
+      const code = proof.proofHmac(key, 'code', 'challenge:123456');
+      assert.match(code, /^[a-f0-9]{64}$/); assert.ok(!code.includes('123456'));
+      assert.notEqual(code, proof.proofHmac(key, 'attempt', 'challenge:123456'));
+      assert.notEqual(code, proof.proofHmac(key, 'code', 'other-challenge:123456'));
+      assert.equal(proof.sameDigest(code, code), true); assert.equal(proof.sameDigest(code, 'bad'), false);
+      assert.throws(() => proof.proofHmac('short', 'code', '123456'), error => error.statusCode === 503);
+    });
+
+    test('database proof clock preserves milliseconds and rejects unusable timestamps', async () => {
+      const exact = new Date('2026-11-09T00:00:00.987Z');
+      const read = await proof.guestNow({ execute: async () => ({ rows: [{ now: exact }] }) });
+      assert.equal(read.getTime(), exact.getTime()); assert.notEqual(read, exact);
+      assert.equal((await proof.guestNow({ execute: async () => ({ rows: [{ now: exact.toISOString() }] }) })).getTime(), exact.getTime());
+      for (const now of [null, undefined, 'infinity', new Date(Number.NaN)]) {
+        await assert.rejects(() => proof.guestNow({ execute: async () => ({ rows: [{ now }] }) }), error => error.body.code === 'GENERAL_GUEST_UNAVAILABLE');
+      }
+    });
+
+    test('expected proof context is strict and cannot select another ticket/generation', () => {
+      const binding = { viewerId: '11111111-1111-4111-8111-111111111111', ticketId: '22222222-2222-4222-8222-222222222222',
+        revision: 2, expiresAt: '2026-11-09T00:30:00.000Z' };
+      assert.deepEqual(proof.guestExpectedBinding(binding), binding);
+      assert.throws(() => proof.guestExpectedBinding({ ...binding, verified: true }), error => error.statusCode === 400);
+      assert.throws(() => proof.guestExpectedBinding({ ...binding, revision: 0 }), error => error.statusCode === 400);
+      const access = { ...binding, expiresAt: new Date(binding.expiresAt) };
+      proof.assertGuestBinding(access, binding);
+      for (const changed of [{ ...binding, revision: 3 }, { ...binding, ticketId: binding.viewerId }, { ...binding, expiresAt: '2026-11-09T00:31:00.000Z' }]) {
+        assert.throws(() => proof.assertGuestBinding(access, changed), error => error.body.code === 'GENERAL_GUEST_CONTEXT_CHANGED');
+      }
+    });
+  });
+
+  describe('Mail worker control', () => {
+    const profile = profiles.deployed;
+    const secret = Buffer.alloc(32, 51).toString('base64');
+    const socketPath = '/private/fixture/worker.sock';
+
+    function relayFixture({ armError = false } = {}) {
+      const environment = { PUBLIC_APP_ORIGIN: profile.origin, MAIL_WAKE_RELAY_SECRET: secret, MAIL_WAKE_SOCKET_PATH: socketPath };
+      const { evaluate, config } = transportFixture('deployed', environment, false, ['MAIL_DELIVERY_KEY', 'AWS_SECRET_ACCESS_KEY']);
+      const mailConfig = evaluate('mail/config', specifier => assert.fail(`Unexpected mail configuration dependency ${specifier}`));
+      let signed;
+      const calls = [];
+      const mail = evaluate('mail/wake', specifier => {
+        if (specifier === './config.js') return mailConfig;
+        if (specifier === 'node:net') return { createConnection() { assert.fail('The HTTP fixture must not dial a socket'); } };
+        if (specifier === 'node:crypto' || specifier === 'node:path') return requireApp(specifier);
+        assert.fail(`Unexpected mail wake dependency ${specifier}`);
+      }, async (url, init) => {
+        assert.equal(url.href, `${profile.origin}${mail.mailWakePath}`);
+        assert.equal(init.method, 'POST');
+        signed = init.headers;
+        return new Response(null, { status: 204 });
+      });
+      const relay = evaluate('server/mail-worker/wake-relay', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === '@/configuration/authentication-access') return config;
+        if (specifier === '@jambo-finance/mail/wake') return {
+          ...mail,
+          async sendMailWorkerArm(target) {
+            calls.push(target);
+            if (armError) throw new Error('PRIVATE_SOCKET_ERROR');
+          },
+        };
+        assert.fail(`Unexpected wake relay dependency ${specifier}`);
+      });
+      const entries = evaluate('app/api/mail-worker/wake/route', specifier => {
+        assert.equal(specifier, '@/server/mail-worker/wake-relay');
+        return relay;
+      });
+      return {
+        calls,
+        async sign() {
+          await mail.requestMailWake({ origin: profile.origin, secret });
+          return signed;
+        },
+        handle(signature, { method = 'POST', route = mail.mailWakePath, body, headers = {} } = {}) {
+          return entries[method](new Request(`${profile.transport}${route}`, {
+            method, body, headers: { host: new URL(profile.origin).host, ...profile.forwarding, ...signature, ...headers },
+          }));
+        },
+      };
+    }
+
+    test('the deployed proxy route accepts one signed empty arm and rejects a replay', async () => {
+      const value = relayFixture(), signed = await value.sign();
+      const response = await value.handle(signed, { body: '' });
+      assert.equal(response.status, 204);
+      assert.equal(await response.text(), '');
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.equal((await value.handle(signed)).status, 404);
+      assert.deepEqual(value.calls, [socketPath]);
+    });
+
+    test('invalid relay requests never arm the worker and a valid socket failure has a fixed response', async () => {
+      const value = relayFixture(), signed = await value.sign();
+      const rejected = [
+        {},
+        { ...signed, 'x-mail-wake-signature': '0'.repeat(64) },
+        { ...signed, 'x-mail-wake-time': '1000000000000' },
+      ];
+      for (const signature of rejected) assert.equal((await value.handle(signature)).status, 404);
+      for (const options of [
+        { body: '{}' }, { method: 'GET' }, { method: 'OPTIONS' }, { route: '/api/mail-worker/wake?other=1' },
+        { headers: { origin: 'https://foreign.invalid' } }, { headers: { 'sec-fetch-site': 'cross-site' } },
+      ]) assert.equal((await value.handle(signed, options)).status, 404);
+      assert.deepEqual(value.calls, []);
+
+      const unavailable = relayFixture({ armError: true });
+      const response = await unavailable.handle(await unavailable.sign());
+      assert.equal(response.status, 503);
+      assert.equal(await response.text(), '');
+      assert.deepEqual(unavailable.calls, [socketPath]);
+    });
+
+    function adminFixture({ userId, role = 'admin', revokeOnRead = false }) {
+      const { evaluate } = transportFixture('deployed', { MAIL_WAKE_SOCKET_PATH: socketPath }, false, ['MAIL_DELIVERY_KEY']);
+      const user = { id: Symbol() }, workspaceMembership = { userId: Symbol() };
+      const membership = { role, state: 'active' }, reads = [];
+      const transaction = {
+        async execute() {},
+        select() {
+          return { from: table => ({ where: () => ({ async for(mode) {
+            assert.equal(mode, 'share');
+            return table === workspaceMembership ? [membership] : [];
+          } }) }) };
+        },
+      };
+      const access = evaluate('server/staff-workspace/access', specifier => {
+        switch (specifier) {
+          case 'server-only': return {};
+          case 'better-auth/api': return { isAPIError };
+          case 'drizzle-orm': return { eq() {}, sql() {} };
+          case '../../database/authentication': return { user };
+          case '../../database/audit-events': return {};
+          case '../../database/staff-workspace': return { workspaceMembership };
+          case '../../database/staff-access':
+          case '../staff-session/policy-selection':
+          case '../general-support/capabilities': return {};
+          case '../authentication/current-session': return {
+            async resolveCurrentSession(headers) {
+              assert.equal(headers.get('cookie'), `synthetic=${userId}`);
+              return { userId };
+            },
+          };
+          case '../authentication/session-access': return {
+            async recheckSessionAccess(db, binding) {
+              assert.equal(db, transaction); assert.equal(binding.userId, userId);
+              return { policy: role };
+            },
+          };
+          case '../staff-session/founder-evidence': return { async hasRetainedFounderEvidence() { return role === 'admin'; } };
+          case '../database': return { getDatabase: () => ({ transaction: work => work(transaction) }) };
+          case './validation': return { fail(code, status = 'FORBIDDEN') { throw new APIError(status, { code }); } };
+          default: assert.fail(`Unexpected Workspace dependency ${specifier}`);
+        }
+      });
+      const snapshot = { phase: 'idle', concurrency: 2, sendStartsPerSecond: 1,
+        observedAt: null, queuedCount: null, oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
+      const status = evaluate('server/mail-worker/admin-status', specifier => {
+        if (specifier === 'server-only') return {};
+        if (specifier === '../staff-workspace/access') return access;
+        if (specifier === '@jambo-finance/mail/wake') return {
+          async readMailWorkerSnapshot(target) {
+            reads.push(target);
+            if (revokeOnRead) membership.state = 'revoked';
+            return snapshot;
+          },
+        };
+        assert.fail(`Unexpected Admin status dependency ${specifier}`);
+      });
+      return { snapshot, reads, read: () => status.readAdminMailWorkerStatus(new Headers({ cookie: `synthetic=${userId}` })) };
+    }
+
+    test('both current Admins may read, while ordinary Staff or a revocation during the read cannot receive the snapshot', async () => {
+      for (const userId of ['first-admin', 'second-admin']) {
+        const value = adminFixture({ userId });
+        assert.deepEqual(await value.read(), value.snapshot);
+        assert.deepEqual(value.reads, [socketPath]);
+      }
+      const staff = adminFixture({ userId: 'ordinary-staff', role: 'staff' });
+      await assert.rejects(staff.read, error => error.body.code === 'WORKSPACE_ADMIN_REQUIRED');
+      assert.deepEqual(staff.reads, []);
+
+      const revoked = adminFixture({ userId: 'revoked-admin', revokeOnRead: true });
+      await assert.rejects(revoked.read, error => error.body.code === 'WORKSPACE_REQUIRED');
+      assert.deepEqual(revoked.reads, [socketPath]);
+    });
+  });
+}
+
+async function runSupportDatabaseChecks() {
+  const { buildGeneralSupportGrantStatements, generalSupportRuntimeTables } = await import('../../scripts/general-support-permissions.mjs');
+  const { buildGeneralSupportMailGrantStatements } = await import('../../scripts/general-support-mail-permissions.mjs');
+  const { buildNeonRuntimeGrantStatements } = await import('../../scripts/neon-runtime-profile.mjs');
+  const { createFixture } = await import('../database/fixture.mjs');
+  const { createGeneralSupportFixture } = await import('../database/general-support-fixture.mjs');
+  const { createGeneralSupportRuntime } = await import('../database/general-support-runtime.mjs');
+
+  describe('Signed-in service', () => {
+    const require = createRequire(new URL('../../package.json', import.meta.url));
+    const { Pool } = require('pg');
+    const { APIError } = require('better-auth/api');
+    const { sql } = require('drizzle-orm');
+    const { Headers, Request } = globalThis;
+    const role = 'fixture_general_support_runtime';
+
+    test('general tickets use current native sessions and independent scoped access', { timeout: 180000 }, async t => {
+      const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
+      let pool, runtime;
+      t.after(async () => {
+        runtime?.close();
+        try { if (pool) await pool.end(); }
+        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
+      });
+      t.diagnostic(`Owned Unix-socket fixture ${fixture.directory}; no app target, environment files or mail`);
+      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+      await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      for (const statement of buildNeonRuntimeGrantStatements(role, { staffWorkspace: true })) await owner.query(statement);
+      await owner.query(`GRANT SELECT ON public.staff_workspace_membership TO ${role}`);
+      for (const statement of buildGeneralSupportGrantStatements(role)) await owner.query(statement);
+      await owner.query(`CREATE TABLE fixture_guest_proof(id uuid PRIMARY KEY,ticket_id uuid NOT NULL,
+    guest_id uuid NOT NULL,email text NOT NULL,live boolean NOT NULL DEFAULT true,
+    expires_at timestamptz NOT NULL DEFAULT clock_timestamp()+interval '1 hour')`);
+      await owner.query(`GRANT SELECT,UPDATE(live) ON fixture_guest_proof TO ${role}`);
+      pool = new Pool({ ...owner.options, user: role, max: 4, application_name: 'general_support_fixture' });
+      runtime = await createGeneralSupportRuntime(pool, { fixtureOwnerPool: owner });
+      const rawServices = runtime.createGeneralSupportServices();
+      const identities = new WeakMap(), staffKinds = new WeakMap();
+      // Existing scenario commands derive their viewer/version inputs from their
+      // synthetic actors. Dedicated raw-service cases below exercise missing/forged
+      // browser bindings; this helper supplies no production identity authority.
+      const commands = source => new Proxy(source, { get(target, key) {
+        const method = target[key];
+        if (typeof method !== 'function') return method;
+        return (headers, input) => {
+          const writes = ['createTicket', 'replyAsRequester', 'replyAsStaff', 'assignTicket', 'resolveTicket', 'reopenTicket', 'setAccess'];
+          const staffWrites = ['replyAsStaff', 'assignTicket', 'resolveTicket', 'setAccess'];
+          return method(headers, { ...(writes.includes(key) ? { expectedViewerUserId: identities.get(headers) } : {}),
+            ...(staffWrites.includes(key) ? { membershipRevision: 1 } : {}),
+            ...(key === 'assignTicket' ? { targetMembershipRevision: 1 } : {}), ...input });
+        };
+      } });
+      const services = commands(rawServices);
+      const workspaceServices = runtime.createStaffWorkspaceServices();
+      const denyGuest = () => { throw new APIError('FORBIDDEN', { code: 'FIXTURE_GUEST_DENIED' }); };
+      const guestProvider = {
+        async resolve(headers) {
+          const id = headers.get('x-fixture-proof');
+          if (!id || !/^[a-f0-9-]{36}$/.test(id)) denyGuest();
+          const row = (await pool.query('SELECT id,ticket_id,guest_id FROM fixture_guest_proof WHERE id=$1', [id])).rows[0];
+          if (!row) denyGuest();
+          return { ticketId: row.ticket_id, guestId: row.guest_id, proofId: row.id };
+        },
+        async recheck(transaction, binding) {
+          const locked = await transaction.execute(sql`SELECT id FROM fixture_guest_proof
+        WHERE id=${binding.proofId} AND ticket_id=${binding.ticketId} AND guest_id=${binding.guestId} FOR SHARE`);
+          if (!locked.rows.length) denyGuest();
+          // Evaluate time after the lock wait, never in the SELECT taking the lock.
+          const current = await transaction.execute(sql`SELECT email FROM fixture_guest_proof
+        WHERE id=${binding.proofId} AND ticket_id=${binding.ticketId} AND guest_id=${binding.guestId}
+          AND live AND expires_at>clock_timestamp()`);
+          if (!current.rows[0]) denyGuest();
+          return { email: current.rows[0].email };
+        },
+      };
+      const guests = commands(runtime.createGeneralSupportServices({ guestProof: guestProvider }));
+      async function person({ kind, legacy = false, verified = true, ready = true, workspaceOnly = false } = {}) {
+        const value = await runtime.seed({ emailVerified: verified });
+        identities.set(value.headers, value.userId); staffKinds.set(value.headers, kind);
+        if (kind || workspaceOnly) await owner.query(`INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active',$2)`,
+          [value.userId, kind === 'founder' ? 'admin' : 'staff']);
+        if (kind === 'staff') await owner.query(`INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)`, [value.userId]);
+        if (kind === 'founder') await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+      revision,staff_status,can_handle_support,can_manage_support)
+      VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
+        if (legacy) await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support) VALUES($1,'active',true,true)`, [value.userId]);
+        if (ready) {
+          const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
+          await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [value.userId, authenticatorVersion, recoveryVersion]);
+          await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC_UNUSED_FACTOR','SYNTHETIC_UNUSED_CODES',true)`, [randomUUID(), value.userId]);
+          await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [value.sessionId, authenticatorVersion]);
+        }
+        return value;
+      }
+      const founder = await person({ kind: 'founder' }), staff = await person({ kind: 'staff' });
+      const colleague = await person({ kind: 'staff' }), customer = await person(), stranger = await person();
+      const legacy = await person({ legacy: true });
+      async function denied(work, status, code) {
+        await assert.rejects(work, error => {
+          assert.equal(error.statusCode, status, error.stack);
+          if (code) assert.equal(error.body.code, code);
+          return true;
+        });
+      }
+      const create = (person = customer, fields = {}) => services.createTicket(person.headers,
+        { subject: 'Synthetic account question', body: 'Synthetic initial public message', requestId: randomUUID(), ...fields });
+      const read = (ticketId, person = customer) => services[staffKinds.get(person.headers) ? 'readStaffTicket' : 'readTicket'](person.headers, { ticketId });
+      const staffReply = (ticketId, person = staff, fields = {}) => services.replyAsStaff(person.headers,
+        { ticketId, requestId: randomUUID(), staffRevision: 1, body: 'Synthetic staff reply', ...fields });
+      const state = async id => (await owner.query(`SELECT revision,status,last_message_number,assignee_user_id,
+    (SELECT count(*)::int FROM general_support_message WHERE ticket_id=$1) AS messages,
+    (SELECT count(*)::int FROM general_support_event WHERE ticket_id=$1) AS events
+    FROM general_support_ticket WHERE id=$1`, [id])).rows[0];
+      async function assign(ticketId, actor = staff, target = actor, fields = {}) {
+        return services.assignTicket(actor.headers, { ticketId, requestId: randomUUID(), expectedRevision: (await state(ticketId)).revision,
+          staffRevision: 1, targetUserId: target.userId, targetStaffRevision: 1, ...fields });
+      }
+      async function resolve(ticketId, actor = staff, fields = {}) {
+        return services.resolveTicket(actor.headers, { ticketId, requestId: randomUUID(), staffRevision: 1,
+          expectedRevision: (await state(ticketId)).revision, ...fields });
+      }
+      async function proof({ email = 'synthetic-guest@example.invalid' } = {}) {
+        const id = randomUUID(), ticketId = randomUUID(), guestId = randomUUID();
+        await owner.query('INSERT INTO fixture_guest_proof(id,ticket_id,guest_id,email) VALUES($1,$2,$3,$4)', [id, ticketId, guestId, email]);
+        return { id, ticketId, guestId, headers: new Headers({ 'x-fixture-proof': id }) };
+      }
+      async function waitBlocked(operation, blockerPid) {
+        const deadline = Date.now() + 4500;
+        while (Date.now() < deadline) {
+          for (const pid of operation.pids) {
+            if (pid !== blockerPid && (await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [blockerPid, pid])).rows[0].blocked) return pid;
+          }
+          await delay(10);
+        }
+        assert.fail('Expected independent PostgreSQL lock wait was not observed');
+      }
+      async function gateTicket(ticketId) {
+        const client = await owner.connect();
+        await client.query('BEGIN');
+        await client.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [ticketId]);
+        let released = false;
+        return { pid: client.processID, async release() {
+          if (released) return; released = true;
+          try { await client.query('COMMIT'); } finally { client.release(); }
+        } };
+      }
+      async function outcome(operation, ok, status) {
+        const result = await operation.done;
+        assert.equal(result.ok, ok, result.error?.stack);
+        if (!ok) assert.equal(result.error.statusCode, status, result.error.stack);
+        return result;
+      }
+
+      await t.test('restricted runtime cannot promote Workspace Admins, rewrite ownership/history or change schema', async () => {
+        const flags = (await pool.query('SELECT rolsuper,rolcreatedb,rolcreaterole,rolbypassrls FROM pg_roles WHERE rolname=current_user')).rows[0];
+        assert.deepEqual(flags, { rolsuper: false, rolcreatedb: false, rolcreaterole: false, rolbypassrls: false });
+        for (const statement of [
+          "UPDATE staff_workspace_membership SET role='admin' WHERE false",
+          'UPDATE general_support_staff_access SET user_id=user_id WHERE false',
+          'UPDATE general_support_staff_access SET created_at=created_at WHERE false',
+          'UPDATE general_support_ticket SET requester_email=requester_email WHERE false',
+          'UPDATE general_support_ticket SET requester_user_id=requester_user_id WHERE false',
+          'UPDATE general_support_message SET body=body WHERE false',
+          'UPDATE general_support_event SET revision=revision WHERE false',
+          'DELETE FROM general_support_ticket WHERE false', 'DELETE FROM general_support_event WHERE false',
+          'CREATE TABLE forbidden_general_support_table(id integer)',
+        ]) await assert.rejects(() => pool.query(statement), error => error.code === '42501');
+      });
+      await t.test('effective general privileges match the column profile without blanket updates or deletion', async () => {
+        for (const table of generalSupportRuntimeTables) {
+          const relation = `public.${table.table}`;
+          const rows = (await pool.query(`SELECT a.attname AS name,
+        has_column_privilege(current_user,c.oid,a.attnum,'SELECT') AS read,
+        has_column_privilege(current_user,c.oid,a.attnum,'INSERT') AS insert,
+        has_column_privilege(current_user,c.oid,a.attnum,'UPDATE') AS update
+        FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+        WHERE c.oid=$1::regclass AND a.attnum>0 AND NOT a.attisdropped`, [relation])).rows;
+          for (const row of rows) assert.deepEqual(row, { name: row.name, read: true,
+            insert: table.insert === true || table.insert.includes(row.name), update: table.update.includes(row.name) });
+          const rights = (await pool.query(`SELECT has_table_privilege(current_user,$1,'UPDATE') AS broad_update,
+        has_table_privilege(current_user,$1,'DELETE') AS delete,
+        has_table_privilege(current_user,$1,'TRUNCATE') AS truncate,
+        has_table_privilege(current_user,$1,'TRIGGER') AS trigger`, [relation])).rows[0];
+          assert.deepEqual(rights, { broad_update: false, delete: false, truncate: false, trigger: false });
+        }
+        for (const invalid of ['', 'x;DROP ROLE owner', 'UPPER', null]) assert.throws(() => buildGeneralSupportGrantStatements(invalid));
+      });
+      await t.test('verified current requester creates one message and truthful event atomically', async () => {
+        const result = await create();
+        assert.equal(result.message.number, '1'); assert.equal(result.revision, 1);
+        assert.deepEqual(await state(result.ticketId), { revision: 1, status: 'open', last_message_number: '1',
+          assignee_user_id: null, messages: 1, events: 1 });
+        const event = (await owner.query('SELECT * FROM general_support_event WHERE ticket_id=$1', [result.ticketId])).rows[0];
+        assert.equal(event.actor_user_id, customer.userId); assert.equal(event.actor_session_id, customer.sessionId);
+        assert.equal(event.actor_guest_id, null); assert.equal(event.action, 'ticket.created');
+        const serialized = JSON.stringify(await read(result.ticketId));
+        for (const secret of [customer.token, 'requesterEmail', 'actorProofId', 'actorSessionId', 'taxFilingCaseId']) assert.ok(!serialized.includes(secret));
+      });
+      await t.test('creation retries and concurrent retries produce one identical receipt', async () => {
+        const input = { subject: ' Retry ', body: ' First\r\nmessage ', requestId: randomUUID() };
+        const [a, b] = await Promise.all([services.createTicket(customer.headers, input), services.createTicket(customer.headers, input)]);
+        assert.deepEqual(a, b);
+        assert.deepEqual(await services.createTicket(customer.headers, { ...input, subject: 'Retry', body: 'First\nmessage' }), a);
+        await denied(() => services.createTicket(customer.headers, { ...input, body: 'Changed' }), 409, 'REQUEST_KEY_REUSED');
+        assert.equal((await state(a.ticketId)).events, 1);
+      });
+      await t.test('requester isolation and legacy case/founder powers grant no general inbox access', async () => {
+        const ticket = await create();
+        await denied(() => read(ticket.ticketId, stranger), 403);
+        await denied(() => read(randomUUID(), stranger), 403, 'GENERAL_SUPPORT_ACCESS_DENIED');
+        await denied(() => services.listStaffTickets(customer.headers, {}), 403);
+        await denied(() => services.listStaffTickets(legacy.headers, {}), 403);
+        await denied(() => staffReply(ticket.ticketId, legacy), 403);
+        await denied(() => assign(ticket.ticketId, legacy), 403);
+        await denied(() => runtime.assertCurrentSupportStaff(staff.headers), 403);
+        assert.equal((await services.listOwnTickets(stranger.headers, {})).tickets.length, 0);
+      });
+      await t.test('missing, unverified, recovery-restricted and incomplete sessions fail closed', async () => {
+        const ticket = await create();
+        await denied(() => services.readTicket(new Headers(), { ticketId: ticket.ticketId }), 401);
+        const unverified = await person({ verified: false });
+        await denied(() => create(unverified), 403);
+        const incomplete = await person({ ready: false });
+        await denied(() => create(incomplete), 403);
+        const recovered = await person();
+        await owner.query(`UPDATE session SET factor_method='recovery-code',factor_recovery_codes_version=(SELECT recovery_codes_version FROM "user" WHERE id=$2) WHERE id=$1`, [recovered.sessionId, recovered.userId]);
+        await denied(() => create(recovered), 403, 'RECOVERY_SESSION_RESTRICTED');
+      });
+      await t.test('all approved general staff view and reply without assignment; names are bounded candidates', async () => {
+        const ticket = await create();
+        for (const person of [founder, staff, colleague]) {
+          assert.ok((await services.listStaffTickets(person.headers, {})).tickets.some(row => row.id === ticket.ticketId));
+          const view = await read(ticket.ticketId, person);
+          assert.equal(view.permissions.assign, true); assert.equal(view.permissions.staffRevision, 1);
+          await staffReply(ticket.ticketId, person);
+        }
+        const candidates = await services.listAssignableStaff(staff.headers, { limit: 1 });
+        assert.equal(candidates.staff.length, 1); assert.equal(typeof candidates.staff[0].fullName, 'string');
+        assert.ok(candidates.nextAfterUserId);
+        assert.equal((await state(ticket.ticketId)).status, 'open');
+      });
+      await t.test('staff assign themselves and reassign; only assignee or founder resolves', async () => {
+        const ticket = await create();
+        await denied(() => resolve(ticket.ticketId, staff), 403);
+        await assign(ticket.ticketId, staff);
+        await denied(() => resolve(ticket.ticketId, colleague), 403);
+        await assign(ticket.ticketId, colleague, colleague);
+        await denied(() => resolve(ticket.ticketId, staff), 403);
+        const resolved = await resolve(ticket.ticketId, colleague);
+        assert.equal(resolved.action, 'ticket.resolved');
+        assert.equal((await state(ticket.ticketId)).status, 'resolved');
+        const another = await create();
+        await resolve(another.ticketId, founder);
+        assert.equal((await state(another.ticketId)).status, 'resolved');
+      });
+      await t.test('requester explicitly reopens; a reply never changes resolved status', async () => {
+        const ticket = await create(); await resolve(ticket.ticketId, founder);
+        await staffReply(ticket.ticketId);
+        await services.replyAsRequester(customer.headers, { ticketId: ticket.ticketId, body: 'A response', requestId: randomUUID() });
+        assert.equal((await state(ticket.ticketId)).status, 'resolved');
+        const input = { ticketId: ticket.ticketId, requestId: randomUUID(), expectedRevision: (await state(ticket.ticketId)).revision };
+        await denied(() => services.reopenTicket(staff.headers, input), 403);
+        const reopened = await services.reopenTicket(customer.headers, input);
+        assert.deepEqual(await services.reopenTicket(customer.headers, input), reopened);
+        assert.equal((await state(ticket.ticketId)).status, 'open');
+        const events = (await owner.query('SELECT action FROM general_support_event WHERE ticket_id=$1 ORDER BY revision', [ticket.ticketId])).rows.map(row => row.action);
+        assert.ok(events.includes('ticket.resolved')); assert.equal(events.at(-1), 'ticket.reopened');
+      });
+      await t.test('reply retry authorization precedes receipt lookup and altered payload/action conflicts', async () => {
+        const ticket = await create();
+        const input = { ticketId: ticket.ticketId, body: ' Stable\r\nreply ', requestId: randomUUID(), staffRevision: 1 };
+        const result = await services.replyAsStaff(staff.headers, input);
+        assert.deepEqual(await services.replyAsStaff(staff.headers, { ...input, body: 'Stable\nreply' }), result);
+        await denied(() => services.replyAsStaff(staff.headers, { ...input, body: 'Other' }), 409, 'REQUEST_KEY_REUSED');
+        await denied(() => services.assignTicket(staff.headers, { ticketId: ticket.ticketId, requestId: input.requestId,
+          expectedRevision: result.revision, staffRevision: 1, targetUserId: staff.userId, targetStaffRevision: 1 }), 409, 'REQUEST_KEY_REUSED');
+        const temporary = await person({ kind: 'staff' });
+        const command = { ...input, requestId: randomUUID() };
+        await services.replyAsStaff(temporary.headers, command);
+        await owner.query("UPDATE general_support_staff_access SET status='suspended',revision=2 WHERE user_id=$1", [temporary.userId]);
+        await denied(() => services.replyAsStaff(temporary.headers, command), 403);
+      });
+      await t.test('concurrent replies append once and preserve exact bigint sequence numbers', async () => {
+        const ticket = await create();
+        await owner.query('UPDATE general_support_ticket SET last_message_number=$2 WHERE id=$1', [ticket.ticketId, '9007199254740992']);
+        const input = { ticketId: ticket.ticketId, body: 'Exact sequence', requestId: randomUUID(), staffRevision: 1 };
+        const results = await Promise.all([services.replyAsStaff(staff.headers, input), services.replyAsStaff(staff.headers, input)]);
+        assert.deepEqual(results[0], results[1]); assert.equal(results[0].message.number, '9007199254740993');
+        assert.equal((await state(ticket.ticketId)).messages, 2);
+      });
+      await t.test('assignment retries compare target and revision; stale writes cannot overwrite', async () => {
+        const ticket = await create();
+        const input = { ticketId: ticket.ticketId, requestId: randomUUID(), expectedRevision: 1,
+          staffRevision: 1, targetUserId: staff.userId, targetStaffRevision: 1 };
+        const result = await services.assignTicket(staff.headers, input);
+        assert.deepEqual(await services.assignTicket(staff.headers, input), result);
+        await denied(() => services.assignTicket(staff.headers, { ...input, targetUserId: colleague.userId }), 409);
+        await denied(() => services.assignTicket(staff.headers, { ...input, requestId: randomUUID() }), 409);
+        await denied(() => assign(ticket.ticketId, staff, legacy), 403);
+        const retired = await person({ kind: 'staff' });
+        await assign(ticket.ticketId, staff, retired);
+        await owner.query('UPDATE general_support_staff_access SET revision=2 WHERE user_id=$1', [retired.userId]);
+        await denied(() => resolve(ticket.ticketId, retired, { staffRevision: 2 }), 403);
+        await assign(ticket.ticketId, staff, retired, { targetStaffRevision: 2 });
+        await resolve(ticket.ticketId, retired, { staffRevision: 2 });
+      });
+      await t.test('bounded pagination never uses another requester cursor and message cursors stay exact', async () => {
+        const a = await create(), foreign = await create(stranger);
+        await denied(() => services.listOwnTickets(customer.headers, { afterId: foreign.ticketId }), 403);
+        const first = await services.listOwnTickets(customer.headers, { limit: 1 });
+        assert.equal(first.tickets.length, 1); assert.ok(first.nextAfterId);
+        const next = await services.listOwnTickets(customer.headers, { afterId: first.nextAfterId, limit: 1 });
+        assert.notEqual(next.tickets[0].id, first.tickets[0].id);
+        await staffReply(a.ticketId); await staffReply(a.ticketId);
+        const page = await services.readTicket(customer.headers, { ticketId: a.ticketId, limit: 2 });
+        assert.equal(page.nextAfter, '2');
+        assert.deepEqual((await services.readTicket(customer.headers, { ticketId: a.ticketId, after: '2' })).messages.map(row => row.number), ['3']);
+        for (const input of [{ limit: 51 }, { limit: 0 }, { afterId: 'bad' }, { owner: customer.userId }]) {
+          await denied(() => services.listStaffTickets(staff.headers, input), 400);
+        }
+      });
+      await t.test('forged principals, unsupported files, malformed text and excessive bytes are rejected', async () => {
+        const ticket = await create();
+        for (const extra of [{ actorUserId: founder.userId }, { verified: true }, { attachments: [] }, { email: 'forged@example.invalid' }]) {
+          await denied(() => create(customer, extra), 400);
+        }
+        for (const body of ['', ' \t\n', 'é'.repeat(16385), '\u0000', '\ud800']) await denied(() => staffReply(ticket.ticketId, staff, { body }), 400);
+        await denied(() => services.readTicket(staff.headers, { ticketId: ticket.ticketId, after: '9223372036854775808' }), 400);
+      });
+      await t.test('failed audit insert rolls back ticket counter and message together', async () => {
+        const ticket = await create(), before = await state(ticket.ticketId);
+        await owner.query(`REVOKE INSERT ON general_support_event FROM ${role}`);
+        try { await denied(() => staffReply(ticket.ticketId), 503); }
+        finally { await owner.query(`GRANT INSERT ON general_support_event TO ${role}`); }
+        assert.deepEqual(await state(ticket.ticketId), before);
+      });
+      await t.test('default guest entry stays closed; injected proof opens exactly one ticket', async () => {
+        const guest = await proof(), input = { subject: 'Guest support', body: 'Synthetic guest question', requestId: randomUUID() };
+        await denied(() => services.createGuestTicket(guest.headers, input), 403);
+        const result = await guests.createGuestTicket(guest.headers, input);
+        assert.equal(result.ticketId, guest.ticketId);
+        assert.deepEqual(await guests.createGuestTicket(guest.headers, input), result);
+        await denied(() => services.readGuestTicket(guest.headers, { ticketId: guest.ticketId }), 403);
+        await denied(() => services.replyAsGuest(guest.headers, { ticketId: guest.ticketId, body: 'No issuer', requestId: randomUUID() }), 403);
+        await denied(() => services.reopenGuestTicket(guest.headers, { ticketId: guest.ticketId, expectedRevision: 1, requestId: randomUUID() }), 403);
+        await denied(() => guests.createGuestTicket(guest.headers, { ...input, requestId: randomUUID() }), 409);
+        await denied(() => guests.createGuestTicket(guest.headers, { ...input, verified: true }), 400);
+        const view = await guests.readGuestTicket(guest.headers, { ticketId: guest.ticketId });
+        assert.equal(view.permissions.requester, true); assert.equal(view.permissions.assign, false);
+        const other = await proof(); await guests.createGuestTicket(other.headers, { ...input, requestId: randomUUID() });
+        await denied(() => guests.readGuestTicket(guest.headers, { ticketId: other.ticketId }), 403);
+        await denied(() => read(guest.ticketId), 403);
+        const row = (await owner.query('SELECT * FROM general_support_event WHERE ticket_id=$1', [guest.ticketId])).rows[0];
+        assert.equal(row.actor_kind, 'guest'); assert.equal(row.actor_guest_id, guest.guestId); assert.equal(row.actor_proof_id, guest.id);
+        assert.equal(row.actor_user_id, null); assert.equal(row.actor_session_id, null);
+      });
+      await t.test('guest reply/reopen use current proof; matching account email grants no ownership', async () => {
+        const email = (await owner.query('SELECT email FROM "user" WHERE id=$1', [customer.userId])).rows[0].email;
+        const guest = await proof({ email });
+        await guests.createGuestTicket(guest.headers, { subject: 'Guest history', body: 'Initial', requestId: randomUUID() });
+        await denied(() => read(guest.ticketId), 403);
+        assert.ok(!(await services.listOwnTickets(customer.headers, {})).tickets.some(ticket => ticket.id === guest.ticketId));
+        await guests.replyAsGuest(guest.headers, { ticketId: guest.ticketId, body: 'Guest followup', requestId: randomUUID() });
+        await resolve(guest.ticketId, founder);
+        const input = { ticketId: guest.ticketId, expectedRevision: (await state(guest.ticketId)).revision, requestId: randomUUID() };
+        await guests.reopenGuestTicket(guest.headers, input);
+        assert.equal((await state(guest.ticketId)).status, 'open');
+        await owner.query('UPDATE fixture_guest_proof SET live=false WHERE id=$1', [guest.id]);
+        await denied(() => guests.reopenGuestTicket(guest.headers, input), 403);
+        await denied(() => guests.readGuestTicket(guest.headers, { ticketId: guest.ticketId }), 403);
+      });
+      await t.test('actual Workspace admission projects only current module capabilities and sole Admin authority', async () => {
+        const ordinary = await runtime.readWorkspaceAdmission(staff.headers);
+        assert.equal(ordinary.membership.role, 'staff');
+        assert.equal(ordinary.capabilities.generalSupport, true);
+        assert.equal(ordinary.capabilities.manageGeneralSupport, false);
+        assert.equal(ordinary.capabilities.caseConversations, false);
+        const admin = await runtime.readWorkspaceAdmission(founder.headers);
+        assert.equal(admin.membership.role, 'admin');
+        assert.equal(admin.capabilities.generalSupport, true);
+        assert.equal(admin.capabilities.manageGeneralSupport, true);
+        assert.equal(admin.sessionPolicy.policy, 'admin');
+        assert.equal((await owner.query('SELECT * FROM general_support_staff_access WHERE user_id=$1', [founder.userId])).rowCount, 0);
+        const unenrolled = await person({ workspaceOnly: true });
+        const admission = await runtime.readWorkspaceAdmission(unenrolled.headers);
+        assert.equal(admission.capabilities.generalSupport, false);
+        await denied(() => services.listStaffTickets(unenrolled.headers, {}), 403);
+        const forgedAdmin = await person({ workspaceOnly: true });
+        await owner.query("UPDATE staff_workspace_membership SET role='admin' WHERE user_id=$1", [forgedAdmin.userId]);
+        await denied(() => runtime.readWorkspaceAdmission(forgedAdmin.headers), 403);
+        await denied(() => services.listStaffTickets(forgedAdmin.headers, {}), 403);
+      });
+      await t.test('only a current Admin approves ordinary Staff with atomic typed retry history', async () => {
+        const target = await person({ workspaceOnly: true });
+        const input = { targetUserId: target.userId, targetMembershipRevision: 1, expectedRevision: 0,
+          approved: true, requestId: randomUUID(), staffRevision: 1 };
+        await denied(() => services.setAccess(staff.headers, input), 403);
+        const saved = await services.setAccess(founder.headers, input);
+        assert.equal(saved.action, 'staff.approved'); assert.equal(saved.revision, 1);
+        assert.equal(saved.viewerUserId, founder.userId); assert.equal(saved.viewerSessionId, founder.sessionId);
+        assert.deepEqual(await services.setAccess(founder.headers, input), saved);
+        await denied(() => services.setAccess(founder.headers, { ...input, approved: false }), 409, 'REQUEST_KEY_REUSED');
+        assert.equal((await runtime.readWorkspaceAdmission(target.headers)).capabilities.generalSupport, true);
+        const event = (await owner.query('SELECT * FROM general_support_event WHERE id=$1', [saved.eventId])).rows[0];
+        assert.equal(event.ticket_id, null); assert.equal(event.actor_kind, 'user');
+        assert.equal(event.actor_user_id, founder.userId); assert.equal(event.target_membership_revision, 1);
+        assert.equal(event.previous_revision, 0); assert.equal(event.target_staff_revision, 1);
+        await denied(() => services.setAccess(founder.headers, { ...input, requestId: randomUUID(), targetUserId: founder.userId }), 403);
+        const revoke = await services.setAccess(founder.headers, { ...input, expectedRevision: 1, approved: false, requestId: randomUUID() });
+        assert.equal(revoke.action, 'staff.revoked'); assert.equal(revoke.revision, 2);
+        assert.equal((await runtime.readWorkspaceAdmission(target.headers)).capabilities.generalSupport, false);
+        await denied(() => services.listStaffTickets(target.headers, {}), 403);
+      });
+      await t.test('membership revocation and reinvitation cannot revive old approval or assignment generations', async () => {
+        const target = await person({ kind: 'staff' }), ticket = await create();
+        await assign(ticket.ticketId, staff, target);
+        const own = await create(target);
+        await workspaceServices.revokeStaff(founder.headers, { targetUserId: target.userId, expectedRevision: 1,
+          requestId: randomUUID(), reason: 'Synthetic general-support removal acceptance' });
+        await denied(() => services.listStaffTickets(target.headers, {}), 403);
+        await denied(() => services.readStaffTicket(target.headers, { ticketId: ticket.ticketId }), 403);
+        assert.equal((await services.readTicket(target.headers, { ticketId: own.ticketId })).permissions.requester, true);
+        // Re-enrollment is a fixture writer; no invitation/email ceremony is claimed.
+        await owner.query("UPDATE staff_workspace_membership SET state='active',revision=3 WHERE user_id=$1", [target.userId]);
+        assert.equal((await runtime.readWorkspaceAdmission(target.headers)).capabilities.generalSupport, false);
+        await denied(() => services.listStaffTickets(target.headers, {}), 403);
+        await services.setAccess(founder.headers, { targetUserId: target.userId, targetMembershipRevision: 3,
+          expectedRevision: 1, approved: true, requestId: randomUUID(), staffRevision: 1 });
+        assert.equal((await runtime.readWorkspaceAdmission(target.headers)).capabilities.generalSupport, true);
+        await denied(() => resolve(ticket.ticketId, target, { staffRevision: 2, membershipRevision: 3 }), 403);
+        await assign(ticket.ticketId, staff, target, { targetStaffRevision: 2, targetMembershipRevision: 3 });
+        await resolve(ticket.ticketId, target, { staffRevision: 2, membershipRevision: 3 });
+      });
+      await t.test('raw mutation viewer bindings fail before any write and every operation returns its actual viewer', async () => {
+        const ticket = await create(), before = await state(ticket.ticketId);
+        await denied(() => rawServices.createTicket(customer.headers, { subject: 'Missing viewer', body: 'Text', requestId: randomUUID() }), 400);
+        await denied(() => rawServices.replyAsStaff(staff.headers, { ticketId: ticket.ticketId, body: 'Forged viewer',
+          requestId: randomUUID(), staffRevision: 1, membershipRevision: 1, expectedViewerUserId: stranger.userId }), 403);
+        await denied(() => rawServices.replyAsStaff(staff.headers, { ticketId: ticket.ticketId, body: 'Missing generation',
+          requestId: randomUUID(), staffRevision: 1, expectedViewerUserId: staff.userId }), 400);
+        assert.deepEqual(await state(ticket.ticketId), before);
+        for (const result of [await services.listOwnTickets(customer.headers, {}), await services.readTicket(customer.headers, { ticketId: ticket.ticketId })]) {
+          assert.equal(result.viewerUserId, customer.userId); assert.equal(result.viewerSessionId, customer.sessionId);
+        }
+        for (const result of [await services.listStaffTickets(staff.headers, {}), await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId }),
+          await services.listAssignableStaff(staff.headers, {}), await services.listAccess(founder.headers, {})]) {
+          assert.ok(result.viewerUserId === staff.userId || result.viewerUserId === founder.userId);
+          assert.ok(result.viewerSessionId === staff.sessionId || result.viewerSessionId === founder.sessionId);
+        }
+        await denied(() => services.readTicket(staff.headers, { ticketId: ticket.ticketId }), 403);
+      });
+      await t.test('persisted contribution roles distinguish an Admin requester from their staff reply', async () => {
+        const ticket = await create(founder);
+        assert.equal(ticket.message.author.role, 'requester'); assert.equal(typeof ticket.message.author.fullName, 'string');
+        const reply = await staffReply(ticket.ticketId, founder);
+        assert.equal(reply.message.author.role, 'admin');
+        await services.replyAsRequester(founder.headers, { ticketId: ticket.ticketId, body: 'Requester contribution', requestId: randomUUID() });
+        const view = await services.readTicket(founder.headers, { ticketId: ticket.ticketId });
+        assert.deepEqual(view.messages.map(message => message.author.role), ['requester', 'admin', 'requester']);
+        await assign(ticket.ticketId, staff, founder);
+        const assigned = await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId });
+        assert.equal(assigned.ticket.assignee.role, 'admin'); assert.equal(typeof assigned.ticket.assignee.fullName, 'string');
+        assert.equal(assigned.ticket.requester.role, 'requester'); assert.equal(typeof assigned.ticket.requester.fullName, 'string');
+      });
+      await t.test('oversized retained account names remain null across ticket, author and staff projections', async () => {
+        const named = await person({ kind: 'staff' }), ticket = await create(named);
+        await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [named.userId, 'x'.repeat(4097)]);
+        await assign(ticket.ticketId, staff, named);
+        const view = await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId });
+        assert.equal(view.ticket.requester.fullName, null);
+        assert.equal(view.ticket.assignee.fullName, null);
+        assert.equal(view.messages[0].author.fullName, null);
+        assert.equal((await services.listStaffTickets(staff.headers, { limit: 50 })).tickets
+          .find(row => row.id === ticket.ticketId)?.requester.fullName, null);
+        const after = (await services.listAssignableStaff(staff.headers, { limit: 50 })).staff.find(row => row.userId === named.userId);
+        assert.ok(after); assert.equal(after.fullName, null);
+        const access = (await services.listAccess(founder.headers, { limit: 50 })).members.find(row => row.userId === named.userId);
+        assert.ok(access); assert.equal(access.fullName, null);
+        await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [named.userId, 'x'.repeat(4096)]);
+        assert.equal((await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId })).messages[0].author.fullName.length, 4096);
+      });
+      await t.test('current Admin keeps thirty-minute idle selection while general-only Staff uses five minutes', async () => {
+        const temporary = await person({ kind: 'founder' });
+        await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+      UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 hour',absolute_expires_at=clock.now+interval '6 hours',
+        last_activity_at=clock.now-interval '10 minutes' FROM clock,session_reference r
+      WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1`, [temporary.sessionId]);
+        assert.equal((await services.listStaffTickets(temporary.headers, {})).staff.role, 'admin');
+        assert.equal((await runtime.readWorkspaceAdmission(temporary.headers)).sessionPolicy.policy, 'admin');
+      });
+      await t.test('access-event failure rolls back approval and bounded HTTP routes preserve viewer privacy', async () => {
+        const target = await person({ workspaceOnly: true });
+        const beforeTickets = (await owner.query('SELECT count(*)::int AS count FROM general_support_ticket')).rows[0].count;
+        await owner.query(`REVOKE INSERT ON general_support_event FROM ${role}`);
+        try {
+          await denied(() => services.setAccess(founder.headers, { targetUserId: target.userId, targetMembershipRevision: 1,
+            expectedRevision: 0, approved: true, requestId: randomUUID(), staffRevision: 1 }), 503);
+          await denied(() => create(), 503);
+        }
+        finally { await owner.query(`GRANT INSERT ON general_support_event TO ${role}`); }
+        assert.equal((await owner.query('SELECT count(*)::int AS count FROM general_support_ticket')).rows[0].count, beforeTickets);
+        assert.equal((await owner.query('SELECT * FROM general_support_staff_access WHERE user_id=$1', [target.userId])).rowCount, 0);
+        const origin = runtime.caseRequestOrigin, handle = runtime.createGeneralSupportRequestHandler({ origin, services: rawServices });
+        const headers = new Headers(customer.headers); headers.set('host', new URL(origin).host);
+        headers.set('origin', origin); headers.set('content-type', 'application/json'); headers.set('sec-fetch-site', 'same-origin');
+        const request = (operation, input, extra = {}) => new Request(`${origin}/api/general-support`, { method: 'POST', headers,
+          body: JSON.stringify({ operation, input, ...extra }) });
+        const response = await handle(request('create', { subject: 'HTTP source', body: 'Synthetic account message',
+          requestId: randomUUID(), expectedViewerUserId: customer.userId }));
+        assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        const value = (await response.json()).data;
+        assert.equal(value.viewerUserId, customer.userId); assert.equal(value.viewerSessionId, customer.sessionId);
+        assert.equal(value.message.author.role, 'requester');
+        assert.equal((await handle(request('createGuest', {}))).status, 400);
+        assert.equal((await handle(request('listOwn', {}, { actorUserId: founder.userId }))).status, 400);
+      });
+      await t.test('queued reassignment defeats old assignee resolution after actual ticket-lock wait', async () => {
+        const ticket = await create(); await assign(ticket.ticketId);
+        const current = (await state(ticket.ticketId)).revision;
+        const gate = await gateTicket(ticket.ticketId);
+        try {
+          const assignment = runtime.observe(() => assign(ticket.ticketId, colleague, colleague, { expectedRevision: current }));
+          const assignPid = await waitBlocked(assignment, gate.pid);
+          const resolution = runtime.observe(() => services.resolveTicket(staff.headers, { ticketId: ticket.ticketId,
+            expectedRevision: current, staffRevision: 1, requestId: randomUUID() }));
+          await waitBlocked(resolution, assignPid); await gate.release();
+          await outcome(assignment, true); await outcome(resolution, false, 403);
+        } finally { await gate.release(); }
+        assert.equal((await state(ticket.ticketId)).status, 'open');
+      });
+      await t.test('native revocation committed first prevents a previously successful reply retry', async () => {
+        const temporary = await person({ kind: 'staff' }), ticket = await create();
+        const input = { ticketId: ticket.ticketId, staffRevision: 1, body: 'Retained reply', requestId: randomUUID() };
+        await services.replyAsStaff(temporary.headers, input);
+        assert.equal((await runtime.native('sign-out', temporary)).status, 200);
+        await denied(() => services.replyAsStaff(temporary.headers, input), 401);
+      });
+      await t.test('queued native sign-out wins before a reply acquires the actor user lock', async () => {
+        const temporary = await person({ kind: 'staff' }), ticket = await create();
+        const before = await state(ticket.ticketId), connection = await owner.connect();
+        let logout, reply;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [temporary.userId]);
+          // The maintained native logout queues first. Observed blockers, rather
+          // than a timed delay, establish that the later resource read is behind it.
+          logout = runtime.observe(() => runtime.native('sign-out', temporary));
+          const logoutPid = await waitBlocked(logout, connection.processID);
+          reply = runtime.observe(() => staffReply(ticket.ticketId, temporary));
+          await waitBlocked(reply, logoutPid);
+          await connection.query('COMMIT');
+          assert.equal((await outcome(logout, true)).value.status, 200);
+          await outcome(reply, false, 401);
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally {
+            connection.release();
+            await Promise.allSettled([logout?.done, reply?.done].filter(Boolean));
+          }
+        }
+        assert.deepEqual(await state(ticket.ticketId), before);
+      });
+      await t.test('general-support suspension winning the user lock denies a queued staff reply', async () => {
+        const temporary = await person({ kind: 'staff' }), ticket = await create();
+        const before = await state(ticket.ticketId), connection = await owner.connect();
+        let reply;
+        try {
+          await connection.query('BEGIN');
+          // This fixture-only eligibility writer follows the required user -> staff
+          // order. G1a exposes no staff approval or suspension administration API.
+          await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [temporary.userId]);
+          await connection.query('SELECT user_id FROM general_support_staff_access WHERE user_id=$1 FOR UPDATE', [temporary.userId]);
+          reply = runtime.observe(() => staffReply(ticket.ticketId, temporary));
+          await waitBlocked(reply, connection.processID);
+          await connection.query(`UPDATE general_support_staff_access SET status='suspended',revision=revision+1
+        WHERE user_id=$1`, [temporary.userId]);
+          await connection.query('COMMIT');
+          await outcome(reply, false, 403);
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally {
+            connection.release();
+            await Promise.allSettled([reply?.done].filter(Boolean));
+          }
+        }
+        assert.deepEqual(await state(ticket.ticketId), before);
+        await denied(() => read(ticket.ticketId, temporary), 403);
+      });
+      await t.test('real Workspace removal winning the user lock prevents a queued general reply', async () => {
+        const target = await person({ kind: 'staff' }), ticket = await create();
+        const before = await state(ticket.ticketId), connection = await owner.connect();
+        let removal, reply;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
+          removal = runtime.observe(() => workspaceServices.revokeStaff(founder.headers, { targetUserId: target.userId,
+            expectedRevision: 1, reason: 'Synthetic queued Workspace removal', requestId: randomUUID() }));
+          const removerPid = await waitBlocked(removal, connection.processID);
+          reply = runtime.observe(() => staffReply(ticket.ticketId, target));
+          await waitBlocked(reply, removerPid);
+          await connection.query('COMMIT');
+          await outcome(removal, true); await outcome(reply, false, 403);
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([removal?.done, reply?.done].filter(Boolean)); }
+        }
+        assert.deepEqual(await state(ticket.ticketId), before);
+        await denied(() => runtime.readWorkspaceAdmission(target.headers), 403);
+      });
+      await t.test('queued guest proof revocation wins the ticket lock before a guest reply', async () => {
+        const guest = await proof();
+        await guests.createGuestTicket(guest.headers, { subject: 'Proof revocation', body: 'Initial', requestId: randomUUID() });
+        const before = await state(guest.ticketId), gate = await gateTicket(guest.ticketId);
+        let revocation, reply;
+        try {
+          // Only the injected fixture provider/proof table participates. This tests
+          // the consumer's ticket -> proof contract, not a production proof issuer.
+          revocation = runtime.observe(() => runtime.database.transaction(async transaction => {
+            await transaction.execute(sql`SELECT id FROM general_support_ticket WHERE id=${guest.ticketId} FOR UPDATE`);
+            await transaction.execute(sql`UPDATE fixture_guest_proof SET live=false WHERE id=${guest.id}`);
+          }));
+          const revokerPid = await waitBlocked(revocation, gate.pid);
+          reply = runtime.observe(() => guests.replyAsGuest(guest.headers, {
+            ticketId: guest.ticketId, body: 'Must not save after revocation', requestId: randomUUID(),
+          }));
+          await waitBlocked(reply, revokerPid);
+          await gate.release();
+          await outcome(revocation, true);
+          await outcome(reply, false, 403);
+        } finally {
+          try { await gate.release(); }
+          finally { await Promise.allSettled([revocation?.done, reply?.done].filter(Boolean)); }
+        }
+        assert.deepEqual(await state(guest.ticketId), before);
+        await denied(() => guests.readGuestTicket(guest.headers, { ticketId: guest.ticketId }), 403);
+      });
+      await t.test('guest expiry occurring during a ticket wait blocks the queued write', async () => {
+        const guest = await proof();
+        await guests.createGuestTicket(guest.headers, { subject: 'Expiry', body: 'Initial', requestId: randomUUID() });
+        const before = await state(guest.ticketId), gate = await gateTicket(guest.ticketId);
+        try {
+          const reply = runtime.observe(() => guests.replyAsGuest(guest.headers, { ticketId: guest.ticketId, body: 'Must not save', requestId: randomUUID() }));
+          await waitBlocked(reply, gate.pid);
+          await owner.query("UPDATE fixture_guest_proof SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [guest.id]);
+          await gate.release(); await outcome(reply, false, 403);
+        } finally { await gate.release(); }
+        assert.deepEqual(await state(guest.ticketId), before);
+      });
+      await t.test('staff idle lock applies to general-only eligibility and blocks reads and writes', async () => {
+        const temporary = await person({ kind: 'staff' }), ticket = await create();
+        await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+      UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 hour',
+      absolute_expires_at=clock.now+interval '6 hours',last_activity_at=clock.now-interval '6 minutes'
+      FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1`, [temporary.sessionId]);
+        await denied(() => read(ticket.ticketId, temporary), 403, 'SESSION_IDLE_EXPIRED');
+        await denied(() => staffReply(ticket.ticketId, temporary), 403, 'SESSION_IDLE_EXPIRED');
+        assert.equal((await owner.query('SELECT * FROM staff_access WHERE user_id=$1', [temporary.userId])).rowCount, 0);
+      });
+      await t.test('absolute expiry after event insertion rolls back every domain write', async () => {
+        const temporary = await person({ kind: 'staff' }), ticket = await create(), before = await state(ticket.ticketId);
+        await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+      UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',absolute_expires_at=clock.now+interval '0.6 seconds',last_activity_at=clock.now
+      FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1`, [temporary.sessionId]);
+        let delayed = false;
+        const reply = runtime.observe(() => staffReply(ticket.ticketId, temporary), async ({ sql: text }, run) => {
+          const result = await run();
+          if (!delayed && /insert into "general_support_event"/i.test(text)) { delayed = true; await delay(800); }
+          return result;
+        });
+        await outcome(reply, false, 403); assert.equal(delayed, true);
+        assert.deepEqual(await state(ticket.ticketId), before);
+      });
+      await t.test('ticket detail denies a session that expires during a ticket lock wait', async () => {
+        const requester = await person(), ticket = await create(requester);
+        const gate = await gateTicket(ticket.ticketId);
+        try {
+          const { rows: [deadline] } = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+          UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',
+            absolute_expires_at=clock.now+interval '1.2 seconds',last_activity_at=clock.now
+          FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1
+          RETURNING p.absolute_expires_at`, [requester.sessionId]);
+          assert.ok(deadline);
+          const reading = runtime.observe(() => read(ticket.ticketId, requester));
+          await waitBlocked(reading, gate.pid);
+          const deadlineWait = performance.now() + 4500;
+          while (!(await owner.query('SELECT clock_timestamp()>$1::timestamptz AS expired',
+            [deadline.absolute_expires_at])).rows[0].expired) {
+            assert.ok(performance.now() < deadlineWait, 'The fixture database must reach the absolute deadline');
+            await delay(20);
+          }
+          await gate.release();
+          const result = await outcome(reading, false, 403);
+          assert.equal(result.error.body.code, 'SESSION_ABSOLUTE_EXPIRED');
+        } finally { await gate.release(); }
+      });
+
+      if (process.env.JAMBO_SUPPORT_NATIVE_PERFORMANCE === '1') {
+        await t.test('opt-in signed-in Support HTTP latency on restricted PostgreSQL', async benchmark => {
+          const requester = await person(), writer = await person();
+          const origin = runtime.caseRequestOrigin;
+          const handle = runtime.createGeneralSupportRequestHandler({ origin, services: rawServices });
+          const ticket = await create(requester), longTicket = await create(requester);
+          for (let number = 2; number < 26; number++) await create(requester);
+          for (let number = 1; number < 26; number++) {
+            await services.replyAsRequester(requester.headers, { ticketId: longTicket.ticketId,
+              body: 'Synthetic reply text '.repeat(18), requestId: randomUUID() });
+          }
+          async function request(operation, input, viewer = requester) {
+            const headers = new Headers(viewer.headers);
+            headers.set('host', new URL(origin).host);
+            headers.set('content-type', 'application/json');
+            headers.set('sec-fetch-site', 'same-origin');
+            const response = await handle(new Request(`${origin}/api/general-support`, { method: 'POST', headers,
+              body: JSON.stringify({ operation, input }) }));
+            assert.equal(response.status, 200);
+            const { data } = await response.json();
+            assert.equal(data.viewerUserId, viewer.userId);
+            assert.equal(data.viewerSessionId, viewer.sessionId);
+            return data;
+          }
+          const workloads = {
+            history: async () => {
+              const result = await request('listOwn', {});
+              assert.equal(result.tickets.length, 25);
+              assert.ok(result.nextAfterId);
+            },
+            ticket: async () => {
+              const result = await request('read', { ticketId: ticket.ticketId });
+              assert.equal(result.ticket.id, ticket.ticketId);
+              assert.equal(result.messages.length, 1);
+            },
+            longTicket: async () => {
+              const result = await request('read', { ticketId: longTicket.ticketId });
+              assert.equal(result.ticket.id, longTicket.ticketId);
+              assert.equal(result.messages.length, 25);
+              assert.equal(result.nextAfter, '25');
+            },
+            create: async () => {
+              const result = await request('create', { subject: 'Synthetic Support benchmark', body: 'Synthetic first message',
+                requestId: randomUUID(), expectedViewerUserId: writer.userId }, writer);
+              assert.equal(result.action, 'ticket.created');
+              assert.equal(result.message.number, '1');
+            },
+          };
+
+          const connect = pool.connect;
+          let checkouts;
+          pool.connect = function (callback) {
+            if (!checkouts) return connect.call(this, callback);
+            const measurements = checkouts, start = performance.now();
+            const record = () => measurements.push(performance.now() - start);
+            if (typeof callback !== 'function') return connect.call(this).finally(record);
+            return connect.call(this, (error, client, release) => { record(); callback(error, client, release); });
+          };
+          benchmark.after(() => { pool.connect = connect; });
+          const iterations = 20;
+          const round = value => Math.round(value * 1000) / 1000;
+          const summarize = (rows, field) => {
+            const sorted = rows.map(row => row[field]).sort((a, b) => a - b);
+            const percentile = fraction => sorted.length ? round(sorted[Math.ceil(sorted.length * fraction) - 1]) : null;
+            return { p50: percentile(0.5), p95: percentile(0.95) };
+          };
+          const cohorts = [];
+          for (const [name, workload] of Object.entries(workloads)) {
+            await workload(); // Compile and prime both modes before timing.
+            for (const mode of ['warm', 'coldPool']) {
+              const rows = [];
+              let failures = 0;
+              for (let sample = 0; sample < iterations; sample++) {
+                if (mode === 'coldPool') {
+                  while (pool.idleCount > 0) (await pool.connect()).release(true);
+                  assert.equal(pool.totalCount, 0);
+                } else assert.ok(pool.idleCount > 0);
+                checkouts = [];
+                const start = performance.now();
+                const observed = runtime.observe(workload);
+                const result = await observed.done;
+                const elapsedMs = performance.now() - start;
+                if (result.ok) rows.push({ elapsedMs, statements: observed.queries.length, checkouts: checkouts.length,
+                  checkoutTotalMs: checkouts.reduce((total, value) => total + value, 0) });
+                else failures++;
+                checkouts = undefined;
+              }
+              cohorts.push({ name, mode, samples: rows.length, failures, elapsedMs: summarize(rows, 'elapsedMs'),
+                statements: summarize(rows, 'statements'), checkouts: summarize(rows, 'checkouts'),
+                checkoutTotalMs: summarize(rows, 'checkoutTotalMs') });
+            }
+          }
+          const gate = await gateTicket(ticket.ticketId);
+          const blockedRead = runtime.observe(() => request('read', { ticketId: ticket.ticketId }));
+          let confirmedBlockedMs;
+          try {
+            await waitBlocked(blockedRead, gate.pid);
+            const blockedAt = performance.now();
+            await delay(40);
+            confirmedBlockedMs = round(performance.now() - blockedAt);
+          } finally { await gate.release(); }
+          await outcome(blockedRead, true);
+          benchmark.diagnostic(`SUPPORT_NATIVE_PERFORMANCE ${JSON.stringify({
+            environment: 'In-process Support HTTP handler, native cookie, restricted Unix-socket PostgreSQL. Mail intent stubbed.',
+            coldPool: 'Empty app pool before each sample. PostgreSQL and Node caches remain warm.',
+            warm: 'Idle app connection available before each sample.',
+            lockContention: { confirmedBlockedMs, scope: 'Separate ticket lock trial. Timed cohorts intentionally uncontended.' },
+            cohorts,
+          })}`);
+          assert.equal(cohorts.reduce((count, cohort) => count + cohort.failures, 0), 0, 'All benchmark samples must succeed');
+        });
+      }
+    });
+  });
+
+  describe('Guest service', () => {
+    const app = fileURLToPath(new URL('../../', import.meta.url)), requireApp = createRequire(path.join(app, 'package.json'));
+    const ts = requireApp('typescript'), { drizzle } = requireApp('drizzle-orm/node-postgres');
+    const { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
+    const { Headers } = globalThis;
+    const names = ['database/authentication', 'database/staff-workspace', 'database/general-support', 'database/general-support-access',
+      'server/general-support/contracts', 'server/general-support/validation', 'server/general-support/capabilities',
+      'server/general-support/transactions', 'server/general-support/tickets', 'server/general-support/guest-proof', 'server/general-support/guest-requests'];
+
+    test('guest proof and ticket consumer use owned PostgreSQL transactions without account authority', { timeout: 180000 }, async t => {
+      const fixture = await createGeneralSupportFixture(), pool = fixture.pool, database = drizzle({ client: pool });
+      t.after(() => fixture.close());
+      const compiled = new Map(await Promise.all(names.map(async name => [path.join(app, 'src', `${name}.ts`),
+        ts.transpileModule(await readFile(path.join(app, 'src', `${name}.ts`), 'utf8'), { compilerOptions: {
+          module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true,
+        } }).outputText])));
+      const modules = new Map(), sourcePath = name => path.join(app, 'src', `${name}.ts`);
+      const forbiddenAccount = () => assert.fail('Guest proof must not call account/session/recovery services');
+      const replacements = new Map([
+        [sourcePath('server/database'), { getDatabase: () => database }],
+        [sourcePath('server/authentication/current-session'), { resolveCurrentSession: forbiddenAccount, recheckCurrentSession: forbiddenAccount }],
+        [sourcePath('server/authentication/session-access'), { recheckSessionAccess: forbiddenAccount }],
+        [sourcePath('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: forbiddenAccount }],
+        [sourcePath('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: forbiddenAccount }],
+        [sourcePath('server/staff-workspace/access'), { membershipWriteLock: 'jambo-finance.staff-workspace-membership.v1', recheckWorkspaceMembership: forbiddenAccount }],
+        [sourcePath('server/general-support/notifications'), {
+          enqueueGeneralSupportNotice: () => assert.fail('Proof-only fixture must explicitly inject its notification boundary'),
+          supportRequestLocale: headers => headers.get('x-jambo-finance-locale') === 'sw' ? 'sw' : 'en',
+        }],
+      ]);
+      function load(filename) {
+        if (replacements.has(filename)) return replacements.get(filename);
+        if (modules.has(filename)) return modules.get(filename).exports;
+        assert.ok(compiled.has(filename), `Unexpected proof fixture source ${filename}`);
+        const entry = { exports: {} }; modules.set(filename, entry);
+        new Function('module', 'exports', 'require', compiled.get(filename))(entry, entry.exports, specifier => {
+          if (specifier === 'server-only') return {};
+          return specifier.startsWith('.') ? load(path.resolve(path.dirname(filename), `${specifier}.ts`)) : requireApp(specifier);
+        });
+        return entry.exports;
+      }
+      const schema = load(sourcePath('database/general-support-access'));
+      for (const statement of await generateMigration(generateDrizzleJson({}), generateDrizzleJson(schema))) await pool.query(statement);
+      await pool.query('CREATE TABLE fixture_guest_code_intent(challenge_id uuid PRIMARY KEY,code text NOT NULL,purged boolean NOT NULL DEFAULT false)');
+      const core = load(sourcePath('server/general-support/tickets'));
+      const { createGuestRequestServices } = load(sourcePath('server/general-support/guest-requests'));
+      const { sql } = requireApp('drizzle-orm');
+      // This fixture proves proof issuance/consumption and domain atomicity. Its
+      // synthetic intent table and explicit no-op notice callback are not the mail
+      // package/worker; root's composed G1c suite proves that separate delivery path.
+      const proofKey = 'synthetic-guest-proof-hmac-key-32-characters';
+      const serviceOptions = { database, proofKey,
+        enqueueProofCode: (tx, delivery) => tx.execute(sql`INSERT INTO fixture_guest_code_intent(challenge_id,code) VALUES(${delivery.challengeId},${delivery.code})`),
+        consumeProofCode: (tx, challengeId) => tx.execute(sql`UPDATE fixture_guest_code_intent SET purged=true WHERE challenge_id=${challengeId}`),
+        ticketServices: provider => core.createGeneralSupportServices({ guestProof: provider, notifications: async () => {} }),
+      };
+      const services = createGuestRequestServices(serviceOptions);
+      let browserNumber = 0;
+      const browser = () => ({ cookie: '', context: { origin: 'http://localhost:43001', clientAddress: `192.0.2.${++browserNumber}` } });
+      async function call(operation, agent, input) {
+        const result = await services[operation](new Headers({ cookie: agent.cookie, 'x-jambo-finance-locale': 'en' }), input, agent.context);
+        if (result.cookie) agent.cookie = result.cookie.split(';')[0];
+        return result.data;
+      }
+      const denied = (work, code) => assert.rejects(work, error => { assert.equal(error.body.code, code); return true; });
+      async function issue(agent, recipient = `guest-${randomUUID()}@example.invalid`, ticketId) {
+        await call('status', agent, {});
+        const input = { email: recipient, requestId: randomUUID(), locale: 'en', ...(ticketId ? { ticketId } : {}) };
+        const state = await call('challenge', agent, input);
+        const code = (await pool.query('SELECT code FROM fixture_guest_code_intent WHERE challenge_id=$1', [state.challenge.id])).rows[0]?.code;
+        return { input, state, code };
+      }
+      async function verify(agent, issued) {
+        const input = { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() };
+        return { input, state: await call('verify', agent, input) };
+      }
+      const observe = work => Promise.resolve().then(work).then(value => ({ ok: true, value }), error => ({ ok: false, error }));
+      async function blockedBy(pid) {
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          const result = await pool.query(`SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+        AND usename=current_user AND pid<>pg_backend_pid() AND $1::int=ANY(pg_blocking_pids(pid)) ORDER BY pid`, [pid]);
+          if (result.rows[0]) return result.rows[0].pid;
+          await delay(5);
+        }
+        assert.fail('Expected actual proof/ticket lock wait');
+      }
+      async function crossDatabaseDeadline(expiresAt) {
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline) {
+          if ((await pool.query('SELECT clock_timestamp()>$1::timestamptz AS expired', [expiresAt])).rows[0].expired) return;
+          await delay(5);
+        }
+        assert.fail('Expected the bounded fixture deadline to pass on the database clock');
+      }
+
+      await t.test('status is stateless, proof email precedes ticket content, exact redemption/creation retry is stable', async () => {
+        const agent = browser(), initial = await call('status', agent, {});
+        assert.equal(initial.state, 'required'); assert.equal(initial.binding, null);
+        assert.equal((await pool.query('SELECT count(*)::int AS count FROM general_support_guest_access')).rows[0].count, 0);
+        const issued = await issue(agent);
+        assert.match(issued.code, /^[0-9]{6}$/); assert.equal(issued.state.ticketCreated, false);
+        assert.equal((await pool.query('SELECT count(*)::int AS count FROM general_support_ticket')).rows[0].count, 0);
+        assert.deepEqual((await call('challenge', agent, issued.input)).challenge, issued.state.challenge);
+        const verified = await verify(agent, issued);
+        assert.equal(verified.state.state, 'active'); assert.equal(verified.state.ticketCreated, false);
+        const replay = await call('verify', agent, verified.input);
+        assert.deepEqual(replay.binding, verified.state.binding);
+        await denied(() => call('verify', agent, { ...verified.input, requestId: randomUUID() }), 'GENERAL_GUEST_CODE_INVALID');
+        assert.equal((await pool.query('SELECT purged FROM fixture_guest_code_intent WHERE challenge_id=$1', [issued.state.challenge.id])).rows[0].purged, true);
+        const input = { subject: 'Synthetic guest question', body: 'Initial public text', requestId: randomUUID(), expectedBinding: verified.state.binding };
+        const created = await call('create', agent, input), retried = await call('create', agent, input);
+        assert.equal(created.ticketCreated, true); assert.equal(created.ticketId, verified.state.binding.ticketId);
+        assert.equal(retried.eventId, created.eventId); assert.equal(retried.message.id, created.message.id);
+        const view = await call('read', agent, { ticketId: created.ticketId });
+        const serialized = JSON.stringify(view);
+        for (const forbidden of ['viewerUserId', 'viewerSessionId', 'guestId', 'proofId', 'userId', 'codeDigest', 'browserDigest']) assert.ok(!serialized.includes(`"${forbidden}"`));
+      });
+      await t.test('thread status returns one bounded page for the exact current browser ticket', async () => {
+        const agent = browser(), issued = await issue(agent);
+        const pending = await call('status', agent, { ticketId: randomUUID(), includeThread: true });
+        assert.equal(pending.state, 'challenge');
+        assert.equal('ticket' in pending, false);
+        await denied(() => call('status', agent, { includeThread: true }), 'GENERAL_GUEST_INVALID_INPUT');
+        await denied(() => call('status', agent, { ticketId: randomUUID(), challengeRequestId: issued.input.requestId, includeThread: true }),
+          'GENERAL_GUEST_INVALID_INPUT');
+        const verified = await verify(agent, issued), ticketId = verified.state.binding.ticketId;
+        const input = { ticketId, includeThread: true };
+        const reserved = await call('status', agent, input);
+        assert.equal(reserved.state, 'active');
+        assert.equal(reserved.ticketCreated, false);
+        assert.equal('ticket' in reserved, false);
+
+        await call('create', agent, { subject: 'Exact browser ticket', body: 'Initial message', requestId: randomUUID(),
+          expectedBinding: verified.state.binding });
+        await pool.query(`INSERT INTO general_support_message(ticket_id,message_number,request_id,body,author_guest_id,author_role)
+      SELECT t.id, n, gen_random_uuid(), 'Synthetic history', t.requester_guest_id, 'guest'
+      FROM general_support_ticket t CROSS JOIN generate_series(2,26) n WHERE t.id=$1`, [ticketId]);
+        const view = await call('status', agent, input);
+        const normal = await call('read', agent, { ticketId });
+        assert.deepEqual({ ...view, serverNow: normal.serverNow }, normal);
+        assert.equal(view.messages.length, 25);
+        assert.equal(view.nextAfter, '25');
+        assert.deepEqual(view.binding, verified.state.binding);
+        assert.equal('ticket' in await call('status', agent, { ticketId }), false);
+
+        const other = browser();
+        const anonymous = await call('status', other, input);
+        assert.equal(anonymous.state, 'required');
+        assert.equal('ticket' in anonymous, false);
+        const otherProof = await verify(other, await issue(other));
+        const otherTicket = await call('create', other, { subject: 'Different browser ticket', body: 'Separate message',
+          requestId: randomUUID(), expectedBinding: otherProof.state.binding });
+        const mismatch = await call('status', agent, { ticketId: otherTicket.ticketId, includeThread: true });
+        const unknown = await call('status', agent, { ticketId: randomUUID(), includeThread: true });
+        assert.deepEqual({ ...mismatch, serverNow: unknown.serverNow }, unknown);
+        assert.deepEqual(mismatch.binding, verified.state.binding);
+        assert.equal('ticket' in mismatch, false);
+        assert.equal('messages' in mismatch, false);
+      });
+      await t.test('thread status conceals expired proof both after locking the ticket and after reading the page', async () => {
+        for (const wait of ['ticket', 'page']) {
+          const agent = browser(), verified = await verify(agent, await issue(agent));
+          const { ticketId } = await call('create', agent, { subject: 'Proof deadline while reading', body: 'Private guest body',
+            requestId: randomUUID(), expectedBinding: verified.state.binding });
+          const connection = await pool.connect();
+          let opening;
+          try {
+            await connection.query('BEGIN');
+            if (wait === 'ticket') await connection.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [ticketId]);
+            else await connection.query('LOCK TABLE general_support_message IN ACCESS EXCLUSIVE MODE');
+            const { rows: [{ expires_at: expiresAt }] } = await pool.query(`UPDATE general_support_guest_access
+          SET expires_at=clock_timestamp()+interval '3 seconds' WHERE viewer_id=$1 RETURNING expires_at`, [verified.state.binding.viewerId]);
+            opening = observe(() => call('status', agent, { ticketId, includeThread: true }));
+            await blockedBy(connection.processID);
+            assert.equal((await pool.query('SELECT clock_timestamp()<$1::timestamptz AS valid', [expiresAt])).rows[0].valid, true);
+            await crossDatabaseDeadline(expiresAt);
+            await connection.query('COMMIT');
+            const result = await opening;
+            assert.equal(result.ok, true);
+            assert.equal(result.value.state, 'required');
+            assert.equal(result.value.binding, null);
+            assert.equal('ticket' in result.value, false);
+            assert.equal('messages' in result.value, false);
+          } finally {
+            try { await connection.query('ROLLBACK'); }
+            finally { connection.release(); await Promise.allSettled([opening].filter(Boolean)); }
+          }
+        }
+      });
+      await t.test('other browser redemption fails and independent verified browsers remain valid', async () => {
+        const first = browser(), recipient = `multi-${randomUUID()}@example.invalid`, issued = await issue(first, recipient), verified = await verify(first, issued);
+        const created = await call('create', first, { subject: 'Two browsers', body: 'Initial', requestId: randomUUID(), expectedBinding: verified.state.binding });
+        const other = browser(), otherIssue = await issue(other, recipient, created.ticketId);
+        await denied(() => call('verify', other, { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() }), 'GENERAL_GUEST_CHALLENGE_CHANGED');
+        const secondProof = await verify(other, otherIssue);
+        assert.equal((await call('read', first, { ticketId: created.ticketId })).ticket.id, created.ticketId);
+        await call('close', first, { expectedBinding: verified.state.binding, requestId: randomUUID() });
+        assert.equal((await call('read', other, { ticketId: created.ticketId })).ticket.id, created.ticketId);
+        await denied(() => call('reply', other, { ticketId: created.ticketId, body: 'Stale context', requestId: randomUUID(),
+          expectedBinding: verified.state.binding }), 'GENERAL_GUEST_CONTEXT_CHANGED');
+        assert.notEqual(secondProof.state.binding.viewerId, verified.state.binding.viewerId);
+      });
+      await t.test('five wrong guesses persist, resends rotate codes, and expired codes never redeem', async () => {
+        const agent = browser(), issued = await issue(agent), wrong = issued.code === '000000' ? '999999' : '000000';
+        for (let attempt = 1; attempt <= 5; attempt++) await denied(() => call('verify', agent, {
+          challengeId: issued.state.challenge.id, code: wrong, requestId: randomUUID(),
+        }), attempt === 5 ? 'GENERAL_GUEST_CODE_EXHAUSTED' : 'GENERAL_GUEST_CODE_INVALID');
+        assert.equal((await pool.query('SELECT attempts FROM general_support_guest_challenge WHERE id=$1', [issued.state.challenge.id])).rows[0].attempts, 5);
+        await denied(() => call('verify', agent, { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() }), 'GENERAL_GUEST_CODE_EXHAUSTED');
+        await pool.query("UPDATE general_support_guest_challenge SET created_at=clock_timestamp()-interval '61 seconds',expires_at=clock_timestamp()+interval '8 minutes' WHERE id=$1", [issued.state.challenge.id]);
+        const next = await call('challenge', agent, { ...issued.input, requestId: randomUUID() });
+        assert.notEqual(next.challenge.id, issued.state.challenge.id);
+        await denied(() => call('verify', agent, { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() }), 'GENERAL_GUEST_CHALLENGE_CHANGED');
+        await pool.query("UPDATE general_support_guest_challenge SET created_at=clock_timestamp()-interval '11 minutes',expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1", [next.challenge.id]);
+        const latest = (await pool.query('SELECT code FROM fixture_guest_code_intent WHERE challenge_id=$1', [next.challenge.id])).rows[0].code;
+        await denied(() => call('verify', agent, { challengeId: next.challenge.id, code: latest, requestId: randomUUID() }), 'GENERAL_GUEST_CODE_EXPIRED');
+      });
+      await t.test('native account tickets and unknown references remain neutral with no account verification writes', async () => {
+        const id = randomUUID(), recipient = `native-${randomUUID()}@example.invalid`;
+        await pool.query('INSERT INTO "user"(id,name,email,email_verified) VALUES($1,$2,$3,false)', [id, 'Synthetic native requester', recipient]);
+        const ticket = (await pool.query(`INSERT INTO general_support_ticket(requester_user_id,requester_email,subject,creation_request_id)
+      VALUES($1,$2,'Synthetic native case',$3) RETURNING id`, [id, recipient, randomUUID()])).rows[0];
+        for (const target of [ticket.id, randomUUID()]) {
+          const agent = browser(), issued = await issue(agent, recipient, target);
+          assert.equal(issued.state.state, 'challenge'); assert.equal(issued.state.binding, null); assert.equal(issued.code, undefined);
+          await denied(() => call('verify', agent, { challengeId: issued.state.challenge.id, code: '000000', requestId: randomUUID() }), 'GENERAL_GUEST_CODE_INVALID');
+        }
+        assert.equal((await pool.query('SELECT email_verified FROM "user" WHERE id=$1', [id])).rows[0].email_verified, false);
+        assert.equal((await pool.query('SELECT count(*)::int AS count FROM session')).rows[0].count, 0);
+      });
+      await t.test('expired proof status and explicit close bootstrap fresh contexts without retaining stale write authority', async () => {
+        const agent = browser(), issued = await issue(agent), verified = await verify(agent, issued);
+        const oldCookie = agent.cookie;
+        await pool.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+      UPDATE general_support_guest_access SET created_at=clock.now-interval '32 minutes',
+      verified_at=clock.now-interval '31 minutes',updated_at=clock.now-interval '31 minutes',
+      expires_at=clock.now-interval '1 minute' FROM clock WHERE viewer_id=$1`, [verified.state.binding.viewerId]);
+        const expired = await call('status', agent, {}); assert.equal(expired.state, 'required'); assert.notEqual(agent.cookie, oldCookie);
+        const fresh = await issue(agent), current = await verify(agent, fresh);
+        await denied(() => call('close', agent, { expectedBinding: verified.state.binding, requestId: randomUUID() }), 'GENERAL_GUEST_CONTEXT_CHANGED');
+        await call('close', agent, { expectedBinding: current.state.binding, requestId: randomUUID() });
+        assert.equal((await call('close', agent, { expectedBinding: current.state.binding, requestId: randomUUID() })).state, 'required');
+        await call('status', agent, {});
+        assert.equal((await call('challenge', agent, { email: `after-close-${randomUUID()}@example.invalid`, requestId: randomUUID(), locale: 'en' })).state, 'challenge');
+      });
+      await t.test('durable intent or consumption failure rolls back proof authority and defensive state', async () => {
+        const agent = browser(); await call('status', agent, {});
+        const before = (await pool.query('SELECT count(*)::int AS count FROM general_support_guest_access')).rows[0].count;
+        const unavailable = createGuestRequestServices({ ...serviceOptions, enqueueProofCode: async () => { throw new Error('Synthetic intent failure'); } });
+        await denied(() => unavailable.challenge(new Headers({ cookie: agent.cookie }), { email: `failure-${randomUUID()}@example.invalid`,
+          locale: 'en', requestId: randomUUID() }, agent.context), 'GENERAL_GUEST_UNAVAILABLE');
+        assert.equal((await pool.query('SELECT count(*)::int AS count FROM general_support_guest_access')).rows[0].count, before);
+        const issued = await issue(agent), input = { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() };
+        const unpurgeable = createGuestRequestServices({ ...serviceOptions, consumeProofCode: async () => { throw new Error('Synthetic purge failure'); } });
+        await denied(() => unpurgeable.verify(new Headers({ cookie: agent.cookie }), input, agent.context), 'GENERAL_GUEST_UNAVAILABLE');
+        const row = (await pool.query('SELECT a.state,c.consumed_at FROM general_support_guest_access a JOIN general_support_guest_challenge c ON c.access_id=a.id WHERE c.id=$1', [input.challengeId])).rows[0];
+        assert.equal(row.state, 'pending'); assert.equal(row.consumed_at, null);
+        assert.equal((await call('verify', agent, input)).state, 'active');
+      });
+      await t.test('persisted recipient/client/global budgets reject before another reservation or email intent', async () => {
+        const recipient = `budget-${randomUUID()}@example.invalid`;
+        for (let count = 0; count < 3; count++) await issue(browser(), recipient);
+        const blocked = browser(); await call('status', blocked, {});
+        await denied(() => call('challenge', blocked, { email: recipient, locale: 'en', requestId: randomUUID() }), 'GENERAL_GUEST_RATE_LIMITED');
+        const { proofHmac } = load(sourcePath('server/general-support/guest-proof'));
+        for (const [scope, value, maximum] of [['client', blocked.context.clientAddress, 20], ['global', 'global', 200]]) {
+          const key = proofHmac(proofKey, 'budget', `challenge:${scope}:${value}`);
+          await pool.query(`INSERT INTO general_support_guest_budget(key,count) VALUES($1,$2)
+        ON CONFLICT(key) DO UPDATE SET count=EXCLUDED.count,window_started_at=clock_timestamp()`, [key, maximum]);
+          await denied(() => call('challenge', blocked, { email: `other-${randomUUID()}@example.invalid`, locale: 'en', requestId: randomUUID() }), 'GENERAL_GUEST_RATE_LIMITED');
+          await pool.query('UPDATE general_support_guest_budget SET count=0 WHERE key=$1', [key]);
+        }
+      });
+      await t.test('proof close winning actual ticket lock denies the queued reply with no partial history', async () => {
+        const agent = browser(), issued = await issue(agent), verified = await verify(agent, issued);
+        const created = await call('create', agent, { subject: 'Proof race', body: 'Initial', requestId: randomUUID(), expectedBinding: verified.state.binding });
+        const connection = await pool.connect(); let close, reply;
+        try {
+          await connection.query('BEGIN'); await connection.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [created.ticketId]);
+          close = observe(() => call('close', agent, { expectedBinding: verified.state.binding, requestId: randomUUID() }));
+          const closePid = await blockedBy(connection.processID);
+          reply = observe(() => call('reply', agent, { ticketId: created.ticketId, body: 'Must not save', requestId: randomUUID(), expectedBinding: verified.state.binding }));
+          await blockedBy(closePid); await connection.query('COMMIT');
+          assert.equal((await close).ok, true); const deniedReply = await reply;
+          assert.equal(deniedReply.ok, false); assert.equal(deniedReply.error.body.code, 'GENERAL_GUEST_ACCESS_REQUIRED');
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([close, reply].filter(Boolean)); }
+        }
+        const state = (await pool.query(`SELECT revision,last_message_number,
+      (SELECT count(*)::int FROM general_support_message WHERE ticket_id=$1) AS messages,
+      (SELECT count(*)::int FROM general_support_event WHERE ticket_id=$1) AS events FROM general_support_ticket WHERE id=$1`, [created.ticketId])).rows[0];
+        assert.deepEqual(state, { revision: 1, last_message_number: '1', messages: 1, events: 1 });
+      });
+      await t.test('initially valid code expiring during an observed consumption wait rolls back redemption and purge', async () => {
+        const agent = browser(), issued = await issue(agent), connection = await pool.connect();
+        let verification;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT challenge_id FROM fixture_guest_code_intent WHERE challenge_id=$1 FOR UPDATE', [issued.state.challenge.id]);
+          const expiresAt = (await pool.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+        UPDATE general_support_guest_challenge SET created_at=clock.now-interval '8 minutes',
+        expires_at=clock.now+interval '3 seconds' FROM clock WHERE id=$1 RETURNING expires_at`, [issued.state.challenge.id])).rows[0].expires_at;
+          verification = observe(() => call('verify', agent, { challengeId: issued.state.challenge.id, code: issued.code, requestId: randomUUID() }));
+          await blockedBy(connection.processID);
+          assert.equal((await pool.query('SELECT clock_timestamp()<$1::timestamptz AS valid', [expiresAt])).rows[0].valid, true,
+            'The code is still valid after its actual consumption UPDATE has blocked');
+          await crossDatabaseDeadline(expiresAt);
+          await connection.query('COMMIT');
+          const result = await verification; assert.equal(result.ok, false); assert.equal(result.error.body.code, 'GENERAL_GUEST_CODE_EXPIRED');
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([verification].filter(Boolean)); }
+        }
+        const state = (await pool.query(`SELECT a.state,a.revision,a.verified_at,a.expires_at,c.consumed_at,
+      c.verified_request_id,c.verified_request_digest,c.attempts,i.purged
+      FROM general_support_guest_access a JOIN general_support_guest_challenge c ON c.access_id=a.id
+      JOIN fixture_guest_code_intent i ON i.challenge_id=c.id WHERE c.id=$1`, [issued.state.challenge.id])).rows[0];
+        assert.deepEqual(state, { state: 'pending', revision: 1, verified_at: null, expires_at: null, consumed_at: null,
+          verified_request_id: null, verified_request_digest: null, attempts: 0, purged: false });
+      });
+      await t.test('initially valid proof expiring during an observed protected-operation wait rolls back all ticket history', async () => {
+        const agent = browser(), issued = await issue(agent), verified = await verify(agent, issued), connection = await pool.connect();
+        // The proof-only fixture deliberately blocks its synthetic notification
+        // boundary after the real core has inserted ticket/message/event rows. The
+        // separate composed suite proves the production queue producer itself.
+        const waiting = createGuestRequestServices({ ...serviceOptions,
+          ticketServices: provider => core.createGeneralSupportServices({ guestProof: provider,
+            notifications: context => context.transaction.execute(sql`SELECT challenge_id FROM fixture_guest_code_intent
+          WHERE challenge_id=${issued.state.challenge.id} FOR UPDATE`),
+          }),
+        });
+        let creation;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT challenge_id FROM fixture_guest_code_intent WHERE challenge_id=$1 FOR UPDATE', [issued.state.challenge.id]);
+          const expiresAt = (await pool.query(`UPDATE general_support_guest_access SET expires_at=clock_timestamp()+interval '3 seconds'
+        WHERE viewer_id=$1 RETURNING expires_at`, [verified.state.binding.viewerId])).rows[0].expires_at;
+          const expectedBinding = { ...verified.state.binding, expiresAt: expiresAt.toISOString() };
+          creation = observe(() => waiting.create(new Headers({ cookie: agent.cookie }), { subject: 'Must roll back after expiry',
+            body: 'Synthetic protected content', requestId: randomUUID(), expectedBinding }, agent.context));
+          await blockedBy(connection.processID);
+          assert.equal((await pool.query('SELECT clock_timestamp()<$1::timestamptz AS valid', [expiresAt])).rows[0].valid, true,
+            'The proof is still valid after the real protected creation reaches its blocked notification boundary');
+          await crossDatabaseDeadline(expiresAt);
+          await connection.query('COMMIT');
+          const result = await creation; assert.equal(result.ok, false); assert.equal(result.error.body.code, 'GENERAL_GUEST_ACCESS_REQUIRED');
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([creation].filter(Boolean)); }
+        }
+        const state = (await pool.query(`SELECT
+      (SELECT count(*)::int FROM general_support_ticket WHERE id=$1) AS tickets,
+      (SELECT count(*)::int FROM general_support_message WHERE ticket_id=$1) AS messages,
+      (SELECT count(*)::int FROM general_support_event WHERE ticket_id=$1) AS events`, [verified.state.binding.ticketId])).rows[0];
+        assert.deepEqual(state, { tickets: 0, messages: 0, events: 0 });
+        assert.equal((await pool.query('SELECT purged FROM fixture_guest_code_intent WHERE challenge_id=$1', [issued.state.challenge.id])).rows[0].purged, true,
+          'A later ticket failure does not undo an earlier successful code consumption');
+      });
+    });
+  });
+
+  describe('Base schema', () => {
+    test('general-support integrity in a disposable PostgreSQL cluster', { timeout: 120000 }, async (t) => {
+      const fixture = await createGeneralSupportFixture();
+      t.after(() => fixture.close());
+      const { pool } = fixture;
+      t.diagnostic(`Private socket fixture: ${fixture.directory}; ${fixture.statementCount} in-memory DDL statements`);
+
+      const admin = 'general-support-fixture-admin';
+      const staff = 'general-support-fixture-staff';
+      const otherStaff = 'general-support-fixture-other-staff';
+      const requester = 'general-support-fixture-requester';
+      const otherRequester = 'general-support-fixture-other-requester';
+      const closedStaff = 'general-support-fixture-closed-staff';
+      const caseOnlyStaff = 'general-support-fixture-case-only';
+
+      function identifier(value) {
+        assert.match(value, /^[a-z_]+$/);
+        return `"${value}"`;
+      }
+      async function insert(table, fields) {
+        const columns = Object.keys(fields);
+        const placeholders = columns.map((_, i) => `$${i + 1}`).join(', ');
+        const result = await pool.query(
+          `INSERT INTO ${identifier(table)} (${columns.map(identifier).join(', ')}) VALUES (${placeholders}) RETURNING *`,
+          Object.values(fields),
+        );
+        return result.rows[0];
+      }
+      async function update(table, key, value, fields) {
+        const entries = Object.entries(fields);
+        return pool.query(
+          `UPDATE ${identifier(table)} SET ${entries.map(([column], i) => `${identifier(column)} = $${i + 1}`).join(', ')} WHERE ${identifier(key)} = $${entries.length + 1}`,
+          [...entries.map(([, field]) => field), value],
+        );
+      }
+      async function rejected(operation, code, constraint) {
+        await assert.rejects(operation, (error) => {
+          if (Array.isArray(code)) assert.ok(code.includes(error.code), error.message);
+          else assert.equal(error.code, code, error.message);
+          if (constraint) assert.equal(error.constraint, constraint, error.message);
+          return true;
+        });
+      }
+      function ticket(fields = {}) {
+        return insert('general_support_ticket', {
+          requester_user_id: requester, requester_email: 'requester@example.invalid',
+          subject: 'Synthetic technical question', creation_request_id: randomUUID(), ...fields,
+        });
+      }
+      function guestTicket(fields = {}) {
+        return ticket({ requester_user_id: null, requester_guest_id: randomUUID(), ...fields });
+      }
+      function message(ticketId, fields = {}) {
+        return insert('general_support_message', {
+          ticket_id: ticketId, message_number: 1, author_user_id: requester,
+          author_role: fields.author_user_id === null && fields.author_guest_id ? 'guest' : 'requester',
+          request_id: randomUUID(), body: 'Synthetic public message', ...fields,
+        });
+      }
+      function event(ticketId, messageId, fields = {}) {
+        return insert('general_support_event', {
+          ticket_id: ticketId, actor_kind: 'user', actor_user_id: admin,
+          actor_session_id: 'synthetic-session-correlation', request_id: randomUUID(),
+          action: 'ticket.created', revision: 1, message_id: messageId, ...fields,
+        });
+      }
+      function guestEvent(row, messageId, fields = {}) {
+        return event(row.id, messageId, {
+          actor_kind: 'guest', actor_user_id: null, actor_session_id: null,
+          actor_guest_id: row.requester_guest_id, actor_proof_id: randomUUID(), ...fields,
+        });
+      }
+      async function thread(ticketFields = {}, messageFields = {}) {
+        const row = await ticket(ticketFields);
+        return { ticket: row, message: await message(row.id, messageFields) };
+      }
+
+      // Every identity is synthetic; this fixture reads no existing application data.
+      for (const id of [admin, staff, otherStaff, requester, otherRequester, closedStaff, caseOnlyStaff]) {
+        await insert('user', { id, name: id, email: `${id}@example.invalid` });
+      }
+      for (const id of [admin, staff, otherStaff]) {
+        await insert('staff_workspace_membership', { user_id: id, role: id === admin ? 'admin' : 'staff', state: 'active' });
+      }
+      for (const id of [staff, otherStaff]) {
+        await insert('general_support_staff_access', { user_id: id, status: 'active', membership_revision: 1 });
+      }
+
+      await t.test('general eligibility defaults closed and does not follow case support eligibility', async () => {
+        const closed = await insert('general_support_staff_access', { user_id: closedStaff, membership_revision: 1 });
+        assert.equal(closed.status, 'suspended');
+        assert.equal(closed.membership_revision, 1);
+        assert.equal(Object.hasOwn(closed, 'kind'), false, 'No independent founder/Admin promotion flag');
+        assert.equal(closed.revision, 1);
+        await insert('staff_access', {
+          user_id: caseOnlyStaff, status: 'active', can_handle_support: true, can_manage_support: true,
+        });
+        const absent = await pool.query('SELECT * FROM general_support_staff_access WHERE user_id = $1', [caseOnlyStaff]);
+        assert.equal(absent.rowCount, 0);
+        await rejected(() => insert('general_support_staff_access', { user_id: caseOnlyStaff }), '23502');
+        await rejected(() => insert('general_support_staff_access', { user_id: 'missing-synthetic-user', membership_revision: 1 }), '23503');
+        for (const [fields, constraint] of [
+          [{ status: 'pending' }, 'general_support_staff_status_ck'],
+          [{ membership_revision: 0 }, 'general_support_staff_membership_revision_ck'],
+          [{ revision: 0 }, 'general_support_staff_revision_ck'],
+          [{ created_at: 'infinity' }, 'general_support_staff_time_ck'],
+        ]) await rejected(() => update('general_support_staff_access', 'user_id', closedStaff, fields), '23514', constraint);
+      });
+
+      await t.test('requester identities are exclusive and retry identities do not merge requesters', async () => {
+        await rejected(() => ticket({ requester_user_id: null }), '23514', 'general_support_ticket_requester_ck');
+        await rejected(() => ticket({ requester_guest_id: randomUUID() }), '23514', 'general_support_ticket_requester_ck');
+        await rejected(() => ticket({ requester_user_id: 'missing-synthetic-user' }), '23503');
+        const original = await ticket();
+        assert.equal(original.status, 'open');
+        assert.equal(original.revision, 1);
+        assert.equal(original.last_message_number, '0');
+        await rejected(() => ticket({ creation_request_id: original.creation_request_id }),
+          '23505', 'general_support_ticket_user_request_uq');
+        await ticket({ requester_user_id: otherRequester, creation_request_id: original.creation_request_id });
+        const guest = await guestTicket();
+        await rejected(() => guestTicket({ requester_guest_id: guest.requester_guest_id }),
+          '23505', 'general_support_ticket_guest_uq');
+        await guestTicket({ creation_request_id: guest.creation_request_id });
+      });
+
+      await t.test('contact and subject limits count UTF-8 bytes and reject control-bearing contacts', async () => {
+        for (const requesterEmail of ['', ' \t\n', 'x'.repeat(321), 'é'.repeat(161),
+          'synthetic\n@example.invalid', 'synthetic\t@example.invalid', 'synthetic\u0001@example.invalid']) {
+          await rejected(() => ticket({ requester_email: requesterEmail }), '23514', 'general_support_ticket_email_ck');
+        }
+        for (const subject of ['', ' \t\n', 'x'.repeat(513), 'é'.repeat(257)]) {
+          await rejected(() => ticket({ subject }), '23514', 'general_support_ticket_subject_ck');
+        }
+        const ascii = await ticket({ requester_email: 'x'.repeat(320), subject: 'x'.repeat(512) });
+        const unicode = await ticket({ requester_email: 'é'.repeat(160), subject: 'é'.repeat(256) });
+        assert.equal(Buffer.byteLength(ascii.requester_email), 320);
+        assert.equal(Buffer.byteLength(unicode.requester_email), 320);
+        assert.equal(Buffer.byteLength(unicode.subject), 512);
+        // This proves storage bounds; service contact verification is separate.
+      });
+
+      await t.test('assignments preserve role and both approval and membership generations', async () => {
+        for (const fields of [
+          { assignee_user_id: staff }, { assignee_staff_revision: 1 },
+          { assignee_user_id: staff, assignee_role: 'staff', assignee_staff_revision: 1 },
+          { assignee_user_id: staff, assignee_role: null, assignee_staff_revision: 1, assignee_membership_revision: 1 },
+          { assignee_user_id: staff, assignee_role: 'founder', assignee_staff_revision: 1, assignee_membership_revision: 1 },
+          { assignee_user_id: staff, assignee_role: 'staff', assignee_staff_revision: 0, assignee_membership_revision: 1 },
+          { assignee_user_id: staff, assignee_role: 'staff', assignee_staff_revision: 1, assignee_membership_revision: 0 },
+        ]) await rejected(() => ticket(fields), '23514', 'general_support_ticket_assignee_ck');
+        const assignment = { assignee_user_id: staff, assignee_role: 'staff', assignee_staff_revision: 1,
+          assignee_membership_revision: 1 };
+        await rejected(() => ticket({ ...assignment, assignee_user_id: 'missing-synthetic-user' }),
+          '23503', 'general_support_ticket_assignee_fk');
+        const row = await ticket(assignment);
+        assert.equal(row.assignee_user_id, staff);
+        assert.equal(row.assignee_role, 'staff');
+        assert.equal(row.assignee_staff_revision, 1);
+        assert.equal(row.assignee_membership_revision, 1);
+        const adminAssignment = await ticket({ ...assignment, assignee_user_id: admin, assignee_role: 'admin' });
+        assert.equal(adminAssignment.assignee_role, 'admin');
+        assert.equal((await pool.query('SELECT * FROM general_support_staff_access WHERE user_id=$1', [admin])).rowCount, 0);
+        // Admin authority comes from current Workspace evidence, not a duplicate GS row.
+        // Current membership, ordinary approval and actor authority are service checks.
+      });
+
+      await t.test('resolution metadata agrees with state and counters remain bounded', async () => {
+        for (const fields of [
+          { resolved_by_user_id: admin }, { resolved_at: '2026-11-08T00:00:00Z' },
+          { status: 'resolved' }, { status: 'resolved', resolved_by_user_id: admin },
+          { status: 'resolved', resolved_at: '2026-11-08T00:00:00Z' },
+        ]) await rejected(() => ticket(fields), '23514', 'general_support_ticket_resolution_ck');
+        await rejected(() => ticket({ status: 'closed' }), '23514');
+        await rejected(() => ticket({ revision: 0 }), '23514', 'general_support_ticket_revision_ck');
+        await rejected(() => ticket({ last_message_number: -1 }), '23514', 'general_support_ticket_message_number_ck');
+        const resolved = await ticket({ status: 'resolved', resolved_by_user_id: admin,
+          resolved_at: '2026-11-08T00:00:00Z' });
+        await update('general_support_ticket', 'id', resolved.id, {
+          status: 'open', resolved_by_user_id: null, resolved_at: null, revision: 2,
+        });
+        const { rows: [reopened] } = await pool.query('SELECT * FROM general_support_ticket WHERE id = $1', [resolved.id]);
+        assert.equal(reopened.status, 'open');
+        assert.equal(reopened.resolved_at, null);
+        for (const fields of [{ created_at: 'infinity' }, { updated_at: '-infinity' },
+          { status: 'resolved', resolved_by_user_id: admin, resolved_at: 'infinity' }]) {
+          await rejected(() => ticket(fields), '23514', 'general_support_ticket_time_ck');
+        }
+      });
+
+      await t.test('message authors are truthful and guest identities cannot cross tickets', async () => {
+        const own = await guestTicket();
+        const other = await guestTicket();
+        await message(own.id, { author_user_id: null, author_guest_id: own.requester_guest_id });
+        await rejected(() => message(other.id, { author_user_id: null }), '23514', 'general_support_message_author_ck');
+        await rejected(() => message(other.id, { author_guest_id: other.requester_guest_id }),
+          '23514', 'general_support_message_author_ck');
+        await rejected(() => message(other.id, { author_user_id: null, author_guest_id: own.requester_guest_id }),
+          '23503', 'general_support_message_guest_fk');
+        await rejected(() => message(other.id, { author_user_id: 'missing-synthetic-user' }), '23503');
+        await rejected(() => message(randomUUID()), '23503');
+        await rejected(async () => message((await ticket()).id, { author_role: null }), '23502');
+        await rejected(async () => message((await ticket()).id, { author_role: 'guest' }), '23514', 'general_support_message_author_ck');
+        await rejected(() => message(other.id, { author_user_id: null, author_guest_id: other.requester_guest_id,
+          author_role: 'staff' }), '23514', 'general_support_message_author_ck');
+      });
+
+      await t.test('message ordering and retry identities are independent for users and guests', async () => {
+        const row = await ticket();
+        const first = await message(row.id);
+        await rejected(() => message(row.id), '23505', 'general_support_message_number_uq');
+        await rejected(() => message(row.id, { message_number: 2, request_id: first.request_id }),
+          '23505', 'general_support_message_user_request_uq');
+        await message(row.id, { message_number: 2, author_user_id: otherRequester, request_id: first.request_id });
+        const guest = await guestTicket();
+        const firstGuest = await message(guest.id, { author_user_id: null, author_guest_id: guest.requester_guest_id });
+        await rejected(() => message(guest.id, { message_number: 2, author_user_id: null,
+          author_guest_id: guest.requester_guest_id, request_id: firstGuest.request_id }),
+        '23505', 'general_support_message_guest_request_uq');
+        await rejected(async () => message((await ticket()).id, { message_number: 0 }),
+          '23514', 'general_support_message_number_ck');
+        const number = '9007199254740993';
+        const large = await ticket({ last_message_number: number });
+        const largeMessage = await message(large.id, { message_number: number });
+        assert.equal(large.last_message_number, number);
+        assert.equal(largeMessage.message_number, number);
+      });
+
+      await t.test('public message bodies enforce nonblank UTF-8 limits', async () => {
+        for (const body of ['', ' \t\n', 'x'.repeat(32769), 'é'.repeat(16385)]) {
+          await rejected(async () => message((await ticket()).id, { body }),
+            '23514', 'general_support_message_body_ck');
+        }
+        const ascii = await message((await ticket()).id, { body: 'x'.repeat(32768) });
+        const unicode = await message((await ticket()).id, { body: 'é'.repeat(16384) });
+        assert.equal(Buffer.byteLength(ascii.body), 32768);
+        assert.equal(Buffer.byteLength(unicode.body), 32768);
+        await rejected(async () => message((await ticket()).id, { created_at: 'infinity' }),
+          '23514', 'general_support_message_time_ck');
+      });
+
+      await t.test('event actors distinguish current user correlations from ticket-scoped guest proof', async () => {
+        const current = await thread();
+        for (const fields of [
+          { actor_user_id: null }, { actor_session_id: null }, { actor_session_id: ' \t\n' },
+          { actor_guest_id: randomUUID() }, { actor_proof_id: randomUUID() },
+          { actor_kind: 'guest', actor_user_id: null, actor_session_id: null },
+        ]) await rejected(() => event(current.ticket.id, current.message.id, fields),
+          '23514', 'general_support_event_actor_ck');
+        await rejected(() => event(current.ticket.id, current.message.id, { actor_kind: 'bootstrap' }), '23514');
+        await rejected(() => event(current.ticket.id, current.message.id, { actor_user_id: 'missing-synthetic-user' }), '23503');
+        const guest = await guestTicket();
+        const guestMessage = await message(guest.id, { author_user_id: null, author_guest_id: guest.requester_guest_id });
+        const recorded = await guestEvent(guest, guestMessage.id);
+        assert.equal(recorded.actor_user_id, null);
+        assert.equal(recorded.actor_session_id, null);
+        assert.equal(recorded.actor_guest_id, guest.requester_guest_id);
+        assert.ok(recorded.actor_proof_id);
+        await rejected(() => guestEvent(guest, guestMessage.id, { actor_proof_id: null }),
+          '23514', 'general_support_event_actor_ck');
+        await rejected(() => guestEvent(guest, guestMessage.id, { actor_user_id: requester }),
+          '23514', 'general_support_event_actor_ck');
+        const unrelated = await thread();
+        await rejected(() => guestEvent(guest, unrelated.message.id, { ticket_id: unrelated.ticket.id }),
+          '23503', 'general_support_event_guest_fk');
+      });
+
+      await t.test('event actions preserve revision changes and action-specific references', async () => {
+        const current = await thread();
+        await event(current.ticket.id, current.message.id);
+        for (const fields of [
+          { previous_revision: 1 }, { revision: 2 },
+          { action: 'message.created', previous_revision: null, revision: 2 },
+          { action: 'message.created', previous_revision: 0, revision: 1 },
+          { action: 'message.created', previous_revision: 1, revision: 3 },
+          { action: 'message.created', previous_revision: 1, revision: 0 },
+        ]) await rejected(() => event(current.ticket.id, current.message.id, fields),
+          '23514', 'general_support_event_revision_ck');
+        await rejected(() => event(current.ticket.id, current.message.id, { action: 'unknown.action' }), '23514');
+        await rejected(() => event(current.ticket.id, null), '23514', 'general_support_event_shape_ck');
+        await rejected(() => event(current.ticket.id, current.message.id, {
+          target_staff_user_id: staff, target_staff_revision: 1, target_membership_revision: 1,
+        }), '23514', 'general_support_event_shape_ck');
+        const assignment = { action: 'ticket.assigned', previous_revision: 1, revision: 2,
+          target_staff_user_id: staff, target_staff_revision: 1, target_membership_revision: 1 };
+        await event(current.ticket.id, null, assignment);
+        await rejected(() => event(current.ticket.id, current.message.id, assignment),
+          '23514', 'general_support_event_shape_ck');
+        await rejected(() => event(current.ticket.id, null, { ...assignment, target_staff_revision: 0 }),
+          '23514', 'general_support_event_target_ck');
+        for (const fields of [{ target_staff_user_id: null }, { target_staff_revision: null }, { target_membership_revision: null }]) {
+          await rejected(() => event(current.ticket.id, null, { ...assignment, ...fields }), '23514');
+        }
+        await rejected(() => event(current.ticket.id, null, { ...assignment, target_staff_user_id: 'missing-synthetic-user' }),
+          '23503', 'general_support_event_target_fk');
+        for (const action of ['ticket.resolved', 'ticket.reopened']) {
+          const change = { action, previous_revision: 2, revision: 3 };
+          await event(current.ticket.id, null, change);
+          await rejected(() => event(current.ticket.id, current.message.id, change),
+            '23514', 'general_support_event_shape_ck');
+          await rejected(() => event(current.ticket.id, null, { ...change,
+            target_staff_user_id: staff, target_staff_revision: 1, target_membership_revision: 1 }),
+          '23514', 'general_support_event_shape_ck');
+        }
+        await rejected(() => event(current.ticket.id, current.message.id, { created_at: 'infinity' }),
+          '23514', 'general_support_event_time_ck');
+        const unrelated = await thread();
+        await rejected(() => event(current.ticket.id, unrelated.message.id),
+          '23503', 'general_support_event_message_fk');
+        // SQL integrity does not replace service authorization or current-state checks.
+      });
+
+      await t.test('event request keys cannot be reused across actions for the same actor and ticket', async () => {
+        const current = await thread();
+        const original = await event(current.ticket.id, current.message.id);
+        await rejected(() => event(current.ticket.id, null, {
+          action: 'ticket.assigned', previous_revision: 1, revision: 2,
+          target_staff_user_id: staff, target_staff_revision: 1, target_membership_revision: 1, request_id: original.request_id,
+        }), '23505', 'general_support_event_user_request_uq');
+        await event(current.ticket.id, current.message.id, {
+          actor_user_id: otherStaff, request_id: original.request_id,
+        });
+        const another = await thread();
+        await event(another.ticket.id, another.message.id, { request_id: original.request_id });
+        const guest = await guestTicket();
+        const guestMessage = await message(guest.id, { author_user_id: null, author_guest_id: guest.requester_guest_id });
+        const guestOriginal = await guestEvent(guest, guestMessage.id);
+        await rejected(() => guestEvent(guest, null, {
+          action: 'ticket.reopened', previous_revision: 1, revision: 2,
+          request_id: guestOriginal.request_id, actor_proof_id: randomUUID(),
+        }), '23505', 'general_support_event_guest_request_uq');
+      });
+
+      await t.test('ordinary Staff approval events have independent typed targets and retry identities', async () => {
+        const requestId = randomUUID();
+        const approval = { action: 'staff.approved', previous_revision: 0, revision: 1,
+          target_staff_user_id: staff, target_staff_revision: 1, target_membership_revision: 1, request_id: requestId };
+        const row = await event(null, null, approval);
+        assert.equal(row.ticket_id, null);
+        assert.equal(row.actor_user_id, admin);
+        assert.equal(row.target_membership_revision, 1);
+        await rejected(() => event(null, null, { ...approval, request_id: randomUUID() }),
+          '23505', 'general_support_event_access_revision_uq');
+        await rejected(() => event(null, null, { ...approval, previous_revision: 1, revision: 2, target_staff_revision: 2 }),
+          '23505', 'general_support_event_access_request_uq');
+        const current = await thread();
+        await rejected(() => event(current.ticket.id, null, { ...approval, request_id: randomUUID() }),
+          '23514', 'general_support_event_shape_ck');
+        await rejected(() => event(null, current.message.id, { ...approval, request_id: randomUUID() }),
+          '23514', 'general_support_event_shape_ck');
+        await rejected(() => event(null, null, { ...approval, request_id: randomUUID(), target_staff_revision: 2 }),
+          '23514', 'general_support_event_shape_ck');
+        await rejected(() => event(null, null, { ...approval, request_id: randomUUID(), action: 'staff.revoked' }),
+          '23514', 'general_support_event_revision_ck');
+        await event(null, null, { ...approval, request_id: randomUUID(), action: 'staff.revoked',
+          previous_revision: 1, revision: 2, target_staff_revision: 2 });
+        // This establishes typed history integrity only; Admin/session checks stay in services.
+      });
+
+      await t.test('session deletion retains actor correlation and history references restrict deletion', async () => {
+        const sessionId = 'general-support-fixture-deleted-session';
+        await insert('session', { id: sessionId, token: 'synthetic-unused-general-support-token',
+          user_id: admin, expires_at: '2027-01-01T00:00:00Z', updated_at: new Date() });
+        const current = await thread({ assignee_user_id: staff, assignee_role: 'staff', assignee_staff_revision: 1, assignee_membership_revision: 1 });
+        const recorded = await event(current.ticket.id, current.message.id, { actor_session_id: sessionId });
+        await pool.query('DELETE FROM session WHERE id = $1', [sessionId]);
+        const { rows: [retained] } = await pool.query('SELECT actor_session_id FROM general_support_event WHERE id = $1', [recorded.id]);
+        assert.equal(retained.actor_session_id, sessionId);
+        // PostgreSQL exposes both foreign_key_violation and restrict_violation.
+        // Accept those two integrity codes only; verify every actual FK remains
+        // RESTRICT below rather than weakening retention to satisfy an error code.
+        // https://www.postgresql.org/docs/18/errcodes-appendix.html
+        const retainedReference = ['23503', '23001'];
+        await rejected(() => pool.query('DELETE FROM general_support_message WHERE id = $1', [current.message.id]), retainedReference);
+        await rejected(() => pool.query('DELETE FROM general_support_ticket WHERE id = $1', [current.ticket.id]), retainedReference);
+        await rejected(() => pool.query('DELETE FROM "user" WHERE id = $1', [staff]), retainedReference);
+        await rejected(() => pool.query('DELETE FROM "user" WHERE id = $1', [requester]), retainedReference);
+        const references = await pool.query(`SELECT c.confdeltype FROM pg_constraint c
+      JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace
+      WHERE n.nspname = 'public' AND c.contype = 'f'
+        AND r.relname = ANY($1::text[])`, [[
+          'general_support_staff_access', 'general_support_ticket',
+          'general_support_message', 'general_support_event',
+        ]]);
+        assert.ok(references.rowCount > 0);
+        assert.ok(references.rows.every((row) => row.confdeltype === 'r'));
+        // This checks retention and SQL integrity, not session revocation enforcement.
+      });
+    });
+  });
+
+  describe('Guest schema', () => {
+    const app = fileURLToPath(new URL('../../', import.meta.url)), requireApp = createRequire(path.join(app, 'package.json'));
+    const ts = requireApp('typescript'), { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
+
+    test('guest reservation, challenge and budget integrity in an owned disposable database', { timeout: 120000 }, async t => {
+      const compiled = ts.transpileModule(await readFile(path.join(app, 'src/database/general-support-access.ts'), 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText;
+      const loaded = { exports: {} };
+      new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, requireApp);
+      const snapshot = generateDrizzleJson(loaded.exports);
+      assert.equal(Object.keys(snapshot.tables).length, 3);
+      const fixture = await createFixture({ schema: 'empty' });
+      t.after(() => fixture.close());
+      for (const statement of await generateMigration(generateDrizzleJson({}), snapshot)) await fixture.pool.query(statement);
+      const pool = fixture.pool, start = '2026-11-09T00:00:00.123Z', expires = '2026-11-09T00:10:00.123Z';
+      async function access(fields = {}) {
+        const id = randomUUID(), values = { id, ticket_id: randomUUID(), guest_id: randomUUID(), email: 'synthetic@example.invalid',
+          browser_digest: randomUUID().replaceAll('-', '').repeat(2), created_at: start, updated_at: start, ...fields };
+        const keys = Object.keys(values);
+        return (await pool.query(`INSERT INTO general_support_guest_access(${keys.join(',')}) VALUES(${keys.map((_, index) => `$${index + 1}`).join(',')}) RETURNING *`, Object.values(values))).rows[0];
+      }
+      async function challenge(accessId, fields = {}) {
+        const values = { id: randomUUID(), access_id: accessId, generation: 1, recipient_email: 'synthetic@example.invalid',
+          code_digest: 'a'.repeat(64), eligible: true, request_id: randomUUID(), created_at: start, expires_at: expires, ...fields };
+        const keys = Object.keys(values);
+        return (await pool.query(`INSERT INTO general_support_guest_challenge(${keys.join(',')}) VALUES(${keys.map((_, index) => `$${index + 1}`).join(',')}) RETURNING *`, Object.values(values))).rows[0];
+      }
+      const rejected = work => assert.rejects(work, error => error.code === '23514');
+      await t.test('pending reservations precede tickets but cannot impersonate verified access', async () => {
+        const pending = await access(); assert.equal(pending.state, 'pending'); assert.equal(pending.verified_at, null);
+        assert.equal((await pool.query("SELECT to_regclass('public.general_support_ticket') AS name")).rows[0].name, null);
+        await rejected(() => access({ state: 'verified' }));
+        await rejected(() => access({ state: 'pending', verified_at: start, expires_at: expires }));
+        await rejected(() => access({ state: 'closed' }));
+        const verified = await access({ state: 'verified', verified_at: start, expires_at: '2026-11-09T00:30:00.123Z' });
+        assert.equal(verified.state, 'verified');
+        await rejected(() => access({ state: 'verified', verified_at: start, expires_at: '2026-11-09T00:30:00.124Z' }));
+      });
+      await t.test('every access timestamp rejects infinity or broken chronology', async () => {
+        for (const fields of [{ created_at: 'infinity', updated_at: 'infinity' }, { updated_at: '-infinity' },
+          { updated_at: '2026-11-08T00:00:00Z' }, { state: 'verified', verified_at: '-infinity', expires_at: expires },
+          { state: 'verified', verified_at: start, expires_at: 'infinity' }, { state: 'closed', closed_at: 'infinity' }]) await rejected(() => access(fields));
+      });
+      await t.test('challenge attempts, consumption and all challenge timestamps remain bounded', async () => {
+        const row = await access(); await challenge(row.id);
+        for (const fields of [{ attempts: 6 }, { created_at: 'infinity' }, { expires_at: 'infinity' },
+          { expires_at: start }, { expires_at: '2026-11-09T00:10:00.124Z' },
+          { consumed_at: 'infinity', verified_request_id: randomUUID(), verified_request_digest: 'b'.repeat(64) },
+          { superseded_at: 'infinity' }, { consumed_at: expires }, { last_attempt_request_id: randomUUID() }]) {
+          const reservation = await access();
+          await rejected(() => challenge(reservation.id, fields));
+        }
+        await challenge((await access()).id, { consumed_at: expires, verified_request_id: randomUUID(), verified_request_digest: 'b'.repeat(64), attempts: 5 });
+      });
+      await t.test('hashed budget keys and their window timestamps reject invalid storage', async () => {
+        for (const [key, time, count] of [['plain@email.invalid', start, 0], ['c'.repeat(64), 'infinity', 0], ['d'.repeat(64), start, -1]]) {
+          await rejected(() => pool.query('INSERT INTO general_support_guest_budget(key,window_started_at,count) VALUES($1,$2,$3)', [key, time, count]));
+        }
+      });
+    });
+  });
+
+  describe('Delivery', () => {
+    const require = createRequire(new URL('../../package.json', import.meta.url));
+    const { sql } = require('drizzle-orm');
+    const { drizzle } = require('drizzle-orm/node-postgres');
+    const deliveryKey = Buffer.alloc(32, 23);
+    const origin = 'https://delivery-fixture.example.invalid';
+
+    test('durable general-support delivery on actual disposable PostgreSQL and pg-boss', { timeout: 180000 }, async t => {
+      const requireMail = createRequire(new URL('../../../../packages/mail/package.json', import.meta.url));
+      const { PgBoss } = requireMail('pg-boss');
+      const [
+        { createGeneralSupportMailFixture }, { PostgresDeliveryRepository }, { createDeliveryProcessor }, { reviewDeliveries },
+        { deliveryQueueName, deliveryReviewReason }, { createDeliveryQueue, enqueueSupportNotice, fromDrizzle, replayDelivery },
+      ] = await Promise.all([
+        import('../database/general-support-mail-fixture.mjs'), import('../../../worker/dist/postgres-repository.js'),
+        import('../../../worker/dist/process-delivery.js'), import('../../../worker/dist/review.js'),
+        import('@jambo-finance/mail/contracts'), import('@jambo-finance/mail/queue'),
+      ]);
+      const fixture = await createGeneralSupportMailFixture();
+      const { pool } = fixture;
+      let boss;
+      t.after(async () => {
+        try { if (boss) await boss.stop({ graceful: true, timeout: 5000 }); }
+        finally { await fixture.close(); }
+      });
+      const database = drizzle(pool);
+      const producer = createDeliveryQueue({ deliveryKey });
+      const repository = new PostgresDeliveryRepository(pool);
+      const requesterId = 'general-delivery-synthetic-requester';
+      const staffId = 'general-delivery-synthetic-staff';
+      const requesterEmail = 'general-delivery-requester@example.invalid';
+      const queueErrors = [];
+      const checked = value => { assert.match(value, /^[a-z_]+$/); return `"${value}"`; };
+      const query = (runner, text, values) => runner.executeSql ? runner.executeSql(text, values) : runner.query(text, values);
+      async function insert(table, fields, runner = pool) {
+        const columns = Object.keys(fields);
+        const result = await query(runner, `INSERT INTO ${checked(table)} (${columns.map(checked).join(',')})
+      VALUES (${columns.map((_, index) => `$${index + 1}`).join(',')}) RETURNING *`, Object.values(fields));
+        return result.rows[0];
+      }
+      async function delivery(id) {
+        return (await pool.query('SELECT * FROM mail_delivery WHERE id=$1', [id])).rows[0];
+      }
+      async function clock() {
+        return (await pool.query("SELECT date_trunc('milliseconds',clock_timestamp()) AS now")).rows[0].now;
+      }
+      const transaction = action => database.transaction(tx => action(fromDrizzle(tx, sql)));
+      async function scenario(name, action) {
+        await t.test(name, { timeout: 20000 }, async () => {
+          // This is only the verified disposable fixture. No worker runs concurrently;
+          // queue rows from previous independent scenarios are intentionally isolated.
+          await pool.query('DELETE FROM application_jobs.job WHERE name=$1', [deliveryQueueName]);
+          await action();
+        });
+      }
+      async function proof({ expired = false } = {}) {
+        const now = await clock();
+        const created = new Date(now.getTime() - (expired ? 11 * 60_000 : 1000));
+        const expiresAt = new Date(now.getTime() + (expired ? -60_000 : 9 * 60_000));
+        const ticketId = randomUUID(), guestId = randomUUID(), email = `${randomUUID()}@example.invalid`;
+        const access = await insert('general_support_guest_access', {
+          ticket_id: ticketId, guest_id: guestId, email, browser_digest: randomBytes(32).toString('hex'),
+          created_at: created, updated_at: created,
+        });
+        const challenge = await insert('general_support_guest_challenge', {
+          access_id: access.id, generation: 1, recipient_email: email, code_digest: 'a'.repeat(64),
+          eligible: true, request_id: randomUUID(), expires_at: expiresAt, created_at: created,
+        });
+        const input = { deliveryId: randomUUID(), challengeId: challenge.id, ticketId, guestId,
+          generation: 1, recipientEmail: email, locale: 'en', origin, expiresAt, code: '394827' };
+        await transaction(db => producer.enqueueProofCode(db, input));
+        return { access, challenge, input, id: input.deliveryId };
+      }
+      async function thread({ guest = false, kind = 'staff-reply', contributionRole = 'staff' } = {}, runner = pool) {
+        const guestId = guest ? randomUUID() : null;
+        const email = guest ? `${randomUUID()}@example.invalid` : requesterEmail;
+        const ticket = await insert('general_support_ticket', {
+          requester_user_id: guest ? null : requesterId, requester_guest_id: guestId, requester_email: email,
+          subject: 'Synthetic private subject: delivery fixture', creation_request_id: randomUUID(),
+          last_message_number: kind === 'staff-reply' ? 2 : 1, revision: kind === 'received' ? 1 : 2,
+          ...(kind === 'resolved' ? { status: 'resolved', resolved_by_user_id: staffId, resolved_at: new Date() } : {}),
+        }, runner);
+        const initial = await insert('general_support_message', {
+          ticket_id: ticket.id, message_number: 1, author_user_id: guest ? null : requesterId,
+          author_guest_id: guestId, author_role: guest ? 'guest' : 'requester', request_id: ticket.creation_request_id,
+          body: 'Synthetic private requester message: not in a notice.',
+        }, runner);
+        const created = await insert('general_support_event', {
+          ticket_id: ticket.id, actor_kind: guest ? 'guest' : 'user', actor_user_id: guest ? null : requesterId,
+          actor_session_id: guest ? null : 'synthetic-requester-session', actor_guest_id: guestId,
+          actor_proof_id: guest ? randomUUID() : null, request_id: ticket.creation_request_id,
+          action: 'ticket.created', revision: 1, message_id: initial.id,
+        }, runner);
+        let event = created;
+        if (kind === 'staff-reply') {
+          const actorId = contributionRole === 'requester' ? requesterId : staffId;
+          const message = await insert('general_support_message', {
+            ticket_id: ticket.id, message_number: 2, author_user_id: actorId, author_role: contributionRole,
+            request_id: randomUUID(), body: 'Synthetic private staff message: not in a notice.',
+          }, runner);
+          event = await insert('general_support_event', {
+            ticket_id: ticket.id, actor_kind: 'user', actor_user_id: actorId, actor_session_id: 'synthetic-staff-session',
+            request_id: message.request_id, action: 'message.created', previous_revision: 1, revision: 2, message_id: message.id,
+          }, runner);
+        } else if (kind === 'resolved') {
+          event = await insert('general_support_event', {
+            ticket_id: ticket.id, actor_kind: 'user', actor_user_id: staffId, actor_session_id: 'synthetic-staff-session',
+            request_id: randomUUID(), action: 'ticket.resolved', previous_revision: 1, revision: 2,
+          }, runner);
+        }
+        return { ticket, event, email, guestId, kind };
+      }
+      async function notice(source, changes = {}, runner) {
+        const input = { deliveryId: randomUUID(), eventId: source.event.id, ticketId: source.ticket.id,
+          recipient: source.guestId ? { userId: null, guestId: source.guestId } : { userId: requesterId, guestId: null },
+          recipientEmail: source.email, locale: 'sw', origin, kind: source.kind, ...changes };
+        if (runner) await enqueueSupportNotice(runner, input);
+        else await transaction(db => enqueueSupportNotice(db, input));
+        return { id: input.deliveryId, input };
+      }
+      function processor({ sender, customRepository = repository } = {}) {
+        const messages = [], logs = [];
+        const process = createDeliveryProcessor({ repository: customRepository, deliveryKey, origin,
+          async send(message, signal) {
+            assert.ok(signal); messages.push(message);
+            return sender ? sender(message) : 'synthetic-ses-acceptance';
+          }, log(event) { logs.push(event); } });
+        return { process, messages, logs };
+      }
+      async function failedQueueJob(id) {
+        await pool.query('UPDATE application_jobs.job SET retry_limit=0 WHERE name=$1 AND id=$2', [deliveryQueueName, id]);
+        const jobs = await boss.fetch(deliveryQueueName, { batchSize: 25 });
+        const job = jobs.find(value => value.id === id);
+        assert.ok(job, 'The actual library claims the fixture job');
+        await boss.fail(deliveryQueueName, job, { code: 'synthetic-reviewed-failure' });
+        const row = (await pool.query('SELECT state FROM application_jobs.job WHERE name=$1 AND id=$2', [deliveryQueueName, id])).rows[0];
+        assert.equal(row.state, 'failed');
+      }
+      const review = (row, extra = {}) => transaction(db => replayDelivery(db, {
+        deliveryId: row.id, expectedRevision: row.revision, reviewId: randomUUID(), acknowledgeDuplicateRisk: true, ...extra,
+      }));
+
+      await insert('user', { id: requesterId, name: 'Synthetic Requester', email: requesterEmail, email_verified: true });
+      await insert('user', { id: staffId, name: 'Synthetic Staff', email: 'general-delivery-staff@example.invalid', email_verified: true });
+      const authBefore = (await pool.query('SELECT * FROM "user" ORDER BY id')).rows;
+      boss = new PgBoss({ db: { executeSql: (text, values) => pool.query(text, values) }, schema: 'application_jobs',
+        migrate: false, createSchema: false, supervise: false, schedule: false, useListenNotify: false, persistWarnings: false });
+      boss.on('error', error => queueErrors.push(error));
+      await boss.start({ attempts: 1 });
+      assert.equal(await boss.schemaVersion(), 46);
+
+      await scenario('domain row, delivery intent and ID-only job roll back on the same Drizzle transaction', async () => {
+        let rolledTicket, rolledDelivery;
+        await assert.rejects(transaction(async db => {
+          const source = await thread({ kind: 'received' }, db); rolledTicket = source.ticket.id;
+          const queued = await notice(source, {}, db); rolledDelivery = queued.id;
+          throw new Error('synthetic rollback marker');
+        }), /synthetic rollback marker/);
+        assert.equal((await pool.query('SELECT id FROM general_support_ticket WHERE id=$1', [rolledTicket])).rowCount, 0);
+        assert.equal((await pool.query('SELECT id FROM mail_delivery WHERE id=$1', [rolledDelivery])).rowCount, 0);
+        assert.equal((await pool.query("SELECT id FROM application_jobs.job WHERE data->>'deliveryId'=$1", [rolledDelivery])).rowCount, 0);
+      });
+
+      await scenario('documented producer rows are ID-only and actual pg-boss fetches/completes immediate and expiry jobs', async () => {
+        const value = await proof();
+        const jobs = (await pool.query("SELECT * FROM application_jobs.job WHERE data->>'deliveryId'=$1 ORDER BY start_after", [value.id])).rows;
+        assert.equal(jobs.length, 2); assert.notEqual(jobs[0].id, jobs[1].id);
+        for (const row of jobs) {
+          assert.deepEqual(row.data, { deliveryId: value.id }); assert.equal(row.policy, 'standard');
+          assert.equal(row.retry_limit, 5); assert.equal(row.retry_delay, 30); assert.equal(row.retry_delay_max, 900);
+          assert.equal(row.retry_backoff, true); assert.equal(row.expire_seconds, 120); assert.equal(row.deletion_seconds, 604800);
+          assert.ok(!JSON.stringify(row.data).includes(value.input.code));
+          assert.ok(!JSON.stringify(row.data).includes(value.input.recipientEmail));
+        }
+        const immediate = await boss.fetch(deliveryQueueName, { batchSize: 25 });
+        assert.equal(immediate.length, 1); assert.equal(immediate[0].id, value.id);
+        await boss.complete(deliveryQueueName, immediate[0]);
+        assert.equal((await boss.fetch(deliveryQueueName)).length, 0, 'Delayed expiry work stays delayed');
+        const expiry = await boss.fetch(deliveryQueueName, { ignoreStartAfter: true });
+        assert.equal(expiry.length, 1); assert.equal(expiry[0].id, jobs[1].id);
+        await boss.complete(deliveryQueueName, expiry[0]);
+      });
+
+      await scenario('pending NULL access expiry sends its current code once and saved acceptance prevents acknowledgement-loss resend', async () => {
+        const value = await proof(), work = processor();
+        assert.equal(value.access.expires_at, null);
+        assert.equal((await work.process(value.id)).state, 'accepted');
+        assert.equal((await work.process(value.id)).state, 'already-terminal');
+        assert.equal(work.messages.length, 1); assert.ok(work.messages[0].html.includes(value.input.code));
+        const row = await delivery(value.id);
+        assert.equal(row.state, 'accepted'); assert.equal(row.attempts, 1); assert.equal(row.attempt_token, null);
+        assert.equal(row.provider_message_id, 'synthetic-ses-acceptance'); assert.equal(row.encrypted_payload, null);
+        assert.equal(row.payload_purge_reason, 'accepted'); assert.ok(row.payload_purged_at);
+        const logs = JSON.stringify(work.logs);
+        for (const privateValue of [value.input.code, value.input.recipientEmail, value.input.challengeId, value.input.ticketId, 'synthetic-ses-acceptance']) assert.ok(!logs.includes(privateValue));
+      });
+
+      await scenario('a provider timeout holds the notice and duplicate queue work does not send it', async () => {
+        const value = await notice(await thread());
+        const work = processor({ sender() { throw new Error('Synthetic private transport detail'); } });
+        assert.equal((await work.process(value.id)).state, 'failed');
+        const held = await delivery(value.id);
+        assert.equal(held.state, 'failed'); assert.equal(held.attempts, 1);
+        assert.equal(held.last_failure_code, 'transport-failed'); assert.ok(held.failed_at);
+        assert.equal(held.attempt_token, null);
+        assert.equal((await work.process(value.id)).state, 'failed');
+        assert.equal(work.messages.length, 1);
+      });
+
+      await scenario('known pre-send failures retain their bounded retry budget', async () => {
+        const value = await notice(await thread());
+        const work = processor({ customRepository: {
+          claim: id => repository.claim(id),
+          async eligibility() { throw new Error('Synthetic eligibility interruption'); },
+          failed: (record, code, terminal) => repository.failed(record, code, terminal),
+        } });
+        for (let attempt = 0; attempt < 6; attempt++) await assert.rejects(work.process(value.id), /retry or review/);
+        const row = await delivery(value.id); assert.equal(row.state, 'failed'); assert.equal(row.attempts, 6);
+        assert.equal(row.last_failure_code, 'eligibility-unavailable'); assert.ok(row.failed_at);
+        assert.equal((await work.process(value.id)).state, 'already-terminal'); assert.equal(work.messages.length, 0);
+      });
+
+      await scenario('receipt and hold write loss recover through an expired lease without resending', async () => {
+        const value = await notice(await thread());
+        const interrupted = processor({ customRepository: {
+          claim: id => repository.claim(id), eligibility: record => repository.eligibility(record),
+          skipped: (record, reason) => repository.skipped(record, reason),
+          async failed() { throw new Error('Synthetic hold write unavailable'); },
+          async accepted() { throw new Error('Synthetic acceptance-receipt interruption'); },
+        } });
+        await assert.rejects(interrupted.process(value.id), /hold write unavailable/);
+        const ambiguous = await delivery(value.id); assert.equal(ambiguous.state, 'sending');
+        assert.equal(ambiguous.provider_message_id, null); assert.equal(ambiguous.last_failure_code, null);
+        assert.equal(interrupted.messages.length, 1); assert.ok(!interrupted.logs.some(row => row.state === 'accepted'));
+        await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
+        const recovery = processor(); assert.equal((await recovery.process(value.id)).state, 'failed');
+        assert.equal(recovery.messages.length, 0);
+        const held = await delivery(value.id);
+        assert.equal(held.attempts, 1); assert.equal(held.last_failure_code, 'transport-failed');
+      });
+
+      await scenario('a committed receipt survives a lost database acknowledgement', async () => {
+        const value = await notice(await thread());
+        const work = processor({ customRepository: {
+          claim: id => repository.claim(id), eligibility: record => repository.eligibility(record),
+          failed: (record, code, terminal) => repository.failed(record, code, terminal),
+          async accepted(record, id) {
+            assert.equal(await repository.accepted(record, id), true);
+            throw new Error('Synthetic acknowledgement lost after commit');
+          },
+        } });
+        await assert.rejects(work.process(value.id), /retry or review/);
+        assert.equal((await work.process(value.id)).state, 'already-terminal');
+        assert.equal((await delivery(value.id)).state, 'accepted'); assert.equal(work.messages.length, 1);
+      });
+
+      await scenario('concurrent claims serialize and an expired lease is held while old writes stay fenced', async () => {
+        const value = await notice(await thread());
+        const claims = await Promise.allSettled([repository.claim(value.id), repository.claim(value.id)]);
+        assert.equal(claims.filter(result => result.status === 'fulfilled').length, 1);
+        assert.equal(claims.filter(result => result.status === 'rejected').length, 1);
+        const original = claims.find(result => result.status === 'fulfilled').value;
+        await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
+        assert.equal(await repository.claim(value.id), 'review-required');
+        assert.equal(await repository.accepted(original, 'stale-provider-id'), false);
+        assert.equal(await repository.failed(original, 'transport-failed', true), false);
+        assert.equal(await repository.skipped(original, 'recipient-unavailable'), false);
+        assert.equal((await delivery(value.id)).attempt_token, null);
+        assert.equal((await delivery(value.id)).state, 'failed');
+      });
+
+      await scenario('expired, superseded, consumed and ineligible challenges are skipped without sending', async () => {
+        for (const kind of ['expired', 'superseded', 'consumed', 'revoked']) {
+          const value = await proof();
+          if (kind === 'expired') {
+            const now = await clock();
+            await pool.query('UPDATE general_support_guest_challenge SET created_at=$2,expires_at=$3 WHERE id=$1',
+              [value.challenge.id, new Date(now.getTime() - 11 * 60_000), new Date(now.getTime() - 60_000)]);
+          }
+          if (kind === 'superseded') await pool.query('UPDATE general_support_guest_challenge SET superseded_at=clock_timestamp() WHERE id=$1', [value.challenge.id]);
+          if (kind === 'consumed') await pool.query('UPDATE general_support_guest_challenge SET consumed_at=clock_timestamp(),verified_request_id=$2,verified_request_digest=$3 WHERE id=$1', [value.challenge.id, randomUUID(), 'b'.repeat(64)]);
+          if (kind === 'revoked') await pool.query('UPDATE general_support_guest_challenge SET eligible=false WHERE id=$1', [value.challenge.id]);
+          const work = processor(); assert.equal((await work.process(value.id)).reason, kind);
+          assert.equal(work.messages.length, 0); const row = await delivery(value.id);
+          assert.equal(row.state, 'skipped'); assert.equal(row.encrypted_payload, null); assert.equal(row.payload_purge_reason, 'skipped');
+        }
+      });
+
+      await scenario('generation changes and contact mismatches cannot reuse a previously queued code', async () => {
+        const generation = await proof();
+        await pool.query('UPDATE general_support_guest_access SET challenge_generation=2 WHERE id=$1', [generation.access.id]);
+        const work = processor(); assert.equal((await work.process(generation.id)).reason, 'superseded');
+        const contact = await proof();
+        await pool.query('UPDATE general_support_guest_challenge SET recipient_email=$2 WHERE id=$1', [contact.challenge.id, 'other@example.invalid']);
+        assert.equal((await work.process(contact.id)).reason, 'recipient-unavailable'); assert.equal(work.messages.length, 0);
+      });
+
+      await scenario('durable expiry cleanup purges failed and live-attempt ciphertext without replacing state or token', async () => {
+        for (const state of ['failed', 'sending']) {
+          const value = await proof({ expired: true }), token = randomUUID();
+          if (state === 'failed') await pool.query("UPDATE mail_delivery SET state='failed',failed_at=clock_timestamp(),last_failure_code='transport-failed' WHERE id=$1", [value.id]);
+          else await pool.query("UPDATE mail_delivery SET state='sending',attempts=1,attempt_token=$2,lease_expires_at=clock_timestamp()+interval '1 minute',last_attempt_at=clock_timestamp() WHERE id=$1", [value.id, token]);
+          const before = await delivery(value.id);
+          assert.equal(await repository.claim(value.id), state === 'failed' ? 'review-required' : null);
+          const after = await delivery(value.id); assert.equal(after.encrypted_payload, null); assert.equal(after.payload_purge_reason, 'expired');
+          assert.equal(after.state, before.state); assert.equal(after.attempt_token, before.attempt_token);
+          assert.deepEqual(after.lease_expires_at, before.lease_expires_at); assert.deepEqual(after.failed_at, before.failed_at);
+          assert.equal(after.last_failure_code, before.last_failure_code); assert.ok(after.payload_purged_at >= after.created_at);
+        }
+      });
+
+      await scenario('successful consumption and ciphertext purge are atomic even while a delivery lease is live', async () => {
+        const value = await proof(); const claimed = await repository.claim(value.id);
+        const consume = db => query(db, `UPDATE general_support_guest_challenge SET consumed_at=clock_timestamp(),
+      verified_request_id=$2,verified_request_digest=$3 WHERE id=$1`, [value.challenge.id, randomUUID(), 'c'.repeat(64)]);
+        const purge = db => query(db, `UPDATE mail_delivery SET encrypted_payload=NULL,payload_purged_at=clock_timestamp(),
+      payload_purge_reason='consumed',revision=revision+1,updated_at=clock_timestamp() WHERE id=$1`, [value.id]);
+        await assert.rejects(transaction(async db => { await consume(db); await purge(db); throw new Error('synthetic consume rollback'); }), /consume rollback/);
+        assert.equal((await pool.query('SELECT consumed_at FROM general_support_guest_challenge WHERE id=$1', [value.challenge.id])).rows[0].consumed_at, null);
+        assert.ok((await delivery(value.id)).encrypted_payload);
+        await transaction(async db => { await consume(db); await purge(db); });
+        const row = await delivery(value.id); assert.equal(row.state, 'sending'); assert.equal(row.attempt_token, claimed.attemptToken);
+        assert.equal(row.payload_purge_reason, 'consumed'); assert.equal(row.encrypted_payload, null);
+        await pool.query("UPDATE mail_delivery SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [value.id]);
+        const work = processor();
+        // Consumption proves the code is unusable. It does not establish what
+        // happened to the previous provider request.
+        assert.equal((await work.process(value.id)).reason, 'transport-failed');
+        assert.equal(work.messages.length, 0);
+        const held = await delivery(value.id);
+        assert.equal(held.state, 'failed');
+        assert.equal(held.attempt_token, null);
+        assert.equal(held.encrypted_payload, null);
+        assert.equal(held.payload_purge_reason, 'consumed');
+      });
+
+      await scenario('guest notice uses exact retained verified contact even after browser access closes', async () => {
+        const source = await thread({ guest: true }), value = await notice(source);
+        const now = await clock(), created = new Date(now.getTime() - 61 * 60_000), verified = new Date(now.getTime() - 60 * 60_000);
+        await insert('general_support_guest_access', { ticket_id: source.ticket.id, guest_id: source.guestId,
+          email: source.email, browser_digest: randomBytes(32).toString('hex'), state: 'closed',
+          created_at: created, updated_at: now, verified_at: verified,
+          expires_at: new Date(verified.getTime() + 30 * 60_000), closed_at: now });
+        const work = processor(); assert.equal((await work.process(value.id)).state, 'accepted');
+        assert.ok(work.messages[0].html.includes(`/sw/support/${source.ticket.id}`));
+        const unverified = await notice(await thread({ guest: true }));
+        assert.equal((await work.process(unverified.id)).reason, 'recipient-unavailable'); assert.equal(work.messages.length, 1);
+      });
+
+      await scenario('wrong-ticket events and requester-authored messages cannot become staff-reply notices', async () => {
+        const a = await thread(), b = await thread();
+        const wrongTicket = await notice(a, { eventId: b.event.id }), requesterMessage = await notice(await thread({ contributionRole: 'requester' }));
+        const work = processor();
+        assert.equal((await work.process(wrongTicket.id)).reason, 'source-unavailable');
+        assert.equal((await work.process(requesterMessage.id)).reason, 'source-unavailable'); assert.equal(work.messages.length, 0);
+      });
+
+      await scenario('exact producer retries retain one intent and changed correlation is rejected', async () => {
+        const source = await thread({ kind: 'received' }), value = await notice(source);
+        assert.equal(await transaction(db => enqueueSupportNotice(db, value.input)), value.id);
+        assert.equal((await pool.query('SELECT id FROM mail_delivery WHERE source_id=$1', [source.event.id])).rowCount, 1);
+        assert.equal((await pool.query("SELECT id FROM application_jobs.job WHERE data->>'deliveryId'=$1", [value.id])).rowCount, 1);
+        await assert.rejects(transaction(db => enqueueSupportNotice(db, { ...value.input, recipientEmail: 'other@example.invalid' })), /correlation conflicts/);
+        const code = await proof(); await transaction(db => producer.enqueueProofCode(db, code.input));
+        assert.equal((await pool.query("SELECT id FROM application_jobs.job WHERE data->>'deliveryId'=$1", [code.id])).rowCount, 2);
+        await assert.rejects(transaction(db => producer.enqueueProofCode(db, { ...code.input, code: '000000' })), /payload conflicts/);
+      });
+
+      await scenario('reviewed replay requires settled failure, current revision, explicit acknowledgement and no queued work', async () => {
+        const value = await notice(await thread()); const claim = await repository.claim(value.id);
+        assert.equal(await repository.failed(claim, 'transport-failed', true), true);
+        let row = await delivery(value.id);
+        await assert.rejects(review(row), /not eligible/, 'An original created job prevents replay');
+        const missingFailure = await notice(await thread());
+        const missingClaim = await repository.claim(missingFailure.id); await repository.failed(missingClaim, 'transport-failed', true);
+        await pool.query('DELETE FROM application_jobs.job WHERE name=$1 AND id=$2', [deliveryQueueName, missingFailure.id]);
+        await assert.rejects(review(await delivery(missingFailure.id)), /not eligible/, 'No retained settled failed job means no replay');
+        await failedQueueJob(value.id); row = await delivery(value.id);
+        await assert.rejects(review(row, { expectedRevision: row.revision + 1 }), /not eligible/);
+        await assert.rejects(review(row, { acknowledgeDuplicateRisk: false }), /acknowledgement required/);
+        const blocker = randomUUID();
+        await pool.query('INSERT INTO application_jobs.job(id,name,data,policy) VALUES ($1,$2,$3::jsonb,\'standard\')', [blocker, deliveryQueueName, JSON.stringify({ deliveryId: value.id })]);
+        await assert.rejects(review(row), /not eligible/);
+        await pool.query('DELETE FROM application_jobs.job WHERE name=$1 AND id=$2', [deliveryQueueName, blocker]);
+        const jobId = await review(row); assert.notEqual(jobId, value.id);
+        const replayed = await delivery(value.id); assert.equal(replayed.state, 'pending'); assert.equal(replayed.attempts, 0);
+        assert.equal(replayed.replay_count, 1); assert.ok(replayed.replay_review_id); assert.equal(replayed.attempt_token, null);
+        assert.deepEqual((await pool.query('SELECT data FROM application_jobs.job WHERE name=$1 AND id=$2', [deliveryQueueName, jobId])).rows[0].data, { deliveryId: value.id });
+        await assert.rejects(review(row), /not eligible/);
+        const work = processor(); assert.equal((await work.process(value.id)).state, 'accepted');
+      });
+
+      await scenario('only a queue settlement with the review marker admits replay of a held delivery', async () => {
+        for (const reason of ['ordinary-completion', deliveryReviewReason]) {
+          const value = await notice(await thread());
+          const work = processor({ sender() { throw new Error('Synthetic ambiguous acceptance'); } });
+          assert.equal((await work.process(value.id)).state, 'failed');
+          const jobs = await boss.fetch(deliveryQueueName, { batchSize: 100, includeMetadata: true });
+          const job = jobs.find(row => row.id === value.id);
+          assert.ok(job);
+          await boss.complete(deliveryQueueName, { id: job.id, retryCount: job.retryCount }, { reason });
+          const queue = (await pool.query('SELECT state,output FROM application_jobs.job WHERE id=$1', [value.id])).rows[0];
+          assert.deepEqual(queue, { state: 'completed', output: { reason } });
+          const held = await delivery(value.id);
+          if (reason === deliveryReviewReason) assert.notEqual(await review(held), value.id);
+          else await assert.rejects(review(held), /not eligible/);
+          assert.equal(work.messages.length, 1);
+        }
+      });
+
+      await scenario('proof-code replay is refused and inspection contains only safe failure metadata', async () => {
+        const value = await proof(); const claim = await repository.claim(value.id);
+        await repository.failed(claim, 'transport-failed', true);
+        await failedQueueJob(value.id);
+        await pool.query("DELETE FROM application_jobs.job WHERE name=$1 AND data->>'deliveryId'=$2 AND id!=$2::uuid", [deliveryQueueName, value.id]);
+        await assert.rejects(review(await delivery(value.id)), /not eligible/);
+        const address = new URL('postgresql://localhost/postgres');
+        address.username = pool.options.user; address.searchParams.set('host', fixture.directory);
+        address.searchParams.set('port', String(pool.options.port));
+        const inspected = await reviewDeliveries(['inspect'], address.href);
+        assert.ok(inspected.some(row => row.id === value.id));
+        const publicMetadata = JSON.stringify(inspected);
+        for (const privateValue of [value.input.code, value.input.recipientEmail, value.input.challengeId,
+          value.input.ticketId, 'Synthetic private', 'synthetic-ses-acceptance']) assert.ok(!publicMetadata.includes(privateValue));
+        for (const row of inspected) for (const key of Object.keys(row)) assert.ok(!['recipient_email', 'encrypted_payload', 'code_digest', 'provider_message_id', 'ticket_id'].includes(key));
+      });
+
+      assert.deepEqual((await pool.query('SELECT * FROM "user" ORDER BY id')).rows, authBefore, 'Worker delivery does not mutate Auth identities');
+      assert.equal((await pool.query('SELECT count(*)::int AS count FROM session')).rows[0].count, 0);
+      assert.deepEqual(queueErrors, [], 'Actual pg-boss lifecycle raised no unobserved errors');
+    });
+  });
+
+  describe('Notifications', () => {
+    const require = createRequire(new URL('../../package.json', import.meta.url)), { Pool } = require('pg');
+    const { Headers, Request } = globalThis;
+    const webRole = 'fixture_general_support_mail_web', workerRole = 'fixture_general_support_mail_worker';
+    const environment = { GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 17).toString('base64'),
+      MAIL_DELIVERY_KEY: Buffer.alloc(32, 29).toString('base64'), PUBLIC_APP_ORIGIN: 'https://shared-support-portal.example.invalid' };
+
+    test('default ticket notices and production guest proof compose with restricted durable mail', { timeout: 180000 }, async t => {
+      const [
+        { createGeneralSupportMailFixture }, { PostgresDeliveryRepository }, { createDeliveryProcessor }, { decryptProofCode, readDeliveryKey },
+      ] = await Promise.all([
+        import('../database/general-support-mail-fixture.mjs'), import('../../../worker/dist/postgres-repository.js'),
+        import('../../../worker/dist/process-delivery.js'), import('@jambo-finance/mail/crypto'),
+      ]);
+      const deliveryKey = readDeliveryKey(environment.MAIL_DELIVERY_KEY);
+      const fixture = await createGeneralSupportMailFixture(), owner = fixture.pool;
+      let pool, workerPool, runtime;
+      t.after(async () => {
+        runtime?.close();
+        try { await Promise.all([pool?.end(), workerPool?.end()].filter(Boolean)); }
+        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
+      });
+      // This fixture starts only its owned PostgreSQL cluster. Its real application
+      // and queue producers run; the worker's send boundary records synthetic sends.
+      // No application environment file, real account, recipient or provider is used.
+      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+      for (const role of [webRole, workerRole]) await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT
+    NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      for (const statement of [...buildNeonRuntimeGrantStatements(webRole, { staffWorkspace: true }),
+        ...buildGeneralSupportGrantStatements(webRole), ...buildGeneralSupportMailGrantStatements(webRole, 'web')]) await owner.query(statement);
+      for (const statement of buildGeneralSupportMailGrantStatements(workerRole, 'worker')) await owner.query(statement);
+      pool = new Pool({ ...owner.options, user: webRole, max: 4, application_name: 'general_support_mail_web_fixture' });
+      workerPool = new Pool({ ...owner.options, user: workerRole, max: 2, application_name: 'general_support_mail_worker_fixture' });
+      runtime = await createGeneralSupportRuntime(pool, { fixtureOwnerPool: owner, mail: true, mailOrigin: environment.PUBLIC_APP_ORIGIN });
+      const services = runtime.createGeneralSupportServices(), origin = runtime.caseRequestOrigin;
+      async function person(admin = false) {
+        const value = await runtime.seed(), authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
+        if (admin) {
+          await owner.query("INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active','admin')", [value.userId]);
+          await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+        revision,staff_status,can_handle_support,can_manage_support)
+        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
+        }
+        await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+      recovery_codes_acknowledged_version=$3 WHERE id=$1`, [value.userId, authenticatorVersion, recoveryVersion]);
+        await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'SYNTHETIC_UNUSED_FACTOR','SYNTHETIC_UNUSED_CODES',true)`, [randomUUID(), value.userId]);
+        await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+      factor_authenticator_version=$2 WHERE id=$1`, [value.sessionId, authenticatorVersion]);
+        const [account] = (await owner.query('SELECT email FROM "user" WHERE id=$1', [value.userId])).rows;
+        return Object.assign(value, { email: account.email });
+      }
+      const admin = await person(true), requester = await person();
+      function headers(person, locale = 'en') {
+        const value = new Headers(person.headers); value.set('x-jambo-finance-locale', locale); return value;
+      }
+      const viewer = person => ({ expectedViewerUserId: person.userId });
+      const staff = person => ({ ...viewer(person), staffRevision: 1, membershipRevision: 1 });
+      const create = (person = requester, input = {}, locale = 'sw') => services.createTicket(headers(person, locale), {
+        subject: 'Synthetic notification question', body: 'Synthetic private initial content', requestId: randomUUID(), ...viewer(person), ...input,
+      });
+      const replyStaff = (ticketId, input = {}, person = admin) => services.replyAsStaff(headers(person, 'en'), {
+        ticketId, body: 'Synthetic private staff response', requestId: randomUUID(), ...staff(person), ...input,
+      });
+      const ticketState = async id => (await owner.query('SELECT revision,status,last_message_number FROM general_support_ticket WHERE id=$1', [id])).rows[0];
+      const notices = async id => (await owner.query("SELECT * FROM mail_delivery WHERE ticket_id=$1 AND kind!='proof-code' ORDER BY created_at,id", [id])).rows;
+      const counts = async () => (await owner.query(`SELECT
+    (SELECT count(*)::int FROM general_support_ticket) AS tickets,
+    (SELECT count(*)::int FROM general_support_message) AS messages,
+    (SELECT count(*)::int FROM general_support_event) AS events,
+    (SELECT count(*)::int FROM general_support_notification_preference) AS preferences,
+    (SELECT count(*)::int FROM mail_delivery) AS deliveries,
+    (SELECT count(*)::int FROM application_jobs.job) AS jobs`)).rows[0];
+      const repository = new PostgresDeliveryRepository(workerPool);
+      function processor() {
+        const messages = [];
+        const process = createDeliveryProcessor({ repository, deliveryKey, origin: environment.PUBLIC_APP_ORIGIN,
+          async send(message, signal) { assert.ok(signal); messages.push(message); return 'synthetic-general-support-acceptance'; }, log() {} });
+        return { process, messages };
+      }
+      async function resolve(ticketId, input = {}) {
+        return services.resolveTicket(headers(admin), { ticketId, expectedRevision: (await ticketState(ticketId)).revision,
+          requestId: randomUUID(), ...staff(admin), ...input });
+      }
+
+      await t.test('candidate web and worker roles cannot cross the Auth, history or queue lifecycle boundary', async () => {
+        // Native Auth already owns email-verification writes in its base profile.
+        // General adds only its domain/mail rights and must preserve that baseline.
+        for (const statement of buildGeneralSupportMailGrantStatements(webRole, 'web')) {
+          const table = statement.match(/ON TABLE "public"\."([^"]+)"/)?.[1];
+          if (table) assert.ok(table.startsWith('general_support_') || table === 'mail_delivery');
+        }
+        assert.equal((await pool.query("SELECT has_column_privilege(current_user,'public.\"user\"','email_verified','UPDATE') AS allowed")).rows[0].allowed, true);
+        for (const statement of ['UPDATE "user" SET email=email WHERE false',
+          'DELETE FROM general_support_ticket WHERE false', 'UPDATE general_support_message SET body=body WHERE false',
+          'UPDATE application_jobs.job SET state=state WHERE false', 'DELETE FROM mail_delivery WHERE false']) {
+          await assert.rejects(() => pool.query(statement), error => error.code === '42501');
+        }
+        for (const statement of ['SELECT code_digest FROM general_support_guest_challenge WHERE false', 'SELECT * FROM session WHERE false',
+          'UPDATE "user" SET email_verified=true WHERE false', 'UPDATE general_support_ticket SET status=status WHERE false',
+          'DELETE FROM general_support_event WHERE false', 'CREATE TABLE forbidden_mail_worker_table(id integer)']) {
+          await assert.rejects(() => workerPool.query(statement), error => error.code === '42501');
+        }
+      });
+
+      await t.test('only receipt, staff reply and resolution enqueue once in retained requester language', async () => {
+        const creationInput = { requestId: randomUUID() }, created = await create(requester, creationInput);
+        assert.equal((await create(requester, creationInput)).eventId, created.eventId);
+        let rows = await notices(created.ticketId); assert.deepEqual(rows.map(row => row.kind), ['received']);
+        const requesterInput = { ticketId: created.ticketId, body: 'Synthetic requester follow-up', requestId: randomUUID(), ...viewer(requester) };
+        await services.replyAsRequester(headers(requester), requesterInput);
+        const replyInput = { requestId: randomUUID() }, reply = await replyStaff(created.ticketId, replyInput);
+        assert.equal((await replyStaff(created.ticketId, replyInput)).eventId, reply.eventId);
+        const assignment = { ticketId: created.ticketId, expectedRevision: (await ticketState(created.ticketId)).revision,
+          requestId: randomUUID(), ...staff(admin), targetUserId: admin.userId, targetStaffRevision: 1, targetMembershipRevision: 1 };
+        await services.assignTicket(headers(admin), assignment);
+        const transition = { requestId: randomUUID(), expectedRevision: (await ticketState(created.ticketId)).revision };
+        const resolved = await resolve(created.ticketId, transition);
+        assert.equal((await resolve(created.ticketId, transition)).eventId, resolved.eventId);
+        await services.reopenTicket(headers(requester), { ticketId: created.ticketId, expectedRevision: resolved.revision,
+          requestId: randomUUID(), ...viewer(requester) });
+        rows = await notices(created.ticketId);
+        assert.deepEqual(rows.map(row => row.kind), ['received', 'staff-reply', 'resolved']);
+        for (const row of rows) {
+          assert.equal(row.locale, 'sw'); assert.equal(row.requester_user_id, requester.userId); assert.equal(row.requester_guest_id, null);
+          assert.equal(row.recipient_email, requester.email); assert.equal(row.encrypted_payload, null); assert.equal(row.origin, environment.PUBLIC_APP_ORIGIN);
+          const jobs = (await owner.query("SELECT data FROM application_jobs.job WHERE data->>'deliveryId'=$1", [row.id])).rows;
+          assert.deepEqual(jobs, [{ data: { deliveryId: row.id } }]);
+          assert.ok(!JSON.stringify(jobs).includes('Synthetic private'));
+        }
+        assert.equal((await owner.query('SELECT locale FROM general_support_notification_preference WHERE ticket_id=$1', [created.ticketId])).rows[0].locale, 'sw');
+        const work = processor(); assert.equal((await work.process(rows[0].id)).state, 'accepted');
+        assert.ok(work.messages[0].html.includes(`${environment.PUBLIC_APP_ORIGIN}/sw/account/support/${created.ticketId}`));
+      });
+
+      await t.test('an Admin staff contribution to their own requester ticket has no self-reply notice', async () => {
+        const created = await create(admin);
+        await replyStaff(created.ticketId, {}, admin);
+        const view = await services.readTicket(headers(admin), { ticketId: created.ticketId });
+        assert.equal(view.messages.at(-1).author.role, 'admin');
+        assert.deepEqual((await notices(created.ticketId)).map(row => row.kind), ['received']);
+      });
+
+      await t.test('real delivery and queue insertion failures roll back the whole default create operation', async () => {
+        await owner.query(`CREATE FUNCTION fixture_reject_general_mail() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'Synthetic atomic-mail failure'; END $$`);
+        try {
+          for (const table of ['public.mail_delivery', 'application_jobs.job']) {
+            const before = await counts();
+            await owner.query(`CREATE TRIGGER fixture_reject_general_mail BEFORE INSERT ON ${table}
+          FOR EACH ROW EXECUTE FUNCTION fixture_reject_general_mail()`);
+            try { await assert.rejects(() => create()); }
+            finally { await owner.query(`DROP TRIGGER fixture_reject_general_mail ON ${table}`); }
+            assert.deepEqual(await counts(), before, 'No ticket, body, event, preference, delivery or job survives enqueue failure');
+          }
+        } finally { await owner.query('DROP FUNCTION fixture_reject_general_mail()'); }
+      });
+
+      await t.test('worker rechecks the current verified native recipient before sending default-produced notices', async () => {
+        for (const change of ['email', 'verification']) {
+          const created = await create(), [notice] = await notices(created.ticketId), work = processor();
+          if (change === 'email') await owner.query('UPDATE "user" SET email=$2 WHERE id=$1', [requester.userId, `changed-${randomUUID()}@example.invalid`]);
+          else await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [requester.userId]);
+          try {
+            const result = await work.process(notice.id);
+            assert.equal(result.state, 'skipped'); assert.equal(result.reason, 'recipient-unavailable'); assert.equal(work.messages.length, 0);
+          } finally { await owner.query('UPDATE "user" SET email=$2,email_verified=true WHERE id=$1', [requester.userId, requester.email]); }
+        }
+      });
+
+      await t.test('production guest HTTP issues, redeems, consumes and uses one ticket without account authority', async guestTest => {
+        const authCounts = async () => (await owner.query(`SELECT
+      (SELECT count(*)::int FROM "user") AS users,(SELECT count(*)::int FROM session) AS sessions,
+      (SELECT count(*)::int FROM account) AS accounts,(SELECT count(*)::int FROM two_factor) AS factors,
+      (SELECT count(*)::int FROM verification) AS verifications`)).rows[0];
+        const authBefore = await authCounts();
+        const guests = runtime.createGuestRuntime(environment), handle = runtime.createGuestRequestHandler({ origin, services: guests });
+        let cookie = '';
+        async function send(operation, input, expectedStatus = 200) {
+          const response = await handle(new Request(`${origin}/api/general-support/guest`, { method: 'POST',
+            headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+              'x-forwarded-for': '192.0.2.89', 'x-jambo-finance-locale': 'sw', cookie }, body: JSON.stringify({ operation, input }) }));
+          assert.equal(response.status, expectedStatus);
+          if (response.headers.get('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
+          const value = await response.json();
+          return expectedStatus === 200 ? value.data : value;
+        }
+        assert.equal((await send('status', {})).state, 'required');
+        const challengeInput = { email: `general-guest-${randomUUID()}@example.invalid`, locale: 'sw', requestId: randomUUID() };
+        const pending = await send('challenge', challengeInput), replay = await send('challenge', challengeInput);
+        assert.equal(replay.challenge.id, pending.challenge.id); assert.equal(pending.binding, null); assert.equal(pending.ticketCreated, false);
+        const [delivery] = (await owner.query("SELECT * FROM mail_delivery WHERE kind='proof-code' AND source_id=$1", [pending.challenge.id])).rows;
+        assert.ok(delivery); assert.ok(delivery.encrypted_payload); assert.equal(delivery.state, 'pending'); assert.equal(delivery.origin, environment.PUBLIC_APP_ORIGIN);
+        const code = decryptProofCode(delivery.encrypted_payload, { id: delivery.id, sourceId: delivery.source_id,
+          ticketId: delivery.ticket_id, requesterGuestId: delivery.requester_guest_id, challengeGeneration: delivery.challenge_generation,
+          recipientEmail: delivery.recipient_email, expiresAt: delivery.expires_at }, deliveryKey);
+        const proofJobs = (await owner.query("SELECT data FROM application_jobs.job WHERE data->>'deliveryId'=$1", [delivery.id])).rows;
+        assert.equal(proofJobs.length, 2); for (const job of proofJobs) assert.deepEqual(job.data, { deliveryId: delivery.id });
+        const wrong = code === '000000' ? '999999' : '000000';
+        assert.equal((await send('verify', { challengeId: pending.challenge.id, code: wrong, requestId: randomUUID() }, 400)).code, 'GENERAL_GUEST_CODE_INVALID');
+        assert.ok((await owner.query('SELECT encrypted_payload FROM mail_delivery WHERE id=$1', [delivery.id])).rows[0].encrypted_payload);
+        const lease = await repository.claim(delivery.id); assert.ok(lease);
+        const verifyInput = { challengeId: pending.challenge.id, code, requestId: randomUUID() }, verified = await send('verify', verifyInput);
+        assert.equal(verified.state, 'active'); assert.equal(verified.ticketCreated, false);
+        assert.deepEqual((await send('verify', verifyInput)).binding, verified.binding);
+        const purged = (await owner.query('SELECT state,attempt_token,encrypted_payload,payload_purged_at,payload_purge_reason FROM mail_delivery WHERE id=$1', [delivery.id])).rows[0];
+        assert.equal(purged.state, 'sending'); assert.equal(purged.attempt_token, lease.attemptToken); assert.equal(purged.encrypted_payload, null);
+        assert.ok(purged.payload_purged_at); assert.equal(purged.payload_purge_reason, 'consumed');
+        const creationInput = { subject: 'Synthetic signed-out ticket', body: 'Synthetic private guest body',
+          requestId: randomUUID(), expectedBinding: verified.binding };
+        const created = await send('create', creationInput), repeated = await send('create', creationInput);
+        assert.equal(created.ticketCreated, true); assert.equal(created.ticketId, verified.binding.ticketId); assert.equal(repeated.eventId, created.eventId);
+        const view = await send('read', { ticketId: created.ticketId }); assert.equal(view.messages.length, 1);
+        const threadRequest = { ticketId: created.ticketId, includeThread: true };
+        const bundled = await send('status', threadRequest);
+        assert.deepEqual(bundled.binding, verified.binding);
+        assert.deepEqual([bundled.ticket, bundled.messages, bundled.nextAfter], [view.ticket, view.messages, view.nextAfter]);
+        for (const key of ['viewerUserId', 'viewerSessionId', 'userId', 'guestId', 'proofId', 'codeDigest', 'browserDigest']) assert.ok(!JSON.stringify(view).includes(`"${key}"`));
+        const wrongTicket = await send('status', { ticketId: randomUUID(), includeThread: true });
+        assert.equal(Object.hasOwn(wrongTicket, 'ticket'), false);
+        assert.equal(Object.hasOwn(wrongTicket, 'messages'), false);
+        assert.equal((await send('read', { ticketId: randomUUID() }, 403)).code, 'GENERAL_GUEST_ACCESS_REQUIRED');
+        await send('reply', { ticketId: created.ticketId, body: 'Synthetic requester follow-up', requestId: randomUUID(), expectedBinding: verified.binding });
+        await replyStaff(created.ticketId);
+        const resolved = await resolve(created.ticketId);
+        await send('reopen', { ticketId: created.ticketId, expectedRevision: resolved.revision, requestId: randomUUID(), expectedBinding: verified.binding });
+        assert.equal((await send('read', { ticketId: created.ticketId })).ticket.status, 'open');
+        const guestNotices = await notices(created.ticketId);
+        assert.deepEqual(guestNotices.map(row => row.kind), ['received', 'staff-reply', 'resolved']);
+        for (const notice of guestNotices) { assert.equal(notice.requester_user_id, null); assert.equal(notice.locale, 'sw'); assert.equal(notice.recipient_email, challengeInput.email); assert.equal(notice.origin, environment.PUBLIC_APP_ORIGIN); }
+        if (process.env.JAMBO_GUEST_NATIVE_PERFORMANCE === '1') {
+          await guestTest.test('time guest first-page requests on the restricted runtime', async benchmark => {
+            const methods = {
+              async legacy() {
+                const status = await send('status', { ticketId: created.ticketId });
+                assert.deepEqual(status.binding, verified.binding);
+                return send('read', { ticketId: created.ticketId });
+              },
+              combined: () => send('status', threadRequest),
+            };
+            const connect = pool.connect;
+            let checkouts;
+            pool.connect = function (callback) {
+              if (!checkouts) return connect.call(this, callback);
+              const samples = checkouts, start = performance.now();
+              const record = () => samples.push(performance.now() - start);
+              if (typeof callback !== 'function') return connect.call(this).finally(record);
+              return connect.call(this, (error, client, release) => { record(); callback(error, client, release); });
+            };
+            benchmark.after(() => { pool.connect = connect; });
+            const round = value => Math.round(value * 1000) / 1000;
+            const cohorts = [];
+            for (const length of ['ordinary', 'long']) {
+              if (length === 'long') {
+                await owner.query(`INSERT INTO general_support_message(ticket_id,message_number,author_guest_id,author_role,request_id,body)
+                SELECT ticket.id,n,ticket.requester_guest_id,'guest',gen_random_uuid(),'Synthetic guest timing message'
+                FROM general_support_ticket ticket CROSS JOIN generate_series(4,60) n WHERE ticket.id=$1`, [created.ticketId]);
+                await owner.query('UPDATE general_support_ticket SET last_message_number=60 WHERE id=$1', [created.ticketId]);
+              }
+              const count = length === 'ordinary' ? 3 : 25;
+              for (const workload of Object.values(methods)) assert.equal((await workload()).messages.length, count);
+              for (const poolState of ['warm', 'coldPool']) {
+                const samples = { legacy: [], combined: [] };
+                const failures = { legacy: 0, combined: 0 };
+                for (let index = 0; index < 20; index++) {
+                  for (const method of index % 2 ? ['combined', 'legacy'] : ['legacy', 'combined']) {
+                    if (poolState === 'coldPool') {
+                      while (pool.idleCount) (await pool.connect()).release(true);
+                      assert.equal(pool.totalCount, 0);
+                    } else assert.ok(pool.idleCount > 0);
+                    checkouts = [];
+                    const started = performance.now();
+                    const observed = runtime.observe(methods[method]);
+                    const result = await observed.done;
+                    const elapsedMs = performance.now() - started;
+                    if (result.ok && result.value.messages.length === count) samples[method].push({ elapsedMs,
+                      statements: observed.queries.length, poolWaitMs: checkouts.reduce((total, value) => total + value, 0) });
+                    else failures[method]++;
+                    checkouts = undefined;
+                  }
+                }
+                for (const [method, rows] of Object.entries(samples)) {
+                  const stats = Object.fromEntries(['elapsedMs', 'statements', 'poolWaitMs'].map(field => {
+                    const values = rows.map(row => row[field]).sort((a, b) => a - b);
+                    const percentile = fraction => values.length ? round(values[Math.ceil(values.length * fraction) - 1]) : null;
+                    return [field, { p50: percentile(0.5), p95: percentile(0.95) }];
+                  }));
+                  cohorts.push({ length, poolState, method, samples: rows.length, failures: failures[method], ...stats });
+                }
+              }
+            }
+            const blocker = await owner.connect();
+            let waiting, observedLockWaitMs;
+            try {
+              await blocker.query('BEGIN');
+              await blocker.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [created.ticketId]);
+              waiting = runtime.observe(methods.combined);
+              const deadline = performance.now() + 2_000;
+              let blocked = false;
+              while (performance.now() < deadline && !blocked) {
+                for (const pid of waiting.pids) {
+                  const { rows: [row] } = await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [blocker.processID, pid]);
+                  if (row.blocked) { blocked = true; break; }
+                }
+                if (!blocked) await delay(10);
+              }
+              assert.ok(blocked, 'The independent ticket lock must block the bundled first page');
+              const started = performance.now(); await delay(40); observedLockWaitMs = round(performance.now() - started);
+            } finally {
+              try { await blocker.query('ROLLBACK'); } finally { blocker.release(); }
+            }
+            assert.equal((await waiting.done).ok, true);
+            benchmark.diagnostic(`GUEST_NATIVE_PERFORMANCE ${JSON.stringify({ cohorts, observedLockWaitMs,
+              scope: 'Same restricted guest handler and fixture, legacy request sequence and combined request. Cold pool empties app connections. Timed samples are uncontended.' })}`);
+            assert.ok(cohorts.every(cohort => cohort.failures === 0 && cohort.samples === 20));
+          });
+        }
+        assert.equal((await send('close', { expectedBinding: verified.binding, requestId: randomUUID() })).state, 'required');
+        const work = processor(); assert.equal((await work.process(guestNotices[0].id)).state, 'accepted'); assert.equal(work.messages.length, 1);
+        assert.ok(work.messages[0].html.includes(`${environment.PUBLIC_APP_ORIGIN}/sw/support/${created.ticketId}`));
+        assert.deepEqual(await authCounts(), authBefore, 'Guest verification creates no Auth account/session/factor or verification record');
+      });
+      await t.test('local and ngrok guest transport keep their cookies while one shared outbound worker accepts code and ticket notices', async () => {
+        const configured = { ...environment }, guests = runtime.createGuestRuntime(configured);
+        // A factory captures reviewed outbound configuration; later object changes
+        // and request transport do not select a different queue/portal origin.
+        configured.PUBLIC_APP_ORIGIN = 'https://later-unselected-origin.example.invalid';
+        for (const transport of ['http://localhost:43001', 'https://support-instance.ngrok-free.dev']) {
+          assert.notEqual(transport, environment.PUBLIC_APP_ORIGIN);
+          const handle = runtime.createGuestRequestHandler({ origin: transport, services: guests });
+          let cookie = '', lastSetCookie;
+          async function send(operation, input) {
+            const response = await handle(new Request(`${transport}/api/general-support/guest`, { method: 'POST',
+              headers: { host: new URL(transport).host, origin: transport, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+                'x-forwarded-for': '192.0.2.90', 'x-jambo-finance-locale': 'sw', cookie }, body: JSON.stringify({ operation, input }) }));
+            assert.equal(response.status, 200);
+            if (response.headers.get('set-cookie')) { lastSetCookie = response.headers.get('set-cookie'); cookie = lastSetCookie.split(';')[0]; }
+            return (await response.json()).data;
+          }
+          assert.equal((await send('status', {})).state, 'required');
+          for (const attribute of ['Path=/', 'HttpOnly', 'SameSite=Strict']) assert.ok(lastSetCookie.includes(attribute));
+          assert.ok(!lastSetCookie.includes('Domain='));
+          const secure = new URL(transport).protocol === 'https:';
+          assert.equal(lastSetCookie.startsWith('__Host-jambo-finance-general-support='), secure);
+          assert.equal(lastSetCookie.includes('; Secure'), secure);
+          if (!secure) assert.ok(lastSetCookie.startsWith('jambo-finance-general-support='));
+          const pending = await send('challenge', { email: `transport-${randomUUID()}@example.invalid`, locale: 'sw', requestId: randomUUID() });
+          const [delivery] = (await owner.query("SELECT * FROM mail_delivery WHERE kind='proof-code' AND source_id=$1", [pending.challenge.id])).rows;
+          assert.equal(delivery.origin, environment.PUBLIC_APP_ORIGIN); assert.notEqual(delivery.origin, transport);
+          const code = decryptProofCode(delivery.encrypted_payload, { id: delivery.id, sourceId: delivery.source_id,
+            ticketId: delivery.ticket_id, requesterGuestId: delivery.requester_guest_id, challengeGeneration: delivery.challenge_generation,
+            recipientEmail: delivery.recipient_email, expiresAt: delivery.expires_at }, deliveryKey);
+          const work = processor(); assert.equal((await work.process(delivery.id)).state, 'accepted'); assert.equal(work.messages.length, 1);
+          const verified = await send('verify', { challengeId: pending.challenge.id, code, requestId: randomUUID() });
+          assert.equal(verified.state, 'active'); assert.equal(lastSetCookie.includes('; Secure'), secure);
+          const created = await send('create', { subject: 'Shared outbound origin', body: 'Synthetic transport regression',
+            requestId: randomUUID(), expectedBinding: verified.binding });
+          const [notice] = await notices(created.ticketId);
+          assert.equal(notice.origin, environment.PUBLIC_APP_ORIGIN); assert.notEqual(notice.origin, transport);
+          assert.equal((await work.process(notice.id)).state, 'accepted'); assert.equal(work.messages.length, 2);
+          assert.ok(work.messages[1].html.includes(`${environment.PUBLIC_APP_ORIGIN}/sw/support/${created.ticketId}`));
+          assert.ok(!work.messages[1].html.includes(`${transport}/sw/support/`));
+        }
+      });
+    });
+  });
+
+  describe('Supervised worker', () => {
+    const require = createRequire(new URL('../../package.json', import.meta.url));
+    const { Request } = globalThis;
+    const { Pool } = require('pg');
+    const { drizzle } = require('drizzle-orm/node-postgres');
+    const { sql } = require('drizzle-orm');
+
+    test('restricted supervised queue lifecycle processes real durable work without provider access', { timeout: 30000 }, async t => {
+      const requireMail = createRequire(new URL('../../../../packages/mail/package.json', import.meta.url));
+      const { PgBoss } = requireMail('pg-boss');
+      const [
+        { createGeneralSupportMailFixture }, { PostgresDeliveryRepository }, { createDeliveryProcessor },
+        { deliveryQueueName }, { createDeliveryQueue, fromDrizzle },
+      ] = await Promise.all([
+        import('../database/general-support-mail-fixture.mjs'), import('../../../worker/dist/postgres-repository.js'),
+        import('../../../worker/dist/process-delivery.js'), import('@jambo-finance/mail/contracts'), import('@jambo-finance/mail/queue'),
+      ]);
+      const fixture = await createGeneralSupportMailFixture(), owner = fixture.pool;
+      const role = 'fixture_general_mail_worker';
+      let pool, boss;
+      t.after(async () => {
+        try { if (boss) await boss.stop({ graceful: true, timeout: 3000 }); }
+        finally { try { if (pool) await pool.end(); } finally { await fixture.close(); } }
+      });
+      t.diagnostic(`Owned socket fixture ${fixture.directory}; actual queue/processor with a fake mail sender`);
+      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+      await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      for (const statement of buildGeneralSupportMailGrantStatements(role, 'worker')) await owner.query(statement);
+      pool = new Pool({ ...owner.options, user: role, max: 2 });
+      assert.equal((await pool.query('SELECT inet_server_addr() AS address,current_user AS name')).rows[0].address, null);
+      assert.equal((await owner.query('SELECT has_schema_privilege($1,$2,$3) AS allowed', [role, 'application_jobs', 'CREATE'])).rows[0].allowed, false);
+      assert.equal((await owner.query('SELECT has_table_privilege($1,$2,$3) AS allowed', [role, 'application_jobs.version', 'UPDATE'])).rows[0].allowed, false);
+      assert.equal((await owner.query('SELECT has_column_privilege($1,$2,$3,$4) AS allowed', [role, 'application_jobs.version', 'version', 'UPDATE'])).rows[0].allowed, false);
+      assert.equal((await owner.query('SELECT has_column_privilege($1,$2,$3,$4) AS allowed', [role, 'application_jobs.version', 'monitor_backoff_on', 'UPDATE'])).rows[0].allowed, true);
+      await assert.rejects(pool.query("SELECT application_jobs.create_queue('forbidden-worker-queue','{}'::jsonb)"), error => error.code === '42501');
+
+      const now = (await owner.query('SELECT clock_timestamp() AS now')).rows[0].now;
+      const expiresAt = new Date(now.getTime() + 600000), accessId = randomUUID(), challengeId = randomUUID();
+      const ticketId = randomUUID(), guestId = randomUUID(), deliveryId = randomUUID();
+      await owner.query(`INSERT INTO general_support_guest_access
+    (id,ticket_id,guest_id,email,browser_digest,created_at,updated_at)
+    VALUES($1,$2,$3,'worker@example.invalid',$4,$5,$5)`, [accessId, ticketId, guestId, 'a'.repeat(64), now]);
+      await owner.query(`INSERT INTO general_support_guest_challenge
+    (id,access_id,generation,recipient_email,code_digest,eligible,request_id,expires_at,created_at)
+    VALUES($1,$2,1,'worker@example.invalid',$3,true,$4,$5,$6)`, [challengeId, accessId, 'b'.repeat(64), randomUUID(), expiresAt, now]);
+      const queue = createDeliveryQueue({ deliveryKey: Buffer.alloc(32, 5) });
+      await drizzle({ client: owner }).transaction(transaction => queue.enqueueProofCode(fromDrizzle(transaction, sql), {
+        deliveryId, challengeId, ticketId, guestId, generation: 1, recipientEmail: 'worker@example.invalid',
+        locale: 'en', origin: 'https://tax-filing-case-fixture.example.test', expiresAt, code: '123456',
+      }));
+      let sends = 0;
+      const processor = createDeliveryProcessor({ repository: new PostgresDeliveryRepository(pool),
+        deliveryKey: Buffer.alloc(32, 5), origin: 'https://tax-filing-case-fixture.example.test',
+        send: async message => { sends++; assert.equal(message.to, 'worker@example.invalid'); assert.ok(message.text.includes('123456')); return 'synthetic-worker-acceptance'; },
+      });
+      boss = new PgBoss({ host: owner.options.host, port: owner.options.port, user: role,
+        database: 'postgres', password: '', ssl: false, max: 2, connectionTimeoutMillis: 5000,
+        options: '-c statement_timeout=5000', schema: 'application_jobs', migrate: false,
+        createSchema: false, schedule: false, supervise: true, useListenNotify: false, persistWarnings: false });
+      const errors = [];
+      boss.on('error', error => errors.push(error.code ?? error.name));
+      await boss.start();
+      assert.equal(await boss.schemaVersion(), 46);
+      await boss.work(deliveryQueueName, { localConcurrency: 1, batchSize: 1, pollingIntervalSeconds: 1 },
+        async jobs => { const job = jobs[0]; return processor(job.data.deliveryId, job.signal, job.retryCount >= 5); });
+      const deadline = Date.now() + 5000;
+      while (true) {
+        const row = (await owner.query(`SELECT m.state,j.state AS job_state FROM mail_delivery m
+      JOIN application_jobs.job j ON j.id=m.id AND j.name=$2 WHERE m.id=$1`, [deliveryId, deliveryQueueName])).rows[0];
+        if (row.state === 'accepted' && row.job_state === 'completed') break;
+        assert.ok(Date.now() < deadline, 'Restricted worker must settle its owned job within five seconds');
+        await delay(20);
+      }
+      await boss.supervise(deliveryQueueName, { reindex: false });
+      assert.equal(sends, 1);
+      assert.deepEqual(errors, []);
+      assert.equal((await owner.query('SELECT encrypted_payload FROM mail_delivery WHERE id=$1', [deliveryId])).rows[0].encrypted_payload, null);
+      await assert.rejects(pool.query('SELECT secret FROM two_factor WHERE false'), error => error.code === '42501');
+      await assert.rejects(pool.query('UPDATE "user" SET email_verified=true WHERE false'), error => error.code === '42501');
+    });
+
+    test('the supervised worker wakes from idle and delivers the committed original code after a producer crash', { timeout: 90000 }, async t => {
+      const [{ createGeneralSupportMailFixture }, { startWorker }, { deliveryQueueName, deliveryReviewReason }, { readMailWorkerSnapshot }] = await Promise.all([
+        import('../database/general-support-mail-fixture.mjs'), import('../../../worker/dist/main.js'),
+        import('@jambo-finance/mail/contracts'), import('@jambo-finance/mail/wake'),
+      ]);
+      const fixture = await createGeneralSupportMailFixture(), owner = fixture.pool;
+      const workerRole = 'fixture_parked_mail_worker', webRole = 'fixture_parked_mail_web';
+      const origin = 'https://tax-filing-case-fixture.example.test';
+      const socketPath = join(fixture.directory, 'mail.sock');
+      const keys = { GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 61).toString('base64'),
+        MAIL_DELIVERY_KEY: Buffer.alloc(32, 62).toString('base64'), PUBLIC_APP_ORIGIN: origin,
+        MAIL_WAKE_SOCKET_PATH: socketPath };
+      const children = new Map();
+      let worker, webPool, runtime;
+      t.after(async () => {
+        try {
+          for (const [child, exited] of children) {
+            child.kill('SIGKILL');
+            await exited;
+          }
+          await worker?.stop();
+        } finally {
+          runtime?.close();
+          try { await webPool?.end(); } finally { await fixture.close(); }
+        }
+      });
+
+      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+      for (const role of [workerRole, webRole]) {
+        await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      }
+      for (const statement of [...buildGeneralSupportMailGrantStatements(workerRole, 'worker'),
+        ...buildNeonRuntimeGrantStatements(webRole, { staffWorkspace: true }), ...buildGeneralSupportGrantStatements(webRole),
+        ...buildGeneralSupportMailGrantStatements(webRole, 'web')]) await owner.query(statement);
+      await owner.query(`ALTER ROLE ${workerRole} SET log_statement = 'all'`);
+
+      const databaseUrl = new URL('postgresql://localhost/postgres');
+      databaseUrl.username = workerRole;
+      databaseUrl.searchParams.set('host', fixture.directory);
+      databaseUrl.searchParams.set('port', String(owner.options.port));
+      const workerEnvironment = { ...keys, DATABASE_URL: databaseUrl.href,
+        MAIL_POLL_SECONDS: '1', MAIL_WORKER_CONCURRENCY: '2',
+        MAIL_SEND_STARTS_PER_SECOND: '2', ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+        ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key' };
+
+      await t.test('the worker rejects a queue with an incompatible schema version', async () => {
+        const changed = await owner.query('UPDATE application_jobs.version SET version=47 WHERE version=46');
+        assert.equal(changed.rowCount, 1);
+        let incompatibleWorker;
+        try {
+          incompatibleWorker = await startWorker(workerEnvironment, () => {}, {
+            async send() { assert.fail('An incompatible queue must never send mail'); },
+          });
+          const snapshot = await until(async () => {
+            const state = await readMailWorkerSnapshot(socketPath);
+            return state.phase === 'idle' || state.phase === 'degraded' ? state : undefined;
+          }, 'Worker must finish checking the incompatible queue');
+          assert.equal(snapshot.phase, 'degraded');
+          assert.equal(snapshot.observedAt, null);
+          assert.deepEqual((await owner.query('SELECT version FROM application_jobs.version')).rows, [{ version: 47 }]);
+        } finally {
+          try { await incompatibleWorker?.stop(); }
+          finally { await owner.query('UPDATE application_jobs.version SET version=46 WHERE version=47'); }
+        }
+      });
+
+      webPool = new Pool({ ...owner.options, user: webRole, max: 1, application_name: 'fixture_parked_mail_web' });
+      runtime = await createGeneralSupportRuntime(webPool, { fixtureOwnerPool: owner, mail: true, mailOrigin: origin });
+      const handle = runtime.createGuestRequestHandler({ origin, services: runtime.createGuestRuntime(keys) });
+      const messages = [];
+      const sendConnections = [];
+      let producerExit;
+      let interruptSubmission = false;
+      worker = await startWorker(workerEnvironment, () => {}, {
+        async send(message) {
+          if (producerExit) await producerExit;
+          const { rows } = await owner.query('SELECT DISTINCT application_name FROM pg_stat_activity WHERE usename=$1 ORDER BY application_name', [workerRole]);
+          sendConnections.push(rows.map(row => row.application_name));
+          messages.push(message);
+          if (interruptSubmission) throw new Error('Synthetic response lost after submission');
+          return 'synthetic-worker-acceptance';
+        },
+      });
+
+      async function until(predicate, failure, milliseconds = 8000) {
+        const end = performance.now() + milliseconds;
+        while (performance.now() < end) {
+          const result = await predicate();
+          if (result) return result;
+          await delay(20);
+        }
+        assert.fail(failure);
+      }
+      async function idle() {
+        return until(async () => {
+          const snapshot = await readMailWorkerSnapshot(socketPath);
+          if (snapshot.phase !== 'idle') return;
+          const { rows: [row] } = await owner.query('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=$1', [workerRole]);
+          if (!row.count) return snapshot;
+        }, 'Worker must report idle after both PostgreSQL pools close');
+      }
+      const statementCount = async () => (await readFile(join(fixture.directory, 'postgres.log'), 'utf8'))
+        .split('\n').filter(line => /LOG:\s+(?:statement:|execute )/.test(line)).length;
+      const startupIdle = await idle();
+      assert.equal(startupIdle.concurrency, 2);
+      assert.equal(startupIdle.sendStartsPerSecond, 2);
+
+      async function request(cookie, operation, input) {
+        const response = await handle(new Request(`${origin}/api/general-support/guest`, { method: 'POST',
+          headers: { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+            'x-forwarded-for': '192.0.2.89', cookie }, body: JSON.stringify({ operation, input }) }));
+        assert.equal(response.status, 200);
+        return { data: (await response.json()).data, cookie: response.headers.get('set-cookie')?.split(';', 1)[0] };
+      }
+
+      async function issue(cookie, input, crash) {
+        // The disposable child runs the actual handler and protected transaction.
+        // Observe COMMIT on the fixture connection so there is no product failpoint.
+        const child = spawn(process.execPath, ['--input-type=module', '--eval', `
+        import assert from 'node:assert/strict';
+        import { once } from 'node:events';
+        import process from 'node:process';
+        import pg from 'pg';
+        import { createGeneralSupportRuntime } from './tests/database/general-support-runtime.mjs';
+        const [fixture] = await once(process, 'message');
+        const owner = new pg.Pool({ ...fixture.database, user: 'tax_filing_case_schema_fixture' });
+        const pool = new pg.Pool({ ...fixture.database, user: fixture.webRole, application_name: 'fixture_parked_mail_producer' });
+        const runtime = await createGeneralSupportRuntime(pool, { fixtureOwnerPool: owner, mail: true, mailOrigin: fixture.origin });
+        try {
+          const handle = runtime.createGuestRequestHandler({ origin: fixture.origin, services: runtime.createGuestRuntime(fixture.keys) });
+          const request = new Request(fixture.origin + '/api/general-support/guest', { method: 'POST',
+            headers: { host: new URL(fixture.origin).host, origin: fixture.origin, 'sec-fetch-site': 'same-origin',
+              'content-type': 'application/json', 'x-forwarded-for': '192.0.2.89', cookie: fixture.cookie },
+            body: JSON.stringify({ operation: 'challenge', input: fixture.input }) });
+          const watched = runtime.observe(() => handle(request), async ({ sql }, run) => {
+            if (!/^commit\\s*;?$/i.test(sql.trim())) return run();
+            const permit = once(process, 'message');
+            process.send('before-commit');
+            assert.equal((await permit)[0], 'commit');
+            const result = await run();
+            if (fixture.crash) process.kill(process.pid, 'SIGKILL');
+            return result;
+          });
+          const result = await watched.done;
+          assert.ok(result.ok && result.value.status === 200, 'The fixture challenge handler must return success');
+        } finally {
+          runtime.close();
+          await Promise.all([pool.end(), owner.end()]);
+          process.disconnect();
+        }
+      `], { cwd: new URL('../../', import.meta.url), env: { MAIL_WAKE_SOCKET_PATH: socketPath },
+          stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+        let stderr = '';
+        child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-2048); });
+        const exited = once(child, 'exit');
+        children.set(child, exited);
+        const reachedCommit = Promise.race([once(child, 'message', { signal: globalThis.AbortSignal.timeout(15000) }),
+          exited.then(([code, signal]) => { throw new Error(`Fixture web process exited before COMMIT (${code ?? signal}). ${stderr}`); })]);
+        child.send({ database: { host: fixture.directory, port: owner.options.port, database: 'postgres',
+          ssl: false, max: 1, connectionTimeoutMillis: 5000 }, webRole, keys, origin, cookie, input, crash });
+        assert.equal((await reachedCommit)[0], 'before-commit');
+        return { child, exited };
+      }
+
+      for (const crash of [true, false]) {
+        const bootstrap = await request('', 'status', {});
+        assert.equal(bootstrap.data.state, 'required');
+        assert.ok(bootstrap.cookie);
+        const input = { email: `${randomUUID()}@example.invalid`, locale: 'en', requestId: randomUUID() };
+        const priorSends = messages.length;
+        const producer = await issue(bootstrap.cookie, input, crash);
+        // The pre-commit socket signal has already been acknowledged. Keep the
+        // producer transaction open to prove the worker does not park on an empty read.
+        await until(async () => {
+          const { rows: [row] } = await owner.query(`SELECT count(*)::int AS count FROM pg_stat_activity
+          WHERE usename=$1 AND wait_event_type='Lock' AND wait_event='advisory'`, [workerRole]);
+          return row.count > 0;
+        }, 'Worker must wait for the acknowledged producer transaction to settle', 3500);
+        assert.equal(messages.length, priorSends);
+        assert.equal((await owner.query('SELECT id FROM general_support_guest_challenge WHERE request_id=$1', [input.requestId])).rowCount, 0);
+
+        producerExit = crash ? producer.exited : undefined;
+        producer.child.send('commit');
+        assert.deepEqual(await producer.exited, crash ? [null, 'SIGKILL'] : [0, null]);
+        children.delete(producer.child);
+        const send = await until(() => messages[priorSends], 'Worker must submit the original code after the producer settles');
+        assert.deepEqual(sendConnections[priorSends], ['jambo-finance-mail-delivery', 'jambo-finance-mail-queue'],
+          'Both worker pools must have actual PostgreSQL sessions while sending');
+        const code = send.text.match(/\b\d{6}\b/)?.[0];
+        assert.ok(code, 'The synthetic sender received a six-digit proof code');
+        assert.equal(send.to, input.email);
+        const restored = await request(bootstrap.cookie, 'status', { challengeRequestId: input.requestId });
+        assert.equal(restored.data.state, 'challenge');
+        assert.equal(restored.cookie, undefined, 'The exact read preserves the original proof cookie');
+        const verified = await request(bootstrap.cookie, 'verify', { challengeId: restored.data.challenge.id, code, requestId: randomUUID() });
+        assert.equal(verified.data.state, 'active');
+        const savedProof = await owner.query(`SELECT c.id, m.id AS delivery_id,
+        c.consumed_at < c.created_at + interval '60 seconds' AS consumed_before_resend FROM general_support_guest_challenge c
+        JOIN mail_delivery m ON m.source_id=c.id AND m.kind='proof-code' WHERE c.request_id=$1`, [input.requestId]);
+        assert.equal(savedProof.rowCount, 1, 'Only one original challenge and delivery were created');
+        const [saved] = savedProof.rows;
+        assert.equal(saved.id, restored.data.challenge.id);
+        assert.equal(saved.consumed_before_resend, true, 'Verify the original code before the resend window');
+        await until(async () => (await owner.query(`SELECT 1 FROM application_jobs.job
+        WHERE id=$1 AND name=$2 AND state='completed'`, [saved.delivery_id, deliveryQueueName])).rowCount,
+        'The one original send job must settle');
+        await idle();
+        assert.equal(messages.length, priorSends + 1);
+        assert.equal((await owner.query(`SELECT id FROM application_jobs.job
+        WHERE data->>'deliveryId'=$1 AND name=$2`, [saved.delivery_id, deliveryQueueName])).rowCount, 2,
+        'Only the original send job and its expiry cleanup exist');
+        producerExit = undefined;
+
+        const before = await statementCount();
+        assert.ok(before > 0, 'The disposable logger observed worker SQL during a drain');
+        await delay(2200);
+        assert.equal((await readMailWorkerSnapshot(socketPath)).phase, 'idle');
+        assert.equal(await statementCount(), before, 'Idle health checks must not trigger worker SQL');
+      }
+
+      const requesterAccount = await runtime.seed(), staffAccount = await runtime.seed();
+      await owner.query("INSERT INTO staff_workspace_membership(user_id,state,role) VALUES($1,'active','staff')", [staffAccount.userId]);
+      await owner.query("INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)", [staffAccount.userId]);
+      const { rows: [requesterRecord] } = await owner.query('SELECT email FROM "user" WHERE id=$1', [requesterAccount.userId]);
+      const oldTicketId = randomUUID(), oldRequestId = randomUUID();
+      await owner.query(`INSERT INTO general_support_ticket
+      (id,requester_user_id,requester_email,subject,creation_request_id,status,revision,last_message_number,
+      created_at,updated_at,resolved_by_user_id,resolved_at)
+      VALUES($1,$2,$3,'Synthetic older support ticket',$4,'resolved',2,1,
+      clock_timestamp()-interval '90 days',clock_timestamp()-interval '89 days',$5,clock_timestamp()-interval '89 days')`,
+      [oldTicketId, requesterAccount.userId, requesterRecord.email, oldRequestId, staffAccount.userId]);
+      await owner.query(`INSERT INTO general_support_message
+      (ticket_id,message_number,author_user_id,author_role,request_id,body,created_at)
+      VALUES($1,1,$2,'requester',$3,'Synthetic historical support request',clock_timestamp()-interval '90 days')`,
+      [oldTicketId, requesterAccount.userId, oldRequestId]);
+      await idle();
+      const requester = await runtime.signIn(requesterAccount), staff = await runtime.signIn(staffAccount);
+      // Keep the existing fixture's synthetic factor evidence while exercising
+      // fresh native account sessions and the real support service guards.
+      for (const person of [requester, staff]) {
+        const authenticatorVersion = randomUUID(), recoveryVersion = randomUUID();
+        await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [person.userId, authenticatorVersion, recoveryVersion]);
+        await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC_UNUSED_FACTOR','SYNTHETIC_UNUSED_CODES',true)`, [randomUUID(), person.userId]);
+        await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [person.sessionId, authenticatorVersion]);
+      }
+      const support = runtime.createGeneralSupportServices();
+      await support.reopenTicket(requester.headers, { ticketId: oldTicketId, expectedRevision: 2,
+        requestId: randomUUID(), expectedViewerUserId: requester.userId });
+      const thanks = 'Thank you for the help on this older ticket.';
+      await support.replyAsRequester(requester.headers, { ticketId: oldTicketId, body: thanks,
+        requestId: randomUUID(), expectedViewerUserId: requester.userId });
+      const staffView = await support.readStaffTicket(staff.headers, { ticketId: oldTicketId });
+      assert.equal(staffView.ticket.status, 'open');
+      assert.equal(staffView.messages.at(-1).body, thanks);
+      await idle();
+      const earlierSends = messages.length;
+      const priorSocket = process.env.MAIL_WAKE_SOCKET_PATH;
+      process.env.MAIL_WAKE_SOCKET_PATH = socketPath;
+      try {
+        await support.replyAsStaff(staff.headers, { ticketId: oldTicketId, body: 'You are welcome.', requestId: randomUUID(),
+          staffRevision: 1, membershipRevision: 1, expectedViewerUserId: staff.userId });
+      } finally {
+        if (priorSocket === undefined) delete process.env.MAIL_WAKE_SOCKET_PATH;
+        else process.env.MAIL_WAKE_SOCKET_PATH = priorSocket;
+      }
+      const notice = await until(() => messages[earlierSends], 'The staff reply on the older ticket must wake the same worker');
+      assert.equal(notice.to, requesterRecord.email);
+      assert.ok(notice.html.includes(`${origin}/en/account/support/${oldTicketId}`));
+      await idle();
+      assert.deepEqual((await owner.query('SELECT kind,state FROM mail_delivery WHERE ticket_id=$1', [oldTicketId])).rows,
+        [{ kind: 'staff-reply', state: 'accepted' }]);
+      assert.equal(messages.length, earlierSends + 1);
+
+      interruptSubmission = true;
+      process.env.MAIL_WAKE_SOCKET_PATH = socketPath;
+      try {
+        await support.replyAsStaff(staff.headers, { ticketId: oldTicketId, body: 'Synthetic mail review check.',
+          requestId: randomUUID(), staffRevision: 1, membershipRevision: 1, expectedViewerUserId: staff.userId });
+      } finally {
+        if (priorSocket === undefined) delete process.env.MAIL_WAKE_SOCKET_PATH;
+        else process.env.MAIL_WAKE_SOCKET_PATH = priorSocket;
+      }
+      const held = await until(async () => (await owner.query(`SELECT m.state,m.attempts,m.last_failure_code,j.output
+      FROM mail_delivery m JOIN application_jobs.job j ON j.id=m.id AND j.name=$2
+      WHERE m.ticket_id=$1 AND m.state='failed' AND j.state='completed'`, [oldTicketId, deliveryQueueName])).rows[0],
+      'Worker must settle an uncertain submission with its review marker');
+      assert.deepEqual(held, { state: 'failed', attempts: 1, last_failure_code: 'transport-failed',
+        output: { reason: deliveryReviewReason } });
+      await idle();
+      assert.equal(messages.length, earlierSends + 2);
+    });
+  });
+}
+
+async function runGuestSupportBrowser(args, startWorkspaceHost) {
+  const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const root = path.resolve(app, '../..');
+  const fixtureFile = fileURLToPath(new URL('./general-support-guest-fixture.tsx', import.meta.url));
+  const timing = args.includes('--performance');
+  const outputRoot = path.join(root, 'docs/output/.tmp/support-browser', timing ? 'g1c-guest-browser-performance' : 'g1c-guest-browser');
+  const { AbortSignal, Buffer, fetch } = globalThis;
+  const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
+  const guestPath = '/en/support', ticketPath = `${guestPath}/${id}`;
+  const contactEmail = 'form[name="general-support-guest-contact"] input[name="email"]';
+  const codeField = 'form[name="general-support-guest-code"] input[name="code"]';
+  const createForm = 'form[name="general-support-guest-create"]';
+  const replyForm = 'form[name="general-support-guest-reply"]';
+  const formerAccessNotice = 'Checking access…';
+  const measurementTimeoutMs = 8000;
+  const catalog = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
+    JSON.parse(await readFile(path.join(app, `message-catalogs/general-support/guest/${locale}.json`), 'utf8'))])));
+  const sourceFolders = ['src/features/general-support', 'src/components/public', 'src/components/controls', 'src/components/branding',
+    'src/components/feedback', 'src/components/navigation', 'src/components/theme', 'src/localization', 'message-catalogs/general-support'];
+  async function hashes() {
+    const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
+      'tests/browser/support.test.mjs', 'tests/browser/general-support-guest-fixture.tsx', 'tests/browser/workspace-host.mjs',
+      'src/app/[locale]/(public)/support/page.tsx', 'src/app/[locale]/(public)/support/[ticketId]/page.tsx',
+      'src/features/authentication/route-content.tsx', 'src/features/authentication/layout.css', 'src/features/authentication/screens.css'];
+    for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
+      if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
+    }
+    return Object.fromEntries(await Promise.all(names.map(async name => [name, createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
+  }
+  async function prepare({ temporaryDirectory, appDirectory }) {
+    await symlink(path.join(app, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
+    await rm(path.join(appDirectory, 'layout.tsx')); await rm(path.join(appDirectory, 'page.tsx'));
+    const localeRoot = path.join(appDirectory, '[locale]'); await mkdir(path.join(localeRoot, 'support', '[ticketId]'), { recursive: true });
+    await writeFile(path.join(localeRoot, 'layout.tsx'), `import type {ReactNode} from 'react';
+import localFont from 'next/font/local';
+import {GuestSupportFixtureLayout} from ${JSON.stringify(fixtureFile)};
+import '../review.css';
+const outfit=localFont({src:'../outfit.woff2',weight:'100 900',style:'normal',display:'swap',variable:'--font-jambo-finance-sans'});
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}){
+ const {locale}=await params;const selected=locale==='sw'?'sw':'en';
+ return <html lang={selected==='sw'?'sw-TZ':'en'} className={outfit.variable} data-theme='light' suppressHydrationWarning><body><GuestSupportFixtureLayout locale={selected}>{children}</GuestSupportFixtureLayout></body></html>;
+}
+`);
+    for (const detail of [false, true]) {
+      const original = path.join(app, 'src/app/[locale]/(public)/support', detail ? '[ticketId]/page.tsx' : 'page.tsx');
+      await writeFile(path.join(localeRoot, 'support', detail ? '[ticketId]/page.tsx' : 'page.tsx'),
+        `export {default,generateMetadata} from ${JSON.stringify(original)};\n`);
+    }
+    const entryRoute = path.join(localeRoot, 'support-entry-review'); await mkdir(entryRoute);
+    await writeFile(path.join(entryRoute, 'page.tsx'), `import {GuestSupportSignInEntryFixture} from ${JSON.stringify(fixtureFile)};
+import {notFound} from 'next/navigation';
+import ${JSON.stringify(path.join(app, 'src/features/authentication/layout.css'))};
+import ${JSON.stringify(path.join(app, 'src/features/authentication/screens.css'))};
+export default async function Page({params}:{params:Promise<{locale:string}>}){const {locale}=await params;if(locale!=='en'&&locale!=='sw')notFound();return <GuestSupportSignInEntryFixture locale={locale}/>;}
+`);
+    const css = await readFile(path.join(appDirectory, 'review.css'), 'utf8');
+    await writeFile(path.join(appDirectory, 'review.css'), css + `\n@source ${JSON.stringify(path.join(app, 'src/features/general-support'))};\n@source ${JSON.stringify(path.join(app, 'src/components/public'))};\n.guest-entry-fixture { inline-size: min(calc(100% - 2rem), 40rem); margin: 3rem auto; padding: 1rem; }\n`);
+  }
+  const clone = value => JSON.parse(JSON.stringify(value));
+  function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+  function backend(initial = 'required') {
+    let sequence = 0;
+    const date = milliseconds => new Date(Date.now() + milliseconds).toISOString();
+    const state = { binding: initial === 'compose' || initial === 'ticket' ? { viewerId: identifier(1), ticketId: id, revision: 1, expiresAt: date(1800000) } : null,
+      challenge: initial === 'challenge' ? { id: identifier(2), expiresAt: date(600000), resendAt: date(60000) } : null,
+      created: initial === 'ticket', nonce: false, wrong: 0, nextWrite: 'normal', failRead: false, readGate: null, statusGate: null };
+    const calls = [], bodies = [], receipts = new Map();
+    const ticket = { id, subject: 'I need help opening account settings', status: 'open', revision: 1,
+      requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: date(-120000), updatedAt: date(-60000), resolvedAt: null };
+    const messages = [{ id: identifier(10), number: '1', body: 'The account settings page did not load. What can I try?',
+      author: { fullName: null, role: 'guest' }, createdAt: date(-120000) },
+    { id: identifier(11), number: '2', body: 'Please refresh the page and open Account again.',
+      author: { fullName: 'Asha Example', role: 'staff' }, createdAt: date(-60000) }];
+    const status = () => ({ scope: 'general-support-guest', state: state.binding ? 'active' : state.challenge ? 'challenge' : 'required', serverNow: date(0),
+      binding: clone(state.binding), challenge: clone(state.challenge), ticketCreated: !!state.binding && state.created });
+    async function view(input) {
+      const remaining = messages.filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
+      const page = remaining.slice(0, input.limit ?? 25);
+      const captured = { ...status(), ticket: clone(ticket), messages: clone(page), nextAfter: remaining.length > page.length ? page.at(-1).number : null };
+      if (state.readGate) { state.readGate.entered.resolve(); await state.readGate.promise; }
+      return captured;
+    }
+    async function handle(request) {
+      const url = new URL(request.url);
+      if (url.pathname !== '/api/general-support/guest') return { value: { code: 'FIXTURE_CLOSED' }, status: 503 };
+      const envelope = JSON.parse(request.postData), input = envelope.input, operation = envelope.operation;
+      calls.push({ operation, input: clone(input), locale: request.headers['x-jambo-finance-locale'] ?? request.headers['X-Jambo-Finance-Locale'] });
+      const reply = data => ({ value: { data }, status: 200 });
+      const fail = (code, status = 503) => ({ value: { code }, status });
+      if (operation === 'status') {
+        if (state.statusGate) await state.statusGate.promise;
+        if (state.binding && Date.parse(state.binding.expiresAt) <= Date.now()) { state.binding = null; state.challenge = null; }
+        if (input.includeThread === true && state.created && state.binding?.ticketId === input.ticketId && input.ticketId === ticket.id) {
+          return reply(await view({}));
+        }
+        state.nonce = true; return reply(status());
+      }
+      if (operation === 'read') {
+        if (!state.binding || input.ticketId !== state.binding.ticketId || !state.created) return fail('GENERAL_GUEST_ACCESS_REQUIRED', 403);
+        if (state.failRead) { state.failRead = false; return fail('GENERAL_GUEST_UNAVAILABLE'); }
+        return reply(await view(input));
+      }
+      bodies.push(request.postData);
+      const fingerprint = JSON.stringify(envelope), previous = receipts.get(input.requestId);
+      if (previous) return previous.fingerprint === fingerprint ? previous.result : fail('REQUEST_KEY_REUSED', 409);
+      if (operation === 'challenge') {
+        if (!state.nonce) return fail('GENERAL_GUEST_BROWSER_REQUIRED', 403);
+        if (state.binding) return fail('GENERAL_GUEST_CONTEXT_CHANGED', 409);
+        state.challenge = { id: identifier(100 + ++sequence), expiresAt: date(600000), resendAt: date(60000) }; state.wrong = 0;
+        const result = reply(status()); receipts.set(input.requestId, { fingerprint, result }); return result;
+      }
+      if (operation === 'verify') {
+        if (!state.challenge || input.challengeId !== state.challenge.id) return fail('GENERAL_GUEST_CHALLENGE_CHANGED', 409);
+        if (input.code !== '123456') {
+          state.wrong++; return fail(state.wrong >= 5 ? 'GENERAL_GUEST_CODE_EXHAUSTED' : 'GENERAL_GUEST_CODE_INVALID', 400);
+        }
+        state.binding = { viewerId: identifier(200 + ++sequence), ticketId: id, revision: 1, expiresAt: date(1800000) }; state.challenge = null;
+        const result = reply(status()); receipts.set(input.requestId, { fingerprint, result }); return result;
+      }
+      if (operation === 'close') {
+        if (state.binding && JSON.stringify(state.binding) !== JSON.stringify(input.expectedBinding)) return fail('GENERAL_GUEST_CONTEXT_CHANGED', 409);
+        state.binding = null; state.challenge = null; state.nonce = false;
+        const result = reply(status()); receipts.set(input.requestId, { fingerprint, result }); return result;
+      }
+      if (!state.binding || JSON.stringify(state.binding) !== JSON.stringify(input.expectedBinding)
+        || (input.ticketId && input.ticketId !== state.binding.ticketId)) return fail('GENERAL_GUEST_CONTEXT_CHANGED', 409);
+      if (operation === 'create') { state.created = true; ticket.subject = input.subject; messages.length = 0; ticket.revision = 1; }
+      else ticket.revision++;
+      ticket.updatedAt = date(0);
+      let message;
+      if (operation === 'create' || operation === 'reply') {
+        message = { id: identifier(500 + ++sequence), number: String(messages.length + 1), body: input.body,
+          author: { fullName: null, role: 'guest' }, createdAt: date(0) }; messages.push(message);
+      }
+      if (operation === 'reopen') { ticket.status = 'open'; ticket.resolvedAt = null; }
+      const result = reply({ ...status(), ticketId: id, eventId: identifier(900 + ++sequence), revision: ticket.revision,
+        action: operation === 'create' ? 'ticket.created' : operation === 'reply' ? 'message.created' : 'ticket.reopened', occurredAt: date(0), ...(message ? { message } : {}) });
+      receipts.set(input.requestId, { fingerprint, result });
+      if (state.nextWrite === 'commit-unconfirmed') { state.nextWrite = 'normal'; return { fail: true }; }
+      return result;
+    }
+    return { state, calls, bodies, ticket, messages, handle };
+  }
+  async function waitFor(page, fn, argument, timeout = 20000, interval = 50) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(interval); }
+    throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}; ${await page.eval(() => document.body.innerText.slice(-1800))}`);
+  }
+  async function click(page, selector) {
+    const box = await page.eval(selector => { const node = document.querySelector(selector); if (!node || node.disabled) return null;
+      node.scrollIntoView({ block: 'center' }); const rect = node.getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; }, selector);
+    assert.ok(box, `Rendered clickable control: ${selector}`);
+    for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...box });
+  }
+  async function clickText(page, text) {
+    await waitFor(page, text => [...document.querySelectorAll('button,a')].some(node => node.textContent.trim() === text && !node.disabled && node.getClientRects().length), text);
+    const selector = await page.eval(text => { const node = [...document.querySelectorAll('button,a')].find(node => node.textContent.trim() === text && !node.disabled && node.getClientRects().length);
+      node.dataset.guestFixtureClick = 'current'; return '[data-guest-fixture-click="current"]'; }, text);
+    try { await click(page, selector); } finally { await page.eval(() => document.querySelectorAll('[data-guest-fixture-click]').forEach(node => node.removeAttribute('data-guest-fixture-click'))); }
+  }
+  async function type(page, selector, value) {
+    await click(page, selector); await page.eval(selector => document.querySelector(selector).select(), selector);
+    await page.send('Input.insertText', { text: value });
+    await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value });
+  }
+  function usable(selector) {
+    const field = document.querySelector(selector);
+    return document.visibilityState === 'visible' && !!field && !field.disabled
+      && !field.closest('[hidden],[inert]') && !!field.getClientRects().length;
+  }
+  function threadReady({ pathname, minimumMessages = 1, message }) {
+    const field = document.querySelector('form[name="general-support-guest-reply"] textarea');
+    const messages = document.querySelectorAll('.support-message-body');
+    return document.visibilityState === 'visible' && location.pathname === pathname && !!field && !field.disabled
+      && !field.closest('[hidden],[inert]') && !!field.getClientRects().length && messages.length >= minimumMessages
+      && (message === undefined || [...messages].some(node => node.textContent === message));
+  }
+  function guestAccessGeometry() {
+    const rect = selector => {
+      const box = document.querySelector(selector).getBoundingClientRect();
+      return [box.x, box.y, box.width, box.height].map(Math.round);
+    };
+    return { scroll: Math.round(globalThis.scrollY), heading: rect('.guest-support-heading'),
+      home: rect('.guest-support-flow > .support-back'), footer: rect('.public-footer') };
+  }
+  function recordGuestLayoutShifts() {
+    const entries = [];
+    const record = list => entries.push(...list.map(entry => ({ time: entry.startTime, value: entry.value, recentInput: entry.hadRecentInput })));
+    const observer = new globalThis.PerformanceObserver(list => record(list.getEntries()));
+    observer.observe({ type: 'layout-shift' });
+    globalThis.fixtureGuestLayoutShifts = () => {
+      record(observer.takeRecords()); observer.disconnect(); return entries;
+    };
+  }
+  async function coverPage(browser, page) {
+    await page.send('Page.bringToFront');
+    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+    try {
+      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+      const covering = new Page(browser, targetId, sessionId);
+      await covering.send('Page.bringToFront');
+      await waitFor(page, () => document.visibilityState === 'hidden'
+        && !document.querySelector('form[name="general-support-guest-reply"]')?.getClientRects().length,
+      undefined, measurementTimeoutMs, 15);
+      return covering;
+    } catch (error) {
+      await browser.send('Target.closeTarget', { targetId });
+      throw error;
+    }
+  }
+  function timingSampleCount() {
+    const prefix = '--performance-samples=';
+    const value = Number(args.find(argument => argument.startsWith(prefix))?.slice(prefix.length) ?? 20);
+    assert.ok(Number.isInteger(value) && value >= 1 && value <= 30, 'Performance sample count must be an integer from 1 to 30 per cache condition.');
+    return value;
+  }
+  function summarizeMeasurements(samples) {
+    const groups = Map.groupBy(samples, ({ cache, metric }) => `${cache}:${metric}`);
+    return Object.fromEntries([...groups].map(([key, rows]) => {
+      const durations = rows.filter(row => row.milliseconds !== undefined).map(row => row.milliseconds).sort((left, right) => left - right);
+      const percentile = fraction => durations[Math.ceil(fraction * durations.length) - 1] ?? null;
+      return [key, { attempts: rows.length, failures: rows.length - durations.length,
+        p50Ms: percentile(0.5), p95Ms: percentile(0.95),
+        requestCount: rows.reduce((total, row) => total + row.calls.length, 0),
+        cancellationCount: rows.reduce((total, row) => total + row.cancellations, 0) }];
+    }));
+  }
+  async function collectPerformance({ browser, scenario, publicOrigin, measurements }) {
+    const waitMeasured = (page, condition, argument) => waitFor(page, condition, argument, measurementTimeoutMs, 15);
+    let consecutiveFailures = 0;
+    for (let index = 1; index <= timingSampleCount() && consecutiveFailures < 3; index++) {
+      for (const cache of ['cold', 'warm']) {
+        async function inScenario(initial, work) {
+          const current = await scenario(initial), { page, model, network } = current;
+          const navigate = async pathname => {
+            const result = await page.send('Page.navigate', { url: publicOrigin + pathname }, measurementTimeoutMs);
+            assert.equal(result.errorText, undefined, 'Owned guest route navigation completed.');
+          };
+          async function measure(metric, action, condition, argument, navigating = false) {
+            const started = performance.now(), firstCall = model.calls.length, firstRequest = network.size;
+            const records = () => {
+              const requests = [...network.values()].slice(firstRequest);
+              return { calls: model.calls.slice(firstCall).map(call => ({ operation: call.operation, includeThread: call.input.includeThread === true })),
+                cancellations: requests.filter(request => request.canceled).length,
+                network: requests.map(({ operation, startedAt, completedAt, canceled }) => ({ operation,
+                  startMs: Math.round(startedAt - started), finishMs: completedAt === undefined ? null : Math.round(completedAt - started), canceled })) };
+            };
+            try {
+              await action();
+              await waitMeasured(page, condition, argument);
+              const milliseconds = Math.round(performance.now() - started);
+              const navigation = navigating ? await page.eval(() => {
+                const entry = globalThis.performance.getEntriesByType('navigation')[0];
+                return entry && { responseStartMs: Math.round(entry.responseStart), loadEventEndMs: entry.loadEventEnd ? Math.round(entry.loadEventEnd) : null };
+              }) : undefined;
+              measurements.samples.push({ cache, index, metric, milliseconds, ...records(), ...(navigation && { navigation }) });
+            } catch (error) {
+              measurements.samples.push({ cache, index, metric, error: error.message, ...records() });
+              throw error;
+            }
+          }
+          try {
+            await page.send('Network.setCacheDisabled', { cacheDisabled: cache === 'cold' });
+            await page.send('Page.bringToFront');
+            await work({ page, model, navigate, measure });
+          } finally { await current.close(); }
+        }
+        try {
+          await inScenario('required', async ({ page, navigate, measure }) => {
+            if (cache === 'warm') { await navigate(guestPath); await waitMeasured(page, usable, contactEmail); }
+            await measure('entry-to-contact', () => navigate(guestPath), usable, contactEmail, true);
+            await type(page, contactEmail, 'guest@example.invalid');
+            await measure('code-request-to-prompt', () => click(page, 'form[name="general-support-guest-contact"] button[type="submit"]'), usable, codeField);
+            await type(page, codeField, '123456');
+            await measure('verify-to-compose', () => click(page, 'form[name="general-support-guest-code"] button[type="submit"]'), usable, `${createForm} input[name="subject"]`);
+            await type(page, `${createForm} input[name="subject"]`, 'Synthetic guest timing question');
+            await type(page, `${createForm} textarea`, 'Synthetic guest timing details.');
+            await measure('create-to-ticket', () => click(page, `${createForm} button[type="submit"]`), threadReady, { pathname: ticketPath });
+            const message = 'Synthetic reply timing text.';
+            await type(page, `${replyForm} textarea`, message);
+            await measure('reply-to-confirmed-thread', () => click(page, `${replyForm} button[type="submit"]`), threadReady, { pathname: ticketPath, message });
+          });
+          await inScenario('ticket', async ({ page, model, navigate, measure }) => {
+            const thread = { pathname: ticketPath };
+            if (cache === 'warm') { await navigate(ticketPath); await waitMeasured(page, threadReady, thread); }
+            await measure('ordinary-ticket', () => navigate(ticketPath), threadReady, thread, true);
+            const covering = await coverPage(browser, page);
+            try { await measure('hidden-tab-return', () => page.send('Page.bringToFront'), threadReady, thread); }
+            finally { await covering.close(); }
+            model.messages.splice(0, model.messages.length, ...Array.from({ length: 60 }, (_, offset) => ({
+              id: identifier(1000 + offset), number: String(offset + 1), body: `Synthetic guest history message ${offset + 1}. `.repeat(8),
+              author: { fullName: null, role: 'guest' }, createdAt: model.ticket.createdAt,
+            })));
+            await measure('long-ticket', () => navigate(ticketPath), threadReady, { ...thread, minimumMessages: 25 }, true);
+          });
+          consecutiveFailures = 0;
+        } catch (error) {
+          measurements.failedSamples.push({ cache, index, error: error.message });
+          consecutiveFailures++;
+        }
+        if (consecutiveFailures >= 3) break;
+      }
+    }
+    measurements.summary = summarizeMeasurements(measurements.samples);
+  }
+  async function run({ publicOrigin, child, temporaryDirectory }) {
+    await mkdir(outputRoot, { recursive: true });
+    const output = await mkdtemp(path.join(outputRoot, 'run-'));
+    process.stdout.write(`Guest browser evidence: ${output}\n`);
+    const before = await hashes();
+    const receipt = { scope: 'Actual public guest route/chrome/controller/client with synthetic HTTP DTOs only.',
+      limits: ['No real cookie/proof, native Auth, SES delivery, retained data, provider or deployment.',
+        'Return checks use actual Chrome tab visibility. Shorter remaining-access DTOs are synthetic.',
+        'The sign-in help entry is rendered alone with actual Intl/Link and Auth styles; no native sign-in form/provider/ceremony is exercised.',
+        'No native-language, screen-reader, physical-device or deployed performance acceptance.'], node: process.version,
+      startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], entryChecks: [], flows: [], expectedCancellations: [], errors: [], externalRequests: [],
+      resources: { publicOrigin, temporaryDirectory, serverPid: child.pid, browserPid: null, browserProfile: null, browserProfileRemoved: false } };
+    let browser;
+    async function scenario(initial = 'required', theme = 'light', width = 1440, height = 900) {
+      const model = backend(initial), page = await browser.newPage({ width, height });
+      const outstanding = new Set(), canceled = new Set(), network = new Map(); let closing = false;
+      await page.send('Network.enable');
+      const stopRequests = browser.on(page.sessionId, 'Network.requestWillBeSent', event => {
+        if (!timing || event.request.url !== `${publicOrigin}/api/general-support/guest`) return;
+        const operation = event.request.postData ? JSON.parse(event.request.postData).operation : null;
+        network.set(event.requestId, { operation, startedAt: performance.now(), canceled: false });
+      });
+      const stopFinished = browser.on(page.sessionId, 'Network.loadingFinished', event => {
+        const request = network.get(event.requestId);
+        if (request) request.completedAt = performance.now();
+      });
+      const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
+        if (event.canceled) canceled.add(event.requestId);
+        const request = network.get(event.requestId);
+        if (request) { request.completedAt = performance.now(); request.canceled = !!event.canceled; }
+      });
+      await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
+      await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
+        const work = (async () => {
+          const url = new URL(event.request.url);
+          if (url.origin !== publicOrigin) { receipt.externalRequests.push(url.origin); await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
+          if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
+          const result = await model.handle(event.request);
+          if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
+          await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
+            responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
+            body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
+        })().catch(error => {
+          if (error.message === 'Invalid InterceptionId.' && (closing || canceled.has(event.networkId))) {
+            receipt.expectedCancellations.push({ path: new URL(event.request.url).pathname, reason: closing ? 'owned surface closing' : 'browser confirmed cancellation' });
+          } else receipt.errors.push({ kind: 'fixture-handler', message: error.message });
+        }).finally(() => outstanding.delete(work)); outstanding.add(work);
+      });
+      return { model, page, network, async goto(url) { await page.goto(publicOrigin + url, { settleMs: 100 }); await page.send('Page.bringToFront'); },
+        async close() { closing = true; stopFetch(); model.state.readGate?.resolve(); model.state.readGate = null;
+          await page.send('Fetch.disable'); await Promise.allSettled([...outstanding]); receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
+          await page.close(); stopNetwork(); stopRequests(); stopFinished(); } };
+    }
+    try {
+      const deadline = Date.now() + 60000;
+      for (const pathname of timing ? [guestPath, ticketPath] : [guestPath]) {
+        for (;;) {
+          try { if ((await fetch(publicOrigin + pathname, { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* Owned server compile only. */ }
+          if (Date.now() >= deadline) throw new Error('Owned guest fixture did not become ready.'); await delay(100);
+        }
+      }
+      browser = await Browser.launch(); receipt.resources.browserPid = browser.proc.pid; receipt.resources.browserProfile = browser.dir;
+      if (timing) {
+        receipt.performance = {
+          scope: 'Headless Chrome with an isolated Next development host and immediate synthetic Guest API responses.',
+          cold: 'Fresh page with its HTTP cache disabled; Next route compilation primed.',
+          warm: 'HTTP cache enabled; an untimed visit to the matching contact or authorized thread primes each page.',
+          timing: 'Monotonic time from navigation, tab return or submit to usable content with 15 ms polling; no wait for document load. API event offsets observed by the browser driver.',
+          model: 'One ordinary ticket, one 60-message history measured through its bounded first page, synthetic code and writes; no SES or live proof.',
+          browser: (await browser.send('Browser.getVersion')).product,
+          requestedPerCache: timingSampleCount(), samples: [], failedSamples: [],
+        };
+        await collectPerformance({ browser, scenario, publicOrigin, measurements: receipt.performance });
+        assert.equal(receipt.performance.failedSamples.length, 0, 'See failed browser timing samples in review.json.');
+      }
+      if (!timing) {
+        const authSource = await readFile(path.join(app, 'src/features/authentication/route-content.tsx'), 'utf8');
+        assert.match(authSource, /\{pathname === '\/sign-in' && <GeneralSupportSignInEntry locale=\{locale\} \/>\}/,
+          'The presentational support entry remains limited to the exact sign-in route.');
+        receipt.entryIntegration = { fixedSignInRoute: true, sourceHash: createHash('sha256').update(authSource).digest('hex') };
+      }
+      if (!timing) for (const locale of ['en', 'sw']) {
+        const entry = await scenario('required', 'light', 390, 844);
+        try {
+          await entry.goto(`/${locale}/support-entry-review?next=%2Fstaff%2Faccount&token=synthetic-review-token`);
+          await waitFor(entry.page, () => !!document.querySelector('[data-guest-entry-only] a'));
+          await entry.page.eval(async () => { await document.fonts.ready; });
+          const link = await entry.page.eval(() => {
+            const node = document.querySelector('[data-guest-entry-only] a');
+            return { href: node.getAttribute('href'), prompt: node.parentElement.textContent.trim(), visible: !!node.getClientRects().length };
+          });
+          const expected = JSON.parse(await readFile(path.join(app, `message-catalogs/general-support/entry/${locale}.json`), 'utf8'));
+          assert.equal(link.href, `/${locale}/support`); assert.equal(link.visible, true);
+          assert.ok(link.prompt.includes(expected.prompt)); assert.ok(link.prompt.includes(expected.link));
+          assert.doesNotMatch(link.href, /next|token|synthetic/); assert.equal(entry.model.calls.length, 0);
+          for (const type of ['keyDown', 'keyUp']) await entry.page.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await waitFor(entry.page, () => document.activeElement?.matches('[data-guest-entry-only] a'));
+          const focus = await entry.page.eval(() => {
+            const node = document.activeElement, style = getComputedStyle(node), rect = node.parentElement.getBoundingClientRect();
+            return { outlineStyle: style.outlineStyle, outlineWidth: style.outlineWidth,
+              clip: { x: Math.max(0, rect.x - 12), y: Math.max(0, rect.y - 12), width: Math.min(innerWidth, rect.width + 24), height: rect.height + 24 } };
+          });
+          assert.notEqual(focus.outlineStyle, 'none');
+          const filename = `sign-in-support-entry-${locale}.png`;
+          await entry.page.screenshot({ path: path.join(output, filename), format: 'png', clip: focus.clip });
+          receipt.entryChecks.push({ locale, filename, ...link, keyboardFocus: true, focusOutline: focus.outlineStyle,
+            scope: 'Actual entry component with Intl/Link and Auth styles only; synthetic query remains excluded from href.' });
+        } finally { await entry.close(); }
+      }
+      if (!timing && !args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
+        for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const screen of ['required', 'challenge', 'compose', 'ticket']) {
+          const current = await scenario(screen, theme, width, height);
+          try {
+            await current.goto(`/${locale}/support${screen === 'ticket' ? '/' + id : ''}`);
+            await waitFor(current.page, screen => document.querySelector('[data-guest-support-phase]')?.getAttribute('data-guest-support-phase') === screen, screen);
+            await current.page.eval(async () => { await document.fonts.ready; await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
+            const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+              theme: document.documentElement.dataset.theme, lang: document.documentElement.lang, title: document.title,
+              phase: document.querySelector('[data-guest-support-phase]')?.getAttribute('data-guest-support-phase'),
+              robots: document.querySelector('meta[name="robots"]')?.content, heading: document.querySelector('main h1')?.textContent,
+              privateStorage: [localStorage, sessionStorage].some(storage => Object.keys(storage).some(key =>
+                /guest@example.invalid|123456|The account settings|aaaaaaaa-aaaa-4aaa|cccccccc-cccc-4ccc/.test(storage.getItem(key) ?? ''))) }));
+            assert.ok(metrics.scrollWidth <= width + 1, JSON.stringify(metrics)); assert.equal(metrics.theme, theme);
+            assert.equal(metrics.lang, locale === 'sw' ? 'sw-TZ' : 'en'); assert.equal(metrics.privateStorage, false); assert.equal(metrics.phase, screen);
+            assert.equal(metrics.title, catalog[locale].Metadata.title); assert.match(metrics.robots, /noindex/);
+            const filename = `guest-${screen}-${locale}-${theme}-${width}.png`;
+            await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true }); receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics });
+          } finally { await current.close(); }
+        }
+      }
+      if (!timing && !args.includes('--screens-only')) {
+        async function checkColdContact(current, locale, width, height) {
+          const contactAdmission = deferred();
+          current.model.state.statusGate = contactAdmission;
+          try {
+            await current.goto(`/${locale}/support`);
+            await waitFor(current.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="contact"]'));
+            assert.equal(await current.page.eval(({ notice, field }) => !document.body.innerText.includes(notice)
+              && !document.querySelector(field), { notice: formerAccessNotice, field: contactEmail }), true);
+            await current.page.eval(async () => { await document.fonts.ready; });
+            await current.page.eval(recordGuestLayoutShifts);
+            const contactPending = await current.page.eval(guestAccessGeometry);
+            current.model.state.statusGate = null; contactAdmission.resolve();
+            await waitFor(current.page, () => !!document.querySelector('form[name="general-support-guest-contact"]'));
+            const contactReady = await current.page.eval(guestAccessGeometry);
+            const contactShifts = await current.page.eval(() => globalThis.fixtureGuestLayoutShifts());
+            assert.deepEqual(contactReady, contactPending);
+            assert.deepEqual(contactShifts, []);
+            receipt.flows.push({ name: 'held initial guest admission resolves to the contact form', locale, width, height,
+              layoutShifts: contactShifts });
+          } finally { current.model.state.statusGate = null; contactAdmission.resolve(); }
+        }
+        const desktopContact = await scenario('required', 'dark', 1440, 900);
+        try { await checkColdContact(desktopContact, 'sw', 1440, 900); }
+        finally { await desktopContact.close(); }
+        const created = await scenario('required', 'light', 390, 844);
+        try {
+          await checkColdContact(created, 'en', 390, 844);
+          await type(created.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(created.page, catalog.en.sendCode);
+          await waitFor(created.page, () => document.activeElement?.matches('input[name="code"]'));
+          assert.equal(await created.page.eval(text => [...document.querySelectorAll('button')].find(node => node.textContent.trim() === text)?.disabled, catalog.en.resend), true);
+          await type(created.page, 'input[name="code"]', '000000'); await clickText(created.page, catalog.en.verify);
+          await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.codeInvalid);
+          await type(created.page, 'input[name="code"]', '123456'); await clickText(created.page, catalog.en.verify);
+          await waitFor(created.page, () => !!document.querySelector('form[name="general-support-guest-create"]'));
+          await type(created.page, 'input[name="subject"]', 'A guest account question');
+          await type(created.page, 'form[name="general-support-guest-create"] textarea', 'Please help me open account settings.');
+          created.model.state.nextWrite = 'commit-unconfirmed'; await clickText(created.page, catalog.en.sendRequest);
+          await waitFor(created.page, text => document.activeElement?.textContent.trim() === text, catalog.en.retry);
+          const before = created.model.bodies.filter(body => JSON.parse(body).operation === 'create');
+          assert.equal(before.length, 1); assert.equal(await created.page.eval(() => document.querySelector('input[name="subject"]').disabled), true);
+          const beforeRetry = created.model.calls.length;
+          await clickText(created.page, catalog.en.retry);
+          await waitFor(created.page, () => location.pathname.endsWith('/' + 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') && !!document.querySelector('form[name="general-support-guest-reply"]'));
+          const attempts = created.model.bodies.filter(body => JSON.parse(body).operation === 'create'); assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+          assert.deepEqual(created.model.calls.slice(beforeRetry).map(call => [call.operation, call.input.ticketId, call.input.includeThread]),
+            [['create', undefined, undefined], ['status', id, true]], 'The exact create retry navigates directly to one authorized destination read.');
+          await type(created.page, 'form[name="general-support-guest-reply"] textarea', 'Thank you for checking.'); await clickText(created.page, catalog.en.sendReply);
+          await waitFor(created.page, () => document.body.innerText.includes('Thank you for checking.') && document.activeElement?.matches('[data-guest-focus="composer"]'));
+          created.model.ticket.status = 'resolved'; created.model.ticket.resolvedAt = new Date().toISOString();
+          await clickText(created.page, catalog.en.refresh); await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
+          await type(created.page, 'form[name="general-support-guest-reply"] textarea', 'A reply while resolved.'); await clickText(created.page, catalog.en.sendReply);
+          await waitFor(created.page, () => document.body.innerText.includes('A reply while resolved.')); assert.equal(created.model.ticket.status, 'resolved');
+          await clickText(created.page, catalog.en.reopen); await waitFor(created.page, () => !document.body.innerText.includes('This request is resolved.'));
+          assert.equal(created.model.ticket.status, 'open'); receipt.flows.push({ name: 'contact code, wrong-code recovery, cooldown, new guest request, exact uncertain create retry, reply and explicit reopen' });
+        } finally { await created.close(); }
+        const exhausted = await scenario();
+        try {
+          await exhausted.goto('/en/support'); await waitFor(exhausted.page, () => !!document.querySelector('input[name="email"]'));
+          await type(exhausted.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(exhausted.page, catalog.en.sendCode);
+          await waitFor(exhausted.page, () => { const field = document.querySelector('input[name="code"]'); return field && !field.disabled; });
+          for (let attempt = 0; attempt < 5; attempt++) { await type(exhausted.page, 'input[name="code"]', '000000'); await clickText(exhausted.page, catalog.en.verify);
+            await waitFor(exhausted.page, text => document.body.innerText.includes(text), attempt === 4 ? catalog.en.attemptsExhausted : catalog.en.codeInvalid); }
+          assert.equal(await exhausted.page.eval(() => document.querySelector('input[name="code"]').disabled), true);
+          await clickText(exhausted.page, catalog.en.changeContact); await waitFor(exhausted.page, () => !!document.querySelector('input[name="email"]'));
+          assert.equal(exhausted.model.state.nonce, true); assert.equal(exhausted.model.calls.filter(call => call.operation === 'verify').length, 5);
+          receipt.flows.push({ name: 'five rejected codes block verification; explicit close changes contact and bootstraps a fresh anonymous browser' });
+        } finally { await exhausted.close(); }
+        const expiry = await scenario('ticket');
+        try {
+          await expiry.goto('/en/support/' + id); await waitFor(expiry.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
+          expiry.model.state.binding.expiresAt = new Date(Date.now() + 1200).toISOString(); await clickText(expiry.page, catalog.en.refresh);
+          await waitFor(expiry.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
+          await waitFor(expiry.page, text => document.body.innerText.includes(text), catalog.en.expired);
+          assert.equal(await expiry.page.eval(() => document.body.innerText.includes('The account settings page did not load.')), false);
+          await clickText(expiry.page, catalog.en.checkCurrent); await waitFor(expiry.page, () => !!document.querySelector('input[name="email"]'));
+          assert.equal(expiry.model.state.created, true);
+          await type(expiry.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(expiry.page, catalog.en.sendCode);
+          await waitFor(expiry.page, () => !!document.querySelector('input[name="code"]'));
+          await type(expiry.page, 'input[name="code"]', '123456'); await clickText(expiry.page, catalog.en.verify);
+          await waitFor(expiry.page, () => document.body.innerText.includes('The account settings page did not load.'));
+          receipt.flows.push({ name: 'remaining-access expiry conceals facts; status bootstraps exact-reference re-verification without deleting the saved request' });
+        } finally { await expiry.close(); }
+        for (const [locale, theme, width, height] of [['en', 'light', 1440, 900], ['sw', 'dark', 390, 844]]) {
+          const current = await scenario('ticket', theme, width, height);
+          const pathname = `/${locale}/support/${id}`;
+          for (let index = 3; index <= 14; index++) current.model.messages.push({ ...current.model.messages[1],
+            id: identifier(index + 100), number: String(index), body: `Synthetic thread message ${index}` });
+          const screenshot = async phase => {
+            const filename = `guest-return-${locale}-${width}-${phase}.png`;
+            await current.page.screenshot({ path: path.join(output, filename), format: 'png' });
+            receipt.screenshots.push({ filename, locale, theme, width, height, phase });
+          };
+          let covering;
+          try {
+            await current.goto(pathname);
+            await waitFor(current.page, threadReady, { pathname, minimumMessages: 14 });
+            await current.page.eval(async () => {
+              await document.fonts.ready;
+              globalThis.scrollTo(0, 800);
+              await new Promise(resolve => globalThis.requestAnimationFrame(() => globalThis.requestAnimationFrame(resolve)));
+            });
+            const admitted = await current.page.eval(guestAccessGeometry);
+            assert.equal(admitted.scroll, 800);
+            await screenshot('before');
+            await current.page.eval(recordGuestLayoutShifts);
+            await current.page.eval(() => {
+              const frames = [];
+              let sawHide = false, returned = false, admissionReleased = false, frame;
+              const visibility = () => { if (document.hidden) sawHide = true; else if (sawHide) returned = true; };
+              document.addEventListener('visibilitychange', visibility);
+              const sample = () => {
+                if (returned && !document.hidden && !admissionReleased) {
+                  const pending = document.querySelector('[data-guest-support-skeleton]');
+                  const box = pending?.getBoundingClientRect();
+                  frames.push({ pending: Boolean(box?.height && box.bottom > 0 && box.top < globalThis.innerHeight),
+                    protected: !!document.querySelector('.support-message-body, form[name="general-support-guest-reply"]'),
+                    scroll: Math.round(globalThis.scrollY) });
+                }
+                frame = globalThis.requestAnimationFrame(sample);
+              };
+              frame = globalThis.requestAnimationFrame(sample);
+              globalThis.fixtureGuestRelease = () => { admissionReleased = true; };
+              globalThis.fixtureGuestAccess = () => {
+                globalThis.cancelAnimationFrame(frame);
+                document.removeEventListener('visibilitychange', visibility);
+                return frames;
+              };
+            });
+            covering = await coverPage(browser, current.page);
+            const beforeReturn = current.model.calls.length;
+            const entered = deferred(), gate = { ...deferred(), entered };
+            current.model.state.readGate = gate;
+            await current.page.send('Page.bringToFront');
+            await Promise.race([entered.promise, delay(measurementTimeoutMs, null, { ref: false }).then(() => assert.fail('Returned read did not reach the fixture gate.'))]);
+            await waitFor(current.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="thread"]'));
+            await delay(700);
+            assert.deepEqual(await current.page.eval(guestAccessGeometry), admitted);
+            assert.equal(await current.page.eval(() => document.activeElement?.closest('[hidden],[inert]') !== null), false);
+            await screenshot('pending');
+            await current.page.eval(() => globalThis.fixtureGuestRelease());
+            current.model.state.readGate = null; gate.resolve();
+            await waitFor(current.page, threadReady, { pathname, minimumMessages: 14 });
+            assert.deepEqual(await current.page.eval(guestAccessGeometry), admitted);
+            await screenshot('restored');
+            const { entries, frames } = await current.page.eval(() => ({ entries: globalThis.fixtureGuestLayoutShifts(),
+              frames: globalThis.fixtureGuestAccess() }));
+            assert.deepEqual(entries, []);
+            assert.ok(frames.length > 1 && frames.every(frame => frame.pending && !frame.protected && frame.scroll === admitted.scroll), JSON.stringify(frames));
+            assert.deepEqual(current.model.calls.slice(beforeReturn).map(call => call.operation), ['status']);
+            receipt.flows.push({ name: 'slow real tab return preserves guest thread scroll and chrome through fresh proof', locale, width, height,
+              observedFrames: frames.length, layoutShifts: entries });
+          } finally { await covering?.close(); await current.close(); }
+        }
+        const hidden = await scenario('ticket');
+        try {
+          await hidden.goto('/en/support/' + id); await waitFor(hidden.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
+          const beforeWindowSwitch = hidden.model.calls.length;
+          assert.equal(await hidden.page.eval(() => {
+            globalThis.dispatchEvent(new globalThis.Event('blur')); globalThis.dispatchEvent(new globalThis.Event('focus'));
+            return document.visibilityState;
+          }), 'visible');
+          await delay(50);
+          assert.equal(hidden.model.calls.length, beforeWindowSwitch);
+          assert.equal(await hidden.page.eval(threadReady, { pathname: ticketPath }), true);
+          const covering = await coverPage(browser, hidden.page);
+          try {
+            assert.equal(await hidden.page.eval(() => document.body.innerText.includes('The account settings page did not load.')), false);
+            const entered = deferred(), gate = { ...deferred(), entered }; hidden.model.state.readGate = gate;
+            const beforeReturn = hidden.model.calls.length;
+            await hidden.page.send('Page.bringToFront');
+            await Promise.race([entered.promise, delay(measurementTimeoutMs, null, { ref: false }).then(() => assert.fail('Returned read did not reach the fixture gate.'))]);
+            await waitFor(hidden.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="thread"]'));
+            assert.equal(await hidden.page.eval(notice => document.body.innerText.includes(notice), formerAccessNotice), false);
+            assert.deepEqual(hidden.model.calls.slice(beforeReturn).map(call => [call.operation, call.input.ticketId, call.input.includeThread]), [['status', id, true]]);
+            assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
+            hidden.model.state.binding = { ...hidden.model.state.binding, ticketId: otherId, revision: 2 };
+            await hidden.page.eval(() => { const channel = new BroadcastChannel('jambo-finance.general-support-guest-context'); channel.postMessage({ type: 'changed' }); channel.close(); });
+            await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.bindingChanged);
+            hidden.model.state.readGate = null; gate.resolve(); await clickText(hidden.page, catalog.en.checkCurrent);
+            await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.mismatch);
+            assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
+            receipt.flows.push({ name: 'visible window switch stays steady; actual hide conceals and one held return rejects late content after a cross-tab proof change' });
+          } finally { await covering.close(); }
+        } finally { await hidden.close(); }
+        const fallback = await scenario('ticket');
+        try {
+          await fallback.page.send('Page.addScriptToEvaluateOnNewDocument', {
+            source: 'Object.defineProperty(globalThis, "BroadcastChannel", { value: undefined });',
+          });
+          await fallback.goto(ticketPath);
+          await waitFor(fallback.page, threadReady, { pathname: ticketPath });
+          const beforeReturn = fallback.model.calls.length;
+          await fallback.page.eval(() => globalThis.dispatchEvent(new globalThis.Event('blur')));
+          await waitFor(fallback.page, () => !document.querySelector('form[name="general-support-guest-reply"]'));
+          await fallback.page.eval(() => {
+            globalThis.dispatchEvent(new globalThis.Event('focus')); globalThis.dispatchEvent(new globalThis.Event('focus'));
+          });
+          await waitFor(fallback.page, threadReady, { pathname: ticketPath });
+          assert.deepEqual(fallback.model.calls.slice(beforeReturn).map(call => [call.operation, call.input.includeThread]), [['status', true]]);
+          receipt.flows.push({ name: 'without cross-tab signaling, window blur conceals and repeated focus events share one fresh check' });
+        } finally { await fallback.close(); }
+        const saved = await scenario('ticket');
+        try {
+          await saved.goto('/en/support/' + id); await waitFor(saved.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
+          saved.model.state.failRead = true; await type(saved.page, 'form[name="general-support-guest-reply"] textarea', 'Saved even if the next read fails.');
+          await clickText(saved.page, catalog.en.sendReply); await waitFor(saved.page, text => document.body.innerText.includes(text), catalog.en.refreshFailed);
+          assert.equal(await saved.page.eval(() => document.body.innerText.includes('Saved even if the next read fails.')), true);
+          assert.equal(await saved.page.eval(() => document.querySelector('form[name="general-support-guest-reply"] textarea').disabled), true);
+          assert.equal(saved.model.calls.filter(call => call.operation === 'reply').length, 1);
+          await clickText(saved.page, catalog.en.checkCurrent); await waitFor(saved.page, () => {
+            const field = document.querySelector('form[name="general-support-guest-reply"] textarea'); return field && !field.disabled;
+          });
+          assert.equal(saved.model.calls.filter(call => call.operation === 'reply').length, 1);
+          await saved.page.eval(() => document.querySelector('form[name="general-support-guest-reply"] textarea').focus());
+          for (const type of ['keyDown', 'keyUp']) await saved.page.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          assert.equal(await saved.page.eval(() => document.activeElement?.tagName), 'BUTTON');
+          receipt.flows.push({ name: 'known reply success plus failed refresh remains confirmed; recovery reads without replay and native Tab reaches a usable control' });
+        } finally { await saved.close(); }
+      }
+      assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
+      const after = await hashes(); receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);
+      assert.deepEqual(receipt.changedSourcePaths, [], 'Consumed source changed during the owned review window.'); receipt.status = 'passed';
+    } catch (error) { receipt.status = 'failed'; receipt.failure = { message: error.message, stack: error.stack }; throw error; }
+    finally {
+      await browser?.close();
+      if (receipt.resources.browserProfile) { try { await access(receipt.resources.browserProfile); } catch (error) { if (error.code === 'ENOENT') receipt.resources.browserProfileRemoved = true; } }
+      receipt.completedAt = new Date().toISOString(); await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n'); child.kill('SIGTERM');
+    }
+  }
+  if (!args.includes('--run')) process.stdout.write('Guest Support browser checks: --run [--flows-only | --screens-only | --performance [--performance-samples=N]].\n');
+  else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run });
+}
+
+async function runSignedInSupportBrowser(args, startWorkspaceHost) {
+  const { Browser } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const repository = path.resolve(app, '../..');
+  const fixtureFile = fileURLToPath(new URL('./general-support-fixture.tsx', import.meta.url));
+  const output = path.join(repository, 'docs/output/.tmp/support-browser/g1b-browser');
+  const { AbortSignal, Buffer, fetch } = globalThis;
+  const ticketId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const createdTicketId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
+  const moduleSelector = '[data-general-support-mode]';
+  const sourceFolders = ['src/features/general-support', 'src/features/staff-workspace', 'src/features/client-account',
+    'src/features/account-settings', 'src/features/staff-session', 'src/features/authentication', 'src/components/controls',
+    'src/components/branding', 'src/components/theme', 'src/components/navigation', 'src/localization',
+    'message-catalogs/general-support', 'message-catalogs/staff-workspace', 'message-catalogs/account', 'message-catalogs/authentication'];
+  const catalog = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale =>
+    [locale, JSON.parse(await readFile(path.join(app, `message-catalogs/general-support/${locale}.json`), 'utf8'))])));
+
+  async function hashes() {
+    const names = ['src/app/globals.css', 'tests/browser/general-support-fixture.tsx',
+      'tests/browser/support.test.mjs', 'tests/browser/workspace-host.mjs',
+      'message-catalogs/en.json', 'message-catalogs/sw.json',
+      'src/app/[locale]/(staff)/staff/work/general-support/page.tsx',
+      'src/app/[locale]/(staff)/staff/work/general-support/[ticketId]/page.tsx',
+      'src/app/[locale]/(client)/account/support/page.tsx',
+      'src/app/[locale]/(client)/account/support/[ticketId]/page.tsx'];
+    for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
+      if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
+    }
+    return Object.fromEntries(await Promise.all(names.map(async name => [name,
+      createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
+  }
+
+  async function prepare({ temporaryDirectory, appDirectory, publicOrigin }) {
+    await symlink(path.join(app, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
+    await rm(path.join(appDirectory, 'layout.tsx'));
+    await rm(path.join(appDirectory, 'page.tsx'));
+    await mkdir(path.join(appDirectory, '[locale]'), { recursive: true });
+    const source = name => JSON.stringify(path.join(app, 'src', name));
+    await writeFile(path.join(appDirectory, '[locale]', 'layout.tsx'), `import type { ReactNode } from 'react';
+import localFont from 'next/font/local';
+import '../review.css';
+const outfit = localFont({src:'../outfit.woff2',weight:'100 900',style:'normal',display:'swap',variable:'--font-jambo-finance-sans'});
+export const metadata = {title:'Synthetic general support review',robots:{index:false,follow:false}};
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}) {
+  const {locale}=await params;
+  return <html lang={locale==='sw'?'sw-TZ':'en'} className={outfit.variable} data-theme='light' suppressHydrationWarning><body>{children}</body></html>;
+}
+`);
+    for (const surface of ['staff', 'account']) {
+      const base = path.join(appDirectory, '[locale]', surface);
+      const support = path.join(base, surface === 'staff' ? 'work/general-support' : 'support');
+      await mkdir(path.join(support, '[ticketId]'), { recursive: true });
+      await writeFile(path.join(base, 'layout.tsx'), `import type {ReactNode} from 'react';
+import {notFound} from 'next/navigation';
+import {GeneralSupportFixtureLayout} from ${JSON.stringify(fixtureFile)};
+import {getAuthenticationMessages} from ${source('features/authentication/messages')};
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}) {
+  const {locale}=await params;if(locale!=='en'&&locale!=='sw')notFound();
+  return <GeneralSupportFixtureLayout surface='${surface}' locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}>{children}</GeneralSupportFixtureLayout>;
+}
+`);
+      for (const detail of [false, true]) {
+        const route = surface === 'staff' ? '(staff)/staff/work/general-support' : '(client)/account/support';
+        const original = path.join(app, 'src/app/[locale]', route, detail ? '[ticketId]/page.tsx' : 'page.tsx');
+        await writeFile(path.join(support, detail ? '[ticketId]/page.tsx' : 'page.tsx'),
+          `export {default,generateMetadata} from ${JSON.stringify(original)};\n`);
+      }
+    }
+    for (const route of ['sign-in', 'account', 'staff']) {
+      const folder = path.join(appDirectory, '[locale]', route);
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, 'page.tsx'), `export {GeneralSupportFixtureDestination as default} from ${JSON.stringify(fixtureFile)};\n`);
+    }
+    const css = await readFile(path.join(appDirectory, 'review.css'), 'utf8');
+    await writeFile(path.join(appDirectory, 'review.css'), css + sourceFolders.filter(folder => folder.startsWith('src/features/'))
+      .map(folder => `\n@source ${JSON.stringify(path.join(app, folder))};`).join(''));
+  }
+
+  function backend(role = 'admin') {
+    const started = Date.now();
+    const state = { viewer: role === 'client' ? 'synthetic-requester' : `synthetic-${role}`, role,
+      sessionId: 'synthetic-native-session', active: true, locked: false, generalSupport: true,
+      lastActivity: started, policyRevision: 1, nextWrite: 'normal', readGate: null,
+      staffAccess: false, accessRevision: 0 };
+    const calls = [], writeBodies = [], receipts = new Map();
+    const tickets = new Map([[ticketId, { id: ticketId, subject: 'I need help opening my account settings', status: 'open', revision: 1,
+      requester: {userId:'synthetic-requester',fullName:'Neema Example',role:'requester'}, assignee: null, createdAt: new Date(started).toISOString(), updatedAt: new Date(started).toISOString(), resolvedAt: null }]]);
+    const messages = new Map([[ticketId, [{ id: identifier(1), number: '1', body: 'The settings page did not load. What should I try next?',
+      author: { userId: 'synthetic-requester', fullName: 'Neema Example', role: 'requester' }, createdAt: new Date(started).toISOString() }]]]);
+    function policy() {
+      const chosen = state.role === 'client' ? 'client' : state.role;
+      if (!state.active) return { state: 'signed-out', policy: chosen, reason: 'SESSION_REQUIRED', signInId: null,
+        revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
+      const idle = state.lastActivity + ({ admin: 1_800_000, staff: 300_000, client: 900_000 }[chosen]);
+      return { state: state.locked ? 'locked' : 'active', policy: chosen, reason: state.locked ? 'SESSION_LOCKED' : null,
+        signInId, revision: identifier(state.policyRevision), serverNow: new Date().toISOString(),
+        warningAt: new Date(idle - 60_000).toISOString(), idleExpiresAt: new Date(idle).toISOString(),
+        absoluteExpiresAt: new Date(started + 28_800_000).toISOString() };
+    }
+    const viewer = () => ({ viewerUserId: state.viewer, viewerSessionId: state.sessionId });
+    const viewerName = () => state.role === 'client' ? 'Neema Example' : state.role === 'staff' ? 'Asha Example' : 'Baraka Example';
+    const result = data => ({ value: { data: { ...viewer(), ...data } }, status: 200 });
+    const fail = (code, status = 503) => ({ value: { code }, status });
+    const staff = () => ({ role: state.role, revision: 1, membershipRevision: 1 });
+    const staffRows = () => [{ userId: 'synthetic-staff', fullName: 'Asha Example', role: 'staff', staffRevision: 1, membershipRevision: 1 },
+      { userId: 'synthetic-admin', fullName: 'Baraka Example', role: 'admin', staffRevision: 1, membershipRevision: 1 }];
+    const accessRows = () => [{ userId: 'synthetic-staff-candidate', fullName: 'Rehema Example', role: 'staff', membershipRevision: 1,
+      accessRevision: state.accessRevision, approved: state.staffAccess }];
+    async function handle(request) {
+      const url = new URL(request.url);
+      const envelope = request.postData ? JSON.parse(request.postData) : null;
+      const input = envelope?.input ?? {};
+      calls.push({ path: url.pathname, method: request.method, operation: envelope?.operation ?? null });
+      if (/\/api\/(?:account|staff-workspace)\/session\/(?:status|activity|lock)$/.test(url.pathname)) {
+        if (url.pathname.endsWith('/activity')) { state.lastActivity = Date.now(); state.policyRevision++; }
+        if (url.pathname.endsWith('/lock')) { state.locked = true; state.policyRevision++; }
+        return { value: policy(), status: 200 };
+      }
+      if (url.pathname === '/api/auth/sign-out') { state.active = false; return { value: { success: true }, status: 200 }; }
+      if (!state.active || state.locked) return fail('UNAUTHORIZED', 401);
+      if (url.pathname === '/api/account/profile') return { value: {
+        viewer: { userId: state.viewer, sessionId: state.sessionId },
+        account: { id: state.viewer, name: 'Neema Example', email: 'requester@example.invalid', emailVerified: true },
+        security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false }, session: policy(),
+      }, status: 200 };
+      if (url.pathname === '/api/account/intake') return { value: { data: { viewerUserId: state.viewer, drafts: [] } }, status: 200 };
+      if (url.pathname === '/api/staff-workspace') {
+        if (envelope.operation === 'admission') return { value: { data: {
+          viewer: { userId: state.viewer, sessionId: state.sessionId, fullName: viewerName(), email: `${state.role}@example.invalid` },
+          membership: { role: state.role === 'admin' ? 'admin' : 'staff', state: 'active', revision: 1 }, sessionPolicy: policy(),
+          capabilities: { caseConversations: false, manageCaseConversations: false,
+            generalSupport: state.generalSupport, manageGeneralSupport: state.role === 'admin' },
+        } }, status: 200 };
+        return { value: { data: { activeMembers: 3, pendingInvitations: 0 } }, status: 200 };
+      }
+      if (url.pathname !== '/api/general-support') return fail('FIXTURE_CLOSED');
+      const operation = envelope.operation;
+      if (['listStaff', 'readStaff', 'staff', 'listAccess', 'setAccess', 'replyStaff', 'assign', 'resolve'].includes(operation)
+        && !state.generalSupport) return fail('FORBIDDEN', 403);
+      if (operation === 'listOwn' || operation === 'listStaff') return result({ tickets: [...tickets.values()], nextAfterId: null,
+        ...(operation === 'listStaff' ? { staff: staff() } : {}) });
+      if (operation === 'staff') return result({ staff: staffRows(), nextAfterUserId: null });
+      if (operation === 'listAccess') return result({ members: accessRows(), staff: staff(), nextAfterUserId: null });
+      if (operation === 'read' || operation === 'readStaff') {
+        const captured = { ...viewer() };
+        if (state.readGate) await state.readGate.promise;
+        const ticket = tickets.get(input.ticketId); if (!ticket) return fail('FORBIDDEN', 403);
+        const limit = input.limit ?? 25;
+        const remaining = messages.get(input.ticketId).filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
+        const page = remaining.slice(0, limit);
+        return { value: { data: { ...captured, ticket: { ...ticket }, messages: page,
+          nextAfter: remaining.length > limit ? page.at(-1).number : null,
+          permissions: { requester: operation === 'read', staffRevision: operation === 'readStaff' ? staff().revision : null,
+            membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff',
+            resolve: operation === 'readStaff' && (state.role === 'admin' || ticket.assignee?.userId === state.viewer) } } }, status: 200 };
+      }
+      writeBodies.push(request.postData);
+      const fingerprint = JSON.stringify({ operation, input });
+      const previous = receipts.get(input.requestId);
+      if (previous) return previous.fingerprint === fingerprint ? previous.response : fail('REQUEST_KEY_REUSED', 409);
+      if (input.expectedViewerUserId !== state.viewer) return fail('FORBIDDEN', 403);
+      if (state.nextWrite === 'conflict') { state.nextWrite = 'normal'; return fail('TICKET_CHANGED', 409); }
+      if (operation === 'setAccess') {
+        state.staffAccess = input.approved; state.accessRevision = state.accessRevision + 1;
+        const response = result({ targetUserId: input.targetUserId, approved: input.approved, revision: state.accessRevision, membershipRevision: 1,
+          eventId: identifier(700 + receipts.size), action: input.approved ? 'staff.approved' : 'staff.revoked', occurredAt: new Date().toISOString() });
+        receipts.set(input.requestId, { fingerprint, response }); return response;
+      }
+      let id = input.ticketId;
+      if (operation === 'create') {
+        id = createdTicketId;
+        tickets.set(id, { id, subject: input.subject, status: 'open', revision: 1, requester:{userId:state.viewer,fullName:'Neema Example',role:'requester'}, assignee: null,
+          createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), resolvedAt: null });
+        messages.set(id, []);
+      }
+      const ticket = tickets.get(id); if (!ticket) return fail('FORBIDDEN', 403);
+      if (operation !== 'create') ticket.revision++;
+      ticket.updatedAt = new Date().toISOString();
+      let message;
+      if (['create', 'replyRequester', 'replyStaff'].includes(operation)) {
+        const thread = messages.get(id);
+        message = { id: identifier(100 + thread.length), number: String(thread.length + 1), body: input.body,
+          author: { userId: state.viewer, fullName: viewerName(),
+            role: operation === 'replyStaff' ? state.role : 'requester' }, createdAt: ticket.updatedAt };
+        thread.push(message);
+      }
+      if (operation === 'assign') ticket.assignee = staffRows().find(row => row.userId === input.targetUserId);
+      if (operation === 'resolve') { ticket.status = 'resolved'; ticket.resolvedAt = ticket.updatedAt; }
+      if (operation === 'reopen') { ticket.status = 'open'; ticket.resolvedAt = null; }
+      const response = result({ ticketId: id, eventId: identifier(400 + receipts.size), revision: ticket.revision,
+        action: operation === 'create' ? 'ticket.created' : operation.startsWith('reply') ? 'message.created'
+          : operation === 'assign' ? 'ticket.assigned' : operation === 'resolve' ? 'ticket.resolved' : 'ticket.reopened',
+        occurredAt: ticket.updatedAt, ...(message ? { message } : {}) });
+      receipts.set(input.requestId, { fingerprint, response });
+      if (state.nextWrite === 'commit-unconfirmed') { state.nextWrite = 'normal'; return { fail: true }; }
+      return response;
+    }
+    return { state, calls, writeBodies, tickets, messages, handle };
+  }
+
+  async function waitFor(page, fn, argument, timeout = 20_000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(60); }
+    const excerpt = await page.eval(() => document.body.innerText.slice(-1500));
+    throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}; ${excerpt}`);
+  }
+  async function click(page, selector) {
+    const box = await page.eval(selector => {
+      const node = document.querySelector(selector); if (!node || node.disabled) return null;
+      node.scrollIntoView({ block: 'center' }); const rect = node.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    }, selector);
+    assert.ok(box, `Clickable source element: ${selector}`);
+    for (const type of ['mousePressed', 'mouseReleased']) await page.send('Input.dispatchMouseEvent', { type, button: 'left', clickCount: 1, ...box });
+  }
+  async function clickText(page, text) {
+    await waitFor(page, text => [...document.querySelectorAll('button,a')].some(node =>
+      node.textContent.trim() === text && node.getClientRects().length && !node.disabled), text);
+    const selector = await page.eval(text => {
+      const node = [...document.querySelectorAll('button,a')].find(node => node.textContent.trim() === text && node.getClientRects().length && !node.disabled);
+      if (!node) return null; node.dataset.supportFixtureClick = 'target'; return '[data-support-fixture-click="target"]';
+    }, text);
+    assert.ok(selector, `Rendered action: ${text}`);
+    try { await click(page, selector); }
+    finally { await page.eval(() => document.querySelectorAll('[data-support-fixture-click]').forEach(node => node.removeAttribute('data-support-fixture-click'))); }
+  }
+  async function type(page, selector, text) {
+    await click(page, selector);
+    await page.eval(selector => document.querySelector(selector).select(), selector);
+    await page.send('Input.insertText', { text });
+    await waitFor(page, ({ selector, text }) => document.querySelector(selector)?.value === text, { selector, text });
+  }
+  async function choose(page, selector, value) {
+    // Exercises the source React change handler; native select keyboard behavior
+    // is separate from the real Tab-key checks below.
+    assert.equal(await page.eval(({ selector, value }) => {
+      const node = document.querySelector(selector);
+      if (!node || ![...node.options].some(option => option.value === value)) return false;
+      node.focus(); node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })); return true;
+    }, { selector, value }), true);
+    await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value });
+  }
+  function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+
+  async function run({ publicOrigin, child, temporaryDirectory }) {
+    await mkdir(output, { recursive: true });
+    const before = await hashes();
+    const receipt = { scope: 'Actual routed general-support React module composed in real Account/Staff frames; synthetic HTTP DTOs only.',
+      limits: ['No native Auth ceremony, account, database, permissions activation, email, provider or deployment.',
+        'Visibility events and select changes are synthetic; text entry, clicks and Tab keys use browser CDP input.',
+        'No screen reader, physical device, native-language, performance or live notification acceptance.'],
+      node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flowScreenshots: [], flows: [],
+      resources: { publicOrigin, temporaryDirectory, serverPid: child.pid, browserProfile: null,
+        browserPid: null, browserProfileRemoved: false }, expectedCancellations: [], externalRequests: [], errors: [] };
+    let browser;
+    async function scenario({ role = 'admin', theme = 'light', width = 1440, height = 900 } = {}) {
+      const model = backend(role), page = await browser.newPage({ width, height });
+      const canceled = new Set(), outstanding = new Set();
+      let closing = false;
+      await page.send('Network.enable');
+      const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
+        if (event.canceled) canceled.add(event.requestId);
+      });
+      await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
+      await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
+        const work = (async () => {
+          const url = new URL(event.request.url);
+          if (url.origin !== publicOrigin) { receipt.externalRequests.push({ origin: url.origin });
+            await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
+          if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
+          const response = await model.handle(event.request);
+          if (response.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
+          await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: response.status,
+            responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
+            body: Buffer.from(JSON.stringify(response.value)).toString('base64') });
+        })().catch(error => {
+          const path = new URL(event.request.url).pathname;
+          if (error.message === 'Invalid InterceptionId.' && (closing || canceled.has(event.networkId))) {
+            receipt.expectedCancellations.push({ path, reason: closing ? 'owned surface closing' : 'browser confirmed request cancellation' });
+          } else receipt.errors.push({ kind: 'fixture-handler', path, networkId: event.networkId, message: error.message });
+        }).finally(() => outstanding.delete(work));
+        outstanding.add(work);
+      });
+      async function goto(pathname) {
+        await page.goto(publicOrigin + pathname, { settleMs: 100 }); await page.send('Page.bringToFront');
+        await waitFor(page, selector => !!document.querySelector(selector), moduleSelector);
+      }
+      return { model, page, goto, async close() {
+        closing = true; stopFetch();
+        model.state.readGate?.resolve(); model.state.readGate = null;
+        await page.send('Fetch.disable');
+        await Promise.allSettled([...outstanding]);
+        receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
+        await page.close(); stopNetwork();
+      } };
+    }
+    try {
+      const deadline = Date.now() + 60_000;
+      for (;;) {
+        try { const response = await fetch(publicOrigin + '/en/account/support', { signal: AbortSignal.timeout(2000) }); if (response.ok) break; }
+        catch { /* Wait only for the owned fixture host to compile. */ }
+        if (Date.now() >= deadline) throw new Error('Owned fixture host did not become ready.');
+        await delay(100);
+      }
+      browser = await Browser.launch();
+      receipt.resources.browserProfile = browser.dir;
+      receipt.resources.browserPid = browser.proc.pid;
+      if (!args.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
+        for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const surface of ['staff', 'account']) {
+          const current = await scenario({ role: surface === 'staff' ? 'admin' : 'client', theme, width, height });
+          try {
+            const base = surface === 'staff' ? '/staff/work/general-support' : '/account/support';
+            for (const detail of [false, true]) {
+              await current.goto(`/${locale}${base}${detail ? '/' + ticketId : ''}`);
+              await waitFor(current.page, text => document.body.innerText.includes(text), current.model.tickets.get(ticketId).subject);
+              await current.page.eval(async () => { await document.fonts.ready; await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
+              const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+                theme: document.documentElement.dataset.theme, lang: document.documentElement.lang,
+                heading: document.querySelector('main h1')?.textContent, title: document.title,
+                robots: document.querySelector('meta[name="robots"]')?.content,
+                privateStorage: [localStorage, sessionStorage].some(storage => Object.keys(storage).some(key =>
+                  /synthetic-requester|synthetic-native-session|requester@example.invalid|Neema Example|settings page did not load/.test(storage.getItem(key) ?? ''))) }));
+              assert.ok(metrics.scrollWidth <= width + 1, JSON.stringify(metrics)); assert.equal(metrics.theme, theme);
+              assert.equal(metrics.lang, locale === 'sw' ? 'sw-TZ' : 'en'); assert.equal(metrics.privateStorage, false);
+              assert.ok(metrics.title.includes(catalog[locale].Metadata.title)); assert.match(metrics.robots, /noindex/);
+              const filename = `${surface}-${detail ? 'detail' : 'list'}-${locale}-${theme}-${width}.png`;
+              await current.page.screenshot({ path: path.join(output, filename), format: 'png', fullPage: true });
+              receipt.screenshots.push({ filename, locale, theme, width, height, ...metrics });
+            }
+          } finally { await current.close(); }
+        }
+      }
+      if (!args.includes('--screens-only')) {
+        const customer = await scenario({ role: 'client', width: 390, height: 844 });
+        try {
+          await customer.goto('/en/account/support');
+          await waitFor(customer.page, () => !!document.querySelector('form[name="general-support-create"]'));
+          await type(customer.page, 'form[name="general-support-create"] input', 'A new account help request');
+          await type(customer.page, 'form[name="general-support-create"] textarea', 'Please help me find my account settings.');
+          customer.model.state.nextWrite = 'commit-unconfirmed';
+          await clickText(customer.page, catalog.en.sendRequest);
+          await waitFor(customer.page, text => document.body.innerText.includes(text), catalog.en.uncertain);
+          assert.equal(await customer.page.eval(() => document.querySelector('form[name="general-support-create"] textarea').disabled), true);
+          await waitFor(customer.page, text => document.activeElement?.textContent.trim() === text, catalog.en.retry);
+          await customer.page.screenshot({ path: path.join(output, 'customer-uncertain-create.png'), format: 'png', fullPage: true });
+          receipt.flowScreenshots.push('customer-uncertain-create.png');
+          await clickText(customer.page, catalog.en.retry);
+          await waitFor(customer.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          assert.equal(customer.model.writeBodies.length, 2); assert.equal(customer.model.writeBodies[0], customer.model.writeBodies[1]);
+          await type(customer.page, 'form[name="general-support-reply"] textarea', 'Thank you. I have another question.');
+          await clickText(customer.page, catalog.en.sendReply);
+          await waitFor(customer.page, () => document.body.innerText.includes('Thank you. I have another question.'));
+          await waitFor(customer.page, () => {
+            const field = document.querySelector('form[name="general-support-reply"] textarea');
+            return field && !field.disabled && document.activeElement === field;
+          });
+          assert.equal(customer.model.tickets.get(createdTicketId).status, 'open');
+          customer.model.tickets.get(createdTicketId).status = 'resolved';
+          await clickText(customer.page, catalog.en.refresh);
+          await waitFor(customer.page, text => document.body.innerText.includes(text), catalog.en.reopen);
+          await clickText(customer.page, catalog.en.reopen);
+          await waitFor(customer.page, () => ![...document.querySelectorAll('button')].some(node => node.textContent.trim() === 'Reopen request'));
+          assert.equal(customer.model.tickets.get(createdTicketId).status, 'open');
+          receipt.flows.push({ name: 'customer create; lost committed response; exact retry; reply; explicit reopen', exactRetry: true });
+        } finally { await customer.close(); }
+
+        const staff = await scenario();
+        try {
+          await staff.goto('/en/staff/work/general-support/' + ticketId);
+          await waitFor(staff.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          await type(staff.page, 'form[name="general-support-reply"] textarea', 'Please refresh the account page and try again.');
+          await clickText(staff.page, catalog.en.sendReply);
+          await waitFor(staff.page, () => document.body.innerText.includes('Please refresh the account page and try again.'));
+          await waitFor(staff.page, () => {
+            const field = document.querySelector('form[name="general-support-reply"] textarea');
+            return field && !field.disabled && document.activeElement === field;
+          });
+          await clickText(staff.page, catalog.en.assign);
+          await waitFor(staff.page, () => !!document.querySelector('form[name="general-support-assignment"] select'));
+          await choose(staff.page, 'form[name="general-support-assignment"] select', 'synthetic-staff');
+          await clickText(staff.page, catalog.en.assign);
+          await waitFor(staff.page, () => [...document.querySelectorAll('.support-facts dd')]
+            .some(node => node.textContent.trim() === 'Asha Example'));
+          assert.equal(staff.model.tickets.get(ticketId).assignee?.userId, 'synthetic-staff');
+          await clickText(staff.page, catalog.en.resolve);
+          await waitFor(staff.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
+          assert.equal(staff.model.tickets.get(ticketId).status, 'resolved');
+          receipt.flows.push({ name: 'Admin reply; explicit assignment to current Staff; explicit resolution' });
+          await clickText(staff.page, catalog.en.back);
+          await waitFor(staff.page, text => [...document.querySelectorAll('button')].some(node => node.textContent.trim() === text), catalog.en.manageAccess);
+          await clickText(staff.page, catalog.en.manageAccess);
+          await waitFor(staff.page, text => document.body.innerText.includes(text), 'Rehema Example');
+          await staff.page.screenshot({ path: path.join(output, 'admin-access-confirmation.png'), format: 'png', fullPage: true });
+          receipt.flowScreenshots.push('admin-access-confirmation.png');
+          const beforeAccess = staff.model.calls.filter(row => row.operation === 'setAccess').length;
+          await clickText(staff.page, catalog.en.grantAccess);
+          assert.equal(staff.model.calls.filter(row => row.operation === 'setAccess').length, beforeAccess, 'Native required checkbox prevents unconfirmed approval.');
+          await click(staff.page, 'form[name="general-support-access"] input[name="confirm"]');
+          await clickText(staff.page, catalog.en.grantAccess);
+          await waitFor(staff.page, text => [...document.querySelectorAll('button')].some(node => node.textContent.trim() === text), catalog.en.revokeAccess);
+          await waitFor(staff.page, () => document.activeElement?.matches('.support-access [data-support-focus="heading"]'));
+          assert.equal(staff.model.state.staffAccess, true);
+          await click(staff.page, 'form[name="general-support-access"] input[name="confirm"]');
+          await clickText(staff.page, catalog.en.revokeAccess);
+          await waitFor(staff.page, text => [...document.querySelectorAll('button')].some(node => node.textContent.trim() === text), catalog.en.grantAccess);
+          await waitFor(staff.page, () => document.activeElement?.matches('.support-access [data-support-focus="heading"]'));
+          assert.equal(staff.model.state.staffAccess, false);
+          receipt.flows.push({ name: 'Admin explicitly confirms ordinary Staff support approval and revocation' });
+        } finally { await staff.close(); }
+
+        const longThread = await scenario({ role: 'client' });
+        try {
+          const now = new Date().toISOString();
+          longThread.model.messages.set(ticketId, Array.from({ length: 60 }, (_, index) => ({
+            id: identifier(1000 + index), number: String(index + 1), body: `Synthetic history message ${index + 1}.`,
+            author: { userId: 'synthetic-requester', fullName: 'Neema Example', role: 'requester' }, createdAt: now,
+          })));
+          longThread.model.tickets.get(ticketId).revision = 60;
+          await longThread.goto('/en/account/support/' + ticketId);
+          await waitFor(longThread.page, () => document.querySelectorAll('.support-message').length === 25);
+          await type(longThread.page, 'form[name="general-support-reply"] textarea', 'My new reply remains visible on a long thread.');
+          await clickText(longThread.page, catalog.en.sendReply);
+          await waitFor(longThread.page, () => document.body.innerText.includes('My new reply remains visible on a long thread.'));
+          await waitFor(longThread.page, () => {
+            const field = document.querySelector('form[name="general-support-reply"] textarea');
+            return field && !field.disabled && document.activeElement === field;
+          });
+          assert.ok(await longThread.page.eval(text => [...document.querySelectorAll('button')]
+            .some(node => node.textContent.trim() === text), catalog.en.earlierMessages));
+          await longThread.page.screenshot({ path: path.join(output, 'customer-long-thread-gap.png'), format: 'png', fullPage: false });
+          receipt.flowScreenshots.push('customer-long-thread-gap.png');
+          await clickText(longThread.page, catalog.en.earlierMessages);
+          await waitFor(longThread.page, () => document.querySelectorAll('.support-message').length === 61);
+          assert.equal(await longThread.page.eval(() => document.body.innerText.includes('Synthetic history message 60.')), true);
+          receipt.flows.push({ name: '61-message thread preserves the acknowledged reply, exposes the history gap and restores composer focus' });
+        } finally { await longThread.close(); }
+
+        const ordinary = await scenario({ role: 'staff', width: 768, height: 1024 });
+        try {
+          await ordinary.goto('/en/staff/work/general-support/' + ticketId);
+          await waitFor(ordinary.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          assert.equal(await ordinary.page.eval(text => [...document.querySelectorAll('button')]
+            .some(node => node.textContent.trim() === text), catalog.en.resolve), false);
+          await clickText(ordinary.page, catalog.en.assign);
+          await waitFor(ordinary.page, () => !!document.querySelector('form[name="general-support-assignment"] select'));
+          await choose(ordinary.page, 'form[name="general-support-assignment"] select', 'synthetic-staff');
+          await clickText(ordinary.page, catalog.en.assign);
+          await waitFor(ordinary.page, text => [...document.querySelectorAll('button')]
+            .some(node => node.textContent.trim() === text), catalog.en.resolve);
+          await clickText(ordinary.page, catalog.en.resolve);
+          await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.resolvedHint);
+          ordinary.model.state.generalSupport = false;
+          await clickText(ordinary.page, catalog.en.refresh);
+          await waitFor(ordinary.page, text => document.body.innerText.includes(text), catalog.en.accessLost);
+          assert.equal(await ordinary.page.eval(() => !!document.querySelector('form[name="general-support-reply"]')), false);
+          assert.equal(ordinary.model.calls.some(row => row.operation === 'listAccess' || row.operation === 'setAccess'), false);
+          receipt.flows.push({ name: 'ordinary Staff cannot resolve unassigned work; self-assignment enables resolution; approval loss conceals facts' });
+        } finally { await ordinary.close(); }
+
+        const mismatch = await scenario({ role: 'client' });
+        try {
+          await mismatch.goto('/en/account/support/' + ticketId);
+          await waitFor(mismatch.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          mismatch.model.state.viewer = 'synthetic-different-requester';
+          await type(mismatch.page, 'form[name="general-support-reply"] textarea', 'This stale account must not send this reply.');
+          await clickText(mismatch.page, catalog.en.sendReply);
+          await waitFor(mismatch.page, text => document.body.innerText.includes(text), catalog.en.accessLost);
+          assert.equal(mismatch.model.messages.get(ticketId).length, 1);
+          assert.equal(await mismatch.page.eval(() => document.body.innerText.includes('The settings page did not load.')), false);
+          receipt.flows.push({ name: 'expected-viewer rejection conceals ticket facts and prevents stale account write' });
+        } finally { await mismatch.close(); }
+
+        const guarded = await scenario({ role: 'client' });
+        try {
+          await guarded.goto('/en/account/support/' + ticketId);
+          await waitFor(guarded.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          // Native Tab key moves focus among rendered usable controls.
+          await guarded.page.eval(() => document.querySelector('form[name="general-support-reply"] textarea').focus());
+          await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          await guarded.page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+          const focus = await guarded.page.eval(() => { const node = document.activeElement; const rect = node.getBoundingClientRect();
+            return { tag: node.tagName, disabled: !!node.disabled, visible: rect.width > 0 && rect.height > 0 }; });
+          assert.equal(focus.visible, true); assert.equal(focus.disabled, false); assert.notEqual(focus.tag, 'BODY');
+          await guarded.page.eval(() => {
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+            document.dispatchEvent(new Event('visibilitychange'));
+          });
+          await waitFor(guarded.page, selector => !document.querySelector(selector), moduleSelector);
+          const gate = deferred(); guarded.model.state.readGate = gate;
+          await guarded.page.eval(() => {
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+            document.dispatchEvent(new Event('visibilitychange'));
+          });
+          await delay(150);
+          assert.equal(await guarded.page.eval(() => !!document.querySelector('form[name="general-support-reply"]')), false);
+          guarded.model.state.readGate = null; gate.resolve();
+          await waitFor(guarded.page, () => !!document.querySelector('form[name="general-support-reply"]'));
+          receipt.flows.push({ name: 'real Tab focus; hidden-tab conceal; held-read restore', focus });
+        } finally { await guarded.close(); }
+      }
+      assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
+      const after = await hashes(); receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);
+      assert.deepEqual(receipt.changedSourcePaths, [], 'Consumed source changed during the render window.');
+      receipt.status = 'passed';
+    } catch (error) { receipt.status = 'failed'; receipt.failure = { message: error.message, stack: error.stack }; throw error; }
+    finally {
+      receipt.completedAt = new Date().toISOString(); await browser?.close();
+      if (receipt.resources.browserProfile) {
+        try { await access(receipt.resources.browserProfile); }
+        catch (error) { if (error.code === 'ENOENT') receipt.resources.browserProfileRemoved = true; }
+      }
+      await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n'); child.kill('SIGTERM');
+    }
+  }
+
+  if (!args.includes('--run')) {
+    process.stdout.write('General support synthetic browser source prepared. No Next or Chrome process started.\n');
+    process.stdout.write('After the coordinated window release: pnpm test support browser-signed-in --run\n');
+  } else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run });
+}

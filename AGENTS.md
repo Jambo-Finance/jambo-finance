@@ -47,11 +47,16 @@ owns standing technical policy. Dated receipts record only what was checked.
   Shared UI must not import private route implementation. Read installed Next
   `dist/docs/` for unfamiliar APIs and official sources for material changes.
   Add abstractions, dependencies and worker/shared packages for demonstrated use.
-- Inspect existing controls before building an interaction. Keep upstream shadcn
-  source/imports intact, use native controls or maintained primitives, and extend
-  consumed wrappers. Verify affected consumers and explain custom behavior. Use
-  exact Tailwind equivalents where available and explain spacing changes.
-  Follow the [reusable component standard](docs/architecture/ARCHITECTURE.md#reusable-component-standard).
+- Search existing functions, components and supported native or installed-library
+  APIs before implementing. Reuse the owning implementation or extend its public
+  API for a demonstrated consumer. For UI, use native controls where they fit,
+  then check existing wrappers and compatible official shadcn components or their
+  maintained primitives. Keep upstream shadcn source and imports intact and put
+  application variants in the consumed wrapper. Before adding custom behavior or
+  a dependency, identify the closest existing option and the gap. Verify affected
+  consumers and preserve accessibility and domain boundaries. Use exact Tailwind
+  equivalents where available and explain spacing changes. Follow the
+  [reusable component standard](docs/architecture/ARCHITECTURE.md#reusable-component-standard).
 - Name things by role, action and scope. Use camelCase values/functions, PascalCase
   types/components, kebab-case filenames and snake_case database identifiers.
   When naming the product use the full Jambo Finance form for that convention.
@@ -144,26 +149,31 @@ Generate an archive only on request. Publication is separate.
 <a id="cleanup-after-each-agent-run"></a>
 ## Checks, documentation and cleanup
 
-- Each chat may maintain at most one lightweight, readable, searchable text
-  file in total and one test file. Put its documentation, instructions,
-  decisions, checks and dated text evidence under named headings in that one
-  file. Reuse a suitable file with a name that identifies the feature and
-  workstream. Use a text format for the maintained record. Record the chat
-  title or ID and maintained paths on the execution board. Put shared material
-  in named sections of the existing owners' guides and suites.
+- Each workstream may maintain one test file and one lightweight, searchable
+  text reference. Chats on the same workstream share those files. Use named
+  sections for documentation, decisions, commands, results and dated text
+  evidence. Record the chat title or ID and the owning paths on the execution
+  board. Put shared material in the existing owners' guides and suites. For a
+  distinct new workstream, register its paths in the project-local
+  [file-cap hook](.codex/hooks/project-file-cap.py) before creating files.
+  The hook applies to Codex shell and editor actions.
 - Extend the owning `.test.mjs` with named sections and reuse fixtures where
   setup fits. Keep one page suite per top-level URL family after locale. The
   `/account` suite includes its child routes, locales and record IDs. Keep
   shared checks in existing shared suites and different fixture lifetimes separate.
+- Before adding a check or instruction, search the owning sections and related
+  suites or guides. Extend the closest case, fixture or paragraph. Add a new
+  case when it exercises a distinct behavior or boundary. Link to guidance
+  that already has an owner. In the same edit, remove superseded commands,
+  instructions and redundant assertions after verifying equivalent coverage.
+  Preserve named selectors, active links, and unique dated evidence.
 - Before adding cases to a maintained developer or tester CLI suite, add its
   opt-in menu if missing. Reuse the existing runner and few package scripts.
   Make each section directly runnable by name for scripts and CI. Document the
   command, prerequisites and expected result in the owning guide.
-- Extend the owning guide or rule before creating another. Index page docs by
-  top-level URL family, with named child sections and links to shared guides.
-  Replace superseded instructions in the same edit. Keep active status on the
-  board, standing policy in its owning guide and unique historical evidence in
-  its referenced record.
+- Index page docs by top-level URL family, with named child sections and links
+  to shared guides. Keep active status on the board, standing policy in its
+  owning guide and unique historical evidence in its referenced record.
 - Use proportionate, like-for-like checks and report limits. See the
   [performance and evidence targets](docs/JAMBO_MVP_LIVING_GUIDE.md#86-nonfunctional-acceptance-targets).
   Keep builds/CI independent of excluded `docs/`; supply the local reference pack

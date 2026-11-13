@@ -301,8 +301,7 @@ The session request and HTTP sections check the Staff API facade and shared
 browser transport with synthetic requests and responses. None of these sections
 connects to a database or sends mail.
 
-
-From `apps/web`, `pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-services.test.mjs`
+From the repository root, `pnpm test staff workspace-db`
 uses the existing owned socket-only PostgreSQL fixture and maintained native
 signed cookies, with explicit synthetic factor-policy facts. It reads no app env,
 contacts no existing target and forbids network/mail. Cases cover invitation

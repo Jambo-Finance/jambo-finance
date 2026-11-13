@@ -67,13 +67,13 @@ staff/admin access.
 
 ## Focused verification
 
-From `apps/web` with existing packages:
+From the repository root with existing packages.
 
 ```sh
-pnpm exec node --test tests/browser/staff-session-controller.test.mjs
-pnpm exec node --test --test-name-pattern='Staff session HTTP client' tests/browser/staff.test.mjs
-pnpm exec eslint src/features/staff-session tests/browser/staff-session-controller.test.mjs tests/browser/staff.test.mjs --max-warnings=0
-pnpm exec tsc --noEmit
+pnpm test staff session-controller
+pnpm test staff session-http
+pnpm --filter @jambo-finance/web exec eslint src/features/staff-session tests/browser/staff.test.mjs --max-warnings=0
+pnpm --filter @jambo-finance/web typecheck
 ```
 
 The pure tests execute the saved controller and HTTP adapter without an Auth

@@ -1,16 +1,17 @@
 # Browser and transport reviews
 
-This directory contains reusable browser fixtures/manual launchers and Node tests
-for client controllers/HTTP transports. A filename here does not mean a test drives
-a real browser. [Database checks](../database/README.md) and
-[Auth checks](../../src/features/authentication/authentication-guide.md#verification) retain their separate service coverage.
+This directory contains route suites and reusable browser fixtures. The default
+page run checks controllers and HTTP transports with synthetic responses. Named
+browser and PostgreSQL sections have their own fixtures and prerequisites. See
+[Database checks](../database/README.md) and
+[Auth checks](../../src/features/authentication/authentication-guide.md#verification).
 
 ## In-memory case conversation preview
 
-From `apps/web` with installed dependencies:
+From the repository root with installed workspace dependencies:
 
 ```sh
-pnpm exec node tests/browser/case-conversation-preview.mjs
+pnpm test cases conversation-preview
 ```
 
 Optional `--port NUMBER` selects the loopback port. `workspace-host.mjs` creates a
@@ -26,18 +27,18 @@ safety, deployed browser policy, visual selection or native Swahili approval.
 
 ## Connected native Auth and cases
 
-The [connected launcher](connected-auth-case.mjs) mounts the saved Auth forms
+The [connected launcher](../database/synthetic-browser-run.test.mjs) mounts the saved Auth forms
 and calls Better Auth, session policy and tax filing case services. Its account
 menu supplies synthetic inputs and tracks requests. The browser's native
 sign-in cookie selects the identity. The launcher captures mail locally.
 
 ### Disposable flow
 
-From `apps/web`, with installed dependencies and the
+From the repository root, with installed dependencies and the
 [PostgreSQL server tools](../database/README.md#disposable-source-and-migration-checks):
 
 ```sh
-pnpm exec node tests/browser/connected-auth-case.mjs --disposable
+pnpm test synthetic-browser connected --disposable
 ```
 
 Use this mode for current connected tests. It creates a private PostgreSQL
@@ -59,7 +60,7 @@ only with separate authorization, the pinned plan, an empty reviewed baseline,
 and other application writers stopped for the duration:
 
 ```sh
-pnpm exec node tests/browser/connected-auth-case.mjs --neon-development \
+pnpm test synthetic-browser connected --neon-development \
   --plan /ABSOLUTE/REPOSITORY/docs/output/neon-pg18-rehearsal-2026-11-07/proposed-neon-plan.json \
   --secrets /ABSOLUTE/REPOSITORY/.env.neon-development-roles.json
 ```
@@ -79,8 +80,8 @@ manifest if cleanup fails.
 
 ### Held owner-local mode
 
-With `--preview` or no arguments, the launcher reads metadata from the existing
-owner-local database. The [local operator guide](../../scripts/prepare-local-tax-filing-cases.md)
+`pnpm test synthetic-browser connected --preview` reads metadata from the
+existing owner-local database. The [local operator guide](../../scripts/prepare-local-tax-filing-cases.md)
 pins the older 0007 history, schema and grants. Use `--disposable` for current
 browser tests. The held `--apply` path needs a reviewed current migration and
 runtime role before reuse. The older `tax-filing-case-local` launcher is retired.
@@ -160,47 +161,57 @@ Child routes, locales, and dynamic record IDs share the same file.
 | --- | --- | --- |
 | `/` and `/home` | `home.test.mjs` | Homepage entry |
 | `/dashboard` | `dashboard.test.mjs` | Dashboard draft actions, Dashboard session recovery |
-| `/account` | `account.test.mjs` | Account home and settings, plus the legacy client filing routes |
+| `/account` | `account.test.mjs` | Account home, Account intake, Account case conversation |
 | `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail, Staff identity route |
 | `/support` | `support.test.mjs` | Guest support and shared signed-in ticket clients |
 
-Run `pnpm test` from the repository root for all five page suites. Use
-`pnpm test --menu` to choose a suite and section in a terminal. Use
-`pnpm test --help` to list selections. Run `pnpm test home entry` for
-homepage button and session checks. Use `pnpm test dashboard recovery` for the
-single authorized read, concealment and lock checks, or `pnpm test dashboard drafts`
-for draft retries and navigation checks. These checks use synthetic responses and
-require no database setup.
+Run `pnpm test` from the repository root to check the five page suites.
+Use `pnpm test --menu` to choose a suite and section in a terminal, or pass the
+names directly. Use `pnpm test --help` to list the selections.
 
-The existing Account Intake and Case conversation sections also cover the
-canonical Dashboard destinations. They share the Account admission and route
-fixtures. Run `pnpm test account intake` and `pnpm test account case-conversation`.
+```sh
+pnpm test home entry
+pnpm test dashboard
+pnpm test account intake
+pnpm test staff case-detail
+pnpm test support guest-http-client
+```
+
+The homepage suite checks the shared entry action, including the signed-out
+fallback, the admitted Dashboard link and the setup continuation. The Dashboard
+suite checks the single authorized Dashboard read, concealment during a pending
+return, late lock responses, draft retry, and exact start and resume handoff.
+Use `pnpm test dashboard recovery` for the read and session checks or
+`pnpm test dashboard drafts` for the draft and navigation checks. These checks
+use synthetic responses and require no database setup.
+
 Run `pnpm test account identity-route` and `pnpm test staff identity-route`
 for the offline route and transport checks. These use injected service fixtures
 and exercise admission, request validation, and private responses.
 
-From `apps/web`, choose a file and pass a section name as plain text. Omit the
-name filter to run the whole file.
+Select the server and PostgreSQL sections explicitly from the repository root.
+The database sections require the [PostgreSQL server tools](../database/README.md#disposable-source-and-migration-checks).
 
 ```sh
-pnpm exec node --test tests/browser/account.test.mjs
-pnpm exec node --test --test-name-pattern='Account intake' tests/browser/account.test.mjs
-pnpm exec node --test --test-name-pattern='Staff case detail' tests/browser/staff.test.mjs
-pnpm exec node --test --test-name-pattern='Passkey enrollment' tests/browser/account.test.mjs
-pnpm exec node --test --test-name-pattern='Guest HTTP client' tests/browser/support.test.mjs
-pnpm exec node --test --test-name-pattern='Signed-in controller' tests/browser/support.test.mjs
-pnpm exec node --test --test-name-pattern='Route entries' tests/database/tax-filing-case-services.test.mjs
+pnpm test account account-policy
+pnpm test account account-profile
+pnpm test account account-routes
+pnpm test account passkey-management
+pnpm test account intake-db
+pnpm test staff session-policy-routes
+pnpm test staff session-controller
+pnpm test staff workspace-db
+pnpm test support-http guest-proof
+pnpm test support-db signed-in
+pnpm test cases http
 ```
 
 Use `pnpm test support signed-in-controller` and
 `pnpm test support signed-in-http-client` for the shared Account and Staff
 ticket client. The rendered browser drivers exercise the distinct Staff,
 Account and guest route entries.
-The shared `staff-session-controller.test.mjs` covers the session controller.
-The [Staff guide](../../src/features/staff-workspace/README.md#verification)
-lists the named mounted HTTP, session request, and HTTP client sections.
-Node matches the text in test and section names. Use the names shown in the table
-and confirm the selected section appears in the output.
+The Staff suite's session-controller and session-policy route sections cover
+the shared session boundary. Confirm the selected section appears in the output.
 
 The case controller tests stale responses, concealment, account switches, pagination
 and exact retry; client tests serialization/safe errors; server handler tests
@@ -224,7 +235,7 @@ failures and exact recovery scope; never truncate an existing application databa
 
 A separate disposable preview exercises saved-passkey controls with synthetic
 keys. From the repository root, run
-`node apps/web/tests/browser/passkey-manager-host.mjs`, open a printed locale
+`pnpm test account passkey-preview`, open a printed locale
 URL, and stop it with Ctrl-C. This preview uses a loopback fixture for rename,
 removal, and pagination. Native passkey ceremonies use the device workflow.
 
@@ -242,6 +253,9 @@ pnpm test account browser-access-layout
 pnpm test account browser-auth-access-layout
 pnpm test account browser-mobile
 ```
+
+`pnpm test account identity-preview` prints preparation status. Add `--run` to
+open the disposable identity panel.
 
 The runner opens a disposable loopback app with actual Dashboard, Account and
 Intake components and fictional HTTP responses. The warning check clicks
@@ -283,7 +297,7 @@ acknowledged request, throttling, an unconfirmed response and a response receive
 after Account conceals the panel. The fixture sends no email.
 
 Expect each run to print its own evidence directory under
-`docs/output/client-account-c1-2026-11-09/browser/`. `review.json` records the
+`docs/output/.tmp/account-browser/`. `review.json` records the
 checks and source hashes. Layout runs include screenshots. The launcher closes
 its browser profile and removes its temporary app when the run ends.
 
@@ -316,9 +330,9 @@ before running. The Case host also needs the
 [local PostgreSQL tools](../database/README.md#disposable-source-and-migration-checks).
 
 ```sh
-node apps/web/tests/browser/client-case-conversation-host.mjs --preview
-node apps/web/tests/browser/client-case-conversation-host.mjs --run
-node apps/web/tests/browser/general-support-render.mjs --run --flows-only
+pnpm test cases conversation-host --preview
+pnpm test cases conversation-host --run
+pnpm test support browser-signed-in --run --flows-only
 pnpm test account browser-access-layout
 pnpm test account browser-intake-recovery
 ```
@@ -417,15 +431,22 @@ The locale layout mounts one shadcn Sonner host through the shared
 `useToast` API. Sonner owns the notice, announcement, and swipe. The shared
 countdown pauses until both pointer hover and keyboard focus have ended.
 
-From `apps/web`, check the Toast queue and routed sign-in notice with the
-installed workspace dependencies:
+Use the installed workspace dependencies to check the Toast queue and routed
+sign-in notice. From the repository root, run the offline checks with
+`pnpm --filter @jambo-finance/web exec node --test tests/browser/toast.test.mjs tests/authentication/authentication-client.test.mjs`.
+The rendered check needs local Chrome and starts an isolated loopback Next.js
+host with synthetic responses.
 
 ```sh
-pnpm exec node --test tests/browser/toast.test.mjs tests/authentication/authentication-client.test.mjs
+pnpm test authentication-client browser --toast-only
 ```
 
-The default lifetime is six seconds and pauses while the notice is hovered or
-has keyboard focus.
+From the repository root, `pnpm test authentication-client dialog-review`
+starts the synthetic dialog preview on loopback.
+
+The browser check expects a six-second default, independent hover and keyboard
+focus pauses, the remaining duration after both end, and a fresh timer for the
+next notice. It also checks keyboard access, dismissal and an optional action.
 
 ## Case API and list checks
 

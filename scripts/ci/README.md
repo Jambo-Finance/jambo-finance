@@ -163,6 +163,9 @@ bootstrap is a separate administrator operation. The naming-only
 command. Current/previous secret snapshots require protected off-host backups;
 rollback cannot restore an expired/revoked credential or undo data writes/mail.
 
+Run `node --test scripts/ci/check-runtime.test.mjs` locally with Node and Bash.
+For the saved provider and rollback checks alone, pass
+`--test-name-pattern='Saved mail release and rollback'` before the filename.
 CI runs the runtime and saved-release checks with synthetic settings, injected
 clients and simulated Compose calls. Quiet Compose validation uses
 `--no-env-resolution`, keeping real
