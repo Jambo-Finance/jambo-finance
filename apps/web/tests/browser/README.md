@@ -352,9 +352,8 @@ If the native Case fixture fails at `initdb` on macOS, run the existing harness
 in one disposable Linux environment with Node, Linux-native dependencies,
 PostgreSQL tools and a browser. Build Mail and the worker in that copy. Keep
 the original Unix-socket, owner and restricted-role checks and the loopback
-operator bridge. The PostgreSQL-only container preflight confirmed socket
-startup. The complete Case browser host still needs verification. Close all
-owned browser, server and database processes after the run.
+operator bridge. Close all owned browser, server and database processes after
+the run.
 
 | Check | Expected result |
 | --- | --- |
@@ -380,6 +379,21 @@ visibility state and request ordering. Keep physical keyboard results separate
 from emulation and synthetic session evidence separate from live acceptance.
 Keep the fixture operator loopback-only. Device checks remain pending until an
 approved device-accessible synthetic setup is available.
+
+#### Access-layout QA evidence — November 13, 2026
+
+The four-view plan landed on local `main` in `cee665b`. The exact temporary
+staging patch was reproducible from that commit and is gone. The cleanup kept
+all 42 tracked browser files and two error-suite files and preserved the
+linked device and release evidence. QA owns no separate test file.
+
+The Mac's shared-memory limit stopped the disposable Case host at `initdb`.
+A network-disabled local Linux preflight started PostgreSQL 18.6 and verified
+the fixture owner role, database, private Unix socket and exact data directory.
+The disposable cluster and container were removed. The existing cache has
+separate PostgreSQL and Node images. The full host still needs Linux-native
+workspace dependencies and Chromium in the same disposable environment.
+The serial four-view run and physical phone keyboard checks are pending.
 
 ### Shared notifications
 
