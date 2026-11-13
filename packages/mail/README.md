@@ -1,10 +1,16 @@
 # Portable application mail
 
-This consumed package owns the unchanged Guiding thread shell/types, portable SES
-transport, general-support code/link templates, durable delivery metadata and
-transactional queue producer. It imports no Next or web server modules. The web
-sender keeps its existing public API and settings; extracting the shell does not
-connect any previously unconnected Auth/case notification.
+This package owns the Guiding thread shell and types, the shared ZeptoMail HTTPS
+sender, General Support code and link templates, durable delivery metadata and
+the transactional queue producer. The web app uses the sender for direct Auth
+and Staff invitation mail. The worker sends queued Case and General Support mail.
+
+Release `7bed92c` keeps the configured From. General Support receipts, staff
+reply notices and resolutions route human replies to `support@jambofinance.com`
+in Lark. Case notices and Staff invitations use the configured Lark Reply-To
+when set. Auth messages and signed-out support proof codes omit Reply-To.
+[Worker settings](../../apps/worker/README.md) ·
+[Release and owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
 
 `createDeliveryQueue({deliveryKey})` exposes `enqueueProofCode(db,input)` and
 `enqueueSupportNotice(db,input)`. `db` is **the domain transaction's**
@@ -41,21 +47,22 @@ until recovery; expired proof never grants access. Failed proof delivery is not
 replayed: a user requests a new generation. This does not erase ticket history,
 database backups or operational recovery copies.
 
-Notification kinds selected for G1c are requester-only `received`, `staff-reply`
+Customer notification kinds selected for G1c are requester-only `received`, `staff-reply`
 and `resolved`. Generic email contains no ticket text or access credential; its
-ticket link still requires current account/proof access. No Staff fanout, email
-reply ingestion, marketing unsubscribe system or full message copies are added.
+ticket link still requires current account/proof access. Staff queue notices and
+email reply import have separate scope and acceptance.
 Current signed-in recipient must still exist with verified email matching the
 captured contact; a change skips delivery rather than redirecting it. Guest
 notices require retained proof for that exact ticket/contact, never email-based
 account matching.
 
-SES `MessageId` records submission acceptance only. A worker crash/timeout after
-acceptance but before saving the receipt may duplicate a later email. A saved
-acceptance record prevents another send after pg-boss acknowledgement loss.
-Stable source/job uniqueness prevents duplicate domain intent; it cannot make a
-third-party side effect exactly once. Source checks do not prove inbox delivery,
-monitored feedback, configured credentials or live acceptance.
+The deployed worker records ZeptoMail submission acceptance as
+`zeptomail:<request_id>`. The Agent log can correlate an uncertain attempt using
+the opaque delivery UUID in `client_reference`. The worker holds uncertain sends
+for review and retries known pre-submission failures within the existing bounds.
+A saved acceptance prevents another send after pg-boss acknowledgement loss.
+Record provider acceptance, inbox receipt, Lark reply and feedback separately.
+[Uncertain delivery review](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#uncertain-delivery-review).
 
 ## Authoring and checks
 
@@ -101,7 +108,8 @@ records a passing normal Next 16.4.5 Turbopack web build and compiled mail/worke
 packages without private environment input. The final origin regression and
 guest browser checks pass; actual HTML email composition passes18 contexts.
 See the final [G1c receipt](../../docs/output/general-support-foundation-2026-11-08/g1c-result.json)
-for exact current counts, inspected images, source hashes and limitations. Saved migrations/grants are candidates, not retained-target activation.
+for its counts, inspected images, source hashes and limitations. The rehearsal
+used candidate migrations and grants.
 These checks changed no real environment or grants, contacted no mail provider,
 sent no actual mail and performed no deployment.
 Live credentials, recipient/inbox acceptance, monitored feedback/suppression,
