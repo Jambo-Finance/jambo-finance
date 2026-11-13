@@ -1,0 +1,10 @@
+# Owner-selected project guard: no direct agent VPS access.
+# Keep GitHub Git operations and the existing GitHub-hosted deployment workflow.
+# This command guard does not revoke credentials or inspect interpreter contents.
+prefix_rule(
+    pattern = [["ssh", "/usr/bin/ssh", "scp", "/usr/bin/scp", "sftp", "/usr/bin/sftp", "sshpass", "mosh", "plink", "pscp"]],
+    decision = "forbidden",
+    justification = "The owner forbids direct agent VPS access, including read-only checks. Use public HTTPS checks or ask the owner for sanitized status. Do not bypass this through wrappers, interpreters or CI jobs.",
+    match = ["ssh github-deploy@203.0.113.10 check", "/usr/bin/ssh host", "scp file host:/tmp/file", "sftp host"],
+    not_match = ["git push origin main", "curl https://jambofinance.com/healthz", "rsync -a source/ destination/", "ssh-keygen -h"],
+)
