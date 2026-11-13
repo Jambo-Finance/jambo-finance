@@ -3500,11 +3500,10 @@ async function runStaffWorkspaceDatabaseChecks() {
 }
 
 async function runStaffWorkspaceHttpChecks() {
-  const requireApp = createRequire(import.meta.url);
-  const ts = requireApp('typescript');
-
   describe('Staff mounted HTTP routes', async () => {
     const app = fileURLToPath(new URL('../../', import.meta.url));
+    const requireApp = createRequire(path.join(app, 'package.json'));
+    const ts = requireApp('typescript');
     const { APIError, isAPIError } = await import(pathToFileURL(requireApp.resolve('better-auth/api')));
     const { AbortController, Headers, Request } = globalThis;
     const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
@@ -3563,8 +3562,8 @@ async function runStaffWorkspaceHttpChecks() {
         };
         return { saved: name };
       };
-      const service = Object.fromEntries(['admission', 'overview', 'listMembers', 'listInvitations', 'invite', 'resendInvitation',
-        'cancelInvitation', 'acceptInvitation', 'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval',
+      const service = Object.fromEntries(['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'invite', 'resendInvitation',
+        'cancelInvitation', 'invitationStatus', 'acceptInvitation', 'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval',
         'respondToAdminRemoval'].map(name => [name, call(name)]));
       const workspace = evaluate('src/server/staff-workspace/http-handler.ts', configuration, name => {
         if (name === 'server-only') return {};
@@ -3647,14 +3646,16 @@ async function runStaffWorkspaceHttpChecks() {
     }
     for (const profile of Object.keys(profiles)) {
       test(`${profile}: actual workspace entry dispatches domain operations without a production-only closure`, async () => {
-        for (const operation of ['admission', 'overview', 'listMembers', 'listInvitations', 'cancelInvitation', 'acceptInvitation',
+        for (const operation of ['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'cancelInvitation', 'invitationStatus', 'acceptInvitation',
           'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval']) {
-          const f = fixture(profile), input = ['admission', 'overview'].includes(operation) ? {} : { requestId: signInId };
+          const f = fixture(profile), input = ['admission', 'entry', 'overview', 'summary'].includes(operation) ? {}
+            : operation === 'invitationStatus' ? { token } : { requestId: signInId };
           const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation, input } }));
           assert.equal(response.status, 200); assert.deepEqual(await response.json(), { data: { saved: operation } });
           assert.deepEqual(f.state.calls, [{ name: operation, cookie: 'synthetic-native-cookie=opaque', input }]);
           assert.equal(f.state.delivered[0].url, profiles[profile].origin + paths.workspace);
           assert.equal(f.entries.workspace.runtime, 'nodejs'); assert.equal(f.entries.workspace.dynamic, 'force-dynamic');
+          assert.ok(!f.state.imports.includes('./invitation-email'));
           privateResponse(response);
         }
       });
@@ -3786,11 +3787,10 @@ async function runStaffWorkspaceHttpChecks() {
 }
 
 async function runStaffSessionRequestChecks() {
-  const requireApp = createRequire(import.meta.url);
-  const ts = requireApp('typescript');
-
   describe('Staff session request', async () => {
-    const { APIError, isAPIError } = await import(pathToFileURL(requireApp.resolve('better-auth/api')));
+    const require = createRequire(import.meta.url);
+    const ts = require('typescript');
+    const { APIError, isAPIError } = await import(pathToFileURL(require.resolve('better-auth/api')));
     const source = await readFile(new URL('../../src/server/staff-session/http-handler.ts', import.meta.url), 'utf8');
     const compiled = ts.transpileModule(source, { compilerOptions: {
       module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
@@ -3934,9 +3934,8 @@ async function runStaffSessionRequestChecks() {
 }
 
 async function runStaffSessionHttpChecks() {
-  const ts = createRequire(import.meta.url)('typescript');
-
   describe('Staff session HTTP client', async () => {
+    const require = createRequire(import.meta.url); const ts = require('typescript');
     const source = await readFile(new URL('../../src/features/staff-session/http-client.ts', import.meta.url), 'utf8');
     const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
     const { Response, AbortController, DOMException } = globalThis;
