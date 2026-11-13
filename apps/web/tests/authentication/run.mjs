@@ -58,13 +58,17 @@ const webSuites = {
     },
   },
   cases: {
-    label: 'Tax filing case database',
+    label: 'Tax filing case services and transport',
     file: 'tests/database/tax-filing-case-services.test.mjs',
     sections: {
       'client-writes': 'Client writes',
       'staff-writes': 'Staff writes',
       inbox: 'Inbox',
       'support-team': 'Support team',
+      'conversation-facade': 'Conversation facade',
+      'staff-route': 'Staff route',
+      'account-route': 'Account route',
+      http: 'HTTP transport',
     },
   },
   'synthetic-browser': {

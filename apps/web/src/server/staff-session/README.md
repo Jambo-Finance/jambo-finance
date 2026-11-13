@@ -87,7 +87,7 @@ actual staff approval, PostgreSQL revocation or deployed Next dispatch evidence.
 
 `tests/browser/staff-session-request.test.mjs` checks request admission, bounded
 stream cancellation, safe failures and rejected substitutions.
-`tests/database/case-conversation-operations.test.mjs` exercises actual case transactions,
+`pnpm test cases conversation-facade` exercises actual case transactions,
 including lock-versus-reply in both observed PostgreSQL wait orderings and expiry
 during a case lock wait. Pure browser controller/HTTP tests cover stale results,
 revision conflicts and uncertain lock intent. The disposable connected browser

@@ -177,9 +177,8 @@ maintained-library integration, not an additional deployed service.
 The [Auth UI guide](src/features/authentication/README.md) traces route, provider,
 store and client ownership. The [server Auth guide](src/server/authentication/README.md)
 explains transaction-bound factors/session access. The
-[case UI guide](src/features/tax-filing-cases/README.md) and
-[case services](src/server/tax-filing-cases/README.md) explain conversation permissions
-and exact retry. [Staff session controls](src/features/staff-session/README.md)
+[Case support guide](src/features/tax-filing-cases/README.md) explains conversation
+permissions and exact retry. [Staff session controls](src/features/staff-session/README.md)
 conceal content; their [server boundary](src/server/staff-session/README.md) still
 requires current admission. None of these controls grants preparation/document authority.
 

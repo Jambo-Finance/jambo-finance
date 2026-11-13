@@ -36,8 +36,7 @@ and revoked case access. The list makes no intake writes.
 | `tax-filing-case-schema.test.mjs` | Current generated schema constraints and integrity; not proof that migrations reproduce that schema. |
 | `migration-chain.test.mjs` | Saved ordered SQL/journal, current snapshot agreement, restricted migrator/runtime/operator roles and actual case flow; no existing DB. |
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
-| `tax-filing-case-services.test.mjs` | `Client writes` and `Staff writes` cover creation, replies, membership and grant generations, exact retries, and revocation races. `Inbox` and `Support team` cover scoped lists, roster, and permission changes. |
-| `case-conversation-operations.test.mjs` | `Conversation facade`, `Staff route`, and `Account route` cover the service facade and mounted API entries with native cookies and restricted disposable logins. |
+| `tax-filing-case-services.test.mjs` | `Client writes`, `Staff writes`, `Inbox` and `Support team` cover Case services. `Conversation facade`, `Staff route` and `Account route` use native cookies and restricted disposable logins. `HTTP transport` uses synthetic dependencies. |
 | `general-support-services.test.mjs` | `Signed-in` and `Guest` cover the separate service and proof boundaries. |
 | `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, and `Guest proof` sections cover the HTTP and proof boundaries. |
 | `general-support-schema.test.mjs` | `Base` and `Guest` verify the generated ticket schema and the isolated three-table guest schema. |
@@ -57,10 +56,16 @@ The Case database suite needs the disposable server tools described above.
 pnpm test --menu
 pnpm test cases "Client writes"
 pnpm test cases inbox
+pnpm test cases conversation-facade
+pnpm test cases staff-route
+pnpm test cases account-route
+pnpm test cases http
 pnpm test support-http guest-proof
 ```
 
-Run `pnpm test cases` for all four Case sections.
+Run `pnpm test cases` for all eight Case sections. The seven native sections
+start and close their own fixtures. `cases http` needs only the workspace
+dependencies.
 
 From `apps/web`, choose a file and pass a section name as plain text:
 
@@ -96,7 +101,6 @@ existing server tools and compiled mail and worker packages:
 ```sh
 pnpm exec node --test --test-concurrency=1 \
   tests/database/tax-filing-case-services.test.mjs \
-  tests/database/case-conversation-operations.test.mjs \
   tests/database/general-support-services.test.mjs \
   tests/database/general-support-schema.test.mjs \
   tests/database/general-support-delivery.test.mjs \

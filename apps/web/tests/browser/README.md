@@ -114,7 +114,7 @@ membership revision.
 ### Session and cleanup boundaries
 
 See the [Auth session contract](../../src/server/authentication/README.md#current-session-facts-versus-resource-access)
-and [Case service guide](../../src/server/tax-filing-cases/README.md) for factor,
+and [Case service guide](../../src/features/tax-filing-cases/README.md#the-backend-is-retained) for factor,
 resource and transaction checks. Idle limits are 30 minutes for founders and
 Admins, five for ordinary staff, and 15 for clients. Each warns in the final minute.
 The absolute limit is eight hours. Polling, status reads and autosave do not
@@ -185,7 +185,7 @@ pnpm exec node --test --test-name-pattern='Account intake' tests/browser/account
 pnpm exec node --test --test-name-pattern='Staff case detail' tests/browser/staff.test.mjs
 pnpm exec node --test --test-name-pattern='Passkey enrollment' tests/browser/account.test.mjs
 pnpm exec node --test --test-name-pattern='Guest HTTP client' tests/browser/support.test.mjs
-pnpm exec node --test --test-name-pattern='Route entries' tests/browser/case-conversation-handler.test.mjs
+pnpm exec node --test --test-name-pattern='Route entries' tests/database/tax-filing-case-services.test.mjs
 ```
 
 The shared `general-support-controller.test.mjs` suite exercises the signed-in
@@ -413,7 +413,7 @@ has keyboard focus.
 
 ## Case API and list checks
 
-`Route entries` in `case-conversation-handler.test.mjs` exercises the saved
+The `Route entries` subsection of `pnpm test cases http` exercises the saved
 entries, Auth ingress validator, dispatcher and handlers across local, ngrok and
 deployed profiles with identity, eligibility and database doubles. The same file's
 `List` section checks bounded JSON, internal scopes and safe failures. The
