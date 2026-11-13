@@ -1,6 +1,7 @@
 import { parseAuthenticationRetryAfter } from './authentication-client';
 import { passkeyEnrollmentHeaders } from './passkey-enrollment-contract';
-import { isPasskeyId, maximumPasskeyNameLength, passkeyPageSize,
+import { isPasskeyId, isWebAuthnCredentialId, maximumPasskeyNameLength, passkeyPageSize,
+  passkeyRemovalSignalHeader, passkeyRemovalSignalRequest,
   type PasskeyManagementViewer, type PasskeyMutationReceipt, type PasskeyPage } from './passkey-management-contract';
 
 export class PasskeyManagementError extends Error {
@@ -20,6 +21,29 @@ const date = (value: unknown): value is string => typeof value === 'string' && v
 const sameViewer = (value: unknown, expected: PasskeyManagementViewer) => record(value)
   && exact(value, ['userId', 'sessionId']) && value.userId === expected.userId && value.sessionId === expected.sessionId;
 const validViewer = (value: PasskeyManagementViewer) => text(value.userId) && text(value.sessionId);
+const mutationReceiptFields = ['viewer', 'passkeyId', 'operation', 'confirmed'];
+
+function passkeySignalBrowser() {
+  if (typeof window === 'undefined' || !window.isSecureContext
+    || typeof window.PublicKeyCredential?.signalUnknownCredential !== 'function') return;
+
+  const navigator = window.navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = navigator.userAgentData?.platform || navigator.platform;
+  const userAgent = navigator.userAgent;
+  // Apple Passwords can remove another account's credential on the same RP.
+  // Check both platform and user agent, including iPad's desktop-mode identity.
+  if (/mac|iphone|ipad|ipod|visionos/i.test([platform, navigator.platform, userAgent].join(' '))
+    || !/^(?:win(?:32|64|dows)?|linux\b.*|android|chrome\s?os)$/i.test(platform)) return;
+  return window;
+}
+
+function readCredentialSignal(value: unknown) {
+  if (record(value) && exact(value, ['rpId', 'credentialId'])
+    && typeof value.rpId === 'string' && /^[a-z0-9.-]{1,253}$/.test(value.rpId)
+    && isWebAuthnCredentialId(value.credentialId)) {
+    return Object.freeze({ rpId: value.rpId, credentialId: value.credentialId });
+  }
+}
 
 /** A strict display projection keeps native credential fields out of browser state. */
 export function readPasskeyPage(value: unknown, expected: PasskeyManagementViewer): PasskeyPage {
@@ -39,11 +63,15 @@ export function readPasskeyPage(value: unknown, expected: PasskeyManagementViewe
 
 export function readPasskeyMutationReceipt(value: unknown, expected: PasskeyManagementViewer,
   passkeyId: string, operation: 'rename' | 'remove'): PasskeyMutationReceipt {
-  if (!validViewer(expected) || !record(value) || !exact(value, ['viewer', 'passkeyId', 'operation', 'confirmed'])
+  if (!validViewer(expected) || !record(value)
+    || !exact(value, operation === 'remove' && Object.hasOwn(value, 'credentialSignal')
+      ? [...mutationReceiptFields, 'credentialSignal'] : mutationReceiptFields)
     || !sameViewer(value.viewer, expected) || value.passkeyId !== passkeyId || value.operation !== operation || value.confirmed !== true) {
     throw new PasskeyManagementError('PASSKEY_OPERATION_UNCONFIRMED', 502, true);
   }
-  return Object.freeze({ viewer: Object.freeze({ ...expected }), passkeyId, operation, confirmed: true });
+  const credentialSignal = operation === 'remove' ? readCredentialSignal(value.credentialSignal) : undefined;
+  return Object.freeze({ viewer: Object.freeze({ ...expected }), passkeyId, operation, confirmed: true,
+    ...(credentialSignal ? { credentialSignal } : {}) });
 }
 
 export type PasskeyManagementClient = {
@@ -56,7 +84,7 @@ export function createPasskeyManagementClient(options: { fetch?: typeof globalTh
   const send = options.fetch ?? globalThis.fetch;
   const endpoint = '/api/account/passkeys';
   async function request(viewer: PasskeyManagementViewer, url: string, method: 'GET' | 'PATCH' | 'DELETE',
-    signal?: AbortSignal, body?: { name: string }): Promise<unknown> {
+    signal?: AbortSignal, body?: { name: string }, requestCredentialSignal = false): Promise<unknown> {
     const mutation = method !== 'GET';
     if (!validViewer(viewer)) throw new PasskeyManagementError('SESSION_CHANGED', 401);
     const deadline = AbortSignal.timeout(15_000);
@@ -65,7 +93,8 @@ export function createPasskeyManagementClient(options: { fetch?: typeof globalTh
       current.throwIfAborted();
       const response = await send(url, { method, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: current,
         headers: { accept: 'application/json', [passkeyEnrollmentHeaders.userId]: viewer.userId,
-          [passkeyEnrollmentHeaders.sessionId]: viewer.sessionId, ...(body ? { 'content-type': 'application/json' } : {}) },
+          [passkeyEnrollmentHeaders.sessionId]: viewer.sessionId, ...(body ? { 'content-type': 'application/json' } : {}),
+          ...(requestCredentialSignal ? { [passkeyRemovalSignalHeader]: passkeyRemovalSignalRequest } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}) });
       if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
         throw new PasskeyManagementError(mutation ? 'PASSKEY_OPERATION_UNCONFIRMED' : 'PASSKEY_MANAGEMENT_UNAVAILABLE', 502, mutation);
@@ -118,7 +147,15 @@ export function createPasskeyManagementClient(options: { fetch?: typeof globalTh
     },
     async remove(viewer, id, signal) {
       if (!isPasskeyId(id)) throw new PasskeyManagementError('INVALID_PASSKEY_REQUEST', 400);
-      return readPasskeyMutationReceipt(await request(viewer, endpoint + '/' + encodeURIComponent(id), 'DELETE', signal), viewer, id, 'remove');
+      const browser = passkeySignalBrowser();
+      const response = await request(viewer, endpoint + '/' + encodeURIComponent(id), 'DELETE', signal, undefined, !!browser);
+      const { credentialSignal, ...receipt } = readPasskeyMutationReceipt(response, viewer, id, 'remove');
+      if (!signal?.aborted && browser && credentialSignal?.rpId === browser.location.hostname) {
+        // The provider may ignore, reject or never settle the request.
+        try { void browser.PublicKeyCredential.signalUnknownCredential(credentialSignal).catch(() => {}); }
+        catch { /* The server already confirmed removal. */ }
+      }
+      return Object.freeze(receipt);
     },
   };
 }

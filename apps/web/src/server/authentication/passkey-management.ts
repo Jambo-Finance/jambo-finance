@@ -6,11 +6,13 @@ import { passkey, user } from '../../database/authentication';
 import { passkeyEnrollmentHeaders } from '../../features/authentication/passkey-enrollment-contract';
 import {
   isPasskeyId, maximumPasskeyNameLength, passkeyPageSize,
+  passkeyRemovalSignalHeader, passkeyRemovalSignalRequest,
   type PasskeyManagementViewer, type PasskeyMutationReceipt, type PasskeyPage, type SavedPasskey,
 } from '../../features/authentication/passkey-management-contract';
 import { getDatabase } from '../database';
 import { selectAccountSessionPolicy } from './account-session-policy';
 import { resolveCurrentSession, type CurrentSessionBinding } from './current-session';
+import { capturePasskeyRemovalSignal } from './passkey-operations';
 import { recheckSavedPasskeyListAccess } from './session-access';
 import { getAuthentication } from './server';
 
@@ -165,6 +167,7 @@ async function mutateSavedPasskey(
     const headers = new Headers(request.headers);
     // These headers describe the caller's body, not our fixed native payload.
     for (const header of ['content-length', 'content-encoding', 'transfer-encoding']) headers.delete(header);
+    headers.delete(passkeyRemovalSignalHeader);
     headers.set('content-type', 'application/json');
     const nativeRequest = new Request(new URL(nativePath, request.url), {
       method: 'POST', headers, signal: request.signal,
@@ -173,7 +176,11 @@ async function mutateSavedPasskey(
     // Use the maintained HTTP handler so its database-backed quotas still run.
     // Its wrapped native operation owns the user/session/key locks and freshness;
     // no outer transaction or default-connection resolver holds those locks here.
-    const response = await getAuthentication().handler(nativeRequest);
+    const runNativeMutation = () => getAuthentication().handler(nativeRequest);
+    const { response, credentialSignal } = operation === 'remove'
+      && request.headers.get(passkeyRemovalSignalHeader) === passkeyRemovalSignalRequest
+      ? await capturePasskeyRemovalSignal(id, new URL(request.url).hostname, runNativeMutation)
+      : { response: await runNativeMutation(), credentialSignal: undefined };
     if (response.status === 429 || response.status >= 500) {
       void response.body?.cancel().catch(() => {});
       throw response.status === 429 ? classify(429, undefined,
@@ -187,7 +194,7 @@ async function mutateSavedPasskey(
     request.signal.throwIfAborted();
     // Removing the key used for this sign-in intentionally invalidates subsequent
     // resource access. Do not undo that committed removal with a fresh proof read.
-    return { viewer, passkeyId: id, operation, confirmed: true };
+    return { viewer, passkeyId: id, operation, confirmed: true, ...(credentialSignal ? { credentialSignal } : {}) };
   } catch (error) { throw safeFailure(error); }
 }
 

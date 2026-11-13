@@ -9,6 +9,7 @@ const viewerHeaders = viewer => Object.fromEntries([
   ['x-jambo-finance-enrollment-user', viewer.userId],
   ['x-jambo-finance-enrollment-session', viewer.sessionId],
 ].filter(([, value]) => value !== undefined));
+const passkeySignalHeaders = { 'x-jambo-finance-passkey-signal': 'unknown-credential' };
 
 function deadline(work, message) {
   const controller = new AbortController();
@@ -181,7 +182,7 @@ export async function checkPasskeyManagement({
   });
   await check('saved passkeys expose only exact-viewer names/dates and no native credential material', async () => {
     const person = await setup(), key = await register(person), before = await policy(person);
-    const result = await management(person);
+    const result = await management(person, { headers: passkeySignalHeaders });
     assert.equal(result.status, 200);
     assert.deepEqual(Object.keys(result.data).sort(), ['nextCursor', 'passkeys', 'viewer']);
     assert.deepEqual(result.data.viewer, person.viewer);
@@ -282,23 +283,33 @@ export async function checkPasskeyManagement({
     assert.deepEqual(ids, (await rows(person)).map(row => row.id));
     assert(!ids.includes(foreign.row.id));
   });
-  await check('fresh rename/removal confirms exact receipts and leaves password/TOTP/recovery unchanged', async () => {
+  await check('fresh removal signals only its deleted credential and preserves both accounts’ sign-in options', async () => {
     const person = await setup(), key = await register(person);
+    const other = await setup(), otherKey = await register(other);
     const credentials = (await client.query(`SELECT a.password,t.secret,t.backup_codes,u.authenticator_version,u.recovery_codes_version
       FROM public.account a JOIN public.two_factor t ON t.user_id=a.user_id JOIN public."user" u ON u.id=a.user_id
       WHERE a.user_id=$1 AND a.provider_id='credential'`, [person.user.id])).rows;
-    const renamed = await management(person, { method: 'PATCH', id: key.row.id, name: 'Personal security key' });
+    const renamed = await management(person, { method: 'PATCH', id: key.row.id, name: 'Personal security key',
+      headers: passkeySignalHeaders });
     assert.equal(renamed.status, 200);
     assert.deepEqual(renamed.data, { viewer: person.viewer, passkeyId: key.row.id, operation: 'rename', confirmed: true });
     assert.equal((await management(person)).data.passkeys[0].name, 'Personal security key');
-    const removed = await management(person, { method: 'DELETE', id: key.row.id });
+    const removed = await management(person, { method: 'DELETE', id: key.row.id, headers: passkeySignalHeaders });
     assert.equal(removed.status, 200);
-    assert.deepEqual(removed.data, { viewer: person.viewer, passkeyId: key.row.id, operation: 'remove', confirmed: true });
+    assert.notEqual(key.row.id, key.credential.credentialId);
+    assert.equal(key.row.credential_id, key.credential.credentialId);
+    assert.deepEqual(removed.data, { viewer: person.viewer, passkeyId: key.row.id, operation: 'remove', confirmed: true,
+      credentialSignal: { rpId: new URL(origin).hostname, credentialId: key.credential.credentialId } });
     assert.deepEqual((await management(person)).data.passkeys, []);
     assert.deepEqual((await client.query(`SELECT a.password,t.secret,t.backup_codes,u.authenticator_version,u.recovery_codes_version
       FROM public.account a JOIN public.two_factor t ON t.user_id=a.user_id JOIN public."user" u ON u.id=a.user_id
       WHERE a.user_id=$1 AND a.provider_id='credential'`, [person.user.id])).rows, credentials);
     assert.equal((await profile(await signInAgain(person))).status, 200, 'The last optional passkey never removes password/TOTP access.');
+    const otherSignIn = await signInWithSavedPasskey(other, otherKey);
+    assert.equal(otherSignIn.viewer.userId, other.user.id);
+    assert.deepEqual((await management(otherSignIn)).data.passkeys, [
+      { id: otherKey.row.id, name: otherKey.row.name, createdAt: otherKey.row.created_at.toISOString() },
+    ]);
   });
   await check('an older active sign-in can list but fresh factor timestamps cannot authorize rename/removal', async () => {
     const person = await setup(), key = await register(person), before = await rows(person);
@@ -331,14 +342,16 @@ export async function checkPasskeyManagement({
     const person = await setup(), other = await setup(), key = await register(other), before = await rows(other);
     for (const id of [key.row.id, 'missing-passkey']) {
       denied(await management(person, { method: 'PATCH', id, name: 'Not owned' }), 'PASSKEY_NOT_FOUND', 404);
-      denied(await management(person, { method: 'DELETE', id }), 'PASSKEY_NOT_FOUND', 404);
+      denied(await management(person, { method: 'DELETE', id, headers: passkeySignalHeaders }), 'PASSKEY_NOT_FOUND', 404);
     }
     assert.deepEqual(await rows(other), before);
   });
   await check('removing the key used for current sign-in commits then denies protected access until full sign-in', async () => {
     const person = await setup(), key = await register(person);
     const actor = await signInWithSavedPasskey(person, key);
-    assert.equal((await management(actor, { method: 'DELETE', id: key.row.id })).status, 200);
+    const removed = await management(actor, { method: 'DELETE', id: key.row.id });
+    assert.equal(removed.status, 200);
+    assert.deepEqual(removed.data, { viewer: actor.viewer, passkeyId: key.row.id, operation: 'remove', confirmed: true });
     assert.deepEqual(await rows(person), []);
     denied(await management(actor), 'SESSION_REQUIRED');
     assert.equal((await profile(actor)).status, 403);

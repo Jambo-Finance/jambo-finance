@@ -1,11 +1,13 @@
 import 'server-only';
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { passkey as passkeyPlugin } from '@better-auth/passkey';
 import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { parseSessionOutput, parseUserOutput } from 'better-auth/db';
 import { and, eq } from 'drizzle-orm';
 import { passkey, user } from '../../database/authentication';
+import { isWebAuthnCredentialId, type PasskeyRemovalSignal } from '../../features/authentication/passkey-management-contract';
 import { getDatabase } from '../database';
 import { savePasskeyVerificationEvidence } from './factor-evidence';
 import type { AuthenticationTransaction, RunAuthenticationTransaction } from './transaction-scope';
@@ -22,6 +24,15 @@ type ExecutionInput = {
   returnStatus?: boolean;
 };
 type NativeResult = { headers: Headers; status: number; response: unknown };
+type RemovalSignalCapture = { passkeyId: string; rpId: string; credentialSignal?: PasskeyRemovalSignal };
+const removalSignalScope = new AsyncLocalStorage<RemovalSignalCapture>();
+
+export async function capturePasskeyRemovalSignal(passkeyId: string, rpId: string, remove: () => Promise<Response>) {
+  const capture: RemovalSignalCapture = { passkeyId, rpId };
+  const response = await removalSignalScope.run(capture, remove);
+  return { response, credentialSignal: capture.credentialSignal };
+}
+
 export type PreparePasskeyEnrollment = (headers: Headers) => Promise<{
   userId: string;
   recheck(transaction: AuthenticationTransaction): Promise<void>;
@@ -105,13 +116,20 @@ export function guardPasskeyOperations(
   ): Promise<NativeResult> {
     const context = requireContext(input);
     try {
+      const capture = removalSignalScope.getStore();
+      const baseUrl = context.options.baseURL;
+      const nativeRpId = capture && (plugin.options?.rpID || (typeof baseUrl === 'string' && URL.canParse(baseUrl)
+        ? new URL(baseUrl).hostname : undefined));
+      const removalSignal = capture && targetCredential?.operation === 'remove'
+        && targetCredential.id === capture.passkeyId && capture.rpId === nativeRpId ? capture : undefined;
+      let removedCredentialId: string | undefined;
       const headers = new Headers(input?.headers ?? input?.request?.headers);
       // The supported resolver runs before taking caller locks. Its cleanup
       // must never use a default connection under our held session row lock.
       const authorization = await prepareEnrollment(headers);
       const sessionRequest = { context, headers, request: input?.request };
       const token = await readSessionToken(sessionRequest);
-      return await runTransaction(async transaction => {
+      const mutation = await runTransaction(async transaction => {
         const [account] = await transaction.select({ id: user.id }).from(user)
           .where(eq(user.id, authorization.userId)).for('no key update');
         if (!account || typeof token !== 'string') throw rejected();
@@ -125,10 +143,13 @@ export function guardPasskeyOperations(
         if (current?.user.id !== authorization.userId) throw rejected();
         context.session = current;
         if (targetCredential !== undefined) {
-          const [target] = await transaction.select({ id: passkey.id }).from(passkey).where(and(
+          const [target] = await transaction.select({ id: passkey.id,
+            ...(removalSignal ? { credentialId: passkey.credentialID } : {}),
+          }).from(passkey).where(and(
             eq(passkey.id, targetCredential.id), eq(passkey.userId, authorization.userId),
           )).for('update');
           if (!target) throw rejected();
+          removedCredentialId = target.credentialId;
           await recheck();
         }
         const result = await work();
@@ -142,7 +163,13 @@ export function guardPasskeyOperations(
           await savedPasskeyChecks.recheckAfterRemoval(targetCredential.id);
         } else await recheck();
         return result;
-      });
+      }, removalSignal ? { requireOutermostTransaction: true } : undefined);
+      // The private facade may read this value only once the native deletion
+      // and its completion checks have committed on the locked connection.
+      if (removalSignal && isWebAuthnCredentialId(removedCredentialId)) {
+        removalSignal.credentialSignal = { rpId: removalSignal.rpId, credentialId: removedCredentialId };
+      }
+      return mutation;
     } catch (error) {
       throw sanitize(error);
     }

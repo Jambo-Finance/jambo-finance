@@ -181,6 +181,15 @@ target and rechecks after the target wait. An authorized deletion of the current
 sign-in key can succeed; subsequent protected requests fail because their bound
 key no longer exists. Deletion is not silently undone by a post-delete proof check.
 
+`passkey-management.ts` lists only owned row IDs, names and creation dates.
+An opted-in DELETE can return the deleted WebAuthn credential ID and RP ID
+with the confirmed receipt. The native wrapper captures the ID from the same
+locked ownership read and releases it after commit. The browser uses it once
+for `signalUnknownCredential`, outside the removal confirmation and without
+another HTTP request or SQL query. Apple platforms skip the signal while the
+[cross-account Apple Passwords report](https://bugs.webkit.org/show_bug.cgi?id=322267)
+is open. Other platforms require a secure context and support for the API.
+
 ## Current session facts versus resource access
 
 `current-session.ts` resolves native cookies through the supported session API
