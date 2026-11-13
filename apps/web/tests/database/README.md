@@ -43,6 +43,7 @@ and revoked case access. The list makes no intake writes.
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
 | `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
 | `identity-review-services.test.mjs` | `Identity review policy` runs offline. The service section checks mounted routes, native sessions and restricted rights on the reviewed 0010 baseline with the saved draft SQL. |
+| `passkey-management-profile.test.mjs` | `Passkey runtime profile` checks the generated grants. `Passkey permission operator` checks CLI arguments and transaction handling with a simulated connection. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
@@ -62,6 +63,8 @@ pnpm test cases staff-route
 pnpm test cases account-route
 pnpm test cases http
 pnpm test support-http guest-proof
+pnpm test passkey-permissions profile
+pnpm test passkey-permissions operator
 pnpm test support-http mail-origin
 pnpm test support-db signed-in
 pnpm test support-db guest-schema
@@ -71,6 +74,9 @@ pnpm test support-migrations registered-upgrade
 pnpm test support-migrations historical-support
 pnpm test support-migrations historical-mail
 ```
+
+The two passkey permission sections run with the installed workspace dependencies
+and check the expected grant changes, preview, rollback and uncertain commit handling.
 
 The mail-origin and registered-schema sections run offline from source.
 Support database sections need the disposable PostgreSQL tools. The delivery,

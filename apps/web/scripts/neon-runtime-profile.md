@@ -160,3 +160,62 @@ ownership/PUBLIC/default grants and generate the reviewed portable schema/runtim
 ACL inputs for the [read-only preflight](preflight-neon-founders.md). Real role/
 grant installation, migrations, account bootstrap and route exposure remain
 separately held; this data module changes none of them.
+
+## Optional saved-passkey management
+
+`getNeonRuntimeProfile({passkeyManagement:true})` selects version4. It preserves
+all independently selected Staff Workspace, intake and pending-cancellation
+options. Existing calls without this option, or with `false`, retain their exact
+older descriptors and generated grant statements.
+
+This capability adds only `UPDATE(name)` and `DELETE` on `public.passkey` to the
+existing counter-update capability. It does not permit updating credential IDs,
+public keys or ownership, deleting users or factors, changing roles, changing
+schema or reading the migration journal. Effective inherited/table grants still
+need the existing checks; adding a column grant cannot narrow an earlier grant.
+
+The application keeps native passkey list/update/delete HTTP paths closed. Its
+own-account list reads a bounded safe projection; rename/removal call Better
+Auth's maintained handler with existing origin, current-session, recent-factor,
+exact-key ownership, transaction and database-backed quota checks. SQL privileges
+cannot enforce the row owner or these policies; the server boundary must remain.
+
+The original management-source batch prepared this profile and tested disposable
+roles only. On November 9 the owner separately selected agent activation on the
+existing development target. `passkey-permissions.mjs` applied only name UPDATE
+and passkey DELETE to the verified `jambo_web` login, preserving every other
+effective/raw grant, schema/history and inspected account row versions. It then
+verified the rights through the pooled application login over verified TLS.
+No account/passkey records, environment settings or deployed application source
+were changed. No schema migration is required.
+
+## Existing-development passkey activation
+
+From the repository root, using the pinned Node binary:
+
+```sh
+node_modules/.bin/node apps/web/scripts/passkey-permissions.mjs
+node_modules/.bin/node apps/web/scripts/passkey-permissions.mjs --apply
+```
+
+The first command defaults to read-only inspection. The second requires explicit
+operator authorization; an already-active target is verified without repeating
+the grants. The helper reuses private credential/TLS loaders, not the initial
+empty-target installer's `main`. It exposes no target/role overrides and never
+reads account or credential bodies. Six account-related tables are compared using
+row-version aggregates inside one repeatable-read transaction. This proves that
+the helper changed none of those records; it does not freeze concurrent normal
+activity. Application authorization still enforces current ownership and proof.
+
+The helper checks runtime role attributes/memberships, ownership, PUBLIC/default
+rights, all grant options including DELETE, protected-column rights, full schema
+and numbered migration history. After the two fixed grants, the entire inspected
+state must equal the previous state plus only the two expected ACL additions.
+Failure before commit rolls back both; an unconfirmed commit requires inspection
+before retry. Post-commit pooled runtime and owner checks must also pass.
+
+The [activation receipt](../../../docs/output/client-account-c1-2026-11-09/passkey-permissions-apply.json)
+and [actual-code walkthrough](../../../docs/output/client-account-c1-2026-11-09/passkey-permissions-walkthrough.md)
+record the result and limits. At activation there was one retained account and
+no saved passkeys. Owner device enrollment and rename/removal acceptance remain
+separate; do not run empty-baseline synthetic Neon cleanup against this target.

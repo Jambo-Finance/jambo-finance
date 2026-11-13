@@ -145,6 +145,11 @@ const webSuites = {
       worker: 'Supervised worker',
     },
   },
+  'passkey-permissions': {
+    label: 'Passkey permissions',
+    file: 'tests/database/passkey-management-profile.test.mjs',
+    sections: { profile: 'Passkey runtime profile', operator: 'Passkey permission operator' },
+  },
 };
 
 const suites = {
