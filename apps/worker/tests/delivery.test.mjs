@@ -4,7 +4,7 @@ import test, { describe } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { encryptProofCode, encryptCaseReply, hashCaseReply } from '@jambo-finance/mail/crypto';
-import { createZeptoMailSender, readZeptoMailSettings } from '@jambo-finance/mail/transport';
+import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '@jambo-finance/mail/transport';
 import { createDeliveryProcessor } from '../dist/process-delivery.js';
 import { readWorkerSettings } from '../dist/settings.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
@@ -23,14 +23,14 @@ const base = {
   attemptToken: '44444444-4444-4444-8444-444444444444', leaseExpiresAt: new Date('2030-01-01T00:01:00Z'), replayCount: 0,
 };
 
-function captureZeptoMail(fixture) {
+function captureZeptoMail(fixture, respond = () => Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-worker-fixture' })) {
   const requests = [];
   const settings = readZeptoMailSettings({ ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
     ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key',
     ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.invalid' });
   fixture.setSend(createZeptoMailSender(settings, async (_, init) => {
     requests.push(JSON.parse(init.body));
-    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-worker-fixture' });
+    return respond();
   }));
   return requests;
 }
@@ -169,10 +169,11 @@ test('consumed proof with an already-purged payload is skipped before decryption
 });
 
 test('timeout, unconfirmed receipt and missing receipt each hold after one provider call', async () => {
-  for (const send of [
-    async () => { throw new Error(`private provider detail ${base.recipientEmail}`); },
-    async () => 'malformed\nreceipt',
-    async () => undefined,
+  for (const [send, reason] of [
+    [async () => { throw new Error(`private provider detail ${base.recipientEmail}`); }, 'unconfirmed-acknowledgment'],
+    [async () => { throw new ZeptoMailAcknowledgmentError('private detail', base.recipientEmail, 200); }, 'unconfirmed-acknowledgment'],
+    [async () => 'malformed\nreceipt', 'invalid-acknowledgment'],
+    [async () => undefined, 'invalid-acknowledgment'],
   ]) {
     const f = fixture();
     f.setSend(send);
@@ -183,18 +184,57 @@ test('timeout, unconfirmed receipt and missing receipt each hold after one provi
     assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
     assert.equal(f.calls.accepted.length, 0);
     assert.ok(!JSON.stringify(f.calls.logs).includes(base.recipientEmail));
-    assert.ok(f.calls.logs.every(event => event.reason === 'provider-acceptance-uncertain'));
+    assert.deepEqual(f.calls.logs.filter(event => event.event === 'mail.attempt-failed'), [
+      { event: 'mail.attempt-failed', deliveryId: base.id, reason },
+    ]);
+    assert.equal(f.calls.logs.filter(event => event.event === 'mail.outcome' && event.reason === 'provider-acceptance-uncertain').length, 2);
+  }
+});
+
+test('ZeptoMail acknowledgment failures log only the delivery ID, fixed reason and observed HTTP status', async () => {
+  const privateMarker = 'synthetic-private-marker';
+  for (const [respond, reason, httpStatus] of [
+    [() => { throw new Error(privateMarker); }, 'http-request', undefined],
+    [() => new Response(privateMarker, { status: 429 }), 'http-status', 429],
+    [() => new Response(privateMarker), 'unreadable-acknowledgment', 200],
+    [() => Response.json({ data: [{ code: 'EM_104' }], request_id: `${privateMarker}\n` }), 'invalid-acknowledgment', 200],
+  ]) {
+    const f = fixture();
+    const requests = captureZeptoMail(f, respond);
+    assert.equal((await f.process(base.id)).state, 'failed');
+    assert.equal((await f.process(base.id)).state, 'failed');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].client_reference, base.id);
+    assert.equal(f.calls.accepted.length, 0);
+    assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
+    assert.deepEqual(f.calls.logs, [
+      { event: 'mail.attempt-failed', deliveryId: base.id, reason, ...(httpStatus === undefined ? {} : { httpStatus }) },
+      { event: 'mail.outcome', deliveryId: base.id, state: 'failed', reason: 'provider-acceptance-uncertain' },
+      { event: 'mail.outcome', deliveryId: base.id, state: 'failed', reason: 'provider-acceptance-uncertain' },
+    ]);
   }
 });
 
 test('a lost receipt write holds the delivery without sending again', async () => {
-  const f = fixture();
-  f.setAcceptance(async () => { throw new Error('synthetic database interruption'); });
-  assert.equal((await f.process(base.id)).state, 'failed');
-  assert.equal((await f.process(base.id)).state, 'failed');
-  assert.equal(f.calls.sent.length, 1);
-  assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
-  assert.ok(!f.calls.logs.some(event => event.state === 'accepted'));
+  for (const [save, reason] of [
+    [async () => { throw new Error(`synthetic database interruption for ${base.recipientEmail}`); }, 'receipt-write-error'],
+    [async () => false, 'receipt-write-no-match'],
+  ]) {
+    const f = fixture();
+    const requests = captureZeptoMail(f);
+    f.setAcceptance(save);
+    assert.equal((await f.process(base.id)).state, 'failed');
+    assert.equal((await f.process(base.id)).state, 'failed');
+    assert.equal(requests.length, 1);
+    assert.equal(f.calls.accepted.length, 1);
+    assert.equal(f.calls.accepted[0].id, 'zeptomail:req-worker-fixture');
+    assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
+    assert.deepEqual(f.calls.logs.filter(event => event.event === 'mail.attempt-failed'), [
+      { event: 'mail.attempt-failed', deliveryId: base.id, reason },
+    ]);
+    assert.ok(!f.calls.logs.some(event => event.state === 'accepted'));
+    assert.doesNotMatch(JSON.stringify(f.calls.logs), /synthetic database|req-worker-fixture|@example\.invalid/);
+  }
 });
 
 test('eligibility outage releases its token, with final queue attempt recorded for review', async () => {
@@ -211,6 +251,7 @@ test('replaced attempt token cannot confirm success and aborted jobs do not send
   stale.setAcceptance(async () => false);
   stale.setFailure(async () => false);
   await assert.rejects(stale.process(base.id), /requires retry or review/);
+  assert.deepEqual(stale.calls.logs, [{ event: 'mail.attempt-failed', deliveryId: base.id, reason: 'receipt-write-no-match' }]);
   assert.ok(!stale.calls.logs.some(event => event.state === 'accepted'));
   const cancelled = fixture();
   const controller = new globalThis.AbortController(); controller.abort();

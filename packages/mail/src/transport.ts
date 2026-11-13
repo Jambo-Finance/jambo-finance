@@ -17,6 +17,16 @@ export type ZeptoMailSettings = Readonly<{
   replyToAddress?: string;
 }>;
 
+export class ZeptoMailAcknowledgmentError extends Error {
+  constructor(
+    message: string,
+    readonly reason: 'http-request' | 'http-status' | 'unreadable-acknowledgment' | 'invalid-acknowledgment',
+    readonly httpStatus?: number,
+  ) {
+    super(message);
+  }
+}
+
 const sendEndpoints = new Set([
   'https://cpaas.zoho.com/v1.1/email',
   'https://cpaas.zoho.eu/v1.1/email',
@@ -104,24 +114,24 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
         }),
       });
     } catch {
-      throw new Error('ZeptoMail request did not return a confirmation.');
+      throw new ZeptoMailAcknowledgmentError('ZeptoMail request did not return a confirmation.', 'http-request');
     }
     if (response.status !== 200) {
       void response.body?.cancel().catch(() => {});
-      throw new Error(`ZeptoMail returned HTTP ${response.status}.`);
+      throw new ZeptoMailAcknowledgmentError(`ZeptoMail returned HTTP ${response.status}.`, 'http-status', response.status);
     }
 
     let receipt: { data?: { code?: unknown }[]; request_id?: unknown } | null;
     try {
       receipt = await readReceipt(response, requestSignal) as typeof receipt;
     } catch {
-      throw new Error('ZeptoMail returned an unreadable receipt.');
+      throw new ZeptoMailAcknowledgmentError('ZeptoMail returned an unreadable receipt.', 'unreadable-acknowledgment', response.status);
     }
     const requestId = receipt?.request_id;
     if (!Array.isArray(receipt?.data) || receipt.data.length !== 1 || receipt.data[0]?.code !== 'EM_104'
       || typeof requestId !== 'string' || requestId.length > 512 - receiptPrefix.length
       || !/^[A-Za-z0-9._:-]+$/.test(requestId)) {
-      throw new Error('ZeptoMail did not return a valid acceptance receipt.');
+      throw new ZeptoMailAcknowledgmentError('ZeptoMail did not return a valid acceptance receipt.', 'invalid-acknowledgment', response.status);
     }
     // Preserve provider provenance alongside historical SES message IDs.
     return `${receiptPrefix}${requestId}`;

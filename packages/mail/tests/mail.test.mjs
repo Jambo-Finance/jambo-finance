@@ -5,7 +5,7 @@ import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
 import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, replayDelivery } from '../dist/queue.js';
 import { renderDeliveryEmail } from '../dist/render.js';
-import { createZeptoMailSender, readZeptoMailSettings } from '../dist/transport.js';
+import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
 
 const proofKey = Buffer.alloc(32, 7);
 const record = {
@@ -308,17 +308,25 @@ describe('ZeptoMail transport', () => {
   });
 
   test('ZeptoMail rejects failed, oversized and malformed receipts without retrying or leaking the body', async () => {
-    for (const [response, error] of [
-      [new Response('synthetic-private-marker', { status: 429 }), /HTTP 429/],
-      [new Response('synthetic-private-marker'), /unreadable receipt/],
-      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic', padding: 'x'.repeat(16_384) }), /unreadable receipt/],
-      [Response.json({ data: [{ code: 'EM_104' }] }), /valid acceptance receipt/],
-      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'synthetic-private-marker\n' }), /valid acceptance receipt/],
-      [Response.json({ data: [{ code: 'EM_105' }], request_id: 'req-synthetic' }), /valid acceptance receipt/],
+    for (const [response, reason, error] of [
+      [new Response('synthetic-private-marker', { status: 429 }), 'http-status', /HTTP 429/],
+      [new Response('synthetic-private-marker'), 'unreadable-acknowledgment', /unreadable receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic', padding: 'x'.repeat(16_384) }), 'unreadable-acknowledgment', /unreadable receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }] }), 'invalid-acknowledgment', /valid acceptance receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'synthetic-private-marker\n' }), 'invalid-acknowledgment', /valid acceptance receipt/],
+      [Response.json({ data: [{ code: 'EM_105' }], request_id: 'req-synthetic' }), 'invalid-acknowledgment', /valid acceptance receipt/],
     ]) {
       let calls = 0;
       const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => { calls++; return response; });
-      await assert.rejects(sender(syntheticMail), failure => error.test(failure.message) && !String(failure).includes('synthetic-private-marker'));
+      await assert.rejects(sender(syntheticMail), failure => {
+        assert.ok(failure instanceof ZeptoMailAcknowledgmentError);
+        assert.equal(failure.reason, reason);
+        assert.equal(failure.httpStatus, response.status);
+        assert.match(failure.message, error);
+        assert.doesNotMatch(String(failure) + JSON.stringify(failure), /synthetic-private-marker/);
+        assert.equal(failure.cause, undefined);
+        return true;
+      });
       assert.equal(calls, 1);
     }
   });
@@ -334,7 +342,9 @@ describe('ZeptoMail transport', () => {
     const controller = new AbortController();
     const attempt = sender(syntheticMail, controller.signal);
     controller.abort(new Error('synthetic-private-marker'));
-    await assert.rejects(attempt, { message: 'ZeptoMail request did not return a confirmation.' });
+    await assert.rejects(attempt, {
+      message: 'ZeptoMail request did not return a confirmation.', reason: 'http-request', httpStatus: undefined,
+    });
     assert.equal(calls, 1);
   });
 });

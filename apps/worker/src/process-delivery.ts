@@ -2,13 +2,17 @@ import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
 import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
-import type { EmailMessage } from '@jambo-finance/mail/transport';
+import { ZeptoMailAcknowledgmentError, type EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
 import type { SendPacer } from './rate-limit.js';
 
 export class DeliveryAttemptError extends Error {
   constructor() { super('Mail delivery attempt requires retry or review.'); }
 }
+const acknowledgmentFailureReasons: ReadonlySet<string> = new Set<ZeptoMailAcknowledgmentError['reason']>([
+  'http-request', 'http-status', 'unreadable-acknowledgment', 'invalid-acknowledgment',
+]);
+
 export type DeliveryProcessorOptions = Readonly<{
   repository: DeliveryRepository;
   deliveryKey: Buffer;
@@ -32,7 +36,13 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     const record = await options.repository.claim(deliveryId);
     if (record === 'review-required') return reviewOutcome();
     if (!record) return { deliveryId, state: 'already-terminal' };
-    const holdForReview = async (): Promise<DeliveryOutcome> => {
+    const holdForReview = async (reason: ZeptoMailAcknowledgmentError['reason'] | 'unconfirmed-acknowledgment'
+      | 'receipt-write-error' | 'receipt-write-no-match', httpStatus?: number): Promise<DeliveryOutcome> => {
+      try {
+        options.log?.({ event: 'mail.attempt-failed', deliveryId, reason,
+          ...(httpStatus !== undefined && Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599
+            ? { httpStatus } : {}) });
+      } catch { /* A diagnostic failure must not prevent the hold write. */ }
       // A failed hold write leaves the sending lease for claim recovery.
       if (!await options.repository.failed(record, 'transport-failed', true)) throw new DeliveryAttemptError();
       return reviewOutcome();
@@ -103,19 +113,23 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
         const timeout = AbortSignal.timeout(10_000);
         markStarted?.();
         providerId = await options.send(message, signal ? AbortSignal.any([signal, timeout]) : timeout);
-        if (!providerId || providerId.length > 512 || Array.from(providerId).some(character => {
-          const code = character.charCodeAt(0);
-          return code <= 31 || code === 127;
-        })) throw new DeliveryAttemptError();
-      } catch {
-        return holdForReview();
+      } catch (error) {
+        return error instanceof ZeptoMailAcknowledgmentError && acknowledgmentFailureReasons.has(error.reason)
+          ? holdForReview(error.reason, error.httpStatus)
+          : holdForReview('unconfirmed-acknowledgment');
       }
+      if (typeof providerId !== 'string' || !providerId || providerId.length > 512 || Array.from(providerId).some(character => {
+        const code = character.charCodeAt(0);
+        return code <= 31 || code === 127;
+      })) return holdForReview('invalid-acknowledgment');
+      let accepted: boolean;
       try {
-        if (!await options.repository.accepted(record, providerId)) throw new DeliveryAttemptError();
+        accepted = await options.repository.accepted(record, providerId);
       } catch {
         // The attempt-token guard preserves a receipt if its write committed.
-        return holdForReview();
+        return holdForReview('receipt-write-error');
       }
+      if (!accepted) return holdForReview('receipt-write-no-match');
       options.log?.({ event: 'mail.outcome', deliveryId, state: 'accepted' });
       return { deliveryId, state: 'accepted' };
     };

@@ -10,5 +10,7 @@ export interface DeliveryRepository {
   skipped(record: DeliveryRecord, reason: DeliverySkipReason): Promise<boolean>;
   failed(record: DeliveryRecord, code: DeliveryFailureCode, terminal: boolean): Promise<boolean>;
 }
-export type SafeLog = (event: Readonly<{ event: string; deliveryId?: string; state?: DeliveryOutcome['state']; reason?: string }>) => void;
+export type SafeLog = (event: Readonly<{
+  event: string; deliveryId?: string; state?: DeliveryOutcome['state']; reason?: string; httpStatus?: number;
+}>) => void;
 export type MailSender = (message: EmailMessage, signal?: AbortSignal) => Promise<string | undefined>;
