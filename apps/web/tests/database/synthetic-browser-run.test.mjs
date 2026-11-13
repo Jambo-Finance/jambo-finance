@@ -237,12 +237,12 @@ describe('Disposable browser database', () => {
 });
 
 async function connectedAuthCase(args) {
-  // Explicit existing-local-DB browser test; never imported by a product route.
+  // Explicit local browser fixture; never imported by a product route.
   const { default: assert } = await import('node:assert/strict');
   const { Buffer } = await import('node:buffer');
   const { default: console } = await import('node:console');
   const { randomBytes, randomUUID } = await import('node:crypto');
-  const { mkdtemp, writeFile } = await import('node:fs/promises');
+  const { mkdtemp, readFile, writeFile } = await import('node:fs/promises');
   const { default: http } = await import('node:http');
   const { default: net } = await import('node:net');
   const { default: path } = await import('node:path');
@@ -288,7 +288,7 @@ async function connectedAuthCase(args) {
   const lostLockReceipts = new Set();
   const caseRequestId = randomUUID();
   let run, local, bridge, failure, currentPlanKey = 'founder-1', prepared = false, preparing;
-  let testInputsPath;
+  let testInputsPath, creatingClientCase;
   let disposableDatabase, disposableFlow, neonFlow;
   const activeRequests = new Set();
   let stopping = false;
@@ -312,6 +312,18 @@ async function connectedAuthCase(args) {
       console.log(JSON.stringify({ status: 'restricted-neon-browser-ready', target: 'development', liveEmailsSent: false }));
     } else if (disposableMode) {
       disposableDatabase = await createDisposableCaseDatabase();
+      const { ownerPool, settings } = getDisposableCaseDatabase(disposableDatabase);
+      const { buildGeneralSupportMailGrantStatements } = await import('../../scripts/general-support-mail-permissions.mjs');
+      const { buildCaseNotificationGrantStatements } = await import('../../scripts/case-notification-permissions.mjs');
+      const queueSql = await readFile(path.join(app, 'migrations/drafts/application-jobs.sql'), 'utf8');
+      await ownerPool.query(queueSql);
+      for (const statement of buildGeneralSupportMailGrantStatements(settings.runtimeRole, 'web')) await ownerPool.query(statement);
+      for (const statement of buildCaseNotificationGrantStatements(settings.runtimeRole, 'web')) await ownerPool.query(statement);
+      // Run the real enqueue path with a run-scoped key and no worker wake target.
+      process.env.PUBLIC_APP_ORIGIN = origin;
+      process.env.MAIL_DELIVERY_KEY = randomBytes(32).toString('base64');
+      delete process.env.MAIL_WAKE_SOCKET_PATH;
+      delete process.env.MAIL_WAKE_RELAY_SECRET;
       disposableFlow = await createDisposableBrowserFlow(disposableDatabase, { origin, onProgress });
       console.log(JSON.stringify({ status: 'owned-disposable-ready', ...getDisposableCaseDatabase(disposableDatabase).metadata }));
     } else run = await beginSyntheticBrowserRun({ origin, onProgress });
@@ -403,11 +415,15 @@ async function connectedAuthCase(args) {
         : await registerSyntheticBrowserSession({ run, auth, headers });
       registered.set(person.key, person.userId);
       if (person.key === 'client' && !caseIds.length) {
-        const created = await runtime.createTaxFilingCase(headers, {
-          taxYear: 2026, serviceCode: 'individual_return', creationRequestId: caseRequestId,
-        }, policy);
-        caseIds.push(created.taxFilingCase.id);
-        if (neonFlow) await neonFlow.recordCase(created.taxFilingCase.id);
+        // Automatic onboarding and the readiness control can adopt the same client together.
+        creatingClientCase ??= (async () => {
+          const { taxFilingCase } = await runtime.createTaxFilingCase(headers, {
+            taxYear: 2026, serviceCode: 'individual_return', creationRequestId: caseRequestId,
+          }, policy);
+          if (neonFlow) await neonFlow.recordCase(taxFilingCase.id);
+          caseIds.push(taxFilingCase.id);
+        })().finally(() => { creatingClientCase = undefined; });
+        await creatingClientCase;
       }
       await manifest();
       return person;
@@ -568,14 +584,15 @@ async function connectedAuthCase(args) {
       }
       if (disposableDatabase) {
         const owned = getDisposableCaseDatabase(disposableDatabase);
-        let accounts = null, messages = null, countFailure;
+        let accounts = null, messages = null, queuedCaseNotices = null, countFailure;
         try {
           accounts = Number((await owned.ownerPool.query('SELECT count(*) AS n FROM public."user"')).rows[0].n);
           messages = Number((await owned.ownerPool.query('SELECT count(*) AS n FROM public.tax_filing_case_message')).rows[0].n);
+          queuedCaseNotices = Number((await owned.ownerPool.query("SELECT count(*) AS n FROM public.mail_delivery WHERE kind='case-reply' AND state='pending'")).rows[0].n);
         } catch (error) { countFailure = error; }
         finally { await closeDisposableCaseDatabase(disposableDatabase); }
         await assertDisposableCaseDatabaseClosed(disposableDatabase);
-        const result = { status: 'owned-disposable-removed', tables: owned.tables.length, accounts, messages };
+        const result = { status: 'owned-disposable-removed', tables: owned.tables.length, accounts, messages, queuedCaseNotices };
         await writeFile(path.join(runDirectory, 'cleanup.json'), JSON.stringify(result, null, 2) + '\n', { mode: 0o600 });
         console.log(JSON.stringify(result));
         if (countFailure) throw new Error('Owned fixture stopped, but diagnostic counts could not be read.');
