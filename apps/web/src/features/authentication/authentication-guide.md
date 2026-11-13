@@ -919,9 +919,9 @@ duplicate signup also reserve the cooldown without sending mail. A neutral
 reservation cannot suppress the first real signup. The existing `rate_limit`
 table stores an HMAC key in a separate namespace. The existing Neon runtime role
 has the necessary permissions. No schema change was needed. An uncertain mail
-send logs only the same opaque reference passed to the ZeptoMail Agent for
-correlation. The exact cause of the owner’s earlier missing receipt remains
-unconfirmed.
+send logs the opaque Agent reference, elapsed time, failure stage, HTTP status
+when present, and bounded receipt checks. It excludes recipient, code, token,
+provider request ID and raw response.
 
 Run `pnpm test authentication-client` and `pnpm --filter @jambo-finance/web
 test:auth email-otp`. This pass verified 321 offline and 35 native checks,
@@ -941,9 +941,20 @@ mail handoff. Two immediate concurrent resends returned 429
 `EMAIL_VERIFICATION_RESEND_LIMITED` with 28 and 29 seconds in `Retry-After`.
 Read-only Neon checks confirmed the blocked requests preserved the same live
 code, account identity, verification status and credential counts. No code
-was submitted and no account was reset. The cause of the missing acceptance
-receipt remains unverified. The separate commit candidate passed 36 native
-OTP checks, 315 offline Auth checks, TypeScript and scoped lint.
+was submitted and no account was reset. The separate commit candidate passed
+36 native OTP checks, 315 offline Auth checks, TypeScript and scoped lint.
+
+At 13:56 Pacific, one instrumented resend reproduced the 503 in 2.87 seconds.
+ZeptoMail responded in 378 ms with HTTP 201, one `EM_104` entry and a valid
+request ID. The strict HTTP 200 check caused the false failure. Both rapid
+retries returned 429 with 28 and 29 seconds in `Retry-After`. The parser now
+accepts 200 and 201 with the same validated receipt. The existing Web email
+sender tests replay both accepted statuses and reject 202 and invalid 201
+receipts. The native suite passed all 36 checks on disposable PostgreSQL and
+removed the fixture. At 15:55 Pacific, the corrected ngrok runtime returned
+200 in 1.974 seconds for one resend, then two 429s with `Retry-After: 29`. No
+cookies were issued and no acceptance warning was emitted. This confirms
+provider acceptance through the app. Inbox delivery for this send is unverified.
 
 The redundant page was `/setup-complete`, not `/api/onboarding/status`. The status API still supplies current server facts used by onboarding and protected-resource admission. Required email, authenticator, exact recovery-batch acknowledgement and normal account/session checks are unchanged.
 

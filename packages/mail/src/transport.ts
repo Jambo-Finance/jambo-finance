@@ -17,11 +17,17 @@ export type ZeptoMailSettings = Readonly<{
   replyToAddress?: string;
 }>;
 
+type ZeptoMailReceiptChecks = Readonly<{
+  code: 'EM_101' | 'EM_104' | 'other' | null;
+  validRequestId: boolean;
+}>;
+
 export class ZeptoMailAcknowledgmentError extends Error {
   constructor(
     message: string,
     readonly reason: 'http-request' | 'http-status' | 'unreadable-acknowledgment' | 'invalid-acknowledgment',
     readonly httpStatus?: number,
+    readonly receiptChecks?: ZeptoMailReceiptChecks,
   ) {
     super(message);
   }
@@ -116,7 +122,7 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
     } catch {
       throw new ZeptoMailAcknowledgmentError('ZeptoMail request did not return a confirmation.', 'http-request');
     }
-    if (response.status !== 200) {
+    if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       throw new ZeptoMailAcknowledgmentError(`ZeptoMail returned HTTP ${response.status}.`, 'http-status', response.status);
     }
@@ -128,10 +134,19 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
       throw new ZeptoMailAcknowledgmentError('ZeptoMail returned an unreadable receipt.', 'unreadable-acknowledgment', response.status);
     }
     const requestId = receipt?.request_id;
-    if (!Array.isArray(receipt?.data) || receipt.data.length !== 1 || receipt.data[0]?.code !== 'EM_104'
-      || typeof requestId !== 'string' || requestId.length > 512 - receiptPrefix.length
-      || !/^[A-Za-z0-9._:-]+$/.test(requestId)) {
-      throw new ZeptoMailAcknowledgmentError('ZeptoMail did not return a valid acceptance receipt.', 'invalid-acknowledgment', response.status);
+    const code = Array.isArray(receipt?.data) && receipt.data.length === 1 ? receipt.data[0]?.code : undefined;
+    const validRequestId = typeof requestId === 'string' && requestId.length <= 512 - receiptPrefix.length
+      && /^[A-Za-z0-9._:-]+$/.test(requestId);
+    const receiptChecks: ZeptoMailReceiptChecks = {
+      code: code === 'EM_101' || code === 'EM_104' ? code : typeof code === 'string' ? 'other' : null,
+      validRequestId,
+    };
+    // The live Send Email API also returned 201 with a valid EM_104 receipt.
+    if (response.status !== 200 && response.status !== 201) {
+      throw new ZeptoMailAcknowledgmentError(`ZeptoMail returned HTTP ${response.status}.`, 'http-status', response.status, receiptChecks);
+    }
+    if (code !== 'EM_104' || !validRequestId) {
+      throw new ZeptoMailAcknowledgmentError('ZeptoMail did not return a valid acceptance receipt.', 'invalid-acknowledgment', response.status, receiptChecks);
     }
     // Preserve provider provenance alongside historical SES message IDs.
     return `${receiptPrefix}${requestId}`;

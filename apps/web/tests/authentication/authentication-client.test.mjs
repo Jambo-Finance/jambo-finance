@@ -2650,6 +2650,7 @@ async function registerClientChecks() {
         new Function('module', 'exports', 'require', compiled.outputText)(loaded, loaded.exports, name => {
           if (name === 'server-only') return {};
           if (name === '@jambo-finance/mail/components/guiding-thread-email') return load(portableComponentPath);
+          if (name === '@jambo-finance/mail/transport') return { ZeptoMailAcknowledgmentError: class extends Error {} };
           if (name.startsWith('.')) {
             const candidate = path.resolve(path.dirname(filename), name);
             if (candidate === transportPath) return { async sendEmail(message) {
@@ -5434,6 +5435,7 @@ async function registerClientChecks() {
 
     function fixture(overrides = {}) {
       const requests = [];
+      const warnings = [];
       let handler = async () => accepted('req-synthetic');
       const env = {
         ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
@@ -5464,22 +5466,23 @@ async function registerClientChecks() {
       const authenticationDependencies = {
         'server-only': {},
         'node:crypto': { randomUUID },
+        '@jambo-finance/mail/transport': transport.exports,
         '../email': loaded.exports,
         '../../email/copy': { getEmailContent() {}, getEmailVerificationCodeContent() {} },
         '../../email/render': { async renderEmail() {
           return { subject: 'Synthetic Auth subject', text: 'Synthetic Auth body' };
         } },
       };
-      new Function('exports', 'module', 'require', compiledAuthentication.outputText)(
+      new Function('exports', 'module', 'require', 'console', compiledAuthentication.outputText)(
         authentication.exports, authentication, specifier => {
           assert.ok(Object.hasOwn(authenticationDependencies, specifier), 'Unexpected Auth mail dependency');
           return authenticationDependencies[specifier];
-        },
+        }, { warn: warning => warnings.push(warning) },
       );
-      return { ...loaded.exports, ...authentication.exports, requests, setHandler(value) { handler = value; } };
+      return { ...loaded.exports, ...authentication.exports, requests, warnings, setHandler(value) { handler = value; } };
     }
 
-    const accepted = requestId => globalThis.Response.json({ data: [{ code: 'EM_104' }], request_id: requestId });
+    const accepted = (requestId, status = 200) => globalThis.Response.json({ data: [{ code: 'EM_104' }], request_id: requestId }, { status });
 
     const message = {
       to: 'recipient@example.invalid',
@@ -5564,6 +5567,46 @@ async function registerClientChecks() {
       f.setHandler(async () => accepted('req-confirmed-retry'));
       assert.equal(await f.sendEmail(message), 'zeptomail:req-confirmed-retry');
       assert.equal(f.requests.length, 2);
+    });
+
+    test('the observed ZeptoMail 201 receipt confirms an OTP send just like the documented 200', async () => {
+      for (const status of [200, 201]) {
+        const f = fixture();
+        f.setHandler(async () => accepted('req-synthetic', status));
+        await f.sendEmailVerificationOTP({ email: message.to, otp: '012345', type: 'email-verification' });
+        assert.equal(f.requests.length, 1);
+        assert.deepEqual(f.warnings, []);
+      }
+    });
+
+    test('OTP acknowledgment warnings retain only safe diagnostics and correlate one send', async () => {
+      const cases = [
+        [() => accepted('private-request-id', 202), 'http-status', 202, { code: 'EM_104', validRequestId: true }],
+        [() => globalThis.Response.json({ data: [{ code: 'private-provider-code' }], request_id: 'private request id' }),
+          'invalid-acknowledgment', 200, { code: 'other', validRequestId: false }],
+        [() => globalThis.Response.json({ data: [{ code: 'EM_104' }] }, { status: 201 }),
+          'invalid-acknowledgment', 201, { code: 'EM_104', validRequestId: false }],
+        [() => globalThis.Response.json({ data: [{ code: 'EM_101' }], request_id: 'private-request-id' }, { status: 201 }),
+          'invalid-acknowledgment', 201, { code: 'EM_101', validRequestId: true }],
+        [() => new globalThis.Response('private-response-body', { status: 503 }), 'http-status', 503],
+        [() => new globalThis.Response('private-response-body'), 'unreadable-acknowledgment', 200],
+        [() => { throw new Error('private-network-error'); }, 'http-request'],
+      ];
+      const prefix = 'Signup verification mail acceptance unconfirmed ';
+      for (const [reply, reason, httpStatus, receiptChecks] of cases) {
+        const f = fixture();
+        f.setHandler(reply);
+        await assert.rejects(f.sendEmailVerificationOTP({ email: message.to, otp: '012345', type: 'email-verification' }));
+        assert.equal(f.requests.length, 1);
+        assert.equal(f.warnings.length, 1);
+        const [warning] = f.warnings;
+        assert.ok(warning.startsWith(prefix));
+        assert.doesNotMatch(warning, /private[- ]|recipient@example|012345|synthetic-authentication-key/);
+        const { elapsedMs, ...diagnostic } = JSON.parse(warning.slice(prefix.length));
+        assert.ok(Number.isInteger(elapsedMs) && elapsedMs >= 0);
+        assert.deepEqual(diagnostic, { clientReference: f.requests[0].payload.client_reference, reason,
+          ...(httpStatus === undefined ? {} : { httpStatus }), ...(receiptChecks ? { receiptChecks } : {}) });
+      }
     });
 
     test('sending remains pending until the ZeptoMail API confirms the request', async () => {
@@ -6080,6 +6123,7 @@ async function registerPasswordResetChecks() {
       const loaded = { exports: {} };
       const dependencies = {
         'server-only': {},
+        '@jambo-finance/mail/transport': { ZeptoMailAcknowledgmentError: class extends Error {} },
         '../../email/copy': { getEmailContent(template, locale) {
           calls.push({ type: 'content', template, locale });
           return { template, locale };

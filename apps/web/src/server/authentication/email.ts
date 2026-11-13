@@ -1,6 +1,7 @@
 import 'server-only';
 
 import { randomUUID } from 'node:crypto';
+import { ZeptoMailAcknowledgmentError } from '@jambo-finance/mail/transport';
 import type { BetterAuthOptions } from 'better-auth';
 import type { EmailOTPOptions } from 'better-auth/plugins/email-otp';
 import { getEmailContent, getEmailVerificationCodeContent } from '../../email/copy';
@@ -65,11 +66,19 @@ export async function sendEmailVerificationOTP(
     sentAt: new Date(),
   });
   const clientReference = randomUUID();
+  const startedAt = performance.now();
   try {
     await sendEmail({ to: data.email, ...message, omitReplyTo: true, clientReference });
   } catch (error) {
     // The Agent can look up this attempt even if its HTTP receipt was lost.
-    console.warn('Signup verification mail acceptance unconfirmed', { clientReference });
+    const acknowledgment = error instanceof ZeptoMailAcknowledgmentError ? error : undefined;
+    console.warn(`Signup verification mail acceptance unconfirmed ${JSON.stringify({
+      clientReference,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      reason: acknowledgment?.reason ?? 'send-failed',
+      httpStatus: acknowledgment?.httpStatus,
+      receiptChecks: acknowledgment?.receiptChecks,
+    })}`);
     throw error;
   }
 }
