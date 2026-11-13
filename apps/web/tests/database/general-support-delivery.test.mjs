@@ -613,7 +613,7 @@ describe('Notifications', () => {
       }
     });
 
-    await t.test('production guest HTTP issues, redeems, consumes and uses one ticket without account authority', async () => {
+    await t.test('production guest HTTP issues, redeems, consumes and uses one ticket without account authority', async guestTest => {
       const authCounts = async () => (await owner.query(`SELECT
       (SELECT count(*)::int FROM "user") AS users,(SELECT count(*)::int FROM session) AS sessions,
       (SELECT count(*)::int FROM account) AS accounts,(SELECT count(*)::int FROM two_factor) AS factors,
@@ -656,7 +656,14 @@ describe('Notifications', () => {
       const created = await send('create', creationInput), repeated = await send('create', creationInput);
       assert.equal(created.ticketCreated, true); assert.equal(created.ticketId, verified.binding.ticketId); assert.equal(repeated.eventId, created.eventId);
       const view = await send('read', { ticketId: created.ticketId }); assert.equal(view.messages.length, 1);
+      const threadRequest = { ticketId: created.ticketId, includeThread: true };
+      const bundled = await send('status', threadRequest);
+      assert.deepEqual(bundled.binding, verified.binding);
+      assert.deepEqual([bundled.ticket, bundled.messages, bundled.nextAfter], [view.ticket, view.messages, view.nextAfter]);
       for (const key of ['viewerUserId', 'viewerSessionId', 'userId', 'guestId', 'proofId', 'codeDigest', 'browserDigest']) assert.ok(!JSON.stringify(view).includes(`"${key}"`));
+      const wrongTicket = await send('status', { ticketId: randomUUID(), includeThread: true });
+      assert.equal(Object.hasOwn(wrongTicket, 'ticket'), false);
+      assert.equal(Object.hasOwn(wrongTicket, 'messages'), false);
       assert.equal((await send('read', { ticketId: randomUUID() }, 403)).code, 'GENERAL_GUEST_ACCESS_REQUIRED');
       await send('reply', { ticketId: created.ticketId, body: 'Synthetic requester follow-up', requestId: randomUUID(), expectedBinding: verified.binding });
       await replyStaff(created.ticketId);
@@ -666,6 +673,93 @@ describe('Notifications', () => {
       const guestNotices = await notices(created.ticketId);
       assert.deepEqual(guestNotices.map(row => row.kind), ['received', 'staff-reply', 'resolved']);
       for (const notice of guestNotices) { assert.equal(notice.requester_user_id, null); assert.equal(notice.locale, 'sw'); assert.equal(notice.recipient_email, challengeInput.email); assert.equal(notice.origin, environment.PUBLIC_APP_ORIGIN); }
+      if (process.env.JAMBO_GUEST_NATIVE_PERFORMANCE === '1') {
+        await guestTest.test('time guest first-page requests on the restricted runtime', async benchmark => {
+          const methods = {
+            async legacy() {
+              const status = await send('status', { ticketId: created.ticketId });
+              assert.deepEqual(status.binding, verified.binding);
+              return send('read', { ticketId: created.ticketId });
+            },
+            combined: () => send('status', threadRequest),
+          };
+          const connect = pool.connect;
+          let checkouts;
+          pool.connect = function (callback) {
+            if (!checkouts) return connect.call(this, callback);
+            const samples = checkouts, start = performance.now();
+            const record = () => samples.push(performance.now() - start);
+            if (typeof callback !== 'function') return connect.call(this).finally(record);
+            return connect.call(this, (error, client, release) => { record(); callback(error, client, release); });
+          };
+          benchmark.after(() => { pool.connect = connect; });
+          const round = value => Math.round(value * 1000) / 1000;
+          const cohorts = [];
+          for (const length of ['ordinary', 'long']) {
+            if (length === 'long') {
+              await owner.query(`INSERT INTO general_support_message(ticket_id,message_number,author_guest_id,author_role,request_id,body)
+                SELECT ticket.id,n,ticket.requester_guest_id,'guest',gen_random_uuid(),'Synthetic guest timing message'
+                FROM general_support_ticket ticket CROSS JOIN generate_series(4,60) n WHERE ticket.id=$1`, [created.ticketId]);
+              await owner.query('UPDATE general_support_ticket SET last_message_number=60 WHERE id=$1', [created.ticketId]);
+            }
+            const count = length === 'ordinary' ? 3 : 25;
+            for (const workload of Object.values(methods)) assert.equal((await workload()).messages.length, count);
+            for (const poolState of ['warm', 'coldPool']) {
+              const samples = { legacy: [], combined: [] };
+              const failures = { legacy: 0, combined: 0 };
+              for (let index = 0; index < 20; index++) {
+                for (const method of index % 2 ? ['combined', 'legacy'] : ['legacy', 'combined']) {
+                  if (poolState === 'coldPool') {
+                    while (pool.idleCount) (await pool.connect()).release(true);
+                    assert.equal(pool.totalCount, 0);
+                  } else assert.ok(pool.idleCount > 0);
+                  checkouts = [];
+                  const started = performance.now();
+                  const observed = runtime.observe(methods[method]);
+                  const result = await observed.done;
+                  const elapsedMs = performance.now() - started;
+                  if (result.ok && result.value.messages.length === count) samples[method].push({ elapsedMs,
+                    statements: observed.queries.length, poolWaitMs: checkouts.reduce((total, value) => total + value, 0) });
+                  else failures[method]++;
+                  checkouts = undefined;
+                }
+              }
+              for (const [method, rows] of Object.entries(samples)) {
+                const stats = Object.fromEntries(['elapsedMs', 'statements', 'poolWaitMs'].map(field => {
+                  const values = rows.map(row => row[field]).sort((a, b) => a - b);
+                  const percentile = fraction => values.length ? round(values[Math.ceil(values.length * fraction) - 1]) : null;
+                  return [field, { p50: percentile(0.5), p95: percentile(0.95) }];
+                }));
+                cohorts.push({ length, poolState, method, samples: rows.length, failures: failures[method], ...stats });
+              }
+            }
+          }
+          const blocker = await owner.connect();
+          let waiting, observedLockWaitMs;
+          try {
+            await blocker.query('BEGIN');
+            await blocker.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [created.ticketId]);
+            waiting = runtime.observe(methods.combined);
+            const deadline = performance.now() + 2_000;
+            let blocked = false;
+            while (performance.now() < deadline && !blocked) {
+              for (const pid of waiting.pids) {
+                const { rows: [row] } = await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [blocker.processID, pid]);
+                if (row.blocked) { blocked = true; break; }
+              }
+              if (!blocked) await delay(10);
+            }
+            assert.ok(blocked, 'The independent ticket lock must block the bundled first page');
+            const started = performance.now(); await delay(40); observedLockWaitMs = round(performance.now() - started);
+          } finally {
+            try { await blocker.query('ROLLBACK'); } finally { blocker.release(); }
+          }
+          assert.equal((await waiting.done).ok, true);
+          benchmark.diagnostic(`GUEST_NATIVE_PERFORMANCE ${JSON.stringify({ cohorts, observedLockWaitMs,
+            scope: 'Same restricted guest handler and fixture, legacy request sequence and combined request. Cold pool empties app connections. Timed samples are uncontended.' })}`);
+          assert.ok(cohorts.every(cohort => cohort.failures === 0 && cohort.samples === 20));
+        });
+      }
       assert.equal((await send('close', { expectedBinding: verified.binding, requestId: randomUUID() })).state, 'required');
       const work = processor(); assert.equal((await work.process(guestNotices[0].id)).state, 'accepted'); assert.equal(work.messages.length, 1);
       assert.ok(work.messages[0].html.includes(`${environment.PUBLIC_APP_ORIGIN}/sw/support/${created.ticketId}`));

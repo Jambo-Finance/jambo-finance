@@ -21,7 +21,7 @@ function sameBinding(a: Binding | null, b: Binding | null) {
   return !!a && !!b && a.userId === b.userId && a.sessionId === b.sessionId && a.generation === b.generation
     && a.mode === b.mode && a.manageAccess === b.manageAccess;
 }
-type Perform = (target: 'composer' | 'heading', action: () => Promise<unknown>, confirmed?: boolean) => Promise<unknown>;
+type Perform = (target: 'composer' | 'heading', action: () => Promise<unknown>, confirmed?: boolean) => Promise<void>;
 
 export function StaffGeneralSupportPage({ ticketId }: { ticketId?: string }) {
   const { controller, locale, state: workspaceState } = useWorkspace();
@@ -110,6 +110,7 @@ function SupportPage({ parent, locale, mode, ticketId }: {
     if (current.phase === 'ready' && current.uncertain && !current.busy && !document.hidden
       && sameBinding(current.binding, state.binding) && sameBinding(parent.binding(), state.binding)) retryButton.current?.focus();
   }, [controller, parent, state.binding, state.uncertain, state.busy]);
+  const base = mode === 'staff' ? '/staff/work/general-support' : '/account/support';
   const perform: Perform = async (target, action, confirmed = true) => {
     const before = controller.getSnapshot(), bound = before.binding, boundary = focusBoundary.current;
     const result = await action();
@@ -118,13 +119,17 @@ function SupportPage({ parent, locale, mode, ticketId }: {
       || current.phase !== 'ready' || current.busy || current.loadingMore || current.uncertain || current.refreshRequired
       || !sameBinding(current.binding, bound) || !sameBinding(parent.binding(), bound)
       || (confirmed && current.notice !== 'saved')
-      || (!confirmed && current.notice !== null && current.notice !== 'saved')) return typeof result === 'string' ? null : result;
+      || (!confirmed && current.notice !== null && current.notice !== 'saved')) return;
+    if (typeof result === 'string') {
+      if (bound.mode === 'requester' && current.binding === bound && !current.ticketId && !privateContent.current.hidden) {
+        router.push(`${base}/${result}`);
+      }
+      return;
+    }
     focusIntent.current = { binding: bound, target, boundary };
     setFocusRevision(value => value + 1);
-    return result;
   };
   const labels = generalSupportLabels[locale];
-  const base = mode === 'staff' ? '/staff/work/general-support' : '/account/support';
   const ready = state.phase === 'ready' && state.binding !== null;
   const busy = state.busy || state.loadingMore || state.uncertain || state.refreshRequired || state.notice === 'changed';
   return <section className='general-support' data-general-support-mode={mode} aria-busy={state.phase === 'loading' || state.busy || state.loadingMore}>
@@ -136,34 +141,40 @@ function SupportPage({ parent, locale, mode, ticketId }: {
     {state.notice && state.notice !== 'saved' && <p role='alert' className='support-notice'>{labels[state.notice]}</p>}
     {state.notice === 'saved' && <p role='status'>{labels.saved}</p>}
     {state.uncertain && <div className='support-notice' role='alert'><p>{labels.uncertain}</p>
-      <div className='support-actions'><Button ref={retryButton} disabled={state.busy} onClick={() => {
-        void perform('composer', () => controller.retry()).then(id => { if (typeof id === 'string') router.push(`${base}/${id}`); });
-      }}>{labels.retry}</Button>
+      <div className='support-actions'><Button ref={retryButton} disabled={state.busy}
+        onClick={() => void perform('composer', () => controller.retry())}>{labels.retry}</Button>
         <Button variant='secondary' disabled={state.busy} onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.discard}</Button></div>
     </div>}
     <div ref={privateContent} hidden={!ready}>
       {ready && <>
         <div className='support-toolbar'>
-          <Button variant='secondary' disabled={state.busy} onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.refresh}</Button>
+          <Button variant='secondary' disabled={state.busy || state.uncertain || state.history === 'loading'}
+            onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.refresh}</Button>
           {state.binding?.manageAccess && !ticketId && <Button variant='secondary' disabled={busy}
             onClick={() => state.accessOpen ? controller.closeAccess() : void controller.loadAccess()}>
             {state.accessOpen ? labels.closeAccess : labels.manageAccess}</Button>}
         </div>
         {state.accessOpen && <AccessPanel state={state} controller={controller} labels={labels} disabled={busy} perform={perform} />}
         {state.view ? <TicketDetail state={state} controller={controller} labels={labels} locale={locale} disabled={busy} perform={perform} /> : <>
-          {mode === 'requester' && <CreateRequest state={state} controller={controller} labels={labels} base={base} disabled={busy} />}
+          {mode === 'requester' && <CreateRequest state={state} controller={controller} labels={labels} disabled={busy}
+            onCreate={() => void perform('composer', () => controller.create())} />}
           <section className='support-list-section' aria-labelledby='general-support-list-title'>
             <h2 id='general-support-list-title' tabIndex={-1} data-support-focus='heading'>{mode === 'staff' ? labels.inbox : labels.history}</h2>
-            {!state.tickets.length ? <p className='support-empty'>{labels.empty}</p> : <ul className='support-list'>
-              {state.tickets.map(ticket => <li key={ticket.id}>
-                <Link href={`${base}/${ticket.id}`} className='support-ticket-link'>
-                  <strong>{ticket.subject}</strong><span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
-                  {mode === 'staff' && <span>{labels.requester}: {ticket.requester.fullName ?? labels.nameUnavailable}</span>}
-                  {mode === 'staff' && <span>{labels.assignedTo}: <StaffName person={ticket.assignee} labels={labels} /></span>}
-                  <span className='support-secondary'>{labels.updated}: <Timestamp value={ticket.updatedAt} locale={locale} /></span>
-                </Link>
-              </li>)}
-            </ul>}
+            {state.history === 'loading' && <p role='status'>{labels.loading}</p>}
+            {state.history === 'unavailable' && !state.busy && !state.uncertain && state.notice !== 'saved'
+              && <p role='alert'>{labels.unavailable}</p>}
+            {(mode === 'staff' || state.history === 'ready') && (!state.tickets.length
+              ? <p className='support-empty'>{labels.empty}</p>
+              : <ul className='support-list'>
+                {state.tickets.map(ticket => <li key={ticket.id}>
+                  <Link href={`${base}/${ticket.id}`} className='support-ticket-link'>
+                    <strong>{ticket.subject}</strong><span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
+                    {mode === 'staff' && <span>{labels.requester}: {ticket.requester.fullName ?? labels.nameUnavailable}</span>}
+                    {mode === 'staff' && <span>{labels.assignedTo}: <StaffName person={ticket.assignee} labels={labels} /></span>}
+                    <span className='support-secondary'>{labels.updated}: <Timestamp value={ticket.updatedAt} locale={locale} /></span>
+                  </Link>
+                </li>)}
+              </ul>)}
             {state.nextAfterId && <Button variant='secondary' disabled={busy} onClick={() => void controller.moreTickets()}>{labels.loadMore}</Button>}
           </section>
         </>}
@@ -183,17 +194,12 @@ function MessageAuthor({ message, viewer, labels }: { message: Message; viewer: 
   const role = author.role === 'admin' ? labels.admin : author.role === 'staff' ? labels.staff : labels.requester;
   return <><strong>{author.fullName ?? labels.nameUnavailable}</strong><span>{role}{author.userId === viewer ? ` · ${labels.you}` : ''}</span></>;
 }
-function CreateRequest({ state, controller, labels, base, disabled }: {
-  state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; base: string; disabled: boolean;
+function CreateRequest({ state, controller, labels, disabled, onCreate }: {
+  state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; disabled: boolean; onCreate(): void;
 }) {
-  const router = useRouter();
   return <section className='support-compose'><h2>{labels.newRequest}</h2>
     <form name='general-support-create' onSubmit={event => {
-      event.preventDefault();
-      const binding = controller.getSnapshot().binding;
-      void controller.create().then(id => {
-        if (id && controller.getSnapshot().phase === 'ready' && controller.getSnapshot().binding === binding) router.push(`${base}/${id}`);
-      });
+      event.preventDefault(); onCreate();
     }}>
       <TextField name='subject' label={labels.subject} required maxLength={512} disabled={disabled} autoComplete='off'
         value={state.subject} onChange={event => controller.edit({ subject: event.target.value })} />

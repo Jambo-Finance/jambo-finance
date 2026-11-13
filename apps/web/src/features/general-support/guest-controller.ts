@@ -150,8 +150,11 @@ export function createGuestSupportController(port: GuestClient, options: {
       update({ phase: 'ticket', view: { ...value, messages }, loadingMore: false, refreshRequired: false });
     } catch (error) { if (active('read', request)) failure(error); }
   }
-  async function adopt(value: GuestStatus, started: number) {
-    if (!installClock(value, started)) return;
+  async function adopt(value: GuestStatus | GuestView, started: number, isActive: () => boolean, bundledTicketId?: string) {
+    const view = 'ticket' in value ? value : null;
+    if (view && (!bundledTicketId || view.state !== 'active' || !view.ticketCreated
+      || view.binding?.ticketId !== bundledTicketId || view.ticket.id !== bundledTicketId)) { denied('bindingChanged'); return; }
+    if (!installClock(value, started) || !isActive()) return;
     if (value.state === 'required') { update({ phase: 'required', binding: null, challenge: null, ticketCreated: false }); return; }
     if (value.state === 'challenge') {
       update({ phase: 'challenge', binding: null, challenge: value.challenge, ticketCreated: false,
@@ -164,24 +167,28 @@ export function createGuestSupportController(port: GuestClient, options: {
         view: null, email: '', code: '', subject: '', body: '', notice: 'bindingChanged' }); return;
     }
     targetTicketId = value.binding.ticketId;
-    update({ phase: value.ticketCreated ? 'checking' : 'compose', binding: value.binding, challenge: null,
-      ticketCreated: value.ticketCreated, code: '' });
-    if (value.ticketCreated) await read();
+    if (view?.nextAfter === '0') { clear('unavailable', 'unavailable'); return; }
+    update({ phase: view ? 'ticket' : value.ticketCreated ? 'checking' : 'compose', binding: value.binding, challenge: null,
+      ticketCreated: value.ticketCreated, view, code: '' });
+    if (value.ticketCreated && !view && isActive()) await read();
   }
   async function refresh(): Promise<GuestOutcome | null> {
     clear('checking'); const request = start('status');
+    const isActive = () => active('status', request);
     try {
-      const value = await port.request('status', targetTicketId ? { ticketId: targetTicketId } : {}, request.abort.signal);
-      if (!active('status', request)) return null;
-      await adopt(value, request.started);
-      return active('status', request) && state.phase !== 'checking' ? outcome('status') : null;
-    } catch (error) { if (active('status', request)) failure(error); return null; }
+      const input: GuestInput['status'] = options.ticketId ? { ticketId: options.ticketId, includeThread: true }
+        : targetTicketId ? { ticketId: targetTicketId } : {};
+      const value = await port.request('status', input, request.abort.signal);
+      if (!isActive()) return null;
+      await adopt(value, request.started, isActive, options.ticketId);
+      return isActive() && state.phase !== 'checking' ? outcome('status') : null;
+    } catch (error) { if (isActive()) failure(error); return null; }
   }
   async function acceptChallenge(value: GuestStatus, write: Request, started = write.started): Promise<GuestOutcome | null> {
     pending = null;
     update({ busy: false, uncertain: false, pendingOperation: null, code: '', notice: 'codeNotice' });
     if (!active('write', write)) return null;
-    await adopt(value, started);
+    await adopt(value, started, () => active('write', write));
     if (active('write', write)) contextChanged();
     return active('write', write) ? outcome('challenge') : null;
   }
@@ -228,7 +235,7 @@ export function createGuestSupportController(port: GuestClient, options: {
             if (!installClock(status, bootstrap.started)) return null;
             update({ phase: 'mismatch', binding: status.binding, ticketCreated: status.ticketCreated, notice: 'bindingChanged' });
           } else {
-            await adopt(status, bootstrap.started);
+            await adopt(status, bootstrap.started, () => active('write', request) && active('status', bootstrap));
             if (active('status', bootstrap) && status.state === 'required') update({ notice: 'closed' });
           }
         } catch {
@@ -242,7 +249,7 @@ export function createGuestSupportController(port: GuestClient, options: {
       }
       if (command.operation === 'verify') {
         pending = null; update({ busy: false, uncertain: false, pendingOperation: null, code: '', email: '', notice: null });
-        await adopt(value, request.started);
+        await adopt(value, request.started, () => active('write', request));
         if (active('write', request)) contextChanged();
         return active('write', request) && state.phase !== 'mismatch' ? outcome('verify') : null;
       }
@@ -256,7 +263,10 @@ export function createGuestSupportController(port: GuestClient, options: {
       pending = null;
       update({ busy: false, uncertain: false, pendingOperation: null, code: '', subject: '', body: '', ticketCreated: true,
         notice: command.operation === 'create' ? 'savedRequest' : command.operation === 'reply' ? 'savedReply' : 'savedReopen', refreshRequired: true });
-      if (command.operation === 'reply' && receipt.message) await read(false, receipt.message); else await read();
+      // The destination mounts with a fresh, exact ticket-bound read after create.
+      if (command.operation !== 'create' && active('write', request)) {
+        if (command.operation === 'reply' && receipt.message) await read(false, receipt.message); else await read();
+      }
       if (!active('write', request) || !currentBinding(expected)) return null;
       return outcome(command.operation, receipt.ticketId);
     } catch (error) {

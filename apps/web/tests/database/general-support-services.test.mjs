@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { access, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+import process from 'node:process';
 import test, { describe } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { URL, fileURLToPath } from 'node:url';
@@ -678,6 +680,142 @@ describe('Signed-in', () => {
       await outcome(reply, false, 403); assert.equal(delayed, true);
       assert.deepEqual(await state(ticket.ticketId), before);
     });
+    await t.test('ticket detail denies a session that expires during a ticket lock wait', async () => {
+      const requester = await person(), ticket = await create(requester);
+      const gate = await gateTicket(ticket.ticketId);
+      try {
+        const { rows: [deadline] } = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+          UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',
+            absolute_expires_at=clock.now+interval '1.2 seconds',last_activity_at=clock.now
+          FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1
+          RETURNING p.absolute_expires_at`, [requester.sessionId]);
+        assert.ok(deadline);
+        const reading = runtime.observe(() => read(ticket.ticketId, requester));
+        await waitBlocked(reading, gate.pid);
+        const deadlineWait = performance.now() + 4500;
+        while (!(await owner.query('SELECT clock_timestamp()>$1::timestamptz AS expired',
+          [deadline.absolute_expires_at])).rows[0].expired) {
+          assert.ok(performance.now() < deadlineWait, 'The fixture database must reach the absolute deadline');
+          await delay(20);
+        }
+        await gate.release();
+        const result = await outcome(reading, false, 403);
+        assert.equal(result.error.body.code, 'SESSION_ABSOLUTE_EXPIRED');
+      } finally { await gate.release(); }
+    });
+
+    if (process.env.JAMBO_SUPPORT_NATIVE_PERFORMANCE === '1') {
+      await t.test('opt-in signed-in Support HTTP latency on restricted PostgreSQL', async benchmark => {
+        const requester = await person(), writer = await person();
+        const origin = runtime.caseRequestOrigin;
+        const handle = runtime.createGeneralSupportRequestHandler({ origin, services: rawServices });
+        const ticket = await create(requester), longTicket = await create(requester);
+        for (let number = 2; number < 26; number++) await create(requester);
+        for (let number = 1; number < 26; number++) {
+          await services.replyAsRequester(requester.headers, { ticketId: longTicket.ticketId,
+            body: 'Synthetic reply text '.repeat(18), requestId: randomUUID() });
+        }
+        async function request(operation, input, viewer = requester) {
+          const headers = new Headers(viewer.headers);
+          headers.set('host', new URL(origin).host);
+          headers.set('content-type', 'application/json');
+          headers.set('sec-fetch-site', 'same-origin');
+          const response = await handle(new Request(`${origin}/api/general-support`, { method: 'POST', headers,
+            body: JSON.stringify({ operation, input }) }));
+          assert.equal(response.status, 200);
+          const { data } = await response.json();
+          assert.equal(data.viewerUserId, viewer.userId);
+          assert.equal(data.viewerSessionId, viewer.sessionId);
+          return data;
+        }
+        const workloads = {
+          history: async () => {
+            const result = await request('listOwn', {});
+            assert.equal(result.tickets.length, 25);
+            assert.ok(result.nextAfterId);
+          },
+          ticket: async () => {
+            const result = await request('read', { ticketId: ticket.ticketId });
+            assert.equal(result.ticket.id, ticket.ticketId);
+            assert.equal(result.messages.length, 1);
+          },
+          longTicket: async () => {
+            const result = await request('read', { ticketId: longTicket.ticketId });
+            assert.equal(result.ticket.id, longTicket.ticketId);
+            assert.equal(result.messages.length, 25);
+            assert.equal(result.nextAfter, '25');
+          },
+          create: async () => {
+            const result = await request('create', { subject: 'Synthetic Support benchmark', body: 'Synthetic first message',
+              requestId: randomUUID(), expectedViewerUserId: writer.userId }, writer);
+            assert.equal(result.action, 'ticket.created');
+            assert.equal(result.message.number, '1');
+          },
+        };
+
+        const connect = pool.connect;
+        let checkouts;
+        pool.connect = function (callback) {
+          if (!checkouts) return connect.call(this, callback);
+          const measurements = checkouts, start = performance.now();
+          const record = () => measurements.push(performance.now() - start);
+          if (typeof callback !== 'function') return connect.call(this).finally(record);
+          return connect.call(this, (error, client, release) => { record(); callback(error, client, release); });
+        };
+        benchmark.after(() => { pool.connect = connect; });
+        const iterations = 20;
+        const round = value => Math.round(value * 1000) / 1000;
+        const summarize = (rows, field) => {
+          const sorted = rows.map(row => row[field]).sort((a, b) => a - b);
+          const percentile = fraction => sorted.length ? round(sorted[Math.ceil(sorted.length * fraction) - 1]) : null;
+          return { p50: percentile(0.5), p95: percentile(0.95) };
+        };
+        const cohorts = [];
+        for (const [name, workload] of Object.entries(workloads)) {
+          await workload(); // Compile and prime both modes before timing.
+          for (const mode of ['warm', 'coldPool']) {
+            const rows = [];
+            let failures = 0;
+            for (let sample = 0; sample < iterations; sample++) {
+              if (mode === 'coldPool') {
+                while (pool.idleCount > 0) (await pool.connect()).release(true);
+                assert.equal(pool.totalCount, 0);
+              } else assert.ok(pool.idleCount > 0);
+              checkouts = [];
+              const start = performance.now();
+              const observed = runtime.observe(workload);
+              const result = await observed.done;
+              const elapsedMs = performance.now() - start;
+              if (result.ok) rows.push({ elapsedMs, statements: observed.queries.length, checkouts: checkouts.length,
+                checkoutTotalMs: checkouts.reduce((total, value) => total + value, 0) });
+              else failures++;
+              checkouts = undefined;
+            }
+            cohorts.push({ name, mode, samples: rows.length, failures, elapsedMs: summarize(rows, 'elapsedMs'),
+              statements: summarize(rows, 'statements'), checkouts: summarize(rows, 'checkouts'),
+              checkoutTotalMs: summarize(rows, 'checkoutTotalMs') });
+          }
+        }
+        const gate = await gateTicket(ticket.ticketId);
+        const blockedRead = runtime.observe(() => request('read', { ticketId: ticket.ticketId }));
+        let confirmedBlockedMs;
+        try {
+          await waitBlocked(blockedRead, gate.pid);
+          const blockedAt = performance.now();
+          await delay(40);
+          confirmedBlockedMs = round(performance.now() - blockedAt);
+        } finally { await gate.release(); }
+        await outcome(blockedRead, true);
+        benchmark.diagnostic(`SUPPORT_NATIVE_PERFORMANCE ${JSON.stringify({
+          environment: 'In-process Support HTTP handler, native cookie, restricted Unix-socket PostgreSQL. Mail intent stubbed.',
+          coldPool: 'Empty app pool before each sample. PostgreSQL and Node caches remain warm.',
+          warm: 'Idle app connection available before each sample.',
+          lockContention: { confirmedBlockedMs, scope: 'Separate ticket lock trial. Timed cohorts intentionally uncontended.' },
+          cohorts,
+        })}`);
+        assert.equal(cohorts.reduce((count, cohort) => count + cohort.failures, 0), 0, 'All benchmark samples must succeed');
+      });
+    }
   });
 });
 
@@ -798,6 +936,78 @@ describe('Guest', () => {
       const view = await call('read', agent, { ticketId: created.ticketId });
       const serialized = JSON.stringify(view);
       for (const forbidden of ['viewerUserId', 'viewerSessionId', 'guestId', 'proofId', 'userId', 'codeDigest', 'browserDigest']) assert.ok(!serialized.includes(`"${forbidden}"`));
+    });
+    await t.test('thread status returns one bounded page for the exact current browser ticket', async () => {
+      const agent = browser(), issued = await issue(agent);
+      const pending = await call('status', agent, { ticketId: randomUUID(), includeThread: true });
+      assert.equal(pending.state, 'challenge');
+      assert.equal('ticket' in pending, false);
+      await denied(() => call('status', agent, { includeThread: true }), 'GENERAL_GUEST_INVALID_INPUT');
+      await denied(() => call('status', agent, { ticketId: randomUUID(), challengeRequestId: issued.input.requestId, includeThread: true }),
+        'GENERAL_GUEST_INVALID_INPUT');
+      const verified = await verify(agent, issued), ticketId = verified.state.binding.ticketId;
+      const input = { ticketId, includeThread: true };
+      const reserved = await call('status', agent, input);
+      assert.equal(reserved.state, 'active');
+      assert.equal(reserved.ticketCreated, false);
+      assert.equal('ticket' in reserved, false);
+
+      await call('create', agent, { subject: 'Exact browser ticket', body: 'Initial message', requestId: randomUUID(),
+        expectedBinding: verified.state.binding });
+      await pool.query(`INSERT INTO general_support_message(ticket_id,message_number,request_id,body,author_guest_id,author_role)
+      SELECT t.id, n, gen_random_uuid(), 'Synthetic history', t.requester_guest_id, 'guest'
+      FROM general_support_ticket t CROSS JOIN generate_series(2,26) n WHERE t.id=$1`, [ticketId]);
+      const view = await call('status', agent, input);
+      const normal = await call('read', agent, { ticketId });
+      assert.deepEqual({ ...view, serverNow: normal.serverNow }, normal);
+      assert.equal(view.messages.length, 25);
+      assert.equal(view.nextAfter, '25');
+      assert.deepEqual(view.binding, verified.state.binding);
+      assert.equal('ticket' in await call('status', agent, { ticketId }), false);
+
+      const other = browser();
+      const anonymous = await call('status', other, input);
+      assert.equal(anonymous.state, 'required');
+      assert.equal('ticket' in anonymous, false);
+      const otherProof = await verify(other, await issue(other));
+      const otherTicket = await call('create', other, { subject: 'Different browser ticket', body: 'Separate message',
+        requestId: randomUUID(), expectedBinding: otherProof.state.binding });
+      const mismatch = await call('status', agent, { ticketId: otherTicket.ticketId, includeThread: true });
+      const unknown = await call('status', agent, { ticketId: randomUUID(), includeThread: true });
+      assert.deepEqual({ ...mismatch, serverNow: unknown.serverNow }, unknown);
+      assert.deepEqual(mismatch.binding, verified.state.binding);
+      assert.equal('ticket' in mismatch, false);
+      assert.equal('messages' in mismatch, false);
+    });
+    await t.test('thread status conceals expired proof both after locking the ticket and after reading the page', async () => {
+      for (const wait of ['ticket', 'page']) {
+        const agent = browser(), verified = await verify(agent, await issue(agent));
+        const { ticketId } = await call('create', agent, { subject: 'Proof deadline while reading', body: 'Private guest body',
+          requestId: randomUUID(), expectedBinding: verified.state.binding });
+        const connection = await pool.connect();
+        let opening;
+        try {
+          await connection.query('BEGIN');
+          if (wait === 'ticket') await connection.query('SELECT id FROM general_support_ticket WHERE id=$1 FOR UPDATE', [ticketId]);
+          else await connection.query('LOCK TABLE general_support_message IN ACCESS EXCLUSIVE MODE');
+          const { rows: [{ expires_at: expiresAt }] } = await pool.query(`UPDATE general_support_guest_access
+          SET expires_at=clock_timestamp()+interval '3 seconds' WHERE viewer_id=$1 RETURNING expires_at`, [verified.state.binding.viewerId]);
+          opening = observe(() => call('status', agent, { ticketId, includeThread: true }));
+          await blockedBy(connection.processID);
+          assert.equal((await pool.query('SELECT clock_timestamp()<$1::timestamptz AS valid', [expiresAt])).rows[0].valid, true);
+          await crossDatabaseDeadline(expiresAt);
+          await connection.query('COMMIT');
+          const result = await opening;
+          assert.equal(result.ok, true);
+          assert.equal(result.value.state, 'required');
+          assert.equal(result.value.binding, null);
+          assert.equal('ticket' in result.value, false);
+          assert.equal('messages' in result.value, false);
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([opening].filter(Boolean)); }
+        }
+      }
     });
     await t.test('other browser redemption fails and independent verified browsers remain valid', async () => {
       const first = browser(), recipient = `multi-${randomUUID()}@example.invalid`, issued = await issue(first, recipient), verified = await verify(first, issued);

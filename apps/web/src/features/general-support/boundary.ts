@@ -14,29 +14,35 @@ type Visibility = { hidden: boolean; addEventListener(type: 'visibilitychange', 
 /** Synchronous parent subscription; no credentials or admission are cached here. */
 export function connectGeneralSupportBoundary(parent: SupportParent, module: GeneralSupportController,
   ticketId?: string, visibility?: Visibility) {
-  let lastKey: string | null = null, stopped = false, blocked = visibility?.hidden ?? false;
+  let lastKey: string | null = null, stopped = false, awaitingParentConcealment = visibility?.hidden ?? false;
+  function conceal() {
+    if (lastKey === null) return;
+    lastKey = null;
+    module.conceal();
+  }
   function synchronize() {
-    if (stopped || blocked || visibility?.hidden) { module.conceal(); lastKey = null; return; }
+    if (stopped) return;
     const binding = parent.binding();
-    const key = binding ? JSON.stringify(binding) : null;
+    if (!binding) awaitingParentConcealment = false;
+    if (!binding || visibility?.hidden || awaitingParentConcealment) { conceal(); return; }
+    const key = JSON.stringify(binding);
     if (key === lastKey) return;
     lastKey = key;
     module.conceal();
-    if (binding && !stopped && lastKey === key) void module.open(binding, ticketId);
+    if (!stopped && lastKey === key) void module.open(binding, ticketId);
   }
   const stop = parent.subscribe(synchronize);
-  async function visibilityChanged() {
+  function visibilityChanged() {
     if (visibility?.hidden) {
-      blocked = true; lastKey = null; module.conceal(); parent.conceal(); return;
+      awaitingParentConcealment = parent.binding() !== null;
+      conceal();
+      return;
     }
-    // Native session, parent membership/profile and module data must reload in order.
-    blocked = true; lastKey = null; module.conceal();
-    try { await parent.resume(); } catch { /* The parent retains its own recoverable admission error. */ } finally {
-      if (!stopped && !visibility?.hidden) { blocked = false; synchronize(); }
-    }
+    // Let the parent session panel finish handling the visibility event first.
+    queueMicrotask(synchronize);
   }
-  const changed = () => { void visibilityChanged(); };
-  visibility?.addEventListener('visibilitychange', changed);
-  synchronize();
-  return () => { stopped = true; stop(); visibility?.removeEventListener('visibilitychange', changed); module.conceal(); };
+  visibility?.addEventListener('visibilitychange', visibilityChanged);
+  // React can replay effects before the first microtask. Start only the live subscription.
+  queueMicrotask(synchronize);
+  return () => { stopped = true; stop(); visibility?.removeEventListener('visibilitychange', visibilityChanged); module.conceal(); };
 }

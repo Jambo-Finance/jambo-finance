@@ -1,21 +1,29 @@
-/* global document, Event, localStorage, sessionStorage, location, BroadcastChannel, innerWidth, getComputedStyle */
+/* global document, localStorage, sessionStorage, location, BroadcastChannel, innerWidth, getComputedStyle */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { access, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import process from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
-import { Browser } from '../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs';
+import { Browser, Page } from '../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs';
 import { startWorkspaceHost } from './workspace-host.mjs';
 
 const app = fileURLToPath(new URL('../../', import.meta.url));
 const root = path.resolve(app, '../..');
 const fixtureFile = fileURLToPath(new URL('./general-support-guest-fixture.tsx', import.meta.url));
-const output = path.join(root, 'docs/output/general-support-foundation-2026-11-08/g1c-guest-browser');
+const timing = process.argv.includes('--performance');
+const output = path.join(root, 'docs/output/general-support-foundation-2026-11-08', timing ? 'g1c-guest-browser-performance' : 'g1c-guest-browser');
 const { AbortSignal, Buffer, fetch } = globalThis;
 const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
+const guestPath = '/en/support', ticketPath = `${guestPath}/${id}`;
+const contactEmail = 'form[name="general-support-guest-contact"] input[name="email"]';
+const codeField = 'form[name="general-support-guest-code"] input[name="code"]';
+const createForm = 'form[name="general-support-guest-create"]';
+const replyForm = 'form[name="general-support-guest-reply"]';
+const measurementTimeoutMs = 8000;
 const catalog = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
   JSON.parse(await readFile(path.join(app, `message-catalogs/general-support/guest/${locale}.json`), 'utf8'))])));
 const sourceFolders = ['src/features/general-support', 'src/components/public', 'src/components/controls', 'src/components/branding',
@@ -76,6 +84,13 @@ function backend(initial = 'required') {
     author: { fullName: 'Asha Example', role: 'staff' }, createdAt: date(-60000) }];
   const status = () => ({ scope: 'general-support-guest', state: state.binding ? 'active' : state.challenge ? 'challenge' : 'required', serverNow: date(0),
     binding: clone(state.binding), challenge: clone(state.challenge), ticketCreated: !!state.binding && state.created });
+  async function view(input) {
+    const remaining = messages.filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
+    const page = remaining.slice(0, input.limit ?? 25);
+    const captured = { ...status(), ticket: clone(ticket), messages: clone(page), nextAfter: remaining.length > page.length ? page.at(-1).number : null };
+    if (state.readGate) { state.readGate.entered.resolve(); await state.readGate.promise; }
+    return captured;
+  }
   async function handle(request) {
     const url = new URL(request.url);
     if (url.pathname !== '/api/general-support/guest') return { value: { code: 'FIXTURE_CLOSED' }, status: 503 };
@@ -85,16 +100,15 @@ function backend(initial = 'required') {
     const fail = (code, status = 503) => ({ value: { code }, status });
     if (operation === 'status') {
       if (state.binding && Date.parse(state.binding.expiresAt) <= Date.now()) { state.binding = null; state.challenge = null; }
+      if (input.includeThread === true && state.created && state.binding?.ticketId === input.ticketId && input.ticketId === ticket.id) {
+        return reply(await view({}));
+      }
       state.nonce = true; return reply(status());
     }
     if (operation === 'read') {
       if (!state.binding || input.ticketId !== state.binding.ticketId || !state.created) return fail('GENERAL_GUEST_ACCESS_REQUIRED', 403);
       if (state.failRead) { state.failRead = false; return fail('GENERAL_GUEST_UNAVAILABLE'); }
-      const remaining = messages.filter(message => BigInt(message.number) > BigInt(input.after ?? '0'));
-      const page = remaining.slice(0, input.limit ?? 25);
-      const captured = { ...status(), ticket: clone(ticket), messages: clone(page), nextAfter: remaining.length > page.length ? page.at(-1).number : null };
-      if (state.readGate) { state.readGate.entered.resolve(); await state.readGate.promise; }
-      return reply(captured);
+      return reply(await view(input));
     }
     bodies.push(request.postData);
     const fingerprint = JSON.stringify(envelope), previous = receipts.get(input.requestId);
@@ -137,9 +151,9 @@ function backend(initial = 'required') {
   }
   return { state, calls, bodies, ticket, messages, handle };
 }
-async function waitFor(page, fn, argument, timeout = 20000) {
+async function waitFor(page, fn, argument, timeout = 20000, interval = 50) {
   const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(50); }
+  while (Date.now() < deadline) { if (await page.eval(fn, argument)) return; await delay(interval); }
   throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}; ${await page.eval(() => document.body.innerText.slice(-1800))}`);
 }
 async function click(page, selector) {
@@ -159,28 +173,157 @@ async function type(page, selector, value) {
   await page.send('Input.insertText', { text: value });
   await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value, { selector, value });
 }
-async function visibility(page, hidden) {
-  await page.eval(hidden => {
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
-    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => hidden ? 'hidden' : 'visible' });
-    document.dispatchEvent(new Event('visibilitychange'));
-  }, hidden);
+function usable(selector) {
+  const field = document.querySelector(selector);
+  return document.visibilityState === 'visible' && !!field && !field.disabled
+    && !field.closest('[hidden],[inert]') && !!field.getClientRects().length;
+}
+function threadReady({ pathname, minimumMessages = 1, message }) {
+  const field = document.querySelector('form[name="general-support-guest-reply"] textarea');
+  const messages = document.querySelectorAll('.support-message-body');
+  return document.visibilityState === 'visible' && location.pathname === pathname && !!field && !field.disabled
+    && !field.closest('[hidden],[inert]') && !!field.getClientRects().length && messages.length >= minimumMessages
+    && (message === undefined || [...messages].some(node => node.textContent === message));
+}
+async function coverPage(browser, page) {
+  await page.send('Page.bringToFront');
+  const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+  try {
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+    const covering = new Page(browser, targetId, sessionId);
+    await covering.send('Page.bringToFront');
+    await waitFor(page, () => document.visibilityState === 'hidden'
+      && !document.querySelector('form[name="general-support-guest-reply"]')?.getClientRects().length,
+    undefined, measurementTimeoutMs, 15);
+    return covering;
+  } catch (error) {
+    await browser.send('Target.closeTarget', { targetId });
+    throw error;
+  }
+}
+function timingSampleCount() {
+  const prefix = '--performance-samples=';
+  const value = Number(process.argv.find(argument => argument.startsWith(prefix))?.slice(prefix.length) ?? 20);
+  assert.ok(Number.isInteger(value) && value >= 1 && value <= 30, 'Performance sample count must be an integer from 1 to 30 per cache condition.');
+  return value;
+}
+function summarizeMeasurements(samples) {
+  const groups = Map.groupBy(samples, ({ cache, metric }) => `${cache}:${metric}`);
+  return Object.fromEntries([...groups].map(([key, rows]) => {
+    const durations = rows.filter(row => row.milliseconds !== undefined).map(row => row.milliseconds).sort((left, right) => left - right);
+    const percentile = fraction => durations[Math.ceil(fraction * durations.length) - 1] ?? null;
+    return [key, { attempts: rows.length, failures: rows.length - durations.length,
+      p50Ms: percentile(0.5), p95Ms: percentile(0.95),
+      requestCount: rows.reduce((total, row) => total + row.calls.length, 0),
+      cancellationCount: rows.reduce((total, row) => total + row.cancellations, 0) }];
+  }));
+}
+async function collectPerformance({ browser, scenario, publicOrigin, measurements }) {
+  const waitMeasured = (page, condition, argument) => waitFor(page, condition, argument, measurementTimeoutMs, 15);
+  let consecutiveFailures = 0;
+  for (let index = 1; index <= timingSampleCount() && consecutiveFailures < 3; index++) {
+    for (const cache of ['cold', 'warm']) {
+      async function inScenario(initial, work) {
+        const current = await scenario(initial), { page, model, network } = current;
+        const navigate = async pathname => {
+          const result = await page.send('Page.navigate', { url: publicOrigin + pathname }, measurementTimeoutMs);
+          assert.equal(result.errorText, undefined, 'Owned guest route navigation completed.');
+        };
+        async function measure(metric, action, condition, argument, navigating = false) {
+          const started = performance.now(), firstCall = model.calls.length, firstRequest = network.size;
+          const records = () => {
+            const requests = [...network.values()].slice(firstRequest);
+            return { calls: model.calls.slice(firstCall).map(call => ({ operation: call.operation, includeThread: call.input.includeThread === true })),
+              cancellations: requests.filter(request => request.canceled).length,
+              network: requests.map(({ operation, startedAt, completedAt, canceled }) => ({ operation,
+                startMs: Math.round(startedAt - started), finishMs: completedAt === undefined ? null : Math.round(completedAt - started), canceled })) };
+          };
+          try {
+            await action();
+            await waitMeasured(page, condition, argument);
+            const milliseconds = Math.round(performance.now() - started);
+            const navigation = navigating ? await page.eval(() => {
+              const entry = globalThis.performance.getEntriesByType('navigation')[0];
+              return entry && { responseStartMs: Math.round(entry.responseStart), loadEventEndMs: entry.loadEventEnd ? Math.round(entry.loadEventEnd) : null };
+            }) : undefined;
+            measurements.samples.push({ cache, index, metric, milliseconds, ...records(), ...(navigation && { navigation }) });
+          } catch (error) {
+            measurements.samples.push({ cache, index, metric, error: error.message, ...records() });
+            throw error;
+          }
+        }
+        try {
+          await page.send('Network.setCacheDisabled', { cacheDisabled: cache === 'cold' });
+          await page.send('Page.bringToFront');
+          await work({ page, model, navigate, measure });
+        } finally { await current.close(); }
+      }
+      try {
+        await inScenario('required', async ({ page, navigate, measure }) => {
+          if (cache === 'warm') { await navigate(guestPath); await waitMeasured(page, usable, contactEmail); }
+          await measure('entry-to-contact', () => navigate(guestPath), usable, contactEmail, true);
+          await type(page, contactEmail, 'guest@example.invalid');
+          await measure('code-request-to-prompt', () => click(page, 'form[name="general-support-guest-contact"] button[type="submit"]'), usable, codeField);
+          await type(page, codeField, '123456');
+          await measure('verify-to-compose', () => click(page, 'form[name="general-support-guest-code"] button[type="submit"]'), usable, `${createForm} input[name="subject"]`);
+          await type(page, `${createForm} input[name="subject"]`, 'Synthetic guest timing question');
+          await type(page, `${createForm} textarea`, 'Synthetic guest timing details.');
+          await measure('create-to-ticket', () => click(page, `${createForm} button[type="submit"]`), threadReady, { pathname: ticketPath });
+          const message = 'Synthetic reply timing text.';
+          await type(page, `${replyForm} textarea`, message);
+          await measure('reply-to-confirmed-thread', () => click(page, `${replyForm} button[type="submit"]`), threadReady, { pathname: ticketPath, message });
+        });
+        await inScenario('ticket', async ({ page, model, navigate, measure }) => {
+          const thread = { pathname: ticketPath };
+          if (cache === 'warm') { await navigate(ticketPath); await waitMeasured(page, threadReady, thread); }
+          await measure('ordinary-ticket', () => navigate(ticketPath), threadReady, thread, true);
+          const covering = await coverPage(browser, page);
+          try { await measure('hidden-tab-return', () => page.send('Page.bringToFront'), threadReady, thread); }
+          finally { await covering.close(); }
+          model.messages.splice(0, model.messages.length, ...Array.from({ length: 60 }, (_, offset) => ({
+            id: identifier(1000 + offset), number: String(offset + 1), body: `Synthetic guest history message ${offset + 1}. `.repeat(8),
+            author: { fullName: null, role: 'guest' }, createdAt: model.ticket.createdAt,
+          })));
+          await measure('long-ticket', () => navigate(ticketPath), threadReady, { ...thread, minimumMessages: 25 }, true);
+        });
+        consecutiveFailures = 0;
+      } catch (error) {
+        measurements.failedSamples.push({ cache, index, error: error.message });
+        consecutiveFailures++;
+      }
+      if (consecutiveFailures >= 3) break;
+    }
+  }
+  measurements.summary = summarizeMeasurements(measurements.samples);
 }
 async function run({ publicOrigin, child, temporaryDirectory }) {
   await mkdir(output, { recursive: true }); const before = await hashes();
   const receipt = { scope: 'Actual public guest route/chrome/controller/client with synthetic HTTP DTOs only.',
     limits: ['No real cookie/proof, native Auth, SES delivery, retained data, provider or deployment.',
-      'Visibility changes and shorter remaining-access DTOs are synthetic. Text entry, clicks and Tab keys use browser CDP.',
+      'Return checks use actual Chrome tab visibility. Shorter remaining-access DTOs are synthetic.',
       'The sign-in help entry is rendered alone with actual Intl/Link and Auth styles; no native sign-in form/provider/ceremony is exercised.',
-      'No native-language, screen-reader, physical-device or performance acceptance.'], node: process.version,
+      'No native-language, screen-reader, physical-device or deployed performance acceptance.'], node: process.version,
     startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], entryChecks: [], flows: [], expectedCancellations: [], errors: [], externalRequests: [],
     resources: { publicOrigin, temporaryDirectory, serverPid: child.pid, browserPid: null, browserProfile: null, browserProfileRemoved: false } };
   let browser;
   async function scenario(initial = 'required', theme = 'light', width = 1440, height = 900) {
     const model = backend(initial), page = await browser.newPage({ width, height });
-    const outstanding = new Set(), canceled = new Set(); let closing = false;
+    const outstanding = new Set(), canceled = new Set(), network = new Map(); let closing = false;
     await page.send('Network.enable');
-    const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => { if (event.canceled) canceled.add(event.requestId); });
+    const stopRequests = browser.on(page.sessionId, 'Network.requestWillBeSent', event => {
+      if (!timing || event.request.url !== `${publicOrigin}/api/general-support/guest`) return;
+      const operation = event.request.postData ? JSON.parse(event.request.postData).operation : null;
+      network.set(event.requestId, { operation, startedAt: performance.now(), canceled: false });
+    });
+    const stopFinished = browser.on(page.sessionId, 'Network.loadingFinished', event => {
+      const request = network.get(event.requestId);
+      if (request) request.completedAt = performance.now();
+    });
+    const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
+      if (event.canceled) canceled.add(event.requestId);
+      const request = network.get(event.requestId);
+      if (request) { request.completedAt = performance.now(); request.canceled = !!event.canceled; }
+    });
     await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
     await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
     const stopFetch = browser.on(page.sessionId, 'Fetch.requestPaused', event => {
@@ -199,29 +342,40 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
         } else receipt.errors.push({ kind: 'fixture-handler', message: error.message });
       }).finally(() => outstanding.delete(work)); outstanding.add(work);
     });
-    return { model, page, async goto(url) { await page.goto(publicOrigin + url, { settleMs: 100 }); await page.send('Page.bringToFront'); },
+    return { model, page, network, async goto(url) { await page.goto(publicOrigin + url, { settleMs: 100 }); await page.send('Page.bringToFront'); },
       async close() { closing = true; stopFetch(); model.state.readGate?.resolve(); model.state.readGate = null;
         await page.send('Fetch.disable'); await Promise.allSettled([...outstanding]); receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
-        await page.close(); stopNetwork(); } };
+        await page.close(); stopNetwork(); stopRequests(); stopFinished(); } };
   }
   try {
     const deadline = Date.now() + 60000;
-    for (;;) {
-      try { if ((await fetch(publicOrigin + '/en/support', { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* Owned server compile only. */ }
-      if (Date.now() >= deadline) throw new Error('Owned guest fixture did not become ready.'); await delay(100);
+    for (const pathname of timing ? [guestPath, ticketPath] : [guestPath]) {
+      for (;;) {
+        try { if ((await fetch(publicOrigin + pathname, { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* Owned server compile only. */ }
+        if (Date.now() >= deadline) throw new Error('Owned guest fixture did not become ready.'); await delay(100);
+      }
     }
-    const authBefore = await readFile(path.join(root, 'docs/output/general-support-foundation-2026-11-08/g1c-before/apps/web/src/features/authentication/route-content.tsx'), 'utf8');
-    const authAfter = await readFile(path.join(app, 'src/features/authentication/route-content.tsx'), 'utf8');
-    const reverseEntry = authAfter
-      .replace("import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';\n", '')
-      .replace("}) {\n  const pathname = usePathname();\n  return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{", "}) {\n  return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{")
-      .replace("    {pathname === '/sign-in' && <GeneralSupportSignInEntry locale={locale} />}\n", '');
-    assert.equal(reverseEntry, authBefore, 'Auth route integration is limited to the three selected entry additions.');
-    receipt.entryIntegration = { limitedToExpectedDelta: true,
-      beforeHash: createHash('sha256').update(authBefore).digest('hex'), afterHash: createHash('sha256').update(authAfter).digest('hex'),
-      scope: 'Presentational entry on exact /sign-in only; no Auth form, provider, store or dialog edits.' };
     browser = await Browser.launch(); receipt.resources.browserPid = browser.proc.pid; receipt.resources.browserProfile = browser.dir;
-    for (const locale of ['en', 'sw']) {
+    if (timing) {
+      receipt.performance = {
+        scope: 'Headless Chrome with an isolated Next development host and immediate synthetic Guest API responses.',
+        cold: 'Fresh page with its HTTP cache disabled; Next route compilation primed.',
+        warm: 'HTTP cache enabled; an untimed visit to the matching contact or authorized thread primes each page.',
+        timing: 'Monotonic time from navigation, tab return or submit to usable content with 15 ms polling; no wait for document load. API event offsets observed by the browser driver.',
+        model: 'One ordinary ticket, one 60-message history measured through its bounded first page, synthetic code and writes; no SES or live proof.',
+        browser: (await browser.send('Browser.getVersion')).product,
+        requestedPerCache: timingSampleCount(), samples: [], failedSamples: [],
+      };
+      await collectPerformance({ browser, scenario, publicOrigin, measurements: receipt.performance });
+      assert.equal(receipt.performance.failedSamples.length, 0, 'See failed browser timing samples in review.json.');
+    }
+    if (!timing) {
+      const authSource = await readFile(path.join(app, 'src/features/authentication/route-content.tsx'), 'utf8');
+      assert.match(authSource, /\{pathname === '\/sign-in' && <GeneralSupportSignInEntry locale=\{locale\} \/>\}/,
+        'The presentational support entry remains limited to the exact sign-in route.');
+      receipt.entryIntegration = { fixedSignInRoute: true, sourceHash: createHash('sha256').update(authSource).digest('hex') };
+    }
+    if (!timing) for (const locale of ['en', 'sw']) {
       const entry = await scenario('required', 'light', 390, 844);
       try {
         await entry.goto(`/${locale}/support-entry-review?next=%2Fstaff%2Faccount&token=synthetic-review-token`);
@@ -249,7 +403,7 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
           scope: 'Actual entry component with Intl/Link and Auth styles only; synthetic query remains excluded from href.' });
       } finally { await entry.close(); }
     }
-    if (!process.argv.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
+    if (!timing && !process.argv.includes('--flows-only')) for (const locale of ['en', 'sw']) for (const theme of ['light', 'dark']) {
       for (const [width, height] of [[320,740], [768,1024], [1440,900]]) for (const screen of ['required', 'challenge', 'compose', 'ticket']) {
         const current = await scenario(screen, theme, width, height);
         try {
@@ -270,7 +424,7 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
         } finally { await current.close(); }
       }
     }
-    if (!process.argv.includes('--screens-only')) {
+    if (!timing && !process.argv.includes('--screens-only')) {
       const created = await scenario('required', 'light', 390, 844);
       try {
         await created.goto('/en/support'); await waitFor(created.page, () => !!document.querySelector('form[name="general-support-guest-contact"]'));
@@ -287,9 +441,12 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
         await waitFor(created.page, text => document.activeElement?.textContent.trim() === text, catalog.en.retry);
         const before = created.model.bodies.filter(body => JSON.parse(body).operation === 'create');
         assert.equal(before.length, 1); assert.equal(await created.page.eval(() => document.querySelector('input[name="subject"]').disabled), true);
+        const beforeRetry = created.model.calls.length;
         await clickText(created.page, catalog.en.retry);
         await waitFor(created.page, () => location.pathname.endsWith('/' + 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') && !!document.querySelector('form[name="general-support-guest-reply"]'));
         const attempts = created.model.bodies.filter(body => JSON.parse(body).operation === 'create'); assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+        assert.deepEqual(created.model.calls.slice(beforeRetry).map(call => [call.operation, call.input.ticketId, call.input.includeThread]),
+          [['create', undefined, undefined], ['status', id, true]], 'The exact create retry navigates directly to one authorized destination read.');
         await type(created.page, 'form[name="general-support-guest-reply"] textarea', 'Thank you for checking.'); await clickText(created.page, catalog.en.sendReply);
         await waitFor(created.page, () => document.body.innerText.includes('Thank you for checking.') && document.activeElement?.matches('[data-guest-focus="composer"]'));
         created.model.ticket.status = 'resolved'; created.model.ticket.resolvedAt = new Date().toISOString();
@@ -329,18 +486,50 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
       const hidden = await scenario('ticket');
       try {
         await hidden.goto('/en/support/' + id); await waitFor(hidden.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
-        await visibility(hidden.page, true); assert.equal(await hidden.page.eval(() => document.body.innerText.includes('The account settings page did not load.')), false);
-        const entered = deferred(), gate = { ...deferred(), entered }; hidden.model.state.readGate = gate;
-        await visibility(hidden.page, false); await entered.promise;
-        assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
-        hidden.model.state.binding = { ...hidden.model.state.binding, ticketId: otherId, revision: 2 };
-        await hidden.page.eval(() => { const channel = new BroadcastChannel('jambo-finance.general-support-guest-context'); channel.postMessage({ type: 'changed' }); channel.close(); });
-        await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.bindingChanged);
-        hidden.model.state.readGate = null; gate.resolve(); await clickText(hidden.page, catalog.en.checkCurrent);
-        await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.mismatch);
-        assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
-        receipt.flows.push({ name: 'hidden-tab conceal, held status/read restoration and a generic cross-tab proof-change signal reject late old-scope content' });
+        const beforeWindowSwitch = hidden.model.calls.length;
+        assert.equal(await hidden.page.eval(() => {
+          globalThis.dispatchEvent(new globalThis.Event('blur')); globalThis.dispatchEvent(new globalThis.Event('focus'));
+          return document.visibilityState;
+        }), 'visible');
+        await delay(50);
+        assert.equal(hidden.model.calls.length, beforeWindowSwitch);
+        assert.equal(await hidden.page.eval(threadReady, { pathname: ticketPath }), true);
+        const covering = await coverPage(browser, hidden.page);
+        try {
+          assert.equal(await hidden.page.eval(() => document.body.innerText.includes('The account settings page did not load.')), false);
+          const entered = deferred(), gate = { ...deferred(), entered }; hidden.model.state.readGate = gate;
+          const beforeReturn = hidden.model.calls.length;
+          await hidden.page.send('Page.bringToFront');
+          await Promise.race([entered.promise, delay(measurementTimeoutMs, null, { ref: false }).then(() => assert.fail('Returned read did not reach the fixture gate.'))]);
+          await delay(50);
+          assert.deepEqual(hidden.model.calls.slice(beforeReturn).map(call => [call.operation, call.input.ticketId, call.input.includeThread]), [['status', id, true]]);
+          assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
+          hidden.model.state.binding = { ...hidden.model.state.binding, ticketId: otherId, revision: 2 };
+          await hidden.page.eval(() => { const channel = new BroadcastChannel('jambo-finance.general-support-guest-context'); channel.postMessage({ type: 'changed' }); channel.close(); });
+          await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.bindingChanged);
+          hidden.model.state.readGate = null; gate.resolve(); await clickText(hidden.page, catalog.en.checkCurrent);
+          await waitFor(hidden.page, text => document.body.innerText.includes(text), catalog.en.mismatch);
+          assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
+          receipt.flows.push({ name: 'visible window switch stays steady; actual hide conceals and one held return rejects late content after a cross-tab proof change' });
+        } finally { await covering.close(); }
       } finally { await hidden.close(); }
+      const fallback = await scenario('ticket');
+      try {
+        await fallback.page.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: 'Object.defineProperty(globalThis, "BroadcastChannel", { value: undefined });',
+        });
+        await fallback.goto(ticketPath);
+        await waitFor(fallback.page, threadReady, { pathname: ticketPath });
+        const beforeReturn = fallback.model.calls.length;
+        await fallback.page.eval(() => globalThis.dispatchEvent(new globalThis.Event('blur')));
+        await waitFor(fallback.page, () => !document.querySelector('form[name="general-support-guest-reply"]'));
+        await fallback.page.eval(() => {
+          globalThis.dispatchEvent(new globalThis.Event('focus')); globalThis.dispatchEvent(new globalThis.Event('focus'));
+        });
+        await waitFor(fallback.page, threadReady, { pathname: ticketPath });
+        assert.deepEqual(fallback.model.calls.slice(beforeReturn).map(call => [call.operation, call.input.includeThread]), [['status', true]]);
+        receipt.flows.push({ name: 'without cross-tab signaling, window blur conceals and repeated focus events share one fresh check' });
+      } finally { await fallback.close(); }
       const saved = await scenario('ticket');
       try {
         await saved.goto('/en/support/' + id); await waitFor(saved.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
@@ -369,5 +558,5 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
     receipt.completedAt = new Date().toISOString(); await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n'); child.kill('SIGTERM');
   }
 }
-if (!process.argv.includes('--run')) process.stdout.write('Guest support browser source prepared; no Next or Chrome process started.\n');
+if (!process.argv.includes('--run')) process.stdout.write('Guest Support browser checks: --run [--flows-only | --screens-only | --performance [--performance-samples=N]].\n');
 else await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: run });

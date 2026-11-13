@@ -43,7 +43,11 @@ describe('Guest support', () => {
       const message = (number, body = `Synthetic guest message ${number}`) => ({ id: identifier(1000 + number), number: String(number), body,
         author: { fullName: null, role: 'guest' }, createdAt: date(0) });
       function result(operation, input) {
-        if (operation === 'status') { server.nonce = true; return status(); }
+        if (operation === 'status') {
+          server.nonce = true;
+          return input.includeThread && server.created && server.binding?.ticketId === input.ticketId
+            ? result('read', { ticketId: input.ticketId }) : status();
+        }
         if (operation === 'challenge') {
           assert.equal(server.nonce, true, 'Status bootstraps the browser before a challenge.');
           server.challenge = { id: identifier(100 + ++sequence), expiresAt: date(600000), resendAt: date(60000) }; return status();
@@ -97,7 +101,9 @@ describe('Guest support', () => {
       await f.verified(); assert.equal(f.controller.getSnapshot().phase, 'compose'); assert.equal(f.server.created, false);
       f.controller.edit({ subject: 'An account question', body: 'Please help with settings.' });
       const created = await f.controller.create(); assert.equal(created.ticketId, id); assert.equal(f.server.messages.length, 1);
-      assert.equal(f.controller.getSnapshot().phase, 'ticket');
+      assert.equal(f.controller.isCurrent(created), true);
+      assert.equal(f.controller.getSnapshot().notice, 'savedRequest'); assert.equal(f.controller.getSnapshot().view, null);
+      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'challenge', 'verify', 'create']);
       f.server.status = 'resolved'; await f.controller.refresh();
       f.controller.edit({ body: 'One more question.' }); await f.controller.reply(); assert.equal(f.server.status, 'resolved');
       await f.controller.reopen(); assert.equal(f.server.status, 'open');
@@ -108,6 +114,7 @@ describe('Guest support', () => {
 
     test('a different current proof cannot reveal facts for the requested route', async () => {
       const f = fixture({}, { ticketId: otherId }); f.active(); await f.controller.refresh();
+      assert.deepEqual(f.calls[0].input, { ticketId: otherId, includeThread: true });
       assert.equal(f.controller.getSnapshot().phase, 'mismatch'); assert.equal(f.controller.getSnapshot().view, null);
       assert.equal(f.calls.some(call => call.operation === 'read'), false);
       await f.controller.reply(); assert.equal(f.calls.some(call => call.operation === 'reply'), false);
@@ -115,6 +122,25 @@ describe('Guest support', () => {
       assert.deepEqual(f.calls.find(call => call.operation === 'close').input.expectedBinding, prior);
       assert.deepEqual(f.calls.slice(-2).map(call => call.operation), ['close', 'status']);
       assert.equal(f.server.nonce, true); assert.equal(f.controller.getSnapshot().reference, otherId);
+    });
+
+    test('an explicit ticket uses one status request for the first authorized page and the same pagination cursor', async () => {
+      const f = fixture({}, { ticketId: id }); f.active();
+      f.server.messages = Array.from({ length: 26 }, (_, index) => f.message(index + 1));
+      await f.controller.refresh(); const first = f.controller.getSnapshot();
+      assert.equal(first.phase, 'ticket'); assert.equal(first.view.messages.length, 25); assert.equal(first.view.nextAfter, '25');
+      assert.deepEqual(f.calls.map(call => [call.operation, call.input]), [['status', { ticketId: id, includeThread: true }]]);
+      await f.controller.moreMessages(); assert.equal(f.controller.getSnapshot().view.messages.length, 26);
+      assert.deepEqual(f.calls[1].input, { ticketId: id, after: '25' });
+    });
+
+    test('a bundled page must match both the requested route and the current proof', async () => {
+      const f = fixture({ status: (_input, _signal, _server, result) => {
+        const view = result('read', { ticketId: id }); return { ...view, ticket: { ...view.ticket, id: otherId } };
+      } }, { ticketId: id });
+      f.active(); await f.controller.refresh(); concealed(f.controller);
+      assert.equal(f.controller.getSnapshot().notice, 'bindingChanged');
+      assert.deepEqual(f.calls.map(call => call.operation), ['status']);
     });
 
     test('cooldown, code expiry and exhausted-code recovery use bounded local deadlines', async () => {
@@ -222,12 +248,36 @@ describe('Guest support', () => {
       }
     });
 
-    test('private content remains hidden until status completes and expiry during a wait stays concealed', async () => {
-      const gate = deferred(); const f = fixture({ status: () => gate.promise }); f.active();
-      const value = f.status(), reading = f.controller.refresh(); concealed(f.controller);
+    test('private content remains hidden during a bundled page request and expiry keeps it concealed', async () => {
+      const gate = deferred(); const f = fixture({ status: () => gate.promise }, { ticketId: id }); f.active();
+      const value = f.result('read', { ticketId: id }), reading = f.controller.refresh(); concealed(f.controller);
       assert.equal(f.calls.some(call => call.operation === 'read'), false);
       f.advance(1800001); gate.resolve(value); await reading; concealed(f.controller);
       assert.equal(f.controller.getSnapshot().notice, 'expired'); assert.equal(f.calls.some(call => call.operation === 'read'), false);
+    });
+
+    test('concealment aborts a bundled page and an older proof cannot replace a freshly admitted one', async () => {
+      const gate = deferred(); let initial = true;
+      const f = fixture({ status: (input, _signal, _server, result) => {
+        if (initial) { initial = false; return gate.promise; }
+        return result('status', input);
+      } }, { ticketId: id });
+      f.active(); const old = f.result('read', { ticketId: id }), reading = f.controller.refresh();
+      f.controller.conceal('bindingChanged'); concealed(f.controller);
+      f.server.binding = { ...f.server.binding, revision: 2 }; await f.controller.refresh();
+      gate.resolve(old); await reading;
+      assert.equal(f.controller.getSnapshot().view.binding.revision, 2);
+      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'status']);
+      assert.equal(f.calls[0].signal.aborted, true);
+    });
+
+    test('concealment during local clock update prevents a bundled page from becoming visible', async () => {
+      const f = fixture({}, { ticketId: id }); f.active();
+      const stop = f.controller.subscribe(() => {
+        if (f.controller.getSnapshot().clockRevision > 0) f.controller.conceal('bindingChanged');
+      });
+      assert.equal(await f.controller.refresh(), null); concealed(f.controller);
+      assert.deepEqual(f.calls.map(call => call.operation), ['status']); stop();
     });
 
     test('known reply success followed by a failed refresh stays confirmed and cannot resend', async () => {
@@ -265,16 +315,31 @@ describe('Guest support', () => {
       assert.equal(f.controller.getSnapshot().phase, 'required'); assert.equal(f.controller.getSnapshot().notice, 'closed'); assert.equal(f.server.nonce, true);
     });
 
-    test('an old creation cannot navigate after its refresh settles under a newer proof', async () => {
-      const gate = deferred(), entered = deferred(); let reads = 0;
-      const f = fixture({ read: (input, _signal, _server, result) => {
-        if (++reads === 1) { entered.resolve(); return gate.promise; } return result('read', input);
+    test('an old creation receipt cannot navigate under a newer proof', async () => {
+      const gate = deferred(), entered = deferred();
+      const f = fixture({ create: (input, _signal, _server, result) => {
+        entered.resolve(result('create', input)); return gate.promise;
       } });
       f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'Old proof request', body: 'An old creation.' });
-      const creating = f.controller.create(); await entered.promise;
+      const creating = f.controller.create(), receipt = await entered.promise;
       const old = clone(f.server.binding); f.controller.conceal(); f.server.binding = { ...old, revision: 2 };
-      await f.controller.refresh(); gate.resolve({ ...f.result('read', { ticketId: id }), binding: old });
+      await f.controller.refresh(); gate.resolve(receipt);
       assert.equal(await creating, null); assert.equal(f.controller.getSnapshot().binding.revision, 2);
+    });
+
+    test('an exact create retry returns the existing ticket receipt without reading before navigation', async () => {
+      let attempts = 0;
+      const f = fixture({ create: (input, _signal, _server, result) => {
+        const value = result('create', input); if (++attempts === 1) throw failure(); return value;
+      } });
+      f.active(false); await f.controller.refresh(); f.controller.edit({ subject: 'One request', body: 'Keep this request unchanged.' });
+      assert.equal(await f.controller.create(), null); assert.equal(f.controller.getSnapshot().uncertain, true);
+      f.controller.edit({ body: 'An attempted edit.' });
+      const receipt = await f.controller.retry();
+      assert.equal(receipt.ticketId, id); assert.equal(f.controller.isCurrent(receipt), true);
+      assert.deepEqual(f.calls.map(call => call.operation), ['status', 'create', 'create']);
+      assert.deepEqual(f.calls[1].input, f.calls[2].input); assert.equal(f.server.messages.length, 1);
+      assert.equal(f.controller.getSnapshot().view, null);
     });
 
     test('a confirmed close with failed bootstrap cannot be replayed as an uncertain close', async () => {
@@ -343,6 +408,24 @@ describe('Guest support', () => {
       for (const endpoint of ['https://other.invalid/api/general-support/guest', '//other.invalid', '/api/general-support/guest?token=private', '/api/../guest']) {
         assert.throws(() => createGuestSupportClient(endpoint));
       }
+    });
+
+    test('only opted-in status for the requested ticket can carry a first page', async t => {
+      let data = view();
+      const requests = [];
+      fakeFetch(t, async (_url, options) => { requests.push(JSON.parse(options.body)); return Response.json({ data }); });
+      const client = createGuestSupportClient();
+      const input = { ticketId: id, includeThread: true };
+      assert.deepEqual(await client.request('status', { ...input, limit: 50, viewerUserId: 'forged' }), view());
+      assert.deepEqual(requests[0], { operation: 'status', input });
+      for (const unsupported of [{ ticketId: id }, { ticketId: otherId, includeThread: true },
+        { ...input, challengeRequestId: otherId }]) {
+        await assert.rejects(client.request('status', unsupported), error => error.statusCode === 502);
+      }
+      data = { ...view(), messages: Array.from({ length: 26 }, message) };
+      await assert.rejects(client.request('status', input), error => error.statusCode === 502);
+      data = status('challenge');
+      assert.deepEqual(await client.request('status', input), data);
     });
 
     test('the maximum escaped guest message page fits the bounded wire reader', async t => {

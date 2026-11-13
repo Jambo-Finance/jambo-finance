@@ -20,7 +20,8 @@ export type GuestReceipt = GuestStatus & { ticketId: string; eventId: string; re
   action: string; occurredAt: string; message?: GuestMessage };
 
 export type GuestInput = {
-  status: { ticketId?: string; challengeRequestId?: string };
+  status: { ticketId?: string; challengeRequestId?: string; includeThread?: never }
+    | { ticketId: string; includeThread: true; challengeRequestId?: never };
   challenge: { email: string; ticketId?: string; requestId: string; locale: 'en' | 'sw' };
   verify: { challengeId: string; code: string; requestId: string };
   create: { subject: string; body: string; requestId: string; expectedBinding: GuestBinding };
@@ -30,7 +31,7 @@ export type GuestInput = {
   close: { requestId: string; expectedBinding: GuestBinding | null };
 };
 export type GuestOperation = keyof GuestInput;
-export type GuestResults = { status: GuestStatus; challenge: GuestStatus; verify: GuestStatus;
+export type GuestResults = { status: GuestStatus | GuestView; challenge: GuestStatus; verify: GuestStatus;
   create: GuestReceipt; read: GuestView; reply: GuestReceipt; reopen: GuestReceipt; close: GuestStatus };
 export type GuestClient = {
   request<Operation extends GuestOperation>(operation: Operation, input: GuestInput[Operation], signal?: AbortSignal): Promise<GuestResults[Operation]>;

@@ -113,7 +113,8 @@ async function appendReply(context: TicketContext, body: string, requestId: stri
   if (notify) await notify(context, { kind: 'staff-reply', eventId: event.id, ticket });
   return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
 }
-async function conversation(context: TicketContext, after: bigint, limit: number, permissions: {
+type ConversationContext = Pick<TicketContext, 'transaction' | 'ticket'>;
+async function conversation(context: ConversationContext, after: bigint, limit: number, permissions: {
   requester: boolean; staffRevision: number | null; membershipRevision: number | null; assign: boolean; resolve: boolean;
 }) {
   const rows = await context.transaction.select().from(generalSupportMessage).where(and(eq(generalSupportMessage.ticketId, context.ticket.id),
@@ -121,6 +122,11 @@ async function conversation(context: TicketContext, after: bigint, limit: number
   const messages = await messageDtos(context.transaction, rows.slice(0, limit));
   return { ticket: (await ticketDtos(context.transaction, [context.ticket]))[0], permissions, messages,
     nextAfter: rows.length > limit ? messages.at(-1)!.number : null };
+}
+/** The caller holds the ticket and has checked current guest access on this transaction. */
+export function readGuestTicketPage(context: ConversationContext, page: ReturnType<typeof messagePage>) {
+  return conversation(context, page.after, page.limit,
+    { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false });
 }
 function viewer(input: Record<string, unknown>) { return accountId(input.expectedViewerUserId); }
 function staffVersion(input: Record<string, unknown>) {
@@ -246,8 +252,8 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
     },
     async readGuestTicket(headers: Headers, value: unknown) {
       const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
-      return withGuest(headers, guestProof, ticketId, { write: false }, context => conversation({ ...context, ticket: context.ticket! }, page.after, page.limit,
-        { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false }));
+      return withGuest(headers, guestProof, ticketId, { write: false }, context =>
+        readGuestTicketPage({ transaction: context.transaction, ticket: context.ticket! }, page));
     },
     async replyAsRequester(headers: Headers, value: unknown) {
       const input = requesterInput(value);

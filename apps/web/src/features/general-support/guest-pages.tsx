@@ -38,6 +38,7 @@ export function GuestSupportPage({ locale, ticketId, publicLabels }: {
 function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: string }) {
   const labels = guestSupportLabels[locale], router = useRouter();
   const content = useRef<HTMLDivElement>(null), retryButton = useRef<HTMLButtonElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const channel = useRef<BroadcastChannel | null>(null);
   const intent = useRef<{ target: FocusTarget; outcome: GuestOutcome } | null>(null);
   const [focusRevision, setFocusRevision] = useState(0);
@@ -57,19 +58,39 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
     return () => { stop(); stopContext(); };
   }, [controller]);
   useEffect(() => {
-    const resume = () => { if (!document.hidden) void controller.refresh(); };
-    const hidden = () => { if (document.hidden) controller.conceal(); else resume(); };
-    const blur = () => controller.conceal();
+    let mounted = true, needsRefresh = true, scheduled = false;
+    const resume = () => {
+      if (document.hidden || !needsRefresh || scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!mounted || document.hidden || !needsRefresh) return;
+        needsRefresh = false;
+        void controller.refresh();
+      });
+    };
+    const pause = () => {
+      needsRefresh = true;
+      if (controller.getSnapshot().phase !== 'concealed') controller.conceal();
+    };
+    const visibility = () => { if (document.hidden) pause(); else resume(); };
+    const blur = () => { if (!channel.current) pause(); };
     if (typeof BroadcastChannel !== 'undefined') {
-      channel.current = new BroadcastChannel('jambo-finance.general-support-guest-context');
-      channel.current.onmessage = event => {
-        if (event.data && typeof event.data === 'object' && event.data.type === 'changed') controller.conceal('bindingChanged');
-      };
+      try {
+        channel.current = new BroadcastChannel('jambo-finance.general-support-guest-context');
+        channel.current.onmessage = event => {
+          if (mounted && event.data && typeof event.data === 'object' && event.data.type === 'changed') {
+            needsRefresh = document.hidden;
+            controller.conceal('bindingChanged');
+          }
+        };
+      } catch { channel.current = null; }
     }
-    document.addEventListener('visibilitychange', hidden); window.addEventListener('focus', resume); window.addEventListener('blur', blur);
+    document.addEventListener('visibilitychange', visibility); window.addEventListener('focus', resume); window.addEventListener('blur', blur);
     resume();
     return () => {
-      document.removeEventListener('visibilitychange', hidden); window.removeEventListener('focus', resume); window.removeEventListener('blur', blur);
+      mounted = false;
+      document.removeEventListener('visibilitychange', visibility); window.removeEventListener('focus', resume); window.removeEventListener('blur', blur);
       channel.current?.close(); channel.current = null; controller.conceal();
     };
   }, [controller]);
@@ -97,8 +118,10 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
     intent.current = { target, outcome: result }; setFocusRevision(value => value + 1); return result;
   };
   async function created(action: () => Promise<GuestOutcome | null>) {
-    const result = await perform('heading', action);
-    if (result?.ticketId && controller.isCurrent(result) && !document.hidden) router.replace(`/support/${result.ticketId}`);
+    const result = await action();
+    if (result?.operation !== 'create' || !result.ticketId || !heading.current || document.hidden || !controller.isCurrent(result)) return;
+    heading.current.focus();
+    if (!document.hidden && controller.isCurrent(result)) router.replace(`/support/${result.ticketId}`);
   }
   async function changeContact() {
     const result = await perform('email', () => controller.close());
@@ -108,7 +131,7 @@ function GuestSupportFlow({ locale, ticketId }: { locale: Locale; ticketId?: str
   const saved = state.notice === 'savedRequest' || state.notice === 'savedReply' || state.notice === 'savedReopen' || state.notice === 'closed' || state.notice === 'codeNotice';
   return <section className='general-support guest-support-flow' data-guest-support-phase={state.phase}
     aria-busy={state.phase === 'checking' || state.busy || state.loadingMore}>
-    <header className='guest-support-heading'><h1 id='guest-support-title' tabIndex={-1}>{labels.title}</h1>
+    <header className='guest-support-heading'><h1 ref={heading} id='guest-support-title' tabIndex={-1}>{labels.title}</h1>
       <p>{labels.intro}</p><p className='support-secondary'>{labels.scope}</p>
       <Link href='/account/support' className='support-back'>{labels.accountLink}</Link>
     </header>

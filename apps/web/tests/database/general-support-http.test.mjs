@@ -276,6 +276,21 @@ describe('Guest support HTTP', () => {
     }
   });
 
+  test('an opted-in guest status keeps its explicit ticket and the private transport', async () => {
+    const ticketId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const input = { ticketId, includeThread: true };
+    const value = fixture('deployed', { service(operation, received) {
+      assert.equal(operation, 'status'); assert.deepEqual(received, input);
+      return { data: required() };
+    } });
+    const response = await value.handle({ body: JSON.stringify({ operation: 'status', input }) });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.headers.get('set-cookie'), null);
+    assert.deepEqual(await response.json(), { data: required() });
+    assert.deepEqual(value.state.calls.map(call => call.operation), ['status']);
+  });
+
   test('guest malformed envelopes, UTF8, oversized bodies and unsupported representations never reach proof services', async () => {
     for (const payload of [null, [], {}, { operation: 'status', input: [] }, { operation: 'status', input: {}, nativeUserId: 'forged' }]) {
       const value = fixture(); assert.equal((await value.handle({ body: JSON.stringify(payload) })).status, 400); assert.equal(value.state.calls.length, 0);
