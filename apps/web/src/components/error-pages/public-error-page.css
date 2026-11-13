@@ -1,3 +1,4 @@
+:root:has(.public-error-page) { scrollbar-gutter: stable; }
 .public-error-page {
   --error-paper: #fffdf7;
   --error-paper-edge: #d9d1df;
@@ -20,7 +21,8 @@
   width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max));
   min-height: 35rem;
   padding-block: 2.375rem 3.75rem;
-  margin: auto;
+  /* A deferred footer can grow without recentering the recovery actions. */
+  margin-inline: auto;
 }
 .error-recovery-copy { min-width: 0; }
 .error-recovery-copy h1 {
@@ -42,10 +44,14 @@
 }
 .error-recovery-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .875rem 1.625rem; margin-top: 2rem; }
 .error-recovery-actions .error-primary-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-height: 3.625rem;
   max-width: 100%;
   padding: .875rem 1.4375rem;
   border-radius: .5625rem;
+  border: 1px solid var(--primary);
   background: var(--primary);
   color: var(--primary-foreground);
   font-size: 1.25rem;
@@ -53,6 +59,8 @@
   line-height: 1.3;
   letter-spacing: 0;
   text-align: center;
+  text-decoration: none;
+  cursor: pointer;
 }
 .error-secondary-action {
   display: inline-flex;
@@ -70,7 +78,7 @@
   text-underline-offset: .3125rem;
   cursor: pointer;
 }
-.public-error-page :is(.error-secondary-action, .landing-footer a, .landing-footer button, #error-page-heading):focus-visible {
+.public-error-page :is(.error-primary-action, .error-secondary-action, .landing-footer a, .landing-footer button, #error-page-heading):focus-visible {
   outline: 3px solid var(--ring);
   outline-offset: 4px;
 }

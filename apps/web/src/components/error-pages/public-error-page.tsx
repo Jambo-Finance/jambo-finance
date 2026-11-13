@@ -1,12 +1,10 @@
-import type { Ref } from "react";
-import { PublicHeader } from "@/components/public/header";
-import { PublicFooter } from "@/components/public/footer";
-import { Button } from "@/components/controls/button";
+import { lazy, Suspense, type Ref } from "react";
 import type { Locale } from "@/localization/routing";
 import { BackButton } from "./back-button";
 import { getErrorMessages } from "./error-messages";
-import { getPublicLabels } from "@/components/public/labels";
 import { PaperIllustration } from "./paper-illustration";
+
+const PublicErrorChrome = lazy(() => import("./public-error-chrome"));
 
 type PublicErrorPageProps = { locale: Locale; headingRef?: Ref<HTMLHeadingElement> } & (
   | { kind: "not-found"; retry?: never }
@@ -16,16 +14,14 @@ type PublicErrorPageProps = { locale: Locale; headingRef?: Ref<HTMLHeadingElemen
 export function PublicErrorPage({ locale, kind, retry, headingRef }: PublicErrorPageProps) {
   const messages = getErrorMessages(locale);
   const content = kind === "not-found" ? messages.NotFound : messages.Unexpected;
-  const labels = getPublicLabels(locale);
   const homeHref = `/${locale}`;
 
   return (
     <div className="public-page public-error-page" data-error-kind={kind}>
-      <a className="jambo-finance-skip-navigation sr-only z-50 rounded-md bg-background text-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring" href="#error-page-heading">
-        {labels.footer.Accessibility.skipToContent}
-      </a>
       <div className="error-header-wrap">
-        <PublicHeader currentLocale={locale} labels={labels.header} appearance="surface" howItWorksHref={`${homeHref}#welcome-begin`} />
+        <Suspense fallback={<div className="public-header" aria-hidden="true" />}>
+          <PublicErrorChrome locale={locale} slot="header" />
+        </Suspense>
       </div>
       <main className="error-recovery-main" aria-labelledby="error-page-heading">
         <PaperIllustration status={kind === "not-found" ? "404" : "500"} />
@@ -34,16 +30,18 @@ export function PublicErrorPage({ locale, kind, retry, headingRef }: PublicError
           <p>{content.description}</p>
           <div className="error-recovery-actions">
             {kind === "not-found" ? <>
-              <Button asChild className="error-primary-action"><a href={homeHref}>{messages.Actions.home}</a></Button>
+              <a className="error-primary-action" href={homeHref}>{messages.Actions.home}</a>
               <BackButton locale={locale} label={messages.Actions.back} />
             </> : <>
-              <Button className="error-primary-action" onClick={retry}>{messages.Actions.retry}</Button>
+              <button type="button" className="error-primary-action" onClick={retry}>{messages.Actions.retry}</button>
               <a className="error-secondary-action" href={homeHref}>{messages.Actions.home}</a>
             </>}
           </div>
         </div>
       </main>
-      <PublicFooter labels={labels.footer} currentLocale={locale} homeLabel={labels.header.home} navigation={labels.navigation} homeHref={homeHref} />
+      <Suspense fallback={null}>
+        <PublicErrorChrome locale={locale} slot="footer" />
+      </Suspense>
     </div>
   );
 }

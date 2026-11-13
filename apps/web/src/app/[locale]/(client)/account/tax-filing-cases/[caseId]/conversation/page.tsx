@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { hasLocale } from 'next-intl';
 import { routing } from '@/localization/routing';
+import { isUuidV4 } from '@/lib/route-identifiers';
 import { ClientConversationPage } from '@/features/tax-filing-cases/client-conversation';
 import { clientConversationLabels } from '@/features/tax-filing-cases/client-conversation-labels';
 
@@ -14,6 +15,6 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 
 export default async function ConversationPage({ params }: { params: Promise<{ caseId: string }> }) {
   const { caseId } = await params;
-  if (caseId.length !== 36 || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(caseId)) notFound();
+  if (!isUuidV4(caseId)) notFound();
   return <ClientConversationPage taxFilingCaseId={caseId} />;
 }

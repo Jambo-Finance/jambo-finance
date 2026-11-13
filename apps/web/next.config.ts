@@ -13,6 +13,20 @@ const developmentOrigins = [
 
 const config: NextConfig = {
   output: 'standalone',
+  experimental: { globalNotFound: true },
+  rewrites() {
+    return {
+      beforeFiles: [{
+        source: '/:locale(en|sw)/:path*',
+        has: [{ type: 'header', key: 'x-jambo-finance-invalid-page', value: '1' }],
+        // This destination is intentionally unmatched. Next owns the status
+        // and rendering of the global 404 document.
+        destination: '/:locale/_jambo-finance-not-found',
+      }],
+      afterFiles: [],
+      fallback: [],
+    };
+  },
   outputFileTracingRoot: path.join(__dirname, '../..'),
   // The one-shot runtime checker uses the same installed server dependencies.
   serverExternalPackages: ['pg'],
