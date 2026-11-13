@@ -909,6 +909,8 @@ describe('Client conversation', async () => {
     for (const [error, status, code] of [
       [new APIError('UNAUTHORIZED', { code: 'PRIVATE_SESSION_FACT' }), 401, 'UNAUTHORIZED'],
       [new APIError('FORBIDDEN', { code: 'PRIVATE_CASE_FACT' }), 403, 'FORBIDDEN'],
+      [new APIError('FORBIDDEN', { code: 'SESSION_LOCKED' }), 403, 'FORBIDDEN'],
+      [new APIError('FORBIDDEN', { code: 'TAX_FILING_CASE_ACCESS_DENIED', message: 'private case details' }), 403, 'TAX_FILING_CASE_ACCESS_DENIED'],
       [new APIError('CONFLICT', { code: 'REQUEST_KEY_REUSED' }), 409, 'CONFLICT'],
       [new APIError('TOO_MANY_REQUESTS', { code: 'PRIVATE_RATE_FACT' }), 429, 'INVALID_REQUEST'],
       [new Error('private SQL / token / body'), 503, 'UNAVAILABLE'],
@@ -918,6 +920,11 @@ describe('Client conversation', async () => {
       const response = await create({ origin })(request());
       assert.equal(response.status, status); privateResponse(response);
       assert.deepEqual(await response.json(), { code });
+      if (code === 'TAX_FILING_CASE_ACCESS_DENIED') {
+        const reply = await create({ origin })(request({ operation: 'reply', input: {} }));
+        assert.equal(reply.status, 403); privateResponse(reply);
+        assert.deepEqual(await reply.json(), { code: 'FORBIDDEN' });
+      }
     }
   });
 

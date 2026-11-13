@@ -18,7 +18,9 @@ function load(source, dependencies = {}) {
   return entry.exports;
 }
 const policy = load(await compile('authentication/session-redirect.ts'));
-const continuation = load(await compile('authentication/continuation.ts'));
+const identifiers = load(await compile('../lib/route-identifiers.ts'));
+const clientRoutes = load(await compile('tax-filing-cases/client-routes.ts'), { '../../lib/route-identifiers': identifiers });
+const continuation = load(await compile('authentication/continuation.ts'), { '../tax-filing-cases/client-routes': clientRoutes });
 const controllers = load(await compile('staff-session/controller.ts'));
 const hook = await compile('authentication/use-session-redirect.ts');
 const base = Date.parse('2026-11-09T12:00:00.000Z');
@@ -34,7 +36,7 @@ const absolute = () => status({ state: 'reauthentication-required', reason: 'SES
 const failure = statusCode => Object.assign(new Error('Private transport detail'), { statusCode });
 function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
 
-function fixture({ client = false, locale = 'en', pathname = '/staff/account', modal = false } = {}) {
+function fixture({ client = false, locale = 'en', pathname = '/staff/account', modal = false, sessionEndedHref } = {}) {
   let read = async () => status({ policy: client ? 'client' : 'staff' });
   const events = [], refs = [], effects = [], checkedPaths = [];
   const port = { status: () => read(), activity: () => read(), lock: () => read() };
@@ -58,7 +60,7 @@ function fixture({ client = false, locale = 'en', pathname = '/staff/account', m
     },
   });
   function SessionRedirectFixture({ disabled }) {
-    useSessionRedirect({ controller, disabled, onReauthenticate: modal ? () => events.push({ type: 'reauthenticate' }) : undefined });
+    useSessionRedirect({ controller, disabled, sessionEndedHref, onReauthenticate: modal ? () => events.push({ type: 'reauthenticate' }) : undefined });
     return null;
   }
   return { controller, port, events, checkedPaths,
@@ -120,9 +122,10 @@ test('Admin presentation hint cannot infer expiry from permission/network failur
 });
 
 test('client/staff absolute expiry redirects through locale navigation and preserves only the known pathname continuation', async () => {
-  for (const locale of ['en', 'sw']) for (const pathname of ['/account/intake', '/staff/account',
+  for (const locale of ['en', 'sw']) for (const pathname of ['/dashboard/intake',
+    '/dashboard/tax-filing-cases/11111111-1111-4111-8111-111111111111/intake', '/staff/account',
     '/staff/work/conversations/33333333-3333-4333-8333-333333333333']) {
-    const f = fixture({ locale, pathname, client: pathname.startsWith('/account') });
+    const f = fixture({ locale, pathname, client: pathname.startsWith('/dashboard') });
     f.setRead(async () => absolute()); await f.controller.resume(); f.render();
     const [navigation] = f.navigations();
     assert.equal(navigation.locale, locale);
@@ -144,6 +147,35 @@ test('initial signed-out visits request sign-in without falsely claiming expiry'
   }
 });
 
+test('session recovery from My Account defaults to Dashboard, while direct sign-in can still return to Settings', async () => {
+  for (const locale of ['en', 'sw']) {
+    const ended = fixture({ client: true, pathname: '/account', locale });
+    await ended.controller.resume(); ended.render();
+    ended.setRead(async () => signedOut());
+    await ended.controller.refresh(); ended.render();
+    assert.deepEqual(ended.navigations(), [{ type: 'navigate', destination: '/sign-in?notice=session-ended&next=%2Fdashboard', locale }]);
+
+    const direct = fixture({ client: true, pathname: '/account', locale });
+    direct.setRead(async () => signedOut());
+    await direct.controller.resume(); direct.render();
+    assert.deepEqual(direct.navigations(), [{ type: 'navigate', destination: '/sign-in?next=%2Faccount', locale }]);
+  }
+});
+
+test('confirmed client expiry prepares one same-tab recovery handoff before navigation', async () => {
+  let preparations = 0;
+  const f = fixture({ client: true, pathname: '/account/intake', locale: 'sw', sessionEndedHref() {
+    preparations++;
+    return '/sign-in?notice=session-ended&resume=1';
+  } });
+  await f.controller.resume(); f.render();
+  f.setRead(async () => absolute());
+  await f.controller.refresh(); f.render(); f.render();
+  assert.equal(preparations, 1);
+  assert.deepEqual(f.navigations(), [{ type: 'navigate', destination: '/sign-in?notice=session-ended&resume=1', locale: 'sw' }]);
+  assert.equal(f.events[0].type, 'conceal');
+});
+
 test('server-confirmed session loss after admission redirects once despite a retained earlier active DTO', async () => {
   for (const transport of ['status', '401']) {
     const f = fixture(); await f.controller.resume(); f.render();
@@ -160,7 +192,7 @@ test('server-confirmed inactivity expiry redirects while a local deadline still 
   f.setRead(async () => status({ policy: 'client', state: 'locked', reason: 'SESSION_IDLE_EXPIRED' }));
   await f.controller.refresh(); f.render();
   assert.equal(f.controller.getSnapshot().phase, 'locked');
-  assert.equal(f.navigations()[0].destination, '/sign-in?notice=session-ended&next=%2Faccount%2Fintake');
+  assert.equal(f.navigations()[0].destination, '/sign-in?notice=session-ended&next=%2Fdashboard%2Fintake');
 });
 
 test('manual lock, incomplete setup, recovery and factor changes preserve their existing local flows', async () => {

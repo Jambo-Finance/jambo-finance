@@ -1,10 +1,10 @@
-import type { Metadata } from 'next';
-import { ClientIntakePage } from '@/features/client-account/intake-page';
-import { clientAccountPageSettings } from '@/features/client-account/page-settings';
+import { hasLocale } from 'next-intl';
+import { notFound, redirect } from 'next/navigation';
+import { clientIntakePath } from '@/features/tax-filing-cases/client-routes';
+import { routing } from '@/localization/routing';
 
-export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
-  const { intakeLabels } = await clientAccountPageSettings(params);
-  return { ...intakeLabels.Metadata, robots: { index: false, follow: false } };
+export default async function LegacyIntakePage({ params }: { params: Promise<{ locale: string }> }) {
+  const { locale } = await params;
+  if (!hasLocale(routing.locales, locale)) notFound();
+  redirect(`/${locale}${clientIntakePath}`);
 }
-
-export default function IntakePage() { return <ClientIntakePage />; }

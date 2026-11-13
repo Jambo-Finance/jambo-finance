@@ -31,15 +31,18 @@ export function ClientDashboardSessionLock({ session, labels, sessionLabels, sig
   const uncertain = session.phase === 'lock-unconfirmed';
   const unavailable = session.phase === 'unavailable';
   const settled = session.phase === 'locked' || session.phase === 'reauthenticate';
-  const title = locking ? lock.locking : checking ? lock.checking : uncertain ? sessionLabels.lockUnconfirmedTitle
+  // Once the server confirms a lock, a foreground check uses the same recovery
+  // layout until it supplies a new result.
+  const showLock = settled || checking;
+  const title = locking ? lock.locking : uncertain ? sessionLabels.lockUnconfirmedTitle
     : unavailable ? sessionLabels.deniedTitle : lock.title;
-  const body = settled ? session.status?.reason === 'SESSION_IDLE_EXPIRED' ? lock.idle
+  const body = showLock ? session.status?.reason === 'SESSION_IDLE_EXPIRED' ? lock.idle
     : session.status?.reason === 'SESSION_ABSOLUTE_EXPIRED' ? lock.expired : lock.manual
     : uncertain ? lock.uncertain : unavailable ? sessionLabels.unavailable : null;
 
   useEffect(() => {
-    if ((settled || uncertain || unavailable) && document.visibilityState === 'visible') heading.current?.focus();
-  }, [settled, uncertain, unavailable]);
+    if ((showLock || uncertain || unavailable) && document.visibilityState === 'visible') heading.current?.focus();
+  }, [showLock, uncertain, unavailable]);
 
   return <div className='client-dashboard-lock'>
     <div className='client-dashboard-lock-backdrop' aria-hidden='true'>
@@ -47,15 +50,16 @@ export function ClientDashboardSessionLock({ session, labels, sessionLabels, sig
     </div>
     <section className='client-dashboard-lock-message' aria-busy={locking || checking}>
       <span className='client-dashboard-lock-mark' aria-hidden='true'><span /></span>
-      <h1 ref={heading} tabIndex={-1} role={locking || checking ? 'status' : undefined}>{title}</h1>
+      <h1 ref={heading} tabIndex={-1} role={locking ? 'status' : undefined}>{title}</h1>
       {body && <p role={uncertain || unavailable ? 'alert' : undefined}>{body}</p>}
-      {(settled || uncertain || unavailable) && <div className='account-action-row'>
+      {(showLock || uncertain || unavailable) && <div className='account-action-row'>
         {settled && <Button asChild><Link href={signInHref} prefetch={false}>{lock.signIn}</Link></Button>}
+        {checking && <Button disabled>{lock.signIn}</Button>}
         {uncertain && <Button onClick={retryLock}>{lock.retry}</Button>}
         {unavailable && <Button variant='secondary' onClick={retryAccess}>{sessionLabels.checkAgain}</Button>}
       </div>}
       <div className='client-dashboard-lock-links'>
-        {(settled || uncertain || unavailable) && <button type='button' onClick={signOut}>{lock.signOut}</button>}
+        {(showLock || uncertain || unavailable) && <button type='button' disabled={checking} onClick={signOut}>{lock.signOut}</button>}
         <Link href='/home' prefetch={false}>{labels.navigation.home}</Link>
       </div>
     </section>

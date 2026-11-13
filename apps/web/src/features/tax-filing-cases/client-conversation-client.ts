@@ -3,7 +3,9 @@ import type { ClientConversationMessage, ClientConversationPort, ClientConversat
 import { isEmailDeliveryState } from './email-delivery';
 
 export class ClientConversationRequestError extends Error {
-  constructor(public readonly statusCode: number) { super('The case conversation request could not be confirmed.'); }
+  constructor(public readonly statusCode: number, public readonly resourceDenied = false) {
+    super('The case conversation request could not be confirmed.');
+  }
 }
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: Record<string, unknown>, keys: readonly string[]) =>
@@ -55,9 +57,14 @@ export function createClientConversationClient(endpoint = '/api/tax-filing-cases
     try {
       const response = await fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: current,
         headers: { accept: 'application/json', 'content-type': 'application/json', 'x-jambo-finance-locale': locale }, body: JSON.stringify({ operation, input }) });
-      if (!response.ok) { void response.body?.cancel().catch(() => {}); throw new ClientConversationRequestError(response.status); }
+      const deniedRead = operation === 'read' && response.status === 403;
+      if (!response.ok && !deniedRead) {
+        void response.body?.cancel().catch(() => {});
+        throw new ClientConversationRequestError(response.status);
+      }
       if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
-        throw new ClientConversationRequestError(502);
+        void response.body?.cancel().catch(() => {});
+        throw new ClientConversationRequestError(deniedRead ? 403 : 502);
       }
       const reader = response.body.getReader(), chunks: Uint8Array[] = []; let length = 0;
       try {
@@ -66,14 +73,25 @@ export function createClientConversationClient(endpoint = '/api/tax-filing-cases
           const part = await reader.read(); if (part.done) break;
           length += part.value.byteLength;
           // Fifty maximum UTF-8 bodies may expand sixfold under JSON escaping.
-          if (length > 12_582_912) throw new ClientConversationRequestError(502);
+          if (length > (deniedRead ? 1024 : 12_582_912)) throw new ClientConversationRequestError(deniedRead ? 403 : 502);
           chunks.push(part.value);
         }
       } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
       const bytes = new Uint8Array(length); let offset = 0;
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-      const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-      current.throwIfAborted(); validate(operation, value); return value as Result;
+      let value: unknown;
+      try {
+        value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      } catch (error) {
+        if (deniedRead) throw new ClientConversationRequestError(403);
+        throw error;
+      }
+      current.throwIfAborted();
+      if (deniedRead) {
+        throw new ClientConversationRequestError(403,
+          record(value) && exact(value, ['code']) && value.code === 'TAX_FILING_CASE_ACCESS_DENIED');
+      }
+      validate(operation, value); return value as Result;
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof ClientConversationRequestError) throw error;

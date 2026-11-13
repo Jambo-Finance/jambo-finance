@@ -1,22 +1,29 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
+import { Skeleton } from '@/components/feedback/skeleton';
 import { sessionChangeChannel, type StaffSessionController } from './controller';
 import type { StaffSessionLabels } from './labels';
 import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */
-export function StaffSessionPanel({ controller, labels, onReauthenticate, onActivity, enabled = true, checkOnWindowFocus = true }: {
+export function StaffSessionPanel({ controller, labels, onReauthenticate, onActivity, enabled = true, checkOnWindowFocus = true,
+  clientToolbar = false, accessPending = false }: {
   controller: StaffSessionController;
   labels: StaffSessionLabels;
   onReauthenticate: () => void;
   onActivity?: (event: Event) => void;
   enabled?: boolean;
   checkOnWindowFocus?: boolean;
+  clientToolbar?: boolean;
+  accessPending?: boolean;
 }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const heading = useRef<HTMLHeadingElement>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const renewButton = useRef<HTMLButtonElement>(null);
+  const restoreToolbarFocus = useRef(false);
   const channel = useRef<BroadcastChannel | null>(null);
   const needsForegroundCheck = useRef(true);
   const checkOnReturn = useCallback(() => {
@@ -38,6 +45,9 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     };
     const activity = (event: Event) => {
       if (!visible() || !event.isTrusted) return;
+      // Explicit session controls own their request. Counting a Lock now
+      // pointerdown as routine activity could disable the button before click.
+      if (clientToolbar && event.target instanceof Element && event.target.closest('[data-client-session-toolbar] button')) return;
       if (onActivity) onActivity(event);
       else void controller.activity();
     };
@@ -67,7 +77,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
       for (const name of ['keydown', 'pointerdown', 'submit']) document.removeEventListener(name, activity, { capture: true });
       stopChanges(); channel.current?.close(); channel.current = null; controller.conceal();
     };
-  }, [checkOnReturn, controller, enabled, onActivity]);
+  }, [checkOnReturn, clientToolbar, controller, enabled, onActivity]);
   useEffect(() => {
     if (!enabled || !checkOnWindowFocus) return;
     const blur = () => { needsForegroundCheck.current = true; };
@@ -87,18 +97,49 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
   useEffect(() => {
     if (document.visibilityState === 'visible' && ['locked', 'reauthenticate', 'denied', 'lock-unconfirmed'].includes(state.phase)) heading.current?.focus();
   }, [state.phase]);
+  useLayoutEffect(() => {
+    if (state.phase === 'warning' || !restoreToolbarFocus.current) return;
+    restoreToolbarFocus.current = false;
+    if (state.phase === 'ready' && document.visibilityState === 'visible'
+      && (document.activeElement === renewButton.current || document.activeElement === document.body)) {
+      toolbar.current?.focus({ preventScroll: true });
+    }
+  }, [state.phase]);
 
   if (!enabled) return null;
+  const pending = accessPending || state.phase === 'checking' || state.phase === 'concealed';
+  const warning = state.phase === 'warning';
+  if (clientToolbar && (pending || state.phase === 'ready' || warning)) {
+    const warn = warning && !pending;
+    return <div ref={toolbar} tabIndex={-1} className='staff-session-toolbar' data-client-session-toolbar=''
+      data-client-session-warning={warn || undefined}>
+      <div className='client-session-warning-copy'>
+        <p aria-hidden='true'>{labels.warningTitle}</p>
+        <p role='status'>{warn ? labels.warningTitle : ''}</p>
+      </div>
+      <div className='client-session-actions' aria-busy={warn && state.busy}>
+        <Button ref={renewButton} data-reserved={!warn || undefined} disabled={!warn} aria-disabled={warn && state.busy || undefined}
+          onClick={event => {
+            if (state.busy) return;
+            restoreToolbarFocus.current = document.activeElement === event.currentTarget;
+            void controller.keepWorking();
+          }}>{labels.keepWorking}</Button>
+        <Button variant='secondary' data-reserved={pending || undefined} disabled={pending || (warn && state.busy)}
+          onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
+      </div>
+    </div>;
+  }
+  if (pending) return <div className='staff-session-toolbar' aria-hidden='true'>
+    <Skeleton className='h-11 w-24 rounded-lg' />
+  </div>;
   if (state.phase === 'ready') return <div className='staff-session-toolbar'>
     <Button variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
   </div>;
-  const warning = state.phase === 'warning';
   const locking = state.phase === 'locking';
   const unconfirmed = state.phase === 'lock-unconfirmed';
   const reauthenticate = state.phase === 'locked' || state.phase === 'reauthenticate';
   const title = warning ? labels.warningTitle : locking ? labels.locking : unconfirmed ? labels.lockUnconfirmedTitle
-    : reauthenticate ? labels.lockedTitle : state.phase === 'denied' || state.phase === 'unavailable' ? labels.deniedTitle
-      : state.phase === 'concealed' ? labels.hidden : labels.checking;
+    : reauthenticate ? labels.lockedTitle : labels.deniedTitle;
   const body = warning ? labels.warningBody : unconfirmed ? labels.lockUnconfirmedBody
     : reauthenticate ? labels.lockedBody : state.phase === 'denied' ? labels.deniedBody
       : state.phase === 'unavailable' ? labels.unavailable : '';

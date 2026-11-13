@@ -1,5 +1,4 @@
 {
-  "checking": "Checking your access…",
   "warningTitle": "Your workspace will lock soon",
   "warningBody": "Choose Keep working to continue using this workspace.",
   "keepWorking": "Keep working",
@@ -14,6 +13,5 @@
   "lockUnconfirmedBody": "We could not confirm the lock. Try again.",
   "retryLock": "Retry lock",
   "deniedTitle": "Workspace access is unavailable",
-  "deniedBody": "You do not currently have access to this workspace.",
-  "hidden": "Workspace hidden"
+  "deniedBody": "You do not currently have access to this workspace."
 }

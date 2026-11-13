@@ -2,21 +2,24 @@
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
-import { Link } from '@/localization/navigation';
+import { useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
+import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { useClientAccount } from '../client-account/context';
 import { connectClientConversationBoundary, type ClientConversationParent } from './client-conversation-boundary';
 import { createClientConversationClient } from './client-conversation-client';
 import { createClientConversationController, sameClientConversationBinding, type ClientConversationController } from './client-conversation-controller';
 import type { ClientConversationState } from './client-conversation-contracts';
 import { clientConversationLabels, type ClientConversationLabels } from './client-conversation-labels';
+import { ClientConversationBodySkeleton, ClientConversationHeading } from './client-conversation-skeleton';
 import { conversationLabels } from './conversation-labels';
 import { CaseReference } from './case-reference';
 import { MessageEmailDelivery } from './message-email-delivery';
-import './client-conversation.css';
+import { clientCaseConversationPath, readClientCasePath } from './client-routes';
 
 export function ClientConversationPage({ taxFilingCaseId }: { taxFilingCaseId: string }) {
   const { controller: account, locale } = useClientAccount();
+  const router = useRouter();
   const parent = useMemo<ClientConversationParent>(() => ({
     binding() {
       const state = account.getSnapshot(), session = account.session.getSnapshot();
@@ -33,6 +36,18 @@ export function ClientConversationPage({ taxFilingCaseId }: { taxFilingCaseId: s
   const [controller] = useState(() => createClientConversationController(port, {
     onViewerChanged: parent.deny,
     onSessionEnded() { parent.conceal(); void parent.resume(); },
+    onResourceRead(binding, caseId, result) {
+      const pathname = clientCaseConversationPath(caseId);
+      const prefix = `/${locale}`;
+      const location = window.location.pathname;
+      const route = location.startsWith(prefix + '/') ? readClientCasePath(location.slice(prefix.length)) : null;
+      if (document.hidden || route?.page !== 'conversation' || route.caseId !== caseId.toLowerCase()
+        || !sameClientConversationBinding(parent.binding(), binding)) return;
+      const intent = readAdmittedClientRecovery(pathname, binding.userId);
+      if (!intent) return;
+      clearClientRecovery(intent);
+      if (result === 'denied') router.replace('/dashboard');
+    },
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const content = useRef<HTMLDivElement>(null), composer = useRef<HTMLTextAreaElement>(null);
@@ -79,18 +94,19 @@ export function ClientConversationView({ state, locale, labels, controller, visi
 }) {
   const replyId = useId(), headingId = useId(), hintId = useId();
   const workspace = state.workspace, busy = state.sending || state.loadingMore;
+  const loading = state.phase === 'idle' || state.phase === 'loading' || state.phase === 'concealed';
   const frozen = busy || state.uncertain || state.notice === 'changed';
   const date = (value: string) => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC',
   }).format(new Date(value));
   const workflowStates: Record<string, string> = conversationLabels[locale].workflowStates;
   const workflow = workspace ? workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus : '';
-  return <section className='client-conversation' aria-busy={state.phase === 'loading' || busy}>
-    <Link href='/account' className='account-back-link' aria-disabled={state.sending || state.uncertain || undefined}
-      onClick={event => { if (state.sending || state.uncertain) event.preventDefault(); }}>{labels.back}</Link>
-    <header className='account-heading'><h1>{labels.title}</h1><p>{labels.description}</p></header>
-    {(state.phase === 'idle' || state.phase === 'loading') && <p role='status'>{labels.loading}</p>}
-    {state.phase === 'concealed' && <p role='status'>{labels.concealed}</p>}
+  return <section className='client-conversation' data-client-resource-pending={loading || undefined} aria-busy={busy}>
+    <ClientConversationHeading locale={locale} labels={labels} blocked={state.sending || state.uncertain} />
+    <span className='sr-only' role='status'>{loading ? labels.loading : ''}</span>
+    {loading && <div className='client-conversation-pending' aria-busy='true'>
+      <ClientConversationBodySkeleton labels={labels} />
+    </div>}
     {state.notice && <p className='client-conversation-notice' role={state.notice === 'replySaved' ? 'status' : 'alert'}>{labels[state.notice]}</p>}
     {(state.phase === 'error' || state.phase === 'unavailable') && <Button variant='secondary' onClick={onRetry}>{labels.retry}</Button>}
     <div ref={contentRef} hidden={!visible} className='client-conversation-private'>
@@ -105,19 +121,22 @@ export function ClientConversationView({ state, locale, labels, controller, visi
         </div>
         <section className='client-conversation-thread account-sheet' aria-labelledby={headingId}>
           <h2 id={headingId}>{labels.messages}</h2>
-          {!workspace.messages.length && <p className='client-conversation-empty'>{labels.empty}</p>}
-          <ol className='client-conversation-messages'>
-            {workspace.messages.map(message => <li key={message.id} className='client-conversation-message'
-              data-own={message.authorUserId === state.binding?.userId ? 'true' : 'false'}>
-              <article>
-                <header><div><strong>{message.authorName ?? labels.nameUnavailable}</strong>
-                  {message.authorUserId === state.binding?.userId && <span>{labels.you}</span>}</div>
-                  <time dateTime={message.createdAt}>{date(message.createdAt)} UTC</time></header>
-                <p>{message.body}</p>
-                <MessageEmailDelivery value={message.emailDelivery} labels={labels.emailDelivery} />
-              </article>
-            </li>)}
-          </ol>
+          <div className='client-conversation-history' role='region' aria-labelledby={headingId}
+            tabIndex={workspace.messages.length ? 0 : undefined}>
+            {!workspace.messages.length && <p className='client-conversation-empty'>{labels.empty}</p>}
+            <ol className='client-conversation-messages'>
+              {workspace.messages.map(message => <li key={message.id} className='client-conversation-message'
+                data-own={message.authorUserId === state.binding?.userId}>
+                <article>
+                  <header><div><strong>{message.authorName ?? labels.nameUnavailable}</strong>
+                    {message.authorUserId === state.binding?.userId && <span>{labels.you}</span>}</div>
+                    <time dateTime={message.createdAt}>{date(message.createdAt)} UTC</time></header>
+                  <p>{message.body}</p>
+                  <MessageEmailDelivery value={message.emailDelivery} labels={labels.emailDelivery} />
+                </article>
+              </li>)}
+            </ol>
+          </div>
           {state.loadingMore && <p role='status'>{labels.loadingMore}</p>}
           {workspace.nextAfter && <Button variant='secondary' disabled={busy || state.notice === 'changed'} onClick={() => void controller.more()}>{labels.more}</Button>}
           <form className='client-conversation-composer' onSubmit={event => { event.preventDefault(); void onSend(); }}>

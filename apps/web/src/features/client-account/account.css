@@ -23,15 +23,10 @@
 .account-settings-section.account-intake-entry p{margin:.625rem 0 1rem;font-size:1rem;line-height:1.6;color:var(--muted-foreground);max-width:62ch}
 .account-session{margin-bottom:1.25rem}
 .account-session .staff-session-panel{max-width:none}
-.account-session[data-checking]{position:sticky;inset-block-start:0;z-index:1;background:var(--background)}
-.account-access-check{color:var(--muted-foreground);font-size:.875rem;line-height:1.25rem;text-align:end}
-.account-access-check p{display:grid;align-items:center;min-block-size:2.75rem}
 .account-content{display:flow-root;position:relative}
-.account-content[data-reserve-height]{min-block-size:var(--account-content-height,0px)}
-.account-sheet.account-access-placeholder{position:absolute;inset:0 0 auto;display:grid;gap:.75rem;padding-block:1.5rem;animation:account-access-placeholder-in 0s .6s both}
-.account-access-placeholder span{block-size:.875rem;inline-size:min(12rem,65%);border-radius:.25rem;background:var(--border)}
-.account-access-placeholder span+span{inline-size:min(8rem,50%)}
-@keyframes account-access-placeholder-in{from{visibility:hidden}to{visibility:visible}}
+.account-content:is([data-reserve-height],:has([data-client-resource-pending],[data-account-settings-pending])){min-block-size:var(--account-content-height,0px)}
+.account-content [data-account-settings-pending]{min-block-size:var(--account-passkeys-height,0px)}
+.account-page-skeleton{position:sticky;inset-block-start:0;max-block-size:var(--account-content-height,none);overflow:clip}
 .account-access{display:grid;gap:1rem;min-width:0;max-width:38rem;margin:2rem auto}
 .account-access p{font-size:1rem;line-height:1.6}
 .account-action-row{display:flex;flex-wrap:wrap;gap:.625rem}
@@ -58,3 +53,62 @@
 @media(max-width:42rem){.account-masthead-inner{padding:.75rem 1.25rem}.account-main{padding:.75rem 1.25rem 2rem}.account-session{margin-bottom:.75rem}.account-access{margin:1rem auto}.account-intake-form{padding-top:1rem}.account-sheet{padding:0 1.25rem 1.25rem}.account-heading h1{font-size:1.875rem}.account-intake-entry{padding:1.5rem 0}}
 @media(max-width:22rem){.account-masthead-inner{padding:.75rem 1rem}.account-main{padding:.75rem 1rem 2rem}.account-sheet{padding:0 1rem 1rem}}
 @media(prefers-reduced-motion:reduce){.client-account *{scroll-behavior:auto}}
+
+.client-account > .account-masthead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 20;
+}
+
+.client-account:not([data-conversation-detail]) .account-main,
+.client-account:not([data-conversation-detail]) .account-main :focus {
+  scroll-margin-block-start: calc(var(--account-masthead-height, 0px) + .5rem);
+}
+
+.client-account:not([data-conversation-detail]) .account-page-skeleton {
+  inset-block-start: var(--account-masthead-height, 0px);
+}
+
+.client-account[data-conversation-detail]:not([data-conversation-in-flow]) {
+  display: flex;
+  flex-direction: column;
+  block-size: var(--account-viewport-height, 100dvh);
+  min-block-size: 0;
+}
+
+.client-account[data-conversation-detail] > .account-masthead {
+  flex: none;
+}
+
+.client-account[data-conversation-detail] > .account-main {
+  padding-block-end: max(.75rem, env(safe-area-inset-bottom));
+}
+
+.client-account[data-conversation-detail]:not([data-conversation-in-flow]) > .account-main {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  inline-size: 100%;
+  min-block-size: 0;
+  overflow-y: auto;
+}
+
+.client-account[data-conversation-in-flow] > .account-masthead {
+  position: static;
+}
+
+.client-account[data-conversation-detail] .account-session {
+  flex: none;
+}
+
+.account-content[data-conversation-slot] {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-block-size: 0;
+  min-inline-size: 0;
+}
+
+.account-content[data-conversation-slot] > .account-page-skeleton {
+  position: static;
+}

@@ -1,6 +1,6 @@
 import type { AccountSetupStatus } from './contracts';
 
-export type ReauthenticationResult = 'resumed' | 'account-changed' | 'unavailable' | 'forbidden' | 'ignored';
+export type ReauthenticationResult = 'resumed' | 'account-changed' | 'dashboard' | 'unavailable' | 'forbidden' | 'ignored';
 export type ReauthenticationBinding = Readonly<{ userId: string; signInId: string; sessionId?: string }>;
 
 /** Presentation evidence from the maintained sign-in flow; resource reads still

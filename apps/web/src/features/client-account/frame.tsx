@@ -8,31 +8,33 @@ import { AuthenticationFlowProvider } from '../authentication/flow-provider';
 import { AuthenticationContent } from '../authentication/authentication-flow';
 import { useSessionRedirect } from '../authentication/use-session-redirect';
 import { ReauthenticationDialog } from '../authentication/reauthentication-dialog';
-import { authenticationContinuationForPathname, withAuthenticationContinuation } from '../authentication/continuation';
+import { authenticationContinuationForPathname, defaultAuthenticationContinuation, sessionRecoveryContinuation, withAuthenticationContinuation, withClientRecovery } from '../authentication/continuation';
+import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { ClientDashboardSkeleton } from '../client-dashboard/dashboard';
 import { dashboardLabels } from '../client-dashboard/labels';
 import { ClientAccountNavigation, ClientStaffWorkspaceLink } from '../client-dashboard/navigation';
 import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-dashboard/session-lock';
+import { CustomerSupportSkeleton } from '../general-support/customer-support-skeleton';
 import { StaffSessionPanel } from '../staff-session/session-panel';
+import { ClientConversationSkeleton } from '../tax-filing-cases/client-conversation-skeleton';
+import { clientIntakePath, readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
 import { useClientAccount } from './context';
+import { AccountOverviewSkeleton, IntakePageSkeleton } from './page-skeletons';
 import './account.css';
 import '../client-dashboard/shell.css';
 import '../authentication/screens.css';
 
-function AccountAccessStatus({ label }: { label: string }) {
-  const [visible, setVisible] = useState(false);
-  useEffect(() => {
-    const timeout = window.setTimeout(() => setVisible(true), 600);
-    return () => window.clearTimeout(timeout);
-  }, []);
-  return <p role='status'>{visible ? label : ''}</p>;
-}
-
 export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const { controller, state, labels, locale, navigationLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
   const router = useRouter(), pathname = usePathname();
+  const shell = useRef<HTMLDivElement>(null);
   const reopen = useRef<HTMLButtonElement>(null);
+  const main = useRef<HTMLElement>(null);
+  const sessionToolbar = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLDivElement>(null);
+  const lastPathname = useRef(pathname);
+  const [lastDashboardRows, setLastDashboardRows] = useState(0);
+  const [lastIntakeRows, setLastIntakeRows] = useState<number | null>(null);
   const reauthenticationKey = state.reauthenticationKey;
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
@@ -42,32 +44,54 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const dashboardPage = pathname === '/dashboard';
   const dashboard = dashboardLabels[locale];
   const signingOut = state.phase === 'signing-out' || state.phase === 'logout-unconfirmed' || state.phase === 'signed-out';
+  const showSessionToolbar = !signingOut && reauthenticationKey === null;
   const recoveringDashboard = dashboardPage && !signingOut && reauthenticationKey === null && dashboardSessionRecovery(session);
   const active = state.phase === 'active' && state.profile !== null && !signingOut && reauthenticationKey === null
-    && (!dashboardPage || session.phase === 'ready' || session.phase === 'warning');
+    && (session.phase === 'ready' || session.phase === 'warning');
   const checkingSession = session.phase === 'checking' || session.phase === 'concealed';
-  const checkingAccess = !signingOut && reauthenticationKey === null && (state.phase === 'checking'
-    || checkingSession && (state.phase === 'concealed' || dashboardPage && state.phase === 'active'));
+  const checkingAccess = !signingOut && reauthenticationKey === null && (state.recoveryFallback || state.phase === 'checking'
+    || checkingSession && (state.phase === 'concealed' || state.phase === 'active'));
   const overviewPage = pathname === '/account';
-  const intakePage = pathname === '/account/intake';
-  const showPageHeading = (active || checkingAccess) && (overviewPage || intakePage);
+  const intakeRoute = readClientIntakePath(pathname);
+  const intakePage = intakeRoute !== null;
+  const supportTicketPage = pathname.startsWith('/account/support/');
+  const supportPage = pathname === '/account/support' || supportTicketPage;
+  const conversationPage = readClientCasePath(pathname)?.page === 'conversation';
+  const conversationDetail = conversationPage || supportTicketPage;
+  const intakeCaseMismatch = intakeRoute?.caseId != null && (intake.phase === 'selecting'
+    || intake.phase === 'editing' && intake.intake?.taxFilingCaseId !== intakeRoute.caseId);
   const loadingIntake = active && intakePage && (intake.phase === 'concealed' || intake.phase === 'summary'
-    || intake.phase === 'checking' || (intake.phase === 'selecting' && intake.busy));
+    || intake.phase === 'checking' || intakeCaseMismatch || (intake.phase === 'selecting' && intake.busy));
   const loadingDashboard = dashboardPage && (checkingAccess || active && (intake.phase === 'concealed' || intake.phase === 'checking'));
   const dashboardProfile = active && dashboardPage && !loadingDashboard ? state.profile : null;
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
-  const showAccessProgress = !recoveringDashboard && reserveContentHeight && ['checking', 'concealed', 'ready'].includes(session.phase);
-  const accessProgressLabel = loadingDashboard ? dashboard.access[active ? 'loading' : 'checking']
-    : loadingIntake ? intakeLabels.loading : labels.access.loading;
+  // Keep structural row counts for skeleton geometry. Concealment removes
+  // protected fields and actions from the document during readmission.
+  if (dashboardProfile && intake.phase === 'summary' && lastDashboardRows !== intake.drafts.length) {
+    setLastDashboardRows(intake.drafts.length);
+  }
+  if (active && intakePage && (intake.phase === 'editing' || intake.phase === 'selecting' && !intake.busy)) {
+    const rows = intake.phase === 'selecting' ? intake.drafts.length : null;
+    if (rows !== lastIntakeRows) setLastIntakeRows(rows);
+  }
   const sessionProblem = session.phase === 'unavailable' ? labels.session.unavailable
     : session.phase === 'denied' ? labels.session.deniedBody : null;
   const signInRequired = state.error === 'SESSION_REQUIRED' && !sessionProblem;
   const accessProblem = sessionProblem ?? (state.phase === 'unavailable' && ['ready', 'warning'].includes(session.phase)
     ? signInRequired ? labels.access.signInRequired : labels.access.unavailable : null);
+  const showPageHeading = (active || checkingAccess || Boolean(accessProblem)) && (overviewPage || intakePage);
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
-  const fullSignInHref = withAuthenticationContinuation('/sign-in?notice=session-ended', authenticationContinuationForPathname(pathname));
+  const signInPath = '/sign-in?notice=session-ended';
+  const continuation = authenticationContinuationForPathname(pathname);
+  const fullSignInHref = intakePage || conversationPage ? withClientRecovery(signInPath)
+    : withAuthenticationContinuation(signInPath, continuation ? sessionRecoveryContinuation(continuation) : null);
+  const rememberRecovery = useCallback(() => controller.rememberRecovery(pathname), [controller, pathname]);
+  const sessionEndedHref = useCallback(() => {
+    rememberRecovery();
+    return fullSignInHref;
+  }, [rememberRecovery, fullSignInHref]);
   useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null || recoveringDashboard,
-    onReauthenticate: () => controller.reauthenticate('dialog') });
+    onReauthenticate: () => controller.reauthenticate('dialog'), sessionEndedHref });
 
   useEffect(() => {
     if (dialog && !state.reauthenticationOpen) reopen.current?.focus();
@@ -75,21 +99,99 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
 
   useEffect(() => { if (state.phase === 'signed-out') router.replace('/sign-in'); }, [state.phase, router]);
 
+  useEffect(() => {
+    const previous = lastPathname.current;
+    lastPathname.current = pathname;
+    if (previous !== pathname) {
+      const abandoned = readAdmittedClientRecovery(previous);
+      if (abandoned) clearClientRecovery(abandoned);
+    }
+    if (state.recoveryFallback) router.replace(defaultAuthenticationContinuation);
+  }, [pathname, router, state.recoveryFallback]);
+
   useLayoutEffect(() => {
-    controller.setIntakeView(dashboardPage ? 'dashboard' : intakePage ? 'intake' : null);
-  }, [controller, dashboardPage, intakePage]);
+    controller.setRecoveryPathname(pathname);
+    controller.setIntakeView(dashboardPage ? 'dashboard' : intakePage ? 'intake' : null, intakeRoute?.caseId);
+  }, [controller, dashboardPage, intakePage, intakeRoute?.caseId, pathname]);
+
+  useLayoutEffect(() => {
+    const frame = shell.current;
+    const masthead = frame?.querySelector('.account-masthead');
+    if (!frame || !masthead) return;
+    const measure = () => frame.style.setProperty('--account-masthead-height', `${masthead.getBoundingClientRect().height}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(masthead);
+    return () => observer.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    const frame = shell.current, page = main.current, toolbar = sessionToolbar.current;
+    const masthead = frame?.querySelector('.account-masthead');
+    if (!conversationDetail || !frame || !page || !masthead) return;
+    const viewport = window.visualViewport;
+    // Mobile keyboards can shrink only the visual viewport. Use document
+    // scrolling when the actual chrome leaves too little room for the thread.
+    const measure = () => {
+      const zoomed = viewport ? viewport.scale !== 1 : false;
+      const height = viewport?.height ?? window.innerHeight;
+      const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+      const pageStyle = getComputedStyle(page);
+      const padding = Number.parseFloat(pageStyle.paddingBlockStart) + Number.parseFloat(pageStyle.paddingBlockEnd);
+      const toolbarHeight = toolbar ? toolbar.getBoundingClientRect().height
+        + Number.parseFloat(getComputedStyle(toolbar).marginBlockEnd) : 0;
+      const room = height - masthead.getBoundingClientRect().height - toolbarHeight - padding;
+      frame.toggleAttribute('data-conversation-in-flow', zoomed || room < 16 * rem);
+      frame.style.setProperty('--account-viewport-height', `${height}px`);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(masthead);
+    if (toolbar) observer.observe(toolbar);
+    window.addEventListener('resize', measure);
+    viewport?.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+      viewport?.removeEventListener('resize', measure);
+      frame.removeAttribute('data-conversation-in-flow');
+      frame.style.removeProperty('--account-viewport-height');
+    };
+  }, [conversationDetail, showSessionToolbar]);
+
+  useEffect(() => {
+    const protectFocus = () => {
+      if (document.visibilityState !== 'visible' && content.current?.contains(document.activeElement)) {
+        main.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('visibilitychange', protectFocus, true);
+    return () => document.removeEventListener('visibilitychange', protectFocus, true);
+  }, []);
 
   useLayoutEffect(() => {
     const slot = content.current;
-    if (!slot || !active || reserveContentHeight) return;
-    // Keep the scroll range during a recheck using only the slot's size.
-    // The protected children are removed from the DOM until readmission.
-    const measure = () => slot.style.setProperty('--account-content-height', `${slot.getBoundingClientRect().height}px`);
+    if (!slot || !active || reserveContentHeight || conversationDetail) return;
+    const measure = () => {
+      if (slot.querySelector('[data-client-resource-pending],[data-account-settings-pending]')) return;
+      const box = slot.getBoundingClientRect();
+      const surface = dashboardPage ? slot.querySelector('.client-dashboard :is(.dashboard-hero, .dashboard-drafts)') : null;
+      const shape = surface?.getBoundingClientRect();
+      const meta = dashboardPage ? slot.querySelector('.client-dashboard .dashboard-case-meta')?.getBoundingClientRect() : null;
+      slot.style.setProperty('--account-content-height', `${box.height}px`);
+      const passkeys = slot.querySelector('.passkey-manager');
+      if (passkeys) slot.style.setProperty('--account-passkeys-height', `${passkeys.getBoundingClientRect().height}px`);
+      if (shape) {
+        slot.style.setProperty('--dashboard-skeleton-start', `${shape.top - box.top}px`);
+        slot.style.setProperty('--dashboard-skeleton-surface', `${shape.height}px`);
+        slot.style.setProperty('--dashboard-skeleton-meta', meta ? `${meta.height}px` : 'auto');
+      }
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(slot);
     return () => observer.disconnect();
-  }, [active, pathname, reserveContentHeight]);
+  }, [active, conversationDetail, dashboardPage, pathname, reserveContentHeight]);
 
   useEffect(() => {
     if (!intake.hasUnsavedWork) return;
@@ -108,22 +210,23 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     if (!signingOut && !confirmLeaving()) return;
     await controller.signOut();
   }
+  const skeletonPage = dashboardPage ? 'dashboard' : intakePage ? 'intake' : supportTicketPage ? 'support-ticket'
+    : supportPage ? 'support' : conversationPage ? 'conversation' : 'overview';
 
-  return <div className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}>
+  return <div ref={shell} className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}
+    data-conversation-detail={conversationDetail || undefined}>
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
     <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
       beforeNavigate={confirmLeaving} />
-    <main id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
+    <main ref={main} id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
       data-dashboard-recovery={recoveringDashboard || undefined}>
-      {!signingOut && reauthenticationKey === null && <div className='account-session' data-checking={showAccessProgress || undefined} hidden={recoveringDashboard}>
-        <div hidden={showAccessProgress || Boolean(sessionProblem)}>
-          <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticate}
-            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} />
+      {showSessionToolbar && <div ref={sessionToolbar} className='account-session' hidden={recoveringDashboard}>
+        <div hidden={Boolean(sessionProblem)}>
+          <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={() => controller.reauthenticate('dialog')}
+            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight} />
         </div>
-        {showAccessProgress && <div className='staff-session-toolbar account-access-check'>
-          <AccountAccessStatus label={accessProgressLabel} />
-        </div>}
       </div>}
+      <p role='status' className='sr-only'>{checkingAccess ? labels.access.checking : loadingIntake ? intakeLabels.loading : ''}</p>
       {showPageHeading && <>
         {intakePage && <Link href='/dashboard' className='account-back-link' onNavigate={event => {
           if (intake.pendingOperation) {
@@ -148,7 +251,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
         <h1>{authenticationMessages.reauthentication.title}</h1><p>{authenticationMessages.reauthentication.description}</p>
         {!state.reauthenticationOpen && <div className='account-action-row'>
           <Button ref={reopen} onClick={() => controller.reopenReauthentication()}>{authenticationMessages.reauthentication.reopen}</Button>
-          <Link href={fullSignInHref}>{authenticationMessages.reauthentication.fullSignIn}</Link>
+          <Link href={fullSignInHref} onClick={rememberRecovery}>{authenticationMessages.reauthentication.fullSignIn}</Link>
         </div>}
       </section> : reauthenticationKey !== null ? <section className='account-sheet account-access account-auth'>
         <AuthenticationFlowProvider key={`${origin}:${locale}`} origin={origin} locale={locale} initialScreen='sign-in'
@@ -160,22 +263,30 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
             <AuthenticationContent locale={locale} messages={authenticationMessages} />
           </NextIntlClientProvider>
         </AuthenticationFlowProvider>
-      </section> : active || checkingAccess ? <div key={pathname} ref={content} className='account-content'
-        aria-busy={reserveContentHeight} data-reserve-height={reserveContentHeight || undefined}>
+      </section> : active || checkingAccess ? <div key={intakePage ? clientIntakePath : pathname} ref={content} className='account-content'
+        aria-busy={reserveContentHeight} data-reserve-height={reserveContentHeight || undefined}
+        data-conversation-slot={conversationDetail || undefined}>
         {dashboardProfile && <ClientStaffWorkspaceLink
           key={JSON.stringify([dashboardProfile.viewer.userId, dashboardProfile.viewer.sessionId,
             dashboardProfile.session.signInId, dashboardProfile.session.policy, state.staffAccess])}
           label={dashboard.navigation.staff} viewer={dashboardProfile.viewer} signInId={dashboardProfile.session.signInId}
           policy={dashboardProfile.session.policy} admittedStaff={state.staffAccess} beforeNavigate={confirmLeaving} />}
-        {loadingDashboard ? <ClientDashboardSkeleton title={dashboard.title} /> : active && children}
+        {reserveContentHeight && <div className='account-page-skeleton' data-account-skeleton={skeletonPage}>
+          {dashboardPage ? <ClientDashboardSkeleton title={dashboard.title} description={dashboard.filing.firstBody} draftRows={lastDashboardRows} />
+            : intakePage ? <IntakePageSkeleton draftRows={lastIntakeRows} />
+            : supportPage ? <CustomerSupportSkeleton locale={locale} ticket={supportTicketPage} />
+            : conversationPage ? <ClientConversationSkeleton locale={locale} />
+            : <AccountOverviewSkeleton />}
+        </div>}
+        {/* Keep the admitted Intake component mounted for local create/select
+            so its focus intent survives the placeholder. A session check still
+            unmounts the private component until current admission succeeds. */}
+        {active && !loadingDashboard && !intakeCaseMismatch && (!reserveContentHeight || intakePage) && children}
         {dashboardProfile && <div className='client-dashboard-links'>
           <Link href='/home' prefetch={false}>{dashboard.navigation.home}</Link>
         </div>}
-        {checkingAccess && showPageHeading && <div className='account-sheet account-access-placeholder' aria-hidden='true'>
-          <span /><span />
-        </div>}
       </div> : <section className='account-access'>
-        <h1>{dashboardPage ? dashboard.title : labels.title}</h1>
+        {!showPageHeading && <h1>{dashboardPage ? dashboard.title : labels.title}</h1>}
         {accessProblem && <>
           <p role='alert'>{accessProblem}</p>
           {signInRequired ? <Button onClick={reauthenticate}>{labels.access.continueSignIn}</Button>
@@ -187,10 +298,12 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     </main>
     {dialog && <ReauthenticationDialog key={reauthenticationKey} open={state.reauthenticationOpen} intentKey={reauthenticationKey} origin={origin}
       locale={locale} messages={authenticationMessages} fullSignInHref={fullSignInHref}
-      onClose={() => controller.closeReauthentication()} onExit={() => controller.closeReauthentication()}
+      onClose={() => controller.closeReauthentication()} onExit={() => { rememberRecovery(); controller.closeReauthentication(); }}
       onAuthenticated={async status => {
-        const result = await controller.resumeAfterReauthentication(status);
-        if (result === 'account-changed') window.location.assign(`/${locale}/account`);
+        const result = await controller.resumeAfterReauthentication(status, pathname);
+        if (result === 'account-changed' || result === 'dashboard') {
+          window.location.assign(`/${locale}${defaultAuthenticationContinuation}`);
+        }
         return result;
       }} />}
   </div>;

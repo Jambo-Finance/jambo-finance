@@ -12,7 +12,10 @@ import { AuthenticationFlowProvider } from './flow-provider';
 import { authenticationRoutes, authenticationScreenForPathname } from './routes';
 import { isPasswordResetPathname } from './password-reset-state';
 import { authenticatorReplacementPath } from './authenticator-replacement-contract';
-import { defaultAuthenticationContinuation, hasSessionEndNotice, readAuthenticationContinuation, withAuthenticationContinuation } from './continuation';
+import { defaultAuthenticationContinuation, hasClientRecovery, hasSessionEndNotice, readAuthenticationContinuation,
+  withAuthenticationContinuation, withClientRecovery } from './continuation';
+import { completeClientRecovery } from './client-session-recovery';
+import { reauthenticationProof } from './reauthentication-state';
 import { notifySessionChange } from './session-change';
 import { useToast } from '@/components/feedback/toast';
 import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';
@@ -29,6 +32,7 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
   const searchParams = useSearchParams();
   const { toast } = useToast();
   const continuation = readAuthenticationContinuation(searchParams);
+  const recovering = hasClientRecovery(searchParams);
   const sessionEnded = pathname === '/sign-in' && hasSessionEndNotice(searchParams);
 
   useEffect(() => {
@@ -36,8 +40,8 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
     toast({ id: 'session-ended', title: sessionEndedNotice.title, description: sessionEndedNotice.body });
     // Consume the notice once; keep only a validated destination, never tokens
     // or arbitrary query values from an earlier page.
-    router.replace(withAuthenticationContinuation('/sign-in', continuation), { scroll: false });
-  }, [sessionEnded, sessionEndedNotice.title, sessionEndedNotice.body, toast, router, continuation]);
+    router.replace(recovering ? withClientRecovery('/sign-in') : withAuthenticationContinuation('/sign-in', continuation), { scroll: false });
+  }, [sessionEnded, sessionEndedNotice.title, sessionEndedNotice.body, toast, router, continuation, recovering]);
   // Password reset and authenticator replacement own their transient forms
   // and destination independently of onboarding navigation.
   if (isPasswordResetPathname(pathname) || pathname === authenticatorReplacementPath) return children;
@@ -45,14 +49,16 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
   const initialScreen = requestedScreen === 'registration' || requestedScreen === 'email-verification'
     || requestedScreen === 'challenge' ? requestedScreen : 'sign-in';
 
+  const verificationPath = `/${locale}/verify-email?onboarding=sign-in`;
   return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen={initialScreen}
     completeExistingSession
     refreshOncePerReturn
-    reauthenticationKey={sessionEnded ? 'session-ended' : undefined}
-    verificationReturnPath={withAuthenticationContinuation(`/${locale}/verify-email?onboarding=sign-in`, continuation)}
-    onComplete={() => {
+    reauthenticationKey={sessionEnded || recovering ? 'session-ended' : undefined}
+    verificationReturnPath={recovering ? withClientRecovery(verificationPath) : withAuthenticationContinuation(verificationPath, continuation)}
+    onComplete={status => {
       notifySessionChange();
-      router.push(continuation ?? defaultAuthenticationContinuation);
+      router.push(recovering ? completeClientRecovery(reauthenticationProof(status)?.userId)
+        : continuation ?? defaultAuthenticationContinuation);
     }}>
     {children}
   </AuthenticationFlowProvider>;
@@ -63,6 +69,7 @@ function AuthenticationRouteNavigation() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const continuation = readAuthenticationContinuation(searchParams);
+  const recovering = hasClientRecovery(searchParams);
   const native = useAuthenticationFlow().native;
   const screen = native?.screen;
   const waiting = !native || native.loading || native.busy || native.unavailable || native.logoutUnconfirmed;
@@ -71,9 +78,9 @@ function AuthenticationRouteNavigation() {
     if (waiting || !screen || screen === 'setup-complete') return;
     const destination = authenticationRoutes[screen];
     if (pathname !== destination) {
-      router.replace(withAuthenticationContinuation(destination, continuation), { scroll: false });
+      router.replace(recovering ? withClientRecovery(destination) : withAuthenticationContinuation(destination, continuation), { scroll: false });
     }
-  }, [pathname, router, screen, waiting, continuation]);
+  }, [pathname, router, screen, waiting, continuation, recovering]);
   return null;
 }
 

@@ -160,7 +160,7 @@ Child routes, locales, and dynamic record IDs share the same file.
 | --- | --- | --- |
 | `/` and `/home` | `home.test.mjs` | Homepage entry |
 | `/dashboard` | `dashboard.test.mjs` | Dashboard draft actions, Dashboard session recovery |
-| `/account` | `account.test.mjs` | Account home, Account intake, Account case conversation |
+| `/account` | `account.test.mjs` | Account home and settings, plus the legacy client filing routes |
 | `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail |
 | `/support` | `support.test.mjs` | Guest support, including ticket detail |
 
@@ -171,6 +171,10 @@ homepage button and session checks. Use `pnpm test dashboard recovery` for the
 single authorized read, concealment and lock checks, or `pnpm test dashboard drafts`
 for draft retries and navigation checks. These checks use synthetic responses and
 require no database setup.
+
+The existing Account Intake and Case conversation sections also cover the
+canonical Dashboard destinations. They share the Account admission and route
+fixtures. Run `pnpm test account intake` and `pnpm test account case-conversation`.
 
 From `apps/web`, choose a file and pass a section name as plain text. Omit the
 name filter to run the whole file.
@@ -220,15 +224,30 @@ and Chrome, Edge, or Chromium installed, select an Account browser section in
 pnpm test account browser
 pnpm test account browser-keep-working
 pnpm test account browser-session-retry
+pnpm test account browser-intake-recovery
 pnpm test account browser-password-reset
+pnpm test account browser-access-layout
 pnpm test account browser-mobile
 ```
 
 The runner opens a disposable loopback app with actual Dashboard, Account and
-Intake components and fictional HTTP responses. The warning check activates
-Keep working and verifies the sign-in ID and revision in the renewal request.
-The retry check fails one session read, holds the Profile response during Retry,
-and checks when the same profile and saved passkey return. The mobile section
+Intake components and fictional HTTP responses. The warning check clicks
+Keep working on desktop and phone, verifies the current sign-in ID and revision,
+and checks for layout shift. It also verifies that clicking Lock now conceals
+Account without renewing activity. The retry check fails one session read,
+holds the Profile response during Retry, and checks the skeleton, concealment
+and return of the same profile and saved passkey. The access layout check holds
+the first Dashboard response and switches real Chromium tabs on Dashboard and
+My account. It records shifts from before departure through reveal, checks
+scroll and focus while access and saved passkeys are pending, and verifies
+concealment and retry after a denied response. It also checks sticky Dashboard
+navigation during page scroll and mounts a synthetic conversation in the shared
+client frame. On that detail route, the slot fills the space after navigation
+and session controls, shrinks after a simulated visual viewport resize, and
+conceals the composer during tab return. The test checks that scrolling history
+leaves the page still and leaving detail releases the height constraint. The
+synthetic composer check is separate from the Case and Support layouts and
+device keyboard tests. The mobile section
 checks English and Swahili in both themes at 320×568 and 390×844, including page
 overflow, the heading position and the 44px Lock now control. The complete
 browser run also covers the wider layouts, Dashboard Resume, and direct Intake
@@ -236,6 +255,9 @@ entry and hidden-tab return. The Intake tests expect one combined access and
 draft request on direct entry and return, a concealed form until admission,
 and the same request ID on a deliberate retry of an unconfirmed Save. A held
 Save verifies that the trusted form gesture renews activity after the receipt.
+The Intake recovery section reopens the same case-specific Dashboard URL
+after synthetic sign-in and MFA on a phone. It also verifies that a changed
+viewer falls back to Dashboard without reopening the earlier viewer's draft.
 
 The password reset section opens the inline Account Security panel in desktop
 English and tablet-width Swahili. It checks that opening and canceling stay in

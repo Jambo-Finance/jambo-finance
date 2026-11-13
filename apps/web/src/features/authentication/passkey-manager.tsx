@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
+import { Skeleton } from '@/components/feedback/skeleton';
 import type { Locale } from '@/localization/routing';
 import type { AccountSettingsLabels } from '../account-settings/sections';
 import { createPasskeyManagementClient } from './passkey-management-client';
@@ -61,6 +62,7 @@ function BoundPasskeyManager({ expectedViewer, locale, labels, refreshKey = 0, o
   }, [editor]);
 
   const selected = editor ? state.passkeys.find(key => key.id === editor.id) : undefined;
+  const loading = state.phase === 'loading' || state.phase === 'idle';
   const canEdit = state.phase === 'ready' && !state.busy && !state.uncertain;
   const formatter = useMemo(() => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en', { dateStyle: 'medium' }), [locale]);
   const keyName = (key: SavedPasskey) => key.name?.trim() || labels.unnamed;
@@ -89,17 +91,23 @@ function BoundPasskeyManager({ expectedViewer, locale, labels, refreshKey = 0, o
     await controller.refresh();
   }
 
-  return <div className='passkey-manager' aria-labelledby={titleId} aria-busy={state.busy}>
+  return <div className='passkey-manager' data-account-settings-pending={loading || undefined} aria-labelledby={titleId} aria-busy={loading || state.busy}>
     <div className='passkey-manager-heading'>
       <div><h4 id={titleId} ref={heading} tabIndex={-1}>{labels.title}</h4><p>{labels.hint}</p></div>
-      {state.phase !== 'reauthenticate' && <Button variant='secondary' disabled={state.busy}
+      {state.phase !== 'reauthenticate' && <Button variant='secondary' disabled={loading || state.busy}
         onClick={() => void refresh()}>{labels.refresh}</Button>}
     </div>
-    {(state.phase === 'loading' || state.phase === 'idle') && <p role='status'>{labels.loading}</p>}
+    {loading && <p role='status' className='sr-only'>{labels.loading}</p>}
     {state.notice && <p className='account-positive' role='status'>{state.notice === 'renamed' ? labels.renamed : labels.removed}</p>}
     {state.error && <p role={state.phase === 'reauthenticate' ? 'status' : 'alert'}>{error}</p>}
     {state.phase === 'reauthenticate' && <Button onClick={onReauthenticate}>{labels.signIn}</Button>}
     {state.phase === 'ready' && state.passkeys.length === 0 && <p role='status'>{labels.empty}</p>}
+    {loading && state.passkeys.length === 0 && <div className='passkey-list' aria-hidden='true'>
+      <div className='passkey-list-item passkey-list-summary'>
+        <div className='grid gap-2'><Skeleton className='h-4 w-32' /><Skeleton className='h-4 w-40' /></div>
+        <Skeleton className='h-11 w-36 rounded-lg' />
+      </div>
+    </div>}
     {state.passkeys.length > 0 && <ul className='passkey-list'>
       {state.passkeys.map(key => <li key={key.id} className='passkey-list-item'>
         <div className='passkey-list-summary'>

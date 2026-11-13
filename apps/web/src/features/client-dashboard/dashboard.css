@@ -130,6 +130,7 @@
 
 .client-dashboard.dashboard-skeleton {
   max-block-size: var(--account-content-height, none);
+  padding-block-start: var(--dashboard-skeleton-start, 0px);
   overflow: clip;
 }
 
@@ -137,17 +138,23 @@
   background: var(--border);
 }
 
-.account-main[data-dashboard] .account-access-check p {
-  inline-size: 100%;
-  justify-items: end;
+.client-dashboard.dashboard-skeleton :is(.dashboard-hero, .dashboard-drafts) {
+  block-size: var(--dashboard-skeleton-surface, auto);
 }
 
-.account-main[data-dashboard] .account-access-check p:empty::before {
-  inline-size: 5.625rem;
-  block-size: 2.75rem;
-  border-radius: .5rem;
-  background: var(--border);
-  content: '';
+.client-dashboard.dashboard-skeleton .dashboard-case-meta {
+  block-size: var(--dashboard-skeleton-meta, auto);
+}
+
+.dashboard-skeleton-line {
+  display: grid;
+  align-items: center;
+  min-block-size: 1lh;
+}
+
+.dashboard-skeleton-description {
+  border-radius: .375rem;
+  background: repeating-linear-gradient(to bottom, transparent 0 .24lh, var(--border) .24lh .76lh, transparent .76lh 1lh);
 }
 
 .client-dashboard .dashboard-progress {
@@ -289,7 +296,7 @@
   overflow-wrap: break-word;
 }
 
-.client-dashboard .dashboard-draft-row h2 {
+.client-dashboard .dashboard-draft-row :is(h2, .dashboard-skeleton-row-title) {
   font-size: 1.25rem;
   font-weight: 615;
   line-height: 1.25;

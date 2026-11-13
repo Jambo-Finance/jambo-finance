@@ -53,7 +53,7 @@ export function ReauthenticationDialog({ open, intentKey, origin, locale, messag
     catch { result = 'unavailable'; }
     if (!mounted.current || current !== attempt.current) return;
     if (result === 'forbidden') setPhase('forbidden');
-    else if (result !== 'resumed' && result !== 'account-changed') setPhase('unavailable');
+    else if (result !== 'resumed' && result !== 'account-changed' && result !== 'dashboard') setPhase('unavailable');
   }
   return <Dialog open={open} onOpenChange={value => { if (!value) onClose(); }}>
       <DialogContent className='reauthentication-dialog' overlayClassName='reauthentication-overlay' dismissOnInteractOutside

@@ -69,20 +69,31 @@ See the [Auth guide](src/features/authentication/README.md) and the
 ### `/dashboard`
 
 - `/dashboard` shows tax-question progress and draft selection and supports session recovery.
+- `/dashboard/intake` starts Intake or opens the draft chooser.
+- `/dashboard/tax-filing-cases/[caseId]/intake` opens that case's authorized Intake draft.
+- `/dashboard/tax-filing-cases/[caseId]/conversation` opens that case's conversation.
 - Opening the Dashboard or returning after the browser hid it makes one private
   `GET /api/account/dashboard` request. The response contains current session access
   and the authorized draft summary. Window focus alone triggers no request.
+- Access checks use a static page skeleton. A return to a previously rendered
+  Dashboard preserves the last layout and scroll space while private content is
+  concealed. The idle warning shares the existing session controls.
 
 See the [Dashboard route](src/app/%5Blocale%5D/%28client%29/dashboard) and
 [Dashboard checks](tests/browser/README.md#focused-automated-checks).
 
 ### `/account`
 
-- `/account` opens Account home.
-- `/account/intake` opens tax filing case intake.
-- `/account/tax-filing-cases/[caseId]/conversation` opens the client's case conversation.
+- `/account` opens profile and security settings from **My account**.
+- `/account/intake` redirects to the localized `/dashboard/intake`.
+- `/account/tax-filing-cases/[caseId]/conversation` redirects to the same case's
+  conversation under the localized Dashboard.
 - `/account/support` lists the client's support tickets.
 - `/account/support/[ticketId]` opens a signed-in support ticket.
+
+Session recovery returns the same viewer to the authorized draft, ticket or
+conversation. Dashboard is the fallback when there is no work destination,
+access is gone, or the identity changes. Temporary failures keep their Retry action.
 
 See the [Account route files](src/app/%5Blocale%5D/%28client%29/account),
 [Auth guide](src/features/authentication/README.md),

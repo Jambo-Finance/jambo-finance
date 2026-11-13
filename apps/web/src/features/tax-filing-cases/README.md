@@ -207,12 +207,13 @@ refresh, not resubmission. Server checks still decide every action.
 
 ## Mail and document boundaries
 
-The Account case conversation is mounted at
-`/[locale]/account/tax-filing-cases/[caseId]/conversation`. Its controller uses the
-actual Account parent and binds results to the current native user, session and
+The client case conversation is mounted at
+`/[locale]/dashboard/tax-filing-cases/[caseId]/conversation`. The previous Account
+URL redirects to the same case in the same locale. Its controller uses the
+shared client parent and binds results to the current native user, session and
 policy generation. The client-only API requires current client membership even
-when that account also has an Admin role. The Account intake link is independently
-composed by the Account owner; it does not depend on identity-review approval.
+when that account also has an Admin role. The conversation link on Dashboard
+Intake is available independently of identity-review approval.
 
 An uncertain send retains its original request ID and body. A first-page history
 refresh cannot establish that the write failed, so it cannot release that retry

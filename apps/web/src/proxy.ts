@@ -1,21 +1,28 @@
 import createMiddleware from 'next-intl/middleware';
 import { NextRequest, NextResponse } from 'next/server';
-import { isAuthenticationPagePath, isAuthenticationRequest } from './configuration/authentication-access';
+import { getAuthenticationOrigin, isAuthenticationPagePath, isAuthenticationRequest } from './configuration/authentication-access';
 import { isUuid, isUuidV4 } from './lib/route-identifiers';
 import { routing } from './localization/routing';
+import { clientCaseConversationPath, clientIntakePath, legacyClientIntakePath,
+  readClientCaseRouteSegments } from './features/tax-filing-cases/client-routes';
 
 const handleLocaleRouting = createMiddleware(routing);
 const invalidPageHeader = 'x-jambo-finance-invalid-page';
-const uuidV4Page = /^\/(?:en|sw)\/(?:support\/([^/]+)|account\/tax-filing-cases\/([^/]+)\/conversation)\/?$/;
+const uuidV4Page = /^\/(?:en|sw)\/support\/([^/]+)\/?$/;
 const uuidPage = /^\/(?:en|sw)\/(?:account\/support|staff\/work\/(?:conversations|general-support))\/([^/]+)\/?$/;
 
 function hasInvalidPagePath(pathname: string): boolean {
   if (process.env.NODE_ENV !== 'development' && /^\/(?:en|sw)\/preview\/slideshow\/?$/.test(pathname)) return true;
-  const strict = uuidV4Page.exec(pathname);
-  const id = strict ? strict[1] ?? strict[2] : uuidPage.exec(pathname)?.[1];
+  const localizedPath = /^\/(?:en|sw)(\/.*)$/.exec(pathname)?.[1];
+  const caseRoute = localizedPath ? readClientCaseRouteSegments(localizedPath.replace(/\/$/, '')) : null;
+  // The canonical Dashboard address must also match the client navigation
+  // and Auth parser. Legacy conversation bookmarks can still decode and redirect.
+  if (caseRoute && localizedPath?.startsWith('/dashboard/')) return !isUuidV4(caseRoute.caseId);
+  const strictId = uuidV4Page.exec(pathname)?.[1] ?? caseRoute?.caseId;
+  const id = strictId ?? uuidPage.exec(pathname)?.[1];
   if (!id) return false;
   try {
-    return !(strict ? isUuidV4 : isUuid)(decodeURIComponent(id));
+    return !(strictId ? isUuidV4 : isUuid)(decodeURIComponent(id));
   } catch {
     return true;
   }
@@ -38,6 +45,24 @@ export default function proxy(request: NextRequest) {
   if (isAuthenticationPagePath(request.nextUrl.pathname) || staffPage || staffInvitation || clientPage) {
     if (!isAuthenticationRequest(request)) {
       return new NextResponse(null, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
+    }
+  }
+
+  if (!invalidPage && (request.method === 'GET' || request.method === 'HEAD')) {
+    const localized = /^\/(en|sw)(\/.*)$/.exec(pathname);
+    const path = localized?.[2].replace(/\/$/, '');
+    let destination: string | undefined;
+    if (path === legacyClientIntakePath) destination = clientIntakePath;
+    if (path?.startsWith('/account/')) {
+      const legacy = readClientCaseRouteSegments(path);
+      if (legacy?.page === 'conversation') destination = clientCaseConversationPath(decodeURIComponent(legacy.caseId));
+    }
+    // Return an HTTP redirect before the shared layout can start streaming.
+    if (localized && destination) {
+      const origin = getAuthenticationOrigin();
+      if (origin) return NextResponse.redirect(new URL(`/${localized[1]}${destination}`, origin), {
+        status: 307, headers: { 'Cache-Control': 'private, no-store' },
+      });
     }
   }
 

@@ -31,8 +31,7 @@
     "empty": "Bado huna rasimu ya taarifa za awali."
   },
   "access": {
-    "checking": "Tunakagua ufikiaji wa akaunti…",
-    "loading": "Subiri kidogo…",
+    "checking": "Tunakagua kama unaweza kufikia akaunti…",
     "signInRequired": "Ingia ili kuona akaunti yako.",
     "continueSignIn": "Ingia kwenye akaunti",
     "setupRequired": "Kamilisha maandalizi ya akaunti ili kuendelea.",
@@ -44,7 +43,6 @@
     "retryLogout": "Jaribu kutoka kwenye akaunti tena"
   },
   "session": {
-    "checking": "Tunakagua kama unaweza kufikia akaunti…",
     "warningTitle": "Kipindi chako kitafungwa hivi karibuni",
     "warningBody": "Ikiwa bado unatumia akaunti yako, chagua Endelea.",
     "keepWorking": "Endelea",
@@ -59,7 +57,6 @@
     "lockUnconfirmedBody": "Hatukuweza kuthibitisha kuwa kipindi kimefungwa. Jaribu tena.",
     "retryLock": "Jaribu kufunga tena",
     "deniedTitle": "Ufikiaji wa akaunti haupatikani",
-    "deniedBody": "Huwezi kufikia akaunti hii kwa sasa.",
-    "hidden": "Taarifa za akaunti zimefichwa"
+    "deniedBody": "Huwezi kufikia akaunti hii kwa sasa."
   }
 }

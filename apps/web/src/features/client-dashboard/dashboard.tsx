@@ -6,39 +6,68 @@ import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
 import { shortCaseReference } from '../tax-filing-cases/case-reference';
+import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 import { useDashboardGreeting } from './greeting';
 import { dashboardLabels } from './labels';
 import './dashboard.css';
 
 const intakeTaxYear = 2026;
 
-export function ClientDashboardSkeleton({ title }: { title: string }) {
-  return <div className='client-dashboard dashboard-skeleton'>
+export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: { title: string; description: string; draftRows?: number }) {
+  const list = draftRows > 1;
+  return <div className='client-dashboard dashboard-skeleton' data-dashboard-skeleton={list ? 'drafts' : 'hero'}>
     <h1 className='sr-only'>{title}</h1>
-    <div className='dashboard-hero' data-scene='welcome' aria-hidden='true'>
-      <div className='dashboard-hero-copy'>
-        <span className='dashboard-skeleton-fill h-4 w-24 rounded-md' />
-        <span className='dashboard-skeleton-fill dashboard-title h-lh w-full max-w-72 rounded-md' />
-        <span className='dashboard-skeleton-fill h-4 w-36 rounded-md' />
-        <span className='grid w-full max-w-80 gap-2 py-1'>
-          <span className='dashboard-skeleton-fill h-3.5 rounded-md' />
-          <span className='dashboard-skeleton-fill h-3.5 rounded-md' />
+    {list ? <div className='dashboard-drafts' aria-hidden='true'>
+      <div className='dashboard-draft-heading'>
+        <p className='dashboard-kicker dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3 w-24 rounded-md' /></p>
+        <div className='dashboard-title dashboard-skeleton-line w-full'>
+          <span className='dashboard-skeleton-fill h-3/4 w-full max-w-56 rounded-md' />
+        </div>
+        <p className='grid w-full gap-2 py-1'>
+          <span className='dashboard-skeleton-fill h-3.5 w-full rounded-md' />
           <span className='dashboard-skeleton-fill h-3.5 w-3/4 rounded-md' />
-        </span>
-        <span className='dashboard-skeleton-fill mt-1 h-11 w-48 max-w-full rounded-lg' />
+        </p>
+        <p className='dashboard-draft-year'><span className='dashboard-skeleton-fill h-4 w-20 rounded-md' /></p>
       </div>
-      <div className='dashboard-art'>
-        <span className='dashboard-skeleton-fill absolute inset-x-[13%] inset-y-[14%] rounded-2xl' />
+      <ul className='dashboard-draft-list'>
+        {Array.from({ length: draftRows }, (_, row) => <li className='dashboard-draft-row' key={row}>
+          <div className='w-full'>
+            <div className='dashboard-skeleton-line dashboard-skeleton-row-title'>
+              <span className='dashboard-skeleton-fill h-4 w-32 max-w-full rounded-md' />
+            </div>
+            <p className='dashboard-draft-progress dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-28 max-w-full rounded-md' /></p>
+            <p className='dashboard-caption dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-40 max-w-full rounded-md' /></p>
+          </div>
+          <span className='dashboard-skeleton-fill h-11 w-32 max-w-full rounded-lg' />
+        </li>)}
+      </ul>
+    </div> : <>
+      <div className='dashboard-hero' data-scene='welcome' aria-hidden='true'>
+        <div className='dashboard-hero-copy'>
+          <p className='dashboard-kicker dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3 w-24 rounded-md' /></p>
+          <span className='dashboard-skeleton-fill dashboard-title h-lh w-full max-w-72 rounded-md' />
+          <div className='dashboard-progress'>
+            <p className='dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-36 rounded-md' /></p>
+            <span className='dashboard-answer-marks'>{[1, 2, 3].map(position => <span key={position} />)}</span>
+          </div>
+          <p className='dashboard-hero-description dashboard-skeleton-description'>
+            <span className='invisible'>{description}</span>
+          </p>
+          <span className='dashboard-skeleton-fill mt-1 h-11 w-48 max-w-full rounded-lg' />
+        </div>
+        <div className='dashboard-art'>
+          <span className='dashboard-skeleton-fill absolute inset-x-[13%] inset-y-[14%] rounded-2xl' />
+        </div>
       </div>
-    </div>
-    <div className='dashboard-case-meta' aria-hidden='true'>
-      <span className='grid gap-1.5'>
-        <span className='dashboard-skeleton-fill h-3.5 w-14 rounded-md' />
-        <span className='dashboard-skeleton-fill h-4 w-10 rounded-md' />
-      </span>
-      <span className='dashboard-skeleton-fill h-6 w-24 rounded-md' />
-      <span className='dashboard-skeleton-fill h-3.5 w-32 rounded-md' />
-    </div>
+      <div className='dashboard-case-meta' aria-hidden='true'>
+        <dl>
+          <dt className='dashboard-caption dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-14 rounded-md' /></dt>
+          <dd><strong className='dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-4 w-10 rounded-md' /></strong></dd>
+        </dl>
+        <span className='dashboard-skeleton-fill h-6 w-24 rounded-md' />
+        <span className='dashboard-skeleton-fill h-3.5 w-32 rounded-md' />
+      </div>
+    </>}
   </div>;
 }
 
@@ -80,8 +109,9 @@ export function ClientDashboard() {
     if (busy || controller.intake.getSnapshot().busy) return;
     const action = { taxFilingCaseId, retry: isRetry };
     setOpeningAction(action);
-    if (await controller.openDashboardIntake(taxFilingCaseId)) {
-      startNavigation(() => router.push('/account/intake'));
+    const admittedCaseId = await controller.openDashboardIntake(taxFilingCaseId);
+    if (admittedCaseId) {
+      startNavigation(() => router.push(clientCaseIntakePath(admittedCaseId)));
     } else {
       setOpeningAction(current => current === action ? null : current);
     }
@@ -89,13 +119,12 @@ export function ClientDashboard() {
 
   if (!ready) {
     const unavailable = currentViewer && intake.phase === 'unavailable';
+    if (!unavailable) return <ClientDashboardSkeleton title={labels.title} description={filing.firstBody} />;
     return <div className='client-dashboard'>
       <section className='dashboard-loading'>
         <h1 ref={heading} className='dashboard-title' tabIndex={-1}>{labels.title}</h1>
-        {unavailable ? <>
-          <p role='alert'>{access.unavailable}</p>
-          <Button variant='secondary' onClick={() => void controller.retryDashboardIntake()}>{access.retry}</Button>
-        </> : <p role='status'>{access.loading}</p>}
+        <p role='alert'>{access.unavailable}</p>
+        <Button variant='secondary' onClick={() => void controller.retryDashboardIntake()}>{access.retry}</Button>
       </section>
     </div>;
   }
@@ -125,7 +154,7 @@ export function ClientDashboard() {
     {pendingSave && <div className='dashboard-save-notice'>
       <p role='status'>{access.saveUnconfirmed}</p>
       {!pendingSaveCase && <Button asChild variant='secondary'>
-        <Link href='/account/intake'>{draftLabels.resume}</Link>
+        <Link href={clientIntakePath}>{draftLabels.resume}</Link>
       </Button>}
     </div>}
     {drafts.length > 1 ? <section className='dashboard-drafts'>

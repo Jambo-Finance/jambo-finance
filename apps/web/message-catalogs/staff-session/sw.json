@@ -1,5 +1,4 @@
 {
-  "checking": "Tunakagua kama unaweza kufikia sehemu hii…",
   "warningTitle": "Sehemu yako ya kazi itafungwa hivi karibuni",
   "warningBody": "Chagua Endelea na kazi ili kuendelea kutumia sehemu hii ya kazi.",
   "keepWorking": "Endelea na kazi",
@@ -14,6 +13,5 @@
   "lockUnconfirmedBody": "Hatukuweza kuthibitisha kuwa sehemu ya kazi imefungwa. Jaribu tena.",
   "retryLock": "Jaribu kufunga tena",
   "deniedTitle": "Sehemu ya kazi haipatikani",
-  "deniedBody": "Kwa sasa huna ruhusa ya kufikia sehemu hii ya kazi.",
-  "hidden": "Sehemu ya kazi imefichwa"
+  "deniedBody": "Kwa sasa huna ruhusa ya kufikia sehemu hii ya kazi."
 }

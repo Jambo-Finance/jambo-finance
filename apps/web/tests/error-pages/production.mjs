@@ -95,6 +95,8 @@ const matched404Paths = [
   '/account/support/not-a-ticket',
   '/staff/work/general-support/not-a-ticket',
   '/account/tax-filing-cases/not-a-case/conversation',
+  '/dashboard/tax-filing-cases/not-a-case/conversation',
+  '/dashboard/tax-filing-cases/not-a-case/intake',
   '/staff/work/conversations/not-a-case',
   '/preview/slideshow',
 ];
@@ -103,6 +105,7 @@ const matched404Checks = [
   ...matched404Cases,
   ['/sw/support/aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa', 'sw'],
   ['/en/account/tax-filing-cases/aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa/conversation', 'en'],
+  ['/sw/dashboard/tax-filing-cases/%61aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/intake', 'sw'],
   ['/sw/staff/work/conversations/not%20a%20case', 'sw'],
   ['/sw/support/not.a.ticket', 'sw'],
   ['/en/support/not-a-ticket?review_probe=ERROR_REVIEW_SYNTHETIC_QUERY_NOT_TAX_DATA', 'en'],
@@ -110,8 +113,14 @@ const matched404Checks = [
 const matched404Urls = new Set(matched404Checks.map(([url]) => url));
 
 const fixtureOrigin = 'https://web-fixture.example.invalid';
-const protected404Urls = new Set([...matched404Urls].map(url => url.split('?')[0])
-  .filter(pathname => /^\/(?:en|sw)\/(?:account|staff)\//.test(pathname)));
+const exampleCaseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const legacyRedirects = Object.fromEntries(['en', 'sw'].flatMap(locale => [
+  [`/${locale}/account/intake`, `/${locale}/dashboard/intake`],
+  [`/${locale}/account/tax-filing-cases/${exampleCaseId}/conversation`,
+    `/${locale}/dashboard/tax-filing-cases/${exampleCaseId}/conversation`],
+]));
+const protectedFixturePaths = new Set([...Object.keys(legacyRedirects), ...[...matched404Urls].map(url => url.split('?')[0])
+  .filter(pathname => /^\/(?:en|sw)\/(?:account|dashboard|staff)\//.test(pathname))]);
 
 async function openProductionFixture(base) {
   const canonicalHost = new URL(fixtureOrigin).host;
@@ -130,7 +139,7 @@ async function openProductionFixture(base) {
       'sec-fetch-dest', 'user-agent', 'x-jambo-finance-invalid-page']) {
       if (incoming.headers[name]) headers[name] = incoming.headers[name];
     }
-    if (protected404Urls.has(target.pathname)) {
+    if (protectedFixturePaths.has(target.pathname)) {
       // The owned server accepts production ingress only through the fixed
       // synthetic profile. No browser cookies or caller forwarding are passed.
       Object.assign(headers, { host: canonicalHost, 'x-forwarded-host': canonicalHost,
@@ -730,6 +739,14 @@ async function runHttp(writeReport, checkBootstrap) {
       assert(!/<form\b|<input\b/i.test(parsed.main), pathname + ': error UI must not expose an Auth form.');
       assert(!parsed.main.includes(probe) && !JSON.stringify(parsed.metadata).includes(probe), pathname + ': no query echo in recovery content/head.');
       assert(!/JAMBO_ERROR_FIXTURE_SENTINEL|postgres(?:ql)?:\/\/|BETTER_AUTH_SECRET|DATABASE_URL|AWS_SECRET_ACCESS_KEY/i.test(parsed.main + JSON.stringify(parsed.metadata)), pathname + ': no sensitive diagnostics.');
+    }
+    for (const [pathname, location] of Object.entries(legacyRedirects)) {
+      const response = await fetch(origin + pathname, { redirect: 'manual' });
+      await response.body?.cancel();
+      assert.equal(response.status, 307, pathname + ': HTTP redirect before streaming.');
+      assert.equal(response.headers.get('location'), location, pathname + ': same locale and case.');
+      assert.match(response.headers.get('cache-control') ?? '', /private.*no-store/);
+      report.checks.push({ pathname, status: response.status, location, scenario: 'legacy client route' });
     }
     const { response: healthyHome, hops: homeHops } = await request(origin, '/en', { 'x-jambo-finance-invalid-page': '1' });
     await healthyHome.body?.cancel();

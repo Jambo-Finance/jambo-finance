@@ -27,6 +27,7 @@ export function connectClientConversationBoundary(parent: ClientConversationPare
   const stop = parent.subscribe(sync);
   page.addEventListener('visibilitychange', visibility);
   if (page.hidden) parent.conceal();
-  sync();
+  // Effect replay can dispose this subscription before initial admission work.
+  queueMicrotask(sync);
   return () => { stopped = true; stop(); page.removeEventListener('visibilitychange', visibility); conversation.conceal(); };
 }

@@ -1,20 +1,11 @@
-import type { Metadata } from 'next';
-import { notFound } from 'next/navigation';
 import { hasLocale } from 'next-intl';
-import { routing } from '@/localization/routing';
+import { notFound, redirect } from 'next/navigation';
+import { clientCaseConversationPath } from '@/features/tax-filing-cases/client-routes';
 import { isUuidV4 } from '@/lib/route-identifiers';
-import { ClientConversationPage } from '@/features/tax-filing-cases/client-conversation';
-import { clientConversationLabels } from '@/features/tax-filing-cases/client-conversation-labels';
+import { routing } from '@/localization/routing';
 
-export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
-  const { locale } = await params;
-  if (!hasLocale(routing.locales, locale)) notFound();
-  const copy = clientConversationLabels[locale].Metadata;
-  return { ...copy, robots: { index: false, follow: false }, openGraph: copy, twitter: copy };
-}
-
-export default async function ConversationPage({ params }: { params: Promise<{ caseId: string }> }) {
-  const { caseId } = await params;
-  if (!isUuidV4(caseId)) notFound();
-  return <ClientConversationPage taxFilingCaseId={caseId} />;
+export default async function LegacyConversationPage({ params }: { params: Promise<{ locale: string; caseId: string }> }) {
+  const { locale, caseId } = await params;
+  if (!hasLocale(routing.locales, locale) || !isUuidV4(caseId)) notFound();
+  redirect(`/${locale}${clientCaseConversationPath(caseId)}`);
 }

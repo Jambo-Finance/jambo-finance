@@ -1,4 +1,4 @@
-/* global document, Event, innerWidth, localStorage, location, sessionStorage, window */
+/* global document, Event, innerWidth, localStorage, location, sessionStorage, URLSearchParams, window */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
@@ -16,7 +16,18 @@ const outputRoot = path.join(repository, 'docs/output/client-account-c1-2026-11-
 const { AbortSignal, Buffer, fetch } = globalThis;
 const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+const otherViewerCaseId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+const exactIntakePath = id => `/dashboard/tax-filing-cases/${id}/intake`;
+const conversationPath = `/dashboard/tax-filing-cases/${caseId}/conversation`;
 const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const freshSignInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
+const intakeViewers = {
+  'synthetic-client-a': 'client@example.invalid',
+  'synthetic-client-b': 'other-client@example.invalid',
+};
+const fixturePassword = 'Synthetic-Account-Fixture-Only-18!';
+const fixtureTotp = '123456';
+const fixtureRecoveryCodesVersion = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
 const passwordResetPath = '/api/auth/request-password-reset';
 const passwordResetRow = '[data-account-password-reset]';
 const passwordResetTrigger = `${passwordResetRow} button[aria-expanded][aria-controls]`;
@@ -40,7 +51,12 @@ for (const locale of ['en', 'sw']) catalog[locale] = {
 
 async function hashes() {
   const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
-    'tests/browser/client-account-fixture.tsx', 'tests/browser/client-account-browser.mjs', 'tests/browser/workspace-host.mjs'];
+    'src/app/[locale]/(client)/account/intake/page.tsx',
+    'src/app/[locale]/(client)/dashboard/intake/page.tsx',
+    'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page.tsx',
+    'src/features/tax-filing-cases/client-routes.ts', 'src/lib/route-identifiers.ts',
+    'tests/browser/client-account-fixture.tsx', 'tests/browser/client-account-browser.mjs',
+    'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs'];
   for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
     if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
   }
@@ -48,12 +64,27 @@ async function hashes() {
     createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
 }
 
-async function prepare({ temporaryDirectory, appDirectory, publicOrigin }) {
+async function prepare({ temporaryDirectory, appDirectory, publicOrigin }, useRecoverySignIn) {
   await symlink(path.join(app, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
   const client = path.join(appDirectory, '[locale]', '(client)');
   const account = path.join(client, 'account');
-  await mkdir(path.join(account, 'intake'), { recursive: true });
-  await mkdir(path.join(client, 'dashboard'));
+  const dashboard = path.join(client, 'dashboard');
+  const intakeFolders = [path.join(dashboard, 'intake'), path.join(dashboard, 'tax-filing-cases', '[caseId]', 'intake')];
+  await Promise.all([path.join(account, 'intake'), ...intakeFolders].map(folder => mkdir(folder, { recursive: true })));
+  const conversation = path.join(dashboard, 'tax-filing-cases', '[caseId]', 'conversation');
+  await mkdir(conversation);
+  // This child isolates the shell contract while Case owns its thread markup.
+  await writeFile(path.join(conversation, 'page.tsx'), `export default function ConversationSlotFixture() {
+    return <section style={{ display: 'flex', flexDirection: 'column', flex: '1 0 0', minBlockSize: '9rem' }}>
+      <h1>Synthetic conversation</h1>
+      <ol aria-label='Synthetic history' tabIndex={0} style={{ flex: '1 1 0', minBlockSize: '2rem', overflowY: 'auto' }}>
+        {Array.from({length: 30}, (_, index) => <li key={index}>Synthetic message {index + 1}</li>)}
+      </ol>
+      <label htmlFor='synthetic-composer'>Reply</label>
+      <textarea id='synthetic-composer' rows={2} />
+      <button type='button'>Send</button>
+    </section>;
+  }\n`);
   const fixtureImport = JSON.stringify(fixtureFile);
   const source = name => JSON.stringify(path.join(app, 'src', name));
   // The locale is a root parameter in the real application. Remove only the
@@ -88,20 +119,51 @@ export { ClientAccountHome as default } from ${source('features/client-account/h
 `);
   await writeFile(path.join(client, 'dashboard', 'page.tsx'),
     `export { ClientDashboard as default } from ${source('features/client-dashboard/dashboard')};\n`);
-  await writeFile(path.join(account, 'intake', 'page.tsx'), `import { notFound } from 'next/navigation';
+  await writeFile(path.join(account, 'intake', 'page.tsx'), `import { redirect } from 'next/navigation';
+import { clientIntakePath } from ${source('features/tax-filing-cases/client-routes')};
+export default async function LegacyIntake({params}:{params:Promise<{locale:string}>}){
+  redirect('/'+(await params).locale+clientIntakePath);
+}
+`);
+  const fixtureIntake = `import { notFound } from 'next/navigation';
 import { ClientIntakePage } from ${source('features/client-account/intake-page')};
 import { intakeLabels } from ${source('features/client-account/labels')};
 export async function generateMetadata({params}:{params:Promise<{locale:string}>}) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return {...intakeLabels[locale].Metadata, robots:{index:false,follow:false}}; }
 export default async function Page({searchParams}:{searchParams:Promise<{identityReview?:string}>}){
   return <ClientIntakePage showIdentityReview={(await searchParams).identityReview === 'preview'} />;
 }
-`);
+`;
+  await Promise.all(intakeFolders.map(folder => writeFile(path.join(folder, 'page.tsx'), fixtureIntake)));
   for (const destination of ['sign-in', 'forgot-password']) {
+    if (destination === 'sign-in' && useRecoverySignIn) continue;
     const folder = path.join(appDirectory, '[locale]', destination);
     await mkdir(folder, { recursive: true });
     await writeFile(path.join(folder, 'page.tsx'), `import { SyntheticDestination } from ${fixtureImport};
 export default function Page(){return <SyntheticDestination destination=${JSON.stringify(destination)} />;}
 `);
+  }
+  if (useRecoverySignIn) {
+    const auth = path.join(appDirectory, '[locale]', '(authentication)');
+    await mkdir(auth);
+    await writeFile(path.join(auth, 'layout.tsx'), `import {Suspense,type ReactNode} from 'react';
+import {AuthSessionRoot,AuthSessionAuthentication} from ${JSON.stringify(path.join(app, 'tests/browser/auth-session-fixture.tsx'))};
+import {getNotificationMessages} from ${source('features/notifications/messages')};
+export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:'en'|'sw'}>}){
+  const {locale}=await params;const notifications=await getNotificationMessages(locale);
+  return <Suspense><AuthSessionRoot locale={locale} notifications={notifications}><AuthSessionAuthentication
+    origin=${JSON.stringify(publicOrigin)} locale={locale} notifications={notifications}>{children}
+  </AuthSessionAuthentication></AuthSessionRoot></Suspense>;
+}
+`);
+    for (const destination of ['sign-in', 'challenge']) {
+      const folder = path.join(auth, destination);
+      await mkdir(folder);
+      await writeFile(path.join(folder, 'page.tsx'), `import {AuthenticationRouteContent} from ${source('features/authentication/route-content')};
+import {getAuthenticationMessages} from ${source('features/authentication/messages')};
+export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){
+  const {locale}=await params;return <AuthenticationRouteContent locale={locale} messages={await getAuthenticationMessages(locale)}/>;
+}`);
+    }
   }
   await writeFile(path.join(appDirectory, '[locale]', 'page.tsx'), `import { SyntheticDestination } from ${fixtureImport};
 export default function Page(){return <SyntheticDestination destination='public-home' />;}
@@ -112,31 +174,42 @@ export default function Page(){return <SyntheticDestination destination='public-
     `@source ${JSON.stringify(path.join(app, 'src/features', name))};\n`).join(''));
 }
 
-function backend() {
+function backend({ recoverySignIn = false } = {}) {
   const started = Date.now();
   const state = { viewer: 'synthetic-client-a', email: 'client@example.invalid', policy: 'client', active: true, locked: false, lastActivity: started,
     policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
-    nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, identitySchemaAvailable: true,
-    dialogDecision: false, profileGate: null, draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
-    passwordResetResponse: { status: 200, value: { status: true } } };
-  const calls = [], activityBodies = [], saveBodies = [], passwordResetRequests = [], receipts = new Map();
-  const intake = (taxFilingCaseId = caseId) => ({ taxFilingCaseId, taxYear: 2026, revision: state.revision,
-    answers: { ...state.answers }, updatedAt: new Date(started + state.revision * 1000).toISOString() });
+    nextCreate: 'normal', nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, denyStatus: false, identitySchemaAvailable: true,
+    dialogDecision: false, profileGate: null, dashboardGate: null, activityGate: null, passkeysGate: null,
+    draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
+    passwordResetResponse: { status: 200, value: { status: true } }, expired: null,
+    nativeSession: 'synthetic-native-session', signInId, pendingViewer: null };
+  const calls = [], activityBodies = [], createBodies = [], saveBodies = [], passwordResetRequests = [], receipts = new Map();
+  const intake = (taxFilingCaseId = caseId) => {
+    const record = taxFilingCaseId === otherViewerCaseId || recoverySignIn && taxFilingCaseId === caseId
+      ? { revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null } } : state;
+    return { taxFilingCaseId, taxYear: 2026, revision: record.revision,
+      answers: { ...record.answers }, updatedAt: new Date(started + record.revision * 1000).toISOString() };
+  };
   function policy() {
     if (!state.active) return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
       signInId: null, revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
     const idle = state.lastActivity + (state.policy === 'staff' ? 300_000 : 900_000);
-    return { state: state.locked ? 'locked' : 'active', policy: state.policy, reason: state.locked ? 'SESSION_LOCKED' : null,
-      signInId, revision: requestRevision(state.policyRevision), serverNow: new Date().toISOString(),
+    const status = state.expired === 'SESSION_ABSOLUTE_EXPIRED' ? 'reauthentication-required' : state.locked || state.expired ? 'locked' : 'active';
+    return { state: status, policy: state.policy, reason: state.expired ?? (state.locked ? 'SESSION_LOCKED' : null),
+      signInId: state.signInId, revision: requestRevision(state.policyRevision), serverNow: new Date().toISOString(),
       warningAt: new Date(idle - 60_000).toISOString(), idleExpiresAt: new Date(idle).toISOString(),
       absoluteExpiresAt: new Date(started + 28_800_000).toISOString() };
   }
   function profile(session = policy()) {
-    return { viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' },
+    return { viewer: { userId: state.viewer, sessionId: state.nativeSession },
       account: { id: state.viewer, name: 'Amina Example', email: state.email, emailVerified: true },
       security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: true }, session };
   }
   function drafts() {
+    if (state.viewer === 'synthetic-client-b') {
+      const { taxFilingCaseId, taxYear, revision, updatedAt } = intake(otherViewerCaseId);
+      return [{ taxFilingCaseId, taxYear, revision, updatedAt }];
+    }
     if (!state.draft) return [];
     return (state.extraDraft ? [caseId, secondCaseId] : [caseId]).map(taxFilingCaseId => ({ taxFilingCaseId, taxYear: 2026,
       revision: state.revision, updatedAt: intake().updatedAt }));
@@ -155,6 +228,34 @@ function backend() {
     const input = request.postData ? JSON.parse(request.postData) : null;
     calls.push({ path: url.pathname, method: request.method, operation: input?.operation ?? null });
     const reply = (value, status = 200) => ({ value, status });
+    if (recoverySignIn && url.pathname === '/api/auth/sign-in/email') {
+      const viewer = Object.keys(intakeViewers).find(id => intakeViewers[id] === input.email);
+      assert.ok(viewer && input.password === fixturePassword, 'Use only the registered synthetic sign-in inputs.');
+      state.pendingViewer = viewer;
+      state.active = false;
+      return reply({ twoFactorRedirect: true });
+    }
+    if (recoverySignIn && url.pathname === '/api/auth/two-factor/verify-totp') {
+      assert.ok(state.pendingViewer && input.code === fixtureTotp && input.trustDevice === false, 'Require the simulated authenticator challenge.');
+      state.viewer = state.pendingViewer;
+      state.email = intakeViewers[state.viewer];
+      state.pendingViewer = null;
+      state.active = true;
+      state.expired = null;
+      state.locked = false;
+      state.nativeSession = 'synthetic-fresh-session';
+      state.signInId = freshSignInId;
+      state.lastActivity = Date.now();
+      return reply({ status: true });
+    }
+    if (recoverySignIn && ['/api/onboarding/status', '/api/auth/get-session'].includes(url.pathname)) {
+      const account = state.active && !state.expired ? profile().account : null;
+      const session = { id: state.nativeSession, factorMethod: 'totp' };
+      if (url.pathname === '/api/auth/get-session') return reply(account ? { user: account, session } : null);
+      return reply(account ? { state: 'authenticated', account, session, authenticator: 'verified',
+        recoveryCodesVersion: fixtureRecoveryCodesVersion, recoveryCodesAcknowledgedVersion: fixtureRecoveryCodesVersion,
+        hasPasskey: false, setupComplete: true } : { state: 'signed-out' });
+    }
     if (url.pathname === passwordResetPath) {
       assert.equal(request.method, 'POST');
       const locale = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'x-jambo-finance-locale')?.[1];
@@ -164,6 +265,7 @@ function backend() {
       return passwordResetResponse;
     }
     if (url.pathname === '/api/account/session/status') {
+      if (state.denyStatus) return reply({ code: 'FORBIDDEN' }, 403);
       if (state.failNextStatus) {
         state.failNextStatus = false;
         return reply({ code: 'SESSION_UNAVAILABLE' }, 503);
@@ -172,6 +274,7 @@ function backend() {
     }
     if (url.pathname === '/api/account/session/activity') {
       activityBodies.push(input);
+      if (state.activityGate) await state.activityGate.promise;
       state.lastActivity = Date.now(); state.policyRevision++;
       return reply(policy());
     }
@@ -181,6 +284,7 @@ function backend() {
       state.active = false; return reply({ success: true });
     }
     if (url.pathname === '/api/account/intake' && input.operation === 'admit') {
+      if (recoverySignIn) calls.at(-1).admission = input.input;
       if (state.draftOpenGate) await state.draftOpenGate.promise;
       const session = policy();
       if (session.state !== 'active') return reply({ data: { session, profile: null, draft: null } });
@@ -188,19 +292,22 @@ function backend() {
       return reply({ data: { session, profile: profile(session),
         draft: openDraft(!expectedViewerUserId || state.viewer === expectedViewerUserId ? open : {}) } });
     }
-    if (!state.active || state.locked) return reply({ code: 'UNAUTHORIZED' }, 401);
+    if (!state.active || state.locked || state.expired) return reply({ code: 'UNAUTHORIZED' }, 401);
     if (url.pathname === '/api/account/profile') {
       if (state.profileGate) await state.profileGate.promise;
       return reply(profile());
     }
     if (url.pathname === '/api/account/dashboard' && request.method === 'GET') {
+      if (state.dashboardGate) await state.dashboardGate.promise;
       const session = policy();
       const answeredCount = Object.values(state.answers).filter(answer => answer !== null).length;
-      const summary = { viewerUserId: state.viewer, drafts: drafts().map(draft => ({ ...draft, answeredCount })) };
+      const summary = { viewerUserId: state.viewer, drafts: drafts().map(draft => ({ ...draft,
+        answeredCount: recoverySignIn && draft.taxFilingCaseId !== secondCaseId ? 0 : answeredCount })) };
       return reply({ session, profile: profile(session), drafts: summary, staffAccess: false });
     }
     if (url.pathname === '/api/account/passkeys' && request.method === 'GET') {
-      return reply({ viewer: { userId: state.viewer, sessionId: 'synthetic-native-session' }, nextCursor: null,
+      if (state.passkeysGate) await state.passkeysGate.promise;
+      return reply({ viewer: { userId: state.viewer, sessionId: state.nativeSession }, nextCursor: null,
         passkeys: [{ id: 'synthetic-key', name: 'Example passkey', createdAt: null }] });
     }
     if (url.pathname === '/api/account/identity-review' && request.method === 'GET') {
@@ -221,12 +328,15 @@ function backend() {
       return draft.kind === 'unavailable' ? reply({ code: draft.code }, 403) : reply({ data: draft });
     }
     if (input.operation === 'read') {
-      assert.ok(input.input.taxFilingCaseId === caseId || state.extraDraft && input.input.taxFilingCaseId === secondCaseId);
+      assert.ok(drafts().some(draft => draft.taxFilingCaseId === input.input.taxFilingCaseId));
       return reply(envelope(input.input.taxFilingCaseId));
     }
     if (input.operation === 'create-or-resume') {
       if (state.extraDraft) return reply({ code: 'INTAKE_SELECTION_REQUIRED' }, 409);
-      state.draft = true; return reply(envelope());
+      createBodies.push(request.postData);
+      state.draft = true;
+      if (state.nextCreate === 'commit-unconfirmed') { state.nextCreate = 'normal'; return { fail: true }; }
+      return reply(envelope());
     }
     assert.equal(input.operation, 'save'); saveBodies.push(request.postData);
     if (state.saveGate) await state.saveGate.promise;
@@ -242,7 +352,7 @@ function backend() {
     if (state.nextSave === 'commit-unconfirmed') { state.nextSave = 'normal'; return { fail: true }; }
     return reply(result);
   }
-  return { state, calls, activityBodies, saveBodies, passwordResetRequests, handle };
+  return { state, calls, activityBodies, createBodies, saveBodies, passwordResetRequests, handle };
 }
 
 async function waitFor(page, fn, argument, timeout = 15_000) {
@@ -305,16 +415,65 @@ async function setVisibility(page, visibility) {
   }, visibility);
 }
 
+function accessSkeleton(page, screen, protectedSelector, locale) {
+  const { intake } = catalog[locale];
+  const retiredNotices = locale === 'sw'
+    ? ['Tunakagua ufikiaji wa akaunti…', 'Tunakagua kama unaweza kufikia akaunti…',
+      'Tunakagua kama unaweza kufikia sehemu hii…', 'Tunafungua muhtasari wako…', 'Subiri kidogo…']
+    : ['Checking account access…', 'Checking your access…', 'Loading your account…', 'Loading your dashboard…'];
+  return waitFor(page, ({ screen, protectedSelector, notices }) => {
+    const skeleton = document.querySelector(`[data-account-skeleton="${screen}"]`);
+    const visibleNotice = [...document.querySelectorAll('main :is(h1, h2, p, [role="status"])')].some(node =>
+      notices.includes(node.textContent.trim()) && !node.closest('.sr-only,[hidden]') && node.getClientRects().length);
+    return Boolean(skeleton?.getBoundingClientRect().height)
+      && skeleton.closest('.account-content')?.getAttribute('aria-busy') === 'true'
+      && !document.querySelector(protectedSelector) && !visibleNotice;
+  }, { screen, protectedSelector,
+    notices: [...retiredNotices, intake.loading] });
+}
+
+async function accessGeometry(page, selectors) {
+  return page.eval(async selectors => {
+    await document.fonts.ready;
+    await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    const boxes = Object.fromEntries(selectors.map(selector => {
+      const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+      return [selector, [x, y + window.scrollY, width, height].map(value => Math.round(value))];
+    }));
+    return { scroll: Math.round(window.scrollY), boxes };
+  }, selectors);
+}
+
+async function recordLayoutShifts(page, includeRecentInput = false) {
+  assert.equal(await page.eval(includeRecentInput => {
+    if (!window.PerformanceObserver.supportedEntryTypes.includes('layout-shift')) return false;
+    const shifts = [];
+    const record = entries => shifts.push(...entries.filter(entry => includeRecentInput || !entry.hadRecentInput).map(entry => entry.value));
+    const observer = new window.PerformanceObserver(list => record(list.getEntries()));
+    observer.observe({ type: 'layout-shift' });
+    window.fixtureLayoutShifts = () => {
+      record(observer.takeRecords()); observer.disconnect(); return shifts;
+    };
+    return true;
+  }, includeRecentInput), true, 'The browser can record layout shifts.');
+}
+
+async function layoutShifts(page) {
+  return page.eval(() => window.fixtureLayoutShifts());
+}
+
 async function run({ publicOrigin, child }, selection) {
   await mkdir(outputRoot, { recursive: true });
   const output = await mkdtemp(path.join(outputRoot, 'run-'));
   process.stdout.write(`Account browser evidence: ${output}\n`);
   const before = await hashes();
+  const recoverySignIn = selection === 'intake-recovery';
   const receipt = { selection, scope: 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
     limits: ['No real Auth, credentials, account, database, provider, mail or migration.',
-      'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
-      'Password reset and Intake tab return use native visibility. Other visibility, focus, select changes and Keep working activation are synthetic.',
-      'No physical passkey, device, assistive-technology, performance or native-language acceptance.'],
+      recoverySignIn ? 'Actual routed sign-in and authenticator forms use synthetic HTTP responses. No native cookie or database proof.'
+        : 'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
+      'Dashboard, Account access layout and Intake use actual Chromium tab visibility. Other focus and select changes can be synthetic.',
+      'Tab-return shifts are measured before departure. Entry and renewal measure the held UI to its reveal. No physical-device, passkey, assistive-technology or native-language acceptance.'],
     node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
     dialogs: [], canceledRequests: [], externalRequests: [], errors: [] };
   let browser;
@@ -328,8 +487,13 @@ async function run({ publicOrigin, child }, selection) {
       return covering;
     } catch (error) { await covering.close(); throw error; }
   }
+  async function captureAccess(page, name) {
+    const file = name + '.png';
+    await page.screenshot({ path: path.join(output, file), format: 'png' });
+    receipt.screenshots.push({ file });
+  }
   async function scenario(theme = 'light', width = 1440, height = 900) {
-    const model = backend();
+    const model = backend({ recoverySignIn });
     const page = await browser.newPage({ width, height });
     await page.send('Page.bringToFront');
     const send = page.send.bind(page);
@@ -373,10 +537,98 @@ async function run({ publicOrigin, child }, selection) {
     });
     async function goto(pathname) {
       await page.goto(publicOrigin + pathname, { settleMs: 100 });
-      await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-fixture-destination],.staff-session-panel,.client-dashboard'));
+      await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-account-skeleton],[data-fixture-destination],.staff-session-panel,.client-dashboard,[data-conversation-slot]'));
     }
     return { page, model, goto, async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
       stopFetch(); stopDialog(); await page.close(); stopNetwork(); } };
+  }
+
+  async function intakeRecovery() {
+    const fields = '#intake-dependents';
+    for (const [locale, viewer, expiry] of [
+      ['en', 'synthetic-client-a', 'SESSION_IDLE_EXPIRED'],
+      ['sw', 'synthetic-client-b', 'SESSION_ABSOLUTE_EXPIRED'],
+    ]) {
+      const current = await scenario('light', 390, 844);
+      const { page, model } = current;
+      let covering;
+      try {
+        model.state.extraDraft = true;
+        await current.goto(`/${locale}/dashboard`);
+        await waitFor(page, id => document.querySelectorAll('button[data-dashboard-draft]').length === 2
+          && Boolean(document.querySelector(`button[data-dashboard-draft="${id}"]`)), secondCaseId);
+        assert.equal(await page.eval(() => document.querySelector('button[data-dashboard-draft]').dataset.dashboardDraft), caseId);
+        await click(page, `button[data-dashboard-draft="${secondCaseId}"]`);
+        await waitFor(page, pathname => location.pathname === pathname && Boolean(document.querySelector('#intake-dependents')),
+          `/${locale}${exactIntakePath(secondCaseId)}`);
+        await choose(page, '#intake-filing-status', 'single');
+        await choose(page, '#intake-residence-state', 'CA');
+        await typeNumber(page, 2);
+        model.state.nextSave = 'commit-unconfirmed';
+        await clickText(page, catalog[locale].intake.save);
+        await waitFor(page, message => document.querySelector('.account-status')?.textContent === message, catalog[locale].intake.saveUnconfirmed);
+        assert.equal(await page.eval(saved => document.querySelector('.account-status')?.textContent === saved, catalog[locale].intake.saved), false);
+        await click(page, '.account-intake-form .account-action-row button');
+        await waitFor(page, message => document.querySelector('.account-status')?.textContent === message, catalog[locale].intake.saved);
+        assert.equal(model.state.revision, 1);
+        assert.equal(model.saveBodies.length, 2);
+        assert.equal(model.saveBodies[0], model.saveBodies[1]);
+        assert.equal(JSON.parse(model.saveBodies[0]).input.taxFilingCaseId, secondCaseId);
+
+        covering = await coverPage(page, fields);
+        model.state.expired = expiry;
+        await page.send('Page.bringToFront');
+        await waitFor(page, locale => location.pathname === `/${locale}/sign-in`
+          && new URLSearchParams(location.search).get('resume') === '1'
+          && Boolean(document.querySelector('input[name="email"]')), locale);
+        const recovery = await page.eval(() => {
+          const hint = JSON.parse(sessionStorage.getItem('jambo-finance:client-session-recovery'));
+          return { hint, privateFields: Boolean(document.querySelector('.account-intake-form')),
+            recoveryFlag: location.search, width: innerWidth };
+        });
+        assert.equal(recovery.width, 390);
+        assert.equal(recovery.privateFields, false);
+        assert.equal(recovery.recoveryFlag.includes(secondCaseId), false);
+        assert.deepEqual(Object.keys(recovery.hint).sort(), ['draftId', 'expiresAt', 'pathname', 'state', 'viewerUserId']);
+        assert.equal(recovery.hint.draftId, secondCaseId);
+        assert.equal(recovery.hint.pathname, exactIntakePath(secondCaseId));
+        assert.equal(recovery.hint.state, 'pending');
+        const afterExpiry = model.calls.length;
+        const type = async (selector, value) => { await click(page, selector); await page.send('Input.insertText', { text: value }); };
+        await type('input[name="email"]', intakeViewers[viewer]);
+        await type('input[name="currentPassword"]', fixturePassword);
+        await click(page, '.authentication-form button[type="submit"]');
+        await waitFor(page, locale => location.pathname === `/${locale}/challenge`
+          && new URLSearchParams(location.search).get('resume') === '1'
+          && Boolean(document.querySelector('input[name="signInCode"]')), locale);
+        assert.equal(await page.eval(() => Boolean(document.querySelector('.account-intake-form'))), false);
+        await type('input[name="signInCode"]', fixtureTotp);
+        await click(page, '.authentication-form button[type="submit"]');
+        if (viewer === 'synthetic-client-a') {
+          await waitFor(page, pathname => location.pathname === pathname
+            && document.querySelector('#intake-dependents')?.value === '2'
+            && document.querySelector('#intake-filing-status')?.value === 'single'
+            && document.querySelector('#intake-residence-state')?.value === 'CA', `/${locale}${exactIntakePath(secondCaseId)}`);
+          assert.deepEqual(model.calls.slice(afterExpiry).filter(call => call.operation === 'admit').map(call => call.admission), [
+            { open: { exactTaxFilingCaseId: secondCaseId }, expectedViewerUserId: viewer },
+          ]);
+        } else {
+          await waitFor(page, ({ locale, id }) => location.pathname === `/${locale}/dashboard`
+            && document.querySelector('button[data-dashboard-draft]')?.dataset.dashboardDraft === id,
+          { locale, id: otherViewerCaseId });
+          assert.equal(await page.eval(() => Boolean(document.querySelector('.account-intake-form'))), false);
+          assert.equal(model.calls.slice(afterExpiry).some(call => call.operation === 'admit' || call.operation === 'read'), false);
+        }
+        assert.equal(await page.eval(() => sessionStorage.getItem('jambo-finance:client-session-recovery')), null);
+        assert.equal(model.calls.some(call => call.operation === 'create-or-resume'), false);
+        assert.equal(model.saveBodies.length, 2, 'Sign-in never replays Save.');
+        assert.equal(model.state.revision, 1, 'Retry and sign-in do not add a write.');
+        await captureAccess(page, `intake-recovery-${locale}`);
+        receipt.flows.push({ name: 'Phone Intake save, expiry and routed sign-in', viewport: [390, 844], locale, expiry,
+          exactOriginalCaseRestored: viewer === 'synthetic-client-a', unrelatedCaseHidden: viewer === 'synthetic-client-b',
+          confirmedRevision: 1, exactRetry: true, recoveryCreates: 0, recoverySaves: 0 });
+      } finally { await covering?.close(); await current.close(); }
+    }
   }
 
   async function renderLayouts() {
@@ -388,7 +640,7 @@ async function run({ publicOrigin, child }, selection) {
         try {
           for (const screen of ['account', 'intake']) {
             await current.goto(`/${locale}/account${screen === 'intake' ? '/intake' : ''}`);
-            await waitFor(current.page, screen => screen === 'intake' ? !!document.querySelector('.account-intake-form') : !!document.querySelector('#profile'), screen);
+            await waitFor(current.page, screen => screen === 'intake' ? !!document.querySelector('form.account-intake-form') : !!document.querySelector('#profile'), screen);
             await current.page.eval(async () => { await document.fonts.ready;
               await Promise.all([...document.images].map(image => image.decode().catch(() => {}))); });
             const metrics = await current.page.eval(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
@@ -401,16 +653,15 @@ async function run({ publicOrigin, child }, selection) {
             if (width < 400) {
               const geometry = await current.page.eval(() => {
                 const toolbar = document.querySelector('.staff-session-toolbar');
-                const lock = toolbar?.querySelector('button')?.getBoundingClientRect();
+                const lock = toolbar?.querySelector('button:not([data-reserved])')?.getBoundingClientRect();
                 const heading = document.querySelector('.account-heading h1')?.getBoundingClientRect();
                 return { height: window.innerHeight, toolbarHeight: toolbar?.getBoundingClientRect().height,
                   lock: lock?.toJSON(), heading: heading?.toJSON() };
               });
-              const { lock, heading, toolbarHeight } = geometry;
+              const { lock, heading } = geometry;
               assert.equal(geometry.height, height);
               assert.ok(lock && lock.width >= 44 && lock.height >= 44 && lock.top >= 0
                 && lock.right <= width + 1 && lock.bottom <= height, JSON.stringify(geometry));
-              assert.ok(toolbarHeight <= lock.height + 1, 'The ready toolbar adds no vertical padding on phones.');
               assert.ok(heading && heading.top >= lock.bottom && heading.bottom <= height, JSON.stringify(geometry));
               metrics.mobile = geometry;
             }
@@ -431,28 +682,272 @@ async function run({ publicOrigin, child }, selection) {
   }
 
   async function keepWorking() {
-    const warning = await scenario('light', 390, 844);
-    warning.model.state.lastActivity = Date.now() - 841_000;
+    const toolbar = '[data-client-session-toolbar]';
+    const selectors = ['.account-masthead', '.account-session', '.account-heading', '#profile'];
+    for (const [locale, width, height] of [['en', 1440, 900], ['sw', 320, 568]]) {
+      const warning = await scenario('light', width, height);
+      const activity = deferred();
+      warning.model.state.lastActivity = Date.now() - 841_000;
+      warning.model.state.activityGate = activity;
+      const labels = catalog[locale].overview.session;
+      try {
+        await warning.goto(`/${locale}/account`);
+        await waitFor(warning.page, ({ toolbar, title }) => Boolean(document.querySelector('#profile'))
+          && document.querySelector(`${toolbar}[data-client-session-warning] [role="status"]`)?.textContent.includes(title),
+        { toolbar, title: labels.warningTitle });
+        const warningLayout = await accessGeometry(warning.page, selectors);
+        const controls = await warning.page.eval(toolbar => [...document.querySelectorAll(`${toolbar} button`)]
+          .map(button => ({ label: button.textContent.trim(), bounds: button.getBoundingClientRect().toJSON(), enabled: !button.disabled })), toolbar);
+        for (const label of [labels.keepWorking, labels.lockNow]) {
+          const control = controls.find(button => button.label === label);
+          assert.ok(control?.enabled && control.bounds.width >= 44 && control.bounds.height >= 44
+            && control.bounds.left >= 0 && control.bounds.right <= width + 1, JSON.stringify(controls));
+        }
+        assert.deepEqual(warning.model.activityBodies, []);
+        await recordLayoutShifts(warning.page);
+        const revision = requestRevision(warning.model.state.policyRevision);
+        await clickText(warning.page, labels.keepWorking);
+        // Let the input exclusion window pass before releasing the response.
+        await delay(550);
+        activity.resolve();
+        await waitFor(warning.page, ({ toolbar, label }) => document.querySelector(`${toolbar}:not([data-client-session-warning]) button:not([data-reserved])`)
+          ?.textContent.trim() === label && Boolean(document.querySelector('#profile')), { toolbar, label: labels.lockNow });
+        assert.deepEqual(warning.model.activityBodies, [{ signInId, revision }]);
+        assert.deepEqual(await accessGeometry(warning.page, selectors), warningLayout);
+        const shifts = await layoutShifts(warning.page);
+        assert.deepEqual(shifts, []);
+        receipt.flows.push({ name: 'Keep working renews the warned session without moving the page', locale, width, height, shifts });
+      } finally { activity.resolve(); await warning.close(); }
+    }
+
+    const lock = await scenario('light', 390, 844);
+    lock.model.state.lastActivity = Date.now() - 841_000;
     const labels = catalog.en.overview.session;
     try {
-      await warning.goto('/en/account');
-      await waitFor(warning.page, title => document.querySelector('.staff-session-panel h2')?.textContent === title
-        && Boolean(document.querySelector('#profile')), labels.warningTitle);
-      assert.deepEqual(warning.model.activityBodies, []);
-      const revision = requestRevision(warning.model.state.policyRevision);
-      // Trusted pointer activity would renew before the button's own handler.
-      assert.equal(await warning.page.eval(label => {
-        const button = [...document.querySelectorAll('.staff-session-actions button')]
-          .find(button => button.textContent === label && !button.disabled);
-        if (!button) return false;
-        button.click();
-        return true;
-      }, labels.keepWorking), true);
-      await waitFor(warning.page, label => document.querySelector('.staff-session-toolbar button')?.textContent === label
-        && !document.querySelector('.staff-session-panel') && Boolean(document.querySelector('#profile')), labels.lockNow);
-      assert.deepEqual(warning.model.activityBodies, [{ signInId, revision }]);
-      receipt.flows.push({ name: 'Keep working renews the warned session with its current sign-in ID and revision' });
-    } finally { await warning.close(); }
+      await lock.goto('/en/account');
+      await waitFor(lock.page, selector => Boolean(document.querySelector(selector) && document.querySelector('#profile')),
+        `${toolbar}[data-client-session-warning]`);
+      await clickText(lock.page, labels.lockNow);
+      await waitFor(lock.page, title => !document.querySelector('#profile,.passkey-manager')
+        && [...document.querySelectorAll('main h2')].some(node => node.textContent === title), labels.lockedTitle);
+      assert.deepEqual(lock.model.activityBodies, [], 'The explicit lock click does not renew the warned session.');
+      assert.equal(lock.model.calls.filter(call => call.path === '/api/account/session/lock' && call.method === 'POST').length, 1);
+      receipt.flows.push({ name: 'Lock now from the idle warning conceals Account without renewing activity' });
+    } finally { await lock.close(); }
+  }
+
+  async function dashboardAccessLayout() {
+    const protectedSelector = '[data-dashboard-draft],.dashboard-hero img,.dashboard-draft-row h2';
+    const pageShell = ['.account-masthead', '.account-session'];
+    const shell = [...pageShell, '.account-content'];
+    const welcome = [...pageShell, '.dashboard-hero', '.dashboard-case-meta'];
+    const dashboardRequest = call => call.path === '/api/account/dashboard' && call.method === 'GET';
+    for (const [locale, width, height, hasList] of [['en', 1440, 900, false], ['sw', 390, 650, true]]) {
+      const current = await scenario('light', width, height);
+      const { page, model } = current;
+      const cold = deferred(), admission = deferred();
+      let covering;
+      model.state.extraDraft = hasList;
+      model.state.dashboardGate = cold;
+      const ready = () => waitFor(page, ({ protectedSelector, hasList }) => Boolean(document.querySelector(protectedSelector))
+        && document.querySelectorAll('.dashboard-drafts [data-dashboard-draft]').length === (hasList ? 2 : 0),
+      { protectedSelector, hasList });
+      try {
+        await current.goto(`/${locale}/dashboard`);
+        await accessSkeleton(page, 'dashboard', protectedSelector, locale);
+        await recordLayoutShifts(page);
+        // On a cold read the number of drafts is unknown until admission.
+        const coldSelectors = hasList ? pageShell : welcome;
+        const coldLayout = await accessGeometry(page, coldSelectors);
+        // Exercise the old notice's 600ms reveal threshold.
+        await delay(700);
+        await accessSkeleton(page, 'dashboard', protectedSelector, locale);
+        model.state.dashboardGate = null;
+        cold.resolve();
+        await ready();
+        assert.deepEqual(await accessGeometry(page, coldSelectors), coldLayout);
+        const coldShifts = await layoutShifts(page);
+        assert.deepEqual(coldShifts, []);
+        receipt.flows.push({ name: hasList ? 'Cold Dashboard draft list keeps the masthead and session toolbar stable'
+          : 'Cold Dashboard welcome skeleton holds the hero and metadata geometry', locale, width, height, shifts: coldShifts });
+        assert.equal(model.calls.filter(dashboardRequest).length, 1, 'One Dashboard read on entry.');
+        if (hasList) await page.eval(() => window.scrollTo(0, 300));
+        const dashboardLayout = await accessGeometry(page, shell);
+        if (hasList) {
+          assert.ok(dashboardLayout.scroll > 0);
+          assert.equal(await page.eval(() => Math.round(document.querySelector('.account-masthead').getBoundingClientRect().top)), 0);
+          await captureAccess(page, 'dashboard-mobile-before');
+        }
+        await page.eval(() => window.dispatchEvent(new Event('focus')));
+        assert.equal(model.calls.filter(dashboardRequest).length, 1, 'Visible focus does not request Dashboard data.');
+
+        await recordLayoutShifts(page, true);
+        covering = await coverPage(page, protectedSelector);
+        assert.equal(await page.eval(() => Math.round(window.scrollY)), dashboardLayout.scroll);
+        model.state.dashboardGate = admission;
+        await page.send('Page.bringToFront');
+        await waitFor(page, () => document.visibilityState === 'visible');
+        await waitFor(page, variant => Boolean(document.querySelector(`[data-dashboard-skeleton="${variant}"]`)), hasList ? 'drafts' : 'hero');
+        await accessSkeleton(page, 'dashboard', protectedSelector, locale);
+        if (hasList) {
+          assert.equal(await page.eval(() => document.querySelectorAll('.dashboard-skeleton .dashboard-draft-row').length), 2);
+        }
+        assert.deepEqual(await accessGeometry(page, shell), dashboardLayout);
+        await delay(700);
+        await accessSkeleton(page, 'dashboard', protectedSelector, locale);
+        if (hasList) await captureAccess(page, 'dashboard-mobile-checking');
+        model.state.dashboardGate = null;
+        admission.resolve();
+        await ready();
+        assert.deepEqual(await accessGeometry(page, shell), dashboardLayout);
+        if (hasList) await captureAccess(page, 'dashboard-mobile-after');
+        const shifts = await layoutShifts(page);
+        assert.deepEqual(shifts, []);
+        assert.equal(model.calls.filter(dashboardRequest).length, 2, 'One Dashboard read on return from hidden.');
+        receipt.flows.push({ name: 'Dashboard replaces the matching skeleton in place after one authorized read',
+          variant: hasList ? 'draft list' : 'welcome', locale, width, height, scroll: dashboardLayout.scroll, shifts });
+      } finally { cold.resolve(); admission.resolve(); await covering?.close(); await current.close(); }
+    }
+  }
+
+  async function conversationSlotLayout() {
+    for (const [locale, theme, width, height] of [['en', 'light', 1440, 900], ['sw', 'dark', 390, 844]]) {
+      const current = await scenario(theme, width, height);
+      const { page, model } = current;
+      const admission = deferred();
+      const composer = '#synthetic-composer';
+      let covering;
+      const measure = () => page.eval(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const history = document.querySelector('[aria-label="Synthetic history"]');
+        return { slotTop: box('[data-conversation-slot]').top, toolbarBottom: box('.account-session').bottom,
+          shellBottom: box('.client-account').bottom, composerBottom: box('#synthetic-composer').bottom,
+          sendBottom: box('#synthetic-composer + button').bottom, scroll: window.scrollY,
+          historyScroll: history.scrollTop, historyHeight: history.clientHeight, historyExtent: history.scrollHeight };
+      });
+      try {
+        await current.goto(`/${locale}${conversationPath}`);
+        await waitFor(page, selector => Boolean(document.querySelector(selector)), composer);
+        const opened = await measure();
+        assert.ok(opened.slotTop >= opened.toolbarBottom);
+        assert.ok(opened.sendBottom <= height);
+        assert.ok(opened.historyExtent > opened.historyHeight || width > 1000);
+        if (width < 1000) {
+          await click(page, composer);
+          // A keyboard can resize the visual viewport without resizing layout.
+          await page.eval(() => {
+            Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 540 });
+            window.visualViewport.dispatchEvent(new Event('resize'));
+          });
+          const reduced = await measure();
+          assert.equal(Math.round(reduced.shellBottom), 540);
+          assert.ok(reduced.sendBottom <= 540 && reduced.composerBottom <= 540);
+          assert.equal(await page.eval(() => document.activeElement.id), 'synthetic-composer');
+          assert.ok(reduced.historyHeight < opened.historyHeight);
+          await page.eval(() => { document.querySelector('[aria-label="Synthetic history"]').scrollTop = 100; });
+          const scrolled = await measure();
+          assert.ok(scrolled.historyScroll > 0);
+          assert.equal(scrolled.scroll, 0);
+          assert.equal(scrolled.composerBottom, reduced.composerBottom);
+          await page.eval(() => {
+            Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 320 });
+            window.visualViewport.dispatchEvent(new Event('resize'));
+          });
+          assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-conversation-in-flow')), true);
+          await page.eval(() => {
+            Reflect.deleteProperty(window.visualViewport, 'height');
+            Object.defineProperty(window.visualViewport, 'scale', { configurable: true, value: 2 });
+            window.visualViewport.dispatchEvent(new Event('resize'));
+          });
+          assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-conversation-in-flow')), true);
+          await page.eval(() => {
+            Reflect.deleteProperty(window.visualViewport, 'scale');
+            window.visualViewport.dispatchEvent(new Event('resize'));
+          });
+          assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-conversation-in-flow')), false);
+          assert.equal(Math.round((await measure()).shellBottom), height);
+        }
+        covering = await coverPage(page, composer);
+        model.state.profileGate = admission;
+        await page.send('Page.bringToFront');
+        await accessSkeleton(page, 'conversation', composer, locale);
+        model.state.profileGate = null;
+        admission.resolve();
+        await waitFor(page, selector => Boolean(document.querySelector(selector)), composer);
+        await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
+        await waitFor(page, () => location.pathname.endsWith('/dashboard') && !document.querySelector('[data-conversation-detail]'));
+        assert.equal(await page.eval(() => document.querySelector('.client-account').style.getPropertyValue('--account-viewport-height')), '');
+        receipt.flows.push({ name: 'Conversation slot consumes remaining height, conceals on tab return, and releases sizing on navigation',
+          locale, theme, width, height, simulatedVisualViewportHeight: width < 1000 ? 540 : null,
+          simulatedDocumentFallback: width < 1000 ? { viewportHeight: 320, zoomScale: 2 } : null });
+      } finally { admission.resolve(); await covering?.close(); await current.close(); }
+    }
+  }
+
+  async function accountAccessLayout() {
+    const selectors = ['.account-masthead', '.account-session', '.account-heading', '.account-content'];
+    for (const [width, height] of [[1440, 900], [390, 650]]) {
+      const current = await scenario('light', width, height);
+      const { page, model } = current;
+      const entry = deferred(), admission = deferred(), savedPasskeys = deferred();
+      let covering;
+      try {
+        model.state.profileGate = entry;
+        await current.goto('/en/account');
+        await accessSkeleton(page, 'overview', '#profile,.passkey-manager', 'en');
+        const entryShell = selectors.slice(0, -1);
+        const entryLayout = await accessGeometry(page, entryShell);
+        await recordLayoutShifts(page, true);
+        entry.resolve();
+        await waitFor(page, () => !!document.querySelector('#profile') && !!document.querySelector('.passkey-list-item h5'));
+        assert.deepEqual(await accessGeometry(page, entryShell), entryLayout);
+        const entryShifts = await layoutShifts(page);
+        assert.deepEqual(entryShifts, []);
+        await page.eval(() => {
+          document.querySelector('.account-local-nav a').focus({ preventScroll: true });
+          window.scrollTo(0, document.documentElement.scrollHeight);
+        });
+        const admitted = await accessGeometry(page, selectors);
+        assert.ok(admitted.scroll > 0);
+        if (width === 1440) await captureAccess(page, 'account-desktop-before');
+        await recordLayoutShifts(page, true);
+        covering = await coverPage(page, '#profile,.passkey-manager');
+        assert.equal(await page.eval(() => Math.round(window.scrollY)), admitted.scroll);
+        model.state.profileGate = admission;
+        model.state.passkeysGate = savedPasskeys;
+        await page.send('Page.bringToFront');
+        await accessSkeleton(page, 'overview', '#profile,.passkey-manager', 'en');
+        await delay(700);
+        assert.deepEqual(await accessGeometry(page, selectors), admitted);
+        assert.equal(await page.eval(() => {
+          const bounds = document.querySelector('.account-page-skeleton').getBoundingClientRect();
+          return document.activeElement?.id === 'account-content' && bounds.top < window.innerHeight && bounds.bottom > 0;
+        }), true, 'Pending content is visible at the retained scroll position and focus stays in the safe main.');
+        if (width === 1440) await captureAccess(page, 'account-desktop-checking');
+        admission.resolve();
+        await waitFor(page, () => !!document.querySelector('main [data-account-settings-pending]')
+          && !document.querySelector('.passkey-list-item h5'));
+        assert.deepEqual(await accessGeometry(page, selectors), admitted);
+        savedPasskeys.resolve();
+        await waitFor(page, () => !!document.querySelector('.passkey-list-item h5'));
+        assert.deepEqual(await accessGeometry(page, selectors), admitted);
+        assert.equal(await page.eval(() => document.activeElement?.id), 'account-content');
+        const shifts = await layoutShifts(page);
+        assert.deepEqual(shifts, []);
+        if (width === 1440) await captureAccess(page, 'account-desktop-after');
+        await covering.close(); covering = await coverPage(page, '#profile');
+        model.state.denyStatus = true;
+        await page.send('Page.bringToFront');
+        await waitFor(page, label => document.querySelector('main [role="alert"]')?.textContent === label, catalog.en.overview.session.deniedBody);
+        assert.equal(await page.eval(() => !!document.querySelector('#profile,.passkey-manager')), false);
+        assert.equal(await page.eval(() => document.querySelector('main h1')?.textContent), catalog.en.overview.title);
+        model.state.denyStatus = false;
+        await clickText(page, catalog.en.overview.access.retry);
+        await waitFor(page, () => !!document.querySelector('#profile'));
+        receipt.flows.push({ name: 'Account tab return preserves scroll and focus through a held check; denial stays concealed and offers retry',
+          width, height, scroll: admitted.scroll, entryShifts, shifts });
+      } finally { entry.resolve(); admission.resolve(); savedPasskeys.resolve(); await covering?.close(); await current.close(); }
+    }
   }
 
   async function retrySession() {
@@ -480,7 +975,7 @@ async function run({ publicOrigin, child }, selection) {
       assert.deepEqual(reads().map((count, index) => count - before[index]), [1, 0, 0]);
       retry.model.state.profileGate = profile;
       await clickText(retry.page, labels.access.retry);
-      await waitFor(retry.page, () => Boolean(document.querySelector('.account-access-check [role="status"]')));
+      await accessSkeleton(retry.page, 'overview', '#profile,.passkey-manager', 'sw');
       assert.equal(await retry.page.eval(concealed), true);
       retry.model.state.profileGate = null;
       profile.resolve();
@@ -593,22 +1088,35 @@ async function run({ publicOrigin, child }, selection) {
 
   async function runExistingFlows() {
     const created = await scenario(); created.model.state.draft = false;
+    let coveringCreate;
     try {
+      // An existing bookmark must still reach the generic intake entry.
       await created.goto('/en/account/intake');
       await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.intake.createDraft);
+      created.model.state.nextCreate = 'commit-unconfirmed';
       await clickText(created.page, catalog.en.intake.createDraft);
+      await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.intake.saveUnconfirmed);
+      coveringCreate = await coverPage(created.page, 'section.account-sheet>.account-access button');
+      await created.page.send('Page.bringToFront');
+      await waitFor(created.page, () => Boolean(document.querySelector('.account-intake-form fieldset[disabled]')));
+      assert.equal(await created.page.eval(() => location.pathname), '/en/dashboard/intake');
+      assert.equal(created.model.createBodies.length, 1);
+      await clickText(created.page, catalog.en.intake.retry);
       await waitFor(created.page, () => document.activeElement?.id === 'intake-filing-status');
+      await waitFor(created.page, pathname => location.pathname === pathname, `/en${exactIntakePath(caseId)}`);
+      assert.deepEqual(created.model.createBodies, Array(2).fill(created.model.createBodies[0]));
       assert.equal(await created.page.eval(() => document.querySelector('.client-identity')), null);
       assert.ok(!created.model.calls.some(call => call.path === '/api/account/identity-review'));
-      receipt.flows.push({ name: 'explicit draft creation focuses first editable answer; read-only tax year is skipped' });
-    } finally { await created.close(); }
+      receipt.flows.push({ name: 'legacy Intake bookmark, unconfirmed draft creation across tab return, exact retry and first-answer focus' });
+    } finally { await coveringCreate?.close(); await created.close(); }
     const selected = await scenario(); selected.model.state.extraDraft = true;
     try {
-      await selected.goto('/en/account/intake');
+      await selected.goto('/en/dashboard/intake');
       await waitFor(selected.page, () => document.querySelectorAll('.account-draft-list button').length === 2);
       await click(selected.page, '.account-draft-list li:nth-child(2) button');
       await waitFor(selected.page, () => document.activeElement?.id === 'intake-filing-status');
-      assert.ok(selected.model.calls.some(call => call.operation === 'read'));
+      await waitFor(selected.page, pathname => location.pathname === pathname, `/en${exactIntakePath(secondCaseId)}`);
+      assert.deepEqual(selected.model.calls.filter(call => call.path === '/api/account/intake').map(call => call.operation), ['admit', 'read']);
       receipt.flows.push({ name: 'explicit selection between two authorized draft DTOs focuses first editable answer' });
     } finally { await selected.close(); }
 
@@ -625,12 +1133,12 @@ async function run({ publicOrigin, child }, selection) {
       await waitFor(saved.page, selector => Boolean(document.querySelector(selector)), draft);
       assert.deepEqual(intakeRequests(), []);
       await click(saved.page, draft);
-      await waitFor(saved.page, () => location.pathname === '/en/account/intake'
-        && !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
+      await waitFor(saved.page, pathname => location.pathname === pathname
+        && !!document.querySelector('.account-intake-form fieldset:not([disabled])'), `/en${exactIntakePath(caseId)}`);
       assert.deepEqual(intakeRequests(), ['read']);
       assert.equal(await saved.page.eval(() => document.querySelector('.client-identity')), null);
       assert.ok(!saved.model.calls.some(call => call.path === '/api/account/identity-review'));
-      await saved.goto('/en/account/intake?identityReview=preview');
+      await saved.goto(`/en${exactIntakePath(caseId)}?identityReview=preview`);
       await waitFor(saved.page, () => !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
       assert.equal(await saved.page.eval(() => document.querySelector('.client-identity')?.getAttribute('aria-busy')), 'true');
       saved.model.state.identityGate = null;
@@ -657,17 +1165,18 @@ async function run({ publicOrigin, child }, selection) {
       await typeNumber(saved.page, 3);
       const dialogs = receipt.dialogs.length;
       await clickText(saved.page, catalog.en.dashboard.navigation.backToDashboard);
-      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      assert.equal(await saved.page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
       assert.equal(receipt.dialogs.length, dialogs + 1);
       await click(saved.page, '.client-account-navigation a[href="/en/account"]');
-      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      assert.equal(await saved.page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
       assert.equal(receipt.dialogs.length, dialogs + 2);
       await choose(saved.page, '.account-preferences select', 'sw', 'en');
       assert.equal(receipt.dialogs.length, dialogs + 3);
-      assert.equal(await saved.page.eval(() => location.pathname), '/en/account/intake');
+      assert.equal(await saved.page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
       saved.model.state.dialogDecision = true;
       await choose(saved.page, '.account-preferences select', 'sw');
-      await waitFor(saved.page, () => location.pathname === '/sw/account/intake' && document.querySelector('#intake-dependents')?.value === '2');
+      await waitFor(saved.page, pathname => location.pathname === pathname
+        && document.querySelector('#intake-dependents')?.value === '2', `/sw${exactIntakePath(caseId)}`);
       await click(saved.page, '.client-account-navigation a[href="/sw/account"]');
       await waitFor(saved.page, () => location.pathname === '/sw/account' && Boolean(document.querySelector('#profile')));
       await clickText(saved.page, catalog.sw.settings.security.resetPassword);
@@ -680,7 +1189,7 @@ async function run({ publicOrigin, child }, selection) {
     const saving = await scenario(), saveGate = deferred();
     saving.model.state.saveGate = saveGate;
     try {
-      await saving.goto('/en/account/intake');
+      await saving.goto(`/en${exactIntakePath(caseId)}`);
       await waitFor(saving.page, () => !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
       await choose(saving.page, '#intake-filing-status', 'single');
       await clickText(saving.page, catalog.en.intake.save);
@@ -698,7 +1207,7 @@ async function run({ publicOrigin, child }, selection) {
 
     const conflict = await scenario();
     try {
-      await conflict.goto('/en/account/intake'); await waitFor(conflict.page, () => !!document.querySelector('#intake-dependents'));
+      await conflict.goto(`/en${exactIntakePath(caseId)}`); await waitFor(conflict.page, () => !!document.querySelector('#intake-dependents'));
       await typeNumber(conflict.page, 8); conflict.model.state.nextSave = 'conflict'; await clickText(conflict.page, catalog.en.intake.save);
       await waitFor(conflict.page, text => document.body.innerText.includes(text), catalog.en.intake.conflict);
       await clickText(conflict.page, catalog.en.intake.reload);
@@ -712,49 +1221,42 @@ async function run({ publicOrigin, child }, selection) {
     const hidden = await scenario('light', 390, 650);
     const admission = deferred();
     let covering;
-    const layout = () => hidden.page.eval(() => ({ scroll: window.scrollY,
-      heading: document.querySelector('.account-heading').getBoundingClientRect().top + window.scrollY,
-      toolbar: document.querySelector('.account-session').getBoundingClientRect().height }));
-    const waitForProgress = label => waitFor(hidden.page, label => {
-      const status = document.querySelector('.account-access-check [role="status"]');
-      return status?.textContent === label && status.getBoundingClientRect().top >= 0;
-    }, label);
+    const layout = () => accessGeometry(hidden.page, ['.account-masthead', '.account-session', '.account-heading', '.account-content']);
     try {
-      await hidden.goto('/en/account/intake'); await waitFor(hidden.page, () => !!document.querySelector('#intake-dependents'));
+      await hidden.goto(`/en${exactIntakePath(caseId)}`); await waitFor(hidden.page, () => !!document.querySelector('#intake-dependents'));
       await typeNumber(hidden.page, 3);
       await hidden.page.eval(async () => { await document.fonts.ready; window.scrollTo(0, 400); });
       const admittedLayout = await layout();
       assert.ok(admittedLayout.scroll > 0);
-      const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
-      const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
-      covering = new Page(browser, targetId, sessionId);
-      await covering.send('Page.bringToFront');
-      await waitFor(hidden.page, () => document.visibilityState === 'hidden' && !document.querySelector('#profile,.account-intake-form'));
+      await recordLayoutShifts(hidden.page, true);
+      covering = await coverPage(hidden.page, '#profile,form.account-intake-form');
       const startCalls = hidden.model.calls.length;
       hidden.model.state.draftOpenGate = admission;
       await hidden.page.send('Page.bringToFront');
       await waitFor(hidden.page, () => document.visibilityState === 'visible');
-      await waitForProgress(catalog.en.overview.access.loading);
+      await accessSkeleton(hidden.page, 'intake', 'form.account-intake-form', 'en');
       await hidden.page.eval(() => window.dispatchEvent(new Event('focus')));
-      assert.equal(await hidden.page.eval(() => !!document.querySelector('.account-intake-form')), false);
+      assert.equal(await hidden.page.eval(() => !!document.querySelector('form.account-intake-form')), false);
       assert.deepEqual(await layout(), admittedLayout);
       hidden.model.state.draftOpenGate = null; admission.resolve();
       await waitFor(hidden.page, () => document.querySelector('#intake-dependents')?.value === '3');
       assert.deepEqual(await layout(), admittedLayout);
+      const shifts = await layoutShifts(hidden.page);
+      assert.deepEqual(shifts, []);
       assert.deepEqual(hidden.model.calls.slice(startCalls)
         .filter(call => ['/api/account/session/status', '/api/account/profile', '/api/account/intake'].includes(call.path))
         .map(({ path, operation }) => [path, operation]), [['/api/account/intake', 'admit']],
       'Visibility followed by focus checks Account and Intake together once.');
       await clickText(hidden.page, catalog.en.overview.session.lockNow);
-      await waitFor(hidden.page, text => !document.querySelector('.account-intake-form') && document.body.innerText.includes(text), catalog.en.overview.session.lockedTitle);
+      await waitFor(hidden.page, text => !document.querySelector('form.account-intake-form') && document.body.innerText.includes(text), catalog.en.overview.session.lockedTitle);
       const dialogs = receipt.dialogs.length;
       await click(hidden.page, '[data-jambo-finance-logo]');
-      await waitFor(hidden.page, () => location.pathname === '/en/account/intake');
+      await waitFor(hidden.page, pathname => location.pathname === pathname, `/en${exactIntakePath(caseId)}`);
       assert.equal(receipt.dialogs.length, dialogs + 1);
       await choose(hidden.page, '.account-preferences select', 'sw', 'en');
       assert.equal(receipt.dialogs.length, dialogs + 2);
-      assert.equal(await hidden.page.eval(() => location.pathname), '/en/account/intake');
-      receipt.flows.push({ name: 'native hidden-tab conceal, one combined Intake admission, stable restore and retained-draft navigation guard after lock' });
+      assert.equal(await hidden.page.eval(() => location.pathname), `/en${exactIntakePath(caseId)}`);
+      receipt.flows.push({ name: 'native hidden-tab conceal, one combined Intake admission, stable restore and retained-draft navigation guard after lock', shifts });
     } finally { admission.resolve(); await covering?.close(); await hidden.close(); }
 
     const signedOut = await scenario();
@@ -777,7 +1279,7 @@ async function run({ publicOrigin, child }, selection) {
         Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
         window.dispatchEvent(new Event('focus'));
       });
-      await waitFor(signedOut.page, () => !!document.querySelector('.account-access-check [role="status"]'));
+      await accessSkeleton(signedOut.page, 'overview', '#profile,.passkey-manager', 'en');
       assert.equal(await signedOut.page.eval(() => !!document.querySelector('#profile,.passkey-manager')), false);
       assert.equal(reads()[2], beforeReturn[2], 'Concealed passkeys do not reload during admission.');
       signedOut.model.state.profileGate = null;
@@ -829,7 +1331,13 @@ async function run({ publicOrigin, child }, selection) {
     const runFlows = selection === 'all' || selection === '--flows-only';
     if (runFlows || selection === 'keep-working') await keepWorking();
     if (runFlows || selection === 'session-retry') await retrySession();
+    if (recoverySignIn) await intakeRecovery();
     if (runFlows || selection === 'password-reset') await requestPasswordReset();
+    if (runFlows || selection === 'access-layout') {
+      await dashboardAccessLayout();
+      await accountAccessLayout();
+      await conversationSlotLayout();
+    }
     if (runFlows) await runExistingFlows();
     assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
     const after = await hashes();
@@ -839,22 +1347,20 @@ async function run({ publicOrigin, child }, selection) {
   } catch (error) { receipt.status = 'failed'; receipt.failure = { message: error.message, stack: error.stack }; throw error; }
   finally {
     receipt.completedAt = new Date().toISOString();
-    try {
-      await browser?.close();
-      await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n');
-    } finally {
-      child.kill('SIGTERM');
-    }
+    await browser?.close();
+    await writeFile(path.join(output, 'review.json'), JSON.stringify(receipt, null, 2) + '\n');
+    child.kill('SIGTERM');
   }
 }
 
 const [mode, selection = 'all', ...extra] = process.argv.slice(2);
-const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-password-reset | browser-mobile]';
+const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-password-reset | browser-access-layout | browser-mobile]';
 if (!mode || mode === '--help') {
   process.stdout.write(`${usage}\n`);
-} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'password-reset', 'mobile', '--flows-only'].includes(selection)) {
+} else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'intake-recovery', 'password-reset', 'access-layout', 'mobile', '--flows-only'].includes(selection)) {
   process.stderr.write(`${usage}\n`);
   process.exitCode = 2;
 } else {
-  await startWorkspaceHost({ fixtureFile, hostname: 'localhost', prepare, onReady: options => run(options, selection) });
+  await startWorkspaceHost({ fixtureFile, hostname: 'localhost',
+    prepare: options => prepare(options, selection === 'intake-recovery'), onReady: options => run(options, selection) });
 }

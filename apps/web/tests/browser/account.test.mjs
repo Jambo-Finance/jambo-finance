@@ -20,7 +20,9 @@ describe('Account home', async () => {
   describe('Controller', async () => {
     const app = fileURLToPath(new URL('../../', import.meta.url));
     const names = ['client-account/controller', 'client-account/account-client', 'client-account/intake-client',
-      'client-account/intake-controller', 'staff-session/controller', 'authentication/reauthentication-state'];
+      'client-account/intake-controller', 'staff-session/controller', 'authentication/reauthentication-state',
+      'authentication/continuation', 'authentication/client-session-recovery',
+      'tax-filing-cases/client-routes', '../lib/route-identifiers'];
     const compiled = new Map(await Promise.all(names.map(async name => {
       const filename = path.join(app, 'src/features', name + '.ts');
       if (name === 'client-account/account-client') return [filename, accountClientSource];
@@ -42,7 +44,8 @@ describe('Account home', async () => {
           if (name.endsWith('staff-session/http-client')) return { createAccountSessionHttpPort: () => ports.session };
           return read(path.resolve(path.dirname(filename), name + '.ts'));
         }
-        new Function('require', 'module', 'exports', compiled.get(filename))(require, entry, entry.exports);
+        new Function('require', 'module', 'exports', 'window', 'Date', compiled.get(filename))(
+          require, entry, entry.exports, ports.window, ports.clock ?? Date);
         return entry.exports;
       }
       return name => read(path.join(app, 'src/features', name + '.ts'));
@@ -67,8 +70,12 @@ describe('Account home', async () => {
       const server = { viewer: 'client-a', policy: 'client', signInId: groups.a, nativeSession: 'client-a-native-session' };
       const calls = { profiles: [], status: [], activity: [], intake: [], intakeAdmissions: [], intakeReads: [], intakeSaves: [], logout: [], hints: [] };
       const events = [];
+      const storage = new Map();
       const currentPolicy = () => policy({ policy: server.policy, signInId: server.signInId });
       const ports = {
+        clock: options.clock,
+        window: { sessionStorage: { getItem: key => storage.get(key) ?? null,
+          setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) } },
         session: {
           async status(signal) { calls.status.push(signal); return options.status ? options.status(signal, calls.status.length, server) : currentPolicy(); },
           async activity(input) { calls.activity.push(input); return currentPolicy(); },
@@ -107,8 +114,9 @@ describe('Account home', async () => {
         return options.intakeSave(input, signal, server);
       } };
       const controller = modules('client-account/controller').createClientAccountController({ origin: 'https://account.example.invalid', account, intake });
-      controller.setIntakeView(options.view ?? 'summary');
-      return { controller, server, calls, events, AccountRequestError };
+      if (options.pathname) controller.setRecoveryPathname(options.pathname);
+      controller.setIntakeView(options.view ?? 'summary', options.caseId);
+      return { controller, server, calls, events, AccountRequestError, recovery: modules('authentication/client-session-recovery') };
     }
     async function settle() { await setImmediate(); }
     async function ready(controller) { await controller.refresh(); await settle(); }
@@ -163,6 +171,102 @@ describe('Account home', async () => {
       assert.deepEqual(calls.intakeAdmissions.map(call => call.input.open), [{}, { preferredTaxFilingCaseId: groups.a }]);
       assert.equal(calls.intakeReads.length, 0);
       controller.dispose();
+    });
+
+    test('Intake recovery uses the selected draft and viewer in the combined admission, keeping only transient failures retryable', async () => {
+      for (const scenario of ['same viewer', 'draft revoked', 'viewer changed', 'temporary failure']) {
+        let failing = scenario === 'temporary failure';
+        const f = fixture({ view: 'intake', intakeAdmission(_input, _signal, admission) {
+          if (failing) return { ...admission, draft: { kind: 'unavailable', code: 'INTAKE_UNAVAILABLE' } };
+          if (scenario === 'draft revoked') return { ...admission, draft: { kind: 'unavailable', code: 'FORBIDDEN' } };
+          return { ...admission, draft: { kind: 'selected', viewerUserId: admission.profile.viewer.userId,
+            intake: { taxFilingCaseId: scenario === 'viewer changed' ? groups.a : groups.b, taxYear: 2026,
+              revision: 0, updatedAt: admission.session.serverNow, answers: { filingStatus: null, residenceState: null, dependentCount: 2 } } } };
+        } });
+        const { controller, calls, recovery } = f;
+        const pathname = '/dashboard/intake';
+        const exactAdmission = { open: { exactTaxFilingCaseId: groups.b }, expectedViewerUserId: 'client-a' };
+        assert.equal(recovery.rememberClientRecovery({ pathname, viewerUserId: 'client-a', draftId: groups.b }), true);
+        assert.equal(recovery.completeClientRecovery('client-a'), pathname);
+        if (scenario === 'viewer changed') f.server.viewer = 'client-b';
+        try {
+          await ready(controller);
+          assert.deepEqual(calls.intakeAdmissions.map(call => call.input), [exactAdmission], scenario);
+          assert.equal(calls.profiles.length, 0, scenario);
+          if (scenario === 'draft revoked' || scenario === 'viewer changed') {
+            hidden(controller);
+            assert.equal(controller.getSnapshot().recoveryFallback, true, scenario);
+          } else {
+            if (failing) {
+              assert.equal(controller.getSnapshot().recoveryFallback, false);
+              assert.equal(controller.intake.getSnapshot().answers, null);
+              assert.equal(recovery.readAdmittedClientRecovery(pathname, 'client-a').draftId, groups.b);
+              failing = false;
+              await controller.retryIntake();
+              await settle();
+              assert.deepEqual(calls.intakeAdmissions.map(call => call.input), [exactAdmission, exactAdmission]);
+            }
+            assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, groups.b, scenario);
+            assert.equal(controller.intake.getSnapshot().answers.dependentCount, 2, scenario);
+          }
+          assert.equal(recovery.readAdmittedClientRecovery(pathname, 'client-a'), null, scenario);
+        } finally { controller.dispose(); }
+      }
+    });
+
+    test('expired exact Intake recovery goes to Dashboard without retrying or revealing a late response', async () => {
+      for (const lateResponse of [false, true]) {
+        let time = Date.now();
+        class Clock extends Date { static now() { return time; } }
+        const gate = deferred();
+        const { controller, calls, recovery } = fixture({ view: 'intake', clock: Clock,
+          async intakeAdmission(_input, _signal, admission) {
+            if (!lateResponse) return { ...admission, draft: { kind: 'unavailable', code: 'INTAKE_UNAVAILABLE' } };
+            await gate.promise;
+            return { ...admission, draft: { kind: 'selected', viewerUserId: 'client-a',
+              intake: { taxFilingCaseId: groups.b, taxYear: 2026, revision: 1,
+                updatedAt: admission.session.serverNow, answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 2 } } } };
+          },
+        });
+        const pathname = '/dashboard/intake';
+        assert.equal(recovery.rememberClientRecovery({ pathname, viewerUserId: 'client-a', draftId: groups.b }), true);
+        assert.equal(recovery.completeClientRecovery('client-a'), pathname);
+        try {
+          const opening = ready(controller);
+          if (!lateResponse) await opening;
+          time += 15 * 60 * 1000;
+          if (lateResponse) { gate.resolve(); await opening; }
+          else await controller.retryIntake();
+          hidden(controller);
+          assert.equal(controller.getSnapshot().recoveryFallback, true);
+          assert.equal(recovery.readAdmittedClientRecovery(pathname), null);
+          assert.equal(calls.intakeAdmissions.length, 1);
+        } finally { controller.dispose(); }
+      }
+    });
+
+    test('a case Intake URL loads and retries only its exact draft, including when another draft is returned', async () => {
+      const pathname = `/dashboard/tax-filing-cases/${groups.b}/intake`;
+      let returned = groups.a;
+      const { controller, calls } = fixture({ view: 'intake', pathname, caseId: groups.b,
+        intakeAdmission(_input, _signal, admission) {
+          return { ...admission, draft: { kind: 'selected', viewerUserId: 'client-a',
+            intake: { taxFilingCaseId: returned, taxYear: 2026, revision: 1,
+              updatedAt: admission.session.serverNow, answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 2 } } } };
+        },
+      });
+      try {
+        await ready(controller);
+        assert.equal(controller.intake.getSnapshot().phase, 'unavailable');
+        assert.equal(controller.intake.getSnapshot().answers, null);
+        returned = groups.b;
+        await controller.retryIntake();
+        await settle();
+        assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, groups.b);
+        assert.deepEqual(calls.intakeAdmissions.map(call => call.input.open),
+          [{ exactTaxFilingCaseId: groups.b }, { exactTaxFilingCaseId: groups.b }]);
+        assert.equal(calls.intakeReads.length, 0);
+      } finally { controller.dispose(); }
     });
 
     test('direct Intake and foreground return admit once and ignore a late reply after concealment', async () => {
@@ -471,6 +575,35 @@ describe('Account home', async () => {
         assert.equal(f.controller.getSnapshot().reauthenticationKey, null);
         assert.equal(f.controller.getSnapshot().profile.session.signInId, groups.b);
         assert.ok(intent); assert.equal(f.calls.hints.length, 1); f.controller.dispose();
+      }
+    });
+
+    test('privileged client recovery keeps an authorized selected draft and returns to Dashboard if that draft is lost', async () => {
+      const pathname = '/dashboard/intake';
+      for (const revoked of [false, true]) {
+        let newSignIn = false;
+        const f = fixture({ view: 'intake', intakeAdmission(input, _signal, admission) {
+          if (newSignIn) {
+            assert.deepEqual(input, { open: { exactTaxFilingCaseId: groups.b }, expectedViewerUserId: 'client-a' });
+            if (revoked) return { ...admission, draft: { kind: 'unavailable', code: 'FORBIDDEN' } };
+          }
+          return { ...admission, draft: { kind: 'selected', viewerUserId: 'client-a',
+            intake: { taxFilingCaseId: groups.b, taxYear: 2026, revision: 0, updatedAt: admission.session.serverNow,
+              answers: { filingStatus: null, residenceState: null, dependentCount: null } } } };
+        } });
+        const { controller } = f;
+        try {
+          f.server.policy = 'admin'; await ready(controller);
+          assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, groups.b);
+          controller.reauthenticate('dialog'); hidden(controller);
+          newSignIn = true;
+          Object.assign(f.server, { signInId: groups.b, nativeSession: 'new-native-session' });
+          assert.equal(await controller.resumeAfterReauthentication(receipt(), pathname), revoked ? 'dashboard' : 'resumed');
+          if (revoked) hidden(controller);
+          else assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, groups.b);
+          assert.equal(f.calls.intakeAdmissions.length, 2);
+          assert.equal(f.recovery.readAdmittedClientRecovery(pathname, 'client-a'), null);
+        } finally { controller.dispose(); }
       }
     });
 
@@ -1957,43 +2090,6 @@ describe('Account intake', async () => {
     });
   });
 
-  describe('Conversation link', async () => {
-    const React = require('react');
-    const catalogs = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
-      JSON.parse(await readFile(new URL('../../message-catalogs/tax-filing-cases/client-conversation/' + locale + '.json', import.meta.url), 'utf8')),
-    ])));
-    const mapped = {
-      'react/jsx-runtime': require('react/jsx-runtime'),
-      '@/localization/navigation': { Link: ({ children, ...props }) => React.createElement('a', props, children) },
-      './client-conversation-labels': { clientConversationLabels: catalogs },
-    };
-    const linkModule = { exports: {} };
-    new Function('module', 'exports', 'require', ts.transpileModule(
-      await readFile(new URL('../../src/features/tax-filing-cases/client-conversation-link.tsx', import.meta.url), 'utf8'), {
-        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-      }).outputText)(linkModule, linkModule.exports, name => mapped[name] ?? {});
-    const { ClientConversationLink } = linkModule.exports;
-    const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-
-    test('Account can cancel ordinary conversation navigation while modified clicks keep native Link behavior', () => {
-      let attempts = 0;
-      const link = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'en', onBeforeNavigate() { attempts++; return false; } });
-      const event = overrides => ({ defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
-        preventDefault() { this.defaultPrevented = true; }, ...overrides });
-      const ordinary = event(); link.props.onClick(ordinary); assert.equal(ordinary.defaultPrevented, true); assert.equal(attempts, 1);
-      for (const modifiers of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
-        const modified = event(modifiers); link.props.onClick(modified); assert.equal(modified.defaultPrevented, false);
-      }
-      assert.equal(attempts, 1);
-      const allowed = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'sw', onBeforeNavigate: () => true });
-      const normal = event(); allowed.props.onClick(normal); assert.equal(normal.defaultPrevented, false);
-      assert.match(allowed.props.href, /\/account\/tax-filing-cases\/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\/conversation$/);
-      for (const invalid of ['../other', ...['\n', '\r', '\u2028', '\u2029'].map(ending => caseId + ending)]) {
-        assert.equal(ClientConversationLink({ taxFilingCaseId: invalid, locale: 'en' }), null);
-      }
-    });
-  });
-
   const modules = {};
   for (const name of ['http-client', 'controller']) {
     const source = await readFile(new URL(`../../src/features/client-identity/${name}.ts`, import.meta.url), 'utf8');
@@ -2210,6 +2306,51 @@ describe('Account intake', async () => {
       await new Promise(a => setImmediate(a)); assert.equal(cancelled, true);
     });
   });
+
+  describe('Conversation link', async () => {
+    const React = require('react');
+    const catalogs = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
+      JSON.parse(await readFile(new URL('../../message-catalogs/tax-filing-cases/client-conversation/' + locale + '.json', import.meta.url), 'utf8')),
+    ])));
+    const mapped = {
+      'react/jsx-runtime': require('react/jsx-runtime'),
+      '@/localization/navigation': { Link: ({ children, ...props }) => React.createElement('a', props, children) },
+      './client-conversation-labels': { clientConversationLabels: catalogs },
+    };
+    const identifiers = await import(new URL('../../src/lib/route-identifiers.ts', import.meta.url));
+    const routes = { exports: {} };
+    new Function('module', 'exports', 'require', ts.transpileModule(
+      await readFile(new URL('../../src/features/tax-filing-cases/client-routes.ts', import.meta.url), 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+      }).outputText)(routes, routes.exports, () => identifiers);
+    mapped['./client-routes'] = routes.exports;
+    mapped['../../lib/route-identifiers'] = identifiers;
+    const linkModule = { exports: {} };
+    new Function('module', 'exports', 'require', ts.transpileModule(
+      await readFile(new URL('../../src/features/tax-filing-cases/client-conversation-link.tsx', import.meta.url), 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+      }).outputText)(linkModule, linkModule.exports, name => mapped[name] ?? {});
+    const { ClientConversationLink } = linkModule.exports;
+    const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+    test('Account can cancel ordinary conversation navigation while modified clicks keep native Link behavior', () => {
+      let attempts = 0;
+      const link = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'en', onBeforeNavigate() { attempts++; return false; } });
+      const event = overrides => ({ defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
+        preventDefault() { this.defaultPrevented = true; }, ...overrides });
+      const ordinary = event(); link.props.onClick(ordinary); assert.equal(ordinary.defaultPrevented, true); assert.equal(attempts, 1);
+      for (const modifiers of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+        const modified = event(modifiers); link.props.onClick(modified); assert.equal(modified.defaultPrevented, false);
+      }
+      assert.equal(attempts, 1);
+      const allowed = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'sw', onBeforeNavigate: () => true });
+      const normal = event(); allowed.props.onClick(normal); assert.equal(normal.defaultPrevented, false);
+      assert.equal(allowed.props.href, `/dashboard/tax-filing-cases/${caseId}/conversation`);
+      for (const invalid of ['../other', ...['\n', '\r', '\u2028', '\u2029'].map(ending => caseId + ending)]) {
+        assert.equal(ClientConversationLink({ taxFilingCaseId: invalid, locale: 'en' }), null);
+      }
+    });
+  });
 });
 
 describe('Account case conversation', async () => {
@@ -2257,6 +2398,29 @@ describe('Account case conversation', async () => {
       controller.conceal(); pending.resolve(view({ messages: [message()] })); await opening;
       assert.equal(controller.getSnapshot().phase, 'concealed'); assert.equal(controller.getSnapshot().workspace, null);
       assert.equal(controller.getSnapshot().draft, '');
+    });
+
+    test('recovery observes only the current conversation read and keeps transient errors retryable', async () => {
+      const outcomes = [];
+      const options = { onResourceRead: (...outcome) => outcomes.push(outcome) };
+      for (const [status, resourceDenied] of [[403, true], [403, false], [404, false], [401, false], [503, false]]) {
+        const controller = createClientConversationController({
+          read: async () => { throw Object.assign(failure(status), { resourceDenied }); }, reply: async () => assert.fail(),
+        }, options);
+        await controller.open(caseId, binding);
+        assert.deepEqual(outcomes.splice(0), resourceDenied ? [[binding, caseId, 'denied']] : []);
+        assert.equal(controller.getSnapshot().workspace, null);
+      }
+      const pending = deferred();
+      let reads = 0;
+      const controller = createClientConversationController({ read: () => ++reads === 1 ? pending.promise : Promise.resolve(view()),
+        reply: async () => assert.fail() }, options);
+      const oldRead = controller.open(caseId, binding);
+      controller.conceal();
+      await controller.open(caseId, binding);
+      pending.reject(Object.assign(failure(403), { resourceDenied: true }));
+      await oldRead;
+      assert.deepEqual(outcomes, [[binding, caseId, 'available']]);
     });
 
     test('another viewer or same-user replacement session is rejected without exposing its data', async () => {
@@ -2438,6 +2602,18 @@ describe('Account case conversation', async () => {
       }
     });
 
+    test('only the fixed domain denial from an exact client read signals an inaccessible recovery destination', async () => {
+      const code = 'TAX_FILING_CASE_ACCESS_DENIED';
+      for (const [response, denied] of [[json({ code }, 403), true], [json({ code, extra: 'hidden' }, 403), false],
+        [json({ code: 'FORBIDDEN' }, 403), false], [json({ code: 'SESSION_LOCKED' }, 403), false],
+        [new Response(' '.repeat(1025), { status: 403, headers: { 'content-type': 'application/json' } }), false]]) {
+        await withFetch(async () => response, async () => {
+          await assert.rejects(createClientConversationClient().read({ taxFilingCaseId: caseId, ...binding }, new AbortController().signal),
+            error => error.statusCode === 403 && error.resourceDenied === denied);
+        });
+      }
+    });
+
     test('response byte limit and caller abort stop oversized or late reads', async () => {
       await withFetch(async () => new Response(new Uint8Array(12_582_913), { headers: { 'content-type': 'application/json' } }), async () => {
         await assert.rejects(createClientConversationClient().read({ taxFilingCaseId: caseId, ...binding }, new AbortController().signal), error => error.statusCode === 502);
@@ -2489,9 +2665,15 @@ describe('Account case conversation', async () => {
     };
     const mapped = {
       react: React, 'react/jsx-runtime': require('react/jsx-runtime'), '@/components/controls/button': controls,
-      '@/localization/navigation': { Link: ({ children, ...props }) => React.createElement('a', props, children) },
+      '@/localization/navigation': { Link: ({ children, ...props }) => {
+        delete props.prefetch;
+        return React.createElement('a', props, children);
+      } },
       '../client-account/context': { useClientAccount() { throw new Error('This check renders the real pure view, not a mock authenticated parent.'); } },
       './client-conversation-labels': { clientConversationLabels: catalogs }, './conversation-labels': { conversationLabels: workflow },
+      '../client-dashboard/labels': { dashboardLabels: {
+        en: await readJson('../../message-catalogs/dashboard/en.json'), sw: await readJson('../../message-catalogs/dashboard/sw.json'),
+      } },
       './case-reference': { CaseReference: ({ value }) => React.createElement('span', {}, value) },
     };
     const deliveryStateModule = { exports: {} };
@@ -2506,6 +2688,12 @@ describe('Account case conversation', async () => {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
       }).outputText)(deliveryViewModule, deliveryViewModule.exports, name => mapped[name] ?? {});
     mapped['./message-email-delivery'] = deliveryViewModule.exports;
+    const skeleton = { exports: {} };
+    new Function('module', 'exports', 'require', ts.transpileModule(
+      await readFile(new URL('../../src/features/tax-filing-cases/client-conversation-skeleton.tsx', import.meta.url), 'utf8'), {
+        compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+      }).outputText)(skeleton, skeleton.exports, name => mapped[name] ?? {});
+    mapped['./client-conversation-skeleton'] = skeleton.exports;
     const loaded = { exports: {} };
     const source = await readFile(new URL('../../src/features/tax-filing-cases/client-conversation.tsx', import.meta.url), 'utf8');
     new Function('module', 'exports', 'require', ts.transpileModule(source, { compilerOptions: {
@@ -2540,8 +2728,23 @@ describe('Account case conversation', async () => {
       for (const locale of ['en', 'sw']) {
         const html = render(locale, { ...state(), phase: 'concealed' }, false);
         assert.doesNotMatch(html, /Synthetic support reply|Synthetic Support Full Name|Synthetic draft reply|aaaaaaaa|<textarea/);
-        assert.ok(html.includes(catalogs[locale].concealed)); assert.match(html, /hidden=""/);
+        assert.ok(!html.includes(catalogs[locale].concealed));
+        assert.match(html, /href="\/dashboard"/);
+        assert.match(html, /aria-busy="true"/);
+        assert.match(html, /class="client-conversation-thread account-sheet"/);
+        assert.match(html, /hidden=""/);
       }
+    });
+
+    test('client history has a keyboard-scrollable name and marks only the current viewer’s messages as own', () => {
+      const current = state();
+      current.workspace.messages.push({ ...current.workspace.messages[0], id: 'own-message', number: '2',
+        authorUserId: binding.userId, authorName: 'Synthetic Client' });
+      const html = render('en', current);
+      const region = html.match(/class="client-conversation-history" role="region" aria-labelledby="([^"]+)" tabindex="0"/i);
+      assert.ok(region);
+      assert.ok(html.includes(`<h2 id="${region[1]}">${catalogs.en.messages}</h2>`));
+      assert.deepEqual([...html.matchAll(/data-own="(true|false)"/g)].map(match => match[1]), ['false', 'true']);
     });
 
     test('message markup stays plain text; unknown author is a participant rather than an inferred staff role', () => {
@@ -2592,20 +2795,18 @@ describe('Account case conversation', async () => {
 
     test('actual route rejects trailing line terminators and keeps metadata generic and localized', async () => {
       const routeModule = { exports: {} };
-      const identifiers = { exports: {} };
-      const identifierSource = await readFile(new URL('../../src/lib/route-identifiers.ts', import.meta.url), 'utf8');
-      new Function('exports', ts.transpileModule(identifierSource, { compilerOptions }).outputText)(identifiers.exports);
+      const routeIdentifiers = await import(new URL('../../src/lib/route-identifiers.ts', import.meta.url));
       const routeImports = {
         ...mapped,
-        '@/lib/route-identifiers': identifiers.exports,
         'next/navigation': { notFound() { throw new Error('SYNTHETIC_NOT_FOUND'); } },
         'next-intl': { hasLocale: (locales, locale) => locales.includes(locale) },
         '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+        '@/lib/route-identifiers': routeIdentifiers,
         '@/features/tax-filing-cases/client-conversation': { ClientConversationPage: () => null },
         '@/features/tax-filing-cases/client-conversation-labels': { clientConversationLabels: catalogs },
       };
       new Function('module', 'exports', 'require', ts.transpileModule(await readFile(new URL(
-        '../../src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx', import.meta.url), 'utf8'), {
+        '../../src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx', import.meta.url), 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
       }).outputText)(routeModule, routeModule.exports, name => routeImports[name] ?? {});
       for (const ending of ['\n', '\r', '\u2028', '\u2029']) {

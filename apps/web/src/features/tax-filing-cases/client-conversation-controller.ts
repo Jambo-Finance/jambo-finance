@@ -15,6 +15,7 @@ const ordered = (messages: readonly ClientConversationMessage[]) => [...new Map(
 /** In-memory presentation state. Server transactions enforce every permission. */
 export function createClientConversationController(port: ClientConversationPort, options: {
   newId?: () => string; onViewerChanged?: () => void; onSessionEnded?: () => void;
+  onResourceRead?: (binding: ClientConversationBinding, caseId: string, result: 'available' | 'denied') => void;
 } = {}) {
   let state = initial(), epoch = 0;
   let request: AbortController | undefined, pageRequest: AbortController | undefined;
@@ -70,7 +71,12 @@ export function createClientConversationController(port: ClientConversationPort,
     } catch (error) {
       if (!active(started, abort)) return;
       if (!failed(error, 'loadFailed')) update({ phase: 'error', workspace: null });
+      if (statusOf(error) === 403 && error && typeof error === 'object' && 'resourceDenied' in error && error.resourceDenied === true) {
+        options.onResourceRead?.(binding, caseId, 'denied');
+      }
+      return;
     }
+    if (active(started, abort)) options.onResourceRead?.(binding, caseId, 'available');
   }
   async function refresh() {
     const caseId = state.taxFilingCaseId, binding = state.binding;

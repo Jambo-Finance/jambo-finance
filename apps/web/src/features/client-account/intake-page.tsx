@@ -2,16 +2,19 @@
 
 import { useEffect, useRef, useSyncExternalStore, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
+import { usePathname } from '@/localization/navigation';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
 import { ClientIdentityPanel } from '../client-identity/panel';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
+import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 
 const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
 
 export function ClientIntakePage({ showIdentityReview = false }: { showIdentityReview?: boolean }) {
   const { controller, state: account, intakeLabels: labels, locale } = useClientAccount();
+  const pathname = usePathname();
   const state = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const current = controller.intake;
   const firstAnswer = useRef<HTMLSelectElement>(null);
@@ -24,7 +27,17 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
       focusRequested.current = false;
     }
   }, [controller, state.phase, state.busy]);
+  useEffect(() => {
+    if (pathname !== clientIntakePath || account.phase !== 'active' || account.profile?.viewer.userId !== state.viewerUserId
+      || state.phase !== 'editing' || !state.intake || state.pendingOperation === 'create') return;
+    // The generic and exact route render the same form. Replacing only its
+    // address preserves the admitted answers, cursor position and save intent.
+    const { search, hash } = window.location;
+    window.history.replaceState(null, '', `/${locale}${clientCaseIntakePath(state.intake.taxFilingCaseId)}${search}${hash}`);
+  }, [account.phase, account.profile?.viewer.userId, locale, pathname, state.intake, state.pendingOperation, state.phase, state.viewerUserId]);
   if (account.phase !== 'active' || !account.profile) return null;
+  if (state.phase === 'concealed' || state.phase === 'summary' || state.phase === 'checking'
+    || state.phase === 'selecting' && state.busy) return null;
   const uncertain = state.saveState === 'unconfirmed';
   const saving = state.saveState === 'saving';
   const conflict = state.saveState === 'conflict';
@@ -48,7 +61,7 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
     <section className='account-sheet' aria-busy={state.busy}>
       {state.phase === 'unavailable' && <div className='account-access'>
         <p role='alert'>{labels.unavailable}</p>
-        <Button variant='secondary' onClick={() => void current.open(account.profile!.viewer.userId)}>{labels.retry}</Button>
+        <Button variant='secondary' onClick={() => void controller.retryIntake()}>{labels.retry}</Button>
       </div>}
       {state.phase === 'selecting' && <div className='account-access'>
         {state.drafts.length > 0 ? <><h2>{labels.selectDraft}</h2><ul className='account-draft-list'>

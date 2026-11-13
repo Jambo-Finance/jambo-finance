@@ -53,8 +53,6 @@
     "count": "{count, plural, =0 {No drafts} one {# draft} other {# drafts}}"
   },
   "access": {
-    "checking": "Checking your access…",
-    "loading": "Loading your dashboard…",
     "opening": "Opening your tax questions…",
     "openFailed": "We could not open your tax questions.",
     "openUnconfirmed": "We could not confirm that your draft opened.",
@@ -67,7 +65,6 @@
     "idle": "Your session locked after a period of inactivity.",
     "manual": "You locked your session.",
     "expired": "Your session has ended.",
-    "checking": "Checking your access…",
     "signIn": "Sign in again",
     "signOut": "Sign out",
     "workTitle": "Pick up where you left off",

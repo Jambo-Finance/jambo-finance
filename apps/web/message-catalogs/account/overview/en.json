@@ -32,7 +32,6 @@
   },
   "access": {
     "checking": "Checking account access…",
-    "loading": "Loading your account…",
     "signInRequired": "Sign in to view your account.",
     "continueSignIn": "Sign in",
     "setupRequired": "Finish account setup to continue.",
@@ -44,7 +43,6 @@
     "retryLogout": "Try signing out again"
   },
   "session": {
-    "checking": "Checking your access…",
     "warningTitle": "Your session will lock soon",
     "warningBody": "If you are still using your account, choose Keep working.",
     "keepWorking": "Keep working",
@@ -59,7 +57,6 @@
     "lockUnconfirmedBody": "We could not confirm the lock. Try again.",
     "retryLock": "Try locking again",
     "deniedTitle": "Account access is unavailable",
-    "deniedBody": "You cannot access this account right now.",
-    "hidden": "Account content hidden"
+    "deniedBody": "You cannot access this account right now."
   }
 }

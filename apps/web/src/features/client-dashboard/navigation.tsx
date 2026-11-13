@@ -9,6 +9,7 @@ import { Link, usePathname } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import type { AccountProfile } from '../authentication/account-contract';
 import { createWorkspaceClient } from '../staff-workspace/http-client';
+import { readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
 import type { DashboardLabels } from './labels';
 import './navigation.css';
 
@@ -19,9 +20,9 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
   beforeNavigate: () => boolean;
 }) {
   const pathname = usePathname();
-  const intake = pathname === '/account/intake' || pathname.startsWith('/account/tax-filing-cases/');
+  const filing = readClientIntakePath(pathname) !== null || readClientCasePath(pathname) !== null;
   const help = pathname === '/account/support' || pathname.startsWith('/account/support/');
-  const section = intake ? '/dashboard' : help ? '/account/support' : pathname.startsWith('/account/') ? '/account' : pathname;
+  const section = filing ? '/dashboard' : help ? '/account/support' : pathname.startsWith('/account/') ? '/account' : pathname;
   const links = [
     { href: '/dashboard', label: labels.dashboard },
     { href: '/account', label: labels.account },

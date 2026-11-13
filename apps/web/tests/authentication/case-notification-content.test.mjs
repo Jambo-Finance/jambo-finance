@@ -36,6 +36,7 @@ function load(file) {
 }
 const { renderCaseReplyNotification } = load(path.join(app, 'src/server/tax-filing-cases/notification-content.ts'));
 const { caseEmailDelivery } = load(path.join(app, 'src/server/tax-filing-cases/notification-state.ts'));
+const { decryptCaseReply, encryptCaseReply, hashCaseReply } = load(path.join(mailSource, 'crypto.ts'));
 const input = { taxFilingCaseId: '11111111-1111-4111-8111-111111111111',
   senderName: 'Synthetic Full Sender Name', senderKind: 'support', body: 'Synthetic case reply.',
   locale: 'en', origin: 'https://portal.example.invalid', sentAt: new Date('2026-11-09T12:00:00Z') };
@@ -47,7 +48,9 @@ for (const locale of ['en', 'sw']) for (const senderKind of ['support', 'client'
     assert.ok(result.text.includes(body), 'Complete plain-text public body is retained');
     assert.ok(result.html.includes('&lt;script&gt;doNotRun()&lt;/script&gt;'));
     assert.ok(!result.html.includes('<script>doNotRun()'));
-    assert.ok(result.text.includes(`https://portal.example.invalid/${locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`));
+    const actionUrl = `https://portal.example.invalid/${locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`;
+    assert.ok(result.text.includes(actionUrl));
+    assert.ok(result.html.includes(actionUrl));
     assert.ok(result.text.includes(input.senderName));
     const [portalInstruction, signOff] = locale === 'sw'
       ? ['Fungua mazungumzo kwenye akaunti yako ili kujibu.', 'Timu ya Jambo Finance.']
@@ -67,6 +70,20 @@ test('missing display name stays honest and a maximum-sized body is never trunca
   const result = await renderCaseReplyNotification({ ...input, senderName: null, body });
   assert.ok(result.text.includes(body));
   assert.ok(!result.text.includes('undefined'));
+});
+
+test('rendered Case notices retain the exact route accepted by the queued mail format', async () => {
+  const key = Buffer.alloc(32, 0x42);
+  for (const locale of ['en', 'sw']) {
+    const rendered = await renderCaseReplyNotification({ ...input, locale });
+    const context = {
+      id: 'synthetic-delivery', sourceId: 'synthetic-source', taxFilingCaseId: input.taxFilingCaseId,
+      caseMessageId: 'synthetic-message', requesterUserId: 'synthetic-client', membershipRevision: 1,
+      recipientEmail: 'client@example.invalid', locale, origin: input.origin,
+      expiresAt: new Date('2026-11-16T12:00:00Z'), casePayloadHash: hashCaseReply(rendered),
+    };
+    assert.deepEqual(decryptCaseReply(encryptCaseReply(rendered, context, key), context, key), rendered);
+  }
 });
 
 test('real bilingual rendering bounds worst-case escaped maximum replies without truncation', async t => {

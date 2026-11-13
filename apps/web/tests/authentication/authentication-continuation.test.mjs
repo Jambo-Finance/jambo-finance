@@ -24,13 +24,29 @@ function evaluate(source, dependencies) {
   });
   return loaded.exports;
 }
-const continuation = evaluate(await compile('src/features/authentication/continuation.ts'), {});
+const identifiers = evaluate(await compile('src/lib/route-identifiers.ts'), {});
+const clientRoutes = evaluate(await compile('src/features/tax-filing-cases/client-routes.ts'), {
+  '../../lib/route-identifiers': identifiers,
+});
+const continuation = evaluate(await compile('src/features/authentication/continuation.ts'), {
+  '../tax-filing-cases/client-routes': clientRoutes,
+});
 
 describe('Continuation', () => {
   const { readAuthenticationContinuation, withAuthenticationContinuation, authenticationContinuationForPathname, hasSessionEndNotice } = continuation;
 
+  test('same-tab recovery accepts a single flag and never adds a work target to the sign-in URL', () => {
+    const { hasClientRecovery, withClientRecovery } = continuation;
+    assert.equal(withClientRecovery('/sign-in'), '/sign-in?resume=1');
+    assert.equal(withClientRecovery('/sign-in?notice=session-ended'), '/sign-in?notice=session-ended&resume=1');
+    assert.equal(hasClientRecovery(new URLSearchParams('resume=1')), true);
+    for (const query of ['', 'resume=', 'resume=0', 'resume=2', 'resume=1&resume=1', 'resume=1&resume=0']) {
+      assert.equal(hasClientRecovery(new URLSearchParams(query)), false, query);
+    }
+  });
+
   test('one exact implemented client or staff destination is accepted', () => {
-    for (const destination of ['/dashboard', '/account', '/account/intake', '/account/support', '/staff', '/staff/account',
+    for (const destination of ['/dashboard', '/dashboard/intake', '/account', '/account/support', '/staff', '/staff/account',
       '/staff/administration/members', '/staff/administration/invitations',
       '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
       '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
@@ -52,16 +68,21 @@ describe('Continuation', () => {
 
   test('client case conversation continuation preserves one exact version-four destination', () => {
     for (const id of ['11111111-1111-4111-8111-111111111111', 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF']) {
-      const destination = `/account/tax-filing-cases/${id}/conversation`;
-      const parameters = new URLSearchParams({ next: destination });
-      assert.equal(authenticationContinuationForPathname(destination), destination);
-      assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), destination);
+      const destination = `/dashboard/tax-filing-cases/${id.toLowerCase()}/conversation`;
+      const legacy = `/account/tax-filing-cases/${id}/conversation`;
+      const intake = `/dashboard/tax-filing-cases/${id}/intake`;
+      assert.equal(authenticationContinuationForPathname(legacy), destination);
+      assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: legacy })), destination);
+      assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: intake })), intake.toLowerCase());
+      assert.equal(authenticationContinuationForPathname('/account/intake'), '/dashboard/intake');
       for (const locale of ['en', 'sw']) {
         const link = withAuthenticationContinuation(`/${locale}/sign-in`, destination);
         assert.equal(new URL(link, 'https://example.invalid').searchParams.get('next'), destination);
       }
       for (const suffix of ['/', '/extra', '?role=admin', '#private', '\n', '\r', '\u2028', '\u2029']) {
-        assert.equal(authenticationContinuationForPathname(destination + suffix), null, JSON.stringify(suffix));
+        for (const pathname of [destination, legacy, intake]) {
+          assert.equal(authenticationContinuationForPathname(pathname + suffix), null, JSON.stringify(suffix));
+        }
       }
       assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=${encodeURIComponent(destination)}&next=${encodeURIComponent(destination)}`)), null);
       for (const prefix of ['/en', '/sw', 'https://example.invalid', '/..']) {
@@ -74,6 +95,8 @@ describe('Continuation', () => {
     for (const id of ['', 'not-a-case', '11111111-1111-3111-8111-111111111111',
       '11111111-1111-4111-7111-111111111111', '%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
       assert.equal(authenticationContinuationForPathname(`/account/tax-filing-cases/${id}/conversation`), null);
+      assert.equal(authenticationContinuationForPathname(`/dashboard/tax-filing-cases/${id}/conversation`), null);
+      assert.equal(authenticationContinuationForPathname(`/dashboard/tax-filing-cases/${id}/intake`), null);
     }
     for (const value of ['/account/tax-filing-cases', '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111',
       '/ACCOUNT/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
@@ -117,6 +140,39 @@ describe('Continuation', () => {
         '/11111111-1111-4111-8111-111111111111?email=private',
         '/%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111', '/..', '#private']) {
         assert.equal(authenticationContinuationForPathname(prefix + suffix), null);
+      }
+    }
+  });
+
+  test('legacy dynamic destinations retain their existing UUID rules and reject trailing controls', () => {
+    for (const prefix of ['/staff/work/conversations', '/staff/work/general-support', '/account/support']) {
+      for (const id of ['11111111-1111-4111-8111-111111111111',
+        '11111111-1111-3111-7111-111111111111', 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF']) {
+        const destination = `${prefix}/${id}`;
+        assert.equal(authenticationContinuationForPathname(destination), destination);
+        assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: destination })), destination);
+        for (const suffix of ['\n', '\r', '\r\n', '\u2028', '\u2029', '\u0000']) {
+          const malformed = destination + suffix;
+          const parameters = new URLSearchParams({ next: malformed });
+          const description = JSON.stringify(malformed);
+          assert.equal(authenticationContinuationForPathname(malformed), null, description);
+          assert.equal(readAuthenticationContinuation(parameters), null, description);
+          assert.equal(readAuthenticationContinuation(new URLSearchParams(parameters.toString())), null, description);
+        }
+      }
+    }
+  });
+
+  test('legacy dynamic next values reject encoded and nested-encoded line endings', () => {
+    for (const prefix of ['/staff/work/conversations', '/staff/work/general-support', '/account/support']) {
+      const destination = `${prefix}/11111111-1111-4111-8111-111111111111`;
+      const encodedDestination = encodeURIComponent(destination);
+      assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=${encodedDestination}`)), destination);
+      for (const encodedEnding of ['%0A', '%0D', '%0D%0A', '%E2%80%A8', '%E2%80%A9', '%00']) {
+        const doubleEncodedEnding = encodedEnding.replaceAll('%', '%25');
+        for (const query of [`next=${encodedDestination}${encodedEnding}`, `next=${encodedDestination}${doubleEncodedEnding}`]) {
+          assert.equal(readAuthenticationContinuation(new URLSearchParams(query)), null, query);
+        }
       }
     }
   });
@@ -170,11 +226,15 @@ describe('Legacy setup redirect', async () => {
 
   test('legacy completion entry preserves only one supported continuation', async () => {
     for (const locale of ['en', 'sw']) {
-      for (const next of ['/account/intake', '/staff/account',
-        '/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation']) {
+      for (const [next, destination] of [
+        ['/account/intake', '/dashboard/intake'],
+        ['/staff/account', '/staff/account'],
+        ['/account/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation',
+          '/dashboard/tax-filing-cases/11111111-1111-4111-8111-111111111111/conversation'],
+      ]) {
         await assert.rejects(page({ params: Promise.resolve({ locale }),
           searchParams: Promise.resolve({ next, token: 'synthetic-private', email: 'synthetic@example.invalid' }) }),
-        error => error.destination === `/${locale}${next}`);
+        error => error.destination === `/${locale}${destination}`);
       }
       for (const next of [['/account', '/staff'], 'https://foreign.invalid', '//foreign.invalid',
         '/staff?role=admin', '%2Fstaff', '/staff\n']) {
@@ -187,5 +247,34 @@ describe('Legacy setup redirect', async () => {
   test('unsupported locale cannot become part of a completion redirect', async () => {
     await assert.rejects(page({ params: Promise.resolve({ locale: 'invalid' }), searchParams: Promise.resolve({}) }),
       { message: 'not-found' });
+  });
+});
+
+describe('Legacy client work routes', async () => {
+  const dependencies = {
+    'next-intl': { hasLocale: requireApp('next-intl').hasLocale },
+    'next/navigation': {
+      redirect(destination) { throw Object.assign(new Error('redirect'), { destination }); },
+      notFound() { throw new Error('not-found'); },
+    },
+    '@/features/tax-filing-cases/client-routes': clientRoutes,
+    '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+    '@/lib/route-identifiers': identifiers,
+  };
+  const intake = evaluate(await compile('src/app/[locale]/(client)/account/intake/page.tsx'), dependencies).default;
+  const conversation = evaluate(await compile(
+    'src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx'), dependencies).default;
+
+  test('old localized Intake and conversation bookmarks lead to the corresponding Dashboard routes', async () => {
+    const caseId = 'ABCDEFAB-1234-4ABC-A123-ABCDEFABCDEF';
+    for (const locale of ['en', 'sw']) {
+      await assert.rejects(intake({ params: Promise.resolve({ locale }) }),
+        error => error.destination === `/${locale}${clientRoutes.clientIntakePath}`);
+      await assert.rejects(conversation({ params: Promise.resolve({ locale, caseId }) }),
+        error => error.destination === `/${locale}${clientRoutes.clientCaseConversationPath(caseId)}`);
+      await assert.rejects(conversation({ params: Promise.resolve({ locale, caseId: caseId + '\n' }) }),
+        { message: 'not-found' });
+    }
+    await assert.rejects(intake({ params: Promise.resolve({ locale: '../sign-in' }) }), { message: 'not-found' });
   });
 });

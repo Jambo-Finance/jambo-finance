@@ -42,6 +42,11 @@ export function createClientCaseConversationRequestHandler(options: { origin: st
       return privateJson(result);
     } catch (error) {
       if (isAPIError(error)) {
+        // Both a missing case and a case denied to this client use this code.
+        // Session and request failures must not be treated as a missing case.
+        if (payload.operation === 'read' && error.statusCode === 403 && error.body?.code === 'TAX_FILING_CASE_ACCESS_DENIED') {
+          return privateJson({ code: 'TAX_FILING_CASE_ACCESS_DENIED' }, 403);
+        }
         if ([400, 401, 403, 409, 429].includes(error.statusCode)) return failure(error.statusCode);
       }
       return failure(503);
