@@ -10,7 +10,7 @@ import { ClientConversationLink } from '../tax-filing-cases/client-conversation-
 
 const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
 
-export function ClientIntakePage() {
+export function ClientIntakePage({ showIdentityReview = false }: { showIdentityReview?: boolean }) {
   const { controller, state: account, intakeLabels: labels, locale } = useClientAccount();
   const state = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const current = controller.intake;
@@ -104,10 +104,10 @@ export function ClientIntakePage() {
       {state.phase === 'editing' && state.intake && <>
         <ClientConversationLink taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
           onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
-        <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
+        {showIdentityReview && <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
           viewerUserId={account.profile.viewer.userId} taxFilingCaseId={state.intake.taxFilingCaseId}
           locale={locale} onAccessDenied={() => { void controller.refreshAccess(); }}
-          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
+          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />}
       </>}
     </section>
   </>;

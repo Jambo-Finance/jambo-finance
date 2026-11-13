@@ -92,7 +92,9 @@ export { ClientAccountHome as default } from ${source('features/client-account/h
 import { ClientIntakePage } from ${source('features/client-account/intake-page')};
 import { intakeLabels } from ${source('features/client-account/labels')};
 export async function generateMetadata({params}:{params:Promise<{locale:string}>}) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return {...intakeLabels[locale].Metadata, robots:{index:false,follow:false}}; }
-export default function Page(){return <ClientIntakePage />;}
+export default async function Page({searchParams}:{searchParams:Promise<{identityReview?:string}>}){
+  return <ClientIntakePage showIdentityReview={(await searchParams).identityReview === 'preview'} />;
+}
 `);
   for (const destination of ['sign-in', 'forgot-password']) {
     const folder = path.join(appDirectory, '[locale]', destination);
@@ -596,6 +598,8 @@ async function run({ publicOrigin, child }, selection) {
       await waitFor(created.page, text => document.body.innerText.includes(text), catalog.en.intake.createDraft);
       await clickText(created.page, catalog.en.intake.createDraft);
       await waitFor(created.page, () => document.activeElement?.id === 'intake-filing-status');
+      assert.equal(await created.page.eval(() => document.querySelector('.client-identity')), null);
+      assert.ok(!created.model.calls.some(call => call.path === '/api/account/identity-review'));
       receipt.flows.push({ name: 'explicit draft creation focuses first editable answer; read-only tax year is skipped' });
     } finally { await created.close(); }
     const selected = await scenario(); selected.model.state.extraDraft = true;
@@ -624,6 +628,10 @@ async function run({ publicOrigin, child }, selection) {
       await waitFor(saved.page, () => location.pathname === '/en/account/intake'
         && !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
       assert.deepEqual(intakeRequests(), ['read']);
+      assert.equal(await saved.page.eval(() => document.querySelector('.client-identity')), null);
+      assert.ok(!saved.model.calls.some(call => call.path === '/api/account/identity-review'));
+      await saved.goto('/en/account/intake?identityReview=preview');
+      await waitFor(saved.page, () => !!document.querySelector('.account-intake-form fieldset:not([disabled])'));
       assert.equal(await saved.page.eval(() => document.querySelector('.client-identity')?.getAttribute('aria-busy')), 'true');
       saved.model.state.identityGate = null;
       identity.resolve();
@@ -640,7 +648,7 @@ async function run({ publicOrigin, child }, selection) {
       assert.equal(saved.model.saveBodies.length, 2); assert.equal(saved.model.saveBodies[0], saved.model.saveBodies[1]);
       await saved.page.send('Page.reload', { ignoreCache: true });
       await waitFor(saved.page, () => document.querySelector('#intake-dependents')?.value === '2');
-      assert.deepEqual(intakeRequests(), ['read', 'save', 'save', 'admit']);
+      assert.deepEqual(intakeRequests(), ['read', 'admit', 'save', 'save', 'admit']);
       await waitFor(saved.page, text => document.querySelector('.client-identity [role="alert"]')?.textContent === text,
         catalog.en.identity.unavailable);
       receipt.flows.push({ name: 'Dashboard handoff, exact save retry and draft reload while identity status is unavailable',
