@@ -84,7 +84,12 @@
   margin-block-end: .125rem;
 }
 
-.filing-workspace-toolbar > button {
+.filing-workspace-team-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: .5rem;
+  min-inline-size: 0;
   margin-inline-start: auto;
 }
 
@@ -346,17 +351,32 @@
 
 .filing-workspace-messages {
   display: grid;
-  gap: 1.75rem;
+  gap: .75rem;
   margin: 0;
 }
 
 .filing-workspace-message-scroll {
   margin-block: 0 1.25rem;
+  max-block-size: min(32rem, 48dvh);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
-.filing-workspace-messages li + li {
-  border-block-start: 1px solid var(--filing-workspace-line);
-  padding-block-start: 1.75rem;
+.filing-workspace-messages > li {
+  justify-self: start;
+  inline-size: fit-content;
+  min-inline-size: 0;
+  max-inline-size: min(88%, 64ch);
+  padding: .625rem .875rem;
+  border: 1px solid var(--filing-workspace-line);
+  border-radius: .375rem .875rem .875rem .875rem;
+  background: var(--filing-workspace-surface);
+}
+
+.filing-workspace-messages > li[data-own='true'] {
+  justify-self: end;
+  border-radius: .875rem .375rem .875rem .875rem;
+  background: var(--accent);
 }
 
 .filing-workspace-message-heading {
@@ -393,6 +413,57 @@
 
 .filing-workspace-composer textarea {
   min-block-size: 7rem;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] {
+  block-size: 100%;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] :is(
+  .filing-workspace-content, .filing-workspace-body, .filing-workspace-conversation
+) {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-block-size: 0;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] .filing-workspace-content {
+  block-size: 100%;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-conversation > :not(.filing-case-visually-hidden) {
+  flex-shrink: 0;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-conversation > .filing-workspace-message-scroll {
+  flex: 1 1 auto;
+  min-block-size: 3rem;
+  max-block-size: none;
+  margin-block-end: .625rem;
+  overscroll-behavior-y: contain;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-conversation > .filing-workspace-empty {
+  flex-grow: 1;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-composer {
+  margin-block-start: .625rem;
+  padding-block-start: .625rem;
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-composer textarea {
+  block-size: 4rem;
+  min-block-size: 3rem;
+}
+
+[data-workspace-detail-slot] .filing-workspace-conversation > button {
+  align-self: start;
+}
+
+[data-workspace-detail-slot]:not([data-workspace-detail-bounded] *) .filing-workspace-message-scroll {
+  max-block-size: none;
 }
 
 .filing-workspace-actions {
@@ -473,7 +544,7 @@
   }
 
   .filing-workspace-messages {
-    gap: 1.5rem;
+    gap: .625rem;
   }
 }
 

@@ -134,14 +134,14 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
         )}
 
         <div className='filing-workspace-body'>
-          <section className='filing-workspace-conversation' aria-labelledby={id + '-conversation'} data-testid='conversation'>
+          <section className='filing-workspace-conversation' data-testid='conversation'>
             <h2 className='filing-case-visually-hidden' id={id + '-conversation'}>{labels.conversation}</h2>
             {workspace.messages.length ? (
-              <div className='filing-workspace-message-scroll' role='region'
+              <div className='filing-workspace-message-scroll' role='region' tabIndex={0}
                 aria-labelledby={id + '-conversation'} data-scroll-region='conversation'>
                 <ol className='filing-workspace-messages'>
                 {workspace.messages.map((message) => (
-                  <li key={message.id}>
+                  <li key={message.id} data-own={message.authorUserId === state.viewerUserId}>
                     <article>
                       <header className='filing-workspace-message-heading'>
                         <strong>{author(message.authorUserId)}</strong>
@@ -201,10 +201,13 @@ function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger
   labels: ConversationLabels; locale: string; trigger: RefObject<HTMLButtonElement | null>;
 }) {
   const [open, setOpen] = useState(false);
+  const [assignmentOpener, setAssignmentOpener] = useState<HTMLButtonElement | null>(null);
   const pickerTrigger = useRef<HTMLButtonElement>(null);
   const previousPicker = useRef(false);
   const mutationLocked = state.picker.submitting || state.picker.uncertain || state.revocation.submitting || state.revocation.uncertain;
   const replyLocked = state.sending || state.replyUncertain;
+  const canAssign = state.workspace!.permissions.pickSupportStaff;
+  const assignmentBlocked = state.picker.open || mutationLocked || replyLocked || state.loadingMessages || Boolean(state.revocation.target);
   const caseRecord = state.workspace!.taxFilingCase;
 
   useEffect(() => {
@@ -219,12 +222,27 @@ function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger
     setOpen(false);
   }
 
-  return <Dialog open={open} onOpenChange={next => { if (next) setOpen(true); else close(); }}>
-    <DialogTrigger asChild>
-      <Button ref={trigger} variant='secondary' aria-controls={id} data-testid='open-support-team'>{labels.team}</Button>
-    </DialogTrigger>
+  return <Dialog open={open} onOpenChange={next => {
+    if (next) { setAssignmentOpener(null); setOpen(true); }
+    else close();
+  }}>
+    <div className='filing-workspace-team-actions'>
+      <DialogTrigger asChild>
+        <Button ref={trigger} variant='secondary' aria-controls={open ? id : undefined} data-testid='open-support-team'>
+          {labels.viewSupportTeam}
+        </Button>
+      </DialogTrigger>
+      {canAssign && <Button aria-haspopup='dialog' aria-expanded={open && assignmentOpener !== null}
+        aria-controls={open && assignmentOpener ? id : undefined} disabled={assignmentBlocked}
+        onClick={event => {
+          setAssignmentOpener(event.currentTarget);
+          setOpen(true);
+          void controller.openPicker();
+        }} data-testid='assign-support-staff'>{labels.assignSupportStaff}</Button>}
+    </div>
     <DialogContent id={id} lang={locale} className='filing-workspace filing-workspace-dialog'
       overlayClassName='filing-workspace-dialog-overlay' aria-labelledby={id + '-title'} aria-describedby={undefined}
+      returnFocus={assignmentOpener ? { opener: assignmentOpener, fallbackRef: trigger } : undefined}
       onEscapeKeyDown={event => { if (mutationLocked) event.preventDefault(); }}>
       <div className='filing-workspace-dialog-shell'>
         <header className='filing-workspace-dialog-header'>
@@ -232,16 +250,16 @@ function SupportTeamPanel({ id, controller, state, team, labels, locale, trigger
           <Button variant='secondary' disabled={mutationLocked} onClick={close}>{labels.close}</Button>
         </header>
         <div className='filing-workspace-dialog-body'>
-          {state.workspace!.permissions.pickSupportStaff && <div className='filing-workspace-assignment'>
+          {canAssign && <div className='filing-workspace-assignment'>
             <Button ref={pickerTrigger} variant='secondary' aria-expanded={state.picker.open}
-              aria-controls={id + '-picker'} disabled={state.picker.open || replyLocked || state.loadingMessages || Boolean(state.revocation.target)}
-              onClick={() => void controller.openPicker()} data-testid='open-picker'>{labels.chooseStaff}</Button>
+              aria-controls={state.picker.open ? id + '-picker' : undefined} disabled={assignmentBlocked}
+              onClick={() => void controller.openPicker()} data-testid='open-picker'>{labels.assignSupportStaff}</Button>
             <SupportStaffPicker id={id + '-picker'} controller={controller} picker={state.picker} team={team} labels={labels}
               blocked={replyLocked || state.loadingMessages || Boolean(state.revocation.target)} onClose={controller.closePicker} />
           </div>}
           <SupportTeam id={id + '-members'} page={team} labels={labels} loading={state.loadingTeam} hideHeading
             onLoadMore={() => void controller.loadMoreTeam()}
-            removal={state.workspace!.permissions.pickSupportStaff ? { state: state.revocation,
+            removal={canAssign ? { state: state.revocation,
               blocked: replyLocked || state.loadingMessages || state.picker.open,
               onChoose: controller.chooseRevocation, onReason: controller.setRevocationReason, onCancel: controller.cancelRevocation,
               onConfirm: () => void controller.revokeSupportAssignment(), onRetry: () => void controller.retryRevocation() } : undefined} />

@@ -51,7 +51,8 @@ export type ConversationLabels = {
   workspace: string; taxYear: string; status: string; caseReference: string;
   workflowStates: Record<string, string>; unknownStatus: string;
   refresh: string; loading: string; unavailable: string; concealed: string; retry: string;
-  team: string; primary: string; additional: string; founder: string; founderRole: string; staff: string; missingName: string;
+  team: string; viewSupportTeam: string; assignSupportStaff: string;
+  primary: string; additional: string; founder: string; founderRole: string; staff: string; missingName: string;
   noSupport: string; moreTeam: string; conversation: string; noMessages: string; participant: string;
   you: string; moreMessages: string; reply: string; replyPlaceholder: string; send: string; sending: string;
   replyLimit: string; assignmentReasonLimit: string; invalidText: string;
