@@ -23,5 +23,9 @@ Pexels permits commercial website use and modification; attribution is appreciat
 not required. Do not imply endorsement by the model or actual Jambo Finance service use.
 The original photograph is retained privately. Delivery files are resized, reviewed
 lossy AVIF/WebP copies; phone crop retains both hands and the laptop.
+Blog reading-desk-wide AVIF/WebP files are portrait crops of the approved
+1440px warm-home WebP at x430, y0, 768×960, encoded at 384, 480 and 768px.
+The Blog phone reuses the approved 480 and 800px files and adds 640px
+resizes from the matching 800px AVIF and WebP phone files.
 
 Outfit: the unchanged SIL Open Font License and copyright are distributed in outfit-OFL.txt.
