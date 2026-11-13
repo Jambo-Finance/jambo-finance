@@ -143,7 +143,7 @@ src/features/
   authentication/                    route composition, transient flow and forms
   staff-session/                     concealment, warning/activity/lock controls
   tax-filing-cases/                   case conversations, support team and picker
-src/server/                          Auth/session, case services, DB and SES adapters
+src/server/                          Auth/session, case services, DB and mail adapters
 src/database/                        Drizzle schema; migrations remain separate
 src/email/                           localized typed content and HTML/text rendering
 src/localization/                    next-intl routing, request and navigation
