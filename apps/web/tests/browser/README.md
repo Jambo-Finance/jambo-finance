@@ -222,6 +222,12 @@ failures and exact recovery scope; never truncate an existing application databa
 
 ### Account browser checks
 
+A separate disposable preview exercises saved-passkey controls with synthetic
+keys. From the repository root, run
+`node apps/web/tests/browser/passkey-manager-host.mjs`, open a printed locale
+URL, and stop it with Ctrl-C. This preview uses a loopback fixture for rename,
+removal, and pagination. Native passkey ceremonies use the device workflow.
+
 From the repository root with the workspace dependencies, local reference pack,
 and Chrome, Edge, or Chromium installed, select an Account browser section in
 `pnpm test --menu` or run it by name.
