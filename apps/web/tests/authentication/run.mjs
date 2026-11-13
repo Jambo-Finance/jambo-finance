@@ -47,6 +47,9 @@ const webSuites = {
       workspace: 'Staff workspace',
       'case-list': 'Staff case list',
       'case-detail': 'Staff case detail',
+      'workspace-http': 'Staff mounted HTTP routes',
+      'session-request': 'Staff session request',
+      'session-http': 'Staff session HTTP client',
     },
   },
   support: {
@@ -312,8 +315,6 @@ if (selection === 'all' || selection === 'onboarding') {
     'tests/authentication/authentication-routes.test.mjs',
     'tests/authentication/authentication-redirects.test.mjs',
     'tests/authentication/session-policy-routes.test.mjs',
-    'tests/browser/staff-session-request.test.mjs',
-    'tests/browser/staff-session-http.test.mjs',
     'tests/browser/staff-session-controller.test.mjs',
     'tests/authentication/email-sender.test.mjs',
     'tests/authentication/password-reset-email.test.mjs',

@@ -65,8 +65,9 @@ staff/admin access.
 From `apps/web` with existing packages:
 
 ```sh
-pnpm exec node --test tests/browser/staff-session-controller.test.mjs tests/browser/staff-session-http.test.mjs
-pnpm exec eslint src/features/staff-session tests/browser/staff-session-controller.test.mjs tests/browser/staff-session-http.test.mjs --max-warnings=0
+pnpm exec node --test tests/browser/staff-session-controller.test.mjs
+pnpm exec node --test --test-name-pattern='Staff session HTTP client' tests/browser/staff.test.mjs
+pnpm exec eslint src/features/staff-session tests/browser/staff-session-controller.test.mjs tests/browser/staff.test.mjs --max-warnings=0
 pnpm exec tsc --noEmit
 ```
 

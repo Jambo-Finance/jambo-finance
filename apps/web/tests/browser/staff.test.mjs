@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
 import path from 'node:path';
 import test, { describe } from 'node:test';
-import { fileURLToPath, URL } from 'node:url';
+import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { setImmediate } from 'node:timers/promises';
 
 const requireApp = createRequire(new URL('../../package.json', import.meta.url));
@@ -1967,5 +1969,527 @@ describe('Staff case detail', () => {
       f.visibility('visible');
       assert.deepEqual(f.calls, ['refresh'], 'An unmounted workspace cannot refresh from a stale listener.');
     });
+  });
+});
+
+describe('Staff mounted HTTP routes', async () => {
+  const app = fileURLToPath(new URL('../../', import.meta.url));
+  const { APIError, isAPIError } = await import(pathToFileURL(requireApp.resolve('better-auth/api')));
+  const { AbortController, Headers, Request } = globalThis;
+  const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
+  const paths = { workspace: '/api/staff-workspace', status: '/api/staff-workspace/session/status',
+    activity: '/api/staff-workspace/session/activity', lock: '/api/staff-workspace/session/lock' };
+  const signInId = 'a1111111-1111-4111-8111-111111111111';
+  const revision = 'b2222222-2222-4222-8222-222222222222';
+  const token = 'synthetic-private-invitation-token'.padEnd(43, 'x');
+  const profiles = {
+    local: { origin: 'http://localhost:3000', transport: 'http://localhost:3000', environment: {
+      NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
+    }, forwarding: {} },
+    ngrok: { origin: 'https://nondistortive-aleah-unsafely.ngrok-free.dev', transport: 'https://localhost:3000', environment: {
+      NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: 'https://nondistortive-aleah-unsafely.ngrok-free.dev',
+      JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: 'http://localhost:3000',
+    }, forwarding: { 'x-forwarded-host': 'nondistortive-aleah-unsafely.ngrok-free.dev', 'x-forwarded-proto': 'https',
+      'x-forwarded-port': '3000', 'x-forwarded-for': '2001:db8::8' } },
+    deployed: { origin: 'https://jambofinance.com', transport: 'http://0.0.0.0:3000', environment: {
+      NODE_ENV: 'production', BETTER_AUTH_URL: 'https://jambofinance.com', HOSTNAME: '0.0.0.0', PORT: '3000',
+    }, forwarding: { 'x-forwarded-host': 'jambofinance.com', 'x-forwarded-proto': 'https',
+      'x-forwarded-port': '443', 'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' } },
+  };
+  const filenames = ['src/configuration/authentication-access.ts', 'src/server/staff-workspace/transport.ts',
+    'src/server/staff-workspace/http-handler.ts', 'src/server/staff-session/http-handler.ts',
+    'src/server/authentication/session-policy-handler.ts',
+    ...Object.values(paths).map(value => `src/app${value}/route.ts`)];
+  const sources = Object.fromEntries(await Promise.all(filenames.map(async name => [name,
+    ts.transpileModule(await readFile(path.join(app, name), 'utf8'), { compilerOptions: {
+      module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+    } }).outputText,
+  ])));
+  function evaluate(name, environment, require) {
+    const loaded = { exports: {} };
+    new Function('module', 'exports', 'process', 'require', sources[name])(
+      loaded, loaded.exports, { env: environment }, require);
+    return loaded.exports;
+  }
+
+  // Actual route entries, public configuration, transport and HTTP facades run.
+  // Native session, domain services and email delivery are in-memory substitutes;
+  // no real Auth instance, environment file, database or mail provider is opened.
+  function fixture(profile = 'local', options = {}) {
+    const configuration = { ...profiles[profile].environment, ...options.environment };
+    for (const name of ['DATABASE_URL', 'BETTER_AUTH_SECRET', 'AWS_PROFILE', 'AWS_REGION']) {
+      Object.defineProperty(configuration, name, { get() { return assert.fail(`${name} is not a transport admission input`); } });
+    }
+    const state = { imports: [], delivered: [], calls: [], emails: [], sessionOptions: [] };
+    const call = name => async (headers, input) => {
+      state.calls.push({ name, cookie: headers.get('cookie'), input });
+      if (options.serviceError) throw options.serviceError;
+      if (name === 'invite' || name === 'resendInvitation') return {
+        invitation: { id: signInId, email: 'staff@example.invalid', state: 'pending', revision: 1 },
+        replayed: options.replayed === true,
+        delivery: options.replayed ? null : { token, email: 'staff@example.invalid', invitationId: signInId,
+          expiresAt: '2026-11-10T12:00:00.000Z' },
+      };
+      return { saved: name };
+    };
+    const service = Object.fromEntries(['admission', 'overview', 'listMembers', 'listInvitations', 'invite', 'resendInvitation',
+      'cancelInvitation', 'acceptInvitation', 'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval',
+      'respondToAdminRemoval'].map(name => [name, call(name)]));
+    const workspace = evaluate('src/server/staff-workspace/http-handler.ts', configuration, name => {
+      if (name === 'server-only') return {};
+      if (name === 'better-auth/api') return { isAPIError };
+      if (name === './services') return { createStaffWorkspaceServices: () => service };
+      assert.fail(`Unexpected workspace HTTP dependency ${name}`);
+    });
+    const native = Object.fromEntries(['readSessionPolicyStatus', 'recordSessionActivity', 'lockCurrentSignIn']
+      .map(name => [name, call(name)]));
+    const sessionTransport = evaluate('src/server/authentication/session-policy-handler.ts', configuration, name => {
+      if (name === 'server-only') return {};
+      if (name === 'better-auth/api') return { isAPIError };
+      assert.fail(`Unexpected session transport dependency ${name}`);
+    });
+    const session = evaluate('src/server/staff-session/http-handler.ts', configuration, name => {
+      if (name === 'server-only') return {};
+      if (name === 'better-auth/api') return { isAPIError };
+      if (name === '../authentication/session-access') return native;
+      if (name === '../authentication/session-policy-handler') return sessionTransport;
+      assert.fail(`Unexpected session HTTP dependency ${name}`);
+    });
+    const boundary = evaluate('src/configuration/authentication-access.ts', configuration, name => {
+      assert.equal(name, 'node:net'); return { isIP };
+    });
+    const assertStaff = async headers => {
+      state.calls.push({ name: 'assertCurrentWorkspaceStaff', cookie: headers.get('cookie') });
+      if (options.authorizeError) throw options.authorizeError;
+    };
+    const transport = evaluate('src/server/staff-workspace/transport.ts', configuration, name => {
+      if (name === 'server-only') return {};
+      if (name === '@/configuration/authentication-access') return boundary;
+      state.imports.push(name);
+      if (options.importError) throw options.importError;
+      if (name === './invitation-email') return { async deliverStaffInvitation(delivery, locale, origin) {
+        state.emails.push({ delivery, locale, origin });
+        if (options.deliveryError) throw options.deliveryError;
+      } };
+      if (name === './access') return { assertCurrentWorkspaceStaff: assertStaff };
+      if (name === './http-handler') return { createStaffWorkspaceRequestHandler(settings) {
+        assert.equal(settings.origin, profiles[profile].origin);
+        assert.equal(typeof settings.deliverInvitation, 'function');
+        if (options.factoryError) throw options.factoryError;
+        const handle = workspace.createStaffWorkspaceRequestHandler(settings);
+        return request => { state.delivered.push(request); return handle(request); };
+      } };
+      if (name === '../staff-session/http-handler') return { createStaffSessionRequestHandler(settings) {
+        assert.equal(settings.origin, profiles[profile].origin);
+        assert.equal(settings.assertStaff, assertStaff);
+        assert.deepEqual(settings.paths, { status: paths.status, activity: paths.activity, lock: paths.lock });
+        state.sessionOptions.push(settings);
+        if (options.factoryError) throw options.factoryError;
+        const handle = session.createStaffSessionRequestHandler(settings);
+        return request => { state.delivered.push(request); return handle(request); };
+      } };
+      assert.fail(`Unexpected private transport dependency ${name}`);
+    });
+    const entries = Object.fromEntries(Object.entries(paths).map(([name, value]) => [name,
+      evaluate(`src/app${value}/route.ts`, configuration, dependency => {
+        assert.equal(dependency, '@/server/staff-workspace/transport'); return transport;
+      }),
+    ]));
+    return { entries, state };
+  }
+  function request(profile = 'local', surface = 'workspace', options = {}) {
+    const p = profiles[profile], method = options.method ?? (surface === 'status' ? 'GET' : 'POST');
+    const headers = new Headers({ host: new URL(p.origin).host, origin: p.origin,
+      'sec-fetch-site': 'same-origin', 'content-type': 'application/json', cookie: 'synthetic-native-cookie=opaque',
+      ...p.forwarding, ...options.headers });
+    for (const name of options.omit ?? []) headers.delete(name);
+    const body = options.body ?? (surface === 'workspace' ? { operation: 'listMembers', input: { limit: 25 } }
+      : surface === 'activity' ? { signInId, revision } : { signInId });
+    return new Request(options.url ?? p.transport + (options.pathname ?? paths[surface]), {
+      method, headers, signal: options.signal,
+      ...(['GET', 'HEAD'].includes(method) ? {} : { body: typeof body === 'string' ? body : JSON.stringify(body) }),
+    });
+  }
+  function privateResponse(response) {
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+  }
+  for (const profile of Object.keys(profiles)) {
+    test(`${profile}: actual workspace entry dispatches domain operations without a production-only closure`, async () => {
+      for (const operation of ['admission', 'overview', 'listMembers', 'listInvitations', 'cancelInvitation', 'acceptInvitation',
+        'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval']) {
+        const f = fixture(profile), input = ['admission', 'overview'].includes(operation) ? {} : { requestId: signInId };
+        const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation, input } }));
+        assert.equal(response.status, 200); assert.deepEqual(await response.json(), { data: { saved: operation } });
+        assert.deepEqual(f.state.calls, [{ name: operation, cookie: 'synthetic-native-cookie=opaque', input }]);
+        assert.equal(f.state.delivered[0].url, profiles[profile].origin + paths.workspace);
+        assert.equal(f.entries.workspace.runtime, 'nodejs'); assert.equal(f.entries.workspace.dynamic, 'force-dynamic');
+        privateResponse(response);
+      }
+    });
+    test(`${profile}: invitation delivery remains a server callback and raw tokens never enter HTTP DTOs`, async () => {
+      for (const operation of ['invite', 'resendInvitation']) {
+        const f = fixture(profile);
+        const response = await f.entries.workspace.POST(request(profile, 'workspace', {
+          headers: { 'x-jambo-finance-locale': 'sw' }, body: { operation, input: {} },
+        }));
+        assert.equal(response.status, 200);
+        const value = await response.json();
+        assert.equal(value.data.deliveryState, 'submitted'); assert.equal('delivery' in value.data, false);
+        assert.equal(f.state.emails.length, 1); assert.equal(f.state.emails[0].delivery.token, token);
+        assert.equal(f.state.emails[0].origin, profiles[profile].origin); assert.equal(f.state.emails[0].locale, 'sw');
+        assert.doesNotMatch(JSON.stringify(value), new RegExp(token)); privateResponse(response);
+      }
+    });
+    test(`${profile}: session entries pass explicit paths and current workspace eligibility to native facade`, async () => {
+      for (const [surface, nativeName] of [['status', 'readSessionPolicyStatus'], ['activity', 'recordSessionActivity'], ['lock', 'lockCurrentSignIn']]) {
+        const f = fixture(profile), method = surface === 'status' ? 'GET' : 'POST';
+        const response = await f.entries[surface][method](request(profile, surface,
+          surface === 'status' ? { omit: ['origin'] } : {}));
+        assert.equal(response.status, 200); assert.deepEqual(await response.json(), { saved: nativeName });
+        assert.deepEqual(f.state.calls.map(row => row.name), ['assertCurrentWorkspaceStaff', nativeName]);
+        assert.ok(f.state.calls.every(row => row.cookie === 'synthetic-native-cookie=opaque'));
+        assert.equal(f.state.sessionOptions.length, 1);
+        assert.equal(f.state.delivered[0].url, profiles[profile].origin + paths[surface]);
+        assert.equal(f.entries[surface].runtime, 'nodejs'); assert.equal(f.entries[surface].dynamic, 'force-dynamic');
+        privateResponse(response);
+      }
+    });
+    test(`${profile}: unsupported methods and ambiguous URLs close before private imports or body reads`, async () => {
+      for (const surface of Object.keys(paths)) {
+        const permitted = surface === 'status' ? 'GET' : 'POST', f = fixture(profile);
+        for (const method of methods.filter(value => value !== permitted)) {
+          const input = request(profile, surface, { method });
+          assert.equal((await f.entries[surface][method](input)).status, 404); assert.equal(input.bodyUsed, false);
+        }
+        for (const pathname of ['/api/staff-workspace/unknown', paths[surface] + '/', paths[surface] + '?role=admin', paths[surface] + '#private']) {
+          const input = request(profile, surface, { pathname });
+          const response = await f.entries[surface][permitted](input);
+          assert.equal(response.status, 404); assert.equal(input.bodyUsed, false); privateResponse(response);
+        }
+        assert.deepEqual(f.state.imports, []); assert.deepEqual(f.state.calls, []);
+      }
+    });
+    test(`${profile}: foreign Host/Origin/Fetch Metadata is rejected before private imports`, async () => {
+      for (const surface of ['workspace', 'status']) for (const headers of [{ host: 'foreign.invalid' }, { origin: 'null' },
+        { origin: 'https://foreign.invalid' }, { 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' }, { 'sec-fetch-site': 'none' }]) {
+        const f = fixture(profile), input = request(profile, surface, { headers });
+        const response = await f.entries[surface][surface === 'status' ? 'GET' : 'POST'](input);
+        assert.equal(response.status, 404); assert.equal(input.bodyUsed, false);
+        assert.deepEqual(f.state.imports, []); assert.deepEqual(f.state.calls, []);
+      }
+      const f = fixture(profile), input = request(profile, 'workspace', { omit: ['origin'] });
+      assert.equal((await f.entries.workspace.POST(input)).status, 404); assert.deepEqual(f.state.imports, []);
+    });
+  }
+
+  test('malformed proxy forwarding and invalid instance configuration stay closed without private settings', async () => {
+    for (const [profile, headers] of [['local', { 'x-forwarded-for': '203.0.113.8' }],
+      ['ngrok', { 'x-forwarded-host': 'foreign.ngrok-free.dev' }], ['ngrok', { 'x-forwarded-port': '443' }],
+      ['deployed', { 'x-forwarded-for': '203.0.113.8,203.0.113.9' }], ['deployed', { 'x-real-ip': '203.0.113.9' }],
+      ['deployed', { forwarded: 'host=jambofinance.com' }]]) {
+      const f = fixture(profile), input = request(profile, 'workspace', { headers });
+      assert.equal((await f.entries.workspace.POST(input)).status, 404); assert.equal(input.bodyUsed, false);
+      assert.deepEqual(f.state.imports, []);
+    }
+    for (const [profile, environment] of [['local', { BETTER_AUTH_URL: undefined }], ['local', { JAMBO_LOCAL_AUTH_ENABLED: 'false' }],
+      ['ngrok', { JAMBO_LOCAL_AUTH_UPSTREAM_ORIGIN: undefined }], ['deployed', { PORT: 'invalid' }],
+      ['deployed', { BETTER_AUTH_URL: 'http://jambofinance.com' }]]) {
+      const f = fixture(profile, { environment }), input = request(profile);
+      assert.equal((await f.entries.workspace.POST(input)).status, 404); assert.equal(input.bodyUsed, false);
+      assert.deepEqual(f.state.imports, []);
+    }
+  });
+  test('normalization preserves cookies, locale, JSON and linked abort without changing caller URL', async () => {
+    for (const profile of ['ngrok', 'deployed']) {
+      const f = fixture(profile), abort = new AbortController(), input = request(profile, 'workspace', {
+        signal: abort.signal, headers: { 'x-jambo-finance-locale': 'sw' }, body: { operation: 'revokeStaff', input: { reason: 'Synthetic reason' } },
+      });
+      const original = input.url, response = await f.entries.workspace.POST(input);
+      assert.equal(response.status, 200); assert.equal(input.url, original);
+      assert.equal(f.state.delivered[0].headers.get('x-jambo-finance-locale'), 'sw');
+      assert.equal(f.state.delivered[0].signal.aborted, false); abort.abort();
+      assert.equal(f.state.delivered[0].signal.aborted, true); assert.equal(f.state.calls.at(-1).input.reason, 'Synthetic reason');
+      assert.doesNotMatch(JSON.stringify(await response.json()), /opaque|private-invitation-token/);
+    }
+  });
+  test('email failure is separate from saved invitation and replay never resends private material', async () => {
+    for (const options of [{ deliveryError: new Error('private SES diagnostics') }, { replayed: true }]) {
+      const f = fixture('deployed', options), response = await f.entries.workspace.POST(request('deployed', 'workspace', {
+        body: { operation: 'invite', input: {} },
+      }));
+      assert.equal(response.status, 200); const value = await response.json();
+      assert.equal(value.data.deliveryState, options.replayed ? 'replayed' : 'failed');
+      assert.equal(f.state.emails.length, options.replayed ? 0 : 1);
+      assert.doesNotMatch(JSON.stringify(value), /private SES|synthetic-private-invitation-token/);
+    }
+  });
+  test('session eligibility denial runs before any native session operation', async () => {
+    const f = fixture('deployed', { authorizeError: new APIError('FORBIDDEN', { code: 'PRIVATE_WORKSPACE' }) });
+    const response = await f.entries.status.GET(request('deployed', 'status'));
+    assert.equal(response.status, 403); assert.deepEqual(await response.json(), { code: 'FORBIDDEN' });
+    assert.deepEqual(f.state.calls.map(row => row.name), ['assertCurrentWorkspaceStaff']); privateResponse(response);
+  });
+  test('malformed workspace/session payloads do not reach identity or domain services', async () => {
+    for (const surface of ['workspace', 'activity']) for (const [options, status] of [
+      [{ body: 'not-json' }, 400], [{ body: '[]' }, 400], [{ headers: { 'content-type': 'text/plain' } }, 415],
+      [{ headers: { 'content-encoding': 'gzip' } }, 415], [{ headers: { 'content-length': '8193' } }, 413],
+      [{ body: surface === 'workspace' ? { operation: 'admission', input: {}, actorUserId: 'forged' }
+        : { signInId, revision, role: 'admin' } }, 400],
+    ]) {
+      const f = fixture(), response = await f.entries[surface].POST(request('local', surface, options));
+      assert.equal(response.status, status); assert.deepEqual(f.state.calls, []); privateResponse(response);
+    }
+  });
+  test('private import/factory and unhandled service failures return fixed unavailable responses', async () => {
+    for (const surface of ['workspace', 'status']) for (const option of ['importError', 'factoryError', 'serviceError']) {
+      const f = fixture('deployed', { [option]: new Error('private credentials and SQL') });
+      const response = await f.entries[surface][surface === 'status' ? 'GET' : 'POST'](request('deployed', surface));
+      assert.equal(response.status, 503);
+      assert.deepEqual(await response.json(), { code: surface === 'status' && option === 'serviceError'
+        ? 'SESSION_POLICY_UNAVAILABLE' : 'WORKSPACE_UNAVAILABLE' });
+      privateResponse(response);
+    }
+  });
+});
+
+describe('Staff session request', async () => {
+  const { APIError, isAPIError } = await import(pathToFileURL(requireApp.resolve('better-auth/api')));
+  const source = await readFile(new URL('../../src/server/staff-session/http-handler.ts', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } }).outputText;
+  const transportSource = ts.transpileModule(await readFile(new URL('../../src/server/authentication/session-policy-handler.ts', import.meta.url), 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { Headers, Request, Response, ReadableStream, TextDecoder, TextEncoder,
+    Uint8Array, AbortController, setTimeout, clearTimeout } = globalThis;
+  const origin = 'http://localhost:59000';
+  const intent = { signInId: randomUUID(), revision: randomUUID() };
+
+  function fixture({ authorize, service } = {}) {
+    const calls = [];
+    const dto = { state: 'active', policy: 'staff', reason: null, signInId: intent.signInId,
+      revision: intent.revision, serverNow: '2026-11-08T04:00:00.000Z',
+      warningAt: '2026-11-08T04:04:00.000Z', idleExpiresAt: '2026-11-08T04:05:00.000Z',
+      absoluteExpiresAt: '2026-11-08T12:00:00.000Z' };
+    const operations = Object.fromEntries(['readSessionPolicyStatus', 'recordSessionActivity', 'lockCurrentSignIn']
+      .map(name => [name, async (headers, input) => {
+        calls.push({ name, cookie: headers.get('cookie'), input });
+        return service ? service(name, input) : dto;
+      }]));
+    const dependencies = { 'server-only': {}, 'better-auth/api': { isAPIError },
+      '../authentication/session-access': operations };
+    const transport = { exports: {} };
+    new Function('module', 'exports', 'require', transportSource)(transport, transport.exports, name => {
+      assert(Object.hasOwn(dependencies, name), `Unexpected transport import ${name}`);
+      return dependencies[name];
+    });
+    dependencies['../authentication/session-policy-handler'] = transport.exports;
+    const loadedModule = { exports: {} };
+    const load = name => { assert.ok(Object.hasOwn(dependencies, name), `Unexpected import ${name}`); return dependencies[name]; };
+    new Function('module', 'exports', 'require', 'Response', 'Headers', 'TextDecoder', 'Uint8Array',
+      'setTimeout', 'clearTimeout', compiled)(loadedModule, loadedModule.exports, load, Response, Headers, TextDecoder,
+      Uint8Array, setTimeout, clearTimeout);
+    const create = loadedModule.exports.createStaffSessionRequestHandler;
+    const handle = create({ origin, async assertStaff(headers) {
+      calls.push({ name: 'authorize', cookie: headers.get('cookie') });
+      if (authorize) await authorize();
+    } });
+    return { calls, dto, create, handle };
+  }
+  function request({ action = 'status', method = action === 'status' ? 'GET' : 'POST', body = intent,
+    headers: extra = {}, omit = [], url = `${origin}/api/session-policy/${action}`, signal } = {}) {
+    const headers = new Headers({ host: new URL(url).host, origin,
+      'content-type': 'application/json', cookie: 'synthetic-native-cookie=private', ...extra });
+    for (const name of omit) headers.delete(name);
+    return new Request(url, { method, headers, signal, ...(['GET', 'HEAD'].includes(method) ? {}
+      : { body: typeof body === 'object' && !(body instanceof Uint8Array) ? JSON.stringify(body) : body }) });
+  }
+  function privateResponse(result) {
+    assert.equal(result.headers.get('cache-control'), 'private, no-store');
+    assert.equal(result.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(result.headers.get('vary'), 'Cookie, Origin, Sec-Fetch-Site');
+    assert.equal(result.headers.get('access-control-allow-origin'), null);
+  }
+
+  test('staff session transport requires a fixed exact origin and application staff authorizer', () => {
+    const { create } = fixture();
+    assert.throws(() => create({ origin }));
+    for (const value of [origin + '/', origin + '/path', 'file:///tmp', origin + '?test']) {
+      assert.throws(() => create({ origin: value, assertStaff: async () => {} }));
+    }
+  });
+  test('each exact action authorizes current staff and passes only its native cookie and bounded intent', async () => {
+    for (const [action, name, body] of [['status', 'readSessionPolicyStatus', undefined],
+      ['activity', 'recordSessionActivity', intent], ['lock', 'lockCurrentSignIn', { signInId: intent.signInId }]]) {
+      const f = fixture(); const result = await f.handle(request({ action, body }));
+      assert.equal(result.status, 200); assert.deepEqual(await result.json(), f.dto); privateResponse(result);
+      assert.deepEqual(f.calls, [{ name: 'authorize', cookie: 'synthetic-native-cookie=private' },
+        { name, cookie: 'synthetic-native-cookie=private', input: body }]);
+    }
+  });
+  test('same-origin browser GET works without Origin only with same-origin Fetch Metadata', async () => {
+    const f = fixture();
+    assert.equal((await f.handle(request({ omit: ['origin'], headers: { 'sec-fetch-site': 'same-origin' } }))).status, 200);
+    const denied = fixture(); assert.equal((await denied.handle(request({ omit: ['origin'] }))).status, 403);
+    assert.deepEqual(denied.calls, []);
+  });
+  test('foreign/missing/null origins, wrong Host, cross-site metadata and ambiguous URLs deny before authorization', async () => {
+    for (const attempt of [{ headers: { origin: 'null' } }, { headers: { origin: 'https://foreign.invalid' } },
+      { headers: { host: 'foreign.invalid' } }, { headers: { 'sec-fetch-site': 'cross-site' } },
+      { url: 'http://foreign.invalid/api/session-policy/status' }, { action: 'activity', omit: ['origin'] }]) {
+      const f = fixture(); const result = await f.handle(request(attempt));
+      assert.equal(result.status, 403); assert.deepEqual(f.calls, []); privateResponse(result);
+    }
+    for (const suffix of ['?role=founder', '#fragment']) {
+      const f = fixture(); assert.equal((await f.handle(request({ url: `${origin}/api/session-policy/status${suffix}` }))).status, 400);
+      assert.deepEqual(f.calls, []);
+    }
+  });
+  test('unknown routes, wrong methods, form content and encoded bodies cannot dispatch', async () => {
+    for (const [attempt, status] of [[{ action: 'unknown' }, 404], [{ method: 'POST' }, 405],
+      [{ action: 'activity', method: 'GET' }, 405], [{ action: 'activity', headers: { 'content-type': 'text/plain' } }, 415],
+      [{ action: 'activity', headers: { 'content-encoding': 'gzip' } }, 415]]) {
+      const f = fixture(); assert.equal((await f.handle(request(attempt))).status, status); assert.deepEqual(f.calls, []);
+    }
+  });
+  test('role, timestamp, group and proof substitutions or malformed bodies never reach policy services', async () => {
+    for (const body of [null, [], {}, { ...intent, role: 'founder' }, { ...intent, now: Date.now() },
+      { ...intent, mfaVerified: true }, { signInId: 'not-a-group', revision: intent.revision },
+      { ...intent, revision: 1 }, 'not-json', new Uint8Array([0xc3, 0x28]), { padding: 'x'.repeat(2000) }]) {
+      const f = fixture(); assert.equal((await f.handle(request({ action: 'activity', body }))).status, 400);
+      assert.deepEqual(f.calls, []);
+    }
+    const f = fixture(); assert.equal((await f.handle(request({ action: 'lock', body: intent }))).status, 400);
+    assert.deepEqual(f.calls, []);
+  });
+  test('declared oversized and invalid lengths fail independently of streamed body size', async () => {
+    for (const length of ['-1', 'invalid', '1025', '999999999999999999999999']) {
+      const f = fixture(); assert.equal((await f.handle(request({ action: 'activity', headers: { 'content-length': length } }))).status, 413);
+      assert.deepEqual(f.calls, []);
+    }
+  });
+  test('staff denial and policy failures retain only fixed codes, never private errors', async () => {
+    for (const [error, status, code] of [[new APIError('UNAUTHORIZED', { code: 'PRIVATE_SECRET' }), 401, 'SESSION_REQUIRED'],
+      [new APIError('FORBIDDEN', { message: 'private taxpayer text' }), 403, 'FORBIDDEN'],
+      [new APIError('CONFLICT', { code: 'PRIVATE_SECRET' }), 409, 'SESSION_POLICY_CHANGED'],
+      [new Error('private SQL and token'), 503, 'SESSION_POLICY_UNAVAILABLE']]) {
+      const f = fixture({ authorize: async () => { throw error; } }); const result = await f.handle(request());
+      assert.equal(result.status, status); assert.deepEqual(await result.json(), { code }); assert.equal(f.calls.length, 1);
+      privateResponse(result);
+    }
+  });
+  test('a canceled request cannot reach staff authorization or policy services', async () => {
+    const abort = new AbortController(); abort.abort();
+    const f = fixture(); assert.equal((await f.handle(request({ signal: abort.signal }))).status, 503);
+    assert.deepEqual(f.calls, []);
+  });
+  test('a stalled streaming request is canceled within the body deadline before any service runs', async () => {
+    let canceled = false;
+    const stream = new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode('{')); }, cancel() { canceled = true; } });
+    const req = new Request(`${origin}/api/session-policy/activity`, { method: 'POST', headers: {
+      host: new URL(origin).host, origin, 'content-type': 'application/json',
+    }, body: stream, duplex: 'half' });
+    const f = fixture(); const result = await f.handle(req);
+    assert.equal(result.status, 400); assert.equal(canceled, true); assert.deepEqual(f.calls, []);
+  });
+});
+
+describe('Staff session HTTP client', async () => {
+  const source = await readFile(new URL('../../src/features/staff-session/http-client.ts', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+  const { Response, AbortController, DOMException } = globalThis;
+  const group = '0597cd38-1dd8-4b10-a345-a17068691da1';
+  const revision = '18399bb4-e9b7-427c-8891-808dcaa29e2f';
+  const valid = () => ({ state: 'active', policy: 'staff', reason: null, signInId: group, revision,
+    serverNow: '2026-11-07T12:00:00.000Z', warningAt: '2026-11-07T12:04:00.000Z',
+    idleExpiresAt: '2026-11-07T12:05:00.000Z', absoluteExpiresAt: '2026-11-07T20:00:00.000Z' });
+  const response = (body, options = {}) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, ...options });
+  const signal = () => new AbortController().signal;
+  function factory(fetch, scope = 'staff') { const compiledModule = { exports: {} }; new Function('module', 'exports', 'fetch', 'DOMException', compiled)(compiledModule, compiledModule.exports, fetch, DOMException); return scope === 'account' ? compiledModule.exports.createAccountSessionHttpPort : compiledModule.exports.createStaffSessionHttpPort; }
+
+  test('status is read-only GET and writes project only the expected current-group fields', async () => {
+    const calls = []; const port = factory(async (...args) => { calls.push(args); return response(valid()); })();
+    const abort = signal(); await port.status(abort);
+    await port.activity({ signInId: group, revision, actorUserId: 'forged', role: 'founder', timestamp: 'forged' }, abort);
+    await port.lock({ signInId: group, token: 'private', revision: '8' }, abort);
+    assert.deepEqual(calls.map(([url, input]) => [url, input.method]), [
+      ['/api/session-policy/status', 'GET'], ['/api/session-policy/activity', 'POST'], ['/api/session-policy/lock', 'POST']]);
+    assert.equal(calls[0][1].body, undefined);
+    assert.deepEqual(JSON.parse(calls[1][1].body), { signInId: group, revision });
+    assert.deepEqual(JSON.parse(calls[2][1].body), { signInId: group });
+    for (const [, input] of calls) {
+      assert.equal(input.credentials, 'same-origin'); assert.equal(input.cache, 'no-store'); assert.equal(input.redirect, 'error'); assert.equal(input.signal, abort);
+      assert.ok(!JSON.stringify(input).includes('forged') && !JSON.stringify(input).includes('private'));
+    }
+  });
+
+  test('foreign and ambiguous base paths fail before cookies or network are used', () => {
+    const create = factory(() => assert.fail('No network expected'));
+    for (const base of ['https://other.invalid/api', '//other.invalid', '/api/../other', '/api?role=founder', '/api#x',
+      '/api%2fother', '/api//policy', '/api\\policy', 'api/policy', '/', '/api/']) assert.throws(() => create(base), /same-origin absolute path/);
+    assert.doesNotThrow(() => create('/local-policy'));
+  });
+
+  test('all declared denial states remain safe DTOs and cannot be mistaken for active admission', async () => {
+    for (const state of ['signed-out', 'unavailable', 'setup-required', 'recovery-restricted', 'reauthentication-required', 'locked']) {
+      const value = { state, policy: 'staff', reason: 'SESSION_REQUIRED', signInId: null, revision: null,
+        serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
+      const port = factory(async () => response(value))(); assert.deepEqual(await port.status(signal()), value);
+    }
+  });
+
+  test('malformed active state, wrong policy, hidden credentials and impossible deadlines fail closed', async () => {
+    const values = [null, [], 'private', {}, { ...valid(), token: 'private' }, { ...valid(), policy: 'client' },
+      { ...valid(), state: 'unknown' }, { ...valid(), reason: 'PRIVATE_DB_ERROR' }, { ...valid(), signInId: '' },
+      { ...valid(), revision: 7 }, { ...valid(), revision: '0' }, { ...valid(), serverNow: 'not a date' },
+      { ...valid(), idleExpiresAt: null }, { ...valid(), absoluteExpiresAt: '2020-01-01T00:00:00.000Z' },
+      { ...valid(), warningAt: '2027-01-01T00:00:00.000Z' }];
+    for (const value of values) {
+      const port = factory(async () => response(value))();
+      await assert.rejects(port.status(signal()), (error) => error.statusCode === 502 && !error.message.includes('private'));
+    }
+  });
+
+  test('HTML, malformed JSON and mismatched response MIME are not accepted as policy facts', async () => {
+    const makers = [() => new Response('<html>secret</html>'), () => new Response('{broken', { headers: { 'content-type': 'application/json' } })];
+    for (const make of makers) await assert.rejects(factory(async () => make())().status(signal()), (error) => error.statusCode === 502);
+  });
+
+  test('HTTP errors preserve only the status for safe catalog feedback', async () => {
+    for (const status of [400, 401, 403, 409, 413, 415, 429, 503]) {
+      const port = factory(async () => response({ code: 'SECRET', message: 'private credentials and SQL' }, { status }))();
+      await assert.rejects(port.status(signal()), (error) => error.statusCode === status
+        && error.message === 'Session policy request failed.' && !JSON.stringify(error).includes('SECRET'));
+    }
+  });
+
+  test('network uncertainty and canceled observations remain distinct without leaking underlying text', async () => {
+    const port = factory(async () => { throw new Error('private connection string'); })();
+    await assert.rejects(port.status(signal()), (error) => error.statusCode === 503 && !error.message.includes('private'));
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(port.status(controller.signal), { name: 'AbortError' });
+  });
+
+  test('own-account transport uses its facade and accepts only server-selected client/staff/Admin policy', async () => {
+    for (const policy of ['client', 'staff', 'admin']) {
+      const calls = [];
+      const port = factory(async (...args) => { calls.push(args); return response({ ...valid(), policy }); }, 'account')();
+      const abort = signal();
+      assert.equal((await port.status(abort)).policy, policy);
+      await port.activity({ signInId: group, revision }, abort); await port.lock({ signInId: group }, abort);
+      assert.deepEqual(calls.map(([url, input]) => [url, input.method]), [
+        ['/api/account/session/status', 'GET'], ['/api/account/session/activity', 'POST'], ['/api/account/session/lock', 'POST']]);
+    }
+    for (const policy of ['forged', null, undefined]) {
+      const port = factory(async () => response({ ...valid(), policy }), 'account')();
+      await assert.rejects(port.status(signal()), error=>error.statusCode === 502);
+    }
+  });
+
+  test('staff transport accepts server-selected Admin deadlines without choosing timing or granting membership', async () => {
+    const value = { ...valid(), policy: 'admin', warningAt: '2026-11-07T12:29:00.000Z', idleExpiresAt: '2026-11-07T12:30:00.000Z' };
+    assert.deepEqual(await factory(async () => response(value))().status(signal()), value);
   });
 });

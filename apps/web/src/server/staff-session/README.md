@@ -85,7 +85,7 @@ module and actual HTTP facade run together in
 database-policy services are replaced. These are offline wiring checks, not
 actual staff approval, PostgreSQL revocation or deployed Next dispatch evidence.
 
-`tests/browser/staff-session-request.test.mjs` checks request admission, bounded
+The `pnpm test staff session-request` section checks request admission, bounded
 stream cancellation, safe failures and rejected substitutions.
 `pnpm test cases conversation-facade` exercises actual case transactions,
 including lock-versus-reply in both observed PostgreSQL wait orderings and expiry

@@ -1,5 +1,7 @@
 # Staff Workspace
 
+Workstream: Staff Workspace & Navigation (Codex chat `01a1bde1-3f84-7a13-92a1-a70f42dced20`).
+
 The selected Summary strip uses `/[locale]/staff`, desktop top navigation, a
 full-height docked tablet sidebar and a full-height mobile navigation drawer.
 Admin and Staff share one frame. Current navigation exposes implemented routes;
@@ -72,19 +74,9 @@ reads. Each module must check its own current server capability, record scope an
 assignment, and integrate workspace revocation with its eligibility before it is
 mounted. Reuse native session/identity guards; support flags are not Admin roles.
 
-`server/staff-workspace/README.md` describes the registered additive0009 migration,
-48-hour invitations, removal transactions, narrow runtime rights and
-preview-default Admin bootstrap. The owner selected founder1-only development
-activation through the explicit v2 single-initial manifest; the original v1 pair
-contract is retained. The earlier owner-led0009/runtime-grant steps were followed
-by Auth-owned development activation of the dedicated SQL operator and founder1's
-Admin membership/conversation management. The same Auth identity, credentials
-and existing client records were retained. The registered schema history now has
-eleven entries through0010 for the separately owned basic intake. See
-`docs/output/client-account-c1-2026-11-09/development-activation.json` for that
-dated result. It grants no founder2, reviewer or signing authority and is not
-deployment/device acceptance. This source checkpoint performs no migration,
-grant, account or provider action; startup and email labels never assign roles.
+[Workspace authority and operator setup](#workspace-authority) describes
+the registered migration, invitations and removal, runtime rights, and controlled
+Admin bootstrap.
 
 General technical/account tickets, preparation/reviewer assignment, filing-status
 updates and client tracking, own completed-return history/contracts, name/email
@@ -94,17 +86,258 @@ links to the native password-reset form and opens `/account` under that account'
 independent access checks. Future modules have no placeholder functional route
 or invented count here.
 
+## Workspace authority
+
+This module adds server-owned workspace membership for the two selected internal
+roles, `admin` and `staff`. Better Auth still owns accounts, credentials, native
+factor ceremonies, recovery and sessions. Signup never assigns workspace access.
+
+`readWorkspaceAdmission` requires current native email/security setup, current
+factor evidence, server-selected idle/manual/absolute policy and an active
+workspace membership. Initial Admin membership additionally requires
+the retained, exact support-founder bootstrap evidence. No public function creates
+an Admin or promotes a Staff member. Admission's conversation capabilities come
+from current `staff_access`, with management additionally requiring Admin; the case
+backend still checks retained founder evidence and each case/grant itself.
+`assertCurrentWorkspaceStaff` is the eligibility-only callback for native
+status/activity/lock transport. It checks current native identity and active
+membership, while allowing the policy reader to return safe locked/setup-required
+states. It does not authorize protected content or replace resource admission.
+
+### Source and transport
+
+- `contracts.ts`: safe membership/invitation/removal DTOs. `InvitationIssue.delivery`
+  is private server delivery material and must never become HTTP JSON or logs.
+- `access.ts`: native binding, sorted user locks, current admission and one shared
+  advisory lock for membership writes.
+- `services.ts`: invitation lifecycle, lists, exact workspace counts, direct Staff
+  revocation and target-consented Admin removal.
+- `http-handler.ts`: bounded exact-origin POST `{operation,input}`, `{data}` success
+  and `{code}` failure. The outer route first uses configured
+  `validateResourceRequest`; this facade grants no proxy trust.
+
+The handler's optional `deliverInvitation(delivery, locale)` runs after commit.
+It exposes only `deliveryState: not_sent|submitted|failed|replayed`. Submitted
+means that the adapter accepted the request, not inbox delivery. Mail failure
+retains the pending invitation. An exact create/resend replay has no raw token
+and never sends again; the Admin may explicitly resend with a new request ID and
+current revision. The root-owned mail adapter and application routes compose this
+module separately.
+
+### Invitations and removal
+
+Invitations always grant Staff, optionally ordinary case-conversation handling
+(`canHandleCaseConversations`, default false). They grant no support management,
+preparation, source-document, original-export or signing authority. Only the token
+hash is retained. Expiry is **48 hours** on the database clock. Resend rotates the
+token and deadline on the same pending invitation, invalidating the earlier token;
+this is the implementation's single-use security behavior. Cancellation and
+expired/accepted tokens cannot activate membership.
+
+Acceptance requires the exact currently verified recipient account, complete
+current native security setup, a live inviting Admin and current resource proof.
+It activates the explicitly invited access without another Admin approval. It
+creates/updates the legacy staff timing/ordinary support row with no management
+grant; any old eligibility revision advances so retained case grants do not revive.
+The temporary four-address signup policy remains unchanged. Invitation acceptance
+does not let other addresses register or create a separate credential system.
+
+Staff revocation atomically revokes membership and suspends `staff_access`,
+advancing its revision while preserving stored capability flags and audit history.
+Current case APIs consequently reject old support grants. Native Auth sessions may
+remain valid for separately authorized client access. General-support eligibility
+is owned separately; its owner must integrate current workspace revocation before
+that module is exposed through the shell. This module changes no general-support
+table or grants.
+
+An Admin cannot request their own removal. The target alone accepts/rejects the
+request. Consent applies removal in the same serialized transaction; requester
+and target must still have current Admin access, target revision must match, and
+at least one active Admin remains. Successful self-consent returns its receipt;
+later workspace calls (including revoked retries) are denied. No last-Admin bypass
+or automatic recovery administrator is installed.
+
+### Schema, operator bootstrap and permissions
+
+`migrations/0009_staff_workspace.sql` is the registered additive migration with
+its matching Drizzle snapshot/journal and schema configuration. It creates only
+membership, invitation, removal and event tables. The original draft remains as
+dated evidence;0000–0008 and their snapshots are unchanged. The owner-led November 9 migration and subsequent development activation
+are recorded in the dated evidence below. Verify current history before running
+a migration on an existing target.
+
+`scripts/provision-workspace-admins.mjs` is the separate controlled operator
+helper. It creates neither accounts nor retained support-founder evidence. Its
+unchanged v1 contract requires exactly the existing two stable founder Auth IDs;
+explicit v2 `single-initial` requires only its named initial founder. Both require exact retained
+bootstrap evidence, current active support handling/management and current native
+verified security setup. It never changes those facts. Normal web requests never
+call it, and email labels, signup and startup never assign a role.
+
+The helper reuses the existing founder command's strict private manifest reader.
+Version1 remains exactly `version,requestId,founderUserIds,target` with two targets.
+Version2 is exactly `version,stage,requestId,founderUserId,target`, with `version:2`,
+`stage:'single-initial'` and one singular target. It does not accept a one-item v1
+array or an addition stage. See `scripts/provision-founders.md` for both shapes;
+the target contains `host,port,transport,database,role,schemaFingerprint,history`.
+`history` is an ordered list of `{hash,createdAt}`. Use an owned regular file with
+mode 0600, outside source control; no password belongs in it. Do not reuse the old
+founder schema fingerprint. This helper's exported read-only
+`inspectWorkspaceProvisioningTarget(client)` pins the current nine relevant
+Auth/eligibility/audit/workspace/history tables, their owners, columns, constraints,
+indexes, triggers and functions, plus exact migration history. Target review and
+manifest creation require a separately selected existing database connection;
+the script chooses no environment or database by default.
+
+From `apps/web`, with the selected pinned Node executable:
+
+```sh
+../../node_modules/.bin/node scripts/provision-workspace-admins.mjs --manifest /private/reviewed-workspace-manifest.json
+```
+
+Preview is database-enforced read-only, takes no row/advisory locks and writes
+nothing. Only adding explicit `--apply` enables the controlled write path. Apply
+repeats target/schema/history/privilege checks, takes the same
+`jambo-finance.staff-workspace-membership.v1` writer lock, sorted Auth user
+`NO KEY UPDATE` locks, then eligibility and membership locks. It atomically adds
+the two v1 Admin memberships/events, or just the one v2 initial membership/event,
+naming the actual database
+operator role, request ID and manifest hash, without impersonating an Auth
+session. An exact completed request is a no-op. Partial, revoked, revised,
+different-pair or ambiguous history is refused; this command cannot repair or
+reactivate access. Retain the reviewed private manifest and approved receipt.
+
+The owner-selected founder1-only development stage uses v2 in both controlled
+tools. First establish only that account's retained support-founder evidence, then
+its Workspace membership after native email/authenticator/recovery setup is ready.
+The v2 founder audit correlation is a deterministic UUIDv8 distinct from v1's
+UUIDv4; its receipt keeps the original request ID and returns `auditRequestId`.
+The Workspace event separately retains the full reviewed-manifest hash. Neither
+is cryptographic approval. These contracts cannot reinterpret a truncated v1 pair
+as a completed v2 grant. They grant no authority to an unselected founder2 and
+change no native credentials, sessions or client case grants. The existing account
+keeps its independently authorized client view, subject to current server policy.
+A later second founder/Admin requires a separately reviewed staged-addition path
+and explicit evidence; no such addition, automatic repair, appointment API or
+last-Admin bypass is provided here.
+
+Use a dedicated restricted non-owner operator, never the web or migration role.
+It needs SELECT on the fields inspected by the helper; `two_factor` needs only
+`user_id,verified`, never secret/backup-code columns. Row locks require UPDATE
+only on `updated_at` in `user,staff_access,staff_workspace_membership`. Its only
+INSERT rights are membership `user_id,role,state,revision` and event
+`actor_kind,operator_role,target_user_id,action,request_id,payload_hash,resource_id,revision`.
+It must have no other INSERT/UPDATE on those nine tables, DELETE/TRUNCATE/TRIGGER,
+schema CREATE/ownership or elevated role attributes. A preview role needs only
+the SELECT subset. Credentials come only from `WORKSPACE_PROVISION_PASSWORD`
+(optional for the explicit owned Unix socket); no app env, DATABASE_URL,
+PGPASSWORD or pgpass-file fallback is read. TLS requires verified peer identity.
+
+`scripts/neon-runtime-profile.mjs` now has the explicit `staffWorkspace:true`
+profile. It emits nineteen-table rights including narrow workspace INSERTs and
+ordinary legacy eligibility writes; omission/false preserves the original
+fifteen-table profile byte for byte. `scripts/staff-workspace-permissions.mjs`
+separately renders the restricted workspace operator or SELECT-only preview
+rights, without connecting, creating roles or applying SQL. The founder operator
+remains separate. Review actual effective privileges: additive narrow grants do
+not remove broader existing or inherited access.
+
+The concrete source/check/readiness/activation plan is in
+`docs/output/staff-workspace-activation-2026-11-09/README.md` from the repository
+root. It selects founder1 only, keeps the same Auth identity/client grants and
+does not select a production target, deployment or second-founder activation.
+
+Before real invitation rollout, the ingress owner must verify the installed
+logging configuration and actual logs. The committed Nginx source uses structured
+`ingress` logging with fixed route categories and omits raw URLs, query strings
+and referrers. Invitation and native verification callback URLs carry bearer
+tokens; page `no-referrer` headers protect outgoing browser referrers, not incoming
+logging elsewhere. Application tables retain only the hash and these services
+never log the raw token. No real invitation was sent by this batch; deployed
+configuration and live log acceptance remain with runtime delivery.
+
+Workspace-specific runtime privilege boundary:
+
+- Membership: SELECT; INSERT only `user_id,state,revision`; UPDATE only
+  `state,revision,updated_at`. `role` defaults to Staff and cannot be inserted or
+  updated by the normal web role; Admin provisioning uses the separate operator.
+- Invitations/removal requests: SELECT/INSERT and only their actual lifecycle
+  UPDATE columns; immutable recipient/creator/target fields need no UPDATE right.
+- Workspace events: SELECT; INSERT only
+  `actor_user_id,actor_session_id,target_user_id,request_id,action,payload_hash,resource_id,revision,reason`.
+  `actor_kind` defaults to `user`; the web role cannot write operator provenance.
+  No UPDATE/DELETE/TRUNCATE/schema ownership.
+- Legacy `staff_access`: SELECT; ordinary INSERT only
+  `user_id,status,can_handle_support,revision`; UPDATE only
+  `status,can_handle_support,revision,updated_at`. No management-flag write.
+- Existing typed audit INSERT needs current actor/session and eligibility fields.
+  Preserve current Auth/user lock privileges; grant no credential/factor writes.
+
+These columns describe the reviewed workspace capability in the runtime profile.
+The earlier owner-led thirteen-statement delta is recorded in the dated
+development evidence below; this documentation applies no grants.
+Routes/mail adapters reuse their separately scoped services and permissions.
+Review current effective rights and the selected target before a later release;
+additive column grants do not remove broader existing or inherited access.
+
 ## Verification
 
-Use the workspace's pinned Node directly. Focused checks are
-`tests/browser/staff.test.mjs` (select `Staff workspace` by name),
-`tests/browser/staff-workspace-routes.test.mjs`,
-and `tests/database/staff-workspace-services.test.mjs`. The database guide lists
-the service, provisioning, and runtime profile section names.
-From the repository root, `pnpm --filter @jambo-finance/web typecheck` checks
-the routes, UI and server types with the rest of the web app.
+From the repository root, use the existing test menu or run a named section:
 
-Disposable native-cookie PostgreSQL checks are separate from source UI renders
-with explicitly synthetic HTTP DTOs. Neither establishes real mail/device or
-deployed acceptance. The execution board and dated local receipt own actual
-results and unapplied rollout dependencies. Runtime imports no local docs pack.
+```sh
+pnpm test --menu
+pnpm test staff workspace
+pnpm test staff workspace-http
+pnpm test staff session-request
+pnpm test staff session-http
+pnpm test staff case-list
+pnpm test staff case-detail
+```
+
+These sections run with the workspace's pinned Node and installed dependencies.
+The mounted-route section covers local, ngrok, and deployed ingress,
+invitation delivery handoff, and transport admission with synthetic services.
+The session request and HTTP sections check the Staff API facade and shared
+browser transport with synthetic requests and responses. None of these sections
+connects to a database or sends mail.
+
+
+From `apps/web`, `pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-services.test.mjs`
+uses the existing owned socket-only PostgreSQL fixture and maintained native
+signed cookies, with explicit synthetic factor-policy facts. It reads no app env,
+contacts no existing target and forbids network/mail. Cases cover invitation
+hash/expiry/single-use/replay and recipient/setup checks, safe HTTP/delivery,
+restricted runtime rights, atomic eligibility suspension/audit rollback, mutually
+requested Admin removals and an independently observed user-lock/expiry race.
+The operator checks cover read-only preview, exact retained-pair provisioning and
+retry, native setup/evidence requirements, changed-state refusal, target/schema/
+history/privilege drift, transactional rollback, concurrent retry and current
+eligibility after an independently observed Auth user-lock wait.
+Select `Provisioning` for the operator section or `Runtime profile definitions`
+for the offline grant comparison.
+From the repository root, `pnpm --filter @jambo-finance/web typecheck` checks
+this backend with the rest of the web app and regenerates Next route types.
+
+These checks do not establish real MFA ceremonies/devices, accepted deployment,
+real operator bootstrap, live mail or existing-database migration/privilege readiness.
+
+## Dated evidence and recovery
+
+These records describe the exact versions and environments tested. Consult the
+local execution board for current acceptance and activation prerequisites.
+
+- **November 9 development activation.** The retained 0008 preflight, owner-led
+  0009 apply, exact runtime-grant delta and controlled founder1-only provisioning
+  are in `docs/output/staff-workspace-activation-2026-11-09/`. The coordinated
+  0010 receipt at
+  `docs/output/client-account-c1-2026-11-09/development-activation.json`
+  records one active Admin and preservation of that account's credentials
+  and separate client access.
+- **November 10 app switching.** The source and synthetic phone/tablet checks
+  are in `docs/output/staff-reauthentication-background-2026-11-10.json`.
+- **November 11 invitations, startup and performance.** The synthetic acceptance,
+  timings and known gaps are in the November 11 Staff receipts indexed on the
+  execution board. Admin-initiated password-reset source and rehearsal evidence
+  are in `docs/output/staff-workspace-implementation-2026-11-08/`.
+- **November 12 navigation.** Original and alpha verification and recovery
+  bundles remain in `docs/output/staff-workspace-navigation-checkpoint-2026-11-12/`.

@@ -77,7 +77,9 @@ These direct Node commands can run without a PostgreSQL server/private settings:
 
 ```sh
 pnpm --filter @jambo-finance/web exec node --test tests/authentication/session-policy-routes.test.mjs tests/authentication/authentication-access.test.mjs tests/authentication/authentication-routes.test.mjs tests/authentication/authentication-redirects.test.mjs
-pnpm --filter @jambo-finance/web exec node --test tests/browser/staff-session-request.test.mjs tests/browser/staff-session-http.test.mjs tests/browser/staff-session-controller.test.mjs
+pnpm test staff session-request
+pnpm test staff session-http
+pnpm --filter @jambo-finance/web exec node --test tests/browser/staff-session-controller.test.mjs
 ```
 
 From `apps/web`, run a section by name:

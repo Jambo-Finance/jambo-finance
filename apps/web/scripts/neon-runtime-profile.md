@@ -81,7 +81,7 @@ their fifteen-table contract until an upgrade explicitly selects this extension.
 Neither option applies a migration, grants a real role or activates a person.
 
 The additional rights follow the current
-[workspace service contract](../src/server/staff-workspace/README.md). Every table
+[workspace service contract](../src/features/staff-workspace/README.md#workspace-authority). Every table
 below has SELECT and explicit column INSERT, without table-wide INSERT/UPDATE or
 DELETE. The normal runtime cannot choose an Admin role or operator provenance.
 

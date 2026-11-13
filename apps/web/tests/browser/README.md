@@ -191,8 +191,9 @@ pnpm exec node --test --test-name-pattern='Route entries' tests/database/tax-fil
 The shared `general-support-controller.test.mjs` suite exercises the signed-in
 controller and HTTP client used by both Account and Staff. General Support's
 rendered browser drivers exercise the distinct Staff, Account, and guest route entries.
-The shared `staff-session-{controller,http,request}.test.mjs` files cover the
-session boundary used by multiple pages.
+The shared `staff-session-controller.test.mjs` covers the session controller.
+The [Staff guide](../../src/features/staff-workspace/README.md#verification)
+lists the named mounted HTTP, session request, and HTTP client sections.
 Node matches the text in test and section names. Use the names shown in the table
 and confirm the selected section appears in the output.
 
