@@ -20,7 +20,7 @@ change. The six case tables were ungranted at that cutover. The later local case
 milestone installed the narrow runtime profile below; its preparation, browser
 verification and cleanup are owned separately. See the
 [local case preparation guide](../scripts/prepare-local-tax-filing-cases.md) and
-[Auth test guide](../tests/authentication/README.md#browser-local-and-neon-boundaries)
+[Auth test guide](../src/features/authentication/authentication-guide.md#browser-local-and-neon-boundaries)
 for the current prerequisites and historical smoke-runner boundary. Other
 databases are unaffected.
 

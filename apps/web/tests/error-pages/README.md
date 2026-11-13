@@ -166,7 +166,7 @@ The separate production HTTP section checks actual application routing and metad
 
 ## Related verification
 
-Run the [Auth configuration-profile checks](../authentication/README.md#built-server-configuration-profiles)
+Run the [Auth configuration-profile checks](../../src/features/authentication/authentication-guide.md#built-server-configuration-profiles)
 for Auth admission, registration links and social artwork. Use private disposable
 fixtures for native root failure and already-started streaming. Crash triggers
 stay outside the production route tree. Keyboard, focus, contrast, theme

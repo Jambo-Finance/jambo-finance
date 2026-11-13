@@ -3,7 +3,7 @@
 This directory contains reusable browser fixtures/manual launchers and Node tests
 for client controllers/HTTP transports. A filename here does not mean a test drives
 a real browser. [Database checks](../database/README.md) and
-[Auth checks](../authentication/README.md) retain their separate service coverage.
+[Auth checks](../../src/features/authentication/authentication-guide.md#verification) retain their separate service coverage.
 
 ## In-memory case conversation preview
 
@@ -113,7 +113,7 @@ membership revision.
 
 ### Session and cleanup boundaries
 
-See the [Auth session contract](../../src/server/authentication/README.md#current-session-facts-versus-resource-access)
+See the [Auth session contract](../../src/features/authentication/authentication-guide.md#current-session-facts-versus-resource-access)
 and [Case service guide](../../src/features/tax-filing-cases/README.md#the-backend-is-retained) for factor,
 resource and transaction checks. Idle limits are 30 minutes for founders and
 Admins, five for ordinary staff, and 15 for clients. Each warns in the final minute.
@@ -210,7 +210,7 @@ substitutes for actual PostgreSQL lock/revocation races or rendered browser/devi
 acceptance. Their source loaders are fixture infrastructure, never application code.
 
 The connected fixture reads codes from captured synthetic email. The code capture
-assertions live in `tests/authentication/email-verification-code.test.mjs`.
+assertions live in `tests/authentication/authentication-client.test.mjs`.
 `disposable-case-database.mjs`, `disposable-browser-flow.mjs`, `local-auth-runtime.mjs`
 and `neon-auth-runtime.mjs` have distinct target/lifecycle ownership; do not merge
 those authority checks merely to reduce file count.
@@ -411,7 +411,7 @@ From `apps/web`, check the Toast queue and routed sign-in notice with the
 installed workspace dependencies:
 
 ```sh
-pnpm exec node --test tests/browser/toast.test.mjs tests/authentication/authentication-route-provider.test.mjs
+pnpm exec node --test tests/browser/toast.test.mjs tests/authentication/authentication-client.test.mjs
 ```
 
 The default lifetime is six seconds and pauses while the notice is hovered or

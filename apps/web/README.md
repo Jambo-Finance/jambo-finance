@@ -63,7 +63,7 @@ The homepage and its alias link to Dashboard when the current session allows acc
 - `/setup-complete`
 - `/staff-invitation`
 
-See the [Auth guide](src/features/authentication/README.md) and the
+See the [Auth guide](src/features/authentication/authentication-guide.md) and the
 [Staff Workspace guide](src/features/staff-workspace/README.md) for invitation handling.
 
 ### `/dashboard`
@@ -96,7 +96,7 @@ conversation. Dashboard is the fallback when there is no work destination,
 access is gone, or the identity changes. Temporary failures keep their Retry action.
 
 See the [Account route files](src/app/%5Blocale%5D/%28client%29/account),
-[Auth guide](src/features/authentication/README.md),
+[Auth guide](src/features/authentication/authentication-guide.md),
 [case conversation guide](src/features/tax-filing-cases/README.md),
 [support guide](src/features/general-support/README.md) and
 [Account tests](tests/browser/account.test.mjs).
@@ -174,8 +174,8 @@ or server owner instead of treating every folder as a separate service. The
 account-setup terminology. `src/server` contains ordinary application policy and
 maintained-library integration, not an additional deployed service.
 
-The [Auth UI guide](src/features/authentication/README.md) traces route, provider,
-store and client ownership. The [server Auth guide](src/server/authentication/README.md)
+The [Auth UI guide](src/features/authentication/authentication-guide.md) traces route, provider,
+store and client ownership. The [server Auth guide](src/features/authentication/authentication-guide.md#server-behavior)
 explains transaction-bound factors/session access. The
 [Case support guide](src/features/tax-filing-cases/README.md) explains conversation
 permissions and exact retry. [Staff session controls](src/features/staff-session/README.md)
@@ -219,7 +219,7 @@ installation script denied. [Public licenses](public/licenses) ship with assets.
 
 ## Checks and operational boundaries
 
-- [Auth checks](tests/authentication/README.md): pure/client/request checks and
+- [Auth checks](src/features/authentication/authentication-guide.md#verification): pure/client/request checks and
   isolated native PostgreSQL suites; production-profile checks are configuration based.
 - [Case/database checks](tests/database/README.md): schema, migration chain, grants,
   transactions, provisioning and races in owned fixtures.
