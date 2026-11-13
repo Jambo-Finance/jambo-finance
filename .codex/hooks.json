@@ -46,6 +46,29 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "matcher": "^(Bash|mcp__filesystem__.*|mcp__fs__.*|mcp__node_repl__js)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/project-file-cap.py\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Bash|mcp__filesystem__.*|mcp__fs__.*|mcp__node_repl__js)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/project-file-cap.py\"",
+            "statusMessage": "Reviewing new test and reference files",
+            "timeout": 5
+          }
+        ]
       }
     ]
   }
