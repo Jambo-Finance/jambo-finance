@@ -5,11 +5,12 @@ import type {
   AuthenticationRequestResult,
 } from './authentication-client';
 import { mapNativeAuthenticationError } from './authentication-client';
-import type {
-  AuthenticationMessage,
-  AuthenticationScreen,
-  AccountSetupStatus,
-  PasskeySignInOptions,
+import {
+  emailVerificationResendCooldownSeconds,
+  type AuthenticationMessage,
+  type AuthenticationScreen,
+  type AccountSetupStatus,
+  type PasskeySignInOptions,
 } from './contracts';
 import {
   initialAccountSetupProgress,
@@ -61,6 +62,7 @@ export const authenticationServerSnapshot: AuthenticationFlowSnapshot = Object.f
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const success: OnboardingResult = { ok: true };
+const emailVerificationResendCooldownMilliseconds = emailVerificationResendCooldownSeconds * 1000;
 const failed = (message: AuthenticationMessage): OnboardingResult => ({
   ok: false,
   message,
@@ -562,6 +564,7 @@ export function createAuthenticationFlowStore(options: {
           // The server distinguishes a known delivery failure from an accepted
           // request. Missing receipts stay unconfirmed; none proves inbox delivery.
           emailVerification: receipt === 'requested' || receipt === 'delivery-unavailable' ? receipt : 'unconfirmed',
+          resendAvailableAt: Date.now() + emailVerificationResendCooldownMilliseconds,
           screen: 'email-verification',
           loading: false,
         });
@@ -570,14 +573,20 @@ export function createAuthenticationFlowStore(options: {
     },
     resendEmail(pageLanguage?: string) {
       return exclusively(async (epoch) => {
-        if (!getSnapshot().emailHint) return failed('native.signInRequired');
+        const { emailHint, resendAvailableAt } = getSnapshot();
+        if (!emailHint) return failed('native.signInRequired');
+        if (Date.now() < resendAvailableAt) return failed('native.rateLimited');
+        update({ resendAvailableAt: Date.now() + emailVerificationResendCooldownMilliseconds });
         const result = await awaitCurrent(
           epoch,
           options.client.resendVerification(
-            { email: getSnapshot().emailHint },
+            { email: emailHint },
             pageLanguage,
           ),
         );
+        if (result.retryAfterSeconds === undefined) {
+          update({ resendAvailableAt: Date.now() + emailVerificationResendCooldownMilliseconds });
+        }
         if (result.error) {
           // A known delivery failure replaces any earlier requested/sent notice.
           // Throttling preserves it; ambiguous transport results stay unconfirmed.
@@ -593,7 +602,7 @@ export function createAuthenticationFlowStore(options: {
           update({ emailVerification: 'unconfirmed' });
           return failed('native.emailCodeUnconfirmed');
         }
-        update({ emailVerification: 'sent', resendAvailableAt: Date.now() + 30_000 });
+        update({ emailVerification: 'sent' });
         return success;
       });
     },
@@ -621,7 +630,8 @@ export function createAuthenticationFlowStore(options: {
         async (epoch) => {
           clearSecrets();
           update({ emailHint: email.trim(), challengePending: false,
-            ...(getSnapshot().emailHint !== email.trim() ? { emailVerification: 'not-requested' as const } : {}) });
+            ...(getSnapshot().emailHint.toLowerCase() !== email.trim().toLowerCase()
+              ? { emailVerification: 'not-requested' as const, resendAvailableAt: 0 } : {}) });
           const result = await awaitCurrent(
             epoch,
             options.client.signIn({ email: email.trim(), password }),

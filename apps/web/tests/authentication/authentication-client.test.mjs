@@ -4,7 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import console from 'node:console';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import fs, { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
@@ -974,11 +974,12 @@ async function registerClientChecks() {
       const loaded = { exports: {} };
       new Function('exports', 'module', 'require', compiled.outputText)(loaded.exports, loaded, name => {
         if (name === 'server-only') return {};
-        if (name === 'node:async_hooks') return require(name);
+        if (name === 'node:async_hooks' || name === 'node:crypto') return require(name);
         if (name === 'better-auth/api') return { ...nativeApi, createAuthMiddleware: handler => handler };
         if (name === 'better-auth/plugins/email-otp') return { emailOTP };
         if (name === 'drizzle-orm') return { eq, sql };
-        if (name === '../../database/authentication') return { user };
+        if (name === '../../database/authentication') return { user, rateLimit: { key: 'key', lastRequest: 'last_request', count: 'count' } };
+        if (name === '../../features/authentication/contracts') return { emailVerificationResendCooldownSeconds: 30 };
         if (name === './options') return { emailVerificationOTPOptions: {} };
         if (name === './email') return { async sendEmailVerificationOTP() {
           state.events.push('delivery-started');
@@ -992,6 +993,7 @@ async function registerClientChecks() {
       });
       const context = {
         logger: { error() {} },
+        secret: 'synthetic-otp-receipt-secret',
         responseHeaders: new Headers({ 'set-cookie': 'synthetic-cookie', location: '/synthetic-location' }),
         newSession: { synthetic: true }, returned: { synthetic: true },
         internalAdapter: {
@@ -1011,7 +1013,9 @@ async function registerClientChecks() {
         const selection = { from() { return this; }, where() { return this; },
           async limit() { return [savedAccount]; }, async for() { return [savedAccount]; } };
         try {
-          const value = await work({ async execute() {}, select() { return selection; } });
+          const reservation = { values() { return this; }, onConflictDoUpdate() { return this; },
+            async returning() { return [{ lastRequest: 1 }]; } };
+          const value = await work({ async execute() {}, select() { return selection; }, insert() { return reservation; } });
           state.events.push('transaction-committed');
           state.committed = true;
           return value;
@@ -2657,7 +2661,7 @@ async function registerClientChecks() {
             assert.ok(selected, `Missing email source: ${name}`);
             return load(selected);
           }
-          assert.ok(['react', 'react/jsx-runtime', 'react-email', 'next-intl', '@jambo-finance/mail/types'].includes(name),
+          assert.ok(['node:crypto', 'react', 'react/jsx-runtime', 'react-email', 'next-intl', '@jambo-finance/mail/types'].includes(name),
             `Unexpected runtime dependency: ${name}`);
           return require(name);
         });
@@ -2751,6 +2755,7 @@ async function registerClientChecks() {
       assert.equal(f.sent.length, 1);
       const message = f.sent[0];
       assert.equal(message.to, 'synthetic@example.invalid');
+      assert.match(message.clientReference, /^[a-f0-9-]{36}$/);
       assert.equal(message.subject, f.getEmailVerificationCodeContent('sw').subject);
       assert.ok(message.text.includes(sampleCode));
       assert.ok(message.html.includes('lang="sw-TZ"'));
@@ -2839,7 +2844,8 @@ async function registerClientChecks() {
             hasPasskey: false, setupComplete: true },
           expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1 },
       ];
-      for (const scenario of scenarios) await t.test(scenario.name, async () => {
+      for (const scenario of scenarios) await t.test(scenario.name, async testContext => {
+        testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
         const savedFetch = globalThis.fetch;
         const requests = [];
         let reads = 0;
@@ -2878,6 +2884,7 @@ async function registerClientChecks() {
           await store.register({ name: 'Synthetic Existing Account', email,
             password: 'Synthetic-Existing-Password-42!', confirmPassword: 'Synthetic-Existing-Password-42!' }, 'sw');
           assert.equal(store.getSnapshot().screen, 'email-verification');
+          testContext.mock.timers.tick(30_000);
           assert.deepEqual(await store.resendEmail('sw'), { ok: true });
           assert.deepEqual(await store.verifyEmailCode('123456', 'sw'), scenario.expected);
           assert.equal(reads, scenario.reads);
@@ -2892,14 +2899,15 @@ async function registerClientChecks() {
       });
     });
 
-    test('installed OTP client preserves delivery-unavailable receipts and explicit resend recovery', async () => {
+    test('installed OTP client preserves uncertain receipts and honors server resend timing', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const savedFetch = globalThis.fetch;
       const requests = [];
       const deliveryFailure = { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', message: 'Synthetic delivery unavailable.' };
       const responses = [
         { status: 503, body: deliveryFailure },
         { status: 200, body: { success: true } },
-        { status: 503, body: deliveryFailure },
+        { status: 429, body: { code: 'EMAIL_VERIFICATION_RESEND_LIMITED' }, headers: { 'Retry-After': '7' } },
         { status: 200, body: { success: true } },
       ];
       try {
@@ -2920,7 +2928,7 @@ async function registerClientChecks() {
           assert.equal(body.type, 'email-verification');
           const response = responses.shift();
           assert.ok(response, 'No hidden or automatic resend is permitted');
-          return Response.json(response.body, { status: response.status });
+          return Response.json(response.body, { status: response.status, headers: response.headers });
         };
         const store = createAuthenticationFlowStore({ client: createAuthenticationClient(origin),
           callbackURL: `${origin}/sw/sign-in`,
@@ -2931,16 +2939,23 @@ async function registerClientChecks() {
           password: 'Synthetic-Existing-Password-42!', confirmPassword: 'Synthetic-Existing-Password-42!' }, 'sw'), { ok: true });
         assert.equal(store.getSnapshot().emailVerification, 'delivery-unavailable');
         assert.equal(store.getSnapshot().screen, 'email-verification');
-        assert.equal(store.getSnapshot().resendAvailableAt, 0);
+        assert.equal(store.getSnapshot().resendAvailableAt, Date.now() + 30_000);
+        assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.rateLimited' });
+        assert.equal(requests.length, 1);
+        testContext.mock.timers.tick(30_000);
         assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.emailCodeDeliveryUnavailable' });
         assert.equal(store.getSnapshot().emailVerification, 'delivery-unavailable');
-        assert.equal(store.getSnapshot().resendAvailableAt, 0);
+        assert.equal(store.getSnapshot().resendAvailableAt, Date.now() + 30_000);
+        assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.rateLimited' });
+        assert.equal(requests.length, 2);
+        testContext.mock.timers.tick(30_000);
         assert.deepEqual(await store.resendEmail('sw'), { ok: true });
         assert.equal(store.getSnapshot().emailVerification, 'sent');
-        const priorCooldown = store.getSnapshot().resendAvailableAt;
-        assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.emailCodeDeliveryUnavailable' });
-        assert.equal(store.getSnapshot().emailVerification, 'delivery-unavailable');
-        assert.equal(store.getSnapshot().resendAvailableAt, priorCooldown);
+        testContext.mock.timers.tick(30_000);
+        assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.rateLimited' });
+        assert.equal(store.getSnapshot().emailVerification, 'sent');
+        assert.equal(store.getSnapshot().resendAvailableAt, Date.now() + 7000);
+        testContext.mock.timers.tick(7000);
         assert.deepEqual(await store.resendEmail('sw'), { ok: true });
         assert.equal(store.getSnapshot().emailVerification, 'sent');
         assert.deepEqual(store.getSnapshot().status, { state: 'signed-out' });
@@ -4204,7 +4219,8 @@ async function registerClientChecks() {
       assert.equal(store.getSnapshot().emailVerification, 'requested');
     });
 
-    test('signup receipt distinguishes requested code from post-account issuance failure and missing acknowledgement', async () => {
+    test('signup receipt distinguishes requested code from post-account issuance failure and missing acknowledgement', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       for (const [data, expected] of [
         [{ token: null, emailVerification: 'requested' }, 'requested'],
         [{ token: null, emailVerification: 'delivery-unavailable' }, 'delivery-unavailable'],
@@ -4219,7 +4235,9 @@ async function registerClientChecks() {
         assert.equal(store.getSnapshot().emailVerification, expected);
         assert.equal(store.getSnapshot().emailHint, 'fixture@example.invalid');
         assert.equal(store.getSnapshot().status.state, 'signed-out');
-        assert.equal(store.getSnapshot().resendAvailableAt, 0, 'Signup never manufactures a successful resend cooldown.');
+        assert.equal(store.getSnapshot().resendAvailableAt, Date.now() + 30_000);
+        assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
+        testContext.mock.timers.tick(30_000);
         assert.deepEqual(await store.resendEmail(), { ok: true }, 'explicit resend can recover after account creation without another signup');
       }
     });
@@ -4273,32 +4291,42 @@ async function registerClientChecks() {
       }
     });
 
-    test('email code requests require native acknowledgement and retain cooldown without claiming inbox delivery', async () => {
+    test('email code requests require native acknowledgement and retain cooldown without claiming inbox delivery', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { store, client } = fixture({ state: 'signed-out' });
       await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+      testContext.mock.timers.tick(30_000);
       client.resendVerification = async () => ({ data: { status: true } });
       assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.emailCodeUnconfirmed' });
       assert.equal(store.getSnapshot().emailVerification, 'unconfirmed');
+      testContext.mock.timers.tick(30_000);
       client.resendVerification = async () => ({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 45 });
       assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
       assert(store.getSnapshot().resendAvailableAt >= Date.now() + 44_000);
+      testContext.mock.timers.tick(45_000);
       client.resendVerification = async () => ({ data: { success: true } });
       assert.deepEqual(await store.resendEmail(), { ok: true });
       assert.equal(store.getSnapshot().emailVerification, 'sent', 'native acknowledgement describes the request, not mailbox delivery');
+      testContext.mock.timers.tick(30_000);
       client.resendVerification = async () => ({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 45 });
       assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
       assert.equal(store.getSnapshot().emailVerification, 'sent', 'a rejected resend does not invalidate the prior code request');
+      testContext.mock.timers.tick(45_000);
       client.resendVerification = async () => ({ error: { code: 'UNKNOWN_ERROR', status: 503 } });
       assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.emailCodeUnconfirmed' });
       assert.equal(store.getSnapshot().emailVerification, 'unconfirmed');
     });
 
-    test('an awaited resend delivery failure replaces earlier success and permits an explicit retry', async () => {
+    test('an awaited resend delivery failure replaces earlier success and blocks immediate retry', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       for (const priorState of ['requested', 'sent']) {
         const { store, client } = fixture({ state: 'signed-out' });
         await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
-        if (priorState === 'sent') assert.deepEqual(await store.resendEmail(), { ok: true });
-        const priorCooldown = store.getSnapshot().resendAvailableAt;
+        testContext.mock.timers.tick(30_000);
+        if (priorState === 'sent') {
+          assert.deepEqual(await store.resendEmail(), { ok: true });
+          testContext.mock.timers.tick(30_000);
+        }
         let respond;
         client.resendVerification = () => new Promise(resolve => { respond = resolve; });
         const pending = store.resendEmail();
@@ -4308,16 +4336,19 @@ async function registerClientChecks() {
         assert.deepEqual(await pending, { ok: false, message: 'native.emailCodeDeliveryUnavailable' });
         assert.equal(store.getSnapshot().busy, false);
         assert.equal(store.getSnapshot().emailVerification, 'delivery-unavailable');
-        assert.equal(store.getSnapshot().resendAvailableAt, priorCooldown, 'A failed send must not create or extend the success cooldown.');
+        assert.equal(store.getSnapshot().resendAvailableAt, Date.now() + 30_000);
+        assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
         assert.equal(store.getSnapshot().screen, 'email-verification');
         assert.equal(store.getSnapshot().status.state, 'signed-out');
         assert.equal(store.getSnapshot().totpURI, '');
         assert.equal(store.getSnapshot().batch, null);
         client.resendVerification = async () => ({ data: { success: true } });
+        testContext.mock.timers.tick(30_000);
         const retryStartedAt = Date.now();
         assert.deepEqual(await store.resendEmail(), { ok: true });
         assert.equal(store.getSnapshot().emailVerification, 'sent');
         assert.ok(store.getSnapshot().resendAvailableAt >= retryStartedAt + 30_000);
+        testContext.mock.timers.tick(30_000);
         client.resendVerification = async () => ({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 429 }, retryAfterSeconds: 45 });
         assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.rateLimited' });
         assert.equal(store.getSnapshot().emailVerification, 'sent', 'HTTP throttling takes priority over the native error label.');
@@ -4348,12 +4379,14 @@ async function registerClientChecks() {
       assert.notEqual(store.getSnapshot().emailVerification, 'verified');
     });
 
-    test('registration and resend pass the current action language without storing it in account state', async () => {
+    test('registration and resend pass the current action language without storing it in account state', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { store, client } = fixture({ state: 'signed-out' });
       const requests = [];
       client.signUp = async (input, pageLanguage) => { requests.push({ operation: 'signup', input, pageLanguage }); return { data: {} }; };
       client.resendVerification = async (input, pageLanguage) => { requests.push({ operation: 'resend', input, pageLanguage }); return { data: { success: true } }; };
       await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' }, 'sw');
+      testContext.mock.timers.tick(30_000);
       await store.resendEmail('en');
       assert.deepEqual(requests.map(({ operation, pageLanguage }) => ({ operation, pageLanguage })), [
         { operation: 'signup', pageLanguage: 'sw' }, { operation: 'resend', pageLanguage: 'en' },
@@ -4643,9 +4676,11 @@ async function registerClientChecks() {
       assert.equal(current.challengePending, false);
     });
 
-    test('a discarded resend response cannot change a fresh flow countdown', async () => {
+    test('a discarded resend response cannot change a fresh flow countdown', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const { store, client } = fixture({ state: 'signed-out' }); let release;
       await store.register({ name: 'Fixture', email: 'old@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+      testContext.mock.timers.tick(30_000);
       client.resendVerification = () => new Promise(resolve => { release = resolve; });
       const pending = store.resendEmail(); store.invalidate(); const current = store.getSnapshot();
       release({ data: {} }); assert.equal((await pending).ok, false);
@@ -5428,6 +5463,7 @@ async function registerClientChecks() {
       const authentication = { exports: {} };
       const authenticationDependencies = {
         'server-only': {},
+        'node:crypto': { randomUUID },
         '../email': loaded.exports,
         '../../email/copy': { getEmailContent() {}, getEmailVerificationCodeContent() {} },
         '../../email/render': { async renderEmail() {
@@ -5483,6 +5519,7 @@ async function registerClientChecks() {
       await f.sendEmailVerificationOTP({ email: user.email, otp: '012345', type: 'email-verification' });
       await f.sendPasswordResetEmail({ user, url: 'https://example.invalid/reset' });
       assert.equal(f.requests.length, 3);
+      assert.match(f.requests[1].payload.client_reference, /^[a-f0-9-]{36}$/);
       for (const { payload } of f.requests) {
         assert.equal(Object.hasOwn(payload, 'reply_to'), false);
         assert.deepEqual(payload.from, { address: 'accounts@example.invalid' });
@@ -6056,6 +6093,7 @@ async function registerPasswordResetChecks() {
           calls.push({ type: 'send', input });
           if (failSend) throw new Error('synthetic-send-failure');
         } },
+        'node:crypto': { randomUUID },
       };
       new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, name => {
         assert.ok(Object.hasOwn(dependencies, name), `Unexpected runtime dependency: ${name}`);
@@ -7243,7 +7281,7 @@ async function runNativeChecks(arguments_) {
   state.otpDelivery = null;
   if (emailVerificationOTP) state.getPlannedSignupEmails = createSyntheticSignupPlan([
     'otp-signup@example.invalid', 'otp-signup-failure@example.invalid', 'otp-signup-race@example.invalid',
-    'otp-signup-direct-failure@example.invalid',
+    'otp-signup-direct-failure@example.invalid', 'signup-after-neutral-resend@example.invalid',
   ]);
   // Inject skew only into the compiled evidence module. Native challenge/OTP and
   // WebAuthn libraries retain their real clocks; the global Date is never changed.
@@ -12297,6 +12335,10 @@ async function runNativeChecks(arguments_) {
     const account = async email => (await client.query('SELECT id,email_verified FROM public."user" WHERE email=$1', [email.toLowerCase()])).rows[0];
     const sessionCount = async userId => Number((await client.query('SELECT count(*) AS count FROM public.session WHERE user_id=$1', [userId])).rows[0].count);
     const emailsFor = email => verificationEmails.filter(message => message.email === email.toLowerCase());
+    const resendKey = email => `email-verification-send:${createHmac('sha256', context.secret).update(email.toLowerCase()).digest('hex')}`;
+    const passResendCooldown = email => client.query('UPDATE public.rate_limit SET last_request=0 WHERE key=$1', [resendKey(email)]);
+    const resend = (email, headers = {}) => request('/email-otp/send-verification-otp', { email, type: 'email-verification' },
+      new CookieJar(), headers);
     const wrongCode = 'not-a-six-digit-code';
 
     async function person() {
@@ -12306,14 +12348,13 @@ async function runNativeChecks(arguments_) {
       await context.internalAdapter.createAccount({ userId: user.id, accountId: user.id, providerId: 'credential', password: hash });
       return user;
     }
-    async function issue(user, { locale = 'en', direct = false, concurrent = false } = {}) {
+    async function issue(user, { locale = 'en', direct = false } = {}) {
       const before = emailsFor(user.email).length;
       const result = await request('/email-otp/send-verification-otp', { email: user.email, type: 'email-verification' },
         new CookieJar(), { 'x-jambo-finance-locale': locale }, direct ? 'sendVerificationOTP' : undefined);
       assert.equal(result.status, 200);
       assert.deepEqual(result.data, { success: true });
-      if (concurrent) assert(emailsFor(user.email).length >= before + 1);
-      else assert.equal(emailsFor(user.email).length, before + 1);
+      assert.equal(emailsFor(user.email).length, before + 1);
       const message = emailsFor(user.email).at(-1);
       assert.match(message.otp, /^[0-9]{6}$/);
       assert.equal(message.type, 'email-verification');
@@ -12579,6 +12620,7 @@ async function runNativeChecks(arguments_) {
       const count = verificationEmails.length;
       const realUser = await account(email);
       for (const verified of [false, true]) {
+        await passResendCooldown(email);
         await client.query('UPDATE public."user" SET email_verified=$1 WHERE id=$2', [verified, realUser.id]);
         const result = await request('/sign-up/email', { name: 'Synthetic Duplicate Signup', email, password },
           new CookieJar(), {}, 'signUpEmail');
@@ -12587,6 +12629,9 @@ async function runNativeChecks(arguments_) {
         assert.equal(result.data.token, null);
         assert.notEqual(result.data.user.id, realUser.id, 'Keep the native neutral synthetic identity');
         assert.equal(result.headers.getSetCookie().length, 0);
+        const blocked = await resend(email);
+        assert.equal(blocked.status, 429, 'Resend cannot distinguish new signup from neutral duplicate signup');
+        assert.equal(blocked.data.code, 'EMAIL_VERIFICATION_RESEND_LIMITED');
         assert.deepEqual(await records(email), before);
         assert.equal(verificationEmails.length, count);
       }
@@ -12648,6 +12693,7 @@ async function runNativeChecks(arguments_) {
       rejected(await verify(user, message.otp), 'TOO_MANY_ATTEMPTS');
       assert.deepEqual(await records(user.email), []);
       assert.equal((await account(user.email)).email_verified, false);
+      await passResendCooldown(user.email);
       const replacement = await issue(user);
       assert.equal((await verify(user, replacement.otp)).status, 200);
     });
@@ -12664,11 +12710,15 @@ async function runNativeChecks(arguments_) {
     await check('resend rotates the stored batch and leaves a single current code', async () => {
       const user = await person();
       const old = await issue(user);
+      await passResendCooldown(user.email);
       const before = (await records(user.email))[0];
       let current = await issue(user);
       // Random six-digit generation may legitimately repeat a value. Obtain a
       // distinct sample before asserting rejection of the previous numeric code.
-      for (let attempts = 0; current.otp === old.otp && attempts < 3; attempts++) current = await issue(user);
+      for (let attempts = 0; current.otp === old.otp && attempts < 3; attempts++) {
+        await passResendCooldown(user.email);
+        current = await issue(user);
+      }
       assert.notEqual(current.otp, old.otp);
       const rows = await records(user.email);
       assert.equal(rows.length, 1);
@@ -12711,6 +12761,7 @@ async function runNativeChecks(arguments_) {
     await check('resend storage failure restores the previous batch and publishes no mail', async () => {
       const user = await person();
       await issue(user);
+      await passResendCooldown(user.email);
       const before = await records(user.email);
       const count = verificationEmails.length;
       const result = await attempt(() => request('/email-otp/send-verification-otp', { email: user.email, type: 'email-verification' }),
@@ -12723,6 +12774,7 @@ async function runNativeChecks(arguments_) {
     await check('resend commit failure restores the previous batch and publishes no mail', async () => {
       const user = await person();
       await issue(user);
+      await passResendCooldown(user.email);
       const before = await records(user.email);
       const count = verificationEmails.length;
       const result = await attempt(() => request('/email-otp/send-verification-otp', { email: user.email, type: 'email-verification' }),
@@ -12803,6 +12855,7 @@ async function runNativeChecks(arguments_) {
     await check('resend cannot interleave between native wrong-code consumption and attempt reinsertion', async () => {
       const user = await person();
       await issue(user);
+      await passResendCooldown(user.email);
       // Hold after native reinsertion, while the outer transaction/advisory lock
       // remains open. Resend must wait rather than restoring an older generation.
       const race = await ordered(() => verify(user, wrongCode), () => issue(user), insertsCode);
@@ -12817,6 +12870,7 @@ async function runNativeChecks(arguments_) {
     await check('wrong verification queued after resend increments the current batch only', async () => {
       const user = await person();
       await issue(user);
+      await passResendCooldown(user.email);
       const race = await ordered(() => issue(user), () => verify(user, wrongCode, true));
       rejected(race.secondResult, 'INVALID_OTP');
       const rows = await records(user.email);
@@ -12832,13 +12886,16 @@ async function runNativeChecks(arguments_) {
         async () => {
           const saved = await account(email);
           assert(saved, 'The account must already be committed while initial OTP issuance is paused');
-          return issue({ ...saved, email }, { concurrent: true });
+          return resend(email);
         });
       assert.equal(race.firstResult.status, 200);
       assert.equal(race.firstResult.data.token, null);
-      assert.equal(emailsFor(email).length, 2);
+      assert.equal(race.secondResult.status, 429);
+      assert.equal(race.secondResult.data.code, 'EMAIL_VERIFICATION_RESEND_LIMITED');
+      assert.match(race.secondResult.headers.get('retry-after'), /^(?:[1-9]|[12][0-9]|30)$/);
+      assert.equal(emailsFor(email).length, 1);
       assert.equal((await records(email)).length, 1);
-      assert.equal((await verify({ email }, race.secondResult.otp)).status, 200);
+      assert.equal((await verify({ email }, emailsFor(email)[0].otp)).status, 200);
       return { postgresConfirmedIndependentLockWait: race.postgresConfirmedIndependentLockWait };
     });
 
@@ -12877,6 +12934,47 @@ async function runNativeChecks(arguments_) {
       assert.equal(result.headers.getSetCookie().length, 0);
     }
 
+    await check('provider acceptance without a receipt keeps the code usable and blocks immediate resends across IPs', async () => {
+      const first = makeRateLimitedAuth(), second = makeRateLimitedAuth();
+      const user = await person();
+      const body = { email: user.email, type: 'email-verification' };
+      const endpoint = '/email-otp/send-verification-otp';
+      let deliveredCode;
+      setOTPDelivery(async message => {
+        deliveredCode = message.otp;
+        throw new Error('Synthetic lost response after provider acceptance');
+      });
+      try {
+        const result = await limited(first, endpoint, body, '192.0.2.191');
+        assert.equal(result.status, 503);
+        assert.equal(result.data.code, 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE');
+        assert.match(deliveredCode, /^[0-9]{6}$/);
+        const before = await records(user.email);
+        const blocked = await limited(second, endpoint, { ...body, email: user.email.toUpperCase() }, '192.0.2.192');
+        assert.equal(blocked.status, 429);
+        assert.equal(blocked.data.code, 'EMAIL_VERIFICATION_RESEND_LIMITED');
+        assert.match(blocked.headers.get('retry-after'), /^(?:[1-9]|[12][0-9]|30)$/);
+        assert.deepEqual(await records(user.email), before);
+        assert.equal((await verify(user, deliveredCode)).status, 200);
+        assert.equal(emailsFor(user.email).length, 0, 'Only the simulated provider recorded the one uncertain send');
+      } finally { setOTPDelivery(null); }
+    });
+
+    await check('unknown recipients get the same resend cooldown and can still receive their first signup code', async () => {
+      const email = 'signup-after-neutral-resend@example.invalid';
+      assert.equal((await resend(email)).status, 200);
+      const blocked = await resend(email.toUpperCase());
+      assert.equal(blocked.status, 429);
+      assert.equal(blocked.data.code, 'EMAIL_VERIFICATION_RESEND_LIMITED');
+      assert.match(blocked.headers.get('retry-after'), /^(?:[1-9]|[12][0-9]|30)$/);
+      assert.equal(emailsFor(email).length, 0);
+      const signup = await request('/sign-up/email', { name: 'Synthetic Signup After Neutral Resend', email, password });
+      assert.equal(signup.status, 200);
+      assert.equal(signup.data.emailVerification, 'requested');
+      assert.equal(emailsFor(email).length, 1);
+      assert.equal((await verify({ email }, emailsFor(email)[0].otp)).status, 200);
+    });
+
     await check('database-backed send limits share three-per-minute counters across native instances for known and unknown recipients', async () => {
       const first = makeRateLimitedAuth();
       const second = makeRateLimitedAuth();
@@ -12887,6 +12985,7 @@ async function runNativeChecks(arguments_) {
       const count = verificationEmails.length;
       for (const [email, ip] of [[user.email, '192.0.2.181'], ['unknown-limited-otp@example.invalid', '192.0.2.182']]) {
         for (let attempt = 0; attempt < 3; attempt++) {
+          await passResendCooldown(email);
           const result = await limited(attempt % 2 === 0 ? first : second, '/email-otp/send-verification-otp', { email, type: 'email-verification' }, ip);
           assert.equal(result.status, 200);
           assert.deepEqual(result.data, { success: true });
@@ -13015,6 +13114,7 @@ async function runNativeChecks(arguments_) {
       assert.equal(fingerprint(await records(email)), outstanding);
       assert.deepEqual(await credentialState(), before);
 
+      await passResendCooldown(email);
       const resend = await request('/email-otp/send-verification-otp', { email, type: 'email-verification' }, member.jar);
       assert.equal(resend.status, 200);
       assert(resend.data.success === true && verificationEmails.length === count + 1);

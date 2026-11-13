@@ -98,7 +98,7 @@
       "passkeyUnsupported": "Passkeys are not supported in this browser or connection. Use another available option.",
       "passkeyPlatformUnavailable": "Built-in passkey verification is unavailable in this browser. You can try another device or a compatible security key.",
       "passkeyChecking": "Checking passkey availability…",
-      "emailCodeDeliveryUnavailable": "We could not confirm that your code was sent. Please request a new code."
+      "emailCodeDeliveryUnavailable": "We could not confirm that your code was sent. Check your inbox and spam folder. If the code arrived, enter it here."
     }
   }
 }

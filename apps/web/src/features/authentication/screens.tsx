@@ -166,7 +166,7 @@ function EmailVerificationPanel() {
     <Messages error={action.error} notice={action.notice} />
     <Actions><Button type='submit' disabled={action.pending || !controller.progress.email}>{t(action.pending && !sendingCode ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
     <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
-      onClick={()=>{setSendingCode(true);void action.run(()=>controller.resendEmail(),()=>setNow(Date.now())).finally(()=>setSendingCode(false));}}>
+      onClick={()=>{setSendingCode(true);void action.run(()=>controller.resendEmail()).finally(()=>{setNow(Date.now());setSendingCode(false);});}}>
       {sendingCode && action.pending ? t('requestingCode') : remaining>0 ? t('cooldown',{seconds:remaining}) : t(controller.native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
     </Button></Actions>
     <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('sign-in')}>{t('continueToSignIn')}</button>

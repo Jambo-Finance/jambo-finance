@@ -1,11 +1,13 @@
 import 'server-only';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHmac, randomUUID } from 'node:crypto';
 import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { emailOTP } from 'better-auth/plugins/email-otp';
 import { eq, sql } from 'drizzle-orm';
-import { user } from '../../database/authentication';
+import { rateLimit, user } from '../../database/authentication';
+import { emailVerificationResendCooldownSeconds } from '../../features/authentication/contracts';
 import { sendEmailVerificationOTP } from './email';
 import { emailVerificationOTPOptions } from './options';
 import type { RunAuthenticationTransaction } from './transaction-scope';
@@ -29,6 +31,44 @@ function deliveryUnavailable(): APIError {
     code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE',
     message: 'Email verification could not finish. Please try again.',
   });
+}
+
+function resendLimited(retryAfter: number): APIError {
+  return new APIError('TOO_MANY_REQUESTS', {
+    code: 'EMAIL_VERIFICATION_RESEND_LIMITED',
+    message: 'Wait before requesting another email verification code.',
+  }, { 'Retry-After': String(retryAfter) });
+}
+
+type Transaction = Parameters<Parameters<RunAuthenticationTransaction>[0]>[0];
+
+async function reserveEmailVerificationSend(
+  transaction: Transaction,
+  email: string,
+  secret: string,
+  request: { sendsCode: boolean; initialSignup: boolean },
+): Promise<void> {
+  const key = `email-verification-send:${createHmac('sha256', secret).update(email).digest('hex')}`;
+  const windowMilliseconds = emailVerificationResendCooldownSeconds * 1000;
+  const clockMilliseconds = sql`floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint`;
+  // The email advisory lock is already held. A neutral request is tracked too,
+  // but cannot prevent the first real signup from issuing its code.
+  const [reservation] = await transaction.insert(rateLimit).values({
+    id: randomUUID(), key, count: request.sendsCode ? 1 : 0, lastRequest: clockMilliseconds,
+  }).onConflictDoUpdate({
+    target: rateLimit.key,
+    set: { count: sql`excluded.count`, lastRequest: sql`excluded.last_request` },
+    setWhere: sql`${rateLimit.lastRequest} <= excluded.last_request - ${windowMilliseconds}::bigint
+      OR (${request.initialSignup} AND ${rateLimit.count} = 0)`,
+  }).returning({ lastRequest: rateLimit.lastRequest });
+  if (reservation) return;
+
+  const [existing] = await transaction.select({
+    seconds: sql<number>`greatest(1, ceil((${rateLimit.lastRequest} + ${windowMilliseconds}::bigint
+      - ${clockMilliseconds}) / 1000.0))::int`,
+  }).from(rateLimit).where(eq(rateLimit.key, key)).limit(1);
+  throw resendLimited(Math.min(existing?.seconds ?? emailVerificationResendCooldownSeconds,
+    emailVerificationResendCooldownSeconds));
 }
 
 function purposeNotAllowed(): APIError {
@@ -60,6 +100,11 @@ function clearResponse(context: OTPContext, headers?: Headers): void {
 }
 
 function safeFailure(error: unknown): APIError {
+  if (isAPIError(error) && error.statusCode === 429 && error.body?.code === 'EMAIL_VERIFICATION_RESEND_LIMITED') {
+    const retryAfter = Number(new Headers(error.headers).get('Retry-After'));
+    return resendLimited(Number.isInteger(retryAfter) && retryAfter > 0 && retryAfter <= emailVerificationResendCooldownSeconds
+      ? retryAfter : emailVerificationResendCooldownSeconds);
+  }
   return isAPIError(error) && error.statusCode >= 400 && error.statusCode < 500
     ? new APIError(error.status, error.body) : unavailable();
 }
@@ -91,7 +136,7 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
   async function serialized<Result>(
     email: string,
     context: OTPContext,
-    work: (context: OTPContext, accountId: string | undefined) => Promise<Result>,
+    work: (context: OTPContext, accountId: string | undefined, transaction: Transaction) => Promise<Result>,
     options: { verifyEmail?: true } = {},
   ): Promise<Result> {
     const deliveries: Delivery[] = [];
@@ -149,7 +194,7 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
         };
         return pendingDeliveries.run(deliveries, async (): Promise<Outcome<Result>> => {
           try {
-            const result = await work(nativeContext, accountId);
+            const result = await work(nativeContext, accountId, transaction);
             if (result && typeof result === 'object' && 'headers' in result && result.headers instanceof Headers) {
               resultHeaders = result.headers;
             }
@@ -186,7 +231,8 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
     if (!input?.context || input.asResponse !== false || input.returnHeaders !== true || input.returnStatus !== true) throw unavailable();
     requireEmailVerificationOTPPurpose(send.path, input.body);
     const email = typeof input.body?.email === 'string' ? input.body.email.toLowerCase() : '';
-    return serialized(email, input.context as OTPContext, async (context) => {
+    return serialized(email, input.context as OTPContext, async (context, accountId, transaction) => {
+      await reserveEmailVerificationSend(transaction, email, context.secret, { sendsCode: Boolean(accountId), initialSignup: false });
       // Native rotate otherwise leaves several identifier rows. Remove old
       // rows only after acquiring the account lock; rollback restores them if
       // new storage fails, including same-millisecond resend.
@@ -233,11 +279,15 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
           // replace an existing code nor send a new one through this after-hook.
           if (!email || !accountId) return;
           try {
-            await serialized(email, input.context as OTPContext, async (context, currentAccountId) => {
+            await serialized(email, input.context as OTPContext, async (context, currentAccountId, transaction) => {
               // Duplicate signup intentionally returns a synthetic user id.
-              // Only the actual newly created account may issue this email;
-              // do not rotate an existing account's code through signup.
-              if (accountId !== currentAccountId) return;
+              // Both outcomes start the cooldown, so resend cannot distinguish
+              // a duplicate from a signup. Only the real new account sends mail.
+              const isNewAccount = accountId === currentAccountId;
+              await reserveEmailVerificationSend(transaction, email, context.secret, {
+                sendsCode: isNewAccount, initialSignup: isNewAccount,
+              });
+              if (!isNewAccount) return;
               await context.internalAdapter.deleteVerificationByIdentifier(`email-verification-otp-${email}`);
               // Unwrap the nested middleware result; otherwise its headers /
               // undefined response object would replace the signup response.
@@ -249,6 +299,9 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
             return { ...returned, emailVerification: 'requested' as const };
           } catch (error) {
             clearResponse(input.context as OTPContext);
+            if (isAPIError(error) && error.body?.code === 'EMAIL_VERIFICATION_RESEND_LIMITED') {
+              return { ...returned, emailVerification: 'requested' as const };
+            }
             // Account creation is already committed. The normal native signup
             // body stays truthful; the explicit receipt lets the UI offer
             // resend without pretending code issuance or email delivery worked.

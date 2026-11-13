@@ -1,5 +1,6 @@
 import 'server-only';
 
+import { randomUUID } from 'node:crypto';
 import type { BetterAuthOptions } from 'better-auth';
 import type { EmailOTPOptions } from 'better-auth/plugins/email-otp';
 import { getEmailContent, getEmailVerificationCodeContent } from '../../email/copy';
@@ -63,5 +64,12 @@ export async function sendEmailVerificationOTP(
     verificationCode: data.otp,
     sentAt: new Date(),
   });
-  await sendEmail({ to: data.email, ...message, omitReplyTo: true });
+  const clientReference = randomUUID();
+  try {
+    await sendEmail({ to: data.email, ...message, omitReplyTo: true, clientReference });
+  } catch (error) {
+    // The Agent can look up this attempt even if its HTTP receipt was lost.
+    console.warn('Signup verification mail acceptance unconfirmed', { clientReference });
+    throw error;
+  }
 }

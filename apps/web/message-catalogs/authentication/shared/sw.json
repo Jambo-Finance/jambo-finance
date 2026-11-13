@@ -98,7 +98,7 @@
       "passkeyUnsupported": "Passkey haitumiki kwenye kivinjari au muunganisho huu. Tumia njia nyingine inayopatikana.",
       "passkeyPlatformUnavailable": "Uthibitishaji wa passkey wa kifaa hiki haupatikani kwenye kivinjari hiki. Unaweza kujaribu kifaa kingine au ufunguo wa usalama unaooana.",
       "passkeyChecking": "Tunaangalia upatikanaji wa passkey…",
-      "emailCodeDeliveryUnavailable": "Hatukuweza kuthibitisha kama msimbo umetumwa. Tafadhali omba msimbo mpya."
+      "emailCodeDeliveryUnavailable": "Hatukuweza kuthibitisha kama msimbo umetumwa. Angalia kikasha chako na folda ya barua taka. Ukiupata msimbo, uweke hapa."
     }
   }
 }

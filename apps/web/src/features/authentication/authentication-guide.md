@@ -903,9 +903,47 @@ A rejected provider/transport promise becomes a sanitized HTTP503 with `EMAIL_VE
 
 Signup is slightly different from resend: the account may already be committed when sending fails. The signup hook returns `emailVerification: 'delivery-unavailable'` rather than asking the browser to register the account again. Storage failures retain `unconfirmed`, and neutral duplicate signup retains `requested`. The existing duplicate-signup behavior and explicit resend for an existing verified account remain intact.
 
-The client path is `authentication-client.ts` → `flow-store.ts` → `screens.tsx`. The client maps the stable API code to `native.emailCodeDeliveryUnavailable`; the memory-only Zustand store records `delivery-unavailable`. Registration still moves to email verification, where that state produces a persistent inline alert. For resend, the local action error and persisted state share the same message and are deduplicated. While retrying, the old error is hidden and the button says “Requesting a code…”. Only an acknowledged successful response replaces the error with the ordinary notice and starts the30-second success cooldown. Rate-limit handling retains its existing priority and Retry-After behavior.
+The client path is `authentication-client.ts` → `flow-store.ts` → `screens.tsx`.
+The memory-only store records `delivery-unavailable`, and the verification
+screen shows an inline alert. The local action and persisted state share one
+message. The alert tells users to check inbox and spam and enter an arriving
+code. Provider acceptance never guarantees inbox delivery.
 
-The English message is “We could not confirm that your code was sent. Please request a new code.” The paired Swahili text is “Hatukuweza kuthibitisha kama msimbo umetumwa. Tafadhali omba msimbo mpya.” These are owned catalog entries, not hardcoded component text. The existing semantic error component supplies styling and `role=alert`. Selected Vale checks found no issues in the two new English units; this is not native Swahili approval.
+**November 13 resend follow-up.** Signup and every resend now start the UI
+cooldown, including uncertain responses. The store blocks repeat submissions
+and honors `Retry-After`. PostgreSQL independently enforces 30 seconds per
+normalized email under the existing advisory lock, in addition to Better Auth’s
+native per-IP limit. The reservation and code rotation commit together before
+delivery. A blocked request leaves the current code usable. Neutral resend and
+duplicate signup also reserve the cooldown without sending mail. A neutral
+reservation cannot suppress the first real signup. The existing `rate_limit`
+table stores an HMAC key in a separate namespace. The existing Neon runtime role
+has the necessary permissions. No schema change was needed. An uncertain mail
+send logs only the same opaque reference passed to the ZeptoMail Agent for
+correlation. The exact cause of the owner’s earlier missing receipt remains
+unconfirmed.
+
+Run `pnpm test authentication-client` and `pnpm --filter @jambo-finance/web
+test:auth email-otp`. This pass verified 321 offline and 35 native checks,
+including an accepted send with a lost response, a cross-IP resend, neutral
+signup and code verification after a blocked resend. Next.js type generation,
+TypeScript, scoped lint and the selected English Vale check passed. Native
+Swahili and live inbox acceptance remain open. Registration and both localized
+verification pages returned 200 on the configured ngrok host after it came back
+online. No live mail was sent. The isolated source copy and private PostgreSQL
+fixture were removed.
+
+**Live ngrok retest, November 13.** The existing verified development
+account received one OTP from the configured sender at 12:38 Pacific, as
+confirmed by the owner. The first request saved one code and returned 503
+`EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE` because the app could not confirm the
+mail handoff. Two immediate concurrent resends returned 429
+`EMAIL_VERIFICATION_RESEND_LIMITED` with 28 and 29 seconds in `Retry-After`.
+Read-only Neon checks confirmed the blocked requests preserved the same live
+code, account identity, verification status and credential counts. No code
+was submitted and no account was reset. The cause of the missing acceptance
+receipt remains unverified. The separate commit candidate passed 36 native
+OTP checks, 315 offline Auth checks, TypeScript and scoped lint.
 
 The redundant page was `/setup-complete`, not `/api/onboarding/status`. The status API still supplies current server facts used by onboarding and protected-resource admission. Required email, authenticator, exact recovery-batch acknowledgement and normal account/session checks are unchanged.
 
