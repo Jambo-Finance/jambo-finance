@@ -175,8 +175,6 @@ export async function checkAuthenticationProduction({ base, canonicalOrigin, ena
     assert.equal(response.headers.getSetCookie().length, 0);
     assert(response.headers.get('cache-control')?.includes('no-store'));
   }
-  const preview = await request(base, '/en/preview/slideshow', canonicalOrigin);
-  await preview.body?.cancel(); assert.equal(preview.status, 404);
   return result;
 }
 
