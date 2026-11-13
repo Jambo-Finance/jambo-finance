@@ -49,9 +49,8 @@ export async function createGeneralSupportRuntime(pool, { fixtureOwnerPool = poo
         resolveCurrentSession: runtime.resolveCurrentSession,
         recheckCurrentSession: runtime.recheckCurrentSession,
       }],
-      [sourcePath('server/authentication/session-access'), {
-        recheckSessionAccess: runtime.recheckSessionAccess,
-      }],
+      [sourcePath('server/authentication/session-access'), runtime],
+      [sourcePath('server/tax-filing-cases/case-lists'), runtime],
     ]);
     // Legacy G1b service tests deliberately isolate mail intent. Full G1c tests
     // opt into the actual writer, actual delivery tables and actual queue.

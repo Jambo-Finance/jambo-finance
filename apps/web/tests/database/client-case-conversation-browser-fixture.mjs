@@ -30,6 +30,7 @@ async function parentHandlers(runtime) {
     [file('server/database'), { getDatabase: () => runtime.database }],
     [file('server/authentication/current-session'), runtime],
     [file('server/authentication/session-access'), runtime],
+    [file('server/tax-filing-cases/case-lists'), runtime],
     [file('server/staff-session/policy-selection'), runtime],
     [file('server/staff-session/founder-evidence'), runtime],
     [file('server/staff-workspace/invitation-email'), { deliverStaffInvitation: async () => {
