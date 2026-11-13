@@ -349,6 +349,203 @@ native success result. The pinned plugin returns internal objects directly;
 normalizing them respects `returned:false` instead of accidentally publishing the
 new proof bindings or the existing private authenticator generation.
 
+### Native sign-in timing — November 13
+
+`factor-evidence.ts` reads PostgreSQL time, current generations and the bounded
+exact-one-verified-factor check in one statement after TOTP or recovery-code
+verification. The proof write still checks the exact session and fresh expiry.
+For a newly created passkey session, the proof write reads the clock from a
+single-row subquery. Both paths preserve newer proof and native rollback.
+
+| Warm flow through onboarding status | Median before → after | Sample p95 before → after | SQL statements before → after |
+| --- | ---: | ---: | ---: |
+| Password then TOTP | 6.592 s → 6.370 s | 7.301 s → 6.792 s | 76 → 74 |
+| Passkey options then verification | 3.039 s → 3.034 s | 4.482 s → 3.451 s | 36 → 35 |
+| TOTP verification alone | 3.332 s → 3.176 s | 4.048 s → 3.570 s | 39 → 37 |
+| Passkey verification alone | 2.009 s → 1.957 s | 2.813 s → 2.342 s | 24 → 23 |
+
+Base `8483f4d` and the factor-evidence candidate (SHA-256 prefix `166bd8f4d06b`)
+ran on the same development
+Neon branch and restricted pooled role, in sequential runs against two fresh
+scratch databases with the same migrations and grants. Each variant used two
+warmups and twelve measured trials per method. The original app pool and native
+handler ran in process with captured email and a software passkey. Timings
+exclude browser navigation, hardware prompts and compute wake. The sample p95
+is the slowest of twelve. Median password verification was 82 ms and warm pool
+checkout was under 1 ms per flow. Password, TOTP and status still use 28, 37
+and 9 statements. The trace measures client-side SQL elapsed time. It did not
+separately attribute live lock waits. Both scratch databases
+were dropped and their absence verified. Retained development records were
+outside the fixture.
+
+The follow-up uses two read-only challenge lookups. The first finds the account
+for the lock. The second runs under that lock and checks a single exact row,
+the current authenticator version, finite expiry and exact verified factor in
+one statement. Better Auth still verifies the code, counts failures, consumes
+the challenge and runs its native cleanup. The guard reads use the configured
+plain PostgreSQL identifiers without invoking that cleanup.
+
+Fresh sessions insert the sign-in policy and session reference in one statement
+using the returned policy ID. Better Auth still writes the native session. A
+missing reference insert rolls the transaction or savepoint back. Rotation
+keeps its parent checks and existing policy. The onboarding status query now
+checks expiry while reading setup facts after the session lock. Its final
+expiry check still runs separately before returning those facts.
+
+The local native statement counter compares `bca50cc` to the combined patch,
+including the earlier proof and challenge work. Both runs use the same
+disposable PostgreSQL fixture with rate limiting disabled by the fixture.
+
+| Native request | Baseline → combined |
+| --- | ---: |
+| Password submission | 26 → 25 |
+| TOTP verification | 37 → 29 |
+| Passkey options | 1 → 1 |
+| Passkey verification | 22 → 20 |
+| Onboarding status | One fewer statement in the transaction |
+
+The combined patch passed 167 native checks, 19 onboarding fixture tests,
+22 session-reference checks, 314 offline Auth checks, TypeScript and scoped
+lint. The private local fixtures and source copies were removed after verification.
+
+#### Combined queries on Neon — November 13
+
+Both variants used base `bca50cc` and the previously measured factor-evidence
+change. The candidate added only the five Auth files for the challenge, session
+metadata and status combinations. The real app pool and native Better Auth
+handlers used two disposable databases on the same existing Neon branch, with
+identical migrations and restricted grants. Native database rate limiting was
+enabled. Both databases were dropped and their absence verified.
+
+| Request or flow | Median before → after | Sample p95 before → after | SQL before → after |
+| --- | ---: | ---: | ---: |
+| Password + TOTP through status | 6.343 s → 5.738 s | 6.799 s → 6.256 s | 74 → 66 |
+| Password | 2.437 s → 2.370 s | 2.713 s → 2.527 s | 28 → 27 |
+| TOTP verification | 3.130 s → 2.639 s | 3.382 s → 2.974 s | 37 → 31 |
+| Passkey through status | 2.977 s → 2.799 s | 3.187 s → 3.015 s | 35 → 33 |
+| Passkey options | 0.253 s → 0.251 s | 0.431 s → 0.262 s | 3 → 3 |
+| Passkey verification | 1.919 s → 1.833 s | 2.059 s → 2.032 s | 23 → 22 |
+| Status after TOTP | 0.747 s → 0.668 s | 0.982 s → 0.872 s | 9 → 8 |
+| Status after passkey | 0.761 s → 0.671 s | 0.938 s → 0.874 s | 9 → 8 |
+
+Node 26.13.0, two warmups and 12 measured trials per method and variant.
+Sample p95 is the slowest observation. Passkeys came in below three seconds
+in 7/12 before and 11/12 after. Password + TOTP had 0/12 in both. Candidate
+median SQL elapsed time was 5.618 s for password + TOTP and 2.783 s for
+passkeys. Pool checkout was under 1 ms in both medians. Timings include native
+request work and status through in-process dispatch. Browser navigation,
+physical device interaction and Neon wake were outside the measurement.
+
+#### Better Auth Drizzle joins — November 13
+
+The database factory supplies the existing Auth schema to Drizzle on the same
+pg pool. The existing transaction type still derives from that factory, so
+joined reads use the active Drizzle transaction without a cast or another
+connection. Better Auth enables native joins when the user, account and session
+query models are available. Injected schema-less fixtures retain separate reads.
+In the native race fixture, which disables its limiter, password submission
+uses 22 statements, TOTP 29, passkey options one, passkey verification 20 and
+status seven. The regression checks both factor paths and caps each query count.
+
+The warm Neon comparison used the preceding combined-query implementation as
+the baseline. Both variants ran against temporary databases on the existing
+development branch, with the runtime role, native rate limits, and two warmups
+plus 12 timed trials per method and variant on Node 26.13.0. The timings include
+the final Auth status read. They exclude browser navigation, the physical
+passkey prompt and Neon wake. Both temporary databases were dropped and their
+absence was verified.
+
+| Path | Median before → after | Slowest before → after | SQL statements before → after |
+| --- | ---: | ---: | ---: |
+| Password + TOTP through status | 5.651 s → 5.453 s | 5.824 s → 5.772 s | 66 → 62 |
+| Password | 2.343 s → 2.096 s | 2.540 s → 2.589 s | 27 → 24 |
+| TOTP verification | 2.589 s → 2.621 s | 2.798 s → 2.827 s | 31 → 31 |
+| Passkey through status | 2.767 s → 2.689 s | 2.989 s → 3.181 s | 33 → 32 |
+| Status after TOTP | 0.666 s → 0.583 s | 0.690 s → 0.749 s | 8 → 7 |
+| Status after passkey | 0.670 s → 0.588 s | 0.680 s → 0.831 s | 8 → 7 |
+
+Passkey options and verification stayed at three and 22 statements respectively.
+Passkeys were under three seconds in 12/12 baseline and 11/12 candidate trials.
+Password + TOTP was under three seconds in 0/12 trials in each variant. Warm pool
+checkout medians were below 0.5 ms. The 31 statements in TOTP verification
+remain the largest batch of database calls in sign-in.
+
+Use `pnpm test authentication-client` for offline Auth checks and
+`pnpm --filter @jambo-finance/web test:auth challenges` or `test:auth passkeys`
+for the query-budget and native proof regressions. The ten disposable native
+sections passed 257 checks, the offline suite passed 314, and the focused
+onboarding and session-reference runs passed. The earlier isolated Auth browser
+modal run passed seven checks. Next.js type generation, TypeScript and scoped
+lint passed. Temporary fixtures and timing output were removed after recording
+these results.
+
+#### Sign-in round-trip budget — November 13
+
+The targets are at most 2 s for each password and TOTP step, 3 s for the
+combined password/TOTP flow and 1.5 s for passkey sign-in. Use the full Auth
+flow through status for comparison and report the slowest sample. Time the
+browser/device interaction separately. On the same Neon development endpoint,
+eight independent parameterized reads on one warm TLS connection took
+667 ms median and 688 ms maximum sequentially, versus 86 ms median and 90 ms
+maximum when pipelined. Eight measured batches per mode followed two warmups.
+This measured transport on independent reads; it made no sign-in changes.
+
+The dedicated Auth pages opt into an `onboardingStatus` receipt on successful
+pending TOTP or passkey sign-in. The proof transaction projects setup status
+for the exact new session after saving evidence, and publishes it after commit.
+The client checks factor and native identity, plus the native session ID on
+passkey, before publishing the status. It uses the existing status read for
+missing or invalid receipts. Embedded and explicit reauthentication flows
+keep their existing reads. Resource admission still owns its own authorization.
+
+Challenge ownership discovery takes the user lock in one statement. A fresh
+read after any wait supplies exact native factor and challenge rows. Consumption
+uses one `DELETE … RETURNING` with the latest matching row and PostgreSQL expiry.
+Better Auth still verifies TOTP and WebAuthn, enforces attempt and account budgets,
+and creates the session and cookies. Fresh session creation reuses the account
+lock and its database time, retaining its savepoint and the separate rotation
+checks. Better Auth selects rate-limit IP/path keys and quotas. Its custom
+storage uses one atomic UPSERT on admission, preserves the deadline on denial,
+and schedules bounded expiry cleanup outside the response. The existing grants
+and schema suffice.
+
+| Warm path | SQL baseline → final | Median baseline → final | Slowest baseline → final |
+| --- | ---: | ---: | ---: |
+| Password + TOTP through status | 62 → 33 | 5.314 s → 2.827 s | 5.428 s → 2.951 s |
+| Password | 24 → 18 | 2.102 s → 1.579 s | 1.656 s final |
+| TOTP | 31 → 15 | 2.615 s → 1.248 s | 1.353 s final |
+| Passkey through status | 32 → 15 | 2.704 s → 1.256 s | 2.779 s → 1.277 s |
+
+Before combining the session clock and rate limiter, the intermediate
+candidate used 37 and 18 statements, with medians of 3.169 and 1.519 s and
+maxima of 3.228 and 1.601 s. The final candidate passed both ceilings in all
+12 trials. Each variant ran two warmups and 12 timed trials per factor,
+alternating flows on the same existing Neon development endpoint with TLS,
+the restricted runtime role, native rate rules, Better Auth 1.7.19, and Node
+26.13.0. The in-process handlers used signed cookies, synthetic TOTP, and a
+software passkey. All final receipts matched separate signed-cookie status
+reads after timing. The benchmark excludes browser and tunnel transport,
+physical device interaction, Neon wake, and simultaneous-flow load.
+
+The maintained native test selection passed 261 PostgreSQL checks, including
+password reset overlap, replay, failed commit without a cookie or receipt,
+passkey removal, revocation, and concurrent database quota admission. Offline
+Auth passed 322 checks and the session-reference section passed 22. Next type
+generation, full isolated web TypeScript and scoped lint passed. The TypeScript
+run used fresh Mail declarations from the isolated copy. Owned Neon databases
+and local fixtures were removed after verifying cleanup.
+The scoped commit candidate was checked separately from the composed timing
+tree. It passed 259 native PostgreSQL checks, 315 offline Auth checks, 22
+session-reference checks, 19 onboarding checks, Next.js type generation, web
+TypeScript and scoped lint. The isolated fixtures were removed.
+
+[Neon latency guidance](https://neon.com/blog/how-to-minimise-the-impact-of-database-latency) ·
+[Better Auth adapter contract](https://better-auth.com/docs/guides/create-a-db-adapter#consumeone-method) ·
+[Better Auth rate limiting](https://better-auth.com/docs/concepts/rate-limit) ·
+[PostgreSQL transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html).
+
+### Passkey enrollment and management
+
 Registration options and registration verification both require current resource
 admission. `server.ts` lazily imports `passkey-enrollment-access.ts`, which resolves
 the supported current-session binding before the transaction. Under the user lock,

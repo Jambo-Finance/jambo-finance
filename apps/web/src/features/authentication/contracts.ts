@@ -19,6 +19,9 @@ export type AuthenticationScreen =
 
 export type PasskeySignInOptions = Readonly<{ preferNearbyDevice?: boolean }>;
 
+export const onboardingStatusRequestHeader = 'x-jambo-finance-onboarding-status';
+export const emailVerificationResendCooldownSeconds = 30;
+
 export type AuthenticationMessage =
   | 'native.requestError' | 'native.registrationRestricted' | 'native.invalidCredentials' | 'native.passwordRequired'
   | 'native.passwordInvalid'

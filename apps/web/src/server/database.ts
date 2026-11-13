@@ -2,6 +2,7 @@ import 'server-only';
 
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
+import * as authenticationSchema from '../database/authentication';
 
 function createDatabase() {
   const connectionString = process.env.DATABASE_URL;
@@ -21,7 +22,7 @@ function createDatabase() {
     console.error('PostgreSQL idle connection error:', error.code ?? 'UNKNOWN');
   });
 
-  return drizzle({ client: pool });
+  return drizzle({ client: pool, schema: authenticationSchema });
 }
 
 type Database = ReturnType<typeof createDatabase>;

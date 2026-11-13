@@ -5,12 +5,12 @@ import type { passkey as passkeyPlugin } from '@better-auth/passkey';
 import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { parseSessionOutput, parseUserOutput } from 'better-auth/db';
-import { and, eq } from 'drizzle-orm';
-import { passkey, user } from '../../database/authentication';
+import { and, eq, getTableColumns, sql } from 'drizzle-orm';
+import { passkey, session, user } from '../../database/authentication';
 import { isWebAuthnCredentialId, type PasskeyRemovalSignal } from '../../features/authentication/passkey-management-contract';
-import { getDatabase } from '../database';
-import { savePasskeyVerificationEvidence } from './factor-evidence';
-import type { AuthenticationTransaction, RunAuthenticationTransaction } from './transaction-scope';
+import { addSignInAccountSetupStatus, requestsSignInAccountSetupStatus, savePasskeyVerificationEvidence } from './factor-evidence';
+import { canBatchSignInVerification, consumeSignInVerification } from './sign-in-challenge';
+import type { AuthenticationTransaction, RunAuthenticationTransaction, WithFreshSignInAccount } from './transaction-scope';
 
 type Plugin = ReturnType<typeof passkeyPlugin>;
 type AuthContext = Awaited<Auth['$context']>;
@@ -67,41 +67,78 @@ export function guardPasskeyOperations(
   plugin: Plugin,
   runTransaction: RunAuthenticationTransaction,
   prepareEnrollment: PreparePasskeyEnrollment,
+  withFreshSignInAccount?: WithFreshSignInAccount,
 ): Plugin {
   const endpoints = plugin.endpoints;
+  const readAuthenticationChallenge = createAuthMiddleware(request => request.getSignedCookie(
+    request.context.createAuthCookie(plugin.options?.advanced?.webAuthnChallengeCookie ?? 'better-auth-passkey').name,
+    request.context.secret,
+  ));
 
   async function authenticate(input?: Parameters<typeof endpoints.verifyPasskeyAuthentication>[0]) {
     const context = requireContext(input);
     try {
       const response = record(input?.body) && record(input.body.response) ? input.body.response : null;
       if (typeof response?.id !== 'string' || !response.id || response.id.length > 4096) throw rejected();
-      // This first lookup discovers lock ownership only. It cannot authorize or
-      // identify the final credential; the exact row is reread under the lock.
-      const [candidate] = await getDatabase().select({ id: passkey.id, userId: passkey.userId })
-        .from(passkey).where(eq(passkey.credentialID, response.id));
-      if (!candidate) throw rejected();
+      const credentialId = response.id;
+      const challengeRequest = { context, headers: input?.headers, request: input?.request };
+      const challengeIdentifier = await readAuthenticationChallenge(challengeRequest);
       return await runTransaction(async transaction => {
-        const [account] = await transaction.select({ id: user.id }).from(user)
-          .where(eq(user.id, candidate.userId)).for('no key update');
+        // The joined lookup identifies and locks the account only. A second
+        // statement gets a fresh credential snapshot after any account wait.
+        const [account] = await transaction.select(getTableColumns(user)).from(user)
+          .innerJoin(passkey, eq(passkey.userId, user.id)).where(eq(passkey.credentialID, credentialId))
+          .for('no key update', { of: user });
         if (!account) throw rejected();
-        const [credential] = await transaction.select({ id: passkey.id }).from(passkey).where(and(
-          eq(passkey.id, candidate.id), eq(passkey.userId, candidate.userId),
-          eq(passkey.credentialID, response.id as string),
+        const [lockedCredential] = await transaction.select({
+          ...getTableColumns(passkey),
+          checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
+        }).from(passkey).where(and(
+          eq(passkey.userId, account.id), eq(passkey.credentialID, credentialId),
         )).for('no key update');
-        if (!credential) throw rejected();
+        if (!lockedCredential) throw rejected();
+        const { checkedAt, ...credential } = lockedCredential;
         // Native challenge consumption, signature/UV verification, counter,
         // session/reference/policy creation and proof share this transaction.
-        const result = await endpoints.verifyPasskeyAuthentication({
-          ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
-        });
+        const adapter = context.internalAdapter;
+        const databaseAdapter = context.adapter;
+        let result: NativeResult;
+        try {
+          // Dispatch gives each request its own context. Keep native WebAuthn
+          // verification, replacing just the signed challenge's database consume.
+          if (challengeIdentifier && canBatchSignInVerification(context.options)) {
+            context.internalAdapter = {
+              ...adapter,
+              consumeVerificationValue: identifier => identifier === challengeIdentifier
+                ? consumeSignInVerification(transaction, identifier) : adapter.consumeVerificationValue(identifier),
+              findUserById: async id => id === account.id ? account : adapter.findUserById(id),
+            };
+            const findOne: typeof databaseAdapter.findOne = async <T>(request: Parameters<typeof databaseAdapter.findOne>[0]) => {
+              const [filter] = request.where;
+              if (request.model === 'passkey' && !request.select && !request.join && request.where.length === 1
+                && filter.field === 'credentialID' && filter.value === credentialId
+                && (!filter.operator || filter.operator === 'eq')) return credential as T;
+              return databaseAdapter.findOne<T>(request);
+            };
+            context.adapter = { ...databaseAdapter, findOne };
+          }
+          const verify = () => endpoints.verifyPasskeyAuthentication({
+            ...input!, asResponse: false, returnHeaders: true, returnStatus: true,
+          });
+          result = await (withFreshSignInAccount ? withFreshSignInAccount(transaction, account.id, checkedAt, verify) : verify());
+        } finally {
+          context.internalAdapter = adapter;
+          context.adapter = databaseAdapter;
+        }
         await savePasskeyVerificationEvidence(transaction, result.response, context, credential.id);
-        if (!record(result.response) || !record(result.response.session) || !record(result.response.user)) throw rejected();
-        return { ...result, response: {
+        if (!record(result.response) || !record(result.response.session) || !record(result.response.user) || !context.newSession) throw rejected();
+        const responseBody = {
           ...result.response,
-          session: parseSessionOutput(context.options, result.response.session),
-          user: parseUserOutput(context.options, result.response.user),
-        } };
-      });
+          session: parseSessionOutput(context.options, context.newSession.session),
+          user: parseUserOutput(context.options, context.newSession.user),
+        };
+        return { ...result, response: await addSignInAccountSetupStatus(responseBody, context, transaction, input?.request, 'passkey') };
+      }, { requireOutermostTransaction: requestsSignInAccountSetupStatus(input?.request) });
     } catch (error) {
       // A failed native transaction must not publish the cookie it staged.
       context.newSession = null;

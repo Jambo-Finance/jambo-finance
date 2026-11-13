@@ -4,7 +4,10 @@ import type { Auth } from 'better-auth';
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api';
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { session, twoFactor, user } from '../../database/authentication';
+import { onboardingStatusRequestHeader } from '../../features/authentication/contracts';
 import type { getDatabase } from '../database';
+import { readVerifiedSignInSetupStatus } from './account-setup';
+import type { AuthenticationTransaction } from './transaction-scope';
 
 export const factorVerificationMethods = {
   '/two-factor/verify-totp': 'totp',
@@ -27,6 +30,28 @@ const recordedAuthenticatorRequests = new WeakMap<
   VerificationContext,
   string
 >();
+
+export function requestsSignInAccountSetupStatus(request: Request | undefined): boolean {
+  return request?.method === 'POST' && request.headers.get(onboardingStatusRequestHeader) === '1';
+}
+
+export async function addSignInAccountSetupStatus(
+  result: unknown,
+  context: VerificationContext,
+  transaction: AuthenticationTransaction,
+  request: Request | undefined,
+  factor: 'totp' | 'passkey',
+): Promise<unknown> {
+  // Only the native sign-in wrappers call this, after writing factor evidence
+  // for the new session. They publish the envelope only after outer commit.
+  if (!requestsSignInAccountSetupStatus(request) || !isRecord(result)) return result;
+  const verifiedSession = context.newSession?.session;
+  if (!verifiedSession || verifiedSession.factorMethod !== factor
+    || !isRecord(result.user) || result.user.id !== verifiedSession.userId) return result;
+
+  const onboardingStatus = await readVerifiedSignInSetupStatus(transaction, verifiedSession, factor);
+  return onboardingStatus ? { ...result, onboardingStatus } : result;
+}
 
 async function saveSessionEvidence(
   path: string,
@@ -76,16 +101,6 @@ async function saveSessionEvidence(
   const verifiedSession =
     context.newSession?.session ??
     (verificationMethod !== 'passkey' ? previousSession : undefined);
-  // The database is the policy clock, including when Node and Neon run on
-  // different machines. Read it after native verification and its lock waits.
-  const [clock] = await database.select({
-    checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
-  }).from(user).where(eq(user.id, result.user.id));
-  const verifiedAt = clock?.checkedAt;
-  if (!(verifiedAt instanceof Date) || !Number.isFinite(verifiedAt.getTime())) {
-    throw new APIError('UNAUTHORIZED', { code: 'FACTOR_SESSION_NOT_AVAILABLE' });
-  }
-
   if (
     !verifiedSession ||
     typeof responseToken !== 'string' ||
@@ -96,7 +111,6 @@ async function saveSessionEvidence(
         responseSession?.userId !== verifiedSession.userId)) ||
     !(verifiedSession.expiresAt instanceof Date) ||
     !Number.isFinite(verifiedSession.expiresAt.getTime()) ||
-    verifiedSession.expiresAt <= verifiedAt ||
     (responseToken !== verifiedSession.token &&
       !(
         verificationMethod === 'totp' &&
@@ -111,10 +125,12 @@ async function saveSessionEvidence(
     });
   }
 
-  // An overlapping request must not replace newer proof with an older pair.
-  const verificationTimestamp = sql`${verifiedAt.toISOString()}::timestamptz`;
-  const hasNewerEvidence = sql`${session.factorVerifiedAt} > ${verificationTimestamp}`;
-  const connection = database;
+  // Sample the PostgreSQL clock after native verification and its lock waits.
+  // In the passkey path the verifier just created this session on our locked
+  // transaction. The volatile clock in this subquery is evaluated once per row.
+  const passkeyClock = database.select({ checkedAt: sql<Date>`clock_timestamp()`.as('checked_at') })
+    .from(user).where(eq(user.id, result.user.id)).as('factor_clock');
+  let verificationTimestamp = sql`date_trunc('milliseconds', ${passkeyClock.checkedAt})`;
   let authenticatorVersion: string | null = null;
   let recoveryCodesVersion: string | null = null;
   if (verificationMethod === 'passkey') {
@@ -124,22 +140,42 @@ async function saveSessionEvidence(
       throw new APIError('INTERNAL_SERVER_ERROR', { code: 'FACTOR_EVIDENCE_NOT_SAVED' });
     }
   } else {
-    const [account] = await connection.select({
+    // Read the post-verification state, including TOTP enrollment changes, in
+    // one snapshot. A second row invalidates the proof even if it is pending.
+    const [account] = await database.select({
+      checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
       version: user.authenticatorVersion,
       recoveryVersion: user.recoveryCodesVersion,
       enabled: user.twoFactorEnabled,
+      hasOneVerifiedFactor: sql<boolean>`(
+        SELECT count(*) = 1 AND bool_and(factors.verified IS TRUE)
+        FROM (
+          SELECT ${twoFactor.verified} AS verified FROM ${twoFactor}
+          WHERE ${twoFactor.userId} = ${result.user.id} LIMIT 2
+        ) AS factors
+      )`,
     }).from(user).where(eq(user.id, result.user.id));
-    const factors = await connection.select({ verified: twoFactor.verified })
-      .from(twoFactor).where(eq(twoFactor.userId, result.user.id)).limit(2);
+    const verifiedAt = account?.checkedAt;
     if (!account?.version?.trim() || account.enabled !== true
-      || factors.length !== 1 || factors[0].verified !== true
+      || account.hasOneVerifiedFactor !== true
+      || !(verifiedAt instanceof Date) || !Number.isFinite(verifiedAt.getTime())
+      || verifiedSession.expiresAt <= verifiedAt
       || (verificationMethod === 'recovery-code' && !account.recoveryVersion?.trim())) {
       throw new APIError('UNAUTHORIZED', { code: 'FACTOR_SESSION_NOT_AVAILABLE' });
     }
+    verificationTimestamp = sql`${verifiedAt.toISOString()}::timestamptz`;
     authenticatorVersion = account.version;
     recoveryCodesVersion = verificationMethod === 'recovery-code' ? account.recoveryVersion : null;
   }
-  const [evidence] = await connection
+  // Keep the entire tuple when an overlapping request has saved newer proof.
+  const hasNewerEvidence = sql`${session.factorVerifiedAt} > ${verificationTimestamp}`;
+  const currentSession = and(
+    eq(session.id, verifiedSession.id),
+    eq(session.token, verifiedSession.token),
+    eq(session.userId, result.user.id),
+    gt(session.expiresAt, sql`clock_timestamp()`),
+  );
+  const write = database
     .update(session)
     .set({
       factorMethod: sql`CASE WHEN ${hasNewerEvidence}
@@ -152,19 +188,13 @@ async function saveSessionEvidence(
         THEN ${session.factorRecoveryCodesVersion} ELSE ${recoveryCodesVersion} END`,
       factorPasskeyId: sql`CASE WHEN ${hasNewerEvidence}
         THEN ${session.factorPasskeyId} ELSE ${verifiedPasskeyId ?? null} END`,
-    })
-    .where(
-      and(
-        eq(session.id, verifiedSession.id),
-        eq(session.token, verifiedSession.token),
-        eq(session.userId, result.user.id),
-        gt(session.expiresAt, sql`clock_timestamp()`),
-      ),
-    )
-    .returning({
-      factorMethod: session.factorMethod,
-      factorVerifiedAt: session.factorVerifiedAt,
-    })
+    });
+  const proofFields = { factorMethod: session.factorMethod, factorVerifiedAt: session.factorVerifiedAt };
+  const guardedWrite = verificationMethod === 'passkey'
+    ? write.from(passkeyClock).where(and(currentSession,
+      sql`${verifiedSession.expiresAt.toISOString()}::timestamptz > ${verificationTimestamp}`)).returning(proofFields)
+    : write.where(currentSession).returning(proofFields);
+  const [evidence] = await guardedWrite
     .catch(() => {
       throw new APIError('INTERNAL_SERVER_ERROR', {
         code: 'FACTOR_EVIDENCE_NOT_SAVED',

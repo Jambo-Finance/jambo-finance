@@ -126,6 +126,40 @@ export function parseOnboardingStatus(value: unknown): AccountSetupStatus {
   };
 }
 
+function parseSignInStatusReceipt(
+  response: unknown,
+  factor: 'totp' | 'passkey',
+  expectedEmail?: string,
+): AuthenticatedStatus | undefined {
+  if (!record(response) || !record(response.user)) return undefined;
+  try {
+    const status = parseOnboardingStatus(response.onboardingStatus);
+    if (status.state !== 'authenticated' || status.session.factorMethod !== factor
+      || status.account.id !== response.user.id || status.account.email !== response.user.email
+      || (expectedEmail && status.account.email.toLowerCase() !== expectedEmail.toLowerCase())) return undefined;
+    // Passkey verification returns the native session. Pending TOTP returns
+    // only its token and user, so its status session ID comes from the server.
+    if (factor === 'passkey' && (!record(response.session)
+      || response.session.id !== status.session.id || response.session.userId !== status.account.id)) return undefined;
+    return status;
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesSignInStatus(
+  status: AccountSetupStatus,
+  response: unknown,
+  factor: 'totp' | 'passkey',
+  expectedEmail?: string,
+): status is AuthenticatedStatus {
+  if (status.state !== 'authenticated' || status.session.factorMethod !== factor
+    || (expectedEmail && status.account.email.toLowerCase() !== expectedEmail.toLowerCase())) return false;
+  if (!record(response)) return true;
+  return (!record(response.user) || !text(response.user.id) || response.user.id === status.account.id)
+    && (!record(response.session) || !text(response.session.id) || response.session.id === status.session.id);
+}
+
 export function manualAuthenticatorKey(uri: string): string {
   const parsed = new URL(uri);
   const secret = parsed.searchParams.get('secret');
@@ -177,6 +211,7 @@ export function createAuthenticationFlowStore(options: {
   acknowledge(version: string): Promise<AuthenticationRequestResult>;
   callbackURL: string;
   initialStatus?: AccountSetupStatus;
+  preferSignInStatusReceipt?: boolean;
   initialScreen?:
     | 'registration'
     | 'sign-in'
@@ -213,7 +248,7 @@ export function createAuthenticationFlowStore(options: {
     sessionId: string;
     batchVersion: string | null;
   };
-  type StatusReadPurpose = 'operation' | 'refresh';
+  type StatusReadPurpose = 'operation' | 'refresh' | 'sign-in';
   function reconcile(
     status: AccountSetupStatus,
     rotation: EnrollmentRotation | undefined,
@@ -279,6 +314,7 @@ export function createAuthenticationFlowStore(options: {
         screen = nextScreen(status);
       }
     }
+    if (purpose === 'sign-in' && status.state === 'authenticated') screen = nextScreen(status);
     // Publish current facts and their refresh-selected screen together. A
     // subscriber's newer navigation must not face a later old routing update.
     update({
@@ -286,6 +322,7 @@ export function createAuthenticationFlowStore(options: {
       screen,
       emailHint,
       challengePending,
+      ...(purpose === 'sign-in' ? { reauthenticating: false } : {}),
       batch,
       loading: false,
       unavailable: false,
@@ -303,11 +340,13 @@ export function createAuthenticationFlowStore(options: {
     epoch = revision,
     rotation?: EnrollmentRotation,
     purpose: StatusReadPurpose = 'operation',
+    acceptsStatus?: (status: AccountSetupStatus) => boolean,
   ): Promise<AccountSetupStatus | undefined> {
     const ticket = ++readRevision;
     try {
       const status = parseOnboardingStatus(await options.readStatus());
       if (epoch !== revision || ticket !== readRevision) return undefined;
+      if (acceptsStatus && !acceptsStatus(status)) return undefined;
       reconcile(status, rotation, purpose);
       return status;
     } catch {
@@ -378,16 +417,33 @@ export function createAuthenticationFlowStore(options: {
   ): status is AuthenticatedStatus {
     return status?.state === 'authenticated' && status.account.id === id;
   }
+  function signInStatusReceiptOptions() {
+    return options.preferSignInStatusReceipt && !getSnapshot().reauthenticating
+      ? { preferSignInStatusReceipt: true } as const
+      : undefined;
+  }
   async function confirmedSignIn(
     epoch: number,
     result: AuthenticationRequestResult,
     factor?: 'totp' | 'passkey' | 'recovery-code',
   ) {
+    if (epoch !== revision) return failed('native.requestUnconfirmed');
     if (result.error)
       return nativeFailure(
         result,
         factor === 'passkey' ? 'passkey-sign-in' : factor ? 'challenge' : 'credentials',
       );
+    if (signInStatusReceiptOptions() && (factor === 'totp' || factor === 'passkey')) {
+      const expectedEmail = factor === 'totp' ? getSnapshot().emailHint : undefined;
+      const receipt = parseSignInStatusReceipt(result.data, factor, expectedEmail);
+      if (receipt) {
+        reconcile(receipt, undefined, 'sign-in');
+        return success;
+      }
+      const status = await awaitCurrent(epoch, readCurrent(epoch, undefined, 'sign-in',
+        status => matchesSignInStatus(status, result.data, factor, expectedEmail)));
+      return status ? success : failed('native.requestUnconfirmed');
+    }
     const status = await awaitCurrent(epoch, readCurrent(epoch));
     if (
       status?.state !== 'authenticated' ||
@@ -605,7 +661,7 @@ export function createAuthenticationFlowStore(options: {
           const result = await awaitCurrent(
             epoch,
             method === 'totp'
-              ? options.client.verifyTotp(code)
+              ? options.client.verifyTotp(code, signInStatusReceiptOptions())
               : options.client.verifyRecoveryCode(code),
           );
           if (result.error) {
@@ -637,7 +693,7 @@ export function createAuthenticationFlowStore(options: {
           clearSecrets();
           const result = await awaitCurrent(
             epoch,
-            options.client.signInWithPasskey(preference),
+            options.client.signInWithPasskey(preference, signInStatusReceiptOptions()),
           );
           return confirmedSignIn(epoch, result, 'passkey');
         },

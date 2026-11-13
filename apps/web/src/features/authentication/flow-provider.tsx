@@ -9,7 +9,7 @@ import { readAuthenticationResponse } from './authentication-response';
 import type { AccountSetupStatus } from './contracts';
 import { createAuthenticationFlowStore, manualAuthenticatorKey } from './flow-store';
 
-export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, refreshOncePerReturn = false, refreshOnForeground = true, onComplete, onSignOut, onSessionChange }: {
+export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, refreshOncePerReturn = false, refreshOnForeground = true, preferSignInStatusReceipt = false, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
@@ -20,6 +20,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   completeExistingSession?: boolean;
   refreshOncePerReturn?: boolean;
   refreshOnForeground?: boolean;
+  preferSignInStatusReceipt?: boolean;
   onComplete?: (status: AccountSetupStatus) => void;
   onSignOut?: () => void;
   onSessionChange?: (status: AccountSetupStatus | null) => void;
@@ -38,6 +39,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       client,
       initialScreen,
       initialStatus,
+      preferSignInStatusReceipt,
       callbackURL: verificationReturnPath === '/' ? `${origin}/?onboarding=sign-in` : `${origin}${verificationReturnPath}`,
       async readStatus() {
         const response = await fetch(`${origin}/api/onboarding/status`, {
@@ -93,7 +95,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   async function signInAndContinue(work: () => Promise<Awaited<ReturnType<typeof store.signIn>>>) {
     const result = await invalidating(work);
     // A password-only challenge and unfinished onboarding cannot complete here.
-    // The store already reread the server after native sign-in/factor success.
+    // The store already confirmed the server's setup status for this sign-in.
     if (result.ok) completeCurrentSession();
     return result;
   }

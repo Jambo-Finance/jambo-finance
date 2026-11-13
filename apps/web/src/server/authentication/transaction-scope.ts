@@ -11,9 +11,20 @@ export type RunAuthenticationTransaction = <Result>(
   work: (transaction: AuthenticationTransaction) => Promise<Result>,
   options?: { requireOutermostTransaction?: boolean },
 ) => Promise<Result>;
+export type WithFreshSignInAccount = <Result>(
+  transaction: AuthenticationTransaction,
+  accountId: string,
+  checkedAt: Date,
+  work: () => Promise<Result>,
+) => Promise<Result>;
 
 export function createAuthenticationTransactionScope(database: Database) {
   const transactionScope = new AsyncLocalStorage<AuthenticationTransaction>();
+  const freshSignInAccount = new AsyncLocalStorage<{
+    transaction: AuthenticationTransaction;
+    accountId: string;
+    checkedAt: Date;
+  }>();
 
   const runAuthenticationTransaction: RunAuthenticationTransaction = async (
     work,
@@ -49,5 +60,17 @@ export function createAuthenticationTransactionScope(database: Database) {
     },
   });
 
-  return { databaseWithTransactionScope, runAuthenticationTransaction };
+  const withFreshSignInAccount: WithFreshSignInAccount = (transaction, accountId, checkedAt, work) => {
+    if (transactionScope.getStore() !== transaction) throw new Error('Expected the active authentication transaction.');
+    return freshSignInAccount.run({ transaction, accountId, checkedAt }, work);
+  };
+
+  function readFreshSignInAccountClock(accountId: string) {
+    const lock = freshSignInAccount.getStore();
+    return lock?.accountId === accountId && lock.transaction === transactionScope.getStore()
+      ? lock.checkedAt : undefined;
+  }
+
+  return { databaseWithTransactionScope, runAuthenticationTransaction,
+    withFreshSignInAccount, readFreshSignInAccountClock };
 }

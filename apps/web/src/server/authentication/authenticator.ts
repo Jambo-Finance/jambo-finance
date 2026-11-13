@@ -11,18 +11,25 @@ import {
   type AuthenticatorUserState,
 } from './challenge-issuance';
 import {
+  addSignInAccountSetupStatus,
+  requestsSignInAccountSetupStatus,
   saveAuthenticatorVerificationEvidence,
   type AuthenticatorVerificationPath,
 } from './factor-evidence';
 import {
+  canBatchSignInVerification,
   challengeUnavailable,
+  consumeSignInVerification,
   isExpectedChallengeRejection,
-  readSignInChallenge,
+  lockSignInChallengeAccount,
+  readSignInChallengeIdentifier,
   requireCurrentSignInChallenge,
+  withVerifiedAuthenticatorRead,
 } from './sign-in-challenge';
 import type {
   AuthenticationTransaction as Transaction,
   RunAuthenticationTransaction,
+  WithFreshSignInAccount,
 } from './transaction-scope';
 
 type AuthContext = Awaited<Auth['$context']>;
@@ -90,6 +97,7 @@ export function serializeAuthenticatorOperations(
     userId: string,
     work: () => Promise<Result>,
   ) => Promise<Result>,
+  withFreshSignInAccount?: WithFreshSignInAccount,
 ) {
   async function withUserLock<Result>(
     userId: string,
@@ -202,41 +210,62 @@ export function serializeAuthenticatorOperations(
       setRequestCookie(headers, context.authCookies.sessionToken.name, '');
       context.session = null;
       const challengeRequest = { context, headers, request: input.request };
-      const challenge = await readSignInChallenge(challengeRequest);
+      const identifier = await readSignInChallengeIdentifier(challengeRequest);
 
-      const outcome = await withUserLock<ChallengeOutcome>(
-        challenge.accountId,
-        async (transaction, account) => {
-          await requireCurrentSignInChallenge(
-            context,
+      const outcome = await runAuthenticationTransaction<ChallengeOutcome>(
+        async (transaction) => {
+          const account = await lockSignInChallengeAccount(transaction, identifier);
+          if (account?.twoFactorEnabled !== true) throw challengeUnavailable();
+          const challenge = { identifier, accountId: account.id };
+          const { current: currentChallenge, factor, checkedAt } = await requireCurrentSignInChallenge(
+            transaction,
             challenge,
-            account?.authenticatorVersion,
+            account.authenticatorVersion,
           );
-          const factors = await transaction
-            .select({ verified: authenticator.verified })
-            .from(authenticator)
-            .where(eq(authenticator.userId, challenge.accountId))
-            .limit(2);
 
-          if (
-            account?.twoFactorEnabled !== true ||
-            factors.length !== 1 ||
-            factors[0].verified !== true
-          ) {
-            throw challengeUnavailable();
-          }
+          const internalAdapter = context.internalAdapter;
+          const attemptIdentifier = `2fa-attempts-${identifier}`;
+          // Better Auth still verifies the factor and owns counters and cookie
+          // creation. Serve its exact locked reads and atomic consumes on the
+          // same connection. No other verification identifiers are intercepted.
+          const nativeContext: AuthContext = canBatchSignInVerification(context.options)
+            ? {
+              ...context,
+              setNewSession(value) {
+                this.newSession = value;
+                context.setNewSession(value);
+              },
+              adapter: {
+                ...context.adapter,
+                findOne: withVerifiedAuthenticatorRead(context.adapter.findOne, factor),
+              },
+              internalAdapter: {
+                ...internalAdapter,
+                findVerificationValue: (value) => value === identifier
+                  ? Promise.resolve(currentChallenge) : internalAdapter.findVerificationValue(value),
+                findUserById: (value) => value === account.id
+                  ? Promise.resolve(account) : internalAdapter.findUserById(value),
+                consumeVerificationValue: (value) => value === identifier || value === attemptIdentifier
+                  ? consumeSignInVerification(transaction, value) : internalAdapter.consumeVerificationValue(value),
+              },
+            }
+            : context;
 
           let result: VerificationResult;
           try {
-            result = await withPendingSignIn(challenge.accountId, () =>
+            const verifyChallenge = () => withPendingSignIn(challenge.accountId, () =>
               verify({
                 ...input,
+                context: nativeContext,
                 headers,
                 asResponse: false,
                 returnHeaders: true,
                 returnStatus: true,
               }),
             );
+            result = await (withFreshSignInAccount
+              ? withFreshSignInAccount(transaction, account.id, checkedAt, verifyChallenge)
+              : verifyChallenge());
           } catch (error) {
             if (!context.newSession && isExpectedChallengeRejection(error)) {
               // Return instead of throwing so native defensive counter writes
@@ -257,8 +286,15 @@ export function serializeAuthenticatorOperations(
             result.response,
             context,
           );
+          if (path === '/two-factor/verify-totp') {
+            result = { ...result, response: await addSignInAccountSetupStatus(
+              result.response, context, transaction, input.request, 'totp',
+            ) };
+          }
           return { accepted: true, result };
         },
+        { requireOutermostTransaction: path === '/two-factor/verify-totp'
+          && requestsSignInAccountSetupStatus(input.request) },
       );
 
       if (!outcome.accepted) {

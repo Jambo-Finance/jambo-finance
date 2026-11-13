@@ -2,9 +2,9 @@ import 'server-only';
 
 import type { Auth, BetterAuthPlugin } from 'better-auth';
 import { APIError, isAPIError, resetPassword, signInEmail } from 'better-auth/api';
-import { and, desc, eq, like, notLike } from 'drizzle-orm';
-import { session, user, verification } from '../../database/authentication';
-import type { RunAuthenticationTransaction } from './transaction-scope';
+import { and, desc, eq, like, notLike, sql } from 'drizzle-orm';
+import { account, session, user, verification } from '../../database/authentication';
+import type { RunAuthenticationTransaction, WithFreshSignInAccount } from './transaction-scope';
 
 type PasswordContext = Awaited<Auth['$context']> & {
   returned?: unknown;
@@ -60,7 +60,10 @@ function nativePasswordContext(context: PasswordContext): PasswordContext {
 }
 
 /** Keep native password verification/reset inside the same user-first lock order. */
-export function guardPasswordOperations(runTransaction: RunAuthenticationTransaction) {
+export function guardPasswordOperations(
+  runTransaction: RunAuthenticationTransaction,
+  withFreshSignInAccount?: WithFreshSignInAccount,
+) {
   const nativeSignIn = signInEmail();
 
   async function guardedSignIn(input?: Parameters<typeof nativeSignIn>[0]) {
@@ -80,6 +83,8 @@ export function guardPasswordOperations(runTransaction: RunAuthenticationTransac
           : null;
         const credential = candidate?.accounts.find(account =>
           account.providerId === 'credential' && account.accountId === candidate.user.id);
+        const nativeContext = nativePasswordContext(context);
+        let checkedAt: Date | undefined;
 
         if (candidate) {
           const rawVersion: unknown = 'authenticatorVersion' in candidate.user
@@ -87,23 +92,37 @@ export function guardPasswordOperations(runTransaction: RunAuthenticationTransac
           const authenticatorVersion = rawVersion ?? null;
           const twoFactorEnabled = 'twoFactorEnabled' in candidate.user
             && candidate.user.twoFactorEnabled === true;
-          const [current] = await transaction.select({ id: user.id, email: user.email,
-            authenticatorVersion: user.authenticatorVersion, twoFactorEnabled: user.twoFactorEnabled })
+          const [current] = await transaction.select()
             .from(user).where(eq(user.id, candidate.user.id)).for('no key update');
-          const currentCredential = current
-            ? await context.internalAdapter.findCredentialAccount(current.id) : null;
+          const [credentialSnapshot] = current ? await transaction.select({
+            checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt),
+            credentialId: account.id,
+            password: account.password,
+          }).from(user).leftJoin(account, and(eq(account.userId, user.id), eq(account.accountId, user.id),
+            eq(account.providerId, 'credential'))).where(eq(user.id, current.id)).limit(1) : [];
           // A reset or factor change that won the lock invalidates this snapshot.
           // Do not restart old work against new credential/factor state.
           if (!current || current.email !== email
             || (authenticatorVersion !== null && (typeof authenticatorVersion !== 'string' || authenticatorVersion.length === 0))
             || current.authenticatorVersion !== authenticatorVersion
             || (current.twoFactorEnabled === true) !== twoFactorEnabled
-            || currentCredential?.id !== credential?.id
-            || currentCredential?.password !== credential?.password) throw invalidCredentials();
+            || (credentialSnapshot?.credentialId ?? undefined) !== credential?.id
+            || (credentialSnapshot?.credentialId ? credentialSnapshot.password : undefined) !== credential?.password) throw invalidCredentials();
+          checkedAt = credentialSnapshot?.checkedAt;
+
+          // Native verification can use the same credential whose ID and hash
+          // just matched the post-lock read. It still performs its own hashing.
+          const adapter = nativeContext.internalAdapter;
+          nativeContext.internalAdapter = { ...adapter,
+            findUserByEmail: (address, options) => address === email && options?.includeAccounts === true
+              ? Promise.resolve({ user: current, accounts: candidate.accounts }) : adapter.findUserByEmail(address, options),
+          };
         }
 
-        const result = await nativeSignIn({ ...request, context: nativePasswordContext(context),
+        const verify = () => nativeSignIn({ ...request, context: nativeContext,
           asResponse: false, returnHeaders: true, returnStatus: true });
+        const result = await (candidate && withFreshSignInAccount && checkedAt
+          ? withFreshSignInAccount(transaction, candidate.user.id, checkedAt, verify) : verify());
         stagedHeaders = result.headers;
         // An account created after an initially missing lookup must not publish
         // a session that skipped this operation's owner/credential snapshot.

@@ -55,6 +55,7 @@ async function registerClientChecks() {
     let handler = async () => ({ data: { accepted: true }, error: null });
     const imported = {
       './passkey-enrollment-contract': contract.exports,
+      './contracts': { onboardingStatusRequestHeader: 'x-jambo-finance-onboarding-status' },
       'better-auth/react': {
         createAuthClient(configuration) {
           configurations.push(configuration);
@@ -136,6 +137,8 @@ async function registerClientChecks() {
       [() => client.verifyEmail({ email: registration.email, otp: '123456' }), 'emailOtp.verifyEmail', [{ email: registration.email, otp: '123456' }, { headers: { 'x-jambo-finance-locale': 'en' } }]],
       [() => client.signIn(credentials), 'signIn.email', [credentials]],
       [() => client.verifyTotp('123456'), 'twoFactor.verifyTotp', [{ code: '123456', trustDevice: false }]],
+      [() => client.verifyTotp('123456', { preferSignInStatusReceipt: true }), 'twoFactor.verifyTotp', [{ code: '123456', trustDevice: false }],
+        { 'x-jambo-finance-onboarding-status': '1' }],
       [() => client.verifyRecoveryCode('synthetic-code'), 'twoFactor.verifyBackupCode', [{ code: 'synthetic-code', trustDevice: false }]],
       [() => client.enableAuthenticator('password'), 'twoFactor.enable', [{ password: 'password' }]],
       [() => client.restoreAuthenticator('password'), 'twoFactor.getTotpUri', [{ password: 'password' }]],
@@ -144,6 +147,8 @@ async function registerClientChecks() {
       [() => client.signInWithPasskey({ preferNearbyDevice: true }), 'signIn.passkey', [],
         { 'x-jambo-finance-passkey-device': 'nearby' }],
       [() => client.signInWithPasskey(), 'signIn.passkey', []],
+      [() => client.signInWithPasskey({ preferNearbyDevice: true }, { preferSignInStatusReceipt: true }), 'signIn.passkey', [],
+        { 'x-jambo-finance-onboarding-status': '1', 'x-jambo-finance-passkey-device': 'nearby' }],
       [() => client.signOut(), 'signOut', []],
     ];
     for (const [run, operation, args, headers] of cases) {
@@ -2788,7 +2793,7 @@ async function registerClientChecks() {
     const native = new Map(['better-auth/react', 'better-auth/client/plugins',
       '@better-auth/passkey/client', 'zustand/vanilla'].map(name => [name, require(name)]));
     const compiled = new Map();
-    for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract']) {
+    for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract', 'contracts']) {
       const source = await readFile(new URL(`../../src/features/authentication/${name}.ts`, import.meta.url), 'utf8');
       const result = typescript.transpileModule(source, { reportDiagnostics: true,
         compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 } });
@@ -4106,7 +4111,7 @@ async function registerClientChecks() {
 
     const ts = require('typescript');
     const modules = new Map();
-    for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract']) {
+    for (const name of ['flow-store', 'authentication-client', 'setup-state', 'passkey-enrollment-contract', 'contracts']) {
       const source = await readFile(path.join(app, `src/features/authentication/${name}.ts`), 'utf8');
       const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
       modules.set(`./${name}`, { source: compiled });
@@ -4134,7 +4139,7 @@ async function registerClientChecks() {
         session: { id: 'session-one', factorMethod: null }, authenticator: 'absent',
         recoveryCodesVersion: null, recoveryCodesAcknowledgedVersion: null, hasPasskey: false, setupComplete: false, ...overrides };
     }
-    function fixture(initial = account(), initialScreen, initialStatus) {
+    function fixture(initial = account(), initialScreen, initialStatus, preferSignInStatusReceipt = false) {
       const state = { status: initial, calls: [], statusReads: 0, lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
       const call = name => { state.calls.push(name); };
       const client = {
@@ -4173,7 +4178,7 @@ async function registerClientChecks() {
           call('acknowledge'); assert.equal(version, state.status.recoveryCodesVersion);
           state.status = { ...state.status, recoveryCodesAcknowledgedVersion: version, setupComplete: state.status.authenticator === 'verified' };
           return state.lostAck ? { error: { code: 'REQUEST_UNCONFIRMED' } } : { data: { ok: true } };
-        }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen, initialStatus });
+        }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen, initialStatus, preferSignInStatusReceipt });
       return { state, client, store };
     }
     async function enrolled() {
@@ -4497,6 +4502,33 @@ async function registerClientChecks() {
       await store.signInWithPasskey();
       assert.equal(store.getSnapshot().status.session.factorMethod, 'passkey');
       assert.deepEqual(state.calls, ['signInWithPasskey']);
+    });
+
+    test('routed sign-in uses verified setup receipts and recovers only with matching server status', async () => {
+      for (const factor of ['totp', 'passkey']) {
+        for (const scenario of ['receipt', 'fallback', 'wrong-account', 'embedded']) {
+          const expected = account({ session: { id: 'new-factor-session', factorMethod: factor }, authenticator: 'verified',
+            recoveryCodesVersion: firstVersion, recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true });
+          const { store, client, state } = fixture({ state: 'signed-out' }, 'sign-in', undefined, scenario !== 'embedded');
+          const { id, email } = expected.account;
+          const verify = async (_, options) => {
+            assert.equal(options?.preferSignInStatusReceipt, scenario === 'embedded' ? undefined : true);
+            state.status = scenario === 'wrong-account' ? { ...expected, account: { ...expected.account, id: 'different-account' } } : expected;
+            return { data: { user: { id, email }, ...(factor === 'passkey' ? { session: { id: expected.session.id, userId: id } } : {}),
+              onboardingStatus: ['receipt', 'embedded'].includes(scenario) ? expected
+                : { ...expected, session: { ...expected.session, factorMethod: null } } } };
+          };
+          if (factor === 'totp') {
+            client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+            client.verifyTotp = verify;
+            assert.equal((await store.signIn(email, 'synthetic-password')).ok, true);
+          } else client.signInWithPasskey = (_, options) => verify(undefined, options);
+          const result = factor === 'totp' ? await store.verifyChallenge('123456', 'totp') : await store.signInWithPasskey();
+          assert.equal(result.ok, scenario !== 'wrong-account');
+          assert.equal(state.statusReads, scenario === 'receipt' ? 0 : 1);
+          assert.deepEqual(store.getSnapshot().status, scenario === 'wrong-account' ? { state: 'signed-out' } : expected);
+        }
+      }
     });
 
     test('a recovery sign-in remains explicitly distinguishable from TOTP assurance', async () => {
@@ -5177,6 +5209,9 @@ async function registerClientChecks() {
         if (name === '../../database/authentication') return {};
         if (name === '../database') return { getDatabase: () => rows };
         if (name === './authenticator-replacement-plugin') return { authenticatorReplacementPlugin: plugin('offline-replacement-boundary') };
+        if (name === './rate-limit-storage') return { createAuthenticationRateLimitStorage: () => ({
+          async consume() { assert.fail('The isolated signup policy fixture disables rate limiting'); },
+        }) };
         if (name === './development-signup-policy') return policy;
         // This memory fixture isolates signup admission and retained link behavior;
         // the real OTP transaction/hooks run in the disposable PostgreSQL suite.
@@ -6091,7 +6126,7 @@ async function registerOnboardingServer() {
   const password = 'Synthetic-Onboarding-Only-Password-92!';
   const role = 'onboarding_runtime_fixture';
   const names = [
-    'database/authentication', 'server/authentication/options',
+    'database/authentication', 'database/session-references', 'server/authentication/options',
     'server/authentication/session-policy', 'server/authentication/current-session',
     'server/authentication/account-setup', 'server/authentication/account-setup-handler',
     'server/authentication/recovery-code-acknowledgement',
@@ -6290,6 +6325,9 @@ async function registerOnboardingServer() {
       assert.ok(begin >= 0 && commit > sessionLock);
       assert.equal(operation.queries.filter(({ sql }) => /for share of "session"/i.test(sql)).length, 1);
       assert.ok(sessionLock < snapshot && snapshot < finalClock && finalClock < commit);
+      assert.equal(finalClock, snapshot + 1);
+      assert.equal(snapshot, sessionLock + 1, 'Check initial expiry in the setup projection');
+      assert.match(operation.queries[snapshot].sql, /"session"\."expires_at" > clock_timestamp\(\)/i);
       assert.ok(operation.queries.slice(begin, commit + 1).every(({ processId }) => processId === operation.queries[begin].processId));
       assert.ok(!operation.queries.slice(begin, commit + 1).some(({ sql }) => /^delete/i.test(sql)));
     });
@@ -7434,6 +7472,7 @@ async function runNativeChecks(arguments_) {
         await client.query('GRANT SELECT, INSERT, UPDATE ON public.sign_in_policy TO auth_runtime_fixture');
         await client.query('GRANT SELECT ON public.staff_access TO auth_runtime_fixture');
         await client.query('GRANT SELECT ON public.staff_workspace_membership TO auth_runtime_fixture');
+        await client.query('GRANT SELECT ON public.audit_event TO auth_runtime_fixture');
       }
       passkeyRuntimePool = new Pool({ host: raceSocket, port: Number(racePort), user: 'auth_runtime_fixture',
         database: 'postgres', max: concurrentFixture ? 5 : 1, statement_timeout: 10_000, connectionTimeoutMillis: 5_000 });
@@ -7472,7 +7511,7 @@ async function runNativeChecks(arguments_) {
     const authDirectory = path.join(app, 'src/server/authentication');
     await build({
       stdin: {
-        contents: "export { getAuthentication } from './server'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { handlePasskeyManagementRequest } from './passkey-management-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';"
+        contents: "export { getAuthentication } from './server'; export * as authenticationSchema from '../../database/authentication'; export { acknowledgeRecoveryCodes } from './recovery-code-acknowledgement'; export { resolveCurrentSession, recheckCurrentSession } from './current-session'; export { readAccountSetupStatus } from './account-setup'; export { readSessionPolicyStatus } from './session-access'; export { readOwnAccountProfile, readAccountSessionStatus, recordAccountSessionActivity, lockAccountSession } from './own-account'; export { handleAccountRequest } from './account-handler'; export { handlePasskeyManagementRequest } from './passkey-management-handler'; export { preparePasskeyEnrollment, recheckPasskeyEnrollmentAccess } from './passkey-enrollment-access';"
           + (authenticatorReplacement ? "export { beginAuthenticatorReplacement, confirmAuthenticatorReplacement, cancelAuthenticatorReplacement } from './authenticator-replacement';" : ''),
         resolveDir: authDirectory, sourcefile: 'authentication-test-entry.ts', loader: 'ts',
       }, outfile: runtimePath,
@@ -7528,6 +7567,7 @@ async function runNativeChecks(arguments_) {
       } }],
     });
     const runtime = await import(pathToFileURL(runtimePath));
+    state.database = drizzle({ client: state.database.$client, schema: runtime.authenticationSchema });
     runtime.getAuthentication();
     assert(state.captured?.database);
     const responseBarrierPlugin = {
@@ -9272,17 +9312,26 @@ async function runNativeChecks(arguments_) {
         const person = await setup();
         const pending = await challenge(person);
         const replayJar = copyJar(pending.jar);
-        let proofWrites = 0;
+        let proofWrites = 0, evidenceReads = 0, challengeGuardReads = 0, challengeConsumes = 0;
         const result = await runAttempt({ ...await verifyInput(method, person, pending), query(details, run) {
           if (writesProof(details.sql)) proofWrites++;
+          if (/^select clock_timestamp\(\), "authenticator_version"/i.test(details.sql)) evidenceReads++;
+          if (details.sql.includes('"challenge_owners"')
+            || /^select.*from "verification".*"current_authenticator"/i.test(details.sql)) {
+            challengeGuardReads++;
+          }
+          if (/"consumed_sign_in_verification" as \(delete from "verification"/i.test(details.sql)) challengeConsumes++;
           return run();
         } }).attempt;
         await assertProof(person, pending, result, method);
         assert.equal(proofWrites, 1, 'After hook must not duplicate transactional proof');
+        assert.equal(evidenceReads, 1, 'Read the clock and factor versions together');
+        assert.equal(challengeGuardReads, 2, 'Take the owner lock and then re-read the exact challenge and factor');
+        assert.equal(challengeConsumes, 2, 'Consume the attempt counter and challenge once each');
         const replay = await runAttempt(await verifyInput(method, person, { ...pending, jar: replayJar })).attempt;
         assert([400, 401].includes(replay.status));
         assert.equal((await stateFor(person, pending)).sessions.length, 2);
-        return { proofWrites };
+        return { proofWrites, evidenceReads, challengeGuardReads, challengeConsumes };
       });
       await check(method + ': expired challenge creates no session and consumes no recovery code', async () => {
         const person = await setup();
@@ -9295,6 +9344,19 @@ async function runNativeChecks(arguments_) {
         assert.deepEqual(after.sessions, before.sessions);
         assert.equal(after.factors[0].backup_codes, before.factors[0].backup_codes);
         assert.equal(rejected.headers.getSetCookie().length, 0);
+      });
+      await check(method + ': an ambiguous challenge cannot create a session or consume a recovery code', async () => {
+        const person = await setup();
+        const pending = await challenge(person);
+        await client.query(`INSERT INTO public.verification (id, identifier, value, authenticator_version, expires_at)
+          SELECT $1, identifier, value, authenticator_version, expires_at FROM public.verification WHERE identifier=$2`,
+        [randomUUID(), pending.identifier]);
+        const before = await stateFor(person, pending);
+        const rejected = await runAttempt(await verifyInput(method, person, pending)).attempt;
+        assert.equal(rejected.status, 401);
+        assert.equal(rejected.data.code, 'INVALID_TWO_FACTOR_COOKIE');
+        assert.equal(rejected.headers.getSetCookie().length, 0);
+        assert.deepEqual(await stateFor(person, pending), before);
       });
       for (const [label, change] of [
         ['disabled account', 'UPDATE public."user" SET two_factor_enabled=false WHERE id=$1'],
@@ -11069,7 +11131,7 @@ async function runNativeChecks(arguments_) {
     // this module. Trigger DDL uses that fixture-owner connection, never app URLs.
 
     const insertsSession = (sql) => /^insert\s+into\s+"session"(?:\s|\()/i.test(sql);
-    const insertsReference = (sql) => /^insert\s+into\s+"session_reference"(?:\s|\()/i.test(sql);
+    const insertsReference = (sql) => /\binsert\s+into\s+"session_reference"(?:\s|\()/i.test(sql);
     const deletesSession = (sql) => /^delete\s+from\s+"session"(?:\s|$)/i.test(sql);
     const confirmsAbsence = (sql) => /^select\s+(?:"session"\.)?"id"\s+from\s+"session"(?:\s|$)/i.test(sql) && /\blimit\b/i.test(sql);
     const locksAccount = (sql) => /^select\b/i.test(sql) && /\bfrom\s+"user"/i.test(sql) && /\bfor\s+no\s+key\s+update\b/i.test(sql);
@@ -11385,11 +11447,86 @@ async function runNativeChecks(arguments_) {
       assert.equal(result.data.code, 'AUTHENTICATION_FAILED');
       assert.deepEqual(await snapshot(), before);
     });
+    await check('successful native sign-ins record their SQL statement budgets', async () => {
+      assert.equal(context.options.advanced.database.joins, true);
+      async function measure(work) {
+        let statements = 0;
+        const result = await raceRequest.run({ query(_details, run) {
+          statements++;
+          return run();
+        } }, work);
+        assert(statements > 0);
+        return { result, statements };
+      }
+
+      const passwordJar = new CookieJar();
+      const pending = await measure(() => request('/sign-in/email', { email: person.user.email, password }, passwordJar));
+      assert.equal(pending.result.status, 200);
+      assert.equal(pending.result.data.twoFactorRedirect, true);
+      const [factor] = (await client.query('SELECT secret FROM two_factor WHERE user_id=$1', [person.user.id])).rows;
+      const secret = await symmetricDecrypt({ key: context.secretConfig, data: factor.secret });
+      const code = await createOTP(secret).totp();
+      const setupReceiptHeader = { 'x-jambo-finance-onboarding-status': '1' };
+      const totp = await measure(() => request('/two-factor/verify-totp', { code }, passwordJar, setupReceiptHeader));
+      assert.equal(totp.result.status, 200);
+
+      const passkeyJar = new CookieJar();
+      const challenge = await measure(() => options(authentications, passkeyJar, false));
+      const response = credential.authentication(challenge.result.data, { origin });
+      const passkey = await measure(() => request(authenticate, { response }, passkeyJar, setupReceiptHeader));
+      assert.equal(passkey.result.status, 200);
+      const totpStatus = await measure(() => runtime.readAccountSetupStatus(headersFor(passwordJar)));
+      const passkeyStatus = await measure(() => runtime.readAccountSetupStatus(headersFor(passkeyJar)));
+      for (const [method, { result }, completed] of [['totp', totpStatus, totp], ['passkey', passkeyStatus, passkey]]) {
+        assert.equal(result.state, 'authenticated');
+        assert.equal(result.account.id, person.user.id);
+        assert.equal(result.session.factorMethod, method);
+        assert.deepEqual(completed.result.data.onboardingStatus, result);
+        assert.equal(Object.hasOwn(completed.result.data.onboardingStatus.session, 'token'), false);
+      }
+      const budget = { password: pending.statements, totp: totp.statements,
+        passkeyOptions: challenge.statements, passkeyVerification: passkey.statements,
+        totpStatus: totpStatus.statements, passkeyStatus: passkeyStatus.statements };
+      assert(budget.password <= 17 && budget.totp <= 14
+        && budget.passkeyOptions <= 1 && budget.passkeyVerification <= 12
+        && budget.totpStatus <= 7 && budget.passkeyStatus <= 7,
+        'Native sign-in must stay within the measured SQL statement budget');
+      return budget;
+    });
+    await check('failed sign-in commit releases neither a setup receipt nor a session cookie', async () => {
+      const jar = new CookieJar(), challenge = await options(authentications, jar, false);
+      const assertion = credential.authentication(challenge.data, { origin });
+      const before = await snapshot();
+      let commitAttempted = false;
+      const headers = { 'x-jambo-finance-onboarding-status': '1' };
+      const failure = await raceRequest.run({ query({ sql }, run) {
+        if (/^commit\b/i.test(sql)) {
+          commitAttempted = true;
+          throw new Error('Synthetic sign-in commit failure');
+        }
+        return run();
+      } }, () => request(authenticate, { response: assertion }, jar, headers));
+      assert.equal(commitAttempted, true);
+      assert.equal(failure.status, 500);
+      assert.equal(failure.data.onboardingStatus, undefined);
+      assert.equal(failure.headers.getSetCookie().length, 0);
+      assert.deepEqual(await snapshot(), before);
+      const retry = await request(authenticate, { response: assertion }, jar, headers);
+      assert.equal(retry.status, 200);
+      assert.equal(retry.data.onboardingStatus.session.factorMethod, 'passkey');
+    });
     await check('UV-true passkey sign-in creates a fresh tracked session and preserves enabled TOTP', async () => {
       const jar = new CookieJar(), challenge = await options(authentications, jar, false);
-      const result = await request(authenticate, { response: credential.authentication(challenge.data, { origin }) }, jar);
+      const evidenceQueries = [];
+      const result = await raceRequest.run({ query({ sql }, run) {
+        if (/^update "session" set .*"factor_method"/i.test(sql)) evidenceQueries.push(sql);
+        return run();
+      } }, () => request(authenticate, { response: credential.authentication(challenge.data, { origin }) }, jar));
       assert.equal(result.status, 200);
+      assert.equal(evidenceQueries.length, 1, 'Passkey proof should read the database clock in its write');
+      assert.match(evidenceQueries[0], /clock_timestamp\(\).*"checked_at"/i);
       assert.equal(result.data.user.id, person.user.id);
+      assert.equal(result.data.onboardingStatus, undefined, 'Native callers must opt into the Auth page receipt.');
       assert.equal(result.data.twoFactorRedirect, undefined);
       const session = (await client.query(`SELECT s.factor_method,s.factor_verified_at,s.factor_passkey_id,
       s.factor_authenticator_version,s.factor_recovery_codes_version,r.sign_in_id
@@ -12054,33 +12191,30 @@ async function runNativeChecks(arguments_) {
     }
 
     for (const method of ['totp', 'recovery-code']) {
-      await check(`${method}: expired-verification cleanup preserves user-first lock order while reset waits`, async () => {
+      await check(`${method}: verification skips global expiry cleanup and reset still serializes behind the user lock`, async () => {
         const person = await setupMfa();
         const pending = await issueChallenge(person);
         const email = await issueReset(person);
         const expiredId = `password-reset-expired-cleanup-${method}`;
         const result = await ordered(() => verifyChallenge(person, pending, method), () => reset(email), {
           async afterWinnerLocked() {
-            // Initial native challenge discovery has already run. Only cleanup
-            // after this barrier can encounter this newly committed expired row.
+            // This expired row is unrelated to the exact pending challenge.
             await client.query(`INSERT INTO public.verification (id,identifier,value,expires_at)
             VALUES ($1,$1,'synthetic-reset-cleanup',clock_timestamp()-interval '1 minute')`, [expiredId]);
             assert.equal((await client.query('SELECT count(*)::int AS count FROM public.verification WHERE id=$1', [expiredId])).rows[0].count, 1);
           },
         });
-        // Reset's pre-lock discovery must not own the expired-row DELETE lock.
-        // Otherwise verifier and reset wait on one another and one native result
-        // fails after PostgreSQL's deadlock detector breaks the cycle.
-        assert.equal(result.firstResult.status, 200, 'The verifier must finish its under-lock native cleanup without a deadlock');
+        assert.equal(result.firstResult.status, 200, 'The verifier must finish its scoped consume without a deadlock');
         assert.equal(result.secondResult.status, 200, 'Reset must proceed after verification releases the user lock');
-        assert.equal(result.winnerExpiredCleanupAfterUserLock, true, 'Observe the actual native TTL DELETE after the verifier user-lock barrier');
-        assert.equal((await client.query('SELECT count(*)::int AS count FROM public.verification WHERE id=$1', [expiredId])).rows[0].count, 0);
+        assert.equal(result.winnerExpiredCleanupAfterUserLock, false, 'Pending factor verification must not delete unrelated verification rows');
+        assert.equal((await client.query('SELECT count(*)::int AS count FROM public.verification WHERE id=$1', [expiredId])).rows[0].count, 0,
+          'The unmodified reset path still prunes expired verification rows');
         const saved = await stateFor(person.user.id);
         assert.equal(saved.sessions.length, 0, 'Reset must revoke the session issued by the winning verifier');
         assert.equal(saved.challenges.length, 0);
         assert.equal(saved.factors[0].verified, true);
         return { postgresConfirmedIndependentLockWait: true,
-          expiredVerificationCreatedAfterWinnerUserLock: true, nativeCleanupAfterUserLock: true };
+          expiredVerificationCreatedAfterWinnerUserLock: true, globalCleanupSkipped: true };
       });
     }
 
@@ -12775,6 +12909,28 @@ async function runNativeChecks(arguments_) {
       assert.equal(verificationEmails.length, count);
       assert.deepEqual(await records(user.email), []);
       return { databaseRateLimitingEnabled: true };
+    });
+
+    await check('native rate limiting admits exactly three concurrent requests and denies without extending the window', async () => {
+      const instances = [makeRateLimitedAuth(), makeRateLimitedAuth()];
+      const endpoint = '/email-otp/send-verification-otp';
+      const ip = '192.0.2.193';
+      const key = `${ip}|${endpoint}`;
+      const run = index => limited(instances[index % instances.length], endpoint, {
+        email: `concurrent-otp-${index}@example.invalid`, type: 'email-verification',
+      }, ip);
+      const results = await Promise.all(Array.from({ length: 8 }, (_, index) => run(index)));
+      assert.equal(results.filter(result => result.status === 200).length, 3);
+      assert.equal(results.filter(result => result.status === 429).length, 5);
+      for (const denied of results.filter(result => result.status === 429)) throttled(denied);
+      const counter = async () => (await client.query('SELECT count,last_request FROM public.rate_limit WHERE key=$1', [key])).rows[0];
+      const before = await counter();
+      assert.equal(before.count, 3);
+      throttled(await run(8));
+      assert.deepEqual(await counter(), before);
+      await client.query('UPDATE public.rate_limit SET last_request=0 WHERE key=$1', [key]);
+      assert.equal((await run(9)).status, 200);
+      assert.equal((await counter()).count, 1);
     });
 
     await check('database-backed verify limits span native instances and preserve the three-guess batch budget', async () => {
@@ -15041,7 +15197,7 @@ async function checkSessionReferences() {
     const state = {
       tables: { users: [{ id: 'account-fixture' }], sessions: [], references: [], policies: [] },
       current: null, savepoints: [], queries: [], nativeWrites: [],
-      clock: new Date(fixedTime), failReference: false, failPolicy: false, failNative: false,
+      clock: new Date(fixedTime), failReference: false, failPolicy: false, skipReference: false, failNative: false,
       malformedNative: null, afterUserLock: null,
     };
     const tables = () => state.current ?? state.tables;
@@ -15110,6 +15266,19 @@ async function checkSessionReferences() {
           const reference = parent && tables().references.find((row) => row.nativeSessionId === parent.id && row.userId === parent.userId && row.tokenFingerprint === fingerprint(parent.token) && values.includes(row.tokenFingerprint));
           return response(reference ? [[parent.expiresAt.toISOString(), reference.signInId, reference.retainUntil.toISOString()]] : []);
         }
+        if (/^with "new_sign_in" as \(insert into "sign_in_policy"/i.test(sql)) {
+          assert.match(sql, /returning "sign_in_id"\) insert into "session_reference"/i);
+          if (state.failPolicy) throw new Error('Synthetic sign-in policy failure MUST-NOT-LEAK');
+          const [signInId, userId, signedInAt, absoluteExpiresAt, lastActivityAt, lockedAt, revision,
+            tokenFingerprint, nativeSessionId, referenceUserId, retainUntil] = values;
+          assert.equal(referenceUserId, userId);
+          tables().policies.push({ signInId, userId, signedInAt: new Date(signedInAt), absoluteExpiresAt: new Date(absoluteExpiresAt),
+            lastActivityAt: new Date(lastActivityAt), lockedAt, revision });
+          if (state.failReference) throw new Error('Synthetic reference failure MUST-NOT-LEAK');
+          if (state.skipReference) return response();
+          tables().references.push({ tokenFingerprint, nativeSessionId, userId, signInId, retainUntil: new Date(retainUntil) });
+          return { rows: [], rowCount: 1 };
+        }
         if (/^insert into "session_reference"/i.test(sql)) {
           if (state.failReference) throw new Error('Synthetic reference failure with token parameter: MUST-NOT-LEAK');
           const row = {
@@ -15124,12 +15293,6 @@ async function checkSessionReferences() {
           assert.match(sql, /for update/i);
           const row = tables().policies.find(row => values.includes(row.signInId) && values.includes(row.userId));
           return response(row ? [[row.absoluteExpiresAt.toISOString()]] : []);
-        }
-        if (/^insert into "sign_in_policy"/i.test(sql)) {
-          if (state.failPolicy) throw new Error('Synthetic sign-in policy failure MUST-NOT-LEAK');
-          tables().policies.push({ signInId: values[0], userId: values[1], signedInAt: new Date(values[2]),
-            absoluteExpiresAt: new Date(values[3]), lastActivityAt: new Date(values[4]), lockedAt: values[5], revision: values[6] });
-          return response();
         }
         throw new Error(`Unexpected offline query: ${sql}`);
       },
@@ -15254,7 +15417,9 @@ async function checkSessionReferences() {
       assert.equal(Object.hasOwn(reference, 'token'), false);
     }
     assert.notEqual(value.state.tables.references[0].signInId, value.state.tables.references[1].signInId);
-    const firstWrite = value.state.queries.findIndex(({ sql }) => /^insert into /i.test(sql));
+    const metadataWrites = value.state.queries.filter(({ sql }) => /^with "new_sign_in"/i.test(sql));
+    assert.equal(metadataWrites.length, 2, 'One metadata write per fresh session');
+    const firstWrite = value.state.queries.indexOf(metadataWrites[0]);
     const accountLock = value.state.queries.findIndex(({ sql }) => /for no key update/i.test(sql));
     const clock = value.state.queries.findIndex(({ sql }) => /^select clock_timestamp\(\)/i.test(sql));
     assert(accountLock >= 0 && clock > accountLock && firstWrite > clock);
@@ -15400,6 +15565,15 @@ async function checkSessionReferences() {
     assert.equal(value.state.tables.sessions.length, 0);
     assert.equal(value.state.tables.references.length, 0);
     assert(value.state.queries.some(({ sql }) => /^rollback$/i.test(sql)));
+  });
+
+  await check('a missing metadata insert receipt rolls back the native session and policy', async () => {
+    const value = fixture();
+    value.state.skipReference = true;
+    await rejects(() => value.request(), 500, 'SESSION_REFERENCE_NOT_SAVED');
+    assert.equal(value.state.tables.sessions.length, 0);
+    assert.equal(value.state.tables.policies.length, 0);
+    assert.equal(value.state.tables.references.length, 0);
   });
 
   await check('native write failure and malformed native results leave no tracked or untracked session', async () => {

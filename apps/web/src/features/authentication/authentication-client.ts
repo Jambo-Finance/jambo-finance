@@ -3,7 +3,7 @@
 import { passkeyClient } from '@better-auth/passkey/client';
 import { emailOTPClient, twoFactorClient } from 'better-auth/client/plugins';
 import { createAuthClient } from 'better-auth/react';
-import type { AuthenticationMessage, PasskeySignInOptions } from './contracts';
+import { onboardingStatusRequestHeader, type AuthenticationMessage, type PasskeySignInOptions } from './contracts';
 import { passkeyEnrollmentHeaders, type PasskeyEnrollmentViewer } from './passkey-enrollment-contract';
 
 export interface AuthenticationRequestResult {
@@ -12,18 +12,20 @@ export interface AuthenticationRequestResult {
   retryAfterSeconds?: number;
 }
 
+type SignInStatusReceiptOptions = Readonly<{ preferSignInStatusReceipt: true }>;
+
 export interface AuthenticationClient {
   signUp(input: { name: string; email: string; password: string; callbackURL: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
   resendVerification(input: { email: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
   verifyEmail(input: { email: string; otp: string }, pageLanguage?: string): Promise<AuthenticationRequestResult>;
   signIn(input: { email: string; password: string }): Promise<AuthenticationRequestResult>;
-  verifyTotp(code: string): Promise<AuthenticationRequestResult>;
+  verifyTotp(code: string, status?: SignInStatusReceiptOptions): Promise<AuthenticationRequestResult>;
   verifyRecoveryCode(code: string): Promise<AuthenticationRequestResult>;
   enableAuthenticator(password: string): Promise<AuthenticationRequestResult>;
   restoreAuthenticator(password: string): Promise<AuthenticationRequestResult>;
   regenerateRecoveryCodes(password: string): Promise<AuthenticationRequestResult>;
   addPasskey(name: string, expectedViewer?: PasskeyEnrollmentViewer): Promise<AuthenticationRequestResult>;
-  signInWithPasskey(options?: PasskeySignInOptions): Promise<AuthenticationRequestResult>;
+  signInWithPasskey(options?: PasskeySignInOptions, status?: SignInStatusReceiptOptions): Promise<AuthenticationRequestResult>;
   signOut(): Promise<AuthenticationRequestResult>;
 }
 
@@ -123,13 +125,15 @@ function createAuthenticationRequestExecutor(origin: string) {
 
 export function createAuthenticationClient(origin: string): AuthenticationClient {
   const execute = createAuthenticationRequestExecutor(origin);
+  const signInStatusHeaders = { [onboardingStatusRequestHeader]: '1' };
 
   return {
     signUp: (input, pageLanguage) => execute((client) => client.signUp.email(input, languageOptions(pageLanguage))),
     resendVerification: (input, pageLanguage) => execute((client) => client.emailOtp.sendVerificationOtp({ email: input.email, type: 'email-verification' }, languageOptions(pageLanguage))),
     verifyEmail: (input, pageLanguage) => execute((client) => client.emailOtp.verifyEmail(input, languageOptions(pageLanguage))),
     signIn: (input) => execute((client) => client.signIn.email(input)),
-    verifyTotp: (code) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false })),
+    verifyTotp: (code, status) => execute((client) => client.twoFactor.verifyTotp({ code, trustDevice: false }),
+      status?.preferSignInStatusReceipt ? signInStatusHeaders : undefined),
     verifyRecoveryCode: (code) => execute((client) => client.twoFactor.verifyBackupCode({ code, trustDevice: false })),
     enableAuthenticator: (password) => execute((client) => client.twoFactor.enable({ password })),
     restoreAuthenticator: (password) => execute((client) => client.twoFactor.getTotpUri({ password })),
@@ -141,8 +145,11 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
         [passkeyEnrollmentHeaders.userId]: expectedViewer.userId,
         [passkeyEnrollmentHeaders.sessionId]: expectedViewer.sessionId,
       }),
-    signInWithPasskey: (options) => execute((client) => client.signIn.passkey(),
-      options?.preferNearbyDevice ? { 'x-jambo-finance-passkey-device': 'nearby' } : undefined),
+    signInWithPasskey: (options, status) => {
+      const headers = status?.preferSignInStatusReceipt ? signInStatusHeaders : undefined;
+      return execute((client) => client.signIn.passkey(),
+        options?.preferNearbyDevice ? { ...headers, 'x-jambo-finance-passkey-device': 'nearby' } : headers);
+    },
     signOut: () => execute((client) => client.signOut()),
   };
 }

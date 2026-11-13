@@ -63,7 +63,10 @@ export function fingerprintSessionToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export function createSessionReferences(runTransaction: RunAuthenticationTransaction) {
+export function createSessionReferences(
+  runTransaction: RunAuthenticationTransaction,
+  readFreshSignInAccountClock?: (accountId: string) => Date | undefined,
+) {
   const creationScope = new AsyncLocalStorage<CreationIntent>();
   const pendingSignInScope = new AsyncLocalStorage<string>();
   const lifetimeMilliseconds = sessionLifetimeSeconds * 1_000;
@@ -145,18 +148,21 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
         throw sessionChanged();
       }
       intent.used = true;
+      // The caller's explicit marker identifies the same outer transaction.
+      // Capture it before opening the rollback-protecting savepoint below.
+      const lockedAccountClock = intent.parent ? undefined : readFreshSignInAccountClock?.(intent.userId);
 
       try {
         // Always use a real transaction/savepoint. If a caller catches a
         // reference error, it still cannot commit an untracked native row.
         return await runTransaction(async (transaction) => {
-          const [account] = await transaction
-            .select({ id: user.id })
-            .from(user)
-            .where(eq(user.id, intent.userId))
-            .for('no key update');
-          if (!account) {
-            throw sessionChanged();
+          if (!lockedAccountClock) {
+            const [account] = await transaction
+              .select({ id: user.id })
+              .from(user)
+              .where(eq(user.id, intent.userId))
+              .for('no key update');
+            if (!account) throw sessionChanged();
           }
 
           let parent:
@@ -212,12 +218,13 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
             }
           }
 
-          // Check wall time in a separate statement after every lock wait.
-          const [clock] = await transaction
+          // Fresh sign-ins can reuse the database clock sampled after their
+          // account lock. An earlier clock only shortens their maximum window.
+          // Parent rotations still sample after their own session/policy waits.
+          const clock = lockedAccountClock ?? (await transaction
             .select({ checkedAt: sql<Date>`clock_timestamp()`.mapWith(session.expiresAt) })
-            .from(user)
-            .where(eq(user.id, intent.userId));
-          const checkedAt = requireTimestamp(clock?.checkedAt);
+            .from(user).where(eq(user.id, intent.userId)))[0]?.checkedAt;
+          const checkedAt = requireTimestamp(clock);
           let expiresAt = Math.min(
             requireTimestamp(request.data.expiresAt),
             checkedAt + lifetimeMilliseconds,
@@ -266,10 +273,11 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
             new Date(expiresAt + retentionAfterExpiryMilliseconds);
           requireTimestamp(retainUntil);
           const signInId = parent?.signInId ?? randomUUID();
+          const tokenFingerprint = fingerprintSessionToken(token);
           if (!parent) {
             // Only a complete new native sign-in creates this window. Parent
             // rotations reuse it without changing activity, lock or revision.
-            await transaction.insert(signInPolicy).values({
+            const newSignIn = transaction.$with('new_sign_in').as(transaction.insert(signInPolicy).values({
               signInId,
               userId: intent.userId,
               signedInAt: new Date(checkedAt),
@@ -277,15 +285,21 @@ export function createSessionReferences(runTransaction: RunAuthenticationTransac
               lastActivityAt: new Date(checkedAt),
               lockedAt: null,
               revision: randomUUID(),
+            }).returning({ signInId: signInPolicy.signInId }));
+            const reference = await transaction.with(newSignIn).insert(sessionReference).select(sql`
+              SELECT ${tokenFingerprint}, ${id}, ${intent.userId}, ${newSignIn.signInId}, ${retainUntil.toISOString()}::timestamptz
+              FROM ${newSignIn}
+            `);
+            if (reference.rowCount !== 1) throw creationUnavailable();
+          } else {
+            await transaction.insert(sessionReference).values({
+              tokenFingerprint,
+              nativeSessionId: id,
+              userId: intent.userId,
+              signInId,
+              retainUntil,
             });
           }
-          await transaction.insert(sessionReference).values({
-            tokenFingerprint: fingerprintSessionToken(token),
-            nativeSessionId: id,
-            userId: intent.userId,
-            signInId,
-            retainUntil,
-          });
 
           return created;
         });

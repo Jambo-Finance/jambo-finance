@@ -3,9 +3,14 @@ import 'server-only';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Auth } from 'better-auth';
 import type { twoFactor } from 'better-auth/plugins/two-factor';
-import { eq } from 'drizzle-orm';
-import { twoFactor as authenticator } from '../../database/authentication';
+import { and, eq, gt, sql } from 'drizzle-orm';
+import { session } from '../../database/authentication';
 import type { getDatabase } from '../database';
+import {
+  readAuthenticatorRows,
+  selectAuthenticatorSnapshot,
+  withVerifiedAuthenticatorRead,
+} from './sign-in-challenge';
 
 type AuthContext = Awaited<Auth['$context']>;
 type Transaction = Parameters<
@@ -147,31 +152,38 @@ export function createChallengeIssuanceGuard(withUserLock: WithUserLock) {
                     // Password reset may revoke the provisional session between
                     // credential verification and this after-hook's user lock.
                     // Such a response must not mint a new pending challenge.
-                    const currentSession = await context.internalAdapter.findSession(
-                      provisional.session.token,
+                    const sessionMatches = and(
+                      eq(session.id, provisional.session.id),
+                      eq(session.token, provisional.session.token),
+                      eq(session.userId, account.id),
+                      gt(session.expiresAt, sql`clock_timestamp()`),
                     );
-                    if (!currentSession
-                      || currentSession.session.id !== provisional.session.id
-                      || currentSession.session.userId !== account.id
-                      || currentSession.session.token !== provisional.session.token
-                      || currentSession.user.id !== account.id) {
-                      throw issuanceFailed();
-                    }
-
+                    let nativeContext = context;
                     if (enabled) {
-                      const factors = await transaction
-                        .select({ verified: authenticator.verified })
-                        .from(authenticator)
-                        .where(eq(authenticator.userId, account.id))
-                        .limit(2);
-
-                      if (
-                        !version ||
-                        factors.length !== 1 ||
-                        factors[0].verified !== true
-                      ) {
-                        throw issuanceFailed();
-                      }
+                      const authenticator = readAuthenticatorRows(transaction, account.id);
+                      const [current] = await transaction.select({
+                        authenticator: selectAuthenticatorSnapshot(authenticator),
+                        factorCount: authenticator.factorCount,
+                      })
+                        .from(session).innerJoin(authenticator, eq(authenticator.userId, session.userId))
+                        .where(sessionMatches).limit(1);
+                      if (!version || current?.factorCount !== 1
+                        || current.authenticator.verified !== true) throw issuanceFailed();
+                      nativeContext = {
+                        ...context,
+                        setNewSession(value) {
+                          this.newSession = value;
+                          context.setNewSession(value);
+                        },
+                        adapter: {
+                          ...context.adapter,
+                          findOne: withVerifiedAuthenticatorRead(context.adapter.findOne, current.authenticator),
+                        },
+                      };
+                    } else {
+                      const [current] = await transaction.select({ id: session.id })
+                        .from(session).where(sessionMatches);
+                      if (!current) throw issuanceFailed();
                     }
 
                     const issuance: Issuance = {
@@ -181,9 +193,8 @@ export function createChallengeIssuanceGuard(withUserLock: WithUserLock) {
                     };
                     // The dispatcher requests the middleware's headers/body
                     // envelope; validate that runtime envelope explicitly.
-                    const result: unknown = await issuanceScope.run(issuance, () =>
-                      issue({ ...input, returnHeaders: true }),
-                    );
+                    const nativeInput = { ...input, context: nativeContext, returnHeaders: true };
+                    const result: unknown = await issuanceScope.run(issuance, () => issue(nativeInput));
 
                     if (
                       enabled &&

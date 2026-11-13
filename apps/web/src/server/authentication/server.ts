@@ -19,6 +19,7 @@ import { guardPasskeyCredentialWrites } from './passkey-credentials';
 import { guardPasskeyOperations } from './passkey-operations';
 import { guardPasswordOperations } from './password-operations';
 import { requirePasskeyUserVerificationOptions } from './passkey-user-verification';
+import { createAuthenticationRateLimitStorage } from './rate-limit-storage';
 import { recoveryCodeTracking } from './recovery-codes';
 import { requireRecordedFactorEvidence } from './factor-evidence';
 import { createSessionReferences } from './session-references';
@@ -33,17 +34,24 @@ function createAuthentication() {
     throw new Error('BETTER_AUTH_URL is required for authentication.');
   }
 
-  const { databaseWithTransactionScope, runAuthenticationTransaction } =
-    createAuthenticationTransactionScope(getDatabase());
-  const references = createSessionReferences(runAuthenticationTransaction);
+  const database = getDatabase();
+  const { databaseWithTransactionScope, runAuthenticationTransaction, withFreshSignInAccount, readFreshSignInAccountClock } =
+    createAuthenticationTransactionScope(database);
+  const references = createSessionReferences(runAuthenticationTransaction, readFreshSignInAccountClock);
   const { guardAuthenticatorOperations, bindSignInChallenge } =
     serializeAuthenticatorOperations(
       runAuthenticationTransaction,
       references.withPendingSignIn,
+      withFreshSignInAccount,
     );
 
   return betterAuth({
     ...authenticationOptions,
+
+    rateLimit: {
+      ...authenticationOptions.rateLimit,
+      customStorage: createAuthenticationRateLimitStorage(databaseWithTransactionScope, work => after(work)),
+    },
 
     database: references.wrapAdapter(
       guardPasskeyCredentialWrites(
@@ -110,6 +118,9 @@ function createAuthentication() {
     },
 
     advanced: {
+      // The application pool always has the Auth schema. Injected fixture
+      // adapters without relational metadata retain Better Auth's separate reads.
+      database: { joins: Boolean(database.query?.user && database.query?.session && database.query?.account) },
       backgroundTasks: {
         handler: (promise) => after(promise),
       },
@@ -118,7 +129,7 @@ function createAuthentication() {
     plugins: [
       references.sessionReferenceTracking(),
       authenticatorReplacementPlugin(),
-      guardPasswordOperations(runAuthenticationTransaction),
+      guardPasswordOperations(runAuthenticationTransaction, withFreshSignInAccount),
       createEmailVerificationOTP(runAuthenticationTransaction),
       ...authenticationOptions.plugins.map((plugin) =>
         plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin)
@@ -128,7 +139,7 @@ function createAuthentication() {
               // initialization cycle through current-session → this server.
               const { preparePasskeyEnrollment } = await import('./passkey-enrollment-access');
               return preparePasskeyEnrollment(headers);
-            },
+            }, withFreshSignInAccount,
           ) : plugin,
       ),
       recoveryCodeTracking(),

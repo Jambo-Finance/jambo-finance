@@ -53,6 +53,7 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
   return <AuthenticationFlowProvider origin={origin} locale={locale} initialScreen={initialScreen}
     completeExistingSession
     refreshOncePerReturn
+    preferSignInStatusReceipt
     reauthenticationKey={sessionEnded || recovering ? 'session-ended' : undefined}
     verificationReturnPath={recovering ? withClientRecovery(verificationPath) : withAuthenticationContinuation(verificationPath, continuation)}
     onComplete={status => {
