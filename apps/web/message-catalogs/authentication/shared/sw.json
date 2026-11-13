@@ -62,6 +62,7 @@
       "unavailable": "Hatukuweza kuangalia hali ya maandalizi ya akaunti yako. Jaribu tena.",
       "passkeyCancelled": "Ombi la passkey halijakamilika. Jaribu tena au chagua njia nyingine inayopatikana.",
       "passkeyUnavailable": "Passkey haipatikani kwa ombi hili. Jaribu kifaa kingine au tumia njia nyingine inayopatikana.",
+      "passkeyNotRecognized": "Hatuitambui passkey hiyo. Jaribu passkey nyingine au ingia kwa nenosiri lako na msimbo wa programu ya uthibitishaji.",
       "passkeyDuplicate": "Passkey hii imesajiliwa tayari. Tumia passkey nyingine au endelea na maandalizi ya akaunti yako.",
       "logoutUnconfirmed": "Kutoka kwenye akaunti hakujathibitishwa. Jaribu tena kabla ya kuondoka kwenye kifaa hiki.",
       "passwordLabel": "Nenosiri",

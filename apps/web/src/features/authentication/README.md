@@ -127,6 +127,24 @@ neutral, while an unknown server/network outcome remains an error. Lack of a
 fingerprint reader alone does not determine support. The server still requires
 verified user presence through its existing user-verification policy.
 
+### Sign-in with a passkey from another device
+
+Sign-in has one passkey button. When the browser reports that built-in
+verification is unavailable, the first attempt prefers a nearby device.
+Rejection or cancellation changes that button to **Use another device**.
+The preference travels on the existing native options request. The Auth
+options hook asks for WebAuthn `hybrid` and preserves the challenge,
+relying-party ID, eligible credentials and required user verification.
+The browser decides how to present the phone option. Password and authenticator
+sign-in stay available, and credential-manager entries stay under the user's control.
+
+With workspace dependencies installed, run the existing
+`pnpm --filter @jambo-finance/web exec node tests/authentication/passkey-options-offline.mjs`
+check. The regular options retain their existing fields and the explicit
+nearby-device request adds the chooser hint without changing the challenge
+cookie. Use the native `test:auth passkeys` fixture for verification and
+deletion ordering. Both checks use synthetic credentials.
+
 ## Preview and controls
 
 `preview/provider.tsx`, `preview/tools.tsx` and `setup-state.ts` retain the earlier

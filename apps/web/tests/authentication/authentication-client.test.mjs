@@ -114,10 +114,12 @@ test('all operations use maintained methods and native cookie handling; code ver
     [() => client.restoreAuthenticator('password'), 'twoFactor.getTotpUri', [{ password: 'password' }]],
     [() => client.regenerateRecoveryCodes('password'), 'twoFactor.generateBackupCodes', [{ password: 'password' }]],
     [() => client.addPasskey('My device'), 'passkey.addPasskey', [{ name: 'My device' }]],
+    [() => client.signInWithPasskey({ preferNearbyDevice: true }), 'signIn.passkey', [],
+      { 'x-jambo-finance-passkey-device': 'nearby' }],
     [() => client.signInWithPasskey(), 'signIn.passkey', []],
     [() => client.signOut(), 'signOut', []],
   ];
-  for (const [run, operation, args] of cases) {
+  for (const [run, operation, args, headers] of cases) {
     assert.deepEqual(await run(), { data: { accepted: true } });
     assert.deepEqual(f.calls.at(-1), { operation, args });
     const configuration = f.configurations.at(-1);
@@ -126,6 +128,7 @@ test('all operations use maintained methods and native cookie handling; code ver
     assert.equal(configuration.fetchOptions.credentials, 'include');
     assert.equal(configuration.fetchOptions.cache, 'no-store');
     assert.equal(configuration.fetchOptions.throw, false);
+    assert.deepEqual(configuration.fetchOptions.headers, headers);
   }
 });
 
@@ -251,6 +254,10 @@ test('known error meanings survive HTTP status overlap and unknown codes use a g
   assert.equal(map({ error: { code: 'INVALID_PASSWORD', status: 401 } }, 'password'), 'native.passwordInvalid');
   assert.equal(map({ error: { code: 'RECOVERY_CODES_CHANGED', status: 409 } }), 'native.setupChanged');
   assert.equal(map({ error: { code: 'SESSION_EXPIRED', status: 401 } }), 'native.signInRequired');
+  assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 401 } }, 'passkey-sign-in'), 'native.passkeyNotRecognized');
+  assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 401 } }, 'passkey'), 'native.passkeyUnavailable');
+  assert.equal(map({ error: { code: 'PASSKEY_NOT_FOUND', status: 404 } }, 'passkey-sign-in'), 'native.passkeyUnavailable');
+  assert.equal(map({ error: { code: 'AUTH_CANCELLED', status: 400 } }, 'passkey-sign-in'), 'native.passkeyCancelled');
   assert.equal(map({ error: { code: 'NEW_UNKNOWN_NATIVE_CODE', status: 400 } }), 'native.requestError');
 });
 

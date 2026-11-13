@@ -35,7 +35,11 @@ export function requirePasskeyUserVerificationOptions(): BetterAuthPlugin {
             throw new Error('Passkey authentication options could not be confirmed.');
           }
 
-          return context.json({ ...response, userVerification: 'required' });
+          // This preference only changes the native chooser. Keep the
+          // challenge, RP ID and eligible credentials exactly as issued.
+          const preferNearbyDevice = context.headers?.get('x-jambo-finance-passkey-device') === 'nearby';
+          return context.json({ ...response, userVerification: 'required',
+            ...(preferNearbyDevice ? { hints: ['hybrid'] } : {}) });
         }),
       }],
     },

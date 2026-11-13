@@ -3,7 +3,7 @@
 import { passkeyClient } from '@better-auth/passkey/client';
 import { emailOTPClient, twoFactorClient } from 'better-auth/client/plugins';
 import { createAuthClient } from 'better-auth/react';
-import type { AuthenticationMessage } from './contracts';
+import type { AuthenticationMessage, PasskeySignInOptions } from './contracts';
 import { passkeyEnrollmentHeaders, type PasskeyEnrollmentViewer } from './passkey-enrollment-contract';
 
 export interface AuthenticationRequestResult {
@@ -23,7 +23,7 @@ export interface AuthenticationClient {
   restoreAuthenticator(password: string): Promise<AuthenticationRequestResult>;
   regenerateRecoveryCodes(password: string): Promise<AuthenticationRequestResult>;
   addPasskey(name: string, expectedViewer?: PasskeyEnrollmentViewer): Promise<AuthenticationRequestResult>;
-  signInWithPasskey(): Promise<AuthenticationRequestResult>;
+  signInWithPasskey(options?: PasskeySignInOptions): Promise<AuthenticationRequestResult>;
   signOut(): Promise<AuthenticationRequestResult>;
 }
 
@@ -141,7 +141,8 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
         [passkeyEnrollmentHeaders.userId]: expectedViewer.userId,
         [passkeyEnrollmentHeaders.sessionId]: expectedViewer.sessionId,
       }),
-    signInWithPasskey: () => execute((client) => client.signIn.passkey()),
+    signInWithPasskey: (options) => execute((client) => client.signIn.passkey(),
+      options?.preferNearbyDevice ? { 'x-jambo-finance-passkey-device': 'nearby' } : undefined),
     signOut: () => execute((client) => client.signOut()),
   };
 }
@@ -168,10 +169,11 @@ export function createPasswordResetClient(origin: string): PasswordResetClient {
 
 export function mapNativeAuthenticationError(
   result: AuthenticationRequestResult,
-  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'email-verification' | 'passkey' | 'logout',
+  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'email-verification' | 'passkey' | 'passkey-sign-in' | 'logout',
 ): AuthenticationMessage {
   if (operation === 'logout') return 'native.logoutUnconfirmed';
   const code = result.error?.code;
+  const isPasskeyOperation = operation === 'passkey' || operation === 'passkey-sign-in';
   if (code === 'DEVELOPMENT_SIGNUP_RESTRICTED') return 'native.registrationRestricted';
   // This native error consumes the sign-in challenge; a temporary HTTP limit
   // cannot turn it back into an attempt that can be resumed by waiting.
@@ -185,7 +187,10 @@ export function mapNativeAuthenticationError(
     if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(code ?? '')) return 'native.emailCodeUnconfirmed';
   }
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
-  if (operation === 'passkey' && (code === 'AUTHENTICATION_FAILED' || code === 'FAILED_TO_VERIFY_REGISTRATION')) {
+  if (operation === 'passkey-sign-in' && code === 'PASSKEY_NOT_FOUND' && result.error?.status === 401) {
+    return 'native.passkeyNotRecognized';
+  }
+  if (isPasskeyOperation && (code === 'AUTHENTICATION_FAILED' || code === 'FAILED_TO_VERIFY_REGISTRATION')) {
     return 'native.passkeyRequestUnconfirmed';
   }
   if (['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'].includes(code ?? '')) return 'native.invalidCredentials';
@@ -195,7 +200,7 @@ export function mapNativeAuthenticationError(
   }
   if (['INVALID_CODE', 'INVALID_BACKUP_CODE'].includes(code ?? '')) return 'native.codeInvalid';
   if (['OTP_HAS_EXPIRED', 'INVALID_TWO_FACTOR_COOKIE', 'TWO_FACTOR_COOKIE_NOT_FOUND', 'CHALLENGE_NOT_FOUND'].includes(code ?? '')) {
-    if (operation === 'passkey') return 'native.passkeyRequestUnconfirmed';
+    if (isPasskeyOperation) return 'native.passkeyRequestUnconfirmed';
     if (operation === 'challenge') return code === 'OTP_HAS_EXPIRED' ? 'native.codeExpired' : 'native.signInAttemptUnavailable';
     // Enrollment verification has an existing session. A missing ceremony does
     // not establish expiry or that restarting sign-in is its recovery action.
@@ -207,7 +212,7 @@ export function mapNativeAuthenticationError(
   // The browser deliberately does not distinguish every cancellation, timeout
   // or refusal. This local ceremony code is not a server/network failure, nor
   // does it prove that a device lacks an authenticator.
-  if (operation === 'passkey' && code === 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY'
+  if (isPasskeyOperation && code === 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY'
     && (result.error?.status === undefined || result.error.status < 500)) return 'native.passkeyCancelled';
   if (['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT', 'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG'].includes(code ?? '')) return 'native.passkeyUnavailable';
   if (['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'].includes(code ?? '')) return 'native.passkeyDuplicate';

@@ -397,13 +397,24 @@ function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}
   const action = useOnboardingAction('native.requestError');
   const common = useTranslations('Common');
   const availability = usePasskeyAvailability();
+  const [passkeyAttemptFailed, setPasskeyAttemptFailed] = useState(false);
   if (!native) return null;
   const prioritizePasskey = preferPasskey && availability !== 'unsupported';
+  const preferNearbyDevice = availability === 'no-platform' || passkeyAttemptFailed;
+  const passkeyDisabled = action.pending || native.busy || availability === 'checking';
   const passkeyAction = <>
-    <PasskeyAvailabilityNotice availability={availability} />
-    {availability !== 'unsupported' && <Actions><Button variant={prioritizePasskey ? 'primary' : 'secondary'}
-      disabled={action.pending || native.busy || availability === 'checking'} data-sign-in-method='passkey'
-      onClick={()=>void action.run(()=>native.signInWithPasskey())}>{t('passkey')}</Button></Actions>}
+    {availability !== 'no-platform' && <PasskeyAvailabilityNotice availability={availability} />}
+    {availability !== 'unsupported' && <Actions>
+      <Button variant={prioritizePasskey ? 'primary' : 'secondary'} disabled={passkeyDisabled}
+        data-sign-in-method={passkeyAttemptFailed ? 'nearby-passkey' : 'passkey'}
+        onClick={()=>void action.run(async () => {
+          const result = await native.signInWithPasskey(preferNearbyDevice ? { preferNearbyDevice: true } : undefined);
+          if (!result.ok) setPasskeyAttemptFailed(true);
+          return result;
+        })}>
+        {t(passkeyAttemptFailed ? 'passkeyFromNearbyDevice' : 'passkey')}
+      </Button>
+    </Actions>}
   </>;
   return <div className='authentication-form'>
     {native.emailVerification === 'verified' && <p className='authentication-status' data-tone='success' role='status'>{common('native.emailVerified')}</p>}

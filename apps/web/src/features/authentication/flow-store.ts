@@ -9,6 +9,7 @@ import type {
   AuthenticationMessage,
   AuthenticationScreen,
   AccountSetupStatus,
+  PasskeySignInOptions,
 } from './contracts';
 import {
   initialAccountSetupProgress,
@@ -381,7 +382,7 @@ export function createAuthenticationFlowStore(options: {
     if (result.error)
       return nativeFailure(
         result,
-        factor === 'passkey' ? 'passkey' : factor ? 'challenge' : 'credentials',
+        factor === 'passkey' ? 'passkey-sign-in' : factor ? 'challenge' : 'credentials',
       );
     const status = await awaitCurrent(epoch, readCurrent(epoch));
     if (
@@ -625,15 +626,14 @@ export function createAuthenticationFlowStore(options: {
         { reauthentication: true },
       );
     },
-    signInWithPasskey() {
+    signInWithPasskey(preference?: PasskeySignInOptions) {
       return exclusively(
         async (epoch) => {
           clearSecrets();
           const result = await awaitCurrent(
             epoch,
-            options.client.signInWithPasskey(),
+            options.client.signInWithPasskey(preference),
           );
-          if (result.error) return nativeFailure(result, 'passkey');
           return confirmedSignIn(epoch, result, 'passkey');
         },
         { reauthentication: true },

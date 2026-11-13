@@ -2,7 +2,7 @@
 
 import { createContext, useContext, type ReactNode } from 'react';
 import type { AccountSetupProgress, RegistrationValues } from './setup-state';
-import type { AuthenticationScreen, AccountSetupStatus } from './contracts';
+import type { AuthenticationScreen, AccountSetupStatus, PasskeySignInOptions } from './contracts';
 
 export type OnboardingResult = { ok: true } | { ok: false; message: string };
 export type AuthenticationFlowActions = {
@@ -20,7 +20,7 @@ export type AuthenticationFlowActions = {
   signIn(email: string, password: string): Promise<OnboardingResult>;
   verifyEmailCode(code: string): Promise<OnboardingResult>;
   verifyChallenge(code: string, method: 'totp' | 'recovery-code'): Promise<OnboardingResult>;
-  signInWithPasskey(): Promise<OnboardingResult>;
+  signInWithPasskey(options?: PasskeySignInOptions): Promise<OnboardingResult>;
   refresh(): Promise<OnboardingResult>;
   logout(): Promise<OnboardingResult>;
   finish(): Promise<OnboardingResult>;
