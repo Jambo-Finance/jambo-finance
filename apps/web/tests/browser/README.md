@@ -249,6 +249,116 @@ Expect each run to print its own evidence directory under
 checks and source hashes. Layout runs include screenshots. The launcher closes
 its browser profile and removes its temporary app when the run ends.
 
+### Composed conversation layout acceptance
+
+Use the exact combined Staff, Dashboard, Case and General Support source. Record
+the revision and any consumed uncommitted files. Confirm one runner owner and an
+isolated check window with the Staff Workspace, Client Account, Case and General
+Support owners on the [execution board](../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#priority-support-experience-follow-up--november-12).
+Use synthetic records only. Keep the reference pack available and any generated
+evidence in the owned disposable copy, especially the General Support driver's
+fixed report path. Close owned browser profiles, servers and the disposable
+database at the end.
+
+Run the common acceptance checks on each signed-in detail. Route paths below
+start after `/{locale}`.
+
+| View | Detail route | Existing runner |
+| --- | --- | --- |
+| Staff Case | `/staff/work/conversations/[caseId]` | Disposable Case host. Focused sections `pnpm test staff case-list` and `pnpm test staff case-detail`. |
+| Client Case | `/dashboard/tax-filing-cases/[caseId]/conversation` | Same disposable Case host. Focused section `pnpm test account case-conversation`. |
+| Staff General Support | `/staff/work/general-support/[ticketId]` | Signed-in General Support flow driver and shared `general-support-controller.test.mjs`. |
+| Requester General Support | `/account/support/[ticketId]` | Same signed-in General Support driver and controller checks. |
+
+Run these commands from the repository root of the pinned candidate during
+that window. The candidate must include the updated Case host that mounts the
+Dashboard route and the Account runner's named access-layout and Intake recovery
+sections. Install the candidate's workspace dependencies and local reference pack
+before running. The Case host also needs the
+[local PostgreSQL tools](../database/README.md#disposable-source-and-migration-checks).
+
+```sh
+node apps/web/tests/browser/client-case-conversation-host.mjs --preview
+node apps/web/tests/browser/client-case-conversation-host.mjs --run
+node apps/web/tests/browser/general-support-render.mjs --run --flows-only
+pnpm test account browser-access-layout
+pnpm test account browser-intake-recovery
+```
+
+The `--preview` command prints the plan. Open the `--run` command's loopback URL
+to exercise the actual Staff and Dashboard frames and Case detail with native
+fixture sessions, disposable PostgreSQL and fake mail. Use only this disposable
+mode for composed Case acceptance. The separate [in-memory Staff preview](#in-memory-case-conversation-preview)
+has 31 alternating messages, an empty case and an access-revocation control for
+quick checks of the conversation on its own. Use the founder's authorized grant removal
+for Staff Case revocation, the fixture's membership removal for client Case
+revocation and its server session revocation while the stale cookie is still
+present. The host uses placeholders outside its Case routes. Verify normal
+document scroll on actual Staff Overview and Members and Dashboard and Intake
+separately, along with the legacy Account Case URL's same-case Dashboard redirect.
+For the four-view UI projection, keep the Case notification renderer and Case
+reply catalogs from `b78898b` with the compatible Mail validator and fake worker
+built from the projection. Open the canonical Dashboard conversation directly.
+Check the legacy redirect on a fixture that mounts the actual legacy route.
+Canonical email links and compatibility with queued payloads have separate
+acceptance owned by Case and Email.
+
+The General Support driver mounts signed-in Staff and Account ticket details
+with synthetic HTTP responses. Move its bounded-detail return probe from
+document scroll to history scroll and run real tab return in both Staff and
+requester views. Include an open and a resolved ticket. Guest ticket proof
+stays on its own flow and fixture.
+
+For signed-in ticket detail, check one contextual Back to the authorized
+requests or Staff inbox list in the same compact header as subject, reference
+and status. Keep the Dashboard destination reachable from the Account masthead
+at every width and the Dashboard link on the Support list. Check Refresh in
+the header or Details and preserve its focus behavior. While loading, reserve
+the same heading space with generic content. On denial, keep the subject,
+reference, status and history concealed. Verify the heading and composer with
+the phone keyboard open. Keep Intake navigation in its existing flow.
+
+On admitted Staff Case and ticket details, verify the
+[`data-workspace-detail-slot` contract](../../src/features/staff-workspace/README.md#routes-and-module-integration).
+At scale 1, check both sides of the 16 rem remaining-height threshold after
+the real navigation, session controls and padding. Below it and during pinch
+zoom, verify document flow keeps the composer and controls reachable without
+clipping. Run the Case and signed-in General Support checks serially against the
+same pinned source in the agreed window.
+
+If the native Case fixture fails at `initdb` on macOS, run the existing harness
+in one disposable Linux environment with Node, Linux-native dependencies,
+PostgreSQL tools and a browser. Build Mail and the worker in that copy. Keep
+the original Unix-socket, owner and restricted-role checks and the loopback
+operator bridge. The PostgreSQL-only container preflight confirmed socket
+startup. The complete Case browser host still needs verification. Close all
+owned browser, server and database processes after the run.
+
+| Check | Expected result |
+| --- | --- |
+| Heading and authorized actions | Each detail has one compact heading with its actual case reference or ticket subject and reference, plus visible status. Check long localized labels and subjects, actual sender names where authorized, and unavailable-name behavior. Keep Reply, Send and retry reachable when applicable. Confirm that assignment, resolve and reopen appear only when allowed. |
+| Empty, short and multi-page threads | Start with zero or a few messages, then load enough to cross the fixture's page size and overflow the viewport. Include both authors, multiline text and an unbroken string. The current viewer's messages align right, other messages align left, and both show sender and time. Check both views, including distinct clients with the same role. No horizontal overflow or unnecessary short-thread scroll. |
+| Navigation, history and paging | Verify one named, keyboard-focusable history scroller for populated threads and one composer below it. Where the controls fit, wheel, touch and keyboard scrolling move the history while its outer detail, page, heading and composer stay stable. Check both boundaries. A separate queue may scroll independently. Loading another page or appending a reply retains order, produces no duplicate rows and keeps the visible message anchored. Verify pagination labels against the forward cursor and gap-fill behavior. Normal non-thread pages still scroll. At a short height, verify the agreed outer-scroll fallback keeps controls reachable. |
+| Mobile browser and keyboard | Check 1440×900, 768px tablet, 390×844 and 320×568 with EN/SW and light/dark coverage. On physical iOS Safari and Android Chrome, focus the composer, type, dismiss and reopen the keyboard. The caret, Send, navigation and session controls remain reachable, including with a session warning. Record visual viewport and any browser-induced pan. A resized Chromium viewport covers reflow only. |
+| Real tab return and focus | In each view, switch to a second browser tab and confirm the conversation tab becomes hidden. Hold admission and the selected thread response separately on return. Protected history, drafts and contextual details stay concealed and out of the tab order until current viewer and resource admission. A list also needs its own current admission. Preserve the allowed scroll anchor. Exercise Tab, Shift+Tab and Page Down. Verify focus reaches an appropriate visible target on return or denial and stays put on background updates. |
+| Lock, revocation and viewer change | Exercise the real Lock now control. Separately revoke the session, revoke the conversation grant with the shell session still valid, and switch the viewer while the old tab is hidden. Release a held old response after each transition. No old message or draft reappears. Session denial makes no new thread request. Resource denial leaves the admitted shell usable. Only an authorized return can reopen the intended locale and detail. |
+| Pending reply and retry | Hold the write receipt while the composer is active. A confirmed reply appears once. An unconfirmed write focuses the visible Retry control and a deliberate retry reuses the original request ID and body. Lock or a viewer change prevents the held receipt from restoring the draft or moving focus back into the old detail. |
+
+Compare the three proposed directions using the same roles and threads. Apply
+the direction-specific checks to the layout the owner selects.
+
+| Direction | Fit and acceptance |
+| --- | --- |
+| Split inbox | A list alongside the thread is useful for switching authorized Staff work. Test at the pane-width breakpoint, including the current Staff Case 42.5rem container breakpoint. At narrow widths, Back returns to the authorized list with its prior position and a sensible focus target. Test direct-entry Back too. A detail with no authorized in-view list uses its existing Back destination. On narrow detail entry, the inactive list stays out of the tab order and no list request starts. [Cosmo reference](https://dribbble.com/shots/26783582-Cosmo-Customer-Support-Dashboard-Unified-Inbox) |
+| Focus thread | Full width favors client Case and narrow screens. Open the details on demand and close them without disturbing the history position, draft or composer. Closing restores focus to the details trigger. Verify the existing localized Back destination. [Messenger reference](https://dribbble.com/shots/21973696-Messenger-Mobile-and-Desktop-App-UI-Kit) |
+| Context beside chat | A side panel helps where authorized facts and actions support the current task. Collapse it as space narrows and omit it when there are no useful details. Check that collapsed controls leave the tab order and that the panel exposes only permitted facts and actions. The thread and composer remain usable during both transitions. [Trengo reference](https://dribbble.com/shots/23396106-Trengo-Integration-Sidebar) |
+
+Capture sanitized document and history offsets, element bounds, focused target,
+visibility state and request ordering. Keep physical keyboard results separate
+from emulation and synthetic session evidence separate from live acceptance.
+Keep the fixture operator loopback-only. Device checks remain pending until an
+approved device-accessible synthetic setup is available.
+
 ### Shared notifications
 
 The locale layout mounts one shadcn Sonner host through the shared
