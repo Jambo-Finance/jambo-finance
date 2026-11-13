@@ -1,0 +1,266 @@
+{
+  "title": "Jambo Finance Help page photograph",
+  "recordedOn": "2026-11-11",
+  "photograph": {
+    "title": "Elderly man looking at a public information board",
+    "creator": "Charles Puaud",
+    "provider": "Unsplash",
+    "photoId": "QjA5r8q1hHQ",
+    "sourcePage": "https://unsplash.com/photos/elderly-man-looking-at-a-public-information-board-QjA5r8q1hHQ",
+    "sourceDownload": "https://images.unsplash.com/photo-1776018276244-43f6fb641321",
+    "license": "Unsplash License",
+    "licenseUrl": "https://unsplash.com/license",
+    "attributionRequired": false,
+    "source": {
+      "width": 5546,
+      "height": 3697,
+      "format": "JPEG",
+      "sha256": "fb961d3eef9987ddf55bbd4a8a9de5e762fafa9476ba33451c37fd04fa597486"
+    },
+    "derivatives": [
+      {
+        "path": "images/help/finding-an-answer-wide.jpg",
+        "sourceCrop": { "x": 554, "y": 80, "width": 4800, "height": 3200 },
+        "width": 1200,
+        "height": 800,
+        "sha256": "e30a9af4c155c52aca61e9d4fabd8c4e5c98c4eaf3e460d41826251c658ec7d4"
+      },
+      {
+        "path": "images/help/finding-an-answer-phone.jpg",
+        "sourceCrop": { "x": 440, "y": 560, "width": 5000, "height": 2500 },
+        "width": 1120,
+        "height": 560,
+        "sha256": "68d036a4cb6da70e6c18347c557fbc7343287e39192ce85d2fad7e0bb758e388"
+      }
+    ],
+    "description": "Contextual street photography. Incidental signage is part of the source photograph and the scene does not represent a Jambo Finance location, employee or customer."
+  },
+  "guidePhotographs": [
+    {
+      "title": "Working through the numbers",
+      "creator": "Kaboompics",
+      "provider": "Pexels",
+      "photoId": "4476375",
+      "sourcePage": "https://www.pexels.com/photo/bookkeeper-writing-down-on-paper-while-using-calculator-4476375/",
+      "sourceDownload": "https://images.pexels.com/photos/4476375/pexels-photo-4476375.jpeg?cs=srgb&dl=pexels-karola-g-4476375.jpg&fm=jpg",
+      "license": "Pexels License",
+      "licenseUrl": "https://www.pexels.com/license/",
+      "termsUrl": "https://www.pexels.com/terms-of-service/",
+      "attributionRequired": false,
+      "source": {
+        "width": 5472,
+        "height": 3648,
+        "format": "JPEG",
+        "sha256": "b50c69eea0bd4fa4a1fea74b6a88ed1aab8455bbd67123c37e3bb5330147b987"
+      },
+      "galleryPosition": "center 50%",
+      "galleryPreviewSha256": "54227ab148ed86f3b214a158383f3d17af0c32de686b660d095c6abf39b73c0c",
+      "derivatives": [
+        {
+          "path": "images/help/guide-preparation-phone.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 286,
+            "width": 5472,
+            "height": 3078
+          },
+          "width": 1120,
+          "height": 630,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 56400,
+          "sha256": "66eaf41afcea62ceb99b770bffd8ba2829b83a13f7fdd675217f6960d3c862df"
+        },
+        {
+          "path": "images/help/guide-preparation-wide.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 116,
+            "width": 5472,
+            "height": 3420
+          },
+          "width": 960,
+          "height": 600,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 50570,
+          "sha256": "e24d0e3d4641bc2185cffb29c430ab7c3681fb655e9877979a8eaeb57e2e4e6a"
+        }
+      ],
+      "retouch": {
+        "description": "Calculator wordmark and nearby model lettering removed by sampling the surrounding bezel. The source JPEG and original crop framing are preserved.",
+        "sourceBounds": {
+          "x": 2597,
+          "y": 1076,
+          "width": 460,
+          "height": 304
+        },
+        "changedSourcePixels": 34784
+      }
+    },
+    {
+      "title": "Reaching for a folder",
+      "creator": "cottonbro studio",
+      "provider": "Pexels",
+      "photoId": "6538576",
+      "sourcePage": "https://www.pexels.com/photo/a-person-with-hand-on-the-file-folder-6538576/",
+      "sourceDownload": "https://images.pexels.com/photos/6538576/pexels-photo-6538576.jpeg?cs=srgb&dl=pexels-cottonbro-6538576.jpg&fm=jpg",
+      "license": "Pexels License",
+      "licenseUrl": "https://www.pexels.com/license/",
+      "termsUrl": "https://www.pexels.com/terms-of-service/",
+      "attributionRequired": false,
+      "source": {
+        "width": 6466,
+        "height": 4311,
+        "format": "JPEG",
+        "sha256": "5f07feb2667d2c7e463d6ec5b9c0b83011656c3f816d928d3ce4e9224a0dd56a"
+      },
+      "galleryPosition": "center 52%",
+      "galleryPreviewSha256": "7e843f35d28660f6150f387a1cebc6a0f58e56de03cb19b8a8c54e436d6c3db4",
+      "derivatives": [
+        {
+          "path": "images/help/guide-documents-phone.webp",
+          "sourceCrop": {
+            "x": 2,
+            "y": 352,
+            "width": 6464,
+            "height": 3636
+          },
+          "width": 1120,
+          "height": 630,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 24896,
+          "sha256": "1a5b23b183c3869feda7a1e36f925e576e5d4d592cbf7a6a8baadc30d9b2d07c"
+        },
+        {
+          "path": "images/help/guide-documents-wide.webp",
+          "sourceCrop": {
+            "x": 2,
+            "y": 150,
+            "width": 6464,
+            "height": 4040
+          },
+          "width": 960,
+          "height": 600,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 22222,
+          "sha256": "6cd2ea901c56c37555e5e1ed09dbe3f894c9a020cce4466e318fb0d95fcd3039"
+        }
+      ]
+    },
+    {
+      "title": "Checking a phone beside a notebook",
+      "creator": "Gülşah Aydoğan",
+      "provider": "Pexels",
+      "photoId": "19613153",
+      "sourcePage": "https://www.pexels.com/photo/screen-of-a-smartphone-held-by-a-person-sitting-at-a-desk-19613153/",
+      "sourceDownload": "https://images.pexels.com/photos/19613153/pexels-photo-19613153.jpeg?cs=srgb&dl=pexels-gulsahaydgn-19613153.jpg&fm=jpg",
+      "license": "Pexels License",
+      "licenseUrl": "https://www.pexels.com/license/",
+      "termsUrl": "https://www.pexels.com/terms-of-service/",
+      "attributionRequired": false,
+      "source": {
+        "width": 4160,
+        "height": 6240,
+        "format": "JPEG",
+        "sha256": "06bb6fb4b92874bbe56f6f467adbe6b08b859371947c8fc8c661737ef9d362c7"
+      },
+      "galleryPosition": "center 33%",
+      "galleryPreviewSha256": "944b318703c40d2cdbd3b073cddb4c0046991c86100619a130e42ccfc24d6bd1",
+      "derivatives": [
+        {
+          "path": "images/help/guide-return-request-phone.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 1288,
+            "width": 4160,
+            "height": 2340
+          },
+          "width": 1120,
+          "height": 630,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 27188,
+          "sha256": "d8b217530a13b4e698d2fb9ec5a330e2e91d883c8d164e824792aef170a9cfe9"
+        },
+        {
+          "path": "images/help/guide-return-request-wide.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 1158,
+            "width": 4160,
+            "height": 2600
+          },
+          "width": 960,
+          "height": 600,
+          "format": "WebP",
+          "quality": 85,
+          "encoding": "lossy",
+          "bytes": 24672,
+          "sha256": "17a4e633cb647eedcfe060e2d105ff1591557c9c69c07b234d6e2da92645247e"
+        }
+      ]
+    },
+    {
+      "title": "Writing down the details",
+      "creator": "Katerina Holmes",
+      "provider": "Pexels",
+      "photoId": "5905852",
+      "sourcePage": "https://www.pexels.com/photo/crop-black-woman-taking-notes-from-laptop-5905852/",
+      "sourceDownload": "https://images.pexels.com/photos/5905852/pexels-photo-5905852.jpeg?cs=srgb&dl=pexels-katerina-holmes-5905852.jpg&fm=jpg",
+      "license": "Pexels License",
+      "licenseUrl": "https://www.pexels.com/license/",
+      "termsUrl": "https://www.pexels.com/terms-of-service/",
+      "attributionRequired": false,
+      "source": {
+        "width": 6000,
+        "height": 4000,
+        "format": "JPEG",
+        "sha256": "5254ac6cad6d4b5f48e06ece582b5e7242f1c5df45309194fe8d982a0d4e5023"
+      },
+      "galleryPosition": "center 52%",
+      "galleryPreviewSha256": "f05b2da1ad8958672f01e51b75fc0669ab7daadcae11c5ea164960d98b4603b6",
+      "derivatives": [
+        {
+          "path": "images/help/guide-write-request-phone.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 326,
+            "width": 6000,
+            "height": 3375
+          },
+          "width": 1120,
+          "height": 630,
+          "format": "WebP",
+          "quality": 79,
+          "encoding": "lossy",
+          "bytes": 79844,
+          "sha256": "093238c7ec258e58c493b807c8db3a3270b64d5b45074da931d16618cc546531"
+        },
+        {
+          "path": "images/help/guide-write-request-wide.webp",
+          "sourceCrop": {
+            "x": 0,
+            "y": 138,
+            "width": 6000,
+            "height": 3750
+          },
+          "width": 960,
+          "height": 600,
+          "format": "WebP",
+          "quality": 79,
+          "encoding": "lossy",
+          "bytes": 70540,
+          "sha256": "31d73fe349a8df9daf8929bcb2c6a47dfd8e9ccff424950cc5fd50d5c50ab903"
+        }
+      ]
+    }
+  ]
+}

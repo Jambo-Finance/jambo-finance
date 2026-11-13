@@ -1,0 +1,134 @@
+{
+  "Metadata": {
+    "title": "Msaada | Jambo Finance",
+    "description": "Pata majibu kuhusu Jambo Finance, soma miongozo na ujue jinsi ya kupata msaada kuhusu akaunti au jalada lako la kodi."
+  },
+  "HeroImageAlt": "Mwanamume anaonyesha kwa kidole sehemu ya ubao wa taarifa kando ya barabara.",
+  "Intro": {
+    "heading": "Tunawezaje kukusaidia?",
+    "description": "Pata majibu, soma miongozo au ujue jinsi ya kuwasiliana nasi."
+  },
+  "Tasks": {
+    "answers": {
+      "label": "Tafuta majibu na miongozo",
+      "description": "Soma kuhusu huduma zetu na maswali yanayoulizwa mara kwa mara."
+    },
+    "account": {
+      "label": "Pata msaada kuhusu akaunti au tatizo la kiufundi",
+      "description": "Pata msaada hata kama huwezi kuingia kwenye akaunti yako."
+    },
+    "case": {
+      "label": "Uliza kuhusu jalada lako la kodi",
+      "description": "Fungua mazungumzo ya jalada lako."
+    }
+  },
+  "Questions": {
+    "heading": "Maswali na majibu",
+    "search": {
+      "label": "Tafuta maswali",
+      "clear": "Futa maneno ya utafutaji",
+      "oneResult": "Swali 1 limepatikana",
+      "manyResults": "Maswali {count} yamepatikana",
+      "noResults": "Hakuna maswali yanayolingana.",
+      "noResultsHelp": "Hakuna maswali yanayolingana. Jaribu kutafuta tena."
+    },
+    "service": {
+      "question": "Mnaandaa ritani za aina gani?",
+      "answer": "Tunaandaa ritani binafsi za kodi za Marekani, zikiwemo za watu waliojiajiri.",
+      "terms": "ritani za kodi kujiajiri"
+    },
+    "account": {
+      "question": "Ninaweza kupata msaada kuhusu akaunti bila kuingia?",
+      "answer": "Ndiyo. Thibitisha anwani yako ya barua pepe ya mawasiliano ili kufungua ombi moja la msaada.",
+      "terms": "mgeni msimbo wa barua pepe bila kuingia"
+    },
+    "privacy": {
+      "question": "Ni taarifa gani nisijumuishe katika ombi la msaada?",
+      "answer": "Usijumuishe nywila, misimbo ya uthibitisho au nyaraka za kodi.",
+      "terms": "faragha nenosiri"
+    },
+    "additional": {
+      "passwordReset": {
+        "question": "Ninawezaje kuweka nenosiri jipya?",
+        "answer": "Chagua “Umesahau nenosiri?” kwenye ukurasa wa kuingia, kisha fuata hatua za kuweka nenosiri jipya.",
+        "terms": "nywila kuingia kwenye akaunti"
+      },
+      "guestCode": {
+        "question": "Msimbo wa barua pepe unatumika kwa nini?",
+        "answer": "Tumia msimbo uliotumwa kwa barua pepe kuthibitisha anwani yako kwa ombi moja la msaada. Ili kufikia akaunti yako, ingia kama kawaida au weka nenosiri jipya.",
+        "terms": "uthibitisho mgeni"
+      },
+      "readReply": {
+        "question": "Ninaweza kusoma jibu wapi?",
+        "answer": "Fungua ombi lako la msaada kwenye Jambo Finance ili usome au utume jibu. Ikiwa ulianzisha ombi bila kuingia kwenye akaunti, tumia kiungo cha ombi hilo na uthibitishe barua pepe ukiombwa kufanya hivyo.",
+        "terms": "ujumbe majibu"
+      },
+      "reopenRequest": {
+        "question": "Nitafuatiliaje ombi ambalo tayari limetatuliwa?",
+        "answer": "Ikiwa bado unahitaji msaada, fungua ombi lako na uchague kulifungua tena.",
+        "terms": "ombi lililofungwa jibu"
+      },
+      "caseConversation": {
+        "question": "Niulize wapi kuhusu jalada langu la kodi?",
+        "answer": "Ingia kwenye akaunti, fungua jalada lako la kodi na uende kwenye mazungumzo ya jalada hilo. Kwa matatizo ya akaunti au tovuti, tumia huduma ya msaada wa jumla.",
+        "terms": "ujumbe timu ya jalada"
+      },
+      "websiteHelp": {
+        "question": "Je, ninaweza kuuliza kuhusu tovuti bila kuwa na jalada la kodi?",
+        "answer": "Ndiyo. Tumia huduma ya msaada wa jumla kwa matatizo ya kuingia kwenye akaunti au kutumia tovuti.",
+        "terms": "tatizo la kiufundi"
+      }
+    }
+  },
+  "Guides": {
+    "heading": "Miongozo",
+    "preparation": {
+      "heading": "Jinsi tunavyoandaa ritani za kodi",
+      "description": "Fahamu jinsi ya kuanza na hatua zinazofuata hadi ritani yako iandaliwe na ikaguliwe."
+    },
+    "documents": {
+      "heading": "Maswali kuhusu nyaraka za kodi",
+      "description": "Ikiwa una jalada la kodi, fungua mazungumzo yake. Iulize timu inayolishughulikia ni nyaraka gani uandae."
+    },
+    "requests": {
+      "heading": "Rudi kwenye ombi la msaada",
+      "paths": {
+        "signedIn": {
+          "heading": "Kama uliomba msaada ukiwa umeingia",
+          "description": "Fungua sehemu ya msaada kwenye akaunti yako."
+        },
+        "signedOut": {
+          "heading": "Kama uliomba msaada bila kuingia",
+          "description": "Tumia kiungo kwenye barua pepe kuhusu ombi hilo. Thibitisha tena anwani yako ya barua pepe ukiombwa kufanya hivyo."
+        }
+      },
+      "followUp": "Soma jibu au ongeza ujumbe wa kufuatilia kwenye ombi hilo."
+    },
+    "writeRequest": {
+      "heading": "Andika ombi la msaada kwa uwazi",
+      "steps": {
+        "screen": "Taja ukurasa au skrini uliyokuwa ukitumia.",
+        "expected": "Eleza ulichokijaribu na ulichotarajia kitokee.",
+        "observed": "Eleza ulichoona. Usijumuishe nenosiri, misimbo ya uthibitishaji, nambari za utambulisho wa mlipa kodi au nyaraka za kodi."
+      }
+    }
+  },
+  "Contact": {
+    "heading": "Wasiliana nasi",
+    "account": {
+      "heading": "Msaada wa akaunti na matatizo ya kiufundi",
+      "description": "Unaweza kutuma au kutazama maombi ya msaada kupitia akaunti yako. Ukiomba msaada bila kuingia, thibitisha anwani yako ya barua pepe ya mawasiliano ili kufungua ombi moja.",
+      "guestAction": "Pata msaada bila kuingia",
+      "accountAction": "Fungua sehemu ya msaada kwenye akaunti yako"
+    },
+    "case": {
+      "heading": "Jalada lako la kodi",
+      "description": "Fungua jalada lako kwenye muhtasari wa akaunti yako. Tumia mazungumzo ya jalada hilo kutuma ujumbe kwa timu inayolishughulikia.",
+      "action": "Fungua muhtasari wako"
+    },
+    "location": {
+      "heading": "Mikutano ya ana kwa ana",
+      "action": "Tazama mahali pa mikutano"
+    }
+  }
+}

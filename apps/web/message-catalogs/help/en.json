@@ -1,0 +1,134 @@
+{
+  "Metadata": {
+    "title": "Help | Jambo Finance",
+    "description": "Find answers about Jambo Finance, read guides and learn how to get help with your account or tax filing case."
+  },
+  "HeroImageAlt": "A man points to a public information board on a city street.",
+  "Intro": {
+    "heading": "How can we help?",
+    "description": "Find answers, read guides or see how to get in touch."
+  },
+  "Tasks": {
+    "answers": {
+      "label": "Find answers and guides",
+      "description": "Read about our services and common questions."
+    },
+    "account": {
+      "label": "Get account or technical help",
+      "description": "Find help even if you can’t sign in."
+    },
+    "case": {
+      "label": "Ask about your tax filing case",
+      "description": "Find the conversation for your case."
+    }
+  },
+  "Questions": {
+    "heading": "Questions and answers",
+    "search": {
+      "label": "Search questions",
+      "clear": "Clear search",
+      "oneResult": "1 question found",
+      "manyResults": "{count} questions found",
+      "noResults": "No matching questions.",
+      "noResultsHelp": "No matching questions. Try another search."
+    },
+    "service": {
+      "question": "What kinds of tax returns do you prepare?",
+      "answer": "We prepare individual U.S. tax returns, including returns for people who are self-employed.",
+      "terms": "individual freelance self employed"
+    },
+    "account": {
+      "question": "Can I get account help without signing in?",
+      "answer": "Yes. Verify your contact email to open one support request.",
+      "terms": "guest email code signed out"
+    },
+    "privacy": {
+      "question": "What should I leave out of a support request?",
+      "answer": "Leave out passwords, verification codes and tax documents.",
+      "terms": "privacy sensitive information"
+    },
+    "additional": {
+      "passwordReset": {
+        "question": "How do I reset my password?",
+        "answer": "Select “Forgot your password?” on the sign-in page and follow the steps to reset it.",
+        "terms": "login account recovery"
+      },
+      "guestCode": {
+        "question": "What is the email code for?",
+        "answer": "Use the code sent to your email to verify your address for one support request. To access your account, sign in or reset your password.",
+        "terms": "guest verification"
+      },
+      "readReply": {
+        "question": "Where can I read a reply?",
+        "answer": "Open the support request in Jambo Finance to read or send a reply. If you started it while signed out, use the link for that request and verify your email when asked.",
+        "terms": "message ticket response"
+      },
+      "reopenRequest": {
+        "question": "How do I follow up on a resolved request?",
+        "answer": "Open your request and choose the option to reopen it if you still need help.",
+        "terms": "ticket closed"
+      },
+      "caseConversation": {
+        "question": "Where do I ask about my tax filing case?",
+        "answer": "Sign in, open your tax filing case and go to its conversation. Use general support for account and website issues.",
+        "terms": "message case team"
+      },
+      "websiteHelp": {
+        "question": "Can I ask a website question without a tax filing case?",
+        "answer": "Yes. Use general support for account access and website problems.",
+        "terms": "technical help"
+      }
+    }
+  },
+  "Guides": {
+    "heading": "Guides",
+    "preparation": {
+      "heading": "How tax preparation works",
+      "description": "See the steps from getting started through preparation and review."
+    },
+    "documents": {
+      "heading": "Questions about tax documents",
+      "description": "If you have a tax filing case, open its conversation and ask your case team which documents to prepare."
+    },
+    "requests": {
+      "heading": "Return to a support request",
+      "paths": {
+        "signedIn": {
+          "heading": "If you asked while signed in",
+          "description": "Open support in your account."
+        },
+        "signedOut": {
+          "heading": "If you asked while signed out",
+          "description": "Follow the link in your support email. Verify your email again if asked."
+        }
+      },
+      "followUp": "Read the reply or add a follow-up in the request."
+    },
+    "writeRequest": {
+      "heading": "Write a clear support request",
+      "steps": {
+        "screen": "Name the page or screen you were using.",
+        "expected": "Say what you tried and what you expected to happen.",
+        "observed": "Describe what you saw. Leave out passwords, verification codes, taxpayer identification numbers and tax documents."
+      }
+    }
+  },
+  "Contact": {
+    "heading": "Contact us",
+    "account": {
+      "heading": "Account and technical support",
+      "description": "You can send or view requests from your account. For help without signing in, verify your contact email to open one support request.",
+      "guestAction": "Get help without signing in",
+      "accountAction": "Open support in your account"
+    },
+    "case": {
+      "heading": "Your tax filing case",
+      "description": "Open your case from your dashboard and use its conversation to message your case team.",
+      "action": "Open your dashboard"
+    },
+    "location": {
+      "heading": "In-person meetings",
+      "action": "See meeting location"
+    }
+  }
+}

@@ -1,6 +1,7 @@
 import { Logo } from "@/components/branding/logo";
 import type { Locale } from "@/localization/routing";
 import { Link } from "@/localization/navigation";
+import type { PublicPageName } from "./navigation-links";
 
 export type PublicFooterLabels = {
   Footer: { description: string; about: string; privacy: string; terms: string };
@@ -19,9 +20,9 @@ export function PublicFooter({
   labels: PublicFooterLabels;
   currentLocale: Locale;
   homeLabel: string;
-  navigation: { home: string; contact: string; blog: string };
+  navigation: { home: string; help: string; blog: string };
   homeHref?: string;
-  currentPage?: "about" | "blog";
+  currentPage?: PublicPageName;
   className?: string;
 }) {
   return (
@@ -34,14 +35,8 @@ export function PublicFooter({
         <nav aria-label={labels.Accessibility.footerNavigation}>
           <a href={homeHref}>{navigation.home}</a>
           <Link href="/about" locale={currentLocale} prefetch={false} aria-current={currentPage === "about" ? "page" : undefined}>{labels.Footer.about}</Link>
-          <button
-              type="button"
-              aria-disabled="true"
-              data-jambo-finance-pending-destination="contact"
-            >
-              {navigation.contact}
-          </button>
           <Link href="/blog" locale={currentLocale} prefetch={false} aria-current={currentPage === "blog" ? "page" : undefined}>{navigation.blog}</Link>
+          <Link href="/help" locale={currentLocale} prefetch={false} aria-current={currentPage === "help" ? "page" : undefined}>{navigation.help}</Link>
           <span className="public-footer-legal">
             {(["privacy", "terms"] as const).map((destination) => (
               <button key={destination} type="button" aria-disabled="true" data-jambo-finance-pending-destination={destination}>

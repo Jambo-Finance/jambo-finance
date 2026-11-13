@@ -40,6 +40,11 @@ Segments in brackets stand for values such as case or ticket IDs.
 - `/home` opens the same homepage through its alias.
 - `/about` describes Jambo Finance and its founders.
 - `/blog` opens the Blog index.
+- `/help` opens the bilingual Help hub. Search filters the locale's public FAQ text
+  in the browser. Guide disclosures and links keep account support and case conversations distinct.
+  Each guide requests its own responsive photo when opened. The single column uses
+  the phone crop through 670 CSS pixels; the side-by-side layout uses the wide crop.
+  [Photo credits and crop details](public/licenses/help-assets.json) cover both sizes.
 
 The homepage and its alias link to Dashboard when the current session allows access.
 

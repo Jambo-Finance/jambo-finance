@@ -86,6 +86,7 @@
         }
       },
       "FAQ": {
+        "moreHelp": "More help",
         "heading": "Your questions",
         "Questions": {
           "protection": {
@@ -127,7 +128,7 @@
       }
     },
     "Navigation": {
-      "contact": "Contact",
+      "help": "Help",
       "blog": "Blog",
       "openMenu": "Open navigation",
       "closeMenu": "Close navigation",
