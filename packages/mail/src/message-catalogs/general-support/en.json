@@ -33,5 +33,16 @@
     "preheader": "You can reopen the ticket if you still need help.",
     "heading": "Your ticket was marked resolved",
     "intro": "You can reopen your support ticket inside Jambo Finance if you still need help."
+  },
+  "queueNotice": {
+    "subject": "New request in General Support",
+    "preheader": "Review the request in Staff Workspace.",
+    "category": "Staff Workspace",
+    "heading": "New support request",
+    "intro": "A new request was added to General Support. If it’s open and still unassigned, you can claim it in Staff Workspace.",
+    "referenceLabel": "Request reference",
+    "cta": "Open support request",
+    "advisory": "Keep customer details in Staff Workspace.",
+    "footer": "The Jambo Finance team."
   }
 }

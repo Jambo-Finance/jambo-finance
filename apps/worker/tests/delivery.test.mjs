@@ -91,6 +91,26 @@ test('all General Support notices use the support mailbox with the configured Fr
   }
 });
 
+test('the internal queue notice uses the exact staff ticket link and fixed mailbox', async () => {
+  for (const locale of ['en', 'sw']) {
+    const f = fixture({ kind: 'support-queue', locale, requesterUserId: null, recipientEmail: 'support@jambofinance.com',
+      subject: 'Synthetic private ticket subject', body: 'Synthetic private ticket body' });
+    const requests = captureZeptoMail(f);
+    assert.equal((await f.process(base.id)).state, 'accepted');
+    assert.equal((await f.process(base.id)).state, 'already-terminal');
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    const url = `${base.origin}/${locale}/staff/work/general-support/${base.ticketId}`;
+    assert.deepEqual(request.from, { address: 'worker@example.invalid' });
+    assert.deepEqual(request.to, [{ email_address: { address: 'support@jambofinance.com' } }]);
+    assert.equal(request.client_reference, base.id);
+    assert.equal(Object.hasOwn(request, 'reply_to'), false);
+    assert.ok(request.htmlbody.includes(url));
+    assert.ok(request.textbody.includes(url));
+    assert.ok(!JSON.stringify(request).includes('Synthetic private ticket'));
+  }
+});
+
 test('current recipient is rechecked after rendering and loss prevents external send', async () => {
   const f = fixture();
   let calls = 0;

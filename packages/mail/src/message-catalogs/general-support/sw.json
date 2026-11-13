@@ -33,5 +33,16 @@
     "preheader": "Unaweza kufungua ombi tena ikiwa bado unahitaji msaada.",
     "heading": "Ombi lako limetiwa alama kuwa limetatuliwa",
     "intro": "Unaweza kufungua tena ombi lako la msaada ndani ya Jambo Finance ikiwa bado unahitaji msaada."
+  },
+  "queueNotice": {
+    "subject": "Ombi jipya la msaada wa jumla",
+    "preheader": "Angalia ombi kwenye sehemu ya kazi ya wafanyakazi.",
+    "category": "Sehemu ya kazi ya wafanyakazi",
+    "heading": "Ombi jipya la msaada",
+    "intro": "Kuna ombi jipya kwenye Msaada wa jumla. Ikiwa ombi bado liko wazi na halijapangiwa mhudumu, unaweza kujipangia ombi hilo kwenye sehemu ya kazi ya wafanyakazi.",
+    "referenceLabel": "Rejea ya ombi",
+    "cta": "Fungua ombi la msaada",
+    "advisory": "Taarifa za wateja zibaki kwenye sehemu ya kazi ya wafanyakazi.",
+    "footer": "Timu ya Jambo Finance."
   }
 }

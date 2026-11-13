@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { canonicalEmail } from '@jambo-finance/mail/config';
-import { deliveryMaximumAttempts, type DeliveryRecord, type DeliverySkipReason, type DeliveryFailureCode } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, generalSupportQueueAddress, type DeliveryRecord, type DeliverySkipReason, type DeliveryFailureCode } from '@jambo-finance/mail/contracts';
 import type { DeliveryRepository } from './contracts.js';
 
 const projection = `id,kind,source_id AS "sourceId",ticket_id AS "ticketId",requester_user_id AS "requesterUserId",
@@ -83,6 +83,12 @@ export class PostgresDeliveryRepository implements DeliveryRepository {
   }
 
   async eligibility(record: DeliveryRecord): Promise<DeliverySkipReason | null> {
+    if (record.kind === 'support-queue') {
+      if (record.recipientEmail !== generalSupportQueueAddress || record.requesterUserId !== null || record.requesterGuestId !== null) return 'recipient-unavailable';
+      const result = await this.pool.query(`SELECT 1 FROM general_support_event
+        WHERE id=$1 AND ticket_id=$2 AND action='ticket.created'`, [record.sourceId, record.ticketId]);
+      return result.rowCount === 1 ? null : 'source-unavailable';
+    }
     if (record.kind === 'case-reply') {
       if (!record.taxFilingCaseId || !record.caseMessageId || !record.requesterUserId || !record.membershipRevision) return 'source-unavailable';
       const result = await this.pool.query(`SELECT a.revision,a.revoked_at,u.email,u.email_verified,clock_timestamp() AS "databaseNow"

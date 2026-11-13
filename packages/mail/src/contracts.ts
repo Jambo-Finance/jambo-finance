@@ -1,6 +1,8 @@
 export type MailLocale = 'en' | 'sw';
 export type SupportNoticeKind = 'received' | 'staff-reply' | 'resolved';
-export type DeliveryKind = 'proof-code' | SupportNoticeKind | 'case-reply';
+export type DeliveryKind = 'proof-code' | SupportNoticeKind | 'support-queue' | 'case-reply';
+
+export const generalSupportQueueAddress = 'support@jambofinance.com';
 export type DeliveryState = 'pending' | 'sending' | 'accepted' | 'skipped' | 'failed';
 
 export type DeliveryRecipient =
@@ -16,6 +18,8 @@ export type SupportNoticeInput = Readonly<{
   deliveryId: string; eventId: string; ticketId: string; recipient: DeliveryRecipient;
   recipientEmail: string; locale: MailLocale; origin: string; kind: SupportNoticeKind;
 }>;
+
+export type SupportQueueNoticeInput = Pick<SupportNoticeInput, 'deliveryId' | 'eventId' | 'ticketId' | 'locale' | 'origin'>;
 
 export type CaseReplyInput = Readonly<{
   deliveryId: string; taxFilingCaseId: string; messageId: string; recipientUserId: string;

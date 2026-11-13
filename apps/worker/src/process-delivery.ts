@@ -1,7 +1,7 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
-import { deliveryMaximumAttempts, deliveryReviewReason, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
-import { renderDeliveryEmail } from '@jambo-finance/mail/render';
+import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
+import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
 import type { EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
 import type { SendPacer } from './rate-limit.js';
@@ -60,17 +60,23 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     let message: EmailMessage;
     try {
       const isGeneralSupportNotice = record.kind === 'received' || record.kind === 'staff-reply' || record.kind === 'resolved';
-      const code = record.kind === 'proof-code'
-        ? decryptProofCode(record.encryptedPayload ?? '', record, options.deliveryKey) : undefined;
-      const rendered = record.kind === 'case-reply'
-        ? decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey)
-        : await renderDeliveryEmail(record, now(), code);
+      const isQueueNotice = record.kind === 'support-queue';
+      let rendered;
+      if (isQueueNotice) {
+        rendered = await renderGeneralSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), ticketId: record.ticketId ?? '' });
+      } else if (record.kind === 'case-reply') {
+        rendered = decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey);
+      } else {
+        const code = record.kind === 'proof-code'
+          ? decryptProofCode(record.encryptedPayload ?? '', record, options.deliveryKey) : undefined;
+        rendered = await renderDeliveryEmail(record, now(), code);
+      }
       message = {
         to: record.recipientEmail,
         ...rendered,
         clientReference: record.id,
-        omitReplyTo: record.kind === 'proof-code',
-        ...(isGeneralSupportNotice ? { replyToAddress: 'support@jambofinance.com' } : {}),
+        omitReplyTo: record.kind === 'proof-code' || isQueueNotice,
+        ...(isGeneralSupportNotice ? { replyToAddress: generalSupportQueueAddress } : {}),
       };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();
