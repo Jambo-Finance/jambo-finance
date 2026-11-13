@@ -1,13 +1,13 @@
-import { Buffer } from 'node:buffer';
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createZeptoMailSender, readZeptoMailSettings } from '../dist/transport.js';
-import { encryptProofCode, decryptProofCode, readDeliveryKey } from '../dist/crypto.js';
+import { Buffer } from 'node:buffer';
+import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
-import { createDeliveryQueue } from '../dist/queue.js';
+import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
+import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, replayDelivery } from '../dist/queue.js';
 import { renderDeliveryEmail } from '../dist/render.js';
+import { createZeptoMailSender, readZeptoMailSettings } from '../dist/transport.js';
 
-const key = Buffer.alloc(32, 7);
+const proofKey = Buffer.alloc(32, 7);
 const record = {
   id: '11111111-1111-4111-8111-111111111111', kind: 'proof-code',
   sourceId: '22222222-2222-4222-8222-222222222222', ticketId: '33333333-3333-4333-8333-333333333333',
@@ -17,176 +17,346 @@ const record = {
   state: 'pending', attempts: 0, revision: 1, attemptToken: null, leaseExpiresAt: null, replayCount: 0,
 };
 
-test('proof ciphertext is randomized and authenticates ticket, contact, generation and expiry', () => {
-  const encrypted = encryptProofCode('123456', record, key);
-  assert.notEqual(encrypted, encryptProofCode('123456', record, key));
-  assert.equal(decryptProofCode(encrypted, record, key), '123456');
-  assert.ok(!encrypted.includes('123456'));
-  for (const changed of [ { sourceId: record.id }, { ticketId: record.id }, { requesterGuestId: record.id },
-    { recipientEmail: 'other@example.invalid' }, { challengeGeneration: 3 }, { expiresAt: new Date('2030-01-01T02:00:00Z') } ]) {
-    assert.throws(() => decryptProofCode(encrypted, { ...record, ...changed }, key));
-  }
-  assert.throws(() => decryptProofCode(encrypted, record, Buffer.alloc(32, 8)));
-});
-
-test('delivery key and configured origin reject ambiguous configuration', () => {
-  assert.deepEqual(readDeliveryKey(key.toString('base64')), key);
-  for (const value of [undefined, '', 'short', key.toString('base64').slice(0, -1)]) assert.throws(() => readDeliveryKey(value));
-  assert.equal(canonicalOrigin('https://example.invalid'), 'https://example.invalid');
-  assert.equal(canonicalOrigin('http://localhost:3111'), 'http://localhost:3111');
-  for (const value of ['https://example.invalid/', 'https://x:y@example.invalid', 'http://example.invalid', 'http://localhost']) assert.throws(() => canonicalOrigin(value));
-});
-
-const zeptoEnvironment = {
-  ZEPTOMAIL_API_URL: ' https://cpaas.zoho.com/v1.1/email ',
-  ZEPTOMAIL_SEND_TOKEN: ' synthetic-key ',
-  ZEPTOMAIL_FROM_ADDRESS: ' app@example.invalid ',
-  ZEPTOMAIL_REPLY_TO_ADDRESS: ' accounts@jambofinance.com ',
+const now = new Date('2030-01-01T00:00:00Z'), caseKey = Buffer.alloc(32, 31);
+const input = {
+  deliveryId: '11111111-1111-4111-8111-111111111111',
+  taxFilingCaseId: '22222222-2222-4222-8222-222222222222', messageId: '33333333-3333-4333-8333-333333333333',
+  recipientUserId: 'synthetic-client', membershipRevision: 3,
+  recipientEmail: 'synthetic+client@example.invalid', locale: 'sw', origin: 'https://example.invalid',
+  expiresAt: new Date('2030-01-02T00:00:00Z'),
 };
-const syntheticMail = {
-  to: record.recipientEmail, subject: 'Ujumbe wa majaribio', text: 'Asante kwa kujibu.',
-  html: '<p>Asante kwa kujibu.</p>', clientReference: record.id,
-};
+const action = `${input.origin}/${input.locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`;
+const rendered = { subject: 'Synthetic public reply', html: `<p>Private public reply &lt;script&gt;</p><a href="${action}">Open</a>`,
+  text: `Private public reply <script>\n${action}` };
+function context(changes = {}) {
+  return { id: input.deliveryId, sourceId: caseReplySourceId(input.messageId, input.recipientUserId),
+    taxFilingCaseId: input.taxFilingCaseId, caseMessageId: input.messageId, requesterUserId: input.recipientUserId,
+    membershipRevision: input.membershipRevision, casePayloadHash: hashCaseReply(rendered),
+    recipientEmail: input.recipientEmail, locale: input.locale, origin: input.origin, expiresAt: input.expiresAt, ...changes };
+}
+function database() {
+  let saved;
+  const calls = [];
+  return { calls, async executeSql(sql, values) {
+    calls.push({ sql, values });
+    if (sql.startsWith('INSERT INTO mail_delivery')) {
+      if (saved) return { rows: [] };
+      saved = { id: values[0], source_id: values[1], requester_user_id: values[2], recipient_email: values[3], locale: values[4],
+        origin: values[5], tax_filing_case_id: values[6], case_message_id: values[7], membership_revision: values[8],
+        case_payload_hash: values[9], encrypted_payload: values[10], expires_at: values[11] };
+      return { rows: [{ id: saved.id }] };
+    }
+    if (sql.includes('FROM mail_delivery')) return { rows: saved ? [saved] : [] };
+    return { rows: [{ id: values[0] }] };
+  } };
+}
 
-test('ZeptoMail sends one message with the configured Lark Reply-To and tracking off', async () => {
-  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (url, request) => {
-    assert.equal(url, 'https://cpaas.zoho.com/v1.1/email');
-    assert.equal(request.method, 'POST');
-    assert.equal(request.redirect, 'error');
-    assert.equal(request.cache, 'no-store');
-    assert.equal(request.headers.Authorization, 'Zoho-enczapikey synthetic-key');
-    assert.deepEqual(JSON.parse(request.body), {
-      from: { address: 'app@example.invalid' },
-      to: [{ email_address: { address: record.recipientEmail } }],
-      subject: syntheticMail.subject, textbody: syntheticMail.text, htmlbody: syntheticMail.html,
-      reply_to: [{ address: 'accounts@jambofinance.com' }], client_reference: record.id,
-      track_opens: false, track_clicks: false,
-    });
-    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+describe('Payload and configuration', () => {
+  test('proof ciphertext is randomized and authenticates ticket, contact, generation and expiry', () => {
+    const encrypted = encryptProofCode('123456', record, proofKey);
+    assert.notEqual(encrypted, encryptProofCode('123456', record, proofKey));
+    assert.equal(decryptProofCode(encrypted, record, proofKey), '123456');
+    assert.ok(!encrypted.includes('123456'));
+    for (const changed of [ { sourceId: record.id }, { ticketId: record.id }, { requesterGuestId: record.id },
+      { recipientEmail: 'other@example.invalid' }, { challengeGeneration: 3 }, { expiresAt: new Date('2030-01-01T02:00:00Z') } ]) {
+      assert.throws(() => decryptProofCode(encrypted, { ...record, ...changed }, proofKey));
+    }
+    assert.throws(() => decryptProofCode(encrypted, record, Buffer.alloc(32, 8)));
   });
-  assert.equal(await sender(syntheticMail), 'zeptomail:req-synthetic');
+
+  test('delivery key and configured origin reject ambiguous configuration', () => {
+    assert.deepEqual(readDeliveryKey(proofKey.toString('base64')), proofKey);
+    for (const value of [undefined, '', 'short', proofKey.toString('base64').slice(0, -1)]) assert.throws(() => readDeliveryKey(value));
+    assert.equal(canonicalOrigin('https://example.invalid'), 'https://example.invalid');
+    assert.equal(canonicalOrigin('http://localhost:3111'), 'http://localhost:3111');
+    for (const value of ['https://example.invalid/', 'https://x:y@example.invalid', 'http://example.invalid', 'http://localhost']) assert.throws(() => canonicalOrigin(value));
+  });
+
+  test('case payload roundtrip retains exact Unicode body and portal CTA with no plaintext cipher', () => {
+    const payload = { ...rendered, text: `Jibu\n👩🏾‍💻 evidence\n${action}` }, binding = context({ casePayloadHash: hashCaseReply(payload) });
+    const cipher = encryptCaseReply(payload, binding, caseKey);
+    assert.ok(!cipher.includes('Jibu'));
+    assert.deepEqual(decryptCaseReply(cipher, binding, caseKey), payload);
+  });
+
+  test('every case/recipient/generation/address/locale/origin/expiry correlation authenticates the payload', () => {
+    const binding = context(), cipher = encryptCaseReply(rendered, binding, caseKey);
+    for (const [field, value] of Object.entries({ id: '44444444-4444-4444-8444-444444444444', sourceId: 'different',
+      taxFilingCaseId: '55555555-5555-4555-8555-555555555555', caseMessageId: '66666666-6666-4666-8666-666666666666',
+      requesterUserId: 'another-client', membershipRevision: 4, recipientEmail: 'another@example.invalid', locale: 'en',
+      origin: 'https://different.invalid', expiresAt: new Date('2030-01-03T00:00:00Z'), casePayloadHash: '1'.repeat(64) })) {
+      assert.throws(() => decryptCaseReply(cipher, { ...binding, [field]: value }, caseKey), field);
+    }
+    assert.throws(() => decryptCaseReply(cipher, binding, Buffer.alloc(32, 32)));
+  });
+
+  test('case validation enforces exact CTA, plain subject and bounded complete content without truncation', () => {
+    for (const payload of [{ ...rendered, subject: 'header\ninjection' }, { ...rendered, html: '<p>Missing portal link</p>' },
+      { ...rendered, text: 'Missing portal link' }, { ...rendered, text: 'a'.repeat(524288) + action },
+      { ...rendered, text: '\ud800' + action }, { ...rendered, text: '\u0000' + action }]) {
+      assert.throws(() => encryptCaseReply(payload, context({ casePayloadHash: hashCaseReply(payload) }), caseKey));
+    }
+    const body = '<'.repeat(32768), payload = { subject: 'Full body', html: `<p>${'&lt;'.repeat(32768)}</p>${action}`, text: `${body}\n${action}` };
+    const binding = context({ casePayloadHash: hashCaseReply(payload) });
+    assert.equal(decryptCaseReply(encryptCaseReply(payload, binding, caseKey), binding, caseKey).text, payload.text);
+  });
+
+  test('new case ciphertext cannot be decrypted as a proof code, whose existing format remains exact', () => {
+    const proof = { id: input.deliveryId, sourceId: input.messageId, ticketId: input.taxFilingCaseId,
+      requesterGuestId: '77777777-7777-4777-8777-777777777777', challengeGeneration: 1,
+      recipientEmail: input.recipientEmail, expiresAt: input.expiresAt };
+    const cipher = encryptProofCode('123456', proof, caseKey);
+    assert.equal(decryptProofCode(cipher, proof, caseKey), '123456');
+    assert.throws(() => decryptProofCode(encryptCaseReply(rendered, context(), caseKey), proof, caseKey));
+    assert.throws(() => decryptCaseReply(cipher, context(), caseKey));
+  });
+
+  test('complete maximum-size quote, backslash and control-containing bodies fit without truncation', () => {
+    const bodies = ['"'.repeat(32768), ('"' + String.fromCharCode(92) + '\n\t').repeat(8192)];
+    for (const body of bodies) {
+      assert.equal(Buffer.byteLength(body, 'utf8'), 32768);
+      const escaped = body.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+      const payload = { subject: 'Full maximum-size public reply', html: `<style>${'/* shell */'.repeat(2000)}</style><p>${escaped}</p><a href="${action}">Open</a>`, text: `${body}\n${action}` };
+      const binding = context({ casePayloadHash: hashCaseReply(payload) });
+      const cipher = encryptCaseReply(payload, binding, caseKey);
+      const opened = decryptCaseReply(cipher, binding, caseKey);
+      assert.deepEqual(opened, payload);
+      assert.ok(opened.text.startsWith(body));
+      assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') <= 524288);
+      assert.ok(Buffer.byteLength(cipher, 'utf8') <= 786432);
+      if (body === bodies[0]) assert.ok(Buffer.byteLength(JSON.stringify(payload), 'utf8') > 262144, 'regression must exceed the earlier 256KiB cap');
+    }
+  });
 });
 
-test('ZeptoMail selects a message Reply-To before the configured default and honors omission', async () => {
-  const override = 'support@jambofinance.com';
-  const overridden = { replyToAddress: override };
-  const settings = readZeptoMailSettings(zeptoEnvironment);
-  const scenarios = [
-    [settings.replyToAddress, overridden, override],
-    [undefined, overridden, override],
-    [settings.replyToAddress, { omitReplyTo: true }, undefined],
-    [settings.replyToAddress, { ...overridden, omitReplyTo: true }, undefined],
-    [undefined, {}, undefined],
-  ];
-  for (const [replyToAddress, message, expected] of scenarios) {
-    let payload;
-    const sender = createZeptoMailSender({ ...settings, replyToAddress }, async (_, request) => {
-      payload = JSON.parse(request.body);
+describe('Queue and reviewed replay', () => {
+  test('atomic producer places only delivery IDs in immediate and delayed pg-boss jobs', async () => {
+    const calls = [];
+    const db = { async executeSql(sql, values) { calls.push({ sql, values }); return { rows: [{ id: values[0] }] }; } };
+    const queue = createDeliveryQueue({ deliveryKey: proofKey });
+    await queue.enqueueProofCode(db, { deliveryId: record.id, challengeId: record.sourceId,
+      ticketId: record.ticketId, guestId: record.requesterGuestId, generation: 2, recipientEmail: record.recipientEmail,
+      locale: 'en', origin: record.origin, expiresAt: record.expiresAt, code: '123456' });
+    const jobs = calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job'));
+    assert.equal(jobs.length, 2);
+    assert.match(jobs[0].sql, /start_after,priority\)/);
+    assert.doesNotMatch(jobs[1].sql, /start_after,priority\)/);
+    assert.notEqual(jobs[0].values[0], jobs[1].values[0]);
+    for (const job of jobs) {
+      assert.deepEqual(JSON.parse(job.values[2]), { deliveryId: record.id });
+      assert.ok(!JSON.stringify(job.values).includes('123456'));
+      assert.ok(!JSON.stringify(job.values).includes(record.recipientEmail));
+    }
+    assert.equal(jobs[1].values[4], record.expiresAt);
+    assert.ok(calls[0].values.some(value => typeof value === 'string' && value.startsWith('v1.')));
+  });
+
+  test('case enqueue uses caller transaction, encrypted payload and delivery-ID-only send/expiry jobs', async () => {
+    const db = database();
+    assert.equal(await enqueueCaseReply(db, { ...input, rendered }, { deliveryKey: caseKey, now: () => now }), input.deliveryId);
+    const insert = db.calls[0];
+    assert.ok(insert.sql.includes('case_message_id'));
+    assert.ok(insert.values[10].startsWith('case-v1.'));
+    assert.ok(!insert.values[10].includes('Private public reply'));
+    const jobs = db.calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job'));
+    assert.equal(jobs.length, 2);
+    for (const job of jobs) {
+      assert.deepEqual(JSON.parse(job.values[2]), { deliveryId: input.deliveryId });
+      assert.ok(!JSON.stringify(job.values).includes(input.recipientEmail));
+      assert.ok(!JSON.stringify(job.values).includes('Private public reply'));
+    }
+    assert.equal(jobs[1].values[4], input.expiresAt);
+  });
+
+  test('exact case retry retains one recipient intent even with a fresh proposed delivery UUID', async () => {
+    const db = database(), dependencies = { deliveryKey: caseKey, now: () => now };
+    await enqueueCaseReply(db, { ...input, rendered }, dependencies);
+    assert.equal(await enqueueCaseReply(db, { ...input, rendered, deliveryId: '88888888-8888-4888-8888-888888888888' }, dependencies), input.deliveryId);
+    assert.equal(db.calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job')).length, 2);
+    await assert.rejects(enqueueCaseReply(db, { ...input, rendered, membershipRevision: 4 }, dependencies), /correlation conflicts/);
+    await assert.rejects(enqueueCaseReply(db, { ...input, rendered: { ...rendered, subject: 'Changed' } }, dependencies), /correlation conflicts/);
+  });
+
+  test('case source identity separates participants and does not depend on a later grant generation', () => {
+    assert.equal(caseReplySourceId(input.messageId, input.recipientUserId), context().sourceId);
+    assert.notEqual(caseReplySourceId(input.messageId, input.recipientUserId), caseReplySourceId(input.messageId, 'other-client'));
+  });
+
+  test('new case inputs reject trailing terminators, non-v4 IDs and expiry outside the bounded retention window', async () => {
+    for (const update of [{ messageId: input.messageId + '\n' }, { taxFilingCaseId: input.taxFilingCaseId + '\r' },
+      { deliveryId: '11111111-1111-3111-8111-111111111111' }, { recipientUserId: 'client\n' },
+      { membershipRevision: 0 }, { expiresAt: now }, { expiresAt: new Date(now.getTime() + 604800001) }]) {
+      await assert.rejects(enqueueCaseReply(database(), { ...input, rendered, ...update }, { deliveryKey: caseKey, now: () => now }));
+    }
+  });
+
+  test('reviewed case replay checks only unpurged metadata and expiry, never selects ciphertext', async () => {
+    const calls = [];
+    const db = { async executeSql(sql, values) { calls.push({ sql, values });
+      return { rows: sql.startsWith('UPDATE mail_delivery') ? [{ replay_count: 1 }] : [{ id: values[0] }] };
+    } };
+    await replayDelivery(db, { deliveryId: input.deliveryId, expectedRevision: 3,
+      reviewId: '99999999-9999-4999-8999-999999999999', acknowledgeDuplicateRisk: true });
+    assert.ok(calls[0].sql.includes('payload_purged_at IS NULL AND expires_at>clock_timestamp()'));
+    assert.ok(!calls[0].sql.includes('encrypted_payload'));
+    assert.ok(calls[0].sql.includes("kind!='proof-code'"));
+    assert.equal(calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job')).length, 1);
+  });
+
+  test('Case cleanup job is excluded by its exact deterministic ID from reviewed replay send predicates', async () => {
+    const enqueue = database(), deliveryId = 'abcdefab-1111-4111-8111-111111111111';
+    await enqueueCaseReply(enqueue, { ...input, deliveryId, rendered }, { deliveryKey: caseKey, now: () => now });
+    const cleanup = enqueue.calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job'))[1].values[0];
+    const calls = [];
+    const db = { async executeSql(sql, values) { calls.push({ sql, values });
+      return { rows: sql.startsWith('UPDATE mail_delivery') ? [{ replay_count: 1 }] : [{ id: values[0] }] };
+    } };
+    await replayDelivery(db, { deliveryId: deliveryId.toUpperCase(), expectedRevision: 3,
+      reviewId: '99999999-9999-4999-8999-999999999999', acknowledgeDuplicateRisk: true });
+    assert.equal(calls[0].values[3], cleanup);
+    assert.equal(calls[0].sql.split("mail_delivery.kind!='case-reply' OR j.id<>$4::uuid").length - 1, 2);
+    assert.ok(!calls[0].sql.includes('start_after'));
+    assert.ok(calls[0].sql.includes("j.state='failed'"));
+    assert.ok(calls[0].sql.includes("j.state='completed' AND j.output->>'reason'=$5"));
+    assert.ok(calls[0].sql.includes("mail_delivery.last_failure_code='transport-failed'"));
+    assert.equal(calls[0].values[4], 'provider-acceptance-uncertain');
+    assert.ok(calls[0].sql.includes("j.state IN ('created','retry','active')"));
+  });
+});
+
+describe('ZeptoMail transport', () => {
+  const zeptoEnvironment = {
+    ZEPTOMAIL_API_URL: ' https://cpaas.zoho.com/v1.1/email ',
+    ZEPTOMAIL_SEND_TOKEN: ' synthetic-key ',
+    ZEPTOMAIL_FROM_ADDRESS: ' app@example.invalid ',
+    ZEPTOMAIL_REPLY_TO_ADDRESS: ' accounts@jambofinance.com ',
+  };
+  const syntheticMail = {
+    to: record.recipientEmail, subject: 'Ujumbe wa majaribio', text: 'Asante kwa kujibu.',
+    html: '<p>Asante kwa kujibu.</p>', clientReference: record.id,
+  };
+
+  test('ZeptoMail sends one message with the configured Lark Reply-To and tracking off', async () => {
+    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (url, request) => {
+      assert.equal(url, 'https://cpaas.zoho.com/v1.1/email');
+      assert.equal(request.method, 'POST');
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.cache, 'no-store');
+      assert.equal(request.headers.Authorization, 'Zoho-enczapikey synthetic-key');
+      assert.deepEqual(JSON.parse(request.body), {
+        from: { address: 'app@example.invalid' },
+        to: [{ email_address: { address: record.recipientEmail } }],
+        subject: syntheticMail.subject, textbody: syntheticMail.text, htmlbody: syntheticMail.html,
+        reply_to: [{ address: 'accounts@jambofinance.com' }], client_reference: record.id,
+        track_opens: false, track_clicks: false,
+      });
       return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
     });
-    assert.equal(await sender({ ...syntheticMail, ...message }), 'zeptomail:req-synthetic');
-    if (expected) assert.deepEqual(payload.reply_to, [{ address: expected }]);
-    else assert.equal(Object.hasOwn(payload, 'reply_to'), false);
-  }
-});
-
-test('ZeptoMail rejects an invalid per-message Reply-To before submitting', async () => {
-  let requests = 0;
-  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => {
-    requests++;
-    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+    assert.equal(await sender(syntheticMail), 'zeptomail:req-synthetic');
   });
-  for (const replyToAddress of ['', 'one@example.invalid,two@example.invalid',
-    'one@example.invalid\r\nBcc: two@example.invalid', ['one@example.invalid']]) {
-    await assert.rejects(sender({ ...syntheticMail, replyToAddress }), {
-      message: 'Email Reply-To must contain one mailbox address.',
+
+  test('ZeptoMail selects a message Reply-To before the configured default and honors omission', async () => {
+    const override = 'support@jambofinance.com';
+    const overridden = { replyToAddress: override };
+    const settings = readZeptoMailSettings(zeptoEnvironment);
+    const scenarios = [
+      [settings.replyToAddress, overridden, override],
+      [undefined, overridden, override],
+      [settings.replyToAddress, { omitReplyTo: true }, undefined],
+      [settings.replyToAddress, { ...overridden, omitReplyTo: true }, undefined],
+      [undefined, {}, undefined],
+    ];
+    for (const [replyToAddress, message, expected] of scenarios) {
+      let payload;
+      const sender = createZeptoMailSender({ ...settings, replyToAddress }, async (_, request) => {
+        payload = JSON.parse(request.body);
+        return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+      });
+      assert.equal(await sender({ ...syntheticMail, ...message }), 'zeptomail:req-synthetic');
+      if (expected) assert.deepEqual(payload.reply_to, [{ address: expected }]);
+      else assert.equal(Object.hasOwn(payload, 'reply_to'), false);
+    }
+  });
+
+  test('ZeptoMail rejects an invalid per-message Reply-To before submitting', async () => {
+    let requests = 0;
+    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => {
+      requests++;
+      return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
     });
-  }
-  assert.equal(requests, 0);
-});
-
-test('ZeptoMail settings reject an unapproved endpoint, malformed token or multiple mailboxes', () => {
-  for (const value of ['https://cpaas.zoho.com.example.invalid/v1.1/email', 'http://cpaas.zoho.com/v1.1/email',
-    'https://cpaas.zoho.com/v1.1/email?test=1', 'https://private@cpaas.zoho.com/v1.1/email', undefined]) {
-    assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: value }), /ZEPTOMAIL_API_URL/);
-  }
-  for (const [name, value] of [['ZEPTOMAIL_SEND_TOKEN', 'Zoho-enczapikey synthetic-key'],
-    ['ZEPTOMAIL_FROM_ADDRESS', 'sender\0@example.invalid'],
-    ['ZEPTOMAIL_REPLY_TO_ADDRESS', 'one@example.invalid,two@example.invalid']]) {
-    assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, [name]: value }), new RegExp(name));
-  }
-  assert.equal(readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: 'https://cpaas.zoho.eu/v1.1/email' }).apiUrl,
-    'https://cpaas.zoho.eu/v1.1/email');
-});
-
-test('ZeptoMail rejects failed, oversized and malformed receipts without retrying or leaking the body', async () => {
-  for (const [response, error] of [
-    [new Response('synthetic-private-marker', { status: 429 }), /HTTP 429/],
-    [new Response('synthetic-private-marker'), /unreadable receipt/],
-    [Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic', padding: 'x'.repeat(16_384) }), /unreadable receipt/],
-    [Response.json({ data: [{ code: 'EM_104' }] }), /valid acceptance receipt/],
-    [Response.json({ data: [{ code: 'EM_104' }], request_id: 'synthetic-private-marker\n' }), /valid acceptance receipt/],
-    [Response.json({ data: [{ code: 'EM_105' }], request_id: 'req-synthetic' }), /valid acceptance receipt/],
-  ]) {
-    let calls = 0;
-    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => { calls++; return response; });
-    await assert.rejects(sender(syntheticMail), failure => error.test(failure.message) && !String(failure).includes('synthetic-private-marker'));
-    assert.equal(calls, 1);
-  }
-});
-
-test('ZeptoMail honors cancellation before submission and while awaiting confirmation', async () => {
-  let calls = 0;
-  const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (_, { signal }) => {
-    calls++;
-    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    for (const replyToAddress of ['', 'one@example.invalid,two@example.invalid',
+      'one@example.invalid\r\nBcc: two@example.invalid', ['one@example.invalid']]) {
+      await assert.rejects(sender({ ...syntheticMail, replyToAddress }), {
+        message: 'Email Reply-To must contain one mailbox address.',
+      });
+    }
+    assert.equal(requests, 0);
   });
-  await assert.rejects(sender(syntheticMail, AbortSignal.abort()), /did not return a confirmation/);
-  assert.equal(calls, 0);
-  const controller = new AbortController();
-  const attempt = sender(syntheticMail, controller.signal);
-  controller.abort(new Error('synthetic-private-marker'));
-  await assert.rejects(attempt, { message: 'ZeptoMail request did not return a confirmation.' });
-  assert.equal(calls, 1);
+
+  test('ZeptoMail settings reject an unapproved endpoint, malformed token or multiple mailboxes', () => {
+    for (const value of ['https://cpaas.zoho.com.example.invalid/v1.1/email', 'http://cpaas.zoho.com/v1.1/email',
+      'https://cpaas.zoho.com/v1.1/email?test=1', 'https://private@cpaas.zoho.com/v1.1/email', undefined]) {
+      assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: value }), /ZEPTOMAIL_API_URL/);
+    }
+    for (const [name, value] of [['ZEPTOMAIL_SEND_TOKEN', 'Zoho-enczapikey synthetic-key'],
+      ['ZEPTOMAIL_FROM_ADDRESS', 'sender\0@example.invalid'],
+      ['ZEPTOMAIL_REPLY_TO_ADDRESS', 'one@example.invalid,two@example.invalid']]) {
+      assert.throws(() => readZeptoMailSettings({ ...zeptoEnvironment, [name]: value }), new RegExp(name));
+    }
+    assert.equal(readZeptoMailSettings({ ...zeptoEnvironment, ZEPTOMAIL_API_URL: 'https://cpaas.zoho.eu/v1.1/email' }).apiUrl,
+      'https://cpaas.zoho.eu/v1.1/email');
+  });
+
+  test('ZeptoMail rejects failed, oversized and malformed receipts without retrying or leaking the body', async () => {
+    for (const [response, error] of [
+      [new Response('synthetic-private-marker', { status: 429 }), /HTTP 429/],
+      [new Response('synthetic-private-marker'), /unreadable receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic', padding: 'x'.repeat(16_384) }), /unreadable receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }] }), /valid acceptance receipt/],
+      [Response.json({ data: [{ code: 'EM_104' }], request_id: 'synthetic-private-marker\n' }), /valid acceptance receipt/],
+      [Response.json({ data: [{ code: 'EM_105' }], request_id: 'req-synthetic' }), /valid acceptance receipt/],
+    ]) {
+      let calls = 0;
+      const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => { calls++; return response; });
+      await assert.rejects(sender(syntheticMail), failure => error.test(failure.message) && !String(failure).includes('synthetic-private-marker'));
+      assert.equal(calls, 1);
+    }
+  });
+
+  test('ZeptoMail honors cancellation before submission and while awaiting confirmation', async () => {
+    let calls = 0;
+    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async (_, { signal }) => {
+      calls++;
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    });
+    await assert.rejects(sender(syntheticMail, AbortSignal.abort()), /did not return a confirmation/);
+    assert.equal(calls, 0);
+    const controller = new AbortController();
+    const attempt = sender(syntheticMail, controller.signal);
+    controller.abort(new Error('synthetic-private-marker'));
+    await assert.rejects(attempt, { message: 'ZeptoMail request did not return a confirmation.' });
+    assert.equal(calls, 1);
+  });
 });
 
-test('atomic producer places only delivery IDs in immediate and delayed pg-boss jobs', async () => {
-  const calls = [];
-  const db = { async executeSql(sql, values) { calls.push({ sql, values }); return { rows: [{ id: values[0] }] }; } };
-  const queue = createDeliveryQueue({ deliveryKey: key });
-  await queue.enqueueProofCode(db, { deliveryId: record.id, challengeId: record.sourceId,
-    ticketId: record.ticketId, guestId: record.requesterGuestId, generation: 2, recipientEmail: record.recipientEmail,
-    locale: 'en', origin: record.origin, expiresAt: record.expiresAt, code: '123456' });
-  const jobs = calls.filter(call => call.sql.includes('INSERT INTO application_jobs.job'));
-  assert.equal(jobs.length, 2);
-  assert.match(jobs[0].sql, /start_after,priority\)/);
-  assert.doesNotMatch(jobs[1].sql, /start_after,priority\)/);
-  assert.notEqual(jobs[0].values[0], jobs[1].values[0]);
-  for (const job of jobs) {
-    assert.deepEqual(JSON.parse(job.values[2]), { deliveryId: record.id });
-    assert.ok(!JSON.stringify(job.values).includes('123456'));
-    assert.ok(!JSON.stringify(job.values).includes(record.recipientEmail));
-  }
-  assert.equal(jobs[1].values[4], record.expiresAt);
-  assert.ok(calls[0].values.some(value => typeof value === 'string' && value.startsWith('v1.')));
-});
-
-test('both locale templates keep proof code separate from ticket-only notification links', async () => {
-  for (const locale of ['en', 'sw']) {
-    const code = await renderDeliveryEmail({ ...record, locale }, new Date('2030-01-01T00:00:00Z'), '123456');
-    assert.ok(code.html.includes('123456'));
-    assert.ok(!code.html.includes('/account/support/'));
-    assert.ok(!code.html.includes('/support/33333333'));
-    for (const kind of ['received', 'staff-reply', 'resolved']) {
-      for (const requesterUserId of [null, 'synthetic-user']) {
-        const notice = await renderDeliveryEmail({ ...record, locale, kind, requesterUserId,
-          requesterGuestId: requesterUserId ? null : record.requesterGuestId }, new Date('2030-01-01T00:00:00Z'));
-        const route = requesterUserId ? `/${locale}/account/support/` : `/${locale}/support/`;
-        assert.ok(notice.html.includes(`${route}${record.ticketId}`));
-        assert.ok(!notice.html.includes(record.recipientEmail));
-        assert.ok(!notice.html.includes('123456'));
-        assert.ok(!notice.html.includes('token='));
+describe('General Support rendering', () => {
+  test('both locale templates keep proof code separate from ticket-only notification links', async () => {
+    for (const locale of ['en', 'sw']) {
+      const code = await renderDeliveryEmail({ ...record, locale }, new Date('2030-01-01T00:00:00Z'), '123456');
+      assert.ok(code.html.includes('123456'));
+      assert.ok(!code.html.includes('/account/support/'));
+      assert.ok(!code.html.includes('/support/33333333'));
+      for (const kind of ['received', 'staff-reply', 'resolved']) {
+        for (const requesterUserId of [null, 'synthetic-user']) {
+          const notice = await renderDeliveryEmail({ ...record, locale, kind, requesterUserId,
+            requesterGuestId: requesterUserId ? null : record.requesterGuestId }, new Date('2030-01-01T00:00:00Z'));
+          const route = requesterUserId ? `/${locale}/account/support/` : `/${locale}/support/`;
+          assert.ok(notice.html.includes(`${route}${record.ticketId}`));
+          assert.ok(!notice.html.includes(record.recipientEmail));
+          assert.ok(!notice.html.includes('123456'));
+          assert.ok(!notice.html.includes('token='));
+        }
       }
     }
-  }
+  });
 });

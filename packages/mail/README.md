@@ -66,57 +66,40 @@ Record provider acceptance, inbox receipt, Lark reply and feedback separately.
 
 ## Authoring and checks
 
-Read for this batch: installed Jambo language skill, workflow, rubric, glossary
-and reference pack; current AGENTS/architecture/execution board and proof seam;
-Taste PROJECT and GPT variant; current canvas checkpoint and existing shell.
-Concrete application: task-specific EN/SW copy, escaped real text, existing
-Outfit/palette/hierarchy and email-safe table layout. No layout redesign, canvas
-mutation, typography/image/motion dependency, public hero/AIDA/randomization
-quota or legal/tax claim is applicable to these operational emails. The source
-shell is copied with only its portable import suffix changed; the web consumes
-compatible re-export wrappers.
+Use the shared Guiding thread layout and the EN/SW catalogs. Review copy in its
+actual recipient and access context with the Jambo Finance language-review skill.
+Use whole-text Vale for English Mail copy when the catalog tool cannot read the
+package scope. Preserve the ticket-only proof boundary and direct the recipient
+to the protected portal.
 
-Copy brief: the code verifies one ticket's contact/access only, not an account or
-taxpayer; notices describe durable ticket events and direct replies to the portal.
-English and target-only Tanzanian Swahili were reviewed in those contexts by
-Codex (model identity unknown). The pair preserves one-ticket scope, expiry,
-optional reopen and the fact that ordinary email replies do not update history.
-The resolved wording describes a recorded action, not proof that the underlying
-problem disappeared. Native/qualified acceptance remains open. Vale 3.26.0 ran on
-the exact extracted English text with no findings; package catalog scope is not
-supported by the installed helper, so its documented whole-text mode was used.
-The [source mapping](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-English-source.json)
-and [actual Vale result](../../docs/output/general-support-foundation-2026-11-08/g1c-vale-mail-text.json)
-record that limit. No glossary, native-language or legal approval follows.
+From the workspace root with the pinned dependencies installed, build Mail
+before running its Node test suite. The tests read compiled output and use
+synthetic records and fake provider responses.
 
-The recorded local checkpoint passes [five mail tests](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-pure.log)
-and [12 worker pure tests](../../docs/output/general-support-foundation-2026-11-08/g1c-worker-pure.log).
-These include both locale templates and link/code invariants, not inbox-client
-rendering or visual acceptance. Actual disposable PostgreSQL checks pass 17
-delivery entries, 24 guest/schema/native integration entries, one supervised-worker
-entry and six saved-migration entries: 48 including parent tests, plus the earlier
-[seven queue compatibility checks](../../docs/output/general-support-foundation-2026-11-08/g1c-queue-compatibility.json).
-See [delivery](../../docs/output/general-support-foundation-2026-11-08/g1c-delivery.log),
-[guest/native](../../docs/output/general-support-foundation-2026-11-08/g1c-guest-pg.log),
-[worker](../../docs/output/general-support-foundation-2026-11-08/g1c-worker-pg.log)
-and [migration](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-migration.log)
-logs for the exact cases. Fake SES was used; [cleanup](../../docs/output/general-support-foundation-2026-11-08/g1c-database-cleanup.json)
-records closed fixtures and unchanged baseline IPC IDs.
+```sh
+pnpm --filter @jambo-finance/mail build
+pnpm --filter @jambo-finance/mail test
+```
 
-The [isolated build receipt](../../docs/output/general-support-foundation-2026-11-08/g1c-build.json)
-records a passing normal Next 16.4.5 Turbopack web build and compiled mail/worker
-packages without private environment input. The final origin regression and
-guest browser checks pass; actual HTML email composition passes18 contexts.
-See the final [G1c receipt](../../docs/output/general-support-foundation-2026-11-08/g1c-result.json)
-for its counts, inspected images, source hashes and limitations. The rehearsal
-used candidate migrations and grants.
-These checks changed no real environment or grants, contacted no mail provider,
-sent no actual mail and performed no deployment.
-Live credentials, recipient/inbox acceptance, monitored feedback/suppression,
-native language, screen reader and physical-device acceptance remain separate.
+To run one section, choose its name from the table.
 
-The current native integration log is `g1c-origin-pg.log` (eight entries), replacing
-the seven native entries inside the earlier combined23-entry guest log. Counts
-above do not add repeated runs. The final build log records pnpm's automatic
-pinned-dependency verification/restoration inside its isolated copy; shared
-installed dependencies and outputs were untouched.
+```sh
+pnpm --filter @jambo-finance/mail exec node --test --test-name-pattern='Queue and reviewed replay' tests/mail.test.mjs
+```
+
+| Section | Coverage |
+| --- | --- |
+| Payload and configuration | Proof and Case envelope isolation, bound metadata, size and origin validation |
+| Queue and reviewed replay | ID-only jobs, exact retries, expiry and held-send predicates |
+| ZeptoMail transport | Settings, request fields, acceptance, sanitized failures and cancellation |
+| General Support rendering | EN/SW code and ticket notice destinations and content |
+
+The November 8 General Support rehearsal used fake SES. Its
+[results](../../docs/output/general-support-foundation-2026-11-08/g1c-result.json)
+and [walkthrough](../../docs/output/general-support-foundation-2026-11-08/g1c-walkthrough.md)
+index the build, browser, database and cleanup evidence. The
+[mail copy source map](../../docs/output/general-support-foundation-2026-11-08/g1c-mail-English-source.json)
+and [Vale result](../../docs/output/general-support-foundation-2026-11-08/g1c-vale-mail-text.json)
+record the original language checks. Use the
+[EN/SW gallery manifest](../../docs/output/react-email-templates-2026-11-11/manifest.json)
+for export parity and the owner acceptance receipt above for live mail.
