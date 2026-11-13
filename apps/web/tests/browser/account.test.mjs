@@ -1131,6 +1131,69 @@ describe('Account home', async () => {
       assert.equal(calls.length, 2, 'Rejected targets/names cannot reach fetch.');
     });
 
+    test('confirmed removal signals one exact credential without waiting for the provider', async () => {
+      const calls = [];
+      const credentialSignal = { rpId: 'account.example.invalid', credentialId: 'ZGVsZXRlZC1jcmVkZW50aWFs' };
+      const browser = { isSecureContext: true, location: { hostname: credentialSignal.rpId },
+        navigator: { platform: 'Win32', userAgent: 'Windows browser' },
+        PublicKeyCredential: { signalUnknownCredential(value) {
+          calls.push(value);
+          return new Promise(() => {});
+        } } };
+      const f = fixture(async (url, options) => {
+        assert.equal(url, '/api/account/passkeys/' + key.id);
+        assert.equal(options.method, 'DELETE');
+        assert.equal(new Headers(options.headers).get('x-jambo-finance-passkey-signal'), 'unknown-credential');
+        assert.deepEqual(calls, []);
+        return Response.json(receipt('remove', { credentialSignal }));
+      }, browser);
+      assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
+      assert.deepEqual(calls, [credentialSignal]);
+    });
+
+    test('removal skips Apple, unsupported, invalid and unconfirmed provider notifications', async () => {
+      const credentialSignal = { rpId: 'account.example.invalid', credentialId: 'ZGVsZXRlZC1jcmVkZW50aWFs' };
+      const browser = { isSecureContext: true, location: { hostname: credentialSignal.rpId } };
+      const skippedBrowsers = [
+        { navigator: { platform: 'MacIntel', userAgent: 'Macintosh Chrome' } },
+        { navigator: { platform: 'MacIntel', userAgent: 'Macintosh Safari' } },
+        { navigator: { platform: 'iPhone', userAgent: 'iPhone Safari' } },
+        { navigator: { platform: 'Linux x86_64', userAgent: 'iPad desktop mode', userAgentData: { platform: 'Linux' } } },
+        { navigator: { platform: 'unknown', userAgent: 'Unknown' } },
+        { isSecureContext: false, navigator: { platform: 'Win32', userAgent: 'Windows browser' } },
+        { PublicKeyCredential: {}, navigator: { platform: 'Win32', userAgent: 'Windows browser' } },
+      ];
+      let signalCount = 0;
+      const provider = { signalUnknownCredential() {
+        signalCount += 1;
+        return Promise.reject(new Error('Provider refused'));
+      } };
+      for (const platform of skippedBrowsers) {
+        const f = fixture(async (_url, options) => {
+          assert.equal(new Headers(options.headers).get('x-jambo-finance-passkey-signal'), null);
+          return Response.json(receipt('remove', { credentialSignal }));
+        }, { ...browser, PublicKeyCredential: provider, ...platform });
+        assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
+      }
+
+      const android = { ...browser, navigator: { platform: 'Linux armv8l',
+        userAgent: 'Android browser', userAgentData: { platform: 'Android' } }, PublicKeyCredential: provider };
+      const fetchReceipt = (value, init) => async () => Response.json(value, init);
+      for (const value of [undefined, { ...credentialSignal, credentialId: 'invalid=' },
+        { ...credentialSignal, rpId: 'different.example.invalid' }, { ...credentialSignal, publicKey: 'extra' }]) {
+        const f = fixture(fetchReceipt(receipt('remove', { credentialSignal: value })), android);
+        assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
+      }
+      await assert.rejects(fixture(fetchReceipt(receipt('remove', {
+        viewer: { ...viewer, sessionId: 'different-session' }, credentialSignal,
+      })), android).client.remove(viewer, key.id));
+      await assert.rejects(fixture(fetchReceipt({ code: 'PASSKEY_NOT_FOUND' }, { status: 404 }), android).client.remove(viewer, key.id));
+      assert.equal(signalCount, 0);
+      assert.deepEqual(await fixture(fetchReceipt(receipt('remove', { credentialSignal })), android).client.remove(viewer, key.id),
+        receipt('remove'));
+      assert.equal(signalCount, 1);
+    });
+
     test('network/malformed mutation outcomes remain uncertain and never turn into successful receipts', async () => {
       for (const response of [() => { throw new Error('PRIVATE network detail'); },
         () => Response.json({ success: true }),
@@ -1278,69 +1341,6 @@ describe('Account home', async () => {
         assert.deepEqual(await enrollAccountPasskey(f.options), expected);
         assert.equal(f.reloads(), 0);
       }
-    });
-
-    test('confirmed removal signals one exact credential without waiting for the provider', async () => {
-      const calls = [];
-      const credentialSignal = { rpId: 'account.example.invalid', credentialId: 'ZGVsZXRlZC1jcmVkZW50aWFs' };
-      const browser = { isSecureContext: true, location: { hostname: credentialSignal.rpId },
-        navigator: { platform: 'Win32', userAgent: 'Windows browser' },
-        PublicKeyCredential: { signalUnknownCredential(value) {
-          calls.push(value);
-          return new Promise(() => {});
-        } } };
-      const f = fixture(async (url, options) => {
-        assert.equal(url, '/api/account/passkeys/' + key.id);
-        assert.equal(options.method, 'DELETE');
-        assert.equal(new Headers(options.headers).get('x-jambo-finance-passkey-signal'), 'unknown-credential');
-        assert.deepEqual(calls, []);
-        return Response.json(receipt('remove', { credentialSignal }));
-      }, browser);
-      assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
-      assert.deepEqual(calls, [credentialSignal]);
-    });
-
-    test('removal skips Apple, unsupported, invalid and unconfirmed provider notifications', async () => {
-      const credentialSignal = { rpId: 'account.example.invalid', credentialId: 'ZGVsZXRlZC1jcmVkZW50aWFs' };
-      const browser = { isSecureContext: true, location: { hostname: credentialSignal.rpId } };
-      const skippedBrowsers = [
-        { navigator: { platform: 'MacIntel', userAgent: 'Macintosh Chrome' } },
-        { navigator: { platform: 'MacIntel', userAgent: 'Macintosh Safari' } },
-        { navigator: { platform: 'iPhone', userAgent: 'iPhone Safari' } },
-        { navigator: { platform: 'Linux x86_64', userAgent: 'iPad desktop mode', userAgentData: { platform: 'Linux' } } },
-        { navigator: { platform: 'unknown', userAgent: 'Unknown' } },
-        { isSecureContext: false, navigator: { platform: 'Win32', userAgent: 'Windows browser' } },
-        { PublicKeyCredential: {}, navigator: { platform: 'Win32', userAgent: 'Windows browser' } },
-      ];
-      let signalCount = 0;
-      const provider = { signalUnknownCredential() {
-        signalCount += 1;
-        return Promise.reject(new Error('Provider refused'));
-      } };
-      for (const platform of skippedBrowsers) {
-        const f = fixture(async (_url, options) => {
-          assert.equal(new Headers(options.headers).get('x-jambo-finance-passkey-signal'), null);
-          return Response.json(receipt('remove', { credentialSignal }));
-        }, { ...browser, PublicKeyCredential: provider, ...platform });
-        assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
-      }
-
-      const android = { ...browser, navigator: { platform: 'Linux armv8l',
-        userAgent: 'Android browser', userAgentData: { platform: 'Android' } }, PublicKeyCredential: provider };
-      const fetchReceipt = (value, init) => async () => Response.json(value, init);
-      for (const value of [undefined, { ...credentialSignal, credentialId: 'invalid=' },
-        { ...credentialSignal, rpId: 'different.example.invalid' }, { ...credentialSignal, publicKey: 'extra' }]) {
-        const f = fixture(fetchReceipt(receipt('remove', { credentialSignal: value })), android);
-        assert.deepEqual(await f.client.remove(viewer, key.id), receipt('remove'));
-      }
-      await assert.rejects(fixture(fetchReceipt(receipt('remove', {
-        viewer: { ...viewer, sessionId: 'different-session' }, credentialSignal,
-      })), android).client.remove(viewer, key.id));
-      await assert.rejects(fixture(fetchReceipt({ code: 'PASSKEY_NOT_FOUND' }, { status: 404 }), android).client.remove(viewer, key.id));
-      assert.equal(signalCount, 0);
-      assert.deepEqual(await fixture(fetchReceipt(receipt('remove', { credentialSignal })), android).client.remove(viewer, key.id),
-        receipt('remove'));
-      assert.equal(signalCount, 1);
     });
 
     test('account switch/unmount before native completion prevents reload and before host completion prevents success', async () => {
