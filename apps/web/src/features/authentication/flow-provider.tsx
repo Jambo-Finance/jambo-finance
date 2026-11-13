@@ -7,7 +7,7 @@ import { AuthenticationFlowContext, type AuthenticationFlowController } from './
 import { createAuthenticationClient, type AuthenticationRequestResult } from './authentication-client';
 import { readAuthenticationResponse } from './authentication-response';
 import type { AccountSetupStatus } from './contracts';
-import { createAuthenticationFlowStore, manualAuthenticatorKey, authenticationServerSnapshot } from './flow-store';
+import { createAuthenticationFlowStore, manualAuthenticatorKey } from './flow-store';
 
 export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, refreshOncePerReturn = false, refreshOnForeground = true, onComplete, onSignOut, onSessionChange }: {
   origin: string;
@@ -29,6 +29,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   const mounted = useRef(false);
   const completedSession = useRef<string | null>(null);
   const [completeOnEntry] = useState(completeExistingSession);
+  const [foregroundPending, setForegroundPending] = useState(false);
   const [initialStatus] = useState(reauthenticationKey === undefined ? undefined : reauthenticationBaseline);
   useEffect(() => { callbacks.current = { onComplete, onSignOut, onSessionChange }; }, [onComplete, onSignOut, onSessionChange]);
   const [store] = useState(() => {
@@ -60,7 +61,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       },
     });
   });
-  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, () => authenticationServerSnapshot);
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getInitialSnapshot);
 
   function publish(status: AccountSetupStatus | null) {
     if (!mounted.current) return;
@@ -129,27 +130,59 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     let needsForegroundRefresh = refreshOncePerReturn
       && (document.visibilityState !== 'visible' || !document.hasFocus());
     const markDeparture = () => { needsForegroundRefresh = true; };
+    let hidden = false;
+    let foregroundAttempt = 0;
+    let stopWaiting = () => {};
+    const suspend = () => {
+      markDeparture();
+      foregroundAttempt++;
+      stopWaiting();
+      if (hidden) return;
+      hidden = true;
+      setForegroundPending(true);
+    };
     const restore = () => {
       if (document.visibilityState !== 'visible' || (refreshOncePerReturn && !needsForegroundRefresh)) return;
       // Visibility and focus can both report the same return, in either order.
       needsForegroundRefresh = false;
-      void store.refresh();
+      const attempt = ++foregroundAttempt;
+      stopWaiting();
+      const refresh = () => {
+        stopWaiting();
+        void store.refresh().then(() => {
+          if (!active || attempt !== foregroundAttempt || document.visibilityState !== 'visible') return;
+          hidden = false;
+          setForegroundPending(false);
+        });
+      };
+      // An issued factor operation owns its receipt. Recheck after it settles
+      // before exposing an authenticated setup screen again.
+      if (hidden && store.getSnapshot().busy) {
+        stopWaiting = store.subscribe(() => { if (!store.getSnapshot().busy) refresh(); });
+      } else refresh();
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') restore();
-      else markDeparture();
+      else suspend();
     };
+    const restoreFromCache = (event: PageTransitionEvent) => { if (event.persisted) restore(); };
     if (refreshOnForeground) {
       if (refreshOncePerReturn) window.addEventListener('blur', markDeparture);
       window.addEventListener('focus', restore);
+      window.addEventListener('pagehide', suspend);
+      window.addEventListener('pageshow', restoreFromCache);
       document.addEventListener('visibilitychange', onVisibilityChange);
+      if (document.visibilityState !== 'visible') suspend();
     }
     return () => {
       active = false;
+      stopWaiting();
       mounted.current = false;
       store.invalidate();
       if (refreshOncePerReturn) window.removeEventListener('blur', markDeparture);
       window.removeEventListener('focus', restore);
+      window.removeEventListener('pagehide', suspend);
+      window.removeEventListener('pageshow', restoreFromCache);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [store, completeOnEntry, completeCurrentSession, initialStatus, refreshOncePerReturn, refreshOnForeground]);
@@ -189,7 +222,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     addPasskey: name => invalidating(() => store.addPasskey(name)),
     skipPasskey() { store.navigate('setup-complete'); },
     native: {
-      screen: snapshot.screen, status: snapshot.status, loading: snapshot.loading,
+      screen: snapshot.screen, status: snapshot.status, loading: snapshot.loading, foregroundPending,
       unavailable: snapshot.unavailable, busy: snapshot.busy,
       logoutUnconfirmed: snapshot.logoutUnconfirmed, hasEnrollment: Boolean(snapshot.totpURI),
       reauthenticating: snapshot.reauthenticating,

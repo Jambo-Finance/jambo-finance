@@ -14,6 +14,7 @@ import type { AccountSetupStatus } from './contracts';
 import { defaultAuthenticationContinuation } from './continuation';
 import { useAuthenticationFlow } from './flow-context';
 import { AuthenticationFlowProvider } from './flow-provider';
+import { AuthenticationFormSkeleton } from './form-skeleton';
 import { manualAuthenticatorKey } from './flow-store';
 import type { AuthenticationMessages } from './messages';
 import { reauthenticationProof } from './reauthentication-state';
@@ -47,7 +48,7 @@ function ReplacementSignIn({ locale, messages, forReplacement }: Pick<Replacemen
   useEffect(() => {
     if (!loading) content.current?.querySelector('h1')?.focus();
   }, [loading, screen]);
-  if (!native || native.loading) return <p role='status' className='authentication-status'>{translate('loading')}</p>;
+  if (!native || native.loading) return <AuthenticationFormSkeleton fields={screen === 'challenge' ? 1 : 2} />;
   if (native.unavailable) return <div className='authentication-form'>
     <p role='alert' className='authentication-status' data-tone='error'>{translate('unavailable')}</p>
     <div className='authentication-actions'><Button disabled={native.busy}
@@ -55,7 +56,7 @@ function ReplacementSignIn({ locale, messages, forReplacement }: Pick<Replacemen
   </div>;
   if (screen !== 'sign-in' && screen !== 'challenge') {
     if (native.status.state !== 'authenticated' || native.status.setupComplete) {
-      return <p role='status' className='authentication-status'>{translate('loading')}</p>;
+      return <AuthenticationFormSkeleton />;
     }
     return <div ref={content} className='authentication-form'>
       <h1 tabIndex={-1} className='authentication-heading'>{translate('freshSignInHeading')}</h1>
@@ -259,7 +260,7 @@ function ReplacementForm({ origin, locale, messages }: ReplacementProps) {
 
   const issueNotice = issue && <p role='alert' className='authentication-status' data-tone='error'>{translate(issue)}</p>;
   const busy = pending !== null;
-  if (phase.step === 'checking') return <p role='status' className='authentication-status'>{translate('loading')}</p>;
+  if (phase.step === 'checking') return <AuthenticationFormSkeleton fields={1} />;
 
   if (phase.step === 'ready') return <div className='authentication-form'>
     <div><h1 ref={heading} tabIndex={-1} className='authentication-heading'>{translate('heading')}</h1>

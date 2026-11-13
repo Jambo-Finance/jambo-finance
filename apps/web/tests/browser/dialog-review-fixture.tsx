@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import { Button } from '@/components/controls/button';
@@ -127,18 +127,79 @@ export default function DialogReviewFixture({ locale, origin, messages, view }: 
 }) {
   const [open, setOpen] = useState(false);
   const [intent, setIntent] = useState(0);
+  const [suspends, setSuspends] = useState(0), [switches, setSwitches] = useState(0);
+  const [acceptedSessionId, setAcceptedSessionId] = useState<string | null>(null);
+  const [result, setResult] = useState(''), [nativeStats, setNativeStats] = useState<Record<string, unknown> | null>(null);
+  const restoreVisibility = useRef<(() => void) | null>(null);
   const catalog = { en, sw }[locale];
+  async function readStats() {
+    try {
+      const response = await fetch('/api/auth/fixture-app-switch-status', { cache: 'no-store', redirect: 'error' });
+      if (!response.ok) return null;
+      const value = await response.json() as Record<string, unknown>;
+      setNativeStats(value); return value;
+    } catch { return null; }
+  }
+  useEffect(() => {
+    if (view !== 'reauth' || !open) return;
+    const keydown = (event: KeyboardEvent) => {
+      if (!event.altKey || !event.shiftKey || event.code !== 'KeyH' || restoreVisibility.current) return;
+      event.preventDefault(); event.stopPropagation();
+      const descriptors = ['visibilityState', 'hidden'].map(name => [name, Object.getOwnPropertyDescriptor(document, name)] as const);
+      let visibility: DocumentVisibilityState = 'hidden';
+      let timer: number | undefined;
+      const restore = () => {
+        window.clearTimeout(timer);
+        timer = undefined;
+        for (const [name, descriptor] of descriptors) {
+          if (descriptor) Object.defineProperty(document, name, descriptor);
+          else Reflect.deleteProperty(document, name);
+        }
+        restoreVisibility.current = null;
+      };
+      try {
+        Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => visibility === 'hidden' });
+      } catch { restore(); setResult('Synthetic visibility override unavailable.'); return; }
+      restoreVisibility.current = restore; setSwitches(value => value + 1);
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+      timer = window.setTimeout(() => {
+        visibility = 'visible';
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        restore(); void readStats();
+      }, 800);
+    };
+    window.addEventListener('keydown', keydown, true);
+    return () => { window.removeEventListener('keydown', keydown, true); restoreVisibility.current?.(); };
+  }, [open, view]);
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={null}><ThemeProvider>
     {view === 'recovery' ? <RecoveryFixture locale={locale} />
       : view === 'sign-in' || view === 'registration' ? <AuthenticationPageFixture locale={locale} origin={origin} messages={messages} view={view} />
       : view === 'forgot-password' || view === 'reset-password' ? <PasswordResetPageFixture locale={locale} origin={origin} view={view} />
       : <main><p>Synthetic dialog review. No account or authentication changes occur.</p>
+        <p>Operator-only app-switch check: use fixture-app-switch@example.invalid and fictional password
+          {' '}fixture-app-switch-password. At the authenticator step press Alt+Shift+H inside the dialog;
+          this simulates hidden/pagehide then visible/pageshow after800ms. Enter fictional code123456 afterward.
+          This is synthetic lifecycle evidence, not physical tablet/Brave proof.</p>
         <ThemeSwitch labels={catalog.ThemeSwitch} />
-        <Button onClick={() => { setIntent(value => value + 1); setOpen(true); }}>Open reauthentication fixture</Button>
+        <Button onClick={() => { setResult(''); setIntent(value => value + 1); setOpen(true); void readStats(); }}>Open reauthentication fixture</Button>
         <p tabIndex={-1} id='fixture-concealed'>{open ? 'Private fixture content remains unmounted.' : 'Fixture dialog closed.'}</p>
+        <p role='status' id='fixture-reauth-result'>{result}</p>
+        <output id='fixture-app-switch-stats'>{JSON.stringify({ suspends, syntheticSwitches: switches, native: nativeStats })}</output>
         <ReauthenticationDialog key={intent} open={open} intentKey={intent} origin={origin} locale={locale} messages={messages}
           fullSignInHref='/sign-in' onClose={() => setOpen(false)} onExit={() => setOpen(false)}
-          onAuthenticated={async () => 'unavailable'} />
+          onSuspend={() => setSuspends(value => value + 1)}
+          onAuthenticated={async status => {
+            const native = await readStats();
+            if (status.state !== 'authenticated' || !status.setupComplete || !status.account.emailVerified
+              || status.account.id !== 'fixture-app-switch-user' || status.account.email !== 'fixture-app-switch@example.invalid'
+              || status.session.factorMethod !== 'totp' || status.session.id === acceptedSessionId || native?.authenticated !== true
+              || native.sessionId !== status.session.id || typeof native.verifiedSessions !== 'number' || native.verifiedSessions < 1) return 'unavailable';
+            setAcceptedSessionId(status.session.id);
+            setResult('Synthetic reauthentication proof accepted; resumed.'); setOpen(false); return 'resumed';
+          }} />
       </main>}
   </ThemeProvider></NextIntlClientProvider>;
 }

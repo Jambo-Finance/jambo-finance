@@ -253,14 +253,18 @@ export function createAuthenticationFlowStore(options: {
         ? snapshot.batch
         : null;
     let screen = snapshot.screen;
+    // A foreground read can still see the cookie from before this native
+    // challenge. It neither completes nor cancels the pending reauthentication.
+    const preserveChallenge = purpose === 'refresh' && snapshot.reauthenticating
+      && screen === 'challenge' && snapshot.challengePending;
     let emailHint =
-      status.state === 'authenticated'
+      status.state === 'authenticated' && !preserveChallenge
         ? status.account.email
         : snapshot.emailHint;
     let challengePending =
-      status.state === 'authenticated' ? false : snapshot.challengePending;
+      preserveChallenge || (status.state === 'authenticated' ? false : snapshot.challengePending);
     if (purpose === 'refresh') {
-      if (previous.state === 'authenticated' && status.state === 'signed-out') {
+      if (previous.state === 'authenticated' && status.state === 'signed-out' && !preserveChallenge) {
         screen = 'sign-in';
         emailHint = '';
         challengePending = false;
@@ -396,12 +400,13 @@ export function createAuthenticationFlowStore(options: {
     )
       return failed('native.requestUnconfirmed');
     reauthenticationSessionId = null;
-    update({ reauthenticating: false });
+    update({ reauthenticating: false, challengePending: false });
     routeToCurrent();
     return success;
   }
   const store = {
     getSnapshot,
+    getInitialSnapshot: flowState.getInitialState,
     invalidate() {
       revision++;
       readRevision++;

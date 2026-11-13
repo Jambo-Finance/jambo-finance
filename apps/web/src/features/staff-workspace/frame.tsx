@@ -193,7 +193,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     </DialogContent>
     {dialog && <ReauthenticationDialog key={reauthenticationKey} open={state.reauthenticationOpen} intentKey={reauthenticationKey} origin={origin} locale={locale}
       messages={authenticationMessages} fullSignInHref={fullSignInHref} onClose={() => controller.closeReauthentication()}
-      onExit={() => controller.closeReauthentication()} onAuthenticated={async status => {
+      onExit={() => controller.closeReauthentication()} onSuspend={() => controller.session.conceal()} onAuthenticated={async status => {
         const result = await controller.resumeAfterReauthentication(status);
         if (result === 'account-changed') window.location.assign(`/${locale}/account`);
         return result;

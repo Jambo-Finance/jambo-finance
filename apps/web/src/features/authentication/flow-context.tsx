@@ -9,6 +9,7 @@ export type AuthenticationFlowActions = {
   screen: AuthenticationScreen;
   status: AccountSetupStatus;
   loading: boolean;
+  foregroundPending?: boolean;
   unavailable: boolean;
   busy: boolean;
   logoutUnconfirmed: boolean;

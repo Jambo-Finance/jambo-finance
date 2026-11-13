@@ -72,7 +72,7 @@ function AuthenticationRouteNavigation() {
   const recovering = hasClientRecovery(searchParams);
   const native = useAuthenticationFlow().native;
   const screen = native?.screen;
-  const waiting = !native || native.loading || native.busy || native.unavailable || native.logoutUnconfirmed;
+  const waiting = !native || native.loading || native.foregroundPending || native.busy || native.unavailable || native.logoutUnconfirmed;
 
   useEffect(() => {
     if (waiting || !screen || screen === 'setup-complete') return;
@@ -98,12 +98,16 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   verificationReturnError?: 'expiredLink' | 'invalidLink';
 }) {
   const pathname = usePathname();
+  const screen = authenticationScreenForPathname(pathname);
+  const setup = screen === 'authenticator-setup' || screen === 'recovery-codes'
+    || screen === 'passkey-setup' || screen === 'setup-complete';
+  const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically />;
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{
     Common: messages.common, VerificationReturn: messages.pages['email-verification'],
   }}>
     <AuthenticationRouteNavigation />
     <VerificationReturnNotice error={verificationReturnError} />
-    <AuthenticationContent locale={locale} messages={messages} completeAutomatically />
+    {setup ? <div data-authentication-setup=''>{content}</div> : content}
     {pathname === '/sign-in' && <GeneralSupportSignInEntry locale={locale} />}
   </NextIntlClientProvider>;
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { NextIntlClientProvider, useTranslations } from 'next-intl';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@/components/controls/button';
 import type { Locale } from '@/localization/routing';
 import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
@@ -9,6 +9,7 @@ import type { AccountSetupStatus } from './contracts';
 import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { OnboardingScreenContent } from './screens';
+import { AuthenticationFormSkeleton } from './form-skeleton';
 
 export type AuthenticationFlowProps = {
   locale: Locale;
@@ -78,13 +79,24 @@ export function AuthenticationContent({
   const native = useAuthenticationFlow().native;
   const [logoutError, setLogoutError] = useState('');
   const content = useRef<HTMLDivElement>(null);
+  const [admittedHeight, setAdmittedHeight] = useState(0);
   const screen = native?.screen;
   const loading = native?.loading;
   const logoutUnconfirmed = native?.logoutUnconfirmed;
   const unavailable = native?.unavailable;
+  const concealed = native?.foregroundPending && native.status.state === 'authenticated' && !native.reauthenticating;
   useEffect(() => {
-    if (!loading) content.current?.querySelector('h1')?.focus();
-  }, [screen, loading, logoutUnconfirmed, unavailable]);
+    if (!loading && !concealed && (document.activeElement === document.body || content.current?.contains(document.activeElement))) {
+      content.current?.querySelector('h1')?.focus({ preventScroll: true });
+    }
+  }, [screen, loading, concealed, logoutUnconfirmed, unavailable]);
+  useLayoutEffect(() => {
+    const surface = content.current;
+    if (!surface || loading || concealed || unavailable || logoutUnconfirmed) return;
+    const observer = new ResizeObserver(() => setAdmittedHeight(surface.getBoundingClientRect().height));
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, [screen, loading, concealed, unavailable, logoutUnconfirmed]);
   if (!native) throw new Error('Native onboarding requires its provider.');
   if (native.logoutUnconfirmed)
     return (
@@ -117,12 +129,14 @@ export function AuthenticationContent({
         </div>
       </div>
     );
-  if (native.loading)
-    return (
-      <p role='status' className='authentication-status'>
-        {common('native.checkingSetup')}
-      </p>
-    );
+  if (native.loading || concealed) {
+    const fields = native.screen === 'registration' ? 4
+      : native.screen === 'challenge' || native.screen === 'email-verification' ? 1 : 2;
+    return <div style={concealed ? { minBlockSize: admittedHeight } : undefined}>
+      <AuthenticationFormSkeleton fields={fields} status={common('native.checkingSetup')}
+        showHeading={presentation === 'page' || native.screen !== 'sign-in'} />
+    </div>;
+  }
   if (native.unavailable)
     return (
       <div ref={content} className='authentication-form'>
@@ -136,12 +150,15 @@ export function AuthenticationContent({
       </div>
     );
   if (native.screen === 'setup-complete' && completeAutomatically)
-    return <p role='status' className='authentication-status'>{common('native.checkingSetup')}</p>;
+    return <AuthenticationFormSkeleton status={common('native.checkingSetup')} />;
   const sessionKey =
     native.status.state === 'authenticated'
       ? `${native.status.account.id}:${native.status.session.id}`
       : 'signed-out';
-  const screenKey = `${native.screen}:${sessionKey}`;
+  // Old-cookie foreground reads must not remount the pending challenge form
+  // or erase its entered code/error. Native verification still owns completion.
+  const screenKey = native.reauthenticating && native.screen === 'challenge'
+    ? 'challenge:reauthentication' : `${native.screen}:${sessionKey}`;
   return (
     <NextIntlClientProvider
       locale={locale}

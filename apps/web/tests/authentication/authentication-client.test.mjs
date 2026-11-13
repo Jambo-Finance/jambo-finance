@@ -3338,6 +3338,7 @@ describe('Routed authentication', async () => {
     const routeSource = await compiled('src/features/authentication/route-content.tsx');
     const selectorSource = await compiled('src/components/navigation/language-selector.tsx');
     const experienceSource = await compiled('src/features/authentication/authentication-flow.tsx');
+    const FormSkeleton = () => null;
 
     function fixture({ pathname = '/sign-in', search = '', locale = 'en', broadcast = 'available' } = {}) {
       const state = { pathname, search, locale,
@@ -3390,7 +3391,7 @@ describe('Routed authentication', async () => {
       const FlowProvider = () => null;
       const dependencies = {
         'react/jsx-runtime': jsxRuntime,
-        react: { useEffect(effect) { effects.push(effect); } },
+        react: { useEffect(effect) { effects.push(effect); }, useLayoutEffect() {} },
         'next-intl': { NextIntlClientProvider: () => null, useTranslations: () => key => key },
         'next/navigation': { useSearchParams: () => new URLSearchParams(state.search) },
         '@/localization/navigation': { usePathname: () => state.pathname, useRouter: () => router },
@@ -3400,6 +3401,7 @@ describe('Routed authentication', async () => {
         './flow-context': { useAuthenticationFlow: () => ({ native: state.native }) },
         './authentication-flow': { AuthenticationContent: () => null },
         './flow-provider': { AuthenticationFlowProvider: FlowProvider },
+        './form-skeleton': { AuthenticationFormSkeleton: FormSkeleton },
         './routes': routes,
         './password-reset-state': reset,
         './authenticator-replacement-contract': replacement,
@@ -3694,12 +3696,54 @@ describe('Routed authentication', async () => {
         './screens': { OnboardingScreenContent: Panel },
       });
       const automatic = embedded.AuthenticationContent({ locale: 'en', messages: f.messages, completeAutomatically: true });
-      assert.equal(automatic.type, 'p');
-      assert.equal(automatic.props.role, 'status');
+      assert.equal(automatic.type, FormSkeleton);
       const confirmation = embedded.AuthenticationContent({ locale: 'en', messages: f.messages });
       assert.equal(confirmation.props.children.props.children[0].type, Panel,
         'An existing Staff invitation cannot be silently accepted or left without its explicit action.');
       assert.deepEqual(f.calls, []);
+    });
+
+    test('initial account checks use the same form skeleton on pages and in the compact sign-in dialog', () => {
+      const f = fixture();
+      f.state.native = { ...f.state.native, loading: true };
+      const { AuthenticationContent } = evaluate(experienceSource, {
+        ...f.dependencies,
+        react: { ...f.dependencies.react, useState: value => [value, () => {}], useRef: value => ({ current: value }) },
+        '@/components/controls/button': { Button: () => null },
+        './screens': { OnboardingScreenContent: () => null },
+      });
+      for (const [presentation, showHeading] of [['page', true], ['dialog', false]]) {
+        const pending = AuthenticationContent({ locale: 'en', messages: f.messages, presentation });
+        assert.equal(pending.props.children.type, FormSkeleton);
+        assert.deepEqual(pending.props.children.props, { fields: 2, showHeading, status: 'native.checkingSetup' });
+      }
+    });
+
+    test('reauthentication challenge presentation keeps its form identity across old-cookie foreground reads', () => {
+      const f = fixture(), Panel = () => null;
+      const embedded = evaluate(experienceSource, {
+        ...f.dependencies,
+        react: { ...f.dependencies.react, useState: value => [value, () => {}], useRef: value => ({ current: value }) },
+        '@/components/controls/button': { Button: () => null },
+        './screens': { OnboardingScreenContent: Panel },
+      });
+      const panel = () => embedded.AuthenticationContent({ locale: 'en', messages: f.messages, presentation: 'dialog' })
+        .props.children.props.children[0];
+      f.state.native = { ...f.state.native, screen: 'challenge', reauthenticating: true,
+        status: { state: 'signed-out' } };
+      const pending = panel();
+      f.state.native = { ...f.state.native, status: { state: 'authenticated',
+        account: { id: 'synthetic-account' }, session: { id: 'old-cookie-session' } } };
+      const foreground = panel();
+      assert.equal(foreground.type, pending.type);
+      assert.equal(foreground.key, pending.key, 'Refreshing the old cookie must not erase the typed factor code.');
+      f.state.native = { ...f.state.native, challengePending: false };
+      assert.equal(panel().key, pending.key, 'Native rejection guidance remains on the same form.');
+      f.state.native = { ...f.state.native, reauthenticating: false };
+      const ordinary = panel();
+      assert.notEqual(ordinary.key, pending.key);
+      f.state.native = { ...f.state.native, status: { state: 'signed-out' } };
+      assert.notEqual(panel().key, ordinary.key, 'Ordinary non-reauthentication screens retain session-bound identity.');
     });
   });
 
@@ -4595,6 +4639,64 @@ describe('Authentication flow state', async () => {
       recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true });
     assert.equal((await store.verifyChallenge('123456', 'totp')).ok, true);
     assert.equal(store.getSnapshot().reauthenticating, false);
+  });
+
+  test('foreground old-cookie reads preserve reauthentication challenge until one native factor completion', async () => {
+    const old = account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+      recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true,
+      session: { id: 'old-session', factorMethod: 'totp' } });
+    const { store, client, state } = fixture(old);
+    await store.refresh(); store.startReauthentication();
+    let passwords = 0, factors = 0;
+    client.signIn = async () => { passwords++; return { data: { twoFactorRedirect: true } }; };
+    client.verifyTotp = async () => {
+      factors++;
+      state.status = { ...old, session: { id: 'fresh-session', factorMethod: 'totp' } };
+      return { data: {} };
+    };
+    assert.deepEqual(await store.signIn('fixture@example.invalid', 'synthetic'), { ok: true });
+    for (const status of [old, old, { state: 'signed-out' }, old]) {
+      state.status = status;
+      assert.deepEqual(await store.refresh(), { ok: true });
+      const current = store.getSnapshot();
+      assert.equal(current.screen, 'challenge'); assert.equal(current.challengePending, true);
+      assert.equal(current.reauthenticating, true); assert.equal(current.emailHint, 'fixture@example.invalid');
+      assert.equal(passwords, 1); assert.equal(factors, 0);
+    }
+    assert.deepEqual(await store.verifyChallenge('123456', 'totp'), { ok: true });
+    assert.equal(store.getSnapshot().status.session.id, 'fresh-session');
+    assert.equal(store.getSnapshot().reauthenticating, false);
+    assert.equal(store.getSnapshot().challengePending, false);
+    assert.equal(passwords, 1); assert.equal(factors, 1);
+  });
+
+  test('foreground refresh neither completes a rejected reauthentication factor nor revives an ended challenge', async () => {
+    const old = account({ authenticator: 'verified', recoveryCodesVersion: firstVersion,
+      recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true,
+      session: { id: 'old-session', factorMethod: 'totp' } });
+    for (const [code, message, pending] of [
+      ['INVALID_CODE', 'native.codeInvalid', true],
+      ['INVALID_TWO_FACTOR_COOKIE', 'native.signInAttemptUnavailable', false],
+      ['OTP_HAS_EXPIRED', 'native.codeExpired', false],
+    ]) {
+      const { store, client } = fixture(old);
+      await store.refresh(); store.startReauthentication();
+      let passwords = 0, factors = 0;
+      client.signIn = async () => { passwords++; return { data: { twoFactorRedirect: true } }; };
+      client.verifyTotp = async () => { factors++; return { error: { code, status: 401 } }; };
+      await store.signIn('fixture@example.invalid', 'synthetic');
+      await store.refresh();
+      assert.deepEqual(await store.verifyChallenge('123456', 'totp'), { ok: false, message });
+      await store.refresh();
+      assert.equal(store.getSnapshot().screen, 'challenge');
+      assert.equal(store.getSnapshot().challengePending, pending);
+      assert.equal(store.getSnapshot().reauthenticating, true);
+      assert.equal(passwords, 1); assert.equal(factors, 1);
+      if (!pending) {
+        assert.deepEqual(await store.verifyChallenge('123456', 'totp'), { ok: false, message: 'native.signInAttemptUnavailable' });
+        assert.equal(factors, 1, 'A foreground read cannot revive a challenge the native endpoint rejected.');
+      }
+    }
   });
 
   test('a reauthentication intent invalidates an outstanding older native write', async () => {

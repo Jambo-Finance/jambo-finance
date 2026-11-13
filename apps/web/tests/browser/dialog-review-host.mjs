@@ -27,10 +27,27 @@ const {locale,view}=await params;if(!['en','sw'].includes(locale)||!['recovery',
 return <Fixture locale={locale} view={view} origin=${JSON.stringify(publicOrigin)} messages={await getAuthenticationMessages(locale)}/>;}`);
   const status = path.join(appDirectory, 'api/onboarding/status');
   await mkdir(status, { recursive: true });
-  await writeFile(path.join(status, 'route.ts'), "export function GET(){return Response.json({state:'signed-out'},{headers:{'Cache-Control':'no-store'}});}");
+  // Shared only by this disposable app's synthetic routes. No real cookies,
+  // credentials, Auth adapter or account storage are used.
+  await writeFile(path.join(appDirectory, 'api/fixture-app-switch.ts'), `
+type FixtureState={challengePending:boolean;authenticated:boolean;signInCalls:number;verifyCalls:number;statusCalls:number;verifiedSessions:number;sessionId:string|null};
+const root=globalThis as typeof globalThis & {__jamboFinanceDialogAppSwitch?:FixtureState};
+export const fixture=root.__jamboFinanceDialogAppSwitch??={challengePending:false,authenticated:false,signInCalls:0,verifyCalls:0,statusCalls:0,verifiedSessions:0,sessionId:null};
+export const fixtureEmail='fixture-app-switch@example.invalid';
+export function setupStatus(){
+  fixture.statusCalls++;
+  if(!fixture.authenticated)return {state:'signed-out'};
+  return {state:'authenticated',account:{id:'fixture-app-switch-user',email:fixtureEmail,emailVerified:true},
+    session:{id:fixture.sessionId,factorMethod:'totp'},authenticator:'verified',
+    recoveryCodesVersion:'11111111-1111-4111-8111-111111111111',
+    recoveryCodesAcknowledgedVersion:'11111111-1111-4111-8111-111111111111',hasPasskey:false,setupComplete:true};
+}
+`);
+  await writeFile(path.join(status, 'route.ts'), "import {setupStatus} from '../../fixture-app-switch';\nexport function GET(){return Response.json(setupStatus(),{headers:{'Cache-Control':'no-store'}});}");
   const syntheticAuth = path.join(appDirectory, 'api/auth/[...segments]');
   await mkdir(syntheticAuth, { recursive: true });
   await writeFile(path.join(syntheticAuth, 'route.ts'), `
+import {fixture,fixtureEmail} from '../../fixture-app-switch';
 const origin=${JSON.stringify(publicOrigin)};
 const headers={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'};
 function reply(value:unknown,status=200){return Response.json(value,{status,headers});}
@@ -44,7 +61,7 @@ function sameOrigin(request:Request){
 export async function POST(request:Request){
   if(!sameOrigin(request)||request.headers.get('origin')!==origin)return reply({code:'FORBIDDEN'},403);
   const operation=new URL(request.url).pathname.slice('/api/auth/'.length);
-  if(!['sign-in/email','sign-up/email','request-password-reset','reset-password','sign-out'].includes(operation))
+  if(!['sign-in/email','sign-up/email','request-password-reset','reset-password','sign-out','two-factor/verify-totp'].includes(operation))
     return reply({code:'SYNTHETIC_ROUTE_NOT_FOUND'},404);
   let input:Record<string,unknown>;
   try{const value:unknown=await request.json();if(!value||typeof value!=='object'||Array.isArray(value))return reply({code:'INVALID_REQUEST'},400);input=value as Record<string,unknown>;}
@@ -53,12 +70,26 @@ export async function POST(request:Request){
   if(operation==='reset-password')return input.token==='fixture-password-reset-token'
     ?reply({status:true}):reply({code:'INVALID_TOKEN'},400);
   if(operation==='sign-out')return reply({status:true});
+  if(operation==='two-factor/verify-totp'){
+    if(!fixture.challengePending)return reply({code:'SYNTHETIC_ROUTE_NOT_FOUND'},404);
+    fixture.verifyCalls++;
+    if(input.code!=='123456')return reply({code:'INVALID_OTP'},400);
+    fixture.challengePending=false;fixture.authenticated=true;fixture.verifiedSessions++;
+    fixture.sessionId='fixture-app-switch-session-'+fixture.verifiedSessions;
+    return reply({status:true});
+  }
   if(typeof input.email!=='string'||!input.email.endsWith('.invalid'))return reply({code:'INVALID_REQUEST'},400);
   if(operation==='request-password-reset')return reply({status:true});
+  if(operation==='sign-in/email'&&input.email===fixtureEmail&&input.password==='fixture-app-switch-password'){
+    fixture.signInCalls++;fixture.challengePending=true;fixture.authenticated=false;
+    return reply({twoFactorRedirect:true});
+  }
+  if(operation==='sign-in/email'){fixture.challengePending=false;fixture.authenticated=false;}
   return operation==='sign-in/email'?reply({code:'INVALID_EMAIL_OR_PASSWORD'},401)
     :reply({code:'DEVELOPMENT_SIGNUP_RESTRICTED'},403);
 }
 export function GET(request:Request){
+  if(sameOrigin(request)&&new URL(request.url).pathname==='/api/auth/fixture-app-switch-status')return reply(fixture);
   return sameOrigin(request)?reply({code:'PASSKEY_UNAVAILABLE'},400):reply({code:'FORBIDDEN'},403);
 }
 `);

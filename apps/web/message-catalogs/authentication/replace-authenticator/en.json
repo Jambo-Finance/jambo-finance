@@ -9,7 +9,6 @@
   },
   "heading": "Replace your authenticator",
   "description": "Enter your current password to start. Your current authenticator will keep working until you confirm the new one.",
-  "loading": "Checking your sign-in…",
   "passwordLabel": "Current password",
   "passwordRequired": "Enter your current password.",
   "start": "Start replacement",

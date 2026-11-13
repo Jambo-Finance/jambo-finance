@@ -299,6 +299,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     {dialog && <ReauthenticationDialog key={reauthenticationKey} open={state.reauthenticationOpen} intentKey={reauthenticationKey} origin={origin}
       locale={locale} messages={authenticationMessages} fullSignInHref={fullSignInHref}
       onClose={() => controller.closeReauthentication()} onExit={() => { rememberRecovery(); controller.closeReauthentication(); }}
+      onSuspend={() => controller.session.conceal()}
       onAuthenticated={async status => {
         const result = await controller.resumeAfterReauthentication(status, pathname);
         if (result === 'account-changed' || result === 'dashboard') {

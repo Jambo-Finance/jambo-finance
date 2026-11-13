@@ -251,6 +251,10 @@
   outline-offset: 2px;
 }
 
+.authentication-panel:has([data-authentication-setup]) {
+  align-self: start;
+}
+
 .authentication-skip {
   position: absolute;
   inset-block-start: 1rem;
