@@ -17,12 +17,13 @@ export async function handleWorkspaceRequest(request: Request): Promise<Response
   try {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeWorkspaceRequest();
-    const [{ createStaffWorkspaceRequestHandler }, { deliverStaffInvitation }] = await Promise.all([
-      import('./http-handler'), import('./invitation-email'),
-    ]);
+    const { createStaffWorkspaceRequestHandler } = await import('./http-handler');
     const origin = new URL(admitted.url).origin;
     return await createStaffWorkspaceRequestHandler({ origin,
-      deliverInvitation: (delivery, locale) => deliverStaffInvitation(delivery, locale, origin),
+      async deliverInvitation(delivery, locale) {
+        const { deliverStaffInvitation } = await import('./invitation-email');
+        await deliverStaffInvitation(delivery, locale, origin);
+      },
     })(admitted);
   } catch { return unavailable(); }
 }

@@ -5,8 +5,8 @@ import type { InvitationIssue } from './contracts';
 import { createStaffWorkspaceServices, type StaffWorkspaceServices } from './services';
 
 const maximumBytes = 8192;
-const operations = ['admission', 'overview', 'listMembers', 'listInvitations', 'invite',
-  'resendInvitation', 'cancelInvitation', 'acceptInvitation', 'revokeStaff',
+const operations = ['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'invite',
+  'resendInvitation', 'cancelInvitation', 'invitationStatus', 'acceptInvitation', 'revokeStaff',
   'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval'] as const;
 type Operation = typeof operations[number];
 
@@ -73,7 +73,7 @@ export function createStaffWorkspaceRequestHandler(options: {
       || !operations.includes(fields.operation as Operation)
       || !fields.input || typeof fields.input !== 'object' || Array.isArray(fields.input)) return failure('INVALID_REQUEST', 400);
     const operation = fields.operation as Operation;
-    if (['admission', 'overview'].includes(operation) && Object.keys(fields.input).length) return failure('INVALID_REQUEST', 400);
+    if (['admission', 'entry', 'overview', 'summary'].includes(operation) && Object.keys(fields.input).length) return failure('INVALID_REQUEST', 400);
     try {
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);

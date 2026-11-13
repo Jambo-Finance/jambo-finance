@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { taxFilingCase, taxFilingCaseClientAccess, taxFilingCaseSupportGrant } from '../../database/tax-filing-cases';
 import { staffAccess } from '../../database/staff-access';
@@ -8,11 +8,58 @@ import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
 import { accessDenied, changed, taxFilingCaseOperationFailed, handlesSupport,
   inputObject, invalidInput, lockActor, uuid } from './transactions';
-import type { TaxFilingCaseOperationPolicy } from './transactions';
+import type { TaxFilingCaseOperationPolicy, TaxFilingCaseTransaction } from './transactions';
 import { supportFounderEvidence } from './support-team';
 
 type Scope = 'client' | 'staff' | 'manager';
 type Cursor = { createdAt: string; id: string };
+const firstPageSize = 25;
+
+function assignedToStaff(userId: string, staffRevision: number) {
+  return sql`EXISTS (SELECT 1 FROM ${taxFilingCaseSupportGrant}
+    WHERE ${taxFilingCaseSupportGrant.taxFilingCaseId} = ${taxFilingCase.id}
+      AND ${taxFilingCaseSupportGrant.staffUserId} = ${userId}
+      AND ${taxFilingCaseSupportGrant.staffRevision} = ${staffRevision}
+      AND ${taxFilingCaseSupportGrant.revokedAt} IS NULL)`;
+}
+
+function assertSameCases(expected: readonly string[], rows: readonly { id: string }[]) {
+  if (rows.length !== expected.length || rows.some((row, index) => row.id !== expected[index])) {
+    changed('TAX_FILING_CASE_ACCESS_CHANGED');
+  }
+}
+
+async function lockCasePage(transaction: TaxFilingCaseTransaction, predicate: SQL | undefined, limit: number) {
+  const candidates = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+    .where(predicate).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(limit);
+  const ids = candidates.map(row => row.id);
+  if (ids.length) {
+    // Lock bounded IDs in one stable order before evaluating case grants again.
+    const locked = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+      .where(inArray(taxFilingCase.id, ids)).orderBy(asc(taxFilingCase.id)).for('share');
+    assertSameCases([...ids].sort(), locked);
+  }
+  return ids;
+}
+
+/** Caller holds the same user, session and eligibility locks as the inbox. */
+export async function countStaffCasePage(
+  transaction: TaxFilingCaseTransaction,
+  eligibility: typeof staffAccess.$inferSelect,
+  scope: 'staff' | 'manager',
+  assertSessionAccess: () => Promise<unknown>,
+) {
+  if (!handlesSupport(eligibility) || (scope === 'manager' && !eligibility.canManageSupport)) accessDenied();
+  const permitted = scope === 'staff' ? assignedToStaff(eligibility.userId, eligibility.revision) : undefined;
+  const ids = await lockCasePage(transaction, permitted, firstPageSize);
+  await assertSessionAccess();
+  if (!ids.length) return 0;
+  const rows = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+    .where(and(inArray(taxFilingCase.id, ids), permitted))
+    .orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id));
+  assertSameCases(ids, rows);
+  return rows.length;
+}
 
 function cursorInput(value: unknown): Cursor | undefined {
   if (value === undefined) return;
@@ -32,58 +79,41 @@ export async function listTaxFilingCases(headers: Headers, value: unknown = {}, 
   if (!['client', 'staff', 'manager'].includes(scope as string)) invalidInput();
   const selectedScope = scope as Scope;
   const cursor = cursorInput(input.cursor);
-  const limit = input.limit ?? 25;
+  const limit = input.limit ?? firstPageSize;
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50) invalidInput();
 
   try {
     const binding = await resolveCurrentSession(headers);
     return await getDatabase().transaction(async (transaction) => {
       const { actor, assertSessionAccess } = await lockActor(transaction, binding, [], requestPolicy);
-      let staffRevision: number | undefined;
+      let assigned: SQL | undefined;
       if (selectedScope !== 'client') {
         const [eligibility] = await transaction.select().from(staffAccess)
           .where(eq(staffAccess.userId, actor.userId)).for('share');
         if (!handlesSupport(eligibility)
           || (selectedScope === 'manager' && !eligibility.canManageSupport)) accessDenied();
-        staffRevision = eligibility.revision;
+        if (selectedScope === 'staff') assigned = assignedToStaff(actor.userId, eligibility.revision);
       }
       const permitted = selectedScope === 'client'
         ? sql`EXISTS (SELECT 1 FROM ${taxFilingCaseClientAccess}
             WHERE ${taxFilingCaseClientAccess.taxFilingCaseId} = ${taxFilingCase.id}
               AND ${taxFilingCaseClientAccess.userId} = ${actor.userId}
               AND ${taxFilingCaseClientAccess.revokedAt} IS NULL)`
-        : selectedScope === 'staff'
-          ? sql`EXISTS (SELECT 1 FROM ${taxFilingCaseSupportGrant}
-              WHERE ${taxFilingCaseSupportGrant.taxFilingCaseId} = ${taxFilingCase.id}
-                AND ${taxFilingCaseSupportGrant.staffUserId} = ${actor.userId}
-                AND ${taxFilingCaseSupportGrant.staffRevision} = ${staffRevision}
-                AND ${taxFilingCaseSupportGrant.revokedAt} IS NULL)`
-          : undefined;
+        : assigned;
       const after = cursor ? sql`(${taxFilingCase.createdAt}, ${taxFilingCase.id}) >
         (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)` : undefined;
       // Preserve PostgreSQL microseconds in cursors; JavaScript Date truncates
       // them and can skip/repeat requests that share one millisecond.
       const createdAt = sql<string>`to_char(${taxFilingCase.createdAt} AT TIME ZONE 'UTC',
         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
-      const candidates = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
-        .where(and(permitted, after)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(limit + 1);
-
-      // Discover only authorized bounded IDs, then lock in one stable order.
-      // Never trust a permission predicate evaluated before a lock wait.
-      for (const id of candidates.map((row) => row.id).sort()) {
-        const [locked] = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
-          .where(eq(taxFilingCase.id, id)).for('share');
-        if (!locked) changed('TAX_FILING_CASE_ACCESS_CHANGED');
-      }
+      const ids = await lockCasePage(transaction, and(permitted, after), limit + 1);
       await assertSessionAccess();
-      const rows = candidates.length ? await transaction.select({
+      const rows = ids.length ? await transaction.select({
         id: taxFilingCase.id, taxYear: taxFilingCase.taxYear, workflowState: taxFilingCase.workflowState,
         revision: taxFilingCase.revision, createdAt,
-      }).from(taxFilingCase).where(and(inArray(taxFilingCase.id, candidates.map((row) => row.id)), permitted))
+      }).from(taxFilingCase).where(and(inArray(taxFilingCase.id, ids), permitted))
         .orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)) : [];
-      if (rows.length !== candidates.length || rows.some((row, index) => row.id !== candidates[index].id)) {
-        changed('TAX_FILING_CASE_ACCESS_CHANGED');
-      }
+      assertSameCases(ids, rows);
       const page = rows.slice(0, limit);
       // Only a current internal reader receives this display fact. The active
       // primary index permits at most one row per authorized case, so this is one

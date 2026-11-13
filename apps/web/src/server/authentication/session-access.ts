@@ -133,28 +133,36 @@ async function inspectSessionAccessInTransaction(
   } };
 }
 
-/** Dashboard holds the user lock before calling this in its outer read transaction.
- * The draft savepoint uses the same connection, and the guard never crosses a retry. */
-export async function lockDashboardSessionAccess(transaction: AuthenticationTransaction, binding: CurrentSessionBinding) {
+/** The resource holds the user lock and uses this guard on the same connection. */
+export async function lockResourceSessionAccess(
+  transaction: AuthenticationTransaction,
+  binding: CurrentSessionBinding,
+  selection: SessionPolicySelection,
+) {
   const { policy, current, ownsPasskey } = await lockSessionAccessFacts(transaction, binding,
-    { policy: selectAccountSessionPolicy, action: 'resource' }, 'share', 'acquire');
-  if (!current) return { status: emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy), assertCurrent: null };
+    { policy: selection, action: 'resource' }, 'share', 'acquire');
 
   // User, native session, policy and exact credential locks protect these facts.
   // Recheck the binding, retained sign-in and wall clock after each resource wait.
-  const statusAt = (checkedAt: Date) =>
-    evaluateSessionAccess(current, ownsPasskey, milliseconds(checkedAt), policy, 'resource');
-  const readStatus = async () => statusAt(await readLockedSessionClock(transaction, binding, current.signInId));
-  const status = await readStatus();
-  if (status.reason !== null) return { status, assertCurrent: null };
-  return { status, async assertCurrent(check?: SQL<boolean>) {
+  const statusAt = (checkedAt: Date) => current
+    ? evaluateSessionAccess(current, ownsPasskey, milliseconds(checkedAt), policy, 'resource')
+    : emptyStatus('reauthentication-required', 'SESSION_POLICY_REQUIRED', policy);
+  const readStatus = async () => statusAt(await readLockedSessionClock(transaction, binding, current?.signInId));
+  return { readStatus, async assertCurrent(check?: SQL<boolean>) {
     const checked = check === undefined ? null
-      : await readLockedSessionClockAndCheck(transaction, binding, current.signInId, check);
+      : await readLockedSessionClockAndCheck(transaction, binding, current?.signInId, check);
     const currentStatus = checked ? statusAt(checked.checkedAt) : await readStatus();
     if (currentStatus.reason !== null) throw denial(currentStatus.reason);
     if (checked && !checked.allowed) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
     return currentStatus;
   } };
+}
+
+/** The draft savepoint uses the outer Dashboard connection and a guard for that retry. */
+export async function lockDashboardSessionAccess(transaction: AuthenticationTransaction, binding: CurrentSessionBinding) {
+  const guard = await lockResourceSessionAccess(transaction, binding, selectAccountSessionPolicy);
+  const status = await guard.readStatus();
+  return { status, assertCurrent: status.reason === null ? guard.assertCurrent : null };
 }
 
 type SessionAccessFacts = NonNullable<Awaited<ReturnType<typeof readSessionAccessFacts>>>;

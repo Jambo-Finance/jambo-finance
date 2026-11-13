@@ -7,8 +7,9 @@ import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership, workspaceInvitation, workspaceAdminRemoval, workspaceEvent } from '../../database/staff-workspace';
-import { databaseNow, hasRetainedFounderEvidence, readWorkspaceAdmission, withWorkspaceActor, type WorkspaceContext, type WorkspaceTransaction } from './access';
-import type { AdminRemoval, Invitation, InvitationIssue, WorkspaceMember, WorkspaceOverview } from './contracts';
+import { countStaffCasePage } from '../tax-filing-cases/case-lists';
+import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readWorkspaceAdmission, readWorkspaceEntry, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
+import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceMember, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { email, fail, hash, object, payloadHash, revision, text, uuid } from './validation';
 
 const invitationLifetimeMs = 48 * 60 * 60 * 1000;
@@ -41,6 +42,11 @@ function page(value: unknown, ids = false) {
   const limit = input.limit ?? 25;
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50) fail('INVALID_REQUEST', 'BAD_REQUEST');
   return { limit, after: input.after === undefined ? undefined : ids ? uuid(input.after) : text(input.after, 256) };
+}
+function invitationToken(value: unknown) {
+  const token = text(value, 43);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) fail('INVITATION_INVALID');
+  return token;
 }
 async function invitationById(transaction: WorkspaceTransaction, id: string, lock = false): Promise<InviteRow> {
   const query = transaction.select().from(workspaceInvitation).where(eq(workspaceInvitation.id, id));
@@ -91,17 +97,33 @@ async function revokeMembership(context: WorkspaceContext, targetUserId: string,
   return { userId: targetUserId, state: 'revoked' as const, revision: expected + 1 };
 }
 
+async function readOverviewCounts(transaction: WorkspaceTransaction): Promise<WorkspaceOverview> {
+  const result = await transaction.execute(sql`SELECT
+    (SELECT count(*)::int FROM staff_workspace_membership WHERE state='active') AS active_members,
+    (SELECT count(*)::int FROM staff_workspace_invitation WHERE state='pending' AND expires_at>clock_timestamp()) AS pending_invitations`);
+  const row = result.rows[0];
+  return { activeMembers: Number(row.active_members), pendingInvitations: Number(row.pending_invitations) };
+}
+
 export function createStaffWorkspaceServices() {
   return {
     admission: readWorkspaceAdmission,
+    entry: readWorkspaceEntry,
 
     async overview(headers: Headers): Promise<WorkspaceOverview> {
-      return withWorkspaceActor(headers, { admin: true }, async context => {
-        const result = await context.transaction.execute(sql`SELECT
-          (SELECT count(*)::int FROM staff_workspace_membership WHERE state='active') AS active_members,
-          (SELECT count(*)::int FROM staff_workspace_invitation WHERE state='pending' AND expires_at>clock_timestamp()) AS pending_invitations`);
-        const row = result.rows[0];
-        return { activeMembers: Number(row.active_members), pendingInvitations: Number(row.pending_invitations) };
+      return withWorkspaceActor(headers, { admin: true }, ({ transaction }) => readOverviewCounts(transaction));
+    },
+
+    async summary(headers: Headers): Promise<WorkspaceSummary> {
+      return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
+        await session.assertCurrent();
+        const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
+        const admin = membership.role === 'admin';
+        const scope = admin && eligibility?.canManageSupport ? 'manager' : 'staff';
+        const conversationsShown = eligibility ? await countStaffCasePage(transaction, eligibility, scope, session.assertCurrent) : null;
+        const counts = admin ? await readOverviewCounts(transaction) : { activeMembers: null, pendingInvitations: null };
+        await session.assertCurrent();
+        return { viewer: { userId: binding.userId, sessionId: binding.sessionId }, ...counts, conversationsShown };
       });
     },
 
@@ -193,6 +215,54 @@ export function createStaffWorkspaceServices() {
           revision: expected + 1, updatedAt: sql`clock_timestamp()` }).where(eq(workspaceInvitation.id, id)).returning();
         await record(context, { requestId, action: 'invitation.cancelled', payload, resourceId: id, revision: changed.revision });
         return invitationDto(changed, await databaseNow(context.transaction));
+      });
+    },
+
+    async invitationStatus(headers: Headers, value: unknown): Promise<InvitationStatus> {
+      const input = object(value, ['token']);
+      const tokenHash = hash(invitationToken(input.token));
+      return withWorkspaceSessionRead(headers, async ({ transaction, binding, session }) => {
+        const viewer = { userId: binding.userId, sessionId: binding.sessionId };
+        const [account] = await transaction.select({ email: user.email, emailVerified: user.emailVerified })
+          .from(user).where(eq(user.id, viewer.userId));
+        if (!account?.emailVerified) {
+          await session.readStatus();
+          return { state: 'setup-required', viewer };
+        }
+        const [membership] = await transaction.select().from(workspaceMembership)
+          .where(eq(workspaceMembership.userId, viewer.userId)).for('share');
+        // A missing/replaced token and another recipient's token must produce
+        // the same result for this viewer. No recipient metadata leaves here.
+        const [invite] = await transaction.select({ state: workspaceInvitation.state,
+          expiresAt: workspaceInvitation.expiresAt, acceptedByUserId: workspaceInvitation.acceptedByUserId,
+          invitedByUserId: workspaceInvitation.invitedByUserId }).from(workspaceInvitation)
+          .where(and(eq(workspaceInvitation.tokenHash, tokenHash), eq(workspaceInvitation.email, account.email.toLowerCase())))
+          .for('share');
+        if (!invite) {
+          await session.readStatus();
+          return { state: 'different-account', viewer };
+        }
+        let state: InvitationStatus['state'] = 'unavailable';
+        if (invite.state === 'accepted' && invite.acceptedByUserId === viewer.userId
+          && membership?.role === 'staff' && membership.state === 'active') {
+          state = 'accepted';
+        } else if (invite.state === 'pending' && membership?.state !== 'active' && membership?.role !== 'admin'
+          && !await hasRetainedFounderEvidence(transaction, viewer.userId)) {
+          const [inviter] = await transaction.select().from(workspaceMembership)
+            .where(eq(workspaceMembership.userId, invite.invitedByUserId)).for('share');
+          const [eligibility] = await transaction.select().from(staffAccess)
+            .where(eq(staffAccess.userId, viewer.userId)).for('share');
+          if (inviter?.state === 'active' && inviter.role === 'admin' && !eligibility?.canManageSupport
+            && (membership?.revision ?? 0) < 2147483646 && (eligibility?.revision ?? 0) < 2147483646) state = 'eligible';
+        }
+        const current = await session.readStatus();
+        if (state === 'eligible' && current.serverNow && invite.expiresAt <= new Date(current.serverNow)) {
+          state = 'unavailable';
+        }
+        if (state !== 'unavailable' && current.reason !== null) {
+          state = current.state === 'setup-required' ? 'setup-required' : 'sign-in-required';
+        }
+        return { state, viewer };
       });
     },
 

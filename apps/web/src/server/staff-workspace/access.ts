@@ -7,14 +7,14 @@ import { auditEvent } from '../../database/audit-events';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { staffAccess } from '../../database/staff-access';
 import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
-import { recheckSessionAccess } from '../authentication/session-access';
+import { lockResourceSessionAccess, recheckSessionAccess } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities } from '../general-support/capabilities';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
-import type { WorkspaceAdmission } from './contracts';
+import type { WorkspaceAdmission, WorkspaceEntry } from './contracts';
 import { fail } from './validation';
 
 export const membershipWriteLock = 'jambo-finance.staff-workspace-membership.v1';
@@ -34,6 +34,14 @@ export async function databaseNow(transaction: WorkspaceTransaction): Promise<Da
 }
 
 export { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
+
+async function lockActiveMembership(transaction: WorkspaceTransaction, userId: string): Promise<Membership> {
+  const [membership] = await transaction.select().from(workspaceMembership)
+    .where(eq(workspaceMembership.userId, userId)).for('share');
+  if (!membership || membership.state !== 'active') fail('WORKSPACE_REQUIRED');
+  if (membership.role === 'admin' && !await hasRetainedFounderEvidence(transaction, userId)) fail('WORKSPACE_REQUIRED');
+  return membership;
+}
 
 /** Dashboard has already admitted this binding and holds the session locks.
  * It rechecks the session after the membership wait before publishing any data. */
@@ -55,10 +63,7 @@ export async function lockWorkspaceMembershipForAdmittedDashboard(
 /** Caller already holds the Auth user lock. No cookie/session lookup runs here. */
 export async function recheckWorkspaceMembership(transaction: WorkspaceTransaction, binding: CurrentSessionBinding, admin = false): Promise<Membership> {
   await recheckSessionAccess(transaction, binding, { policy: selectApplicationSessionPolicy, action: 'resource' });
-  const [membership] = await transaction.select().from(workspaceMembership)
-    .where(eq(workspaceMembership.userId, binding.userId)).for('share');
-  if (!membership || membership.state !== 'active') fail('WORKSPACE_REQUIRED');
-  if (membership.role === 'admin' && !await hasRetainedFounderEvidence(transaction, binding.userId)) fail('WORKSPACE_REQUIRED');
+  const membership = await lockActiveMembership(transaction, binding.userId);
   if (admin && membership.role !== 'admin') fail('WORKSPACE_ADMIN_REQUIRED');
   return membership;
 }
@@ -120,21 +125,79 @@ export async function withWorkspaceActor<Result>(headers: Headers, options: {
   }
 }
 
+export async function lockWorkspaceCaseEligibility(transaction: WorkspaceTransaction, userId: string) {
+  const [eligibility] = await transaction.select().from(staffAccess).where(eq(staffAccess.userId, userId)).for('share');
+  return eligibility?.status === 'active' && eligibility.canHandleSupport ? eligibility : null;
+}
+
+async function readAdmission(
+  transaction: WorkspaceTransaction,
+  binding: CurrentSessionBinding,
+  membership: Membership,
+): Promise<Omit<WorkspaceAdmission, 'sessionPolicy'>> {
+  const [viewer] = await transaction.select({ userId: user.id, fullName: user.name, email: user.email })
+    .from(user).where(eq(user.id, binding.userId));
+  if (!viewer) fail('WORKSPACE_REQUIRED');
+  const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
+  const generalSupport = await readGeneralSupportCapabilities(transaction, membership);
+  return { viewer: { ...viewer, sessionId: binding.sessionId, fullName: viewer.fullName.trim() || null },
+    membership: { role: membership.role, state: 'active', revision: membership.revision },
+    capabilities: { ...generalSupport, caseConversations: eligibility !== null,
+      manageCaseConversations: eligibility?.canManageSupport === true && membership.role === 'admin' } };
+}
+
 export async function readWorkspaceAdmission(headers: Headers): Promise<WorkspaceAdmission> {
   return withWorkspaceActor(headers, {}, async context => {
-    const [viewer] = await context.transaction.select({ userId: user.id, fullName: user.name, email: user.email })
-      .from(user).where(eq(user.id, context.binding.userId));
-    if (!viewer || !context.membership) fail('WORKSPACE_REQUIRED');
-    const [eligibility] = await context.transaction.select().from(staffAccess)
-      .where(eq(staffAccess.userId, context.binding.userId)).for('share');
-    const generalSupport = await readGeneralSupportCapabilities(context.transaction, context.membership);
+    if (!context.membership) fail('WORKSPACE_REQUIRED');
+    const admission = await readAdmission(context.transaction, context.binding, context.membership);
     await context.assertLive();
-    const caseConversations = eligibility?.status === 'active' && eligibility.canHandleSupport === true;
-    return { viewer: { ...viewer, sessionId: context.binding.sessionId, fullName: viewer.fullName.trim() || null },
-      membership: { role: context.membership.role, state: 'active', revision: context.membership.revision },
-      sessionPolicy: context.sessionPolicy,
-      capabilities: { ...generalSupport, caseConversations,
-        manageCaseConversations: caseConversations && eligibility?.canManageSupport === true && context.membership.role === 'admin' } };
+    return { ...admission, sessionPolicy: context.sessionPolicy };
+  });
+}
+
+type WorkspaceSessionReadContext = {
+  transaction: WorkspaceTransaction;
+  binding: CurrentSessionBinding;
+  session: Awaited<ReturnType<typeof lockResourceSessionAccess>>;
+};
+
+/** Holds the exact native session, current policy and factor facts for one read. */
+export async function withWorkspaceSessionRead<Result>(
+  headers: Headers,
+  read: (context: WorkspaceSessionReadContext) => Promise<Result>,
+): Promise<Result> {
+  const binding = await resolveCurrentSession(new Headers(headers));
+  try {
+    return await getDatabase().transaction(async transaction => {
+      await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
+      await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+      await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
+      const session = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
+      return read({ transaction, binding, session });
+    }, { isolationLevel: 'read committed' });
+  } catch (error) {
+    if (isAPIError(error)) throw error;
+    fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  }
+}
+
+export function withWorkspaceRead<Result>(
+  headers: Headers,
+  read: (context: WorkspaceSessionReadContext & { membership: Membership }) => Promise<Result>,
+): Promise<Result> {
+  return withWorkspaceSessionRead(headers, async context => {
+    const membership = await lockActiveMembership(context.transaction, context.binding.userId);
+    return read({ ...context, membership });
+  });
+}
+
+export function readWorkspaceEntry(headers: Headers): Promise<WorkspaceEntry> {
+  return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
+    const initial = await session.readStatus();
+    if (initial.reason !== null) return { sessionPolicy: initial, admission: null };
+    const admission = await readAdmission(transaction, binding, membership);
+    const sessionPolicy = await session.readStatus();
+    return { sessionPolicy, admission: sessionPolicy.reason === null ? { ...admission, sessionPolicy } : null };
   });
 }
 
@@ -148,10 +211,7 @@ export async function assertCurrentWorkspaceStaff(headers: Headers): Promise<voi
       await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
       await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
       await recheckCurrentSession(transaction, binding);
-      const [membership] = await transaction.select().from(workspaceMembership)
-        .where(eq(workspaceMembership.userId, binding.userId)).for('share');
-      if (!membership || membership.state !== 'active'
-        || (membership.role === 'admin' && !await hasRetainedFounderEvidence(transaction, binding.userId))) fail('WORKSPACE_REQUIRED');
+      await lockActiveMembership(transaction, binding.userId);
       await recheckCurrentSession(transaction, binding);
     }, { isolationLevel: 'read committed' });
   } catch (error) {

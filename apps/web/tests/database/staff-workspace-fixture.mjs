@@ -70,7 +70,8 @@ export async function createStaffWorkspaceRuntime(pool, options) {
       [file('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: runtime.hasRetainedFounderEvidence }],
       [file('server/database'), { getDatabase: () => runtime.database }],
       [file('server/authentication/current-session'), { resolveCurrentSession: runtime.resolveCurrentSession, recheckCurrentSession: runtime.recheckCurrentSession }],
-      [file('server/authentication/session-access'), { recheckSessionAccess: runtime.recheckSessionAccess }],
+      [file('server/authentication/session-access'), runtime],
+      [file('server/tax-filing-cases/case-lists'), runtime],
     ]);
     const names = ['database/authentication', 'database/staff-access', 'database/audit-events',
       'database/tax-filing-cases', 'database/staff-workspace',

@@ -15,11 +15,22 @@ export type WorkspaceAdmission = {
     generalSupport: boolean; manageGeneralSupport: boolean;
   };
 };
+export type WorkspaceEntry = { sessionPolicy: SessionPolicyStatus; admission: WorkspaceAdmission | null };
+export type WorkspaceSummary = {
+  viewer: Pick<WorkspaceAdmission['viewer'], 'userId' | 'sessionId'>;
+  activeMembers: number | null;
+  pendingInvitations: number | null;
+  conversationsShown: number | null;
+};
 export type WorkspaceOverview = { activeMembers: number; pendingInvitations: number };
 export type Invitation = {
   id: string; email: string; role: 'staff'; state: 'pending' | 'accepted' | 'cancelled' | 'expired';
   canHandleCaseConversations: boolean; invitedByUserId: string; acceptedByUserId: string | null;
   revision: number; expiresAt: string; createdAt: string;
+};
+export type InvitationStatus = {
+  state: 'different-account' | 'setup-required' | 'sign-in-required' | 'eligible' | 'accepted' | 'unavailable';
+  viewer: Pick<WorkspaceAdmission['viewer'], 'userId' | 'sessionId'>;
 };
 /** Private server delivery material. Never serialize this object into an HTTP response/log. */
 export type InvitationIssue = {
