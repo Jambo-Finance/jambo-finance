@@ -108,6 +108,14 @@
       "usage": "Resolve relative to this skill, not repository root. Draft entries are never equivalent to approved entries."
     },
     {
+      "id": "language-guide",
+      "kind": "skill",
+      "path": "SKILL.md",
+      "authority": "Maintained project language review workflow and rubric",
+      "appliesTo": ["all"],
+      "usage": "Use the selected review and approval steps and record the actual evidence. This file is included in the review reference fingerprint."
+    },
+    {
       "id": "irs-filing-status",
       "kind": "official_lookup",
       "url": "https://www.irs.gov/filing/filing-status",
@@ -221,7 +229,7 @@
       "checkpointSha256": "144f1e44ec6f002a5cc15d61600684d719dbc7cb8856c19fb5ed7a140f4e9518",
       "manifestPath": ".local/language-review/africomet/africomet-manifest.json",
       "runtimePath": ".local/language-review/africomet/.venv/bin/python",
-      "guide": "references/africomet.md",
+      "guide": "SKILL.md#africomet",
       "invocation": "node <skill-directory>/scripts/review.mjs africomet --run <run-directory>",
       "setupCheckedOn": "2026-11-07",
       "executionEvidence": "Per-run completed/executed receipts establish actual inference; setup alone is not inference. See actual run receipt, never infer a success status from this pack."
