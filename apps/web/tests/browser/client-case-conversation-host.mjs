@@ -39,7 +39,7 @@ async function preparePages({ temporaryDirectory, appDirectory, publicOrigin }) 
   const layout = await readFile(layoutPath, 'utf8');
   assert.ok(layout.includes('<html lang="en"'));
   await writeFile(layoutPath, layout.replace('<html lang="en"', '<html lang="en" suppressHydrationWarning'));
-  for (const [scope, wrapper] of [['account', 'ClientCaseAccountFrame'], ['staff', 'ClientCaseStaffFrame']]) {
+  for (const [scope, wrapper] of [['dashboard', 'ClientCaseAccountFrame'], ['staff', 'ClientCaseStaffFrame']]) {
     const root = path.join(appDirectory, '[locale]', scope);
     await mkdir(root, { recursive: true });
     await writeFile(path.join(root, 'layout.tsx'), `import type {ReactNode} from 'react';
@@ -52,7 +52,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
 }\n`);
   }
   for (const [target, source] of [
-    ['[locale]/account/tax-filing-cases/[caseId]/conversation/page.tsx', 'src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx'],
+    ['[locale]/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx', 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx'],
     ['[locale]/staff/work/conversations/page.tsx', 'src/app/[locale]/(staff)/staff/work/conversations/page.tsx'],
     ['[locale]/staff/work/conversations/[caseId]/page.tsx', 'src/app/[locale]/(staff)/staff/work/conversations/[caseId]/page.tsx'],
   ]) {
@@ -60,7 +60,8 @@ export default async function Layout({children,params}:{children:ReactNode;param
     await writeFile(filename, `export {default} from ${JSON.stringify(path.join(app, source))};\n`);
   }
   // Explicit markers for navigation outside this bounded conversation review.
-  for (const target of ['[locale]/account/page.tsx', '[locale]/account/intake/page.tsx', '[locale]/staff/page.tsx', '[locale]/sign-in/page.tsx']) {
+  for (const target of ['[locale]/account/page.tsx', '[locale]/dashboard/page.tsx', '[locale]/dashboard/intake/page.tsx',
+    '[locale]/staff/page.tsx', '[locale]/sign-in/page.tsx']) {
     const filename = path.join(appDirectory, target); await mkdir(path.dirname(filename), { recursive: true });
     await writeFile(filename, `export default function Page(){return <main data-fixture-destination=${JSON.stringify(target)}>Synthetic destination outside this conversation check. Return to the fixture operator at /.</main>;}\n`);
   }
@@ -150,8 +151,8 @@ try {
     bridge: { origin: bridgeOrigin, capability }, prepare: preparePages,
     onReady({ publicOrigin, temporaryDirectory, child }) {
       console.log(JSON.stringify({ status: 'owned-client-case-browser-ready', publicOrigin,
-        operator: publicOrigin + '/', client: `${publicOrigin}/en/account/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
-        swClient: `${publicOrigin}/sw/account/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
+        operator: publicOrigin + '/', client: `${publicOrigin}/en/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
+        swClient: `${publicOrigin}/sw/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
         staff: publicOrigin + '/en/staff/work/conversations', launcherPid: process.pid,
         serverPid: child.pid, temporaryDirectory, nativeAccountProfile: true, seededFactors: true,
         mailPluginConnected: fixture.mail.enabled, liveMail: false }));

@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { NextIntlClientProvider } from 'next-intl';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import type { AuthenticationMessages } from '@/features/authentication/messages';
+import { clientCaseConversationPath } from '@/features/tax-filing-cases/client-routes';
 import { WorkspaceProvider } from '@/features/staff-workspace/context';
 import { WorkspaceFrame } from '@/features/staff-workspace/frame';
 import { workspaceLabels } from '@/features/staff-workspace/labels';
@@ -49,7 +50,7 @@ export default function ClientCaseConversationFixture({ actors, taxFilingCaseId,
     } catch { setNotice('The synthetic fixture action could not be confirmed.'); }
     finally { setBusy(false); }
   }
-  const conversation = `/account/tax-filing-cases/${taxFilingCaseId}/conversation`;
+  const conversation = clientCaseConversationPath(taxFilingCaseId);
   return <main style={{ padding: '2rem', maxWidth: '58rem', margin: 'auto' }}>
     <h1>Synthetic client and staff case conversation</h1>
     <p>Owned disposable records only. Native signed cookies, current Account profile/session handlers and case permissions are real. Factor evidence is seeded; this does not test a physical MFA or passkey ceremony.</p>
