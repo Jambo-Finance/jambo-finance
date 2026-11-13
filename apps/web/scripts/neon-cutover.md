@@ -137,11 +137,12 @@ Locks, local settings and savepoints must remain on the caller's transaction.
 Start with the existing bounded application pool; measure concurrent web/worker
 connections and memory before changing its size.
 
-This rehearsal does not certify the roughly2GiB normal VPS target, a one-month
-delivery estimate, SES production access/suppression, email ingestion, attachments
-or document/signing workflows. Those features are not introduced by a database
-cutover. Lark regular mail and selected SES sending remain separate; their future
-workers must use the same application permission and idempotency boundaries.
+The rehearsal covers the November 8 database release. Capacity, the delivery
+estimate, current ZeptoMail inbox and feedback acceptance, Lark reply import,
+attachments and document/signing workflows each need their own evidence. The
+current mail guidance covers ZeptoMail outbound, Lark human replies and the
+separately authorized domain writes for future import.
+[Current mail guidance](../../../docs/architecture/ARCHITECTURE.md#61-support-and-attachment-direction).
 
 References checked November7,2026:
 [Neon SQL roles](https://neon.com/docs/manage/roles),

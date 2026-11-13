@@ -38,7 +38,7 @@ and settings saved with each release during recovery.
 The owner reported one General Support receipt and its reply reaching Lark.
 Its raw headers and matching Agent event remain open. Live Auth and Case inbox
 evidence, the Case reply to Lark, and founder-owned feedback and suppression
-remain separate checks. [Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
+remain separate checks. [Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance).
 
 All configured local, ngrok and deployed producers use the same outbound
 `PUBLIC_APP_ORIGIN`. The deployed producer and operator replay use the private

@@ -321,7 +321,7 @@ addresses or provider IDs. Accepted and in-flight sends cannot be recalled.
 The worker submits eligible notices through ZeptoMail using the configured Lark
 Reply-To when set. Service acceptance is recorded separately from inbox delivery.
 Live Case inbox receipt, headers, the protected link and a reply reaching Lark
-remain pending. [Case acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md#case-notice-and-reply-to-lark).
+remain pending. [Case acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-notice-and-reply-to-lark).
 
 Mail includes the full reply and a permission-checked link based on
 `PUBLIC_APP_ORIGIN`, independent of the request's host. It keeps the
@@ -409,7 +409,7 @@ pagination and the short-height fallback. Composed native-session and physical
 phone keyboard acceptance were still pending. A scoped development read found
 six messages with the same founder as author and client. The author exclusion
 produced zero delivery jobs. A separate verified client remains necessary to
-establish real delivery. [Layout evidence](../../../../../docs/output/case-conversation-inbox-implementation-2026-11-09/walkthrough.md#november-12-bounded-case-layout) · [Provider and inbox evidence](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md#read-only-trace-for-an-existing-case-reply).
+establish real delivery. [Layout evidence](../../../../../docs/output/case-conversation-inbox-implementation-2026-11-09/walkthrough.md#november-12-bounded-case-layout) · [Provider and inbox evidence](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#read-only-trace-for-an-existing-case-reply).
 
 ### November 13, 2026 · Dashboard route and consolidated verification
 

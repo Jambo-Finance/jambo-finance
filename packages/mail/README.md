@@ -14,7 +14,7 @@ reply notices and resolutions route human replies to `support@jambofinance.com`
 in Lark. Case notices and Staff invitations use the configured Lark Reply-To
 when set. Auth messages and signed-out support proof codes omit Reply-To.
 [Worker settings](../../apps/worker/README.md) ·
-[Release and owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
+[Release and owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance).
 
 `createDeliveryQueue({deliveryKey})` exposes `enqueueProofCode(db,input)` and
 `enqueueSupportNotice(db,input)`. `db` is **the domain transaction's**
@@ -133,7 +133,7 @@ only. Migration order and the compatible worker rollback remain release work.
 
 The owner reported one General Support receipt and reply to the Lark support
 mailbox and a separate Staff invitation resend and reply. The [owner acceptance
-record](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md)
+record](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance)
 owns the exact scope. Live Auth and Case inbox/header evidence and ZeptoMail
 feedback and suppression remain open.
 

@@ -84,7 +84,7 @@ Auth messages omit Reply-To. Live Auth inbox delivery, received headers, the
 fixed password-reset flow and feedback handling still need their own evidence.
 Production routes contain no captured-mail or fixture-account controls.
 [Auth inbox checklist](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/auth-zeptomail-inbox-checklist.md) ·
-[Owner acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md#password-reset-follow-up).
+[Owner acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#password-reset-follow-up).
 
 ## Password reset
 

@@ -190,7 +190,7 @@ Release `7bed92c` routes human replies to General Support notices to
 Lark Reply-To. Auth and signed-out support proof omit it. Use the owner receipt
 to distinguish scoped delivery and reply observations from the pending live Auth
 and Case inbox, raw headers, and feedback checks.
-[Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
+[Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance).
 
 The restricted receiver accepts an optional digest from the exact worker package.
 New worker releases require web and worker images from the same revision. The
