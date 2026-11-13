@@ -51,6 +51,8 @@ COPY --from=build --chown=node:node /app/apps/web/.next/standalone ./
 COPY --from=build --chown=node:node /app/apps/web/public ./apps/web/public
 COPY --from=build --chown=node:node /app/apps/web/.next/static ./apps/web/.next/static
 COPY --chown=node:node apps/web/scripts/check-runtime.mjs ./apps/web/check-runtime.mjs
+COPY --chown=node:node infrastructure/check-mail-worker.mjs ./
+COPY --from=build --chown=node:node /app/packages/mail/dist/wake.js /app/packages/mail/dist/config.js /app/packages/mail/package.json ./mail-wake/
 
 USER node
 

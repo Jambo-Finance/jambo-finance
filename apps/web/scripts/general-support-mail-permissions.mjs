@@ -27,7 +27,7 @@ export function buildGeneralSupportMailGrantStatements(role, profile = 'web') {
     statements.push(columnGrant('UPDATE', 'mail_delivery',
       ['encrypted_payload', 'payload_purged_at', 'payload_purge_reason', 'revision', 'updated_at'], target));
     statements.push(`GRANT INSERT (${columns(['id', 'name', 'data', 'policy', 'retry_limit', 'retry_delay', 'retry_backoff',
-      'retry_delay_max', 'expire_seconds', 'deletion_seconds', 'keep_until', 'start_after'])}) ON TABLE "application_jobs"."job" TO ${target}`);
+      'retry_delay_max', 'expire_seconds', 'deletion_seconds', 'keep_until', 'start_after', 'priority'])}) ON TABLE "application_jobs"."job" TO ${target}`);
     statements.push(`GRANT SELECT ON TABLE "application_jobs"."job" TO ${target}`);
   } else if (profile === 'worker') {
     statements.push(`GRANT SELECT ON TABLE "public"."mail_delivery" TO ${target}`);

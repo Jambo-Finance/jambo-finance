@@ -26,19 +26,130 @@ safety, deployed browser policy, visual selection or native Swahili approval.
 
 ## Connected native Auth and cases
 
-Use the [connected flow guide](connected-auth-case.md). The recommended current
-`--disposable` mode creates a private socket-only PostgreSQL cluster, applies the
-saved migration chain with restricted roles, captures mail and uses real saved Auth
-forms/services. Its account menu supplies inputs/tracking, never a login cookie.
-Explicit `--neon-development` is an existing-database synthetic write with strict
-reviewed target/empty-baseline/lease/cleanup prerequisites; never run it as a pure
-unit test or against retained manual demo records.
+The [connected launcher](connected-auth-case.mjs) mounts the saved Auth forms
+and calls Better Auth, session policy and tax filing case services. Its account
+menu supplies synthetic inputs and tracks requests. The browser's native
+sign-in cookie selects the identity. The launcher captures mail locally.
 
-The retired `tax-filing-case-local` launcher/fixture is no longer a current command.
-Its older 0007 browser milestone remains dated evidence in the preserved guides;
-retirement does not delete service/migration/controller assertions. The local
-permission-preparation operator remains separately documented and guarded; its
-presence is not approval to run it against current data.
+### Disposable flow
+
+From `apps/web`, with installed dependencies and the
+[PostgreSQL server tools](../database/README.md#disposable-source-and-migration-checks):
+
+```sh
+pnpm exec node tests/browser/connected-auth-case.mjs --disposable
+```
+
+Use this mode for current connected tests. It creates a private PostgreSQL
+cluster with a Unix socket and separate migration, runtime and founder operator
+roles. It applies the registered migrations and checks that the current schema
+matches the latest snapshot. Resolve any mismatch before testing. The runtime
+accepts only its own database handle. The Workspace membership read used by
+session policy grants no Workspace admission or write rights.
+
+Open the printed `http://localhost:<port>` URL and keep that origin for cookies.
+The launcher prints the path to a private `browser-inputs.json` file with mode
+`0600`. It contains the synthetic password, verification codes and TOTP URIs.
+Keep those values out of screenshots, logs and commits.
+
+### Restricted Neon development flow
+
+This mode writes synthetic records to the reviewed development database. Use it
+only with separate authorization, the pinned plan, an empty reviewed baseline,
+and other application writers stopped for the duration:
+
+```sh
+pnpm exec node tests/browser/connected-auth-case.mjs --neon-development \
+  --plan /ABSOLUTE/REPOSITORY/docs/output/neon-pg18-rehearsal-2026-11-07/proposed-neon-plan.json \
+  --secrets /ABSOLUTE/REPOSITORY/.env.neon-development-roles.json
+```
+
+The launcher uses the application's configured pg/Drizzle adapter. The reviewed
+endpoint, database, role, TLS, schema, migration history and grants must match.
+It requires an empty fifteen-table baseline and an exclusive lease before any
+writes. Only the four planned synthetic actors can be prepared. Mail stays in
+the capture transport. Live signup and delivery require separate provider checks.
+
+Shutdown drains active operations and closes the runtime before cleaning up
+recorded IDs. Ambiguous receipts are rediscovered using exact planned addresses
+or the case creation UUID. Cleanup checks foreign references, refuses unowned
+rows and verifies the empty baseline and unchanged preflight before releasing
+the lease. Keep other writers stopped until cleanup finishes. Retain the private
+manifest if cleanup fails.
+
+### Held owner-local mode
+
+With `--preview` or no arguments, the launcher reads metadata from the existing
+owner-local database. The [local operator guide](../../scripts/prepare-local-tax-filing-cases.md)
+pins the older 0007 history, schema and grants. Use `--disposable` for current
+browser tests. The held `--apply` path needs a reviewed current migration and
+runtime role before reuse. The older `tax-filing-case-local` launcher is retired.
+
+### Browser walkthrough
+
+1. Select each planned founder, client and staff account. Enter the synthetic
+   name, address and private password in the real signup form.
+2. Enter the captured code from the private inputs file into the verification
+   form. The fixture button submits the same code without exercising the input.
+   Confirm verification returns `status: true` and `token: null`, then sign in.
+3. Enroll TOTP, verify a current code and acknowledge the exact recovery batch.
+   Skip optional passkey enrollment for this walkthrough. Use native sign-out
+   and sign-in to change identities.
+4. Once all four accounts are ready, sign in as the first founder to prepare the
+   synthetic founder pair and support-only staff. The client's own session
+   creates the tax filing case.
+5. Assign the ordinary staff member as primary support with the founder picker.
+   Sign in as that staff member, confirm access and send a reply.
+6. Check the idle warning, Keep working, expiry and full sign-in to resume.
+   Use Lock now, check concealment and test a second tab and the absolute
+   deadline. The fixture can withhold a lock response to exercise reconciliation.
+   A withheld response leaves the outcome uncertain until it is checked.
+
+The disposable deadline controls age only the current synthetic sign-in policy
+row through fixed server-side transitions. The test-only client adapter projects
+out internal roster fields and uses the client's current membership. It
+conceals on hidden views and binds a retry to the same principal, body, key and
+membership revision.
+
+### Session and cleanup boundaries
+
+See the [Auth session contract](../../src/server/authentication/README.md#current-session-facts-versus-resource-access)
+and [Case service guide](../../src/server/tax-filing-cases/README.md) for factor,
+resource and transaction checks. Idle limits are 30 minutes for founders and
+Admins, five for ordinary staff, and 15 for clients. Each warns in the final minute.
+The absolute limit is eight hours. Polling, status reads and autosave do not
+renew activity. A timing profile grants no case or export authority.
+
+The private Next host checks loopback Host and Origin, methods, body sizes and
+its server-only capability. The child gets no database password or Auth secret.
+The runtime checks source hashes and captures mail only for planned synthetic
+recipients. The [disposable database](disposable-case-database.mjs),
+[browser flow](disposable-browser-flow.mjs), [runtime](local-auth-runtime.mjs)
+and [host](workspace-host.mjs) own their separate checks.
+
+Stop the launcher with Ctrl-C or terminate its printed PID. The disposable mode
+drains requests, stops and removes its cluster, and removes the temporary app
+and private inputs. Safe counts and cleanup status go under
+`.local/connected-auth-case-*`. If cleanup fails, inspect that private scope.
+Keep cleanup confined to the owned target and recorded IDs.
+
+### Dated browser results
+
+- **November 7, 2026.** The disposable run covered four account setups,
+  assignment, a reply, idle warning and expiry, lock reconciliation, the
+  absolute limit and two-tab concealment. The desktop run used a 1280px
+  viewport. The narrow viewport override did not take effect. See the
+  [execution board](../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board)
+  and the [earlier 0007 checkpoint](../../../../docs/output/connected-auth-case-flow-2026-11-07/checkpoint.md).
+- **November 8, 2026.** The explicit Neon run covered the four synthetic
+  account setups, captured verification mail, client case creation, founder
+  assignment and staff reply with exact retry. A fresh client session saw each
+  message once. Cleanup restored the empty baseline. See the
+  [Neon checkpoint](../../../../docs/output/neon-browser-flow-2026-11-08/checkpoint.md).
+
+These results describe the tested snapshots. Physical-device passkeys, live
+mail, language and accessibility acceptance, tax document custody and signing
+remain separate checks.
 
 ## Focused automated checks
 
@@ -54,7 +165,8 @@ Child routes, locales, and dynamic record IDs share the same file.
 | `/support` | `support.test.mjs` | Guest support, including ticket detail |
 
 Run `pnpm test` from the repository root for all five page suites. Use
-`pnpm test --menu` to choose a suite. Run `pnpm test home entry` for
+`pnpm test --menu` to choose a suite and section in a terminal. Use
+`pnpm test --help` to list selections. Run `pnpm test home entry` for
 homepage button and session checks. Use `pnpm test dashboard recovery` for the
 single authorized read, concealment and lock checks, or `pnpm test dashboard drafts`
 for draft retries and navigation checks. These checks use synthetic responses and

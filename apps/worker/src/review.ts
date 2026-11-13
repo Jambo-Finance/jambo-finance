@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url';
 import { Pool } from 'pg';
 import type { Db } from 'pg-boss';
 import { requireUuid } from '@jambo-finance/mail/config';
+import { deliveryReviewReason } from '@jambo-finance/mail/contracts';
 import { replayDelivery } from '@jambo-finance/mail/queue';
 
 /** Privileged, explicit operator CLI. Not imported by web or worker startup.
@@ -18,13 +19,18 @@ export async function reviewDeliveries(args: string[], databaseUrl: string | und
     if (operation === 'inspect') {
       const result = await pool.query(`SELECT d.id,d.kind,d.state,d.attempts,d.revision,d.replay_count,d.last_failure_code,
         d.last_attempt_at,d.updated_at,
+        COALESCE(d.last_failure_code='transport-failed'
+          OR (d.state='sending' AND d.lease_expires_at<=clock_timestamp()),false) AS provider_acceptance_uncertain,
         EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail' AND j.state='failed'
-          AND j.data->>'deliveryId'=d.id::text) AS failed_queue_job
+          AND j.data->>'deliveryId'=d.id::text) AS failed_queue_job,
+        EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail' AND j.state='completed'
+          AND j.data->>'deliveryId'=d.id::text AND j.output->>'reason'=$1) AS held_queue_job
         FROM mail_delivery d WHERE d.state='failed'
+          OR (d.state='pending' AND d.last_failure_code='transport-failed')
           OR (d.state='sending' AND d.lease_expires_at<=clock_timestamp())
           OR EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail' AND j.state='failed'
             AND j.data->>'deliveryId'=d.id::text)
-        ORDER BY d.updated_at,d.id LIMIT 100`);
+        ORDER BY d.updated_at,d.id LIMIT 100`, [deliveryReviewReason]);
       return result.rows;
     }
     requireUuid(deliveryId); requireUuid(reviewId);

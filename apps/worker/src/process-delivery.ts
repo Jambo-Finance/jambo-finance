@@ -1,9 +1,10 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
-import { deliveryMaximumAttempts, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, deliveryReviewReason, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderDeliveryEmail } from '@jambo-finance/mail/render';
 import type { EmailMessage } from '@jambo-finance/mail/transport';
-import type { DeliveryRepository, SafeLog } from './contracts.js';
+import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
+import type { SendPacer } from './rate-limit.js';
 
 export class DeliveryAttemptError extends Error {
   constructor() { super('Mail delivery attempt requires retry or review.'); }
@@ -12,7 +13,8 @@ export type DeliveryProcessorOptions = Readonly<{
   repository: DeliveryRepository;
   deliveryKey: Buffer;
   origin: string;
-  send: (message: EmailMessage, signal?: AbortSignal) => Promise<string | undefined>;
+  send: MailSender;
+  pace?: SendPacer;
   now?: () => Date;
   log?: SafeLog;
 }>;
@@ -23,9 +25,20 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
   return async (deliveryId: string, signal?: AbortSignal, finalQueueAttempt = false): Promise<DeliveryOutcome> => {
     requireUuid(deliveryId);
     signal?.throwIfAborted();
+    const reviewOutcome = (): DeliveryOutcome => {
+      options.log?.({ event: 'mail.outcome', deliveryId, state: 'failed', reason: deliveryReviewReason });
+      return { deliveryId, state: 'failed', reason: 'transport-failed' };
+    };
     const record = await options.repository.claim(deliveryId);
+    if (record === 'review-required') return reviewOutcome();
     if (!record) return { deliveryId, state: 'already-terminal' };
+    const holdForReview = async (): Promise<DeliveryOutcome> => {
+      // A failed hold write leaves the sending lease for claim recovery.
+      if (!await options.repository.failed(record, 'transport-failed', true)) throw new DeliveryAttemptError();
+      return reviewOutcome();
+    };
     const terminalAttempt = finalQueueAttempt || record.attempts >= deliveryMaximumAttempts;
+    const expired = () => ['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now());
     const checkEligibility = async () => {
       try { return await options.repository.eligibility(record); }
       catch {
@@ -41,50 +54,70 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
       return result;
     };
     if (record.origin !== origin) return finishSkip('origin-mismatch');
-    if (['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
+    if (expired()) return finishSkip('expired');
     const ineligible = await checkEligibility();
     if (ineligible) return finishSkip(ineligible);
     let message: EmailMessage;
     try {
+      const isGeneralSupportNotice = record.kind === 'received' || record.kind === 'staff-reply' || record.kind === 'resolved';
       const code = record.kind === 'proof-code'
         ? decryptProofCode(record.encryptedPayload ?? '', record, options.deliveryKey) : undefined;
       const rendered = record.kind === 'case-reply'
         ? decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey)
         : await renderDeliveryEmail(record, now(), code);
-      message = { to: record.recipientEmail, ...rendered };
+      message = {
+        to: record.recipientEmail,
+        ...rendered,
+        clientReference: record.id,
+        omitReplyTo: record.kind === 'proof-code',
+        ...(isGeneralSupportNotice ? { replyToAddress: 'support@jambofinance.com' } : {}),
+      };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();
       options.log?.({ event: 'mail.outcome', deliveryId, state: 'failed', reason: 'payload-invalid' });
       // The failed metadata is inspectable; throwing also preserves pg-boss failure evidence.
       throw new DeliveryAttemptError();
     }
-    // Recheck after rendering, just before external I/O. These bounded reads hold
-    // no business locks. Revocation cannot be atomic with third-party acceptance.
-    if (signal?.aborted) {
+    const interrupt = async () => {
       await options.repository.failed(record, 'interrupted', terminalAttempt);
       throw new DeliveryAttemptError();
-    }
-    const beforeSend = await checkEligibility();
-    if (beforeSend) return finishSkip(beforeSend);
-    if (['proof-code', 'case-reply'].includes(record.kind) && (!record.expiresAt || record.expiresAt <= now())) return finishSkip('expired');
-    let providerId: string | undefined;
+    };
+    let enteredSendTurn = false;
+    const submit = async (markStarted?: () => void): Promise<DeliveryOutcome> => {
+      enteredSendTurn = true;
+      if (signal?.aborted) return interrupt();
+      // Recheck after rendering and any pacing wait. These reads hold no business
+      // locks. Revocation and third-party acceptance cannot be atomic.
+      const beforeSend = await checkEligibility();
+      if (beforeSend) return finishSkip(beforeSend);
+      if (expired()) return finishSkip('expired');
+      if (signal?.aborted) return interrupt();
+      let providerId: string | undefined;
+      try {
+        const timeout = AbortSignal.timeout(10_000);
+        markStarted?.();
+        providerId = await options.send(message, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        if (!providerId || providerId.length > 512 || Array.from(providerId).some(character => {
+          const code = character.charCodeAt(0);
+          return code <= 31 || code === 127;
+        })) throw new DeliveryAttemptError();
+      } catch {
+        return holdForReview();
+      }
+      try {
+        if (!await options.repository.accepted(record, providerId)) throw new DeliveryAttemptError();
+      } catch {
+        // The attempt-token guard preserves a receipt if its write committed.
+        return holdForReview();
+      }
+      options.log?.({ event: 'mail.outcome', deliveryId, state: 'accepted' });
+      return { deliveryId, state: 'accepted' };
+    };
     try {
-      const timeout = AbortSignal.timeout(10_000);
-      providerId = await options.send(message, signal ? AbortSignal.any([signal, timeout]) : timeout);
-      if (!providerId || providerId.length > 512 || Array.from(providerId).some(character => {
-        const code = character.charCodeAt(0);
-        return code <= 31 || code === 127;
-      })) throw new DeliveryAttemptError();
-    } catch {
-      await options.repository.failed(record, 'transport-failed', terminalAttempt);
-      options.log?.({ event: 'mail.attempt-failed', deliveryId, reason: 'transport-failed' });
-      // Transport timeout can follow provider acceptance. Retry may duplicate a notice.
-      throw new DeliveryAttemptError();
+      return await (options.pace ? options.pace(submit, signal) : submit());
+    } catch (error) {
+      if (!enteredSendTurn && signal?.aborted) return interrupt();
+      throw error;
     }
-    // Do not turn a receipt-persistence error into a claimed transport failure.
-    // The provider may already have accepted this message.
-    if (!await options.repository.accepted(record, providerId)) throw new DeliveryAttemptError();
-    options.log?.({ event: 'mail.outcome', deliveryId, state: 'accepted' });
-    return { deliveryId, state: 'accepted' };
   };
 }

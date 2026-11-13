@@ -9,6 +9,7 @@
   "submit": "Ingia",
   "pending": "Tunakuingiza kwenye akaunti…",
   "passkey": "Ingia kwa passkey",
+  "passkeyFromNearbyDevice": "Tumia kifaa kingine",
   "createAccount": "Fungua akaunti",
   "forgotPassword": "Umesahau nenosiri?"
 }

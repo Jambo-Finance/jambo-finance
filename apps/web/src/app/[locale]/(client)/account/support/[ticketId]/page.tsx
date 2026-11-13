@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { hasLocale } from 'next-intl';
 import { routing } from '@/localization/routing';
+import { isUuid } from '@/lib/route-identifiers';
 import { generalSupportLabels } from '@/features/general-support/labels';
 import { CustomerGeneralSupportPage } from '@/features/general-support/pages';
 
@@ -13,6 +14,6 @@ export async function generateMetadata({ params }: { params: Promise<{ locale: s
 
 export default async function TicketPage({ params }: { params: Promise<{ ticketId: string }> }) {
   const { ticketId } = await params;
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ticketId)) notFound();
+  if (!isUuid(ticketId)) notFound();
   return <CustomerGeneralSupportPage ticketId={ticketId} />;
 }

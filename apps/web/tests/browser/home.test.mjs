@@ -3,7 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { describe, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import { URL, URLSearchParams } from 'node:url';
 
+const { Event, EventTarget } = globalThis;
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const filename = 'get-started-button.tsx';

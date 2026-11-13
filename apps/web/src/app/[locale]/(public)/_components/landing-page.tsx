@@ -93,7 +93,7 @@ export async function PublicLandingPage({
               toNight: getThemeTranslation("toNight"),
               toDay: getThemeTranslation("toDay"),
               about: continuationLabels.Footer.about,
-              contact: getLandingTranslation("Navigation.contact"),
+              help: getLandingTranslation("Navigation.help"),
               blog: getLandingTranslation("Navigation.blog"),
               openMenu: getLandingTranslation("Navigation.openMenu"),
               closeMenu: getLandingTranslation("Navigation.closeMenu"),
@@ -105,14 +105,14 @@ export async function PublicLandingPage({
               scope: continuationLabels.Footer.description,
             }}
           />
-          <LandingContinuation labels={continuationLabels} />
+          <LandingContinuation labels={continuationLabels} locale={locale} />
         </main>
       </LandingEntryProvider>
       <PublicFooter
         labels={continuationLabels}
         currentLocale={locale}
         homeLabel={getNavigationTranslation("home")}
-        navigation={{ home: getLandingTranslation("Navigation.home"), contact: getLandingTranslation("Navigation.contact"), blog: getLandingTranslation("Navigation.blog") }}
+        navigation={{ home: getLandingTranslation("Navigation.home"), help: getLandingTranslation("Navigation.help"), blog: getLandingTranslation("Navigation.blog") }}
       />
     </div>
   );

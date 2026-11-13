@@ -14,7 +14,7 @@ export function getPublicLabels(locale: Locale) {
       howItWorks: Landing.Hero.howItWorks,
       ...ThemeSwitch,
       about: Landing.Continuation.Footer.about,
-      contact: Landing.Navigation.contact,
+      help: Landing.Navigation.help,
       blog: Landing.Navigation.blog,
       openMenu: Landing.Navigation.openMenu,
       closeMenu: Landing.Navigation.closeMenu,

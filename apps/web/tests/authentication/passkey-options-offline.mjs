@@ -101,8 +101,8 @@ async function check(name, task) {
   await task();
   cases.push({ name, passed: true });
 }
-async function httpOptions() {
-  return auth.handler(new Request(`${origin}/api/auth/passkey/generate-authenticate-options`, { headers }));
+async function httpOptions(requestHeaders = headers) {
+  return auth.handler(new Request(`${origin}/api/auth/passkey/generate-authenticate-options`, { headers: requestHeaders }));
 }
 function assertNativeHeaders(responseHeaders) {
   const cookies = responseHeaders.getSetCookie();
@@ -120,6 +120,12 @@ await check('HTTP options require UV and preserve native fields, headers and cha
   assert.deepEqual(await response.json(), requiredOptions);
   assertNativeHeaders(response.headers);
   assert.equal(options.userVerification, 'preferred', 'The native options object must not be mutated');
+  const nearbyHeaders = new Headers(headers);
+  nearbyHeaders.set('x-jambo-finance-passkey-device', 'nearby');
+  const nearby = await httpOptions(nearbyHeaders);
+  assert.equal(nearby.status, 200);
+  assert.deepEqual(await nearby.json(), { ...requiredOptions, hints: ['hybrid'] });
+  assertNativeHeaders(nearby.headers);
 });
 await check('direct raw API returns required UV with every other option unchanged', async () => {
   assert.deepEqual(await auth.api.generatePasskeyAuthenticationOptions({ headers }), requiredOptions);

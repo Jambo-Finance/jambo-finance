@@ -36,18 +36,31 @@ and revoked case access. The list makes no intake writes.
 | `tax-filing-case-schema.test.mjs` | Current generated schema constraints and integrity; not proof that migrations reproduce that schema. |
 | `migration-chain.test.mjs` | Saved ordered SQL/journal, current snapshot agreement, restricted migrator/runtime/operator roles and actual case flow; no existing DB. |
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
-| `tax-filing-case-services.test.mjs` | `Client writes` and `Staff writes` cover creation, replies, membership and grant generations, exact retries, and revocation races. |
-| `tax-filing-case-reads.test.mjs` | `Inbox` and `Support team` cover scoped lists, roster, and permission changes. |
+| `tax-filing-case-services.test.mjs` | `Client writes` and `Staff writes` cover creation, replies, membership and grant generations, exact retries, and revocation races. `Inbox` and `Support team` cover scoped lists, roster, and permission changes. |
 | `case-conversation-operations.test.mjs` | `Conversation facade`, `Staff route`, and `Account route` cover the service facade and mounted API entries with native cookies and restricted disposable logins. |
 | `general-support-services.test.mjs` | `Signed-in` and `Guest` cover the separate service and proof boundaries. |
+| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, and `Guest proof` sections cover the HTTP and proof boundaries. |
 | `general-support-schema.test.mjs` | `Base` and `Guest` verify the generated ticket schema and the isolated three-table guest schema. |
 | `general-support-delivery.test.mjs` | `Delivery`, `Notifications`, and `Supervised worker` exercise the durable queue and fake provider. Use the existing compiled mail and worker packages. |
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
+| `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
 | `identity-review-services.test.mjs` | Checks basic Intake with identity tables absent, then the reviewed C2 draft on the disposable 0010 baseline. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
 | Neon profile/preflight/release tests | Pure grant profile plus owned-fixture TLS/schema/ACL/release behavior; not blanket remote acceptance. |
+
+From the repository root, use the terminal menu or pass a suite and section name.
+The Case database suite needs the disposable server tools described above.
+
+```sh
+pnpm test --menu
+pnpm test cases "Client writes"
+pnpm test cases inbox
+pnpm test support-http guest-proof
+```
+
+Run `pnpm test cases` for all four Case sections.
 
 From `apps/web`, choose a file and pass a section name as plain text:
 
@@ -60,6 +73,13 @@ pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-wo
 Omit the name filter to run every check in that suite. Each PostgreSQL section
 creates and closes its own fixture. Select `Runtime profile definitions` in the
 Staff suite for the offline grant comparison.
+
+From `apps/web`, rehearse the reviewed Staff Workspace migration 0009 with the
+PostgreSQL server tools:
+
+```sh
+pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-migration-command.test.mjs
+```
 
 From `apps/web`, run Identity review with the PostgreSQL 18 server tools:
 
@@ -76,7 +96,6 @@ existing server tools and compiled mail and worker packages:
 ```sh
 pnpm exec node --test --test-concurrency=1 \
   tests/database/tax-filing-case-services.test.mjs \
-  tests/database/tax-filing-case-reads.test.mjs \
   tests/database/case-conversation-operations.test.mjs \
   tests/database/general-support-services.test.mjs \
   tests/database/general-support-schema.test.mjs \
@@ -108,6 +127,10 @@ and release compatibility. These runbooks explain effects and credentials:
   validation by default; explicit connection checks reviewed schema/history/ACLs.
 - [Initial development release](../../scripts/apply-neon-development.md): one-time
   empty-target setup, already recorded; not a general upgrade/retry command.
+- [Staff Workspace migration 0009](../../scripts/migrate-staff-workspace.mjs):
+  owner command for the reviewed 0009 source. The CLI checks the
+  [approved hashes](../../scripts/staff-workspace-0009-review.json) before
+  connecting and refuses a later journal. No arguments or `--help` shows usage.
 - [Runtime profile](../../scripts/neon-runtime-profile.md): pure data/SQL renderer,
   not a permission application or SQL DENY mechanism.
 - [Legacy local case preparation](../../scripts/prepare-local-tax-filing-cases.md):
@@ -128,7 +151,7 @@ Application-adapter mode verifies the original configured pg/Drizzle singleton;
 injected-fixture mode has a distinct limit. Both capture mail and require exact
 owned cleanup. Neither creates real founder permissions or changes app env files.
 
-The [connected browser guide](../browser/connected-auth-case.md) covers actual forms
+The [connected browser guide](../browser/README.md#connected-native-auth-and-cases) covers actual forms
 and native cookies through its separate disposable/explicit Neon modes. Software
 WebAuthn is not a hardware-device ceremony; a withheld receipt is not a real network
 failure. Live mail, source rollout, recovery/load/whole-host memory and tax/legal

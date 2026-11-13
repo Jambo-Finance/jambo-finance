@@ -5,9 +5,12 @@ import type {
 } from "./continuation-labels";
 import { Journey } from "../journey/journey";
 import { ClientAtHomeImage } from "@/components/imagery/client-at-home";
+import { Link } from "@/localization/navigation";
+import type { Locale } from "@/localization/routing";
 
 export type LandingContinuationProps = {
   labels: LandingContinuationLabels;
+  locale: Locale;
 };
 
 // Match the photo's .85 / 2 grid share, responsive gaps and 73.75rem content cap.
@@ -36,6 +39,7 @@ function ChapterCopy({
 
 export function LandingContinuation({
   labels,
+  locale,
 }: LandingContinuationProps) {
   const {
     Protection: protection,
@@ -149,6 +153,7 @@ export function LandingContinuation({
               </article>
             ))}
           </div>
+          <Link className="faq-help-link" href="/help" locale={locale} prefetch={false}>{labels.FAQ.moreHelp}</Link>
         </div>
       </section>
       <section

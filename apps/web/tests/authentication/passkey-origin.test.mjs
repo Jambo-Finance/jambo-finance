@@ -64,6 +64,7 @@ describe('HTTPS passkey options', () => {
     const options = await response.json();
     assert.equal(options.rpId, new URL(origin).hostname);
     assert.equal(options.userVerification, 'required');
+    assert.equal(options.hints, undefined);
     assert.equal(typeof options.challenge === 'string' && options.challenge.length > 0, true);
     assert.equal(rows.verification.length, 1);
 
@@ -81,6 +82,20 @@ describe('HTTPS passkey options', () => {
     assert.equal(attributes.has('path=/'), true);
     assert.equal(context.rateLimit.enabled, true);
     assert.equal(context.options.rateLimit.storage, 'database');
+
+    for (const [preference, hints] of [['nearby', ['hybrid']], ['invalid', undefined], ['nearby, nearby', undefined]]) {
+      const preferred = await auth.handler(new Request(`${origin}/api/auth/passkey/generate-authenticate-options`, {
+        headers: { origin, host: new URL(origin).host, 'x-forwarded-for': '192.0.2.52',
+          'x-jambo-finance-passkey-device': preference },
+      }));
+      assert.equal(preferred.status, 200);
+      const { challenge, hints: returnedHints, ...returned } = await preferred.json();
+      const { challenge: nativeChallenge, ...expected } = options;
+      assert.equal(typeof challenge === 'string' && challenge.length > 0 && challenge !== nativeChallenge, true);
+      assert.deepEqual(returned, expected);
+      assert.deepEqual(returnedHints, hints);
+      assert.equal(preferred.headers.getSetCookie().filter(cookie => cookie.startsWith(challengeCookieName + '=')).length, 1);
+    }
   });
 });
 

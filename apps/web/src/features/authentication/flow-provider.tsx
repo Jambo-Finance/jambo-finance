@@ -199,7 +199,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       signIn: (email, password) => signInAndContinue(() => store.signIn(email, password)),
       verifyEmailCode: code => invalidating(() => store.verifyEmailCode(code, locale)),
       verifyChallenge: (code, method) => signInAndContinue(() => store.verifyChallenge(code, method)),
-      signInWithPasskey: () => signInAndContinue(() => store.signInWithPasskey()),
+      signInWithPasskey: options => signInAndContinue(() => store.signInWithPasskey(options)),
       refresh: store.refresh,
       async logout() {
         const result = await invalidating(() => store.logout());

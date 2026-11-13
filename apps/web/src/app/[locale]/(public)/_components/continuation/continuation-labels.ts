@@ -33,6 +33,7 @@ export type LandingContinuationLabels = PublicFooterLabels & {
   };
   FAQ: {
     heading: string;
+    moreHelp: string;
     Questions: Record<"protection" | "access" | "checklist" | "replacement" | "filing", { question: string; answer: string }>;
   };
   Close: { heading: string; copy: string; registrationHelper: string };

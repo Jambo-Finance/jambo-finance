@@ -75,17 +75,27 @@ export function assertGuestBinding(access: GuestAccess, expected?: GuestBinding)
   if (expected && (expected.viewerId !== access.viewerId || expected.ticketId !== access.ticketId
     || expected.revision !== access.revision || expected.expiresAt !== access.expiresAt?.toISOString())) guestFailure('GENERAL_GUEST_CONTEXT_CHANGED', 'CONFLICT');
 }
-export async function guestStatus(transaction: SupportTransaction, access: GuestAccess, now: Date): Promise<GuestStatus> {
-  if (access.state === 'verified' && access.expiresAt && access.expiresAt > now) {
+export function hasCurrentGuestProof(access: GuestAccess, now: Date) {
+  return access.state === 'verified' && !!access.expiresAt && access.expiresAt > now;
+}
+export function activeGuestStatus(access: GuestAccess, now: Date, ticketCreated: boolean): GuestStatus {
+  return { ...requiredGuestStatus(now), state: 'active', binding: publicGuestBinding(access), ticketCreated };
+}
+export async function guestStatus(transaction: SupportTransaction, access: GuestAccess, now: Date,
+  challengeRequestId?: string): Promise<GuestStatus> {
+  if (!challengeRequestId && hasCurrentGuestProof(access, now)) {
     const [ticket] = await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
       .where(and(eq(generalSupportTicket.id, access.ticketId), eq(generalSupportTicket.requesterGuestId, access.guestId)));
-    return { ...requiredGuestStatus(now), state: 'active', binding: publicGuestBinding(access), ticketCreated: Boolean(ticket) };
+    return activeGuestStatus(access, now, Boolean(ticket));
   }
   if (access.state === 'pending') {
     const [challenge] = await transaction.select().from(generalSupportGuestChallenge).where(and(
       eq(generalSupportGuestChallenge.accessId, access.id), eq(generalSupportGuestChallenge.generation, access.challengeGeneration)));
-    if (challenge) return { ...requiredGuestStatus(now), state: 'challenge', challenge: { id: challenge.id,
-      expiresAt: challenge.expiresAt.toISOString(), resendAt: new Date(challenge.createdAt.getTime() + guestPolicy.resendSeconds * 1000).toISOString() } };
+    if (challenge && (!challengeRequestId || (challenge.requestId === challengeRequestId && !challenge.supersededAt
+      && !challenge.consumedAt && challenge.expiresAt > now && challenge.attempts < guestPolicy.wrongAttempts))) {
+      return { ...requiredGuestStatus(now), state: 'challenge', challenge: { id: challenge.id,
+        expiresAt: challenge.expiresAt.toISOString(), resendAt: new Date(challenge.createdAt.getTime() + guestPolicy.resendSeconds * 1000).toISOString() } };
+    }
   }
   return requiredGuestStatus(now);
 }
@@ -112,7 +122,7 @@ export function createGuestProofProvider(database: GuestDatabase, origin: string
         eq(generalSupportGuestAccess.id, binding.proofId), eq(generalSupportGuestAccess.browserDigest, digest),
         eq(generalSupportGuestAccess.ticketId, binding.ticketId), eq(generalSupportGuestAccess.guestId, binding.guestId))).for('share');
       const now = await guestNow(transaction);
-      if (!access || access.state !== 'verified' || !access.expiresAt || access.expiresAt <= now) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
+      if (!access || !hasCurrentGuestProof(access, now)) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
       assertGuestBinding(access, expected);
       capture = await guestStatus(transaction, access, now);
       return { email: access.email };

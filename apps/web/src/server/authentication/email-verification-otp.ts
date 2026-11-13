@@ -82,8 +82,8 @@ export function createEmailVerificationOTP(runTransaction: RunAuthenticationTran
       const deliveries = pendingDeliveries.getStore();
       if (!deliveries) throw unavailable();
       // Native callbacks start immediately even when delivery is scheduled in
-      // Next.after. Queue only the intent here: SES receives nothing until the
-      // outer code-storage transaction has actually committed.
+      // Next.after. Queue the intent here and send only after the outer
+      // code-storage transaction commits.
       deliveries.push(() => sendEmailVerificationOTP(data, context?.request));
     },
   });

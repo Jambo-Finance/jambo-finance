@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { hasLocale } from "next-intl";
 import { notFound } from "next/navigation";
-import { ClientAtHomeImage } from "@/components/imagery/client-at-home";
+import { ReadingDeskImage } from "@/components/imagery/reading-desk-image";
 import { PublicFooter } from "@/components/public/footer";
 import { PublicHeader } from "@/components/public/header";
 import { getPublicLabels } from "@/components/public/labels";
@@ -9,6 +9,14 @@ import { Link } from "@/localization/navigation";
 import { routing } from "@/localization/routing";
 import { getBlogMessages } from "./messages";
 import styles from "./page.module.css";
+
+const heroSizes = [
+  "(max-width: 355px) calc(100vw - 2rem)",
+  "(max-width: 650px) calc(100vw - 2.5rem)",
+  "(max-width: 850px) 34.96vw",
+  "(max-width: 1100px) 33.12vw",
+  "min(424.8px, calc(36vw - 31.68px))",
+].join(", ");
 
 async function getPageContent(params: PageProps<"/[locale]/blog">["params"]) {
   const { locale } = await params;
@@ -61,13 +69,7 @@ export default async function BlogPage({ params }: PageProps<"/[locale]/blog">) 
             </Link>
           </section>
         </div>
-        <ClientAtHomeImage
-          alt={messages.ImageAlt}
-          className={styles.photograph}
-          sizes="(max-width: 650px) calc(100vw - 40px), (max-width: 1270px) 34vw, 420px"
-          loading="eager"
-          fetchPriority="high"
-        />
+        <ReadingDeskImage alt={messages.ImageAlt} className={styles.photograph} sizes={heroSizes} />
       </main>
       <PublicFooter className={styles.footer} labels={labels.footer} currentLocale={locale} currentPage="blog" homeLabel={labels.header.home} navigation={labels.navigation} homeHref={`/${locale}`} />
     </div>

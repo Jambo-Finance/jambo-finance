@@ -33,7 +33,8 @@ const ticket = (value: unknown) => record(value)
   && date(value.createdAt) && date(value.updatedAt) && (value.resolvedAt === null || date(value.resolvedAt));
 const statusKeys = ['scope', 'state', 'serverNow', 'binding', 'challenge', 'ticketCreated'] as const;
 
-export function validateGuestSupportResult<Operation extends GuestOperation>(operation: Operation, value: unknown): asserts value is GuestResults[Operation] {
+export function validateGuestSupportResult<Operation extends GuestOperation>(operation: Operation, value: unknown,
+  requestedThreadId?: string): asserts value is GuestResults[Operation] {
   const invalid = (): never => { throw new GuestSupportRequestError('GENERAL_GUEST_UNAVAILABLE', 502); };
   if (!record(value) || value.scope !== 'general-support-guest' || !date(value.serverNow) || typeof value.ticketCreated !== 'boolean') invalid();
   const data = value as Record<string, unknown>;
@@ -44,10 +45,12 @@ export function validateGuestSupportResult<Operation extends GuestOperation>(ope
   } else if (data.state === 'active') {
     if (!binding(data.binding) || data.challenge !== null) invalid();
   } else invalid();
-  if (operation === 'read') {
+  const includesThread = operation === 'status' && requestedThreadId !== undefined && Object.hasOwn(data, 'ticket');
+  if (operation === 'read' || includesThread) {
     if (!exact(data, [...statusKeys, 'ticket', 'messages', 'nextAfter']) || data.state !== 'active' || data.ticketCreated !== true
       || !ticket(data.ticket) || (data.ticket as { id: string }).id !== (data.binding as GuestBinding).ticketId
-      || !Array.isArray(data.messages) || data.messages.length > 50 || !data.messages.every(message)
+      || (includesThread && (data.binding as GuestBinding).ticketId !== requestedThreadId.toLowerCase())
+      || !Array.isArray(data.messages) || data.messages.length > (includesThread ? 25 : 50) || !data.messages.every(message)
       || !(data.nextAfter === null || (sequence(data.nextAfter) && data.nextAfter !== '0'))) invalid();
   } else if (operation === 'create' || operation === 'reply' || operation === 'reopen') {
     if (!exact(data, [...statusKeys, 'ticketId', 'eventId', 'revision', 'action', 'occurredAt'], ['message'])
@@ -63,7 +66,7 @@ export function validateGuestSupportResult<Operation extends GuestOperation>(ope
 }
 
 const fields: { [Operation in GuestOperation]: readonly (keyof GuestInput[Operation])[] } = {
-  status: ['ticketId'], challenge: ['email', 'ticketId', 'requestId', 'locale'], verify: ['challengeId', 'code', 'requestId'],
+  status: ['ticketId', 'challengeRequestId', 'includeThread'], challenge: ['email', 'ticketId', 'requestId', 'locale'], verify: ['challengeId', 'code', 'requestId'],
   create: ['subject', 'body', 'requestId', 'expectedBinding'], read: ['ticketId', 'after', 'limit'],
   reply: ['ticketId', 'body', 'requestId', 'expectedBinding'],
   reopen: ['ticketId', 'expectedRevision', 'requestId', 'expectedBinding'], close: ['requestId', 'expectedBinding'],
@@ -109,7 +112,9 @@ export function createGuestSupportClient(endpoint = '/api/general-support/guest'
         throw new GuestSupportRequestError(code, response.status, retryAfterMs);
       }
       if (!record(value) || !exact(value, ['data'])) throw new GuestSupportRequestError('GENERAL_GUEST_UNAVAILABLE', 502);
-      validateGuestSupportResult(operation, value.data);
+      const requestedThreadId = operation === 'status' && projected.includeThread === true
+        && projected.challengeRequestId === undefined && uuid(projected.ticketId) ? projected.ticketId : undefined;
+      validateGuestSupportResult(operation, value.data, requestedThreadId);
       return value.data;
     } catch (error) {
       signal?.throwIfAborted();

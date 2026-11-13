@@ -178,7 +178,43 @@ describe('Signed-in controller', async () => {
     assert.equal(f.calls.filter(call => call.operation === 'replyRequester').length, 1);
   });
 
-  test('an uncertain creation retry returns its validated new ticket destination after current-viewer reload', async () => {
+  test('an admitted requester can compose and create while history is still pending', async () => {
+    const history = deferred();
+    const f = fixture({ listOwn: () => history.promise });
+    const opening = f.controller.open(binding());
+    assert.equal(f.controller.getSnapshot().phase, 'ready');
+    assert.equal(f.controller.getSnapshot().history, 'loading');
+    f.controller.edit({ subject: 'Synthetic subject', body: 'Synthetic body' });
+    assert.equal(await f.controller.create(), id);
+    assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create']);
+    assert.equal(f.calls[0].signal.aborted, true);
+    history.resolve(f.result('listOwn', {})); await opening;
+    assert.deepEqual(f.controller.getSnapshot().tickets, []);
+    assert.equal(f.controller.getSnapshot().notice, 'saved');
+  });
+
+  test('a failed history request can be retried without clearing the current draft, and denial still conceals', async () => {
+    const history = deferred(); let attempts = 0;
+    const f = fixture({ listOwn: (input, _signal, _server, result) => {
+      if (++attempts === 1) return history.promise;
+      if (attempts === 3) throw fail(403);
+      return result('listOwn', input);
+    } });
+    const opening = f.controller.open(binding());
+    f.controller.edit({ subject: 'Unsent subject', body: 'Unsent body' });
+    history.reject(fail(503)); await opening;
+    assert.equal(f.controller.getSnapshot().phase, 'ready');
+    assert.equal(f.controller.getSnapshot().history, 'unavailable');
+    await f.controller.refresh();
+    assert.equal(f.controller.getSnapshot().history, 'ready');
+    assert.equal(f.controller.getSnapshot().subject, 'Unsent subject');
+    assert.equal(f.controller.getSnapshot().body, 'Unsent body');
+    await f.controller.refresh();
+    empty(f.controller);
+    assert.equal(f.controller.getSnapshot().notice, 'accessLost');
+  });
+
+  test('an uncertain creation retry returns its validated new ticket destination without rereading history', async () => {
     let attempts = 0;
     const f = fixture({ create: (input, _signal, _server, result) => {
       if (++attempts === 1) throw fail(503); return result('create', input);
@@ -191,28 +227,33 @@ describe('Signed-in controller', async () => {
     assert.equal(f.controller.getSnapshot().phase, 'ready');
     const sent = f.calls.filter(call => call.operation === 'create');
     assert.equal(sent.length, 2); assert.deepEqual(sent[0].input, sent[1].input);
+    assert.deepEqual(f.calls.map(call => call.operation), ['listOwn', 'create', 'create']);
   });
 
-  test('a confirmed creation cannot navigate after its deferred refresh is superseded by another account', async () => {
-    const refresh = deferred(), entered = deferred(); let lists = 0;
-    let oldResult;
-    const f = fixture({ listOwn: (_input, _signal, _server, result) => {
-      if (++lists === 2) { oldResult = result('listOwn', {}); entered.resolve(); return refresh.promise; }
-      return result('listOwn', {});
-    } });
-    await f.controller.open(binding());
-    f.controller.edit({ subject: 'Synthetic A subject', body: 'Synthetic A body' });
-    const creating = f.controller.create();
-    await entered.promise;
-    f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
-    f.server.ticket = { ...row(), id: otherId, subject: 'Synthetic B subject',
-      requester: { userId: 'synthetic-b', fullName: 'Synthetic B requester', role: 'requester' } };
-    await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
-    assert.equal(f.controller.getSnapshot().phase, 'ready');
-    refresh.resolve(oldResult);
-    assert.equal(await creating, null, 'A late A creation callback cannot navigate the current B account');
-    assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
-    assert.equal(f.controller.getSnapshot().tickets[0].id, otherId);
+  test('a late create or retry receipt cannot navigate a different account', async () => {
+    for (const retry of [false, true]) {
+      const receipt = deferred(); let attempts = 0, oldResult;
+      const f = fixture({ create: (input, _signal, _server, result) => {
+        if (++attempts === 1 && retry) throw fail(503);
+        oldResult = result('create', input); return receipt.promise;
+      } });
+      await f.controller.open(binding());
+      f.controller.edit({ subject: 'Synthetic A subject', body: 'Synthetic A body' });
+      const first = f.controller.create();
+      if (retry) assert.equal(await first, null);
+      const creating = retry ? f.controller.retry() : first;
+      const request = f.calls.at(-1);
+      assert.equal(request.operation, 'create');
+      f.server.viewerUserId = 'synthetic-b'; f.server.viewerSessionId = 'synthetic-session-b';
+      f.server.ticket = { ...row(), id: otherId, subject: 'Synthetic B subject',
+        requester: { userId: 'synthetic-b', fullName: 'Synthetic B requester', role: 'requester' } };
+      await f.controller.open(binding('requester', 'synthetic-b', 'synthetic-session-b'));
+      assert.equal(request.signal.aborted, true);
+      receipt.resolve(oldResult);
+      assert.equal(await creating, null, 'A late receipt cannot navigate a newly admitted account');
+      assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
+      assert.equal(f.controller.getSnapshot().tickets[0].id, otherId);
+    }
   });
 
   test('duplicate submit is blocked and concealment aborts a pending write without replay', async () => {
@@ -271,27 +312,74 @@ describe('Signed-in controller', async () => {
 
   test('a parent concealing during loading prevents a subsequent request', async () => {
     const f = fixture();
-    f.controller.subscribe(() => { if (f.controller.getSnapshot().phase === 'loading') f.controller.conceal(); });
+    f.controller.subscribe(() => { if (f.controller.getSnapshot().history === 'loading') f.controller.conceal(); });
     await f.controller.open(binding()); empty(f.controller); assert.equal(f.calls.length, 0);
   });
 
-  test('parent epoch/capability and visibility boundaries clear synchronously and reload after current admission', async () => {
-    const f = fixture(); let current = binding(); const listeners = new Set(); const visibilityListeners = new Set();
-    const visibility = { hidden: false, addEventListener(_type, fn) { visibilityListeners.add(fn); }, removeEventListener(_type, fn) { visibilityListeners.delete(fn); } };
-    let resumes = 0;
-    const parent = { binding: () => current, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-      conceal() { current = null; listeners.forEach(fn => fn()); },
-      async resume() { resumes++; current = { ...binding(), generation: String(resumes + 1) }; listeners.forEach(fn => fn()); }, deny() {} };
-    const stop = connectGeneralSupportBoundary(parent, f.controller, undefined, visibility);
-    await Promise.resolve(); await Promise.resolve(); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    visibility.hidden = true; visibilityListeners.forEach(fn => fn()); empty(f.controller);
-    visibility.hidden = false; visibilityListeners.forEach(fn => fn());
-    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
-    assert.equal(resumes, 1); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    current = null; listeners.forEach(fn => fn()); empty(f.controller);
-    current = { ...binding(), generation: 'new-epoch' }; listeners.forEach(fn => fn());
-    await Promise.resolve(); await Promise.resolve(); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    stop(); empty(f.controller); assert.equal(listeners.size, 0); assert.equal(visibilityListeners.size, 0);
+  test('each visibility listener order waits for parent admission and loads only the selected thread', async () => {
+    for (const parentFirst of [true, false]) {
+      const f = fixture(), initial = binding('staff');
+      const listeners = new Set(), visibilityListeners = new Set();
+      let current = initial, admission = deferred(), returns = 0;
+      const visibility = { hidden: false, addEventListener(_type, fn) { visibilityListeners.add(fn); },
+        removeEventListener(_type, fn) { visibilityListeners.delete(fn); } };
+      const publish = binding => { current = binding; listeners.forEach(fn => fn()); };
+      function onParentVisibility() {
+        if (visibility.hidden) publish(null);
+        else { returns++; void admission.promise.then(publish); }
+      }
+      const parent = { binding: () => current, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        conceal() { assert.fail('Support does not own parent concealment'); },
+        async resume() { assert.fail('Support does not request foreground admission'); }, deny() {} };
+      if (parentFirst) visibilityListeners.add(onParentVisibility);
+      const stop = connectGeneralSupportBoundary(parent, f.controller, id, visibility);
+      if (!parentFirst) visibilityListeners.add(onParentVisibility);
+      const flush = () => new Promise(resolve => globalThis.setImmediate(resolve));
+      const show = visible => { visibility.hidden = !visible; visibilityListeners.forEach(fn => fn()); };
+      await flush(); assert.equal(f.controller.getSnapshot().phase, 'ready');
+      show(false); empty(f.controller);
+      show(true); await flush(); empty(f.controller);
+      admission.resolve(null); await flush(); empty(f.controller);
+      assert.deepEqual(f.calls.map(call => call.operation), ['readStaff']);
+
+      admission = deferred();
+      show(false); show(true);
+      admission.resolve(initial); await flush();
+      assert.equal(f.controller.getSnapshot().phase, 'ready');
+      assert.equal(returns, 2);
+      assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['readStaff', id], ['readStaff', id]]);
+      publish(null); empty(f.controller);
+      stop(); empty(f.controller); assert.equal(listeners.size, 0); assert.equal(visibilityListeners.size, 1);
+    }
+  });
+
+  test('a visibility event alone cannot reopen from a cached parent binding', async () => {
+    const f = fixture(); let current = binding(), parentChanged, visibilityChanged;
+    const parent = { binding: () => current, subscribe(fn) { parentChanged = fn; return () => {}; },
+      conceal() { assert.fail('Support does not own parent concealment'); },
+      async resume() { assert.fail('Support does not request foreground admission'); }, deny() {} };
+    const visibility = { hidden: false, addEventListener(_type, fn) { visibilityChanged = fn; }, removeEventListener() {} };
+    const stop = connectGeneralSupportBoundary(parent, f.controller, id, visibility);
+    const flush = () => new Promise(resolve => globalThis.setImmediate(resolve));
+    await flush(); assert.equal(f.controller.getSnapshot().phase, 'ready');
+    visibility.hidden = true; visibilityChanged(); empty(f.controller);
+    visibility.hidden = false; visibilityChanged(); await flush(); empty(f.controller);
+    assert.equal(f.calls.length, 1);
+    current = null; parentChanged();
+    current = binding(); parentChanged(); await flush();
+    assert.equal(f.controller.getSnapshot().phase, 'ready'); assert.equal(f.calls.length, 2);
+    stop();
+  });
+
+  test('a disposed mount cannot open a ticket when the effect is replayed', async () => {
+    const f = fixture(), current = binding();
+    const parent = { binding: () => current, subscribe() { return () => {}; }, conceal() {}, async resume() {}, deny() {} };
+    connectGeneralSupportBoundary(parent, f.controller, id)();
+    const stop = connectGeneralSupportBoundary(parent, f.controller, id);
+    await new Promise(resolve => globalThis.setImmediate(resolve));
+    assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['read', id]]);
+    assert.equal(f.controller.getSnapshot().phase, 'ready');
+    stop();
   });
 });
 

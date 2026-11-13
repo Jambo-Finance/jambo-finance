@@ -177,6 +177,16 @@
   color: var(--primary);
 }
 .landing-continuation .review-summary .chapter-note { padding-top: .75rem; }
+.landing-continuation .faq-help-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  margin-top: 1rem;
+  color: var(--primary);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
 .landing-continuation .faq-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

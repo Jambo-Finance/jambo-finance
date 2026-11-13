@@ -86,6 +86,7 @@
         }
       },
       "FAQ": {
+        "moreHelp": "Msaada zaidi",
         "heading": "Maswali yako",
         "Questions": {
           "protection": {
@@ -127,7 +128,7 @@
       }
     },
     "Navigation": {
-      "contact": "Wasiliana nasi",
+      "help": "Msaada",
       "blog": "Makala",
       "openMenu": "Fungua menyu",
       "closeMenu": "Funga menyu",

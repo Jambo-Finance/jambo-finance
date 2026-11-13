@@ -19,7 +19,7 @@ export function supportRequestLocale(headers: Headers): 'en' | 'sw' {
 }
 
 /** Called after the exact event insert, on its protected caller transaction.
- * Failed enqueue rolls back domain/history too; SES never runs in this process. */
+ * Failed enqueue rolls back domain/history too. The worker sends the notice. */
 export const enqueueGeneralSupportNotice: GeneralSupportNotificationWriter = async (context, notice) => {
   const origin = generalSupportMailOrigin();
   const ticket = notice.ticket;

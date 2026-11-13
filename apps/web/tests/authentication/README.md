@@ -12,6 +12,7 @@ From the repository root:
 
 ```sh
 pnpm --filter @jambo-finance/web test:auth
+pnpm --filter @jambo-finance/web test:auth --menu
 pnpm --filter @jambo-finance/web test:auth logout
 pnpm --filter @jambo-finance/web test:auth onboarding
 pnpm --filter @jambo-finance/web test:auth policy
@@ -24,6 +25,8 @@ Selections are `verification`, `cancellation`, `challenges`, `versions`, `sessio
 `recovery-codes`, `logout`, `passkeys`, `password-reset`, `email-otp`, `account`, `onboarding`, `policy`, or default `all`.
 The historical `onboarding` selection name remains a script compatibility string;
 its source now uses authentication/account-setup terminology.
+The menu lists the same selections in an interactive terminal. Press Enter at
+the prompt to cancel. Opening or cancelling it does not start PostgreSQL.
 
 The runner requires existing PostgreSQL server tools even for its combined
 selection setup. It checks `pg_config`, then conventional installations;
@@ -47,7 +50,7 @@ not a certificate for later renamed/changed files.
 | Account setup | `account-setup-state`, authentication-client/store and account-setup server tests | UI progression is not server authorization; status fixtures are not device ceremonies. |
 | Request/route admission | Configured localhost/ngrok/HTTPS ingress, explicit method/path, canonical URL preservation and rejection before private runtime imports | Offline requests/module substitutions are not live Next/Nginx/Cloudflare acceptance. |
 | Session policy | Current factor/generation, group deadlines/locks, recovery restrictions and post-wait rechecks on a real owned DB fixture | Not full client/staff dashboard integration, physical-device or all future resource consumers. |
-| SES sender | SDK doubles check From/Reply-To/feedback, tracking options, pending/confirmed submission and errors | Loads no real credential chain, contacts no AWS and proves no inbox delivery. |
+| ZeptoMail sender | Synthetic provider requests verify From, omission of Reply-To on verification links, OTPs and reset emails, disabled tracking, and provider acceptance/error handling | No network or real credentials. Run `node --test apps/web/tests/authentication/email-sender.test.mjs` from the repository root after dependency installation. |
 | Password reset | Native reset links/single-use/password hashing, all-session and old-challenge revocation, retained factors, stale sign-in snapshots, both lock orders and SQL rollback; offline email/UI/route/limiter checks join onboarding | Captured email is not live delivery. Browser response fixtures do not change credentials; the native PostgreSQL selection does. |
 | Signup email OTP | Native issue/hash/consume, committed wrong-attempt accounting, duplicate/signup/resend/verification contention, user-before-expired-cleanup locking, partial signup receipts and enabled database quotas under a restricted runtime login | Captured codes are not inbox delivery. Named races and separate quota cases do not establish load or physical-device/autofill acceptance. |
 | Own account and credential addition | Safe own-account projection, server-selected founder/Admin30, Staff5 or client15 idle timing, revocation/lock checks and five-minute full-sign-in requirement around native passkey enrollment | Disposable restricted runtime only; controlled current eligibility selects timing, never admission. Software credentials and in-process HTTP do not establish physical-device or final client-page acceptance. |
@@ -124,7 +127,7 @@ native recovery and metadata limits.
 
 ## Browser, local and Neon boundaries
 
-The current [connected browser guide](../browser/connected-auth-case.md) distinguishes
+The current [connected browser guide](../browser/README.md#connected-native-auth-and-cases) distinguishes
 owned disposable clusters from the explicit existing-development-Neon mode. Both
 capture mail for planned synthetic actors; the real app sender is not replaced.
 Never run empty-baseline synthetic tooling against retained manual demo accounts.

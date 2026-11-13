@@ -3,13 +3,13 @@ import { LanguageSelector } from "@/components/navigation/language-selector";
 import { ThemeSwitch } from "@/components/theme/theme-switch";
 import type { Locale } from "@/localization/routing";
 import { Logo } from "@/components/branding/logo";
-import { PublicNavigationLinks, type PublicLinkLabels } from "./navigation-links";
+import { PublicNavigationLinks, type PublicLinkLabels, type PublicPageName } from "./navigation-links";
 import { PublicMenu } from "./menu";
 
 type PublicHeaderProps = {
   currentLocale: Locale;
   howItWorksHref?: string;
-  currentPage?: "about" | "blog";
+  currentPage?: PublicPageName;
   appearance?: "hero" | "surface";
   labels: PublicLinkLabels & {
     home: string;

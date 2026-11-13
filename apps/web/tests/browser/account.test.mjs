@@ -2529,8 +2529,12 @@ describe('Account case conversation', async () => {
 
     test('actual route rejects trailing line terminators and keeps metadata generic and localized', async () => {
       const routeModule = { exports: {} };
+      const identifiers = { exports: {} };
+      const identifierSource = await readFile(new URL('../../src/lib/route-identifiers.ts', import.meta.url), 'utf8');
+      new Function('exports', ts.transpileModule(identifierSource, { compilerOptions }).outputText)(identifiers.exports);
       const routeImports = {
         ...mapped,
+        '@/lib/route-identifiers': identifiers.exports,
         'next/navigation': { notFound() { throw new Error('SYNTHETIC_NOT_FOUND'); } },
         'next-intl': { hasLocale: (locales, locale) => locales.includes(locale) },
         '@/localization/routing': { routing: { locales: ['en', 'sw'] } },

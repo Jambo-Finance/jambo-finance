@@ -35,6 +35,7 @@ tmp
 
 # Environment files and private keys stay outside the build context
 **/web.env
+**/worker.env
 **/.env
 **/.env.*
 **/*.pem

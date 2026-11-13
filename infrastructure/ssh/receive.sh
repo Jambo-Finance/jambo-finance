@@ -16,14 +16,15 @@ request=''
 status=0
 IFS= read -r -d '' -n 512 -t 5 request || status=$?
 (( status == 1 )) || reject 'oversized, NUL-containing or unfinished input'
-pattern='^deploy (ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}) (ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64}) ([0-9a-f]{40})$'
+pattern='^deploy (ghcr[.]io/jambo-finance/web@sha256:[0-9a-f]{64}) (ghcr[.]io/jambo-finance/nginx@sha256:[0-9a-f]{64})( (ghcr[.]io/jambo-finance/worker@sha256:[0-9a-f]{64}))? ([0-9a-f]{40})$'
 if [[ $request == check ]]; then
   mode=check
 elif [[ $request =~ $pattern ]]; then
   mode=deploy
   web_image=${BASH_REMATCH[1]}
   proxy_image=${BASH_REMATCH[2]}
-  revision=${BASH_REMATCH[3]}
+  worker_image=${BASH_REMATCH[4]:-}
+  revision=${BASH_REMATCH[5]}
 else
   reject 'expected check or the exact approved repositories, digests and commit'
 fi
@@ -44,6 +45,10 @@ for path in /usr /usr/local /usr/local/lib /usr/local/lib/jambo-finance "$instal
   "$installation/compose.web.yaml" "$installation/compose.nginx.yaml"; do
   protected_path "$path"
 done
+if [[ $mode == deploy && -n $worker_image ]]; then
+  protected_path "$installation/compose.worker.yaml"
+  protected_path "$installation/compose.web-mail.yaml"
+fi
 
 if [[ $mode == check ]]; then
   # Capture a single accepted release without Docker, recovery or filesystem
@@ -114,8 +119,11 @@ fi
 
 # Avoid first-adoption behavior over SSH: an administrator must own that step.
 [[ -L /etc/jambo-finance/deployment/current ]] || reject 'an accepted baseline is required'
+args=("$web_image" "$proxy_image")
+if [[ -n $worker_image ]]; then args+=("$worker_image"); fi
+args+=("$revision")
 cd /
 # Neither inherited variables nor the checkout's contents control root execution.
 # Keep the existing helper's locking, acceptance, rollback and retention behavior.
 exec /usr/bin/env -i HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
-  /bin/bash --noprofile --norc "$installation/deploy.sh" "$web_image" "$proxy_image" "$revision"
+  /bin/bash --noprofile --norc "$installation/deploy.sh" "${args[@]}"

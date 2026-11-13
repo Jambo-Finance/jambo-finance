@@ -12,6 +12,11 @@ export default defineConfig({
     './src/database/audit-events.ts',
     './src/database/staff-workspace.ts',
     './src/database/tax-filing-case-intake.ts',
+    './src/database/general-support.ts',
+    './src/database/general-support-access.ts',
+    './src/database/general-support-notifications.ts',
+    './src/database/tax-filing-case-notifications.ts',
+    '../../packages/mail/src/delivery-schema.ts',
   ],
   out: './migrations',
 });

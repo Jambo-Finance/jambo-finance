@@ -17,6 +17,8 @@ export type AuthenticationScreen =
   | 'registration' | 'email-verification' | 'sign-in' | 'challenge'
   | 'authenticator-setup' | 'recovery-codes' | 'passkey-setup' | 'setup-complete';
 
+export type PasskeySignInOptions = Readonly<{ preferNearbyDevice?: boolean }>;
+
 export type AuthenticationMessage =
   | 'native.requestError' | 'native.registrationRestricted' | 'native.invalidCredentials' | 'native.passwordRequired'
   | 'native.passwordInvalid'
@@ -24,7 +26,7 @@ export type AuthenticationMessage =
   | 'native.codeExpired' | 'native.rateLimited' | 'native.setupChanged'
   | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'
   | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
-  | 'native.passkeyUnavailable' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
+  | 'native.passkeyUnavailable' | 'native.passkeyNotRecognized' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
   | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailCodeRequired'
   | 'native.emailCodeUnconfirmed' | 'native.emailCodeDeliveryUnavailable';
 

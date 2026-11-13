@@ -21,16 +21,30 @@ docker run --rm --interactive --pull never --platform linux/amd64 \
   --security-opt no-new-privileges:true --entrypoint node \
   "$web_image" --input-type=module - <<'NODE'
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
 const { validateRuntime } = await import('/app/apps/web/check-runtime.mjs');
 assert.equal(validateRuntime({}).ok, false);
 const require = createRequire('/app/apps/web/server.js');
 const { Client } = require('pg');
-const { SESv2Client } = require('@aws-sdk/client-sesv2');
 assert.equal(typeof new Client({ host: 'fixture.invalid' }).connect, 'function');
-const client = new SESv2Client({ region: 'us-east-2' });
-client.destroy();
-console.log('Runtime checker and PostgreSQL/SES dependencies: loaded offline');
+const settings = {
+  NODE_ENV: 'production', HOSTNAME: '0.0.0.0', PORT: '3000',
+  BETTER_AUTH_URL: 'https://jambofinance.com',
+  BETTER_AUTH_SECRET: 'disposable-auth-secret-for-container-smoke',
+  PUBLIC_APP_ORIGIN: 'https://jambofinance.com',
+  MAIL_DELIVERY_KEY: Buffer.alloc(32, 7).toString('base64'),
+  GENERAL_SUPPORT_PROOF_KEY: Buffer.alloc(32, 9).toString('base64'),
+  DATABASE_URL: 'postgresql://jambo_web:fixture@ep-fixture-pooler.us-east-1.aws.neon.tech/neondb?sslmode=verify-full',
+  ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email',
+  ZEPTOMAIL_FROM_ADDRESS: 'accounts@jambofinance.com',
+  ZEPTOMAIL_SEND_TOKEN: 'disposable-token-for-container-smoke',
+  ZEPTOMAIL_REPLY_TO_ADDRESS: 'reply@example.com',
+};
+assert.equal(validateRuntime(settings).ok, true);
+delete settings.ZEPTOMAIL_SEND_TOKEN;
+assert.ok(validateRuntime(settings).errors.includes('ZEPTOMAIL_SEND_TOKEN_INVALID'));
+console.log('Runtime checker and PostgreSQL dependency loaded offline. ZeptoMail settings checked.');
 NODE
 
 temporary_directory=$(mktemp -d)

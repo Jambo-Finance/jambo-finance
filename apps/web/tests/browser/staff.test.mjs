@@ -442,10 +442,12 @@ describe('Staff workspace', () => {
       const router = { replace(path) { events.push(['navigate', path]); } };
       const dependencies = {
         'react/jsx-runtime': requireApp('react/jsx-runtime'),
+        'lucide-react': { ChevronDown: component },
         react: { useEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
           useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
         '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
         '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
+        '@/components/controls/navigation-popover': { NavigationPopover: component },
         '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
         '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
         '@/localization/navigation': { Link: component, usePathname: () => '/staff', useRouter: () => router },

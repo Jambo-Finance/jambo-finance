@@ -8,12 +8,13 @@ type Command = Readonly<{ operation: Operation; input: Readonly<Record<string, u
 export type SupportSnapshot = Readonly<{
   phase: 'idle' | 'loading' | 'ready' | 'concealed' | 'unavailable' | 'error';
   binding: Binding | null; ticketId: string | null; tickets: Ticket[]; nextAfterId: string | null;
+  history: 'loading' | 'ready' | 'unavailable' | null;
   view: TicketView | null; staff: StaffIdentity[]; nextStaff: string | null; staffOpen: boolean;
   access: AccessPage | null; accessOpen: boolean;
   subject: string; body: string; selectedStaff: string;
   busy: boolean; loadingMore: boolean; uncertain: boolean; refreshRequired: boolean; notice: SupportNotice | null;
 }>;
-const initial = (): SupportSnapshot => ({ phase: 'idle', binding: null, ticketId: null, tickets: [], nextAfterId: null,
+const initial = (): SupportSnapshot => ({ phase: 'idle', binding: null, ticketId: null, tickets: [], nextAfterId: null, history: null,
   view: null, staff: [], nextStaff: null, staffOpen: false, access: null, accessOpen: false,
   subject: '', body: '', selectedStaff: '', busy: false, loadingMore: false, uncertain: false, refreshRequired: false, notice: null });
 const canonical = (value: string, maximum: number): string | null => {
@@ -72,12 +73,15 @@ export function createGeneralSupportController(port: SupportClient, options: {
     }
     return true;
   }
-  function failure(error: unknown, write = false) {
+  function failure(error: unknown, operation: 'read' | 'history' | 'write' = 'read') {
     const status = error && typeof error === 'object'
       ? Number('statusCode' in error ? error.statusCode : 'status' in error ? error.status : 0) : 0;
+    const write = operation === 'write';
     if (status === 401 || status === 403) {
       invalidate(status === 401 ? 'sessionEnded' : 'accessLost');
       if (status === 401) options.onSessionEnded?.();
+    } else if (operation === 'history') {
+      update({ history: 'unavailable' });
     } else if (status === 409 || status === 400) {
       pending = null;
       update({ busy: false, uncertain: false, loadingMore: false, notice: status === 409 ? 'changed' : 'invalid' });
@@ -115,19 +119,23 @@ export function createGeneralSupportController(port: SupportClient, options: {
     } catch (error) { if (active('read', request)) failure(error); }
   }
   async function list(more = false) {
-    if (!state.binding || (more && !state.nextAfterId)) return;
+    const binding = state.binding;
+    if (!binding || (more && !state.nextAfterId)) return;
+    const ownHistory = binding.mode === 'requester';
     const request = start('list');
     const previous = state.tickets;
     const after = state.nextAfterId;
-    if (more) update({ loadingMore: true }); else update({ phase: 'loading', tickets: [], nextAfterId: null });
+    if (more) update({ loadingMore: true });
+    else update({ phase: ownHistory ? 'ready' : 'loading', history: ownHistory ? 'loading' : null,
+      tickets: [], nextAfterId: null, loadingMore: false });
     if (!active('list', request)) return;
     try {
-      const result = await port.request<TicketList>(state.binding!.mode === 'staff' ? 'listStaff' : 'listOwn',
+      const result = await port.request<TicketList>(ownHistory ? 'listOwn' : 'listStaff',
         more ? { afterId: after } : {}, request.abort.signal);
       if (!active('list', request) || !sameViewer(result) || !active('list', request)) return;
       update({ phase: 'ready', tickets: more ? unique([...previous, ...result.tickets], row => row.id) : result.tickets,
-        nextAfterId: result.nextAfterId, loadingMore: false });
-    } catch (error) { if (active('list', request)) failure(error); }
+        nextAfterId: result.nextAfterId, loadingMore: false, history: ownHistory ? 'ready' : null });
+    } catch (error) { if (active('list', request)) failure(error, ownHistory && !more ? 'history' : 'read'); }
   }
   async function refreshAfterReply(previous: TicketView, acknowledged: Message) {
     if (!state.binding) return;
@@ -154,14 +162,18 @@ export function createGeneralSupportController(port: SupportClient, options: {
   }
   async function open(binding: Binding, ticketId?: string) {
     cancel(); pending = null;
-    update({ ...initial(), phase: 'loading', binding: Object.freeze({ ...binding }), ticketId: ticketId ?? null });
     const started = epoch;
-    if (state.phase !== 'loading' || epoch !== started || !state.binding) return;
+    const phase = binding.mode === 'requester' && !ticketId ? 'ready' : 'loading';
+    update({ ...initial(), phase, binding: Object.freeze({ ...binding }), ticketId: ticketId ?? null });
+    if (state.phase !== phase || epoch !== started || pending) return;
     if (ticketId) await read(); else await list();
   }
   async function refresh() {
     if (!state.binding || state.busy) return;
     const binding = state.binding, ticketId = state.ticketId;
+    if (binding.mode === 'requester' && !ticketId && state.phase === 'ready' && !pending && state.notice !== 'changed') {
+      await list(); return;
+    }
     await open(binding, ticketId ?? undefined);
   }
   async function loadStaff(more = false) {
@@ -196,7 +208,8 @@ export function createGeneralSupportController(port: SupportClient, options: {
     for (const [channel, request] of requests) if (channel !== 'write') { request.abort.abort(); requests.delete(channel); }
     pending = command;
     const request = start('write');
-    update({ busy: true, uncertain: false, notice: null, loadingMore: false });
+    update({ busy: true, uncertain: false, notice: null, loadingMore: false,
+      ...(state.history === 'loading' && { history: 'unavailable' }) });
     if (!active('write', request)) return null;
     try {
       const result = await port.request<Receipt | AccessReceipt>(command.operation, command.input, request.abort.signal);
@@ -219,16 +232,15 @@ export function createGeneralSupportController(port: SupportClient, options: {
       const created = command.operation === 'create' && 'ticketId' in result ? result.ticketId : null;
       pending = null;
       update({ busy: false, uncertain: false, body: '', subject: '', selectedStaff: '', notice: 'saved' });
-      if (!active('write', request) || state.phase !== 'ready') return null;
+      if (!active('write', request) || state.phase !== 'ready' || state.binding !== originalBinding) return null;
+      if (created) return created;
       if (['replyRequester', 'replyStaff'].includes(command.operation) && state.view && 'message' in result && result.message) {
         await refreshAfterReply(state.view, result.message);
       } else if (command.operation === 'setAccess') await loadAccess();
-      else if (!created && state.ticketId) await read();
+      else if (state.ticketId) await read();
       else await list();
-      // A confirmed write can outlive its subsequent list refresh. A late,
-      // aborted A refresh must not navigate a newly admitted B to A's ticket.
-      return active('write', request) && state.phase === 'ready' && state.binding === originalBinding ? created : null;
-    } catch (error) { if (active('write', request)) failure(error, true); return null; }
+      return null;
+    } catch (error) { if (active('write', request)) failure(error, 'write'); return null; }
   }
   const command = (operation: Operation, input: Record<string, unknown>) =>
     execute(Object.freeze({ operation, input: Object.freeze({ ...input }) }));

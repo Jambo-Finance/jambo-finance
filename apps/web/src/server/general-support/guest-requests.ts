@@ -9,15 +9,17 @@ import { generalSupportTicket } from '../../database/general-support';
 import type { GuestReceipt, GuestStatus, GuestView } from '../../features/general-support/guest-contracts';
 import { getDatabase } from '../database';
 import type { GuestTicketProofProvider, SupportTransaction } from './contracts';
-import { createGeneralSupportServices } from './tickets';
+import { createGeneralSupportServices, readGuestTicketPage } from './tickets';
+import { messagePage, verifiedEmail } from './validation';
 import { guestCookie, browserNonce, browserDigest, readBrowserNonce, proofHmac, sameDigest, guestPolicy,
   guestFailure, guestObject, guestUuid, guestExpectedBinding, guestNow, guestStatus, requiredGuestStatus,
-  assertGuestBinding, createGuestProofProvider, type GuestAccess, type GuestDatabase } from './guest-proof';
+  activeGuestStatus, assertGuestBinding, createGuestProofProvider, hasCurrentGuestProof, type GuestAccess, type GuestDatabase } from './guest-proof';
 
 export type GuestRequestContext = Readonly<{ origin: string; clientAddress: string }>;
 export type GuestProofDelivery = Readonly<{ deliveryId: string; challengeId: string; ticketId: string; guestId: string;
   generation: number; recipientEmail: string; locale: 'en' | 'sw'; origin: string; expiresAt: Date; code: string }>;
 export type GuestRequestOptions = { proofKey: string; database?: GuestDatabase;
+  armProofDelivery?: (transaction: SupportTransaction) => Promise<void>;
   enqueueProofCode: (transaction: SupportTransaction, delivery: GuestProofDelivery) => Promise<unknown>;
   consumeProofCode?: (transaction: SupportTransaction, challengeId: string) => Promise<unknown>;
   /** Isolated test composition only; the live/default path uses durable core services. */
@@ -40,6 +42,13 @@ function receipt(value: { ticketId: string; eventId: string; revision: number; a
   message?: Parameters<typeof publicMessage>[0] }, status: GuestStatus): GuestReceipt {
   return { ...status, ticketId: value.ticketId, eventId: value.eventId, revision: value.revision,
     action: value.action, occurredAt: value.occurredAt, ...(value.message ? { message: publicMessage(value.message) } : {}) };
+}
+function publicGuestView(view: Awaited<ReturnType<typeof readGuestTicketPage>>, status: GuestStatus): GuestView {
+  return { ...status, ticket: { id: view.ticket.id, subject: view.ticket.subject, status: view.ticket.status,
+    revision: view.ticket.revision, requester: { fullName: null, role: 'guest' },
+    assignee: view.ticket.assignee ? { fullName: view.ticket.assignee.fullName, role: view.ticket.assignee.role } : null,
+    createdAt: view.ticket.createdAt, updatedAt: view.ticket.updatedAt, resolvedAt: view.ticket.resolvedAt },
+    messages: view.messages.map(publicMessage), nextAfter: view.nextAfter };
 }
 
 export function createGuestRequestServices(options: GuestRequestOptions) {
@@ -87,29 +96,55 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
     return access ? { access, digest, nonce } : undefined;
   }
   async function locked<Result>(planned: NonNullable<Awaited<ReturnType<typeof candidate>>>, write: boolean,
-    work: (transaction: SupportTransaction, access: GuestAccess) => Promise<Result>) {
+    work: (transaction: SupportTransaction, access: GuestAccess, ticketLocked: boolean) => Promise<Result>) {
     return database.transaction(async transaction => {
       await transaction.execute(sql`SET LOCAL lock_timeout='5s'`);
       await transaction.execute(sql`SET LOCAL statement_timeout='10s'`);
       // Every proof writer and consumer takes ticket before proof. A new-ticket
       // reservation may have no ticket row yet; never invent a placeholder case.
-      await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
+      const [ticket] = await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
         .where(eq(generalSupportTicket.id, planned.access.ticketId)).for(write ? 'update' : 'share');
       const [access] = await transaction.select().from(accessTable).where(and(eq(accessTable.id, planned.access.id),
         eq(accessTable.browserDigest, planned.digest))).for(write ? 'update' : 'share');
       if (!access || access.ticketId !== planned.access.ticketId) guestFailure('GENERAL_GUEST_CONTEXT_CHANGED', 'CONFLICT');
-      return work(transaction, access);
+      return work(transaction, access, Boolean(ticket));
     });
   }
   return {
-    async status(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestStatus>> {
-      const input = guestObject(value, ['ticketId']); if (input.ticketId !== undefined) guestUuid(input.ticketId);
+    async status(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestStatus | GuestView>> {
+      const input = guestObject(value, ['ticketId', 'challengeRequestId', 'includeThread']);
+      const ticketId = input.ticketId === undefined ? undefined : guestUuid(input.ticketId);
+      const challengeRequestId = input.challengeRequestId === undefined ? undefined : guestUuid(input.challengeRequestId);
+      const includeThread = input.includeThread;
+      if (includeThread !== undefined && (includeThread !== true || !ticketId || challengeRequestId)) {
+        guestFailure('GENERAL_GUEST_INVALID_INPUT', 'BAD_REQUEST');
+      }
       return guarded(async () => {
         const planned = await candidate(headers, context.origin);
-        if (!planned) return { data: requiredGuestStatus(new Date()), cookie: guestCookie(context.origin, browserNonce()) };
-        return locked(planned, false, async (transaction, access) => {
-          const data = await guestStatus(transaction, access, await guestNow(transaction));
-          return { data, ...(data.state === 'required' ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
+        if (!planned) return { data: requiredGuestStatus(new Date()),
+          ...(!challengeRequestId ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
+        return locked(planned, false, async (transaction, access, ticketLocked) => {
+          const now = await guestNow(transaction);
+          if (challengeRequestId && (access.existingTicket !== Boolean(ticketId) || (ticketId && access.ticketId !== ticketId))) {
+            return { data: requiredGuestStatus(now) };
+          }
+          if (includeThread && ticketLocked && access.ticketId === ticketId && access.guestId === planned.access.guestId
+            && hasCurrentGuestProof(access, now)) {
+            const [ticket] = await transaction.select().from(generalSupportTicket)
+              .where(and(eq(generalSupportTicket.id, access.ticketId), eq(generalSupportTicket.requesterGuestId, access.guestId)));
+            if (!ticket) return { data: activeGuestStatus(access, now, false) };
+            verifiedEmail(access.email);
+            const view = await readGuestTicketPage({ transaction, ticket }, messagePage({}));
+            // Both rows remain locked. Time can still expire during the page read.
+            const finalNow = await guestNow(transaction);
+            if (hasCurrentGuestProof(access, finalNow)) {
+              return { data: publicGuestView(view, activeGuestStatus(access, finalNow, true)) };
+            }
+            return { data: requiredGuestStatus(finalNow), cookie: guestCookie(context.origin, browserNonce()) };
+          }
+          const data = await guestStatus(transaction, access, now, challengeRequestId);
+          // A lookup after a lost response must preserve the nonce of an in-flight challenge.
+          return { data, ...(!challengeRequestId && data.state === 'required' ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
         });
       });
     },
@@ -159,6 +194,9 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
           const id = randomUUID(), code = randomInt(0, 1_000_000).toString().padStart(6, '0'), expiresAt = new Date(now.getTime() + guestPolicy.codeSeconds * 1000);
           await transaction.insert(challengeTable).values({ id, accessId: access.id, generation: access.challengeGeneration,
             recipientEmail: recipient, codeDigest: codeDigest(id, code), eligible, requestId, expiresAt, createdAt: now });
+          // The worker acknowledgement must have the same failure behavior for
+          // ineligible existing-ticket requests. Only eligible requests enqueue.
+          await options.armProofDelivery?.(transaction);
           if (eligible) await enqueueProofCode(transaction, { deliveryId: randomUUID(), challengeId: id, ticketId: access.ticketId,
             guestId: access.guestId, generation: access.challengeGeneration, recipientEmail: recipient, locale, origin: context.origin, expiresAt, code });
           return { data: await guestStatus(transaction, access, now) };
@@ -248,11 +286,7 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
       return guarded(async () => {
         const proof = createGuestProofProvider(database, context.origin);
         const view = await ticketServices(proof.provider).readGuestTicket(headers, input);
-        return { data: { ...proof.status(), ticket: { id: view.ticket.id, subject: view.ticket.subject, status: view.ticket.status,
-          revision: view.ticket.revision, requester: { fullName: null, role: 'guest' },
-          assignee: view.ticket.assignee ? { fullName: view.ticket.assignee.fullName, role: view.ticket.assignee.role } : null,
-          createdAt: view.ticket.createdAt, updatedAt: view.ticket.updatedAt, resolvedAt: view.ticket.resolvedAt },
-          messages: view.messages.map(publicMessage), nextAfter: view.nextAfter } };
+        return { data: publicGuestView(view, proof.status()) };
       });
     },
     async reply(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestReceipt>> {
