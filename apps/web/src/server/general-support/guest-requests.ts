@@ -18,6 +18,7 @@ export type GuestRequestContext = Readonly<{ origin: string; clientAddress: stri
 export type GuestProofDelivery = Readonly<{ deliveryId: string; challengeId: string; ticketId: string; guestId: string;
   generation: number; recipientEmail: string; locale: 'en' | 'sw'; origin: string; expiresAt: Date; code: string }>;
 export type GuestRequestOptions = { proofKey: string; database?: GuestDatabase;
+  armProofDelivery?: (transaction: SupportTransaction) => Promise<void>;
   enqueueProofCode: (transaction: SupportTransaction, delivery: GuestProofDelivery) => Promise<unknown>;
   consumeProofCode?: (transaction: SupportTransaction, challengeId: string) => Promise<unknown>;
   /** Isolated test composition only; the live/default path uses durable core services. */
@@ -103,13 +104,21 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
   }
   return {
     async status(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestStatus>> {
-      const input = guestObject(value, ['ticketId']); if (input.ticketId !== undefined) guestUuid(input.ticketId);
+      const input = guestObject(value, ['ticketId', 'challengeRequestId']);
+      const ticketId = input.ticketId === undefined ? undefined : guestUuid(input.ticketId);
+      const challengeRequestId = input.challengeRequestId === undefined ? undefined : guestUuid(input.challengeRequestId);
       return guarded(async () => {
         const planned = await candidate(headers, context.origin);
-        if (!planned) return { data: requiredGuestStatus(new Date()), cookie: guestCookie(context.origin, browserNonce()) };
+        if (!planned) return { data: requiredGuestStatus(new Date()),
+          ...(!challengeRequestId ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
         return locked(planned, false, async (transaction, access) => {
-          const data = await guestStatus(transaction, access, await guestNow(transaction));
-          return { data, ...(data.state === 'required' ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
+          const now = await guestNow(transaction);
+          if (challengeRequestId && (access.existingTicket !== Boolean(ticketId) || (ticketId && access.ticketId !== ticketId))) {
+            return { data: requiredGuestStatus(now) };
+          }
+          const data = await guestStatus(transaction, access, now, challengeRequestId);
+          // A lookup after a lost response must preserve the nonce of an in-flight challenge.
+          return { data, ...(!challengeRequestId && data.state === 'required' ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
         });
       });
     },
@@ -159,6 +168,9 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
           const id = randomUUID(), code = randomInt(0, 1_000_000).toString().padStart(6, '0'), expiresAt = new Date(now.getTime() + guestPolicy.codeSeconds * 1000);
           await transaction.insert(challengeTable).values({ id, accessId: access.id, generation: access.challengeGeneration,
             recipientEmail: recipient, codeDigest: codeDigest(id, code), eligible, requestId, expiresAt, createdAt: now });
+          // The worker acknowledgement must have the same failure behavior for
+          // ineligible existing-ticket requests. Only eligible requests enqueue.
+          await options.armProofDelivery?.(transaction);
           if (eligible) await enqueueProofCode(transaction, { deliveryId: randomUUID(), challengeId: id, ticketId: access.ticketId,
             guestId: access.guestId, generation: access.challengeGeneration, recipientEmail: recipient, locale, origin: context.origin, expiresAt, code });
           return { data: await guestStatus(transaction, access, now) };

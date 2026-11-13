@@ -52,6 +52,11 @@
       "import": "./dist/migrations.js",
       "default": "./dist/migrations.js"
     },
+    "./wake": {
+      "types": "./dist/wake.d.ts",
+      "import": "./dist/wake.js",
+      "default": "./dist/wake.js"
+    },
     "./render": {
       "types": "./dist/render.d.ts",
       "import": "./dist/render.js",
@@ -64,7 +69,6 @@
     "test": "node --test tests/*.test.mjs"
   },
   "dependencies": {
-    "@aws-sdk/client-sesv2": "3.1153.0",
     "@opentelemetry/api": "1.9.0",
     "drizzle-orm": "0.45.4",
     "pg-boss": "12.38.1",

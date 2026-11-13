@@ -8,26 +8,29 @@ is approved automation, not permission for agent server access. See the root
 
 The [workflow](../../.github/workflows/ci.yml) has three jobs:
 
-1. **Validate** installs locked dependencies, checks lint/types and validates Compose.
-2. **Publish** builds web and Nginx, tests the finished pair and both Nginx log
-   channels, then pushes the tested runtime images to private GHCR packages.
+1. **Validate** installs locked dependencies, checks lint/types and Compose, and tests
+   runtime settings and saved-release recovery.
+2. **Publish** builds web, Nginx and the mail worker. It tests web and Nginx
+   together, both Nginx log channels, and the worker with its matching web
+   image and disposable PostgreSQL. Then it pushes the tested images to private GHCR.
 3. **Deploy** sends their immutable digests and source commit through restricted
    SSH to the existing VPS helper. Main pushes automatically run all three jobs.
 
 Main images are built once, in Publish. Pull requests and manual branch checks
-build/test their own pair in Validate, without registry credentials or VPS secrets.
+build and test all three in Validate, without registry credentials or VPS secrets.
 The VPS-key job checks out no repository code and has no GitHub token permissions.
 Main releases remain serialized so a newer push cannot interrupt a rollout.
 
 ## Standard Docker caching
 
-Each main publication runs both Dockerfiles with `docker buildx build --load`.
+Each main publication runs the three Dockerfiles with `docker buildx build --load`.
 BuildKit decides which layers it can reuse from these private registry tags:
 
 | Image | Disposable build cache |
 | --- | --- |
 | Web | `ghcr.io/jambo-finance/web:buildcache` |
 | Nginx | `ghcr.io/jambo-finance/nginx:buildcache` |
+| Mail worker | `ghcr.io/jambo-finance/worker:buildcache` |
 
 `--cache-from` imports earlier build results. `--cache-to` saves them for the next
 GitHub runner; a runner's own disk does not persist between runs. `mode=max` keeps
@@ -60,33 +63,31 @@ credentials in Dockerfile ARG/COPY instructions or make these packages public.
 Cache export happens during the build, before tests; it is disposable build
 material, never a deployable release. `--load` puts the finished runtime images
 on the runner so the existing integration tests can exercise them. Only after
-both suites pass does `docker push` publish both runtime tags. The workflow resolves
+the smoke suites pass does `docker push` publish the runtime tags. The workflow resolves
 their SHA256 digests for deployment; it never deploys a mutable cache tag.
 
 The first run populates the cache. Later runs still create current-commit image
-metadata, test both images and may recreate both VPS containers. This simplifies
+metadata, test all three images and may recreate the VPS containers. This simplifies
 the release contract rather than promising zero-work releases. Cache data stays
 in GHCR, not on your Mac or VPS; it is unnecessary for recovery and can be rebuilt.
-No new provider, subscription, PAT or VPS service is added. Registry/package
-storage and account billing remain subject to GitHub's terms and settings.
+The worker is a separate container on the existing VPS. Registry/package storage
+and account billing remain subject to GitHub's terms and settings.
 
 ## Manual controls and protected deployment
 
-- **Publish** builds/tests/publishes both images without deploying them.
-- **Deploy** includes publication and then deploys both tested digests.
+- **Publish** builds, tests and publishes the three images.
+- **Deploy** includes publication and deploys the three tested digests.
 - **SSH check** overrides both choices and skips validation/build/publication.
 - With no boxes selected, a manual run validates only.
 
-The existing Compose files remain authoritative for runtime settings. The earlier
-cache-only workflow needed no helper replacement. The runtime-config addition
-below does: the owner must install the reviewed helper and web Compose before
-releasing its new web image. A push does not silently replace protected host files.
-Accepted-image compatibility and read-only baseline diagnostics remain available;
-CI does not use them to select builds.
+The Compose files own runtime configuration. Before the first worker release,
+the owner installs the reviewed worker-capable host helper and provisions the
+private worker package. A push does not replace the protected host files.
+Accepted-image compatibility and read-only baseline diagnostics remain available.
 
 Restricted SSH, host-key pinning, image metadata checks, deployment locking,
 health checks, recovery journal, rollback, current/previous release retention and
-project-scoped cleanup remain unchanged. Runtime images and release snapshots
+project-scoped cleanup cover the three-image release. Runtime images and snapshots
 are recovery artifacts; the disposable build cache is not. A new VPS still needs
 the existing administrator bootstrap and private configuration before deployment.
 
@@ -96,9 +97,13 @@ the existing administrator bootstrap and private configuration before deployment
 owner privately populates `/etc/jambo-finance/runtime/web.env`, root0600 under a
 root0700 directory, using the **existing development database and compatible Auth
 secret**. Do not edit the tracked example to hold real values. Use raw `KEY=value`
-lines: no `export`, no shell quoting/interpolation, and no multiline values. Literal
-dollars/quotes remain part of the value. AWS credentials/provider permissions remain
-an explicit owner prerequisite; Mac `aws login` is not a VPS machine identity.
+lines. Avoid `export`, shell quoting, interpolation and multiline values. Literal
+dollars and quotes remain part of the value. For current app mail, supply the
+approved `ZEPTOMAIL_API_URL`, `ZEPTOMAIL_FROM_ADDRESS`, private raw
+`ZEPTOMAIL_SEND_TOKEN`, and the optional monitored Lark `ZEPTOMAIL_REPLY_TO_ADDRESS`.
+Use the tracked runtime examples and the configuration checker bundled with the
+image being released.
+[ZeptoMail release settings](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
 
 `web.env` identifies the Compose service receiving these settings. It is not a
 special Next.js filename. Next's `.env.production` convention is also valid, but
@@ -109,20 +114,35 @@ fixtures and owner instructions; the filename itself provides no protection.
 `NODE_ENV=production` selects the optimized runtime, independently of the owner's
 selected development Neon data target.
 
+General/Case mail also requires the explicit outbound `PUBLIC_APP_ORIGIN` and two
+independently generated canonical base64 32-byte keys: `MAIL_DELIVERY_KEY` and
+`GENERAL_SUPPORT_PROOF_KEY`. The deployed website checker requires the selected
+`https://jambofinance.com` outbound origin. This does not change local/ngrok Auth
+origins or cookie scope. Producers sharing proof rows need compatible proof keys;
+producers and the worker sharing mail ciphertext need a compatible delivery key
+and outbound origin. The worker receives neither the proof key nor Auth secret.
+
+The checker rejects malformed keys and obvious key reuse, without printing them.
+It cannot prove independent generation or decrypt existing queued records. Keep
+the existing Auth secret; deployments must never generate replacement keys.
+Rotation needs a separately reviewed pending-proof/mail drain or invalidation plan.
+The release helper records `MAIL_TRANSPORT=zeptomail` for the new runtime and
+validates unmarked saved snapshots using their earlier SES settings. A rollback
+uses the saved images, Compose files and matching settings. A failed first
+ZeptoMail release restores the previous web and proxy with the SES worker paused.
+Recovery to an accepted ZeptoMail release restores its matching worker.
+
 For each candidate release, the helper validates file protection and the exact
 allowed keys before Docker sees it. This rejects unsafe startup overrides such as
 `NODE_OPTIONS`. It copies a private `web.env` snapshot next to that release's saved
 Compose files. Compose2.30+ reads that relative snapshot using `format: raw` and
-injects the process environment; Node need not read a root-only mounted file.
-The external VPS disables EC2 metadata credential lookup. No new credential
-provider, role or privilege is provisioned by these changes.
+injects the process environment without mounting the root-only file into Node.
 
 The consumed `apps/web/scripts/check-runtime.mjs` is copied beside standalone
-`server.js`. Next's documented `serverExternalPackages` includes the existing
-PostgreSQL/SES packages so that the checker can resolve its runtime dependencies.
-No new package is installed. Its `config` mode checks setting shape; `readiness`
-also verifies TLS and a bounded read-only database identity/role check, then resolves
-the AWS credential provider without a send or SES service API. Output contains
+`server.js`. The release includes the PostgreSQL package for the checker.
+Its `config` mode checks the approved ZeptoMail endpoint and the shape of From,
+token and optional Reply-To. `readiness` also verifies TLS and runs a bounded
+read-only database identity and role check. Output contains
 fixed labels/booleans, never input values or raw provider errors. The helper removes
 the temporary checker container even after a timeout. Failure prevents replacement
 of either running service.
@@ -143,30 +163,50 @@ bootstrap is a separate administrator operation. The naming-only
 command. Current/previous secret snapshots require protected off-host backups;
 rollback cannot restore an expired/revoked credential or undo data writes/mail.
 
-CI runs `node --test scripts/ci/check-runtime.test.mjs` using synthetic settings and
-injected clients. Quiet Compose validation uses `--no-env-resolution`, keeping real
+CI runs the runtime and saved-release checks with synthetic settings, injected
+clients and simulated Compose calls. Quiet Compose validation uses
+`--no-env-resolution`, keeping real
 runtime settings out of CI builds/caches. No real DB, provider or account is used.
 
 The [logging regression](../../apps/nginx/README.md) checks synthetic requests in
 both access and error logs. `smoke-containers.sh` separately checks the finished
-image's runtime checker and PostgreSQL/SES imports in a read-only container with
-networking disabled, then checks the pair, routes, TLS and compression. The import
-check supplies no private settings and neither connects to a database nor sends
-email. Both suites use disposable containers/networks and run
+image's runtime checker and PostgreSQL import in a read-only container with
+networking disabled, then checks the pair, routes, TLS and compression. The
+offline smoke check uses synthetic ZeptoMail settings and verifies that a missing
+token fails. Both suites use disposable containers and networks and run
 before every main image publication and during pull-request packaging checks.
 
-## Additional services
+## Mail worker deployment
 
-A Next.js webhook Route Handler belongs to the web build. A separate long-running
-worker needs its own Dockerfile, image/cache, Compose service and health/recovery
-contract. BuildKit can invalidate its layers from actual COPY inputs without a
-new application-owned path-selection algorithm. Shared packages must be included
-in every consuming image's build inputs.
+The worker gets its own protected `worker.env` with `jambo_mail_worker`, verified
+TLS and approved ZeptoMail settings. The endpoint, From, optional Lark Reply-To,
+mail delivery key and outbound origin match web. The web alone gets Auth, proof
+and wake-relay keys. A named Docker
+volume shares the worker-owned socket with web through a read-only mount. The
+health probe requests status from the socket without querying Neon.
 
-The restricted receiver intentionally accepts only web and Nginx. Adding a worker
-requires a reviewed fixed service contract; Docker caching does not provide job
-retries, database migration compatibility or horizontal scaling by itself. No
-worker, queue or permission is added by this simplification.
+Release `7bed92c` routes human replies to General Support notices to
+`support@jambofinance.com` in Lark. Case and Staff invitations keep the configured
+Lark Reply-To. Auth and signed-out support proof omit it. Use the owner receipt
+to distinguish scoped delivery and reply observations from the pending live Auth
+and Case inbox, raw headers, and feedback checks.
+[Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-owner-acceptance.md).
+
+The restricted receiver accepts an optional digest from the exact worker package.
+New worker releases require web and worker images from the same revision. The
+helper checks their private settings, snapshots Compose and both env files, starts
+one worker before replacing web, and verifies that web can reach its socket. A
+failed rollout restores the saved pair and settings. Recovery to a release without
+a worker stops and removes the candidate sender while preserving durable jobs.
+
+Run the container check from a clean release checkout with the built images
+and local Docker available. It uses synthetic PostgreSQL on a private Docker
+network and checks that web can wake the worker, the worker returns to zero
+database sessions, and a different UID is denied by the socket permissions.
+
+```bash
+bash scripts/ci/smoke-mail-worker.sh WORKER_IMAGE WEB_IMAGE
+```
 
 Reference: [Docker registry cache](https://docs.docker.com/build/cache/backends/registry/),
 [GitHub Actions cache examples](https://docs.docker.com/build/ci/github-actions/cache/).

@@ -11,6 +11,18 @@
     "security": "Usalama wa akaunti",
     "intake": "Taarifa za awali"
   },
+  "passwordReset": {
+    "emailLabel": "Anwani ya barua pepe ya akaunti",
+    "description": "Tumia kiungo kwenye barua pepe kuweka nenosiri jipya. Ukilihifadhi, utatolewa kwenye akaunti katika vifaa vyote.",
+    "submit": "Tuma kiungo",
+    "pending": "Tunaomba kiungo…",
+    "cancel": "Ghairi",
+    "close": "Funga",
+    "requested": "Angalia kikasha chako cha barua pepe ili kupata kiungo cha kuweka nenosiri jipya. Angalia pia folda ya barua taka.",
+    "rateLimited": "Maombi ni mengi sana. Subiri kidogo kabla ya kujaribu tena.",
+    "requestError": "Hatukuweza kuomba kiungo. Jaribu tena.",
+    "requestUnconfirmed": "Hatukuweza kuthibitisha ombi. Angalia kikasha chako cha barua pepe kabla ya kujaribu tena."
+  },
   "intake": {
     "title": "Rasimu ya taarifa za awali",
     "description": "Hifadhi majibu yako ya awali ili uweze kuyarudia baadaye. Kuhifadhi rasimu si kuiwasilisha kwa ajili ya kuandaa taarifa ya kodi.",

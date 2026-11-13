@@ -1,0 +1,12 @@
+# Layer over compose.web.yaml after the worker has passed its health check.
+services:
+  web:
+    environment:
+      MAIL_WAKE_SOCKET_PATH: /run/jambo-finance-mail/worker.sock
+    volumes:
+      - mail-socket:/run/jambo-finance-mail:ro
+
+volumes:
+  mail-socket:
+    name: jambo-finance-mail-socket
+    external: true

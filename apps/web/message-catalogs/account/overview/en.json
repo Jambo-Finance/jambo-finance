@@ -11,6 +11,18 @@
     "security": "Account security",
     "intake": "Basic intake"
   },
+  "passwordReset": {
+    "emailLabel": "Account email",
+    "description": "Use the link in your email to set a new password. Once you save it, you’ll be signed out on all devices.",
+    "submit": "Send reset link",
+    "pending": "Requesting link…",
+    "cancel": "Cancel",
+    "close": "Close",
+    "requested": "Check your inbox for a password reset link. Check your spam folder too.",
+    "rateLimited": "Too many requests. Wait a moment before trying again.",
+    "requestError": "We couldn’t request a reset link. Try again.",
+    "requestUnconfirmed": "We couldn’t confirm the request. Check your inbox before trying again."
+  },
   "intake": {
     "title": "Basic intake draft",
     "description": "Save your basic answers and return to them later. Saving a draft does not submit it for tax preparation.",

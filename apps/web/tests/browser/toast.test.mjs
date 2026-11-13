@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import { URL } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');

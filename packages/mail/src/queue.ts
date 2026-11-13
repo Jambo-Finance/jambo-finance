@@ -3,7 +3,8 @@ import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
+import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
 
@@ -18,14 +19,17 @@ function derivedJobId(purpose: string, deliveryId: string): string {
 /** pg-boss documents direct job INSERT as a supported producer API. This pins
  * schema46/pg-boss12.38.1; only normal job creation uses it, never queue lifecycle
  * mutation. The caller's adapter is the sole connection and transaction. */
-async function schedule(db: Db, jobId: string, deliveryId: string, startAfter?: Date) {
+async function schedule(db: Db, jobId: string, deliveryId: string, startAfter?: Date, prioritize = false) {
   const result = await db.executeSql(`INSERT INTO application_jobs.job
-    (id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,expire_seconds,deletion_seconds,keep_until,start_after)
+    (id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,expire_seconds,deletion_seconds,keep_until,start_after${prioritize ? ',priority' : ''})
     VALUES ($1,$2,$3::jsonb,'standard',$4,30,true,900,120,604800,
-      COALESCE($5::timestamptz,clock_timestamp())+interval '7 days',COALESCE($5::timestamptz,clock_timestamp()))
+      COALESCE($5::timestamptz,clock_timestamp())+interval '7 days',COALESCE($5::timestamptz,clock_timestamp())${prioritize ? ',10' : ''})
     ON CONFLICT (name,id) DO NOTHING RETURNING id`,
   [jobId, deliveryQueueName, JSON.stringify({ deliveryId }), deliveryMaximumAttempts - 1, startAfter ?? null]);
-  if (result.rows.length === 1) return jobId;
+  if (result.rows.length === 1) {
+    if (startAfter === undefined) await armMailWorker(db);
+    return jobId;
+  }
   const existing = await db.executeSql(`SELECT data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,
     expire_seconds,deletion_seconds,start_after FROM application_jobs.job WHERE name=$1 AND id=$2`, [deliveryQueueName, jobId]);
   const row = existing.rows[0];
@@ -34,6 +38,19 @@ async function schedule(db: Db, jobId: string, deliveryId: string, startAfter?: 
     || row.retry_delay_max !== 900 || row.expire_seconds !== 120 || row.deletion_seconds !== 604800
     || (startAfter && new Date(row.start_after).getTime() !== startAfter.getTime())) throw new Error('Durable mail job correlation conflicts.');
   return jobId;
+}
+
+export async function armMailWorker(db: Db, environment = process.env) {
+  const target = readMailWakeTarget(environment);
+  if (!target) return;
+  // The worker acknowledges in memory and waits for this transaction to
+  // settle before scanning. The shared lock survives until commit/rollback.
+  // A transaction-local marker coalesces a Case reply's recipient copies.
+  const result = await db.executeSql("SELECT current_setting('jambo_finance.mail_worker_armed', true) AS armed");
+  if (result.rows[0]?.armed === 'true') return;
+  await db.executeSql('SELECT pg_advisory_xact_lock_shared($1::bigint)', [mailWakeLock]);
+  await requestMailWake(target);
+  await db.executeSql("SELECT set_config('jambo_finance.mail_worker_armed', 'true', true)");
 }
 
 /** db MUST be the caller's fromDrizzle(tx, sql) adapter, never a default
@@ -66,7 +83,7 @@ export async function enqueueProofCode(db: Db, input: ProofCodeInput, dependenci
       requesterGuestId: guestId, challengeGeneration: input.generation, recipientEmail, expiresAt: input.expiresAt }, dependencies.deliveryKey) !== input.code) throw new Error('Proof delivery payload conflicts.');
     return id;
   }
-  await schedule(db, id, id);
+  await schedule(db, id, id, undefined, true);
   // A separate, ID-only delayed job scrubs expired ciphertext after recovery even
   // when the send job failed. It does not establish a second delivery intent.
   await schedule(db, derivedJobId('expire', id), id, input.expiresAt);
@@ -171,13 +188,16 @@ export async function replayDelivery(db: Db, input: {
       AND (kind!='case-reply' OR (payload_purged_at IS NULL AND expires_at>clock_timestamp()))
       AND (state='failed' OR (state='sending' AND lease_expires_at<=clock_timestamp()))
       AND EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
-        AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state='failed'
+        AND j.data->>'deliveryId'=mail_delivery.id::text
+        AND (j.state='failed' OR (j.state='completed' AND j.output->>'reason'=$5
+          AND mail_delivery.state='failed' AND mail_delivery.last_failure_code='transport-failed'))
         AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
       AND NOT EXISTS(SELECT 1 FROM application_jobs.job j WHERE j.name='application-mail'
         AND j.data->>'deliveryId'=mail_delivery.id::text AND j.state IN ('created','retry','active')
         AND (mail_delivery.kind!='case-reply' OR j.id<>$4::uuid))
-    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId, derivedJobId('case-expire', input.deliveryId.toLowerCase())]);
+    RETURNING replay_count`, [input.deliveryId, input.expectedRevision, input.reviewId,
+    derivedJobId('case-expire', input.deliveryId.toLowerCase()), deliveryReviewReason]);
   if (result.rows.length !== 1) throw new Error('Delivery is not eligible for reviewed replay.');
-  // A new job UUID is necessary after the original job is retained as failed.
+  // The original settled job remains as review evidence.
   return schedule(db, derivedJobId(`replay:${input.reviewId}`, input.deliveryId), input.deliveryId);
 }

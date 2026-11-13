@@ -7,6 +7,7 @@ import { PasskeyManager } from '../authentication/passkey-manager';
 import { PasskeyEnrollment, type PasskeyEnrollmentLabels } from '../authentication/passkey-enrollment';
 import type { AuthenticationMessage } from '../authentication/contracts';
 import { useClientAccount } from './context';
+import { PasswordResetPanel } from './password-reset-panel';
 
 function dictionary(value: unknown): Record<string, string> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return {};
@@ -51,6 +52,9 @@ export function ClientAccountHome() {
       <AccountProfile account={{ fullName: profile.account.name, email: profile.account.email, emailVerified: profile.account.emailVerified }} labels={settingsLabels.profile} />
       <AccountSecurity labels={settingsLabels.security} security={{ authenticatorVerified: profile.security.authenticator === 'verified',
         recoveryAcknowledged: profile.security.recoveryCodesSaved, hasPasskey: profile.security.hasPasskey }}
+        passwordReset={<PasswordResetPanel key={JSON.stringify([profile.viewer, profile.account.email, origin, locale])}
+          email={profile.account.email} origin={origin} locale={locale}
+          disclosureLabel={settingsLabels.security.resetPassword} labels={labels.passwordReset} />}
         onAddPasskey={() => setPasskeyOwner(passkeyOwner === profile.viewer.userId ? null : profile.viewer.userId)}
         passkeyDisclosure={{ panelId: passkeyPanelId, expanded: passkeyOwner === profile.viewer.userId, buttonRef: passkeyButton }}
         passkeyManager={<PasskeyManager expectedViewer={profile.viewer} locale={locale} labels={settingsLabels.security.passkeyManager}

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { encryptCaseReply, hashCaseReply } from '@jambo-finance/mail/crypto';
 import { caseReplySourceId } from '@jambo-finance/mail/queue';
+import { createZeptoMailSender, readZeptoMailSettings } from '@jambo-finance/mail/transport';
 import { createDeliveryProcessor } from '../dist/process-delivery.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
 
@@ -24,15 +25,25 @@ function fixture(changes = {}) {
     repository: { async claim() { return record; }, async eligibility() { calls.eligibility++; return eligibility(); },
       async accepted() { record = null; return true; }, async skipped(_record, reason) { calls.skipped.push(reason); record = null; return true; },
       async failed(_record, code, terminal) { calls.failed.push({ code, terminal }); return true; } },
-    async send(message) { calls.sent.push(message); return send(); }, log(value) { calls.logs.push(value); } });
+    async send(message, signal) { calls.sent.push(message); return send(message, signal); }, log(value) { calls.logs.push(value); } });
   return { process, calls, setEligibility(value) { eligibility = value; }, setSend(value) { send = value; } };
 }
 
 test('case worker sends authenticated snapshot and accepted acknowledgement retry cannot resend', async () => {
   const f = fixture();
+  const requests = [];
+  f.setSend(createZeptoMailSender(readZeptoMailSettings({
+    ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email', ZEPTOMAIL_SEND_TOKEN: 'synthetic-key',
+    ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_REPLY_TO_ADDRESS: 'replies@example.invalid',
+  }), async (_, init) => {
+    requests.push(JSON.parse(init.body));
+    return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-case-fixture' });
+  }));
   assert.equal((await f.process(base.id)).state, 'accepted');
   assert.equal((await f.process(base.id)).state, 'already-terminal');
-  assert.deepEqual(f.calls.sent, [{ to: base.recipientEmail, ...payload }]);
+  assert.deepEqual(f.calls.sent, [{ to: base.recipientEmail, ...payload, clientReference: base.id, omitReplyTo: false }]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
   assert.equal(f.calls.eligibility, 2);
   const logs = JSON.stringify(f.calls.logs);
   for (const privateValue of [base.recipientEmail, 'Private message', base.taxFilingCaseId, base.encryptedPayload, 'synthetic-provider']) assert.ok(!logs.includes(privateValue));
@@ -45,7 +56,7 @@ test('case recipient revocation after snapshot preparation cancels before the ex
   assert.equal(f.calls.sent.length, 0);
 });
 
-test('expired or differently bound case payload never reaches SES', async () => {
+test('expired or differently bound case payload never reaches the sender', async () => {
   const expired = fixture({ expiresAt: new Date('2029-12-31T23:59:59Z') });
   assert.equal((await expired.process(base.id)).reason, 'expired');
   assert.equal(expired.calls.sent.length, 0);
@@ -57,10 +68,10 @@ test('expired or differently bound case payload never reaches SES', async () => 
   }
 });
 
-test('ambiguous case transport failure retains retry state without claiming delivery', async () => {
+test('ambiguous case transport failure holds the delivery for review', async () => {
   const f = fixture(); f.setSend(async () => { throw new Error('Synthetic acceptance timeout'); });
-  await assert.rejects(f.process(base.id), /requires retry or review/);
-  assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: false }]);
+  assert.equal((await f.process(base.id)).state, 'failed');
+  assert.deepEqual(f.calls.failed, [{ code: 'transport-failed', terminal: true }]);
   assert.ok(!f.calls.logs.some(value => value.state === 'accepted'));
 });
 

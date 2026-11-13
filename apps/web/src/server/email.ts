@@ -1,11 +1,10 @@
 import 'server-only';
 
-import { createSesSender, readSesSettings, type EmailMessage } from '@jambo-finance/mail/transport';
+import { createZeptoMailSender, readZeptoMailSettings, type EmailMessage } from '@jambo-finance/mail/transport';
 
-let sender: ReturnType<typeof createSesSender> | undefined;
+let sender: ReturnType<typeof createZeptoMailSender> | undefined;
 
-/** Preserve the existing web call contract and lazy SDK credential resolution. */
 export async function sendEmail(message: EmailMessage): Promise<string | undefined> {
-  sender ??= createSesSender(readSesSettings(process.env));
+  sender ??= createZeptoMailSender(readZeptoMailSettings(process.env));
   return sender(message);
 }

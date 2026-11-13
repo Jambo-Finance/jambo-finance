@@ -467,7 +467,7 @@ describe('Resource admission', () => {
   function load(settings = {}) {
     const env = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true', BETTER_AUTH_URL: localOrigin, ...settings };
     for (const name of ['DATABASE_URL', 'MIGRATION_DATABASE_URL', 'BETTER_AUTH_SECRET', 'AWS_PROFILE',
-      'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'SES_FROM_ADDRESS']) {
+      'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'SES_FROM_ADDRESS', 'ZEPTOMAIL_SEND_TOKEN']) {
       Object.defineProperty(env, name, { get() { return assert.fail(`Resource admission must not read ${name}.`); } });
     }
     return evaluateAccess(env);

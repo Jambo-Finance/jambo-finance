@@ -28,6 +28,66 @@ function loadClient(compiled, fetch) {
 }
 
 describe('Staff workspace', () => {
+  test('Staff Account Security keeps its localized password reset link', async () => {
+    const jsxRuntime = requireApp('react/jsx-runtime');
+    const Button = () => null, Link = () => null;
+    const presentation = { 'react/jsx-runtime': jsxRuntime,
+      '@/components/controls/button': { Button }, '@/localization/navigation': { Link } };
+
+    async function loadFeature(name, dependencies) {
+      const fileName = `${name}.tsx`;
+      const source = await readFile(new URL(`../../src/features/${fileName}`, import.meta.url), 'utf8');
+      const compiled = ts.transpileModule(source, {
+        fileName, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX },
+      }).outputText;
+      const loaded = { exports: {} };
+      new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, dependency => {
+        assert.ok(Object.hasOwn(dependencies, dependency), `Unexpected Staff Account dependency: ${dependency}`);
+        return dependencies[dependency];
+      });
+      return loaded.exports;
+    }
+
+    function find(element, predicate) {
+      if (!element || typeof element !== 'object') return null;
+      if (predicate(element)) return element;
+      for (const child of [element.props?.children].flat(Infinity)) {
+        const found = find(child, predicate);
+        if (found) return found;
+      }
+      return null;
+    }
+
+    const settings = await loadFeature('account-settings/sections', { ...presentation, './settings.css': {} });
+    const profile = { viewer: { userId: 'fixture-staff' },
+      account: { name: 'Staff Fixture', email: 'staff@example.invalid', emailVerified: true },
+      security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
+
+    for (const locale of ['en', 'sw']) {
+      const [staffLabels, settingsLabels] = await Promise.all([
+        readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'),
+        readFile(new URL(`../../message-catalogs/account/settings/${locale}.json`, import.meta.url), 'utf8'),
+      ]).then(values => values.map(value => JSON.parse(value)));
+      const { WorkspaceAccountPage } = await loadFeature('staff-workspace/account', {
+        ...presentation, react: { useEffect() {}, useState: initial => [initial === null ? profile : initial, () => {}] },
+        '@/features/account-settings/sections': settings,
+        '@/features/account-settings/labels': { accountSettingsLabels: { [locale]: settingsLabels } },
+        '@/features/client-account/account-client': {}, '@/features/client-account/labels': { clientAccountLabels: { [locale]: {} } },
+        './context': { useWorkspace: () => ({ locale, labels: staffLabels,
+          state: { admission: { viewer: profile.viewer, membership: { role: 'staff' } } } }) },
+        './account-skeleton': { WorkspaceAccountSurface: () => null, WorkspaceAccountSettingsSkeleton: () => null },
+      });
+      const account = find(WorkspaceAccountPage(), element => element.props?.viewer === profile.viewer.userId);
+      assert.ok(account, locale);
+      const security = find(account.type(account.props), element => element.type === settings.AccountSecurity);
+      assert.ok(security, locale);
+      const passwordAction = find(security.type(security.props), element => element.props?.children === settingsLabels.security.resetPassword);
+      assert.equal(passwordAction?.type, Link, locale);
+      assert.equal(passwordAction.props.href, '/forgot-password', locale);
+      assert.equal(passwordAction.props['aria-expanded'], undefined, locale);
+    }
+  });
+
   describe('Controller', async () => {
     const app = fileURLToPath(new URL('../../', import.meta.url));
     const { Response } = globalThis;

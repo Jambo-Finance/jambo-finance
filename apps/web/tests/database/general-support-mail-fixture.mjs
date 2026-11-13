@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
 import { createFixture } from './fixture.mjs';
+import { copyIntakeMigrationPrefix } from './migration-prefix.mjs';
 
 const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const require = createRequire(path.join(appDirectory, 'package.json'));
@@ -60,7 +61,8 @@ export async function currentGeneralSupportMailSnapshot() {
 export async function createGeneralSupportMailFixture() {
   const fixture = await createFixture({ schema: 'empty' });
   try {
-    await migrate(drizzle({ client: fixture.pool }), { migrationsFolder: path.join(appDirectory, 'migrations') });
+    const prefix = await copyIntakeMigrationPrefix(fixture.directory);
+    await migrate(drizzle({ client: fixture.pool }), { migrationsFolder: prefix });
     const draft = await readFile(path.join(appDirectory, 'migrations/drafts/general-support.sql'), 'utf8');
     for (const statement of draft.split('--> statement-breakpoint').filter(part => part.trim())) await fixture.pool.query(statement);
     const { baseline, snapshot } = await currentGeneralSupportMailSnapshot();
@@ -72,7 +74,7 @@ export async function createGeneralSupportMailFixture() {
     await fixture.pool.query(renderQueueConstruction());
     await fixture.pool.query('SELECT application_jobs.create_queue($1,$2::jsonb)', [deliveryQueueName, JSON.stringify({ policy: 'standard', notify: false })]);
     return { ...fixture, snapshot, additionalStatements: statements,
-      baseline: 'Saved registered0000–0010 plus reviewed unregistered G1b draft; other-owner schema WIP excluded' };
+      baseline: 'Copied registered0000–0010 plus reviewed General source; later migrations and other-owner schema WIP excluded' };
   } catch (error) {
     await fixture.close(); throw error;
   }

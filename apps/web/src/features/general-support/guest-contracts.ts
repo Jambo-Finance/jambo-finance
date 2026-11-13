@@ -20,7 +20,7 @@ export type GuestReceipt = GuestStatus & { ticketId: string; eventId: string; re
   action: string; occurredAt: string; message?: GuestMessage };
 
 export type GuestInput = {
-  status: { ticketId?: string };
+  status: { ticketId?: string; challengeRequestId?: string };
   challenge: { email: string; ticketId?: string; requestId: string; locale: 'en' | 'sw' };
   verify: { challengeId: string; code: string; requestId: string };
   create: { subject: string; body: string; requestId: string; expectedBinding: GuestBinding };
