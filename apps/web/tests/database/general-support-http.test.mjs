@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
@@ -10,13 +11,17 @@ const app = fileURLToPath(new URL('../../', import.meta.url));
 const requireApp = createRequire(path.join(app, 'package.json'));
 const ts = requireApp('typescript');
 const { APIError, isAPIError } = requireApp('better-auth/api');
-const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, ReadableStream, AbortController } = globalThis;
+const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, Response, ReadableStream, AbortController } = globalThis;
 const files = ['configuration/authentication-access', 'server/general-support/http-handler',
   'server/general-support/route-handler', 'app/api/general-support/route',
   'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
-  'app/api/general-support/guest/route', 'server/general-support/guest-proof', 'server/general-support/mail-origin'];
+  'app/api/general-support/guest/route', 'server/general-support/guest-proof',
+  'server/general-support/mail-origin',
+  'server/mail-worker/wake-relay', 'app/api/mail-worker/wake/route', 'server/mail-worker/admin-status', 'server/staff-workspace/access'];
 const sourcePaths = files.map(file => [file, path.join(app, 'src', `${file}.ts`)]);
-sourcePaths.push(['mail/config', new URL('../../../../packages/mail/src/config.ts', import.meta.url)]);
+for (const file of ['config', 'wake']) {
+  sourcePaths.push([`mail/${file}`, new URL(`../../../../packages/mail/src/${file}.ts`, import.meta.url)]);
+}
 const source = new Map(await Promise.all(sourcePaths.map(async ([name, file]) => [name,
   ts.transpileModule(await readFile(file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -43,12 +48,12 @@ function transportFixture(profile, environment, immediateDeadline, extraProtecte
   for (const key of [...protectedSettings, ...extraProtectedSettings]) {
     Object.defineProperty(configuration, key, { get() { return assert.fail(`Transport must not read ${key}`); } });
   }
-  function evaluate(file, require) {
+  function evaluate(file, require, fetch = globalThis.fetch) {
     const loaded = { exports: {} };
-    new Function('module', 'exports', 'require', 'process', 'setTimeout', 'clearTimeout', source.get(file))(
+    new Function('module', 'exports', 'require', 'process', 'setTimeout', 'clearTimeout', 'fetch', source.get(file))(
       loaded, loaded.exports, require, { env: configuration }, immediateDeadline ? (callback, delay) => {
         assert.equal(delay, 5000); queueMicrotask(callback); return 0;
-      } : setTimeout, immediateDeadline ? () => {} : clearTimeout);
+      } : setTimeout, immediateDeadline ? () => {} : clearTimeout, fetch);
     return loaded.exports;
   }
   const config = evaluate('configuration/authentication-access', specifier => { assert.equal(specifier, 'node:net'); return { isIP }; });
@@ -419,5 +424,163 @@ describe('Guest proof', () => {
     for (const changed of [{ ...binding, revision: 3 }, { ...binding, ticketId: binding.viewerId }, { ...binding, expiresAt: '2026-11-09T00:31:00.000Z' }]) {
       assert.throws(() => proof.assertGuestBinding(access, changed), error => error.body.code === 'GENERAL_GUEST_CONTEXT_CHANGED');
     }
+  });
+});
+
+describe('Mail worker control', () => {
+  const profile = profiles.deployed;
+  const secret = Buffer.alloc(32, 51).toString('base64');
+  const socketPath = '/private/fixture/worker.sock';
+
+  function relayFixture({ armError = false } = {}) {
+    const environment = { PUBLIC_APP_ORIGIN: profile.origin, MAIL_WAKE_RELAY_SECRET: secret, MAIL_WAKE_SOCKET_PATH: socketPath };
+    const { evaluate, config } = transportFixture('deployed', environment, false, ['MAIL_DELIVERY_KEY', 'AWS_SECRET_ACCESS_KEY']);
+    const mailConfig = evaluate('mail/config', specifier => assert.fail(`Unexpected mail configuration dependency ${specifier}`));
+    let signed;
+    const calls = [];
+    const mail = evaluate('mail/wake', specifier => {
+      if (specifier === './config.js') return mailConfig;
+      if (specifier === 'node:net') return { createConnection() { assert.fail('The HTTP fixture must not dial a socket'); } };
+      if (specifier === 'node:crypto' || specifier === 'node:path') return requireApp(specifier);
+      assert.fail(`Unexpected mail wake dependency ${specifier}`);
+    }, async (url, init) => {
+      assert.equal(url.href, `${profile.origin}${mail.mailWakePath}`);
+      assert.equal(init.method, 'POST');
+      signed = init.headers;
+      return new Response(null, { status: 204 });
+    });
+    const relay = evaluate('server/mail-worker/wake-relay', specifier => {
+      if (specifier === 'server-only') return {};
+      if (specifier === '@/configuration/authentication-access') return config;
+      if (specifier === '@jambo-finance/mail/wake') return {
+        ...mail,
+        async sendMailWorkerArm(target) {
+          calls.push(target);
+          if (armError) throw new Error('PRIVATE_SOCKET_ERROR');
+        },
+      };
+      assert.fail(`Unexpected wake relay dependency ${specifier}`);
+    });
+    const entries = evaluate('app/api/mail-worker/wake/route', specifier => {
+      assert.equal(specifier, '@/server/mail-worker/wake-relay');
+      return relay;
+    });
+    return {
+      calls,
+      async sign() {
+        await mail.requestMailWake({ origin: profile.origin, secret });
+        return signed;
+      },
+      handle(signature, { method = 'POST', route = mail.mailWakePath, body, headers = {} } = {}) {
+        return entries[method](new Request(`${profile.transport}${route}`, {
+          method, body, headers: { host: new URL(profile.origin).host, ...profile.forwarding, ...signature, ...headers },
+        }));
+      },
+    };
+  }
+
+  test('the deployed proxy route accepts one signed empty arm and rejects a replay', async () => {
+    const value = relayFixture(), signed = await value.sign();
+    const response = await value.handle(signed, { body: '' });
+    assert.equal(response.status, 204);
+    assert.equal(await response.text(), '');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal((await value.handle(signed)).status, 404);
+    assert.deepEqual(value.calls, [socketPath]);
+  });
+
+  test('invalid relay requests never arm the worker and a valid socket failure has a fixed response', async () => {
+    const value = relayFixture(), signed = await value.sign();
+    const rejected = [
+      {},
+      { ...signed, 'x-mail-wake-signature': '0'.repeat(64) },
+      { ...signed, 'x-mail-wake-time': '1000000000000' },
+    ];
+    for (const signature of rejected) assert.equal((await value.handle(signature)).status, 404);
+    for (const options of [
+      { body: '{}' }, { method: 'GET' }, { method: 'OPTIONS' }, { route: '/api/mail-worker/wake?other=1' },
+      { headers: { origin: 'https://foreign.invalid' } }, { headers: { 'sec-fetch-site': 'cross-site' } },
+    ]) assert.equal((await value.handle(signed, options)).status, 404);
+    assert.deepEqual(value.calls, []);
+
+    const unavailable = relayFixture({ armError: true });
+    const response = await unavailable.handle(await unavailable.sign());
+    assert.equal(response.status, 503);
+    assert.equal(await response.text(), '');
+    assert.deepEqual(unavailable.calls, [socketPath]);
+  });
+
+  function adminFixture({ userId, role = 'admin', revokeOnRead = false }) {
+    const { evaluate } = transportFixture('deployed', { MAIL_WAKE_SOCKET_PATH: socketPath }, false, ['MAIL_DELIVERY_KEY']);
+    const user = { id: Symbol() }, workspaceMembership = { userId: Symbol() };
+    const membership = { role, state: 'active' }, reads = [];
+    const transaction = {
+      async execute() {},
+      select() {
+        return { from: table => ({ where: () => ({ async for(mode) {
+          assert.equal(mode, 'share');
+          return table === workspaceMembership ? [membership] : [];
+        } }) }) };
+      },
+    };
+    const access = evaluate('server/staff-workspace/access', specifier => {
+      switch (specifier) {
+        case 'server-only': return {};
+        case 'better-auth/api': return { isAPIError };
+        case 'drizzle-orm': return { eq() {}, sql() {} };
+        case '../../database/authentication': return { user };
+        case '../../database/audit-events': return {};
+        case '../../database/staff-workspace': return { workspaceMembership };
+        case '../../database/staff-access':
+        case '../staff-session/policy-selection':
+        case '../general-support/capabilities': return {};
+        case '../authentication/current-session': return {
+          async resolveCurrentSession(headers) {
+            assert.equal(headers.get('cookie'), `synthetic=${userId}`);
+            return { userId };
+          },
+        };
+        case '../authentication/session-access': return {
+          async recheckSessionAccess(db, binding) {
+            assert.equal(db, transaction); assert.equal(binding.userId, userId);
+            return { policy: role };
+          },
+        };
+        case '../staff-session/founder-evidence': return { async hasRetainedFounderEvidence() { return role === 'admin'; } };
+        case '../database': return { getDatabase: () => ({ transaction: work => work(transaction) }) };
+        case './validation': return { fail(code, status = 'FORBIDDEN') { throw new APIError(status, { code }); } };
+        default: assert.fail(`Unexpected Workspace dependency ${specifier}`);
+      }
+    });
+    const snapshot = { phase: 'idle', concurrency: 2, sendStartsPerSecond: 1,
+      observedAt: null, queuedCount: null, oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
+    const status = evaluate('server/mail-worker/admin-status', specifier => {
+      if (specifier === 'server-only') return {};
+      if (specifier === '../staff-workspace/access') return access;
+      if (specifier === '@jambo-finance/mail/wake') return {
+        async readMailWorkerSnapshot(target) {
+          reads.push(target);
+          if (revokeOnRead) membership.state = 'revoked';
+          return snapshot;
+        },
+      };
+      assert.fail(`Unexpected Admin status dependency ${specifier}`);
+    });
+    return { snapshot, reads, read: () => status.readAdminMailWorkerStatus(new Headers({ cookie: `synthetic=${userId}` })) };
+  }
+
+  test('both current Admins may read, while ordinary Staff or a revocation during the read cannot receive the snapshot', async () => {
+    for (const userId of ['first-admin', 'second-admin']) {
+      const value = adminFixture({ userId });
+      assert.deepEqual(await value.read(), value.snapshot);
+      assert.deepEqual(value.reads, [socketPath]);
+    }
+    const staff = adminFixture({ userId: 'ordinary-staff', role: 'staff' });
+    await assert.rejects(staff.read, error => error.body.code === 'WORKSPACE_ADMIN_REQUIRED');
+    assert.deepEqual(staff.reads, []);
+
+    const revoked = adminFixture({ userId: 'revoked-admin', revokeOnRead: true });
+    await assert.rejects(revoked.read, error => error.body.code === 'WORKSPACE_REQUIRED');
+    assert.deepEqual(revoked.reads, [socketPath]);
   });
 });

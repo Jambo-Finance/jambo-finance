@@ -119,6 +119,7 @@ const webSuites = {
       'signed-in': 'Signed-in support HTTP',
       guest: 'Guest support HTTP',
       'guest-proof': 'Guest proof',
+      'mail-worker': 'Mail worker control',
       'mail-origin': 'Mail origin',
     },
   },

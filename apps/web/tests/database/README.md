@@ -38,7 +38,7 @@ and revoked case access. The list makes no intake writes.
 | `tax-filing-case-migrations.test.mjs` | Populated 0004→0005→0006 rename/data/physical identity/grant preservation and atomic rollback/retry. |
 | `tax-filing-case-services.test.mjs` | `Client writes`, `Staff writes`, `Inbox` and `Support team` cover Case services. `Conversation facade`, `Staff route` and `Account route` use native cookies and restricted disposable logins. `HTTP transport` uses synthetic dependencies. |
 | `general-support-services.test.mjs` | `Signed-in service` and `Guest service` cover admission and proof. `Base schema` and `Guest schema` check generated constraints. `Delivery`, `Notifications` and `Supervised worker` exercise durable mail with a fake provider. |
-| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, `Guest proof` and `Mail origin` cover transport, proof and outbound portal configuration. |
+| `general-support-http.test.mjs` | Offline `Signed-in support HTTP`, `Guest support HTTP`, `Guest proof`, `Mail origin` and `Mail worker control` sections cover the HTTP, proof, relay, and Admin access boundaries. |
 | `support-mail-migrations.test.mjs` | Registered schema and populated upgrade checks, followed by the historical General Support draft and General mail draft. Each populated rehearsal owns its private cluster. |
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
 | `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
@@ -48,6 +48,8 @@ and revoked case access. The list makes no intake writes.
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
 | Neon profile/preflight/release tests | Pure grant profile plus owned-fixture TLS/schema/ACL/release behavior; not blanket remote acceptance. |
+
+Run `pnpm test support-http mail-worker` from the repository root after installing the workspace dependencies. The section verifies signed wake admission, replay and proxy rejection, and current Admin-only access to the worker snapshot using in-memory fixtures.
 
 From the repository root, use the terminal menu or pass a suite and section name.
 The Case database suite needs the disposable server tools described above.
