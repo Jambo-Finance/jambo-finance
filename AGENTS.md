@@ -144,6 +144,13 @@ Generate an archive only on request. Publication is separate.
 <a id="cleanup-after-each-agent-run"></a>
 ## Checks, documentation and cleanup
 
+- Each chat may maintain at most one lightweight, readable, searchable text
+  file in total and one test file. Put its documentation, instructions,
+  decisions, checks and dated text evidence under named headings in that one
+  file. Reuse a suitable file with a name that identifies the feature and
+  workstream. Use a text format for the maintained record. Record the chat
+  title or ID and maintained paths on the execution board. Put shared material
+  in named sections of the existing owners' guides and suites.
 - Extend the owning `.test.mjs` with named sections and reuse fixtures where
   setup fits. Keep one page suite per top-level URL family after locale. The
   `/account` suite includes its child routes, locales and record IDs. Keep
@@ -154,8 +161,9 @@ Generate an archive only on request. Publication is separate.
   command, prerequisites and expected result in the owning guide.
 - Extend the owning guide or rule before creating another. Index page docs by
   top-level URL family, with named child sections and links to shared guides.
-  Replace superseded instructions in the same edit. Put active status on the
-  board, standing policy in its guide and dated evidence in its original record.
+  Replace superseded instructions in the same edit. Keep active status on the
+  board, standing policy in its owning guide and unique historical evidence in
+  its referenced record.
 - Use proportionate, like-for-like checks and report limits. See the
   [performance and evidence targets](docs/JAMBO_MVP_LIVING_GUIDE.md#86-nonfunctional-acceptance-targets).
   Keep builds/CI independent of excluded `docs/`; supply the local reference pack
