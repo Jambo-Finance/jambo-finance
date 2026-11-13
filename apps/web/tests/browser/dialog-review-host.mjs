@@ -23,7 +23,7 @@ const {locale}=await params;return <html lang={locale==='sw'?'sw-TZ':'en'} class
 import Fixture from ${JSON.stringify(fixtureFile)};
 import {getAuthenticationMessages} from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw';view:string}>}){
-const {locale,view}=await params;if(!['en','sw'].includes(locale)||!['case','recovery','reauth','sign-in','registration','forgot-password','reset-password'].includes(view))notFound();
+const {locale,view}=await params;if(!['en','sw'].includes(locale)||!['recovery','reauth','sign-in','registration','forgot-password','reset-password'].includes(view))notFound();
 return <Fixture locale={locale} view={view} origin=${JSON.stringify(publicOrigin)} messages={await getAuthenticationMessages(locale)}/>;}`);
   const status = path.join(appDirectory, 'api/onboarding/status');
   await mkdir(status, { recursive: true });

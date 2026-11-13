@@ -15,7 +15,6 @@ import { OnboardingScreenContent } from '@/features/authentication/screens';
 import { ReauthenticationDialog } from '@/features/authentication/reauthentication-dialog';
 import type { AuthenticationMessages } from '@/features/authentication/messages';
 import type { Locale } from '@/localization/routing';
-import CaseFixture from './case-conversation-fixture';
 import en from '../../message-catalogs/en.json';
 import sw from '../../message-catalogs/sw.json';
 import recoveryEn from '../../message-catalogs/authentication/recovery-codes/en.json';
@@ -130,7 +129,7 @@ export default function DialogReviewFixture({ locale, origin, messages, view }: 
   const [intent, setIntent] = useState(0);
   const catalog = { en, sw }[locale];
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={null}><ThemeProvider>
-    {view === 'case' ? <CaseFixture /> : view === 'recovery' ? <RecoveryFixture locale={locale} />
+    {view === 'recovery' ? <RecoveryFixture locale={locale} />
       : view === 'sign-in' || view === 'registration' ? <AuthenticationPageFixture locale={locale} origin={origin} messages={messages} view={view} />
       : view === 'forgot-password' || view === 'reset-password' ? <PasswordResetPageFixture locale={locale} origin={origin} view={view} />
       : <main><p>Synthetic dialog review. No account or authentication changes occur.</p>
