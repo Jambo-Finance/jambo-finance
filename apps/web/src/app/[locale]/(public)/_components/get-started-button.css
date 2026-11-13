@@ -14,7 +14,10 @@
   letter-spacing: 0;
   text-align: start;
 }
-.jambo-finance-get-started-button > span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.jambo-finance-get-started-label { display: grid; min-width: 0; align-items: center; white-space: normal; overflow-wrap: anywhere; }
+/* All localized entry labels size the same slot, including when the longest one wraps. */
+.jambo-finance-get-started-label > span { grid-area: 1 / 1; }
+.jambo-finance-get-started-label > [aria-hidden="true"] { visibility: hidden; }
 @media (max-width: 650px) {
   .jambo-finance-get-started-button { font-size: 1.1875rem; padding: .9375rem 1.375rem; }
 }

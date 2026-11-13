@@ -58,7 +58,11 @@ function fixture() {
     return ['Hero signup helper', 'Closing signup helper'].map(registrationHelper => {
       const [control, helper] = GetStartedButton({ registrationHelper }).props.children;
       const link = control.props.children.props.children;
-      return { href: link.props.href, label: link.props.children[0].props.children, signupHidden: Boolean(helper.props['aria-hidden']) };
+      const labelOptions = link.props.children[0].props.children;
+      assert.deepEqual(labelOptions.map(option => option.props.children), Object.values(labels));
+      const visibleLabels = labelOptions.filter(option => !option.props['aria-hidden']);
+      assert.equal(visibleLabels.length, 1);
+      return { href: link.props.href, label: visibleLabels[0].props.children, signupHidden: Boolean(helper.props['aria-hidden']) };
     });
   }
   buttons();
