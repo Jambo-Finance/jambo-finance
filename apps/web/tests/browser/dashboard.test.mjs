@@ -6,7 +6,7 @@ import { describe, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 
-async function compileSource(file) {
+async function compileEvaluator(file) {
   const ts = createRequire(import.meta.url)('typescript');
   const source = await readFile(new URL(`../../src/${file}`, import.meta.url), 'utf8');
   const { outputText } = ts.transpileModule(source, {
@@ -15,13 +15,17 @@ async function compileSource(file) {
       module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX,
     },
   });
-  const evaluate = new Function('module', 'exports', 'require', outputText);
+  return new Function('module', 'exports', 'require', 'fetch', outputText);
+}
+
+async function compileSource(file) {
+  const evaluate = await compileEvaluator(file);
   return imports => {
     const entry = { exports: {} };
     evaluate(entry, entry.exports, name => {
       assert.ok(Object.hasOwn(imports, name), `Unexpected import: ${name}`);
       return imports[name];
-    });
+    }, globalThis.fetch);
     return entry.exports;
   };
 }
@@ -472,7 +476,6 @@ function assertDashboardHidden(controller) {
 }
 
 async function dashboardFixtures() {
-  const ts = createRequire(import.meta.url)('typescript');
   const modules = await Promise.all([
     'client-account/controller',
     'client-account/account-client',
@@ -486,13 +489,7 @@ async function dashboardFixtures() {
     'authentication/continuation',
     'tax-filing-cases/client-routes',
     '../lib/route-identifiers',
-  ].map(async name => {
-    const source = await readFile(new URL(`../../src/features/${name}.ts`, import.meta.url), 'utf8');
-    const { outputText } = ts.transpileModule(source, {
-      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-    });
-    return [name, new Function('module', 'exports', 'require', 'fetch', outputText)];
-  }));
+  ].map(async name => [name, await compileEvaluator(`features/${name}.ts`)]));
   const compiled = new Map(modules);
   function load(fetch = () => assert.fail('Unexpected Dashboard network request')) {
     const cache = new Map();
