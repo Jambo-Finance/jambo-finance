@@ -21,15 +21,22 @@ role/database/data directory before DDL, and stops its own server before removal
 A failed shutdown retains the directory. Abrupt termination may require inspecting
 the reported fixture; never delete an uncertain live cluster.
 
-The Dashboard progress assertions extend the intake suite. With matching
-PostgreSQL 18 server tools configured, run this from `apps/web`:
+The registered chain and intake suites require actual PostgreSQL18 server tools
+to match the development target. Set `TAX_FILING_CASE_SCHEMA_POSTGRES_BIN` to an
+existing directory containing `postgres`, `initdb` and `pg_ctl`, then run:
 
 ```sh
-pnpm exec node --test --test-concurrency=1 tests/database/tax-filing-case-intake.test.mjs
+pnpm exec node --test --test-concurrency=1 tests/database/migration-chain.test.mjs tests/database/tax-filing-case-intake.test.mjs
 ```
 
-The suite checks the opt-in count with the legacy list, saved zero dependents
-and revoked case access. The list makes no intake writes.
+The intake checks exercise the Dashboard's opt-in progress count with the
+legacy draft list, saved zero dependents and revoked case access. Counts include
+only persisted answers and the list makes no intake writes.
+
+A PostgreSQL18 `psql`/`pg_dump` installation alone does not supply a matching
+server; an installed PostgreSQL17 server is not a substitute for this rehearsal.
+Tests do not download or install tools. The operator-local tool prefix and its
+provenance are recorded in `docs/output/client-account-c1-2026-11-09/postgres18-tooling.json`.
 
 | Suite/family | Distinct purpose |
 |---|---|
@@ -50,6 +57,18 @@ and revoked case access. The list makes no intake writes.
 | Neon profile/preflight/release tests | Pure grant profile plus owned-fixture TLS/schema/ACL/release behavior; not blanket remote acceptance. |
 
 Run `pnpm test support-http mail-worker` from the repository root after installing the workspace dependencies. The section verifies signed wake admission, replay and proxy rejection, and current Admin-only access to the worker snapshot using in-memory fixtures.
+
+To run the Staff migration and Identity review checks from `apps/web`:
+
+```sh
+pnpm exec node --test --test-concurrency=1 \
+  tests/database/staff-workspace-migration-command.test.mjs \
+  tests/database/identity-review-services.test.mjs
+```
+
+Both suites use disposable PostgreSQL. Staff uses the reviewed 0009 source hashes
+and a copy of the matching configuration and journal. Identity review applies
+its draft to the reviewed 0010 baseline.
 
 From the repository root, use the terminal menu or pass a suite and section name.
 The Case database suite needs the disposable server tools described above.
@@ -93,9 +112,7 @@ installation to preserve synthetic records and leave the registered files intact
 
 Run `pnpm test cases` for all eight Case sections. The seven native sections
 start and close their own fixtures. `cases http` needs only the workspace
-dependencies.
-
-From `apps/web`, choose a file and pass a section name as plain text:
+dependencies. From `apps/web`, Node also accepts plain section names:
 
 ```sh
 pnpm exec node --test --test-name-pattern='Client writes' tests/database/tax-filing-case-services.test.mjs
@@ -103,25 +120,8 @@ pnpm exec node --test --test-name-pattern='Guest service' tests/database/general
 pnpm exec node --test --test-name-pattern='Provisioning' tests/database/staff-workspace-services.test.mjs
 ```
 
-Omit the name filter to run every check in that suite. Each PostgreSQL section
-creates and closes its own fixture. Select `Runtime profile definitions` in the
-Staff suite for the offline grant comparison.
-
-From `apps/web`, rehearse the reviewed Staff Workspace migration 0009 with the
-PostgreSQL server tools:
-
-```sh
-pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-migration-command.test.mjs
-```
-
-From `apps/web`, run Identity review with the PostgreSQL 18 server tools:
-
-```sh
-pnpm exec node --test --test-concurrency=1 tests/database/identity-review-services.test.mjs
-```
-
-The suite first checks Intake on the registered 0010 baseline. It applies the
-Identity review draft only inside the disposable fixture for the remaining checks.
+Omit the name filter to run every check in that suite. Select
+`Runtime profile definitions` in the Staff suite for the offline grant comparison.
 
 Run the consolidated Case, General Support and Staff suites serially with the
 existing server tools and compiled mail and worker packages:
