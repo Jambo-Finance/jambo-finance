@@ -52,6 +52,35 @@ test('Admin warning uses the server-selected29-minute deadline while eight-hour 
   assert.equal(f.calls.activity.length, 0); f.controller.dispose();
 });
 
+test('a brief Admin background interval preserves timing and waits for current policy before reveal', async () => {
+  const gate = deferred(); let reads = 0;
+  const adminStatus = elapsed => status(elapsed, {
+    policy: 'admin', warningAt: iso(1_740_000), idleExpiresAt: iso(1_800_000),
+  });
+  const f = fixture({ status: async () => ++reads === 1 ? adminStatus(0) : gate.promise });
+  try {
+    await f.controller.resume();
+    assert.equal(f.controller.getSnapshot().phase, 'ready');
+    f.controller.conceal(); f.clock.value = 5_000;
+    assert.equal(f.controller.getSnapshot().phase, 'concealed');
+    await f.controller.tick(); await f.controller.keepWorking();
+    assert.equal(reads, 1, 'The hidden interval neither renews activity nor reads protected state.');
+    const restoring = f.controller.resume();
+    assert.equal(f.controller.getSnapshot().phase, 'checking');
+    assert.equal(f.controller.getSnapshot().sessionRequired, false);
+    gate.resolve(adminStatus(5_000)); await restoring;
+    const current = f.controller.getSnapshot();
+    assert.equal(reads, 2);
+    assert.equal(current.phase, 'ready'); assert.equal(current.status.policy, 'admin');
+    assert.equal(current.status.signInId, groupA);
+    assert.equal(current.status.warningAt, iso(1_740_000));
+    assert.equal(current.status.idleExpiresAt, iso(1_800_000));
+    assert.equal(current.status.absoluteExpiresAt, iso(28_800_000));
+    assert.equal(f.controller.nextCheckDelay(), 1_735_000);
+    assert.equal(f.calls.activity.length, 0); assert.equal(f.calls.lock.length, 0);
+  } finally { f.controller.dispose(); }
+});
+
 test('expiry conceals synchronously and reads shared state instead of locking another active tab', async () => {
   const gate = deferred(); let reads = 0;
   const f = fixture({ status: async () => ++reads === 1 ? status() : gate.promise });

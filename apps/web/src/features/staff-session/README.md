@@ -45,6 +45,11 @@ The controller and callbacks are client-side objects, not Server Component props
   restoration reads current access; a brief hidden tab does not sign out. Trusted
   foreground key/pointer/submit events are debounced30s. Polling and autosave never
   renew activity. Native reauthentication is requested through the host callback.
+- The shared reauthentication dialog suspends on hidden/page-hide events without
+  cancelling its native sign-in challenge. Its host conceals/aborts resource
+  admission; a completed native receipt waits for foreground access checks.
+  Explicit Close still cancels that visible intent. Backgrounding does not extend
+  the challenge lifetime or bypass current native/session/resource checks.
 - A BroadcastChannel carries only an empty `changed` hint. Peers perform their own
   server read; the hint cannot select a session, renew activity or grant access.
   The change is published synchronously before Auth-driven panel cleanup.
