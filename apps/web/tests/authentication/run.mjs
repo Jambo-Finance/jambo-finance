@@ -85,6 +85,7 @@ const webSuites = {
       'signed-in-controller': 'Signed-in controller',
       'signed-in-http-client': 'Signed-in HTTP client',
     },
+    browserSections: { 'browser-guest-flows': 'Guest support flows in the browser' },
   },
   identity: {
     label: 'Identity review',
@@ -242,7 +243,9 @@ async function runWeb(args) {
     const selection = browserSection === 'browser' ? 'all' : browserSection.slice('browser-'.length);
     const browserArgs = selection === 'auth-access-layout'
       ? ['tests/browser/auth-session-browser.mjs', '--run', '--access-layout']
-      : ['tests/browser/client-account-browser.mjs', '--run', selection];
+      : selection === 'guest-flows'
+        ? ['tests/browser/general-support-guest-render.mjs', '--run', '--flows-only']
+        : ['tests/browser/client-account-browser.mjs', '--run', selection];
     const result = spawnSync(process.execPath, browserArgs,
       { cwd: app, stdio: 'inherit' });
     if (result.error) throw result.error;

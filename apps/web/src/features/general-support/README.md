@@ -136,6 +136,10 @@ server status before revealing it. An absolute local deadline conceals expired
 proof. Cross-tab messages carry only a generic change signal and require a fresh
 status check, without sharing codes or content.
 
+During readmission the guest page keeps the last admitted body height and uses
+a static skeleton in that space. A visitor scrolled into the thread can still
+see the pending state. The skeleton contains no ticket facts or actions.
+
 An uncertain write retains its exact immutable command for explicit retry. A
 confirmed write whose refresh fails remains confirmed. Loaded history and known
 acknowledgements stay visible with an explicit gap/load-more state. No drafts or
@@ -149,6 +153,13 @@ bootstraps an anonymous cookie before accepting a new email. Exact retry stays
 bound to the original proof generation. The public catalog owns metadata and
 accessible labels. Metadata carries no email address, ticket reference, code
 or proof data.
+
+### Guest timing checks
+
+From the repository root, run `pnpm test support browser-guest-flows` with
+the workspace dependencies and Chrome installed. The isolated loopback
+fixture holds contact admission and tab readmission in both languages and
+checks that private content stays concealed while the layout holds its space.
 
 ## Guest proof and durable notifications
 

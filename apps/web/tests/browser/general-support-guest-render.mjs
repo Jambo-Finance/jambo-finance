@@ -1,7 +1,7 @@
 /* global document, localStorage, sessionStorage, location, BroadcastChannel, innerWidth, getComputedStyle */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { access, mkdir, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import process from 'node:process';
@@ -14,7 +14,7 @@ const app = fileURLToPath(new URL('../../', import.meta.url));
 const root = path.resolve(app, '../..');
 const fixtureFile = fileURLToPath(new URL('./general-support-guest-fixture.tsx', import.meta.url));
 const timing = process.argv.includes('--performance');
-const output = path.join(root, 'docs/output/general-support-foundation-2026-11-08', timing ? 'g1c-guest-browser-performance' : 'g1c-guest-browser');
+const outputRoot = path.join(root, 'docs/output/general-support-foundation-2026-11-08', timing ? 'g1c-guest-browser-performance' : 'g1c-guest-browser');
 const { AbortSignal, Buffer, fetch } = globalThis;
 const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;
@@ -23,11 +23,12 @@ const contactEmail = 'form[name="general-support-guest-contact"] input[name="ema
 const codeField = 'form[name="general-support-guest-code"] input[name="code"]';
 const createForm = 'form[name="general-support-guest-create"]';
 const replyForm = 'form[name="general-support-guest-reply"]';
+const formerAccessNotice = 'Checking access…';
 const measurementTimeoutMs = 8000;
 const catalog = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale,
   JSON.parse(await readFile(path.join(app, `message-catalogs/general-support/guest/${locale}.json`), 'utf8'))])));
 const sourceFolders = ['src/features/general-support', 'src/components/public', 'src/components/controls', 'src/components/branding',
-  'src/components/navigation', 'src/components/theme', 'src/localization', 'message-catalogs/general-support/guest', 'message-catalogs/general-support/entry'];
+  'src/components/feedback', 'src/components/navigation', 'src/components/theme', 'src/localization', 'message-catalogs/general-support'];
 async function hashes() {
   const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
     'tests/browser/general-support-guest-render.mjs', 'tests/browser/general-support-guest-fixture.tsx', 'tests/browser/workspace-host.mjs',
@@ -74,7 +75,7 @@ function backend(initial = 'required') {
   const date = milliseconds => new Date(Date.now() + milliseconds).toISOString();
   const state = { binding: initial === 'compose' || initial === 'ticket' ? { viewerId: identifier(1), ticketId: id, revision: 1, expiresAt: date(1800000) } : null,
     challenge: initial === 'challenge' ? { id: identifier(2), expiresAt: date(600000), resendAt: date(60000) } : null,
-    created: initial === 'ticket', nonce: false, wrong: 0, nextWrite: 'normal', failRead: false, readGate: null };
+    created: initial === 'ticket', nonce: false, wrong: 0, nextWrite: 'normal', failRead: false, readGate: null, statusGate: null };
   const calls = [], bodies = [], receipts = new Map();
   const ticket = { id, subject: 'I need help opening account settings', status: 'open', revision: 1,
     requester: { fullName: null, role: 'guest' }, assignee: null, createdAt: date(-120000), updatedAt: date(-60000), resolvedAt: null };
@@ -99,6 +100,7 @@ function backend(initial = 'required') {
     const reply = data => ({ value: { data }, status: 200 });
     const fail = (code, status = 503) => ({ value: { code }, status });
     if (operation === 'status') {
+      if (state.statusGate) await state.statusGate.promise;
       if (state.binding && Date.parse(state.binding.expiresAt) <= Date.now()) { state.binding = null; state.challenge = null; }
       if (input.includeThread === true && state.created && state.binding?.ticketId === input.ticketId && input.ticketId === ticket.id) {
         return reply(await view({}));
@@ -184,6 +186,23 @@ function threadReady({ pathname, minimumMessages = 1, message }) {
   return document.visibilityState === 'visible' && location.pathname === pathname && !!field && !field.disabled
     && !field.closest('[hidden],[inert]') && !!field.getClientRects().length && messages.length >= minimumMessages
     && (message === undefined || [...messages].some(node => node.textContent === message));
+}
+function guestAccessGeometry() {
+  const rect = selector => {
+    const box = document.querySelector(selector).getBoundingClientRect();
+    return [box.x, box.y, box.width, box.height].map(Math.round);
+  };
+  return { scroll: Math.round(globalThis.scrollY), heading: rect('.guest-support-heading'),
+    home: rect('.guest-support-flow > .support-back'), footer: rect('.public-footer') };
+}
+function recordGuestLayoutShifts() {
+  const entries = [];
+  const record = list => entries.push(...list.map(entry => ({ time: entry.startTime, value: entry.value, recentInput: entry.hadRecentInput })));
+  const observer = new globalThis.PerformanceObserver(list => record(list.getEntries()));
+  observer.observe({ type: 'layout-shift' });
+  globalThis.fixtureGuestLayoutShifts = () => {
+    record(observer.takeRecords()); observer.disconnect(); return entries;
+  };
 }
 async function coverPage(browser, page) {
   await page.send('Page.bringToFront');
@@ -297,7 +316,10 @@ async function collectPerformance({ browser, scenario, publicOrigin, measurement
   measurements.summary = summarizeMeasurements(measurements.samples);
 }
 async function run({ publicOrigin, child, temporaryDirectory }) {
-  await mkdir(output, { recursive: true }); const before = await hashes();
+  await mkdir(outputRoot, { recursive: true });
+  const output = await mkdtemp(path.join(outputRoot, 'run-'));
+  process.stdout.write(`Guest browser evidence: ${output}\n`);
+  const before = await hashes();
   const receipt = { scope: 'Actual public guest route/chrome/controller/client with synthetic HTTP DTOs only.',
     limits: ['No real cookie/proof, native Auth, SES delivery, retained data, provider or deployment.',
       'Return checks use actual Chrome tab visibility. Shorter remaining-access DTOs are synthetic.',
@@ -425,9 +447,33 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
       }
     }
     if (!timing && !process.argv.includes('--screens-only')) {
+      async function checkColdContact(current, locale, width, height) {
+        const contactAdmission = deferred();
+        current.model.state.statusGate = contactAdmission;
+        try {
+          await current.goto(`/${locale}/support`);
+          await waitFor(current.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="contact"]'));
+          assert.equal(await current.page.eval(({ notice, field }) => !document.body.innerText.includes(notice)
+            && !document.querySelector(field), { notice: formerAccessNotice, field: contactEmail }), true);
+          await current.page.eval(async () => { await document.fonts.ready; });
+          await current.page.eval(recordGuestLayoutShifts);
+          const contactPending = await current.page.eval(guestAccessGeometry);
+          current.model.state.statusGate = null; contactAdmission.resolve();
+          await waitFor(current.page, () => !!document.querySelector('form[name="general-support-guest-contact"]'));
+          const contactReady = await current.page.eval(guestAccessGeometry);
+          const contactShifts = await current.page.eval(() => globalThis.fixtureGuestLayoutShifts());
+          assert.deepEqual(contactReady, contactPending);
+          assert.deepEqual(contactShifts, []);
+          receipt.flows.push({ name: 'held initial guest admission resolves to the contact form', locale, width, height,
+            layoutShifts: contactShifts });
+        } finally { current.model.state.statusGate = null; contactAdmission.resolve(); }
+      }
+      const desktopContact = await scenario('required', 'dark', 1440, 900);
+      try { await checkColdContact(desktopContact, 'sw', 1440, 900); }
+      finally { await desktopContact.close(); }
       const created = await scenario('required', 'light', 390, 844);
       try {
-        await created.goto('/en/support'); await waitFor(created.page, () => !!document.querySelector('form[name="general-support-guest-contact"]'));
+        await checkColdContact(created, 'en', 390, 844);
         await type(created.page, 'input[name="email"]', 'guest@example.invalid'); await clickText(created.page, catalog.en.sendCode);
         await waitFor(created.page, () => document.activeElement?.matches('input[name="code"]'));
         assert.equal(await created.page.eval(text => [...document.querySelectorAll('button')].find(node => node.textContent.trim() === text)?.disabled, catalog.en.resend), true);
@@ -483,6 +529,77 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
         await waitFor(expiry.page, () => document.body.innerText.includes('The account settings page did not load.'));
         receipt.flows.push({ name: 'remaining-access expiry conceals facts; status bootstraps exact-reference re-verification without deleting the saved request' });
       } finally { await expiry.close(); }
+      for (const [locale, theme, width, height] of [['en', 'light', 1440, 900], ['sw', 'dark', 390, 844]]) {
+        const current = await scenario('ticket', theme, width, height);
+        const pathname = `/${locale}/support/${id}`;
+        for (let index = 3; index <= 14; index++) current.model.messages.push({ ...current.model.messages[1],
+          id: identifier(index + 100), number: String(index), body: `Synthetic thread message ${index}` });
+        const screenshot = async phase => {
+          const filename = `guest-return-${locale}-${width}-${phase}.png`;
+          await current.page.screenshot({ path: path.join(output, filename), format: 'png' });
+          receipt.screenshots.push({ filename, locale, theme, width, height, phase });
+        };
+        let covering;
+        try {
+          await current.goto(pathname);
+          await waitFor(current.page, threadReady, { pathname, minimumMessages: 14 });
+          await current.page.eval(async () => {
+            await document.fonts.ready;
+            globalThis.scrollTo(0, 800);
+            await new Promise(resolve => globalThis.requestAnimationFrame(() => globalThis.requestAnimationFrame(resolve)));
+          });
+          const admitted = await current.page.eval(guestAccessGeometry);
+          assert.equal(admitted.scroll, 800);
+          await screenshot('before');
+          await current.page.eval(recordGuestLayoutShifts);
+          await current.page.eval(() => {
+            const frames = [];
+            let sawHide = false, returned = false, admissionReleased = false, frame;
+            const visibility = () => { if (document.hidden) sawHide = true; else if (sawHide) returned = true; };
+            document.addEventListener('visibilitychange', visibility);
+            const sample = () => {
+              if (returned && !document.hidden && !admissionReleased) {
+                const pending = document.querySelector('[data-guest-support-skeleton]');
+                const box = pending?.getBoundingClientRect();
+                frames.push({ pending: Boolean(box?.height && box.bottom > 0 && box.top < globalThis.innerHeight),
+                  protected: !!document.querySelector('.support-message-body, form[name="general-support-guest-reply"]'),
+                  scroll: Math.round(globalThis.scrollY) });
+              }
+              frame = globalThis.requestAnimationFrame(sample);
+            };
+            frame = globalThis.requestAnimationFrame(sample);
+            globalThis.fixtureGuestRelease = () => { admissionReleased = true; };
+            globalThis.fixtureGuestAccess = () => {
+              globalThis.cancelAnimationFrame(frame);
+              document.removeEventListener('visibilitychange', visibility);
+              return frames;
+            };
+          });
+          covering = await coverPage(browser, current.page);
+          const beforeReturn = current.model.calls.length;
+          const entered = deferred(), gate = { ...deferred(), entered };
+          current.model.state.readGate = gate;
+          await current.page.send('Page.bringToFront');
+          await Promise.race([entered.promise, delay(measurementTimeoutMs, null, { ref: false }).then(() => assert.fail('Returned read did not reach the fixture gate.'))]);
+          await waitFor(current.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="thread"]'));
+          await delay(700);
+          assert.deepEqual(await current.page.eval(guestAccessGeometry), admitted);
+          assert.equal(await current.page.eval(() => document.activeElement?.closest('[hidden],[inert]') !== null), false);
+          await screenshot('pending');
+          await current.page.eval(() => globalThis.fixtureGuestRelease());
+          current.model.state.readGate = null; gate.resolve();
+          await waitFor(current.page, threadReady, { pathname, minimumMessages: 14 });
+          assert.deepEqual(await current.page.eval(guestAccessGeometry), admitted);
+          await screenshot('restored');
+          const { entries, frames } = await current.page.eval(() => ({ entries: globalThis.fixtureGuestLayoutShifts(),
+            frames: globalThis.fixtureGuestAccess() }));
+          assert.deepEqual(entries, []);
+          assert.ok(frames.length > 1 && frames.every(frame => frame.pending && !frame.protected && frame.scroll === admitted.scroll), JSON.stringify(frames));
+          assert.deepEqual(current.model.calls.slice(beforeReturn).map(call => call.operation), ['status']);
+          receipt.flows.push({ name: 'slow real tab return preserves guest thread scroll and chrome through fresh proof', locale, width, height,
+            observedFrames: frames.length, layoutShifts: entries });
+        } finally { await covering?.close(); await current.close(); }
+      }
       const hidden = await scenario('ticket');
       try {
         await hidden.goto('/en/support/' + id); await waitFor(hidden.page, () => !!document.querySelector('form[name="general-support-guest-reply"]'));
@@ -501,7 +618,8 @@ async function run({ publicOrigin, child, temporaryDirectory }) {
           const beforeReturn = hidden.model.calls.length;
           await hidden.page.send('Page.bringToFront');
           await Promise.race([entered.promise, delay(measurementTimeoutMs, null, { ref: false }).then(() => assert.fail('Returned read did not reach the fixture gate.'))]);
-          await delay(50);
+          await waitFor(hidden.page, () => !!document.querySelector('[aria-busy="true"] [data-guest-support-skeleton="thread"]'));
+          assert.equal(await hidden.page.eval(notice => document.body.innerText.includes(notice), formerAccessNotice), false);
           assert.deepEqual(hidden.model.calls.slice(beforeReturn).map(call => [call.operation, call.input.ticketId, call.input.includeThread]), [['status', id, true]]);
           assert.equal(await hidden.page.eval(() => !!document.querySelector('form[name="general-support-guest-reply"]')), false);
           hidden.model.state.binding = { ...hidden.model.state.binding, ticketId: otherId, revision: 2 };

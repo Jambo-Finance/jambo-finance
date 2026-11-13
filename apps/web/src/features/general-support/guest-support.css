@@ -1,6 +1,8 @@
 .guest-support-page { min-block-size: 100dvh; background: var(--background); color: var(--foreground); }
 .guest-support-main { inline-size: min(100%, 62rem); margin-inline: auto; padding: clamp(1.25rem, 4vw, 3rem); padding-block-end: 4rem; }
 .guest-support-flow { min-inline-size: 0; }
+.guest-support-content[data-pending] { block-size: var(--guest-support-content-height, auto); overflow: clip; overflow-anchor: none; }
+.guest-support-content[data-pending] > [data-guest-support-skeleton] { position: sticky; inset-block-start: 1rem; }
 .guest-support-heading { display: grid; gap: .875rem; margin-block-end: .5rem; }
 .guest-support-heading p { max-inline-size: 65ch; }
 .guest-support-step { display: grid; gap: 1.125rem; min-inline-size: 0; }
