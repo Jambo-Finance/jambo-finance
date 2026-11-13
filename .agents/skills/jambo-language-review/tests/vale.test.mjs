@@ -45,18 +45,18 @@ const installed=spawnSync(binary,['--version'],{encoding:'utf8',timeout:5_000});
 const actualVale={skip:installed.error||installed.status!==0?'Standalone Vale is not installed':false};
 test('actual Vale flags literals without crossing arguments, branches or unrelated values',
   actualVale,()=>{
-    const result=lintEnglishCatalogs(units,{root,binary});
+    const phrases=['unlock the power of','take it to the next level','seamless experience',
+      'game-changing','state-of-the-art',"in today's fast-paced world",'ever-evolving landscape','delve into'];
+    const phraseUnits=phrases.map((text,index)=>({file,key:`/phrase${index}`,text}));
+    const technical={file,key:'/technical',text:'Seamless language switching. Only assigned staff may access these records.'};
+    const result=lintEnglishCatalogs([...units,...phraseUnits,technical],{root,binary});
     assert.equal(result.executed,true);
     assert.equal(result.status,'partial');
-    assert.deepEqual(result.findings.map(item=>item.key),['/flow~1name/~0label','/markup']);
+    assert.deepEqual(result.skipped.map(item=>item.key),['/bad']);
+    assert.deepEqual(result.findings.map(item=>item.key),['/flow~1name/~0label','/markup',...phraseUnits.map(item=>item.key)]);
     assert.deepEqual(result.findings[0].branch,['plural:count=one']);
     assert.equal(result.findings[1].match,'seamless experience');
     assert(result.findings.every(item=>item.file===file&&item.severity==='warning'));
-    const phrases=['unlock the power of','take it to the next level','seamless experience',
-      'game-changing','state-of-the-art',"in today's fast-paced world",'ever-evolving landscape','delve into'];
-    const complete=lintEnglishCatalogs(phrases.map((text,index)=>({file,key:`/phrase${index}`,text})),{root,binary});
-    assert.equal(complete.findings.length,phrases.length);
-    assert.equal(lintEnglishCatalogs([{file,key:'/technical',text:'Seamless language switching. Only assigned staff may access these records.'}],{root,binary}).findings.length,0);
   });
 
 test('catalog inputs isolate repetition and wordiness across values, ICU branches, arguments and tags',actualVale,()=>{
