@@ -29,6 +29,7 @@ const webSuites = {
       home: 'Account home',
       intake: 'Account intake',
       'case-conversation': 'Account case conversation',
+      'identity-route': 'Account identity route',
     },
     browserSections: {
       browser: 'All rendered Account checks',
@@ -47,6 +48,7 @@ const webSuites = {
       workspace: 'Staff workspace',
       'case-list': 'Staff case list',
       'case-detail': 'Staff case detail',
+      'identity-route': 'Staff identity route',
       'workspace-http': 'Staff mounted HTTP routes',
       'session-request': 'Staff session request',
       'session-http': 'Staff session HTTP client',
@@ -58,6 +60,14 @@ const webSuites = {
     sections: {
       'guest-controller': 'Guest controller',
       'guest-http-client': 'Guest HTTP client',
+    },
+  },
+  identity: {
+    label: 'Identity review',
+    file: 'tests/database/identity-review-services.test.mjs',
+    sections: {
+      policy: 'Identity review policy',
+      services: 'C2 actual identity services',
     },
   },
   cases: {

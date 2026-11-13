@@ -6,6 +6,7 @@ import test, { describe } from 'node:test';
 import { clearTimeout, setImmediate as scheduleImmediate, setTimeout } from 'node:timers';
 import { setImmediate } from 'node:timers/promises';
 import { URL, fileURLToPath } from 'node:url';
+import { loadIdentityRouteFixture } from './identity-route-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -2820,5 +2821,133 @@ describe('Account case conversation', async () => {
         assert.deepEqual(metadata.robots, { index: false, follow: false }); assert.ok(!JSON.stringify(metadata).includes(caseId));
       }
     });
+  });
+});
+
+describe('Account identity route', async () => {
+  const { APIError, AbortController, caseId, compiled, fixture, load, origin, privateResponse, request, state } = await loadIdentityRouteFixture('client');
+
+  test('actual handler accepts safe same-origin GET and forwards only case input to the injected protected service', async () => {
+    for (const omit of [[], ['origin']]) {
+      const f = fixture(); const input = request({ omit }); const response = await f.handle(input);
+      assert.equal(response.status, 200); assert.deepEqual(await response.json(), { data: state() });
+      assert.deepEqual(f.calls.map(call => call.name), ['readOwnIdentityAccess']);
+      assert.deepEqual(f.calls[0].input, { taxFilingCaseId: caseId });
+      assert.equal(f.calls[0].headers.get('cookie'), 'synthetic-session=not-a-credential');
+      privateResponse(response);
+    }
+  });
+
+  test('foreign/missing origin evidence or mismatched host fails before service or body consumption', async () => {
+    for (const options of [{ headers: { origin: 'https://foreign.invalid' } }, { headers: { origin: 'null' } },
+      { headers: { host: 'foreign.invalid' } }, { headers: { 'sec-fetch-site': 'cross-site' } },
+      { omit: ['origin', 'sec-fetch-site'] }]) {
+      const f = fixture(); const input = request(options), response = await f.handle(input);
+      assert.equal(response.status, 403); assert.deepEqual(f.calls, []); assert.equal(input.bodyUsed, false);
+      privateResponse(response);
+    }
+  });
+
+  test('GET rejects duplicate case, extra actor/audience fields, wrong path and fragment without dispatch', async () => {
+    for (const options of [{ query: '' }, { query: `?taxFilingCaseId=${caseId}&taxFilingCaseId=${caseId}` },
+      { query: `?taxFilingCaseId=${caseId}&viewerUserId=forged` }, { query: `?taxFilingCaseId=${caseId}&audience=reviewer` },
+      { path: '/api/staff/identity-review' }, { query: `?taxFilingCaseId=${caseId}#fragment` }]) {
+      const f = fixture(); const response = await f.handle(request(options));
+      assert.ok([400, 404].includes(response.status)); assert.deepEqual(f.calls, []); privateResponse(response);
+    }
+  });
+
+  test('disabled real collection refuses POST before reading any identity payload', async () => {
+    const f = fixture(); const input = request({ method: 'POST', query: '', body: 'synthetic unread marker' });
+    const response = await f.handle(input);
+    assert.equal(response.status, 503); assert.equal(input.bodyUsed, false);
+    assert.deepEqual(await response.json(), { code: 'IDENTITY_COLLECTION_UNAVAILABLE' });
+    assert.deepEqual(f.calls.map(call => call.name), ['collectionReady']); privateResponse(response);
+  });
+
+  test('even a closed collection endpoint rejects a foreign POST before readiness work', async () => {
+    const f = fixture(); const input = request({ method: 'POST', query: '', omit: ['origin'] });
+    assert.equal((await f.handle(input)).status, 403); assert.equal(input.bodyUsed, false); assert.deepEqual(f.calls, []);
+  });
+
+  test('injected ready-only transport still enforces methods, encoding and advertised byte bound', async () => {
+    for (const [options, expected] of [
+      [{ method: 'PATCH', query: '' }, 405], [{ method: 'POST' }, 405],
+      [{ method: 'POST', query: '', headers: { 'content-type': 'text/plain' } }, 415],
+      [{ method: 'POST', query: '', headers: { 'content-encoding': 'gzip' } }, 415],
+      [{ method: 'POST', query: '', headers: { 'content-length': '8193' } }, 413],
+      [{ method: 'POST', query: '', headers: { 'content-length': '-1' } }, 413],
+    ]) {
+      const f = fixture({ collectionReady: true }), input = request(options), response = await f.handle(input);
+      assert.equal(response.status, expected); assert.equal(input.bodyUsed, false);
+      assert.ok(f.calls.every(call => call.name === 'collectionReady')); privateResponse(response);
+    }
+  });
+
+  test('injected ready-only transport rejects actual oversize, malformed UTF8/JSON and forged envelopes', async () => {
+    for (const input of ['x'.repeat(8193), new Uint8Array([255]), '{', 'null', '[]',
+      { operation: 'submit', input: {}, actorUserId: 'forged' }, { operation: 'claim', input: {} },
+      { operation: 'submit' }, { operation: 'submit', input: {}, audience: 'reviewer' }]) {
+      const f = fixture({ collectionReady: true });
+      const response = await f.handle(request({ method: 'POST', query: '', body: input }));
+      assert.equal(response.status, 400); assert.deepEqual(f.calls.map(call => call.name), ['collectionReady']); privateResponse(response);
+    }
+  });
+
+  test('explicit client operation dispatch stays separate from reviewer operations in DI transport', async () => {
+    for (const [operation, expected] of [['bind-self', 'bindOwnTaxpayer'], ['submit', 'submitOwnIdentity']]) {
+      const f = fixture({ collectionReady: true });
+      const response = await f.handle(request({ method: 'POST', query: '', body: { operation, input: { synthetic: true } } }));
+      assert.equal(response.status, 200); assert.deepEqual(f.calls.map(call => call.name), ['collectionReady', expected]);
+      assert.deepEqual(f.calls.at(-1).input, { synthetic: true }); privateResponse(response);
+    }
+    const reviewer = fixture({ audience: 'reviewer' });
+    assert.equal((await reviewer.handle(request({ path: '/api/staff/identity-review', query: '' }))).status, 200);
+    assert.deepEqual(reviewer.calls.map(call => call.name), ['listIdentityReviews']);
+  });
+
+  test('fixed safe service error codes contain no private exception, query or synthetic cookie', async () => {
+    for (const [error, expected, code] of [
+      [new APIError('UNAUTHORIZED', { message: 'Synthetic private native detail' }), 401, 'UNAUTHORIZED'],
+      [new APIError('FORBIDDEN', { message: 'Synthetic private access detail' }), 403, 'FORBIDDEN'],
+      [new APIError('BAD_REQUEST', { code: 'PRIVATE_INPUT' }), 400, 'INVALID_REQUEST'],
+      [new APIError('CONFLICT', { code: 'PRIVATE_REVISION' }), 409, 'IDENTITY_CHANGED'],
+      [new APIError('CONFLICT', { code: 'REQUEST_KEY_REUSED' }), 409, 'REQUEST_KEY_REUSED'],
+      [new APIError('SERVICE_UNAVAILABLE', { code: 'IDENTITY_COLLECTION_UNAVAILABLE' }), 503, 'IDENTITY_COLLECTION_UNAVAILABLE'],
+      [new Error('Synthetic private SQL detail'), 503, 'IDENTITY_UNAVAILABLE'],
+    ]) {
+      const f = fixture({ implementation: async () => { throw error; } });
+      const response = await f.handle(request()); assert.equal(response.status, expected);
+      assert.deepEqual(await response.json(), { code }); privateResponse(response);
+    }
+  });
+
+  test('abort before dispatch or after a service wait never returns a status receipt', async () => {
+    const before = new AbortController(); before.abort(); const f = fixture();
+    assert.equal((await f.handle(request({ signal: before.signal }))).status, 503); assert.deepEqual(f.calls, []);
+    const after = new AbortController(); const delayed = fixture({ implementation: async () => { after.abort(); return state(); } });
+    const response = await delayed.handle(request({ signal: after.signal }));
+    assert.equal(response.status, 503); assert.deepEqual(await response.json(), { code: 'IDENTITY_UNAVAILABLE' });
+  });
+
+  test('actual route wrapper denies closed methods and denied resource admission before handler import', async () => {
+    let admitted = 0, imports = 0;
+    const route = load(compiled.route, name => {
+      if (name === '@/configuration/authentication-access') return { validateResourceRequest() { admitted++; return null; } };
+      imports++; assert.fail(`Denied route imported ${name}`);
+    });
+    assert.equal((await route.GET(request())).status, 404); assert.equal(admitted, 1); assert.equal(imports, 0);
+    assert.equal(route.HEAD().status, 404); assert.equal(admitted, 1);
+  });
+
+  test('actual admitted route passes only server-selected client audience and safe unavailable fallback', async () => {
+    let options;
+    const route = load(compiled.route, name => {
+      if (name === '@/configuration/authentication-access') return { validateResourceRequest: input => input };
+      assert.equal(name, '@/server/identity-review/handler');
+      return { createIdentityRequestHandler(input) { options = input; return async () => { throw new Error('Synthetic private configuration'); }; } };
+    });
+    const response = await route.GET(request()); assert.deepEqual(options, { origin, audience: 'client' });
+    assert.equal(response.status, 503); assert.deepEqual(await response.json(), { code: 'IDENTITY_UNAVAILABLE' }); privateResponse(response);
   });
 });

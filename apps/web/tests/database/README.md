@@ -43,7 +43,7 @@ and revoked case access. The list makes no intake writes.
 | `general-support-delivery.test.mjs` | `Delivery`, `Notifications`, and `Supervised worker` exercise the durable queue and fake provider. Use the existing compiled mail and worker packages. |
 | `staff-workspace-services.test.mjs` | `Services`, `Provisioning`, `Runtime profile`, and `Runtime profile definitions` cover Workspace membership, operator setup, effective grants, and the offline grant comparison. |
 | `staff-workspace-migration-command.test.mjs` | Rehearses the owner command against reviewed migration 0009. Checks preview, apply, refusal, and an unconfirmed commit. |
-| `identity-review-services.test.mjs` | Checks basic Intake with identity tables absent, then the reviewed C2 draft on the disposable 0010 baseline. |
+| `identity-review-services.test.mjs` | `Identity review policy` runs offline. The service section checks mounted routes, native sessions and restricted rights on the reviewed 0010 baseline with the saved draft SQL. |
 | `founder-provisioning.test.mjs`, `founder-loopback.test.mjs` | Restricted support-founder preview/apply, target/manifest restrictions and exact idempotent bootstrap. Isolated provisioning tests use journal stubs; the chain suite supplies actual migration coverage. |
 | `disposable-case-browser.test.mjs` | Opaque owned fixture handles, actual current chain/restricted roles, exact cleanup and rejection of fabricated targets. |
 | Local/synthetic browser guard tests | Exact local target/origin/native request ledger and rejection of forged cleanup/provisioning authority before connecting. |
@@ -56,6 +56,8 @@ The Case database suite needs the disposable server tools described above.
 pnpm test --menu
 pnpm test cases "Client writes"
 pnpm test cases inbox
+pnpm test identity policy
+pnpm test identity services
 pnpm test cases conversation-facade
 pnpm test cases staff-route
 pnpm test cases account-route

@@ -7,6 +7,7 @@ import path from 'node:path';
 import test, { describe } from 'node:test';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { setImmediate } from 'node:timers/promises';
+import { loadIdentityRouteFixture } from './identity-route-fixture.mjs';
 
 const requireApp = createRequire(new URL('../../package.json', import.meta.url));
 const ts = requireApp('typescript');
@@ -2491,5 +2492,69 @@ describe('Staff session HTTP client', async () => {
   test('staff transport accepts server-selected Admin deadlines without choosing timing or granting membership', async () => {
     const value = { ...valid(), policy: 'admin', warningAt: '2026-11-07T12:29:00.000Z', idleExpiresAt: '2026-11-07T12:30:00.000Z' };
     assert.deepEqual(await factory(async () => response(value))().status(signal()), value);
+  });
+});
+
+describe('Staff identity route', async () => {
+  const { APIError, caseId, compiled, fixture, load, origin, privateResponse, request, transport } = await loadIdentityRouteFixture('reviewer');
+
+  test('Staff route closes unsupported requests before admission and rejected admission before handler import', async () => {
+    const admitted = [];
+    const route = load(compiled.staffRoute, name => {
+      if (name === '@/configuration/authentication-access') return { validateResourceRequest(input) {
+        admitted.push(input);
+        return null;
+      } };
+      assert.fail(`Closed Staff route imported ${name}`);
+    });
+    const path = '/api/staff/identity-review';
+    for (const method of ['HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE']) {
+      const response = route[method]();
+      assert.equal(response.status, 404);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    }
+    for (const options of [{ path: '/api/account/identity-review' }, { query: '?audience=client' },
+      { query: '#fragment' }, { method: 'PATCH' }]) {
+      assert.equal((await route.GET(request({ path, query: '', ...options }))).status, 404);
+    }
+    assert.deepEqual(admitted, []);
+    const input = request({ path, query: '' });
+    const response = await route.GET(input);
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.deepEqual(admitted, [input]);
+  });
+
+  test('Staff route selects reviewer dispatch and preserves a private service denial', async () => {
+    const f = fixture({
+      implementation(name) {
+        if (name === 'claimIdentityReview') throw new APIError('FORBIDDEN', { message: 'Synthetic private reviewer detail' });
+        return { viewerUserId: 'synthetic-reviewer', items: [], hasMore: false };
+      },
+    });
+    const handlerOptions = [];
+    const route = load(compiled.staffRoute, name => {
+      if (name === '@/configuration/authentication-access') return { validateResourceRequest: input => input };
+      assert.equal(name, '@/server/identity-review/handler');
+      return { createIdentityRequestHandler(options) {
+        handlerOptions.push(options);
+        return transport.createIdentityRequestHandler({ ...options, services: f.services });
+      } };
+    });
+    const path = '/api/staff/identity-review';
+    const list = await route.GET(request({ path, query: '' }));
+    assert.equal(list.status, 200);
+    assert.deepEqual(await list.json(), { data: { viewerUserId: 'synthetic-reviewer', items: [], hasMore: false } });
+    privateResponse(list);
+    const claimInput = { taxFilingCaseId: caseId };
+    const claim = await route.POST(request({ method: 'POST', path, query: '', body: { operation: 'claim', input: claimInput } }));
+    assert.equal(claim.status, 403);
+    assert.deepEqual(await claim.json(), { code: 'FORBIDDEN' });
+    privateResponse(claim);
+    assert.deepEqual(handlerOptions, [{ origin, audience: 'reviewer' }, { origin, audience: 'reviewer' }]);
+    assert.deepEqual(f.calls.map(({ name, input }) => ({ name, input })), [
+      { name: 'listIdentityReviews', input: undefined },
+      { name: 'claimIdentityReview', input: claimInput },
+    ]);
   });
 });

@@ -161,7 +161,7 @@ Child routes, locales, and dynamic record IDs share the same file.
 | `/` and `/home` | `home.test.mjs` | Homepage entry |
 | `/dashboard` | `dashboard.test.mjs` | Dashboard draft actions, Dashboard session recovery |
 | `/account` | `account.test.mjs` | Account home and settings, plus the legacy client filing routes |
-| `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail |
+| `/staff` | `staff.test.mjs` | Staff workspace, Staff case list, Staff case detail, Staff identity route |
 | `/support` | `support.test.mjs` | Guest support, including ticket detail |
 
 Run `pnpm test` from the repository root for all five page suites. Use
@@ -175,6 +175,9 @@ require no database setup.
 The existing Account Intake and Case conversation sections also cover the
 canonical Dashboard destinations. They share the Account admission and route
 fixtures. Run `pnpm test account intake` and `pnpm test account case-conversation`.
+Run `pnpm test account identity-route` and `pnpm test staff identity-route`
+for the offline route and transport checks. These use injected service fixtures
+and exercise admission, request validation, and private responses.
 
 From `apps/web`, choose a file and pass a section name as plain text. Omit the
 name filter to run the whole file.
