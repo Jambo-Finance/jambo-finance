@@ -173,17 +173,17 @@ The IDs-only progress callback must be persisted privately before continuing so
 partial failures have a recovery scope; a serialized manifest remains evidence,
 not automatic cleanup authority.
 
-Pure adoption/guard checks, without connecting to any database:
+From the repository root, run the offline fixture checks:
 
 ```sh
-pnpm exec node --test tests/database/synthetic-browser-run.test.mjs
+pnpm test synthetic-browser
+pnpm test synthetic-browser targets
+pnpm test synthetic-browser ledger
 ```
 
-The pure guard tests do not connect to any database:
-
-```sh
-pnpm exec node --test tests/database/local-tax-filing-cases.test.mjs
-```
+Expect eight passing checks in the full suite, three in the target guards
+and five in the browser ledger. These checks do not connect to a database.
+Use `pnpm test --menu` to select either section interactively.
 
 Real browser/database verification and destructive race tests are separate
 evidence. Completing this local fixture does not approve public Auth/case routes,

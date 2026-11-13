@@ -67,6 +67,11 @@ const webSuites = {
       'support-team': 'Support team',
     },
   },
+  'synthetic-browser': {
+    label: 'Synthetic browser fixtures',
+    file: 'tests/database/synthetic-browser-run.test.mjs',
+    sections: { targets: 'Local target guards', ledger: 'Synthetic browser ledger' },
+  },
   'support-http': {
     label: 'Support HTTP and proof',
     file: 'tests/database/general-support-http.test.mjs',
