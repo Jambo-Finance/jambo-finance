@@ -1,0 +1,26 @@
+.filing-artwork {
+  display: block;
+}
+
+.filing-artwork img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  mask-image:
+    radial-gradient(ellipse 66% 72% at 50% 49%, black 54%, transparent 92%),
+    linear-gradient(to right, transparent, black 15%, black 86%, transparent),
+    linear-gradient(to bottom, transparent, black 13%, black 87%, transparent);
+  mask-composite: intersect;
+}
+
+.intake-documents-notice {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  align-items: center;
+  gap: .5rem 1.25rem;
+}
+
+.intake-documents-notice .filing-artwork {
+  justify-self: center;
+  inline-size: min(100%, 14rem);
+}

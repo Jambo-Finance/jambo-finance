@@ -1,17 +1,25 @@
 'use client';
 
-import Image from 'next/image';
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, useTransition } from 'react';
 import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
 import { shortCaseReference } from '../tax-filing-cases/case-reference';
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
+import { FilingArtwork } from './filing-artwork';
 import { useDashboardGreeting } from './greeting';
 import { dashboardLabels } from './labels';
 import './dashboard.css';
 
 const intakeTaxYear = 2026;
+const draftDates: Partial<Record<keyof typeof dashboardLabels, Intl.DateTimeFormat>> = {};
+
+function formatDraftDate(locale: keyof typeof dashboardLabels, value: string) {
+  const formatter = draftDates[locale] ??= new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
+    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
+  });
+  return formatter.format(new Date(value));
+}
 
 export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: { title: string; description: string; draftRows?: number }) {
   const list = draftRows > 1;
@@ -136,11 +144,7 @@ export function ClientDashboard() {
   const count = draft?.answeredCount;
   const returning = draft !== undefined && (count === undefined ? draft.revision > 0 : count > 0);
   const scene = (count ?? 0) > 0 ? 'saved-answers' : 'welcome';
-  const art = period ? `/images/client-dashboard/${scene}-${period}.svg` : null;
   const progressLabels = [filing.progress.zero, filing.progress.one, filing.progress.two, filing.progress.three];
-  const date = new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
-    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC',
-  });
   const sortedDrafts = drafts.length > 1 ? [...drafts].sort((first, second) =>
     Date.parse(second.updatedAt) - Date.parse(first.updatedAt)) : drafts;
   const pendingSaveCase = pendingSave ? controller.dashboardPendingSaveCaseId() : null;
@@ -173,7 +177,7 @@ export function ClientDashboard() {
                 {draftLabels.number.replace('{reference}', shortCaseReference(id))}
               </h2>
               {item.answeredCount !== undefined && <p className='dashboard-draft-progress'>{progressLabels[item.answeredCount]}</p>}
-              <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={item.updatedAt}>{date.format(new Date(item.updatedAt))}</time></p>
+              <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={item.updatedAt}>{formatDraftDate(locale, item.updatedAt)}</time></p>
             </div>
             <div className='dashboard-action-group'>
               <Button variant='secondary' className='dashboard-action'
@@ -208,7 +212,7 @@ export function ClientDashboard() {
           </div>
         </div>
         <div className='dashboard-art' aria-hidden='true'>
-          {art && <Image key={art} src={art} alt='' width={480} height={340} loading='eager' unoptimized />}
+          <FilingArtwork stage='tax-questions' />
         </div>
       </section>
       <div className='dashboard-case-meta'>
@@ -219,7 +223,7 @@ export function ClientDashboard() {
         <p className='dashboard-draft-status' data-in-progress={Boolean(draft) || undefined}>
           {draft ? filing.inProgress : filing.notStarted}
         </p>
-        {draft && <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={draft.updatedAt}>{date.format(new Date(draft.updatedAt))}</time></p>}
+        {draft && <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={draft.updatedAt}>{formatDraftDate(locale, draft.updatedAt)}</time></p>}
       </div>
     </>}
     <div className='dashboard-feedback'>

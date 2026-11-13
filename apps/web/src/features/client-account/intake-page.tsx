@@ -7,6 +7,7 @@ import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
 import { ClientIdentityPanel } from '../client-identity/panel';
+import { FilingArtwork } from '../client-dashboard/filing-artwork';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 
@@ -112,7 +113,10 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
             if (window.confirm(labels.leaveWarning)) { focusRequested.current = true; void current.reload(); }
           }}>{labels.reload}</Button>}
         </div>
-        <p>{labels.documentsUnavailable}</p>
+        <div className='intake-documents-notice'>
+          <p>{labels.documentsUnavailable}</p>
+          <FilingArtwork stage='documents' />
+        </div>
       </form>}
       {state.phase === 'editing' && state.intake && <>
         <ClientConversationLink taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}

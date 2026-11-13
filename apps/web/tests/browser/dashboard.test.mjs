@@ -756,7 +756,7 @@ describe('Dashboard draft actions', () => {
         useState: () => [selectedAction, next => { selectedAction = typeof next === 'function' ? next(selectedAction) : next; }],
         useTransition: () => [navigating, work => { navigating = true; work(); }],
       },
-      'next/image': () => null, '@/components/controls/button': { Button: 'button' },
+      './filing-artwork': { FilingArtwork: 'filing-artwork' }, '@/components/controls/button': { Button: 'button' },
       '@/localization/navigation': { useRouter: () => ({ push: path => paths.push(path) }) },
       '../client-account/context': { useClientAccount: () => ({ controller, locale, state: controller.getSnapshot() }) },
       '../tax-filing-cases/case-reference': { shortCaseReference: id => id.slice(0, 8) },
@@ -777,6 +777,7 @@ describe('Dashboard draft actions', () => {
     }
 
     const page = ClientDashboard();
+    assert.equal(elements(page, node => node.type === 'filing-artwork').length, 0);
     row(page, caseB).button.onClick();
     row(page, caseA).button.onClick(); // A second click before rerender must not replace the selected feedback.
     const pending = ClientDashboard();
@@ -803,6 +804,35 @@ describe('Dashboard draft actions', () => {
     assert.equal(row(ClientDashboard(), caseB).status, '');
     controller.session.conceal();
     assert.equal(elements(ClientDashboard(), node => node.type === 'li').length, 0);
+    assert.equal(elements(ClientDashboard(), node => node.type === 'filing-artwork').length, 0);
+  });
+
+  test('filing artwork uses distinct prepared responsive sources and does not compete with the draft', async () => {
+    const require = createRequire(import.meta.url);
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const loadArtwork = await compileSource('features/client-dashboard/filing-artwork.tsx');
+    const { FilingArtwork } = loadArtwork({
+      'react/jsx-runtime': require('react/jsx-runtime'),
+      'next/image': require('next/image'),
+      './filing-artwork.css': {},
+    });
+    for (const [stage, loading] of [['tax-questions', 'eager'], ['documents', 'lazy']]) {
+      const markup = renderToStaticMarkup(FilingArtwork({ stage }));
+      assert.match(markup, /<picture[^>]+aria-hidden="true"/);
+      assert.match(markup, /type="image\/avif".*288w.*384w.*576w.*756w/);
+      assert.match(markup, /type="image\/webp".*288w.*384w.*576w.*756w/);
+      assert.match(markup, new RegExp(`loading="${loading}"`));
+      assert.match(markup, /fetchPriority="low"/i);
+      assert.match(markup, /alt=""/);
+      assert.ok(!markup.includes('/_next/image') && !markup.includes('rel="preload"'));
+      const sources = [...new Set(markup.match(/\/images\/client-dashboard\/neighborhood-moments\/[\w-]+\.(avif|webp)/g))];
+      assert.equal(sources.length, 8);
+      for (const source of sources) {
+        assert.ok(source.includes(`/${stage}-`));
+        const content = await readFile(new URL(`../../public${source}`, import.meta.url));
+        assert.ok(content.byteLength < 32 * 1024);
+      }
+    }
   });
 
   test('Returning from questions uses one fresh Dashboard read and restores focus to the chosen draft', async t => {

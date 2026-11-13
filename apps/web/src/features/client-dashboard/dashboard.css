@@ -108,24 +108,16 @@
   min-inline-size: 0;
 }
 
-.client-dashboard .dashboard-art img {
+.client-dashboard .dashboard-art .filing-artwork {
   position: absolute;
   inset: 0;
-  inline-size: 100%;
-  block-size: 100%;
-  margin: auto;
-  object-fit: contain;
+  display: grid;
+  place-items: center;
+  container-type: size;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .client-dashboard .dashboard-art img {
-    animation: dashboard-art-arrive 240ms ease-out both;
-  }
-}
-
-@keyframes dashboard-art-arrive {
-  from { opacity: .4; }
-  to { opacity: 1; }
+.client-dashboard .dashboard-art img {
+  inline-size: min(100%, 32rem, 150cqh);
 }
 
 .client-dashboard.dashboard-skeleton {
@@ -377,7 +369,7 @@
   }
 
   .client-dashboard .dashboard-art img {
-    max-block-size: 12.125rem;
+    inline-size: min(100%, 18rem, 150cqh);
   }
 
   .client-dashboard .dashboard-case-meta {
