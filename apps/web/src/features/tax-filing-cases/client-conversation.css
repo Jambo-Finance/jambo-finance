@@ -2,9 +2,9 @@
 .account-content>.client-conversation[data-client-resource-pending]{min-block-size:var(--account-content-height,0px);overflow-anchor:none}
 .client-conversation-pending{display:flow-root;position:sticky;inset-block-start:0}
 .client-conversation-private{min-inline-size:0}
-.client-conversation-back{align-self:start;margin-block-end:.4rem}
-.client-conversation-actions{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.35rem .75rem;margin-block-end:.4rem}
-.client-conversation-actions .client-conversation-back{margin:0}
+.client-conversation-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.35rem .5rem;margin-block-end:.4rem}
+.client-conversation-actions .client-conversation-back{margin-inline-end:auto;min-inline-size:0;max-inline-size:100%;white-space:normal}
+.client-conversation-actions [data-client-session-lock][data-reserved]{visibility:hidden}
 .client-conversation-actions > button[aria-disabled='true']{opacity:.6;cursor:not-allowed}
 .client-conversation .client-conversation-thread{
  padding:clamp(.75rem,2vw,1.25rem);min-inline-size:0;border:1px solid var(--border);border-radius:1rem;
@@ -100,10 +100,40 @@ button.client-conversation-title{cursor:pointer}
 .account-content[data-conversation-slot] .client-conversation-composer .client-conversation-hint {
  grid-column:1/-1;
 }
+.account-content[data-conversation-slot] .client-conversation-hint {
+ grid-row:3;
+}
 .account-content[data-conversation-slot] .client-conversation-composer>button {
  grid-column:2;
  grid-row:2;
  justify-self:end;
+}
+
+@media (max-width: 35rem) {
+ .client-account[data-conversation-in-flow] [data-conversation-slot] .client-conversation-history {
+  min-block-size:0;
+  max-block-size:max(3rem, calc(var(--account-viewport-height, 100dvh) / 2));
+ }
+ .client-account[data-conversation-detail]:not([data-conversation-in-flow]) .client-conversation-thread {
+  padding-block:.5rem;
+ }
+ .client-account[data-conversation-detail]:not([data-conversation-in-flow]) .client-conversation-header {
+  padding-block-end:.375rem;
+  margin-block-end:.375rem;
+ }
+ .client-account[data-conversation-detail]:not([data-conversation-in-flow]) .client-conversation-composer {
+  margin-block-start:.5rem;
+  padding-block-start:.375rem;
+ }
+ .client-account[data-case-keyboard]:not([data-conversation-in-flow]) .client-conversation-meta {
+  display:none;
+ }
+ .client-account[data-case-keyboard]:not([data-conversation-in-flow]) .client-conversation-hint {
+  grid-row:2;
+ }
+ .client-account[data-case-keyboard]:not([data-conversation-in-flow]) .client-conversation-composer > :is(textarea, button) {
+  grid-row:3;
+ }
 }
 
 /* Load the existing client artwork only when the conversation is admitted. */

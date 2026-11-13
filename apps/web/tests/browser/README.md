@@ -268,13 +268,12 @@ the first Dashboard response and switches real Chromium tabs on Dashboard and
 My account. It records shifts from before departure through reveal, checks
 scroll and focus while access and saved passkeys are pending, and verifies
 concealment and retry after a denied response. It also checks sticky Dashboard
-navigation during page scroll and mounts a synthetic conversation in the shared
-client frame. On that detail route, the slot fills the space after navigation
-and session controls, shrinks after a simulated visual viewport resize, and
-conceals the composer during tab return. The test checks that scrolling history
-leaves the page still and leaving detail releases the height constraint. The
-synthetic composer check is separate from the Case and Support layouts and
-device keyboard tests. The Auth access layout check uses
+navigation during page scroll and opens the routed Case conversation with
+fictional HTTP responses. The test checks that Send starts in view at a
+simulated 390 × 540, history scroll leaves the page still, tab return
+conceals the composer, and leaving detail releases the height constraint.
+It also covers the 320 px and 2× zoom scroll fallbacks. The signed-in Support
+suite checks its own detail route. The Auth access layout check uses
 the same prerequisites and fictional responses to verify the authenticated
 setup panel stays concealed and in place until its status returns. It also
 checks a signed-out response leads to sign-in. The mobile section

@@ -1,4 +1,6 @@
 import { Link } from '@/localization/navigation';
+import { Button } from '@/components/controls/button';
+import type { ReactNode } from 'react';
 import type { Locale } from '@/localization/routing';
 import { dashboardLabels } from '../client-dashboard/labels';
 import { clientConversationLabels, type ClientConversationLabels } from './client-conversation-labels';
@@ -8,10 +10,12 @@ export function ClientConversationBack({ locale, blocked = false }: {
   locale: Locale;
   blocked?: boolean;
 }) {
-  return <Link href='/dashboard' className='account-back-link client-conversation-back' aria-disabled={blocked || undefined} prefetch={false}
+  return <Button asChild variant='secondary' className='client-conversation-back'>
+    <Link href='/dashboard' aria-disabled={blocked || undefined} prefetch={false}
       onClick={event => { if (blocked) event.preventDefault(); }}>
       {dashboardLabels[locale].navigation.backToDashboard}
-    </Link>;
+    </Link>
+  </Button>;
 }
 
 export function ClientConversationBodySkeleton({ labels }: { labels: ClientConversationLabels }) {
@@ -35,11 +39,12 @@ export function ClientConversationBodySkeleton({ labels }: { labels: ClientConve
   </div>;
 }
 
-export function ClientConversationSkeleton({ locale }: { locale: Locale }) {
+export function ClientConversationSkeleton({ locale, lock }: { locale: Locale; lock: ReactNode }) {
   const labels = clientConversationLabels[locale];
   return <section className='client-conversation' aria-busy='true'>
     <div className='client-conversation-actions'>
       <ClientConversationBack locale={locale} />
+      {lock}
       <span className='size-11 rounded-lg bg-border' aria-hidden='true' />
     </div>
     <h1 className='sr-only'>{labels.title}</h1>

@@ -1,10 +1,12 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { notFound } from 'next/navigation';
 import { hasLocale } from 'next-intl';
 import { routing } from '@/localization/routing';
 import { isUuidV4 } from '@/lib/route-identifiers';
 import { ClientConversationPage } from '@/features/tax-filing-cases/client-conversation';
 import { clientConversationLabels } from '@/features/tax-filing-cases/client-conversation-labels';
+
+export const viewport: Viewport = { interactiveWidget: 'resizes-content' };
 
 export async function generateMetadata({ params }: { params: Promise<{ locale: string }> }): Promise<Metadata> {
   const { locale } = await params;

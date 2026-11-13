@@ -15,7 +15,7 @@ import { dashboardLabels } from '../client-dashboard/labels';
 import { ClientAccountNavigation, ClientStaffWorkspaceLink } from '../client-dashboard/navigation';
 import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-dashboard/session-lock';
 import { CustomerSupportSkeleton } from '../general-support/customer-support-skeleton';
-import { StaffSessionPanel } from '../staff-session/session-panel';
+import { ClientSessionLockButton, StaffSessionPanel } from '../staff-session/session-panel';
 import { ClientConversationSkeleton } from '../tax-filing-cases/client-conversation-skeleton';
 import { clientIntakePath, readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
 import { useClientAccount } from './context';
@@ -130,19 +130,36 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     const masthead = frame?.querySelector('.account-masthead');
     if (!conversationDetail || !frame || !page || !masthead) return;
     const viewport = window.visualViewport;
-    // Mobile keyboards can shrink only the visual viewport. Use document
-    // scrolling when the actual chrome leaves too little room for the thread.
+    const phone = window.matchMedia('(max-width: 35rem)');
+    let fullHeight = viewport?.height ?? window.innerHeight;
+    let fullWidth = window.innerWidth;
+    let keyboard = false;
+    // Browser chrome can resize the viewport without opening a keyboard.
+    // Remember the unedited height and keep the layout stable through Send
+    // or a toolbar tap while the keyboard is still closing.
     const measure = () => {
       const zoomed = viewport ? viewport.scale !== 1 : false;
       const height = viewport?.height ?? window.innerHeight;
+      if (window.innerWidth !== fullWidth) {
+        fullWidth = window.innerWidth;
+        fullHeight = height;
+        keyboard = false;
+      }
+      const editing = conversationPage && document.activeElement?.matches('.client-conversation-composer textarea') === true;
+      if (!zoomed && !keyboard && !editing) fullHeight = height;
+      keyboard = conversationPage && phone.matches && !zoomed && (keyboard || editing)
+        && fullHeight - height >= 80;
+      frame.toggleAttribute('data-case-keyboard', keyboard);
+      if (keyboard) frame.style.setProperty('--account-viewport-top', `${viewport?.offsetTop ?? 0}px`);
+      else frame.style.removeProperty('--account-viewport-top');
+      frame.style.setProperty('--account-viewport-height', `${height}px`);
       const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
       const pageStyle = getComputedStyle(page);
       const padding = Number.parseFloat(pageStyle.paddingBlockStart) + Number.parseFloat(pageStyle.paddingBlockEnd);
-      const toolbarHeight = toolbar ? toolbar.getBoundingClientRect().height
+      const toolbarHeight = toolbar?.getClientRects().length ? toolbar.getBoundingClientRect().height
         + Number.parseFloat(getComputedStyle(toolbar).marginBlockEnd) : 0;
       const room = height - masthead.getBoundingClientRect().height - toolbarHeight - padding;
-      frame.toggleAttribute('data-conversation-in-flow', zoomed || room < 16 * rem);
-      frame.style.setProperty('--account-viewport-height', `${height}px`);
+      frame.toggleAttribute('data-conversation-in-flow', zoomed || room < (keyboard ? 18 : 16) * rem);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -150,14 +167,18 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     if (toolbar) observer.observe(toolbar);
     window.addEventListener('resize', measure);
     viewport?.addEventListener('resize', measure);
+    if (conversationPage) viewport?.addEventListener('scroll', measure);
     return () => {
       observer.disconnect();
       window.removeEventListener('resize', measure);
       viewport?.removeEventListener('resize', measure);
+      viewport?.removeEventListener('scroll', measure);
+      frame.removeAttribute('data-case-keyboard');
       frame.removeAttribute('data-conversation-in-flow');
       frame.style.removeProperty('--account-viewport-height');
+      frame.style.removeProperty('--account-viewport-top');
     };
-  }, [conversationDetail, showSessionToolbar]);
+  }, [conversationDetail, conversationPage, showSessionToolbar]);
 
   useEffect(() => {
     const protectFocus = () => {
@@ -214,7 +235,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     : supportPage ? 'support' : conversationPage ? 'conversation' : 'overview';
 
   return <div ref={shell} className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}
-    data-conversation-detail={conversationDetail || undefined}>
+    data-conversation-detail={conversationDetail || undefined} data-case-conversation={conversationPage || undefined}>
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
     <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
       beforeNavigate={confirmLeaving} />
@@ -223,7 +244,8 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
       {showSessionToolbar && <div ref={sessionToolbar} className='account-session' hidden={recoveringDashboard}>
         <div hidden={Boolean(sessionProblem)}>
           <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={() => controller.reauthenticate('dialog')}
-            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight} />
+            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight}
+            lockInConversation={conversationPage} />
         </div>
       </div>}
       <p role='status' className='sr-only'>{checkingAccess ? labels.access.checking : loadingIntake ? intakeLabels.loading : ''}</p>
@@ -275,7 +297,8 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
           {dashboardPage ? <ClientDashboardSkeleton title={dashboard.title} description={dashboard.filing.firstBody} draftRows={lastDashboardRows} />
             : intakePage ? <IntakePageSkeleton draftRows={lastIntakeRows} />
             : supportPage ? <CustomerSupportSkeleton locale={locale} ticket={supportTicketPage} />
-            : conversationPage ? <ClientConversationSkeleton locale={locale} />
+            : conversationPage ? <ClientConversationSkeleton locale={locale}
+              lock={<ClientSessionLockButton label={labels.session.lockNow} disabled reserved />} />
             : <AccountOverviewSkeleton />}
         </div>}
         {/* Keep the admitted Intake component mounted for local create/select

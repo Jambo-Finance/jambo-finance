@@ -876,7 +876,7 @@ async function runAccountPageChecks() {
     const app = fileURLToPath(new URL('../../', import.meta.url));
     const requireApp = require;
     const modules = ['passkey-manager-controller', 'passkey-management-client', 'passkey-management-contract',
-      'passkey-enrollment-contract', 'authentication-client'];
+      'passkey-enrollment-contract', 'authentication-client', 'contracts'];
     const compiled = new Map(await Promise.all(modules.map(async name => {
       const filename = path.join(app, 'src/features/authentication', `${name}.ts`);
       return [filename, ts.transpileModule(await readFile(filename, 'utf8'), {
@@ -1411,7 +1411,7 @@ async function runAccountPageChecks() {
     });
 
     const sources = new Map();
-    for (const name of ['passkey-enrollment-state', 'authentication-client', 'passkey-enrollment-contract']) {
+    for (const name of ['passkey-enrollment-state', 'authentication-client', 'passkey-enrollment-contract', 'contracts']) {
       const source = await readFile(new URL(`../../src/features/authentication/${name}.ts`, import.meta.url), 'utf8');
       sources.set(`./${name}`, ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText);
     }
@@ -1536,7 +1536,7 @@ async function runAccountPageChecks() {
         'better-auth/client/plugins': require('better-auth/client/plugins'),
         '@better-auth/passkey/client': require('@better-auth/passkey/client'),
       };
-      const names = ['./authentication-client', './passkey-enrollment-contract'];
+      const names = ['./authentication-client', './passkey-enrollment-contract', './contracts'];
       const compiled = new Map(names.map(name => [name, { source: sources.get(name) }]));
       function load(name) {
         if (Object.hasOwn(native, name)) return native[name];
@@ -2694,7 +2694,8 @@ async function runAccountPageChecks() {
         sw: await readJson('../../message-catalogs/tax-filing-cases/workspace/sw.json'),
       };
       const controls = {
-        Button: props => React.createElement('button', { type: props.type, disabled: props.disabled, onClick: props.onClick, ref: props.ref }, props.children),
+        Button: ({ asChild, children, type, disabled, onClick, ref }) => asChild ? children
+          : React.createElement('button', { type, disabled, onClick, ref }, children),
       };
       const { Dialog } = require('radix-ui');
       const mapped = {
@@ -2707,6 +2708,7 @@ async function runAccountPageChecks() {
           return React.createElement('a', props, children);
         } },
         '../client-account/context': { useClientAccount() { throw new Error('This check renders the real pure view, not a mock authenticated parent.'); } },
+        '../staff-session/session-panel': { ClientSessionLockButton() { throw new Error('The pure view receives its lock control.'); } },
         './client-conversation-labels': { clientConversationLabels: catalogs }, './conversation-labels': { conversationLabels: workflow },
         '../client-dashboard/labels': { dashboardLabels: {
           en: await readJson('../../message-catalogs/dashboard/en.json'), sw: await readJson('../../message-catalogs/dashboard/sw.json'),
@@ -4709,7 +4711,8 @@ async function runAccountBrowser(args, startWorkspaceHost) {
       'src/app/[locale]/(client)/account/intake/page.tsx',
       'src/app/[locale]/(client)/dashboard/intake/page.tsx',
       'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page.tsx',
-      'src/features/tax-filing-cases/client-routes.ts', 'src/lib/route-identifiers.ts',
+      'src/features/tax-filing-cases/client-routes.ts', 'src/features/tax-filing-cases/client-conversation.css',
+      'src/features/tax-filing-cases/client-conversation.tsx', 'src/lib/route-identifiers.ts',
       'tests/browser/client-account-fixture.tsx', 'tests/browser/account.test.mjs',
       'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs'];
     for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
@@ -4728,18 +4731,8 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     await Promise.all([path.join(account, 'intake'), ...intakeFolders].map(folder => mkdir(folder, { recursive: true })));
     const conversation = path.join(dashboard, 'tax-filing-cases', '[caseId]', 'conversation');
     await mkdir(conversation);
-    // This child isolates the shell contract while Case owns its thread markup.
-    await writeFile(path.join(conversation, 'page.tsx'), `export default function ConversationSlotFixture() {
-    return <section style={{ display: 'flex', flexDirection: 'column', flex: '1 0 0', minBlockSize: '9rem' }}>
-      <h1>Synthetic conversation</h1>
-      <ol aria-label='Synthetic history' tabIndex={0} style={{ flex: '1 1 0', minBlockSize: '2rem', overflowY: 'auto' }}>
-        {Array.from({length: 30}, (_, index) => <li key={index}>Synthetic message {index + 1}</li>)}
-      </ol>
-      <label htmlFor='synthetic-composer'>Reply</label>
-      <textarea id='synthetic-composer' rows={2} />
-      <button type='button'>Send</button>
-    </section>;
-  }\n`);
+    const casePage = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx');
+    await writeFile(path.join(conversation, 'page.tsx'), `export {default,generateMetadata,viewport} from ${JSON.stringify(casePage)};\n`);
     const fixtureImport = JSON.stringify(fixtureFile);
     const source = name => JSON.stringify(path.join(app, 'src', name));
     // The locale is a root parameter in the real application. Remove only the
@@ -4837,7 +4830,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       dialogDecision: false, profileGate: null, dashboardGate: null, activityGate: null, passkeysGate: null,
       draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
       passwordResetResponse: { status: 200, value: { status: true } }, expired: null,
-      nativeSession: 'synthetic-native-session', signInId, pendingViewer: null };
+      nativeSession: 'synthetic-native-session', signInId, pendingViewer: null, conversationMessageCount: 24 };
     const calls = [], activityBodies = [], createBodies = [], saveBodies = [], passwordResetRequests = [], receipts = new Map();
     const intake = (taxFilingCaseId = caseId) => {
       const record = taxFilingCaseId === otherViewerCaseId || recoverySignIn && taxFilingCaseId === caseId
@@ -4972,6 +4965,19 @@ export default function Page(){return <SyntheticDestination destination='public-
         if (!state.identitySchemaAvailable) return reply({ code: 'IDENTITY_UNAVAILABLE' }, 503);
         return reply({ data: { viewerUserId: state.viewer, taxFilingCaseId, taxYear: 2026, subjectId: null, inputRevision: 0,
           state: 'not-submitted', submission: null, collectionEnabled: false, taxDocumentUploadEnabled: false } });
+      }
+      if (url.pathname === '/api/tax-filing-cases/conversation' && input.operation === 'read') {
+        assert.equal(input.input.taxFilingCaseId, caseId);
+        assert.equal(input.input.expectedViewerUserId, state.viewer);
+        assert.equal(input.input.expectedViewerSessionId, state.nativeSession);
+        return reply({ viewerUserId: state.viewer, viewerSessionId: state.nativeSession,
+          workspace: { taxFilingCase: { id: caseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
+            membershipRevision: 1, nextAfter: null,
+            messages: Array.from({ length: state.conversationMessageCount }, (_, index) => ({
+              id: requestRevision(index + 1), number: String(index + 1), authorUserId: state.viewer,
+              authorName: 'Amina Example', body: `Synthetic conversation message ${index + 1}.`,
+              createdAt: '2026-11-13T12:00:00.000Z',
+            })) } });
       }
       if (url.pathname !== '/api/account/intake') return reply({ code: 'FIXTURE_CLOSED' }, 503);
       const envelope = (taxFilingCaseId = caseId) => ({ data: { viewerUserId: state.viewer, intake: intake(taxFilingCaseId) } });
@@ -5389,6 +5395,30 @@ export default function Page(){return <SyntheticDestination destination='public-
         assert.equal(lock.model.calls.filter(call => call.path === '/api/account/session/lock' && call.method === 'POST').length, 1);
         receipt.flows.push({ name: 'Lock now from the idle warning conceals Account without renewing activity' });
       } finally { await lock.close(); }
+
+      const conversation = await scenario('dark', 390, 844);
+      const composer = '.client-conversation-composer textarea';
+      const caseLock = '.client-conversation-actions [data-client-session-lock]';
+      const activity = deferred();
+      conversation.model.state.lastActivity = Date.now() - 841_000;
+      conversation.model.state.activityGate = activity;
+      try {
+        await conversation.goto(`/en${conversationPath}`);
+        await waitFor(conversation.page, ({ composer, caseLock }) => !!document.querySelector(composer)
+          && document.querySelectorAll('[data-client-session-lock]').length === 1 && !!document.querySelector(caseLock)
+          && !!document.querySelector('[data-client-session-warning]'), { composer, caseLock });
+        await clickText(conversation.page, labels.keepWorking);
+        activity.resolve();
+        await waitFor(conversation.page, selector => document.activeElement?.matches(selector)
+          && !document.querySelector('[data-client-session-warning]'), caseLock);
+        assert.equal(conversation.model.activityBodies.length, 1);
+        await click(conversation.page, caseLock);
+        await waitFor(conversation.page, selector => !document.querySelector(selector)
+          && !!document.querySelector('.staff-session-panel'), composer);
+        assert.equal(conversation.model.activityBodies.length, 1, 'Case Lock now does not renew the session.');
+        assert.equal(conversation.model.calls.filter(call => call.path === '/api/account/session/lock').length, 1);
+        receipt.flows.push({ name: 'Case Keep working returns focus to its only Lock control, which conceals the thread' });
+      } finally { activity.resolve(); await conversation.close(); }
     }
 
     async function dashboardAccessLayout() {
@@ -5466,18 +5496,25 @@ export default function Page(){return <SyntheticDestination destination='public-
     }
 
     async function conversationSlotLayout() {
-      for (const [locale, theme, width, height] of [['en', 'light', 1440, 900], ['sw', 'dark', 390, 844]]) {
+      for (const [locale, theme, width, height] of [['en', 'light', 1440, 900], ['en', 'light', 390, 844], ['sw', 'dark', 390, 844]]) {
         const current = await scenario(theme, width, height);
         const { page, model } = current;
         const admission = deferred();
-        const composer = '#synthetic-composer';
+        const composer = '.client-conversation-composer textarea';
         let covering;
         const measure = () => page.eval(() => {
           const box = selector => document.querySelector(selector).getBoundingClientRect();
-          const history = document.querySelector('[aria-label="Synthetic history"]');
+          const history = document.querySelector('.client-conversation-history');
+          const actions = [...document.querySelector('.client-conversation-actions').children];
           return { slotTop: box('[data-conversation-slot]').top, toolbarBottom: box('.account-session').bottom,
-            shellBottom: box('.client-account').bottom, composerBottom: box('#synthetic-composer').bottom,
-            sendBottom: box('#synthetic-composer + button').bottom, scroll: window.scrollY,
+            shellBottom: box('.client-account').bottom, composerBottom: box('.client-conversation-composer textarea').bottom,
+            sendBottom: box('.client-conversation-composer button[type="submit"]').bottom, scroll: window.scrollY,
+            cardBottom: box('.client-conversation-thread').bottom,
+            hintBottom: box('.client-conversation-hint').bottom,
+            keyboardTop: window.visualViewport.offsetTop + window.visualViewport.height,
+            actions: actions.map(node => { const box = node.getBoundingClientRect(); return { top: box.top, height: box.height }; }),
+            lockCount: document.querySelectorAll('[data-client-session-lock]').length,
+            detailScroll: document.querySelector('.account-main').scrollTop,
             historyScroll: history.scrollTop, historyHeight: history.clientHeight, historyExtent: history.scrollHeight };
         });
         try {
@@ -5485,10 +5522,14 @@ export default function Page(){return <SyntheticDestination destination='public-
           await waitFor(page, selector => Boolean(document.querySelector(selector)), composer);
           const opened = await measure();
           assert.ok(opened.slotTop >= opened.toolbarBottom);
+          assert.equal(opened.lockCount, 1);
+          assert.equal(opened.actions.length, 3);
+          assert.ok(opened.actions.every(action => action.top === opened.actions[0].top && action.height >= 44));
+          assert.equal(await page.eval(() => document.querySelector('.client-conversation-back').dataset.jamboFinanceButtonAppearance), 'secondary');
+          assert.match(await page.eval(() => document.querySelector('meta[name=viewport]').content), /interactive-widget=resizes-content/);
           assert.ok(opened.sendBottom <= height);
           assert.ok(opened.historyExtent > opened.historyHeight || width > 1000);
           if (width < 1000) {
-            await click(page, composer);
             // A keyboard can resize the visual viewport without resizing layout.
             await page.eval(() => {
               Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 540 });
@@ -5497,18 +5538,56 @@ export default function Page(){return <SyntheticDestination destination='public-
             const reduced = await measure();
             assert.equal(Math.round(reduced.shellBottom), 540);
             assert.ok(reduced.sendBottom <= 540 && reduced.composerBottom <= 540);
-            assert.equal(await page.eval(() => document.activeElement.id), 'synthetic-composer');
+            assert.equal(reduced.detailScroll, 0);
+            await page.eval(selector => document.querySelector(selector).focus({ preventScroll: true }), composer);
+            assert.equal(await page.eval(selector => document.activeElement.matches(selector), composer), true);
+            await page.eval(() => {
+              Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 390 });
+              window.visualViewport.dispatchEvent(new Event('resize'));
+              Object.defineProperty(window.visualViewport, 'offsetTop', { configurable: true, value: 92 });
+              window.visualViewport.dispatchEvent(new Event('scroll'));
+            });
+            const keyboard = await measure();
+            assert.ok(keyboard.cardBottom <= keyboard.keyboardTop + 1 && keyboard.keyboardTop - keyboard.cardBottom <= 8);
+            assert.ok(keyboard.sendBottom <= keyboard.keyboardTop && keyboard.detailScroll === 0);
+            assert.ok(keyboard.cardBottom - keyboard.sendBottom <= 20 && keyboard.hintBottom < keyboard.sendBottom);
+            assert.ok(keyboard.actions.every(action => action.top >= 92));
+            await page.eval(() => {
+              Reflect.deleteProperty(window.visualViewport, 'offsetTop');
+              Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 540 });
+              window.visualViewport.dispatchEvent(new Event('resize'));
+            });
             assert.ok(reduced.historyHeight < opened.historyHeight);
-            await page.eval(() => { document.querySelector('[aria-label="Synthetic history"]').scrollTop = 100; });
+            await page.eval(() => { document.querySelector('.client-conversation-history').scrollTop = 100; });
             const scrolled = await measure();
             assert.ok(scrolled.historyScroll > 0);
             assert.equal(scrolled.scroll, 0);
-            assert.equal(scrolled.composerBottom, reduced.composerBottom);
+            assert.equal(scrolled.detailScroll, 0);
+            assert.ok(scrolled.sendBottom <= 540);
             await page.eval(() => {
               Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 320 });
               window.visualViewport.dispatchEvent(new Event('resize'));
             });
             assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-conversation-in-flow')), true);
+            await page.send('Input.insertText', { text: 'Synthetic keyboard draft' });
+            const swipe = await page.eval(() => {
+              const history = document.querySelector('.client-conversation-history');
+              history.scrollIntoView({ block: 'start' });
+              const box = history.getBoundingClientRect();
+              return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + Math.min(box.height, 320) / 2) };
+            });
+            const beforeSwipe = await measure();
+            assert.ok(beforeSwipe.historyExtent > beforeSwipe.historyHeight, 'Long Case history scrolls in document fallback.');
+            await page.send('Input.synthesizeScrollGesture', { ...swipe, yDistance: -80, gestureSourceType: 'touch' });
+            const afterSwipe = await measure();
+            assert.ok(afterSwipe.historyScroll > beforeSwipe.historyScroll, 'Touch swipe moves the Case history.');
+            assert.equal(afterSwipe.scroll, beforeSwipe.scroll);
+            assert.equal(afterSwipe.detailScroll, beforeSwipe.detailScroll);
+            await page.setViewport({ width, height: 320 });
+            await page.eval(selector => document.querySelector(selector).form.scrollIntoView({ block: 'end' }), composer);
+            assert.ok((await measure()).sendBottom <= 320);
+            assert.equal(await page.eval(selector => document.querySelector(selector).value, composer), 'Synthetic keyboard draft');
+            await page.setViewport({ width, height });
             await page.eval(() => {
               Reflect.deleteProperty(window.visualViewport, 'height');
               Object.defineProperty(window.visualViewport, 'scale', { configurable: true, value: 2 });
@@ -5521,6 +5600,8 @@ export default function Page(){return <SyntheticDestination destination='public-
             });
             assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-conversation-in-flow')), false);
             assert.equal(Math.round((await measure()).shellBottom), height);
+            assert.equal(await page.eval(() => document.querySelector('.client-account').hasAttribute('data-case-keyboard')), false);
+            assert.equal((await measure()).historyScroll, afterSwipe.historyScroll);
           }
           covering = await coverPage(page, composer);
           model.state.profileGate = admission;
@@ -5532,6 +5613,19 @@ export default function Page(){return <SyntheticDestination destination='public-
           await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
           await waitFor(page, () => location.pathname.endsWith('/dashboard') && !document.querySelector('[data-conversation-detail]'));
           assert.equal(await page.eval(() => document.querySelector('.client-account').style.getPropertyValue('--account-viewport-height')), '');
+          if (width < 1000) {
+            for (const count of [1, 0]) {
+              model.state.conversationMessageCount = count;
+              await current.goto(`/${locale}${conversationPath}`);
+              await waitFor(page, selector => Boolean(document.querySelector(selector)), composer);
+              await page.eval(() => {
+                Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 400 });
+                window.visualViewport.dispatchEvent(new Event('resize'));
+              });
+              const short = await measure();
+              assert.equal(short.historyHeight, short.historyExtent, 'Short and empty Case history need no inner scroll.');
+            }
+          }
           receipt.flows.push({ name: 'Conversation slot consumes remaining height, conceals on tab return, and releases sizing on navigation',
             locale, theme, width, height, simulatedVisualViewportHeight: width < 1000 ? 540 : null,
             simulatedDocumentFallback: width < 1000 ? { viewportHeight: 320, zoomScale: 2 } : null });

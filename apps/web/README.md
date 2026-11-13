@@ -100,6 +100,14 @@ Session recovery returns the same viewer to the authorized draft, ticket or
 conversation. Dashboard is the fallback when there is no work destination,
 access is gone, or the identity changes. Temporary failures keep their Retry action.
 
+The Case conversation uses the Account conversation slot. When it fits,
+history scrolls inside the slot with the reply controls in view. Very short or zoomed views use page scrolling to reach the controls.
+On narrow Case views, long history keeps its own scroll region in that
+fallback. Back to dashboard, Lock now and Refresh share one row. When the
+phone keyboard opens, the Case view makes room for the thread and follows
+the visible viewport. Run `pnpm test account browser-access-layout` for the
+routed Case, touch scrolling, viewport offset and zoom checks in Chromium.
+
 See the [Account route files](src/app/%5Blocale%5D/%28client%29/account),
 [Auth guide](src/features/authentication/authentication-guide.md),
 [case conversation guide](src/features/tax-filing-cases/README.md),

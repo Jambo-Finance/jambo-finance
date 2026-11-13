@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
@@ -8,6 +8,7 @@ import { useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { useClientAccount } from '../client-account/context';
+import { ClientSessionLockButton } from '../staff-session/session-panel';
 import { connectClientConversationBoundary, type ClientConversationParent } from './client-conversation-boundary';
 import { createClientConversationClient } from './client-conversation-client';
 import { createClientConversationController, sameClientConversationBinding, type ClientConversationController } from './client-conversation-controller';
@@ -20,7 +21,8 @@ import { MessageEmailDelivery } from './message-email-delivery';
 import { clientCaseConversationPath, readClientCasePath } from './client-routes';
 
 export function ClientConversationPage({ taxFilingCaseId }: { taxFilingCaseId: string }) {
-  const { controller: account, locale } = useClientAccount();
+  const { controller: account, locale, labels: accountLabels } = useClientAccount();
+  const session = useSyncExternalStore(account.session.subscribe, account.session.getSnapshot, account.session.getServerSnapshot);
   const router = useRouter();
   const parent = useMemo<ClientConversationParent>(() => ({
     binding() {
@@ -84,14 +86,17 @@ export function ClientConversationPage({ taxFilingCaseId }: { taxFilingCaseId: s
     else void parent.resume();
   }
   return <ClientConversationView state={state} locale={locale} labels={clientConversationLabels[locale]}
+    lock={<ClientSessionLockButton label={accountLabels.session.lockNow}
+      disabled={session.phase === 'warning' && session.busy} onLock={account.session.lockNow} />}
     controller={controller} visible={visible} contentRef={content} composerRef={composer} onSend={send} onRetry={retry} />;
 }
 
 export function ClientConversationView({ state, locale, labels, controller, visible,
-  contentRef, composerRef, onSend, onRetry }: {
+  contentRef, composerRef, lock, onSend, onRetry }: {
   state: ClientConversationState; locale: Locale; labels: ClientConversationLabels;
   controller: Pick<ClientConversationController, 'setDraft' | 'refresh' | 'more' | 'checkConversation'>;
   visible: boolean; contentRef?: React.Ref<HTMLDivElement>; composerRef?: React.Ref<HTMLTextAreaElement>;
+  lock?: ReactNode;
   onSend(): Promise<unknown>; onRetry(): void;
 }) {
   const replyId = useId(), headingId = useId(), hintId = useId();
@@ -110,6 +115,7 @@ export function ClientConversationView({ state, locale, labels, controller, visi
   return <section className='client-conversation' data-client-resource-pending={loading || undefined} aria-busy={busy}>
     <div className='client-conversation-actions'>
       <ClientConversationBack locale={locale} blocked={state.sending || state.uncertain} />
+      {lock}
       <Button variant='secondary' size='icon' aria-label={labels.refresh} aria-disabled={!canRefresh || undefined}
         onClick={() => { if (canRefresh) void controller.refresh(); }}><RefreshCw aria-hidden='true' /></Button>
     </div>
@@ -165,9 +171,9 @@ export function ClientConversationView({ state, locale, labels, controller, visi
           {workspace.nextAfter && <Button variant='secondary' disabled={busy || state.notice === 'changed'} onClick={() => void controller.more()}>{labels.more}</Button>}
           <form className='client-conversation-composer' onSubmit={event => { event.preventDefault(); void onSend(); }}>
             <label htmlFor={replyId}>{labels.replyLabel}</label>
+            <p id={hintId} className='client-conversation-hint'>{labels.replyHint}</p>
             <textarea ref={composerRef} id={replyId} value={state.draft} disabled={frozen} maxLength={32768}
               aria-describedby={hintId} onChange={event => controller.setDraft(event.target.value)} />
-            <p id={hintId} className='client-conversation-hint'>{labels.replyHint}</p>
             {!state.uncertain && <Button type='submit' disabled={frozen || !state.draft.trim()}>{state.sending ? labels.sending : labels.send}</Button>}
           </form>
           {state.uncertain && <div className='client-conversation-uncertain' role='alert'>

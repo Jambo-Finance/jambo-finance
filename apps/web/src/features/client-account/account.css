@@ -112,3 +112,29 @@
 .account-content[data-conversation-slot] > .account-page-skeleton {
   position: static;
 }
+
+.client-account[data-case-conversation] .account-session:not(:has(.staff-session-panel,[data-client-session-warning])) {
+  display: none;
+}
+
+@media (max-width: 35rem) {
+  .client-account[data-case-keyboard] .client-account-navigation {
+    display: none;
+  }
+
+  .client-account[data-case-keyboard] .client-account-masthead-inner {
+    padding-block: .25rem;
+    column-gap: .5rem;
+  }
+
+  .client-account[data-case-keyboard]:not([data-conversation-in-flow]) {
+    position: fixed;
+    inset-inline: 0;
+    inset-block-start: var(--account-viewport-top, 0px);
+  }
+
+  .client-account[data-case-keyboard]:not([data-conversation-in-flow]) > .account-main {
+    padding-block: .25rem 0;
+    overscroll-behavior-y: contain;
+  }
+}

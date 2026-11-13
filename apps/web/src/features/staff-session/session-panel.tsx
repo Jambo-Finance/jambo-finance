@@ -9,7 +9,7 @@ import './session-panel.css';
 
 /** Mount in a client host; the host gates case reveal on current server access. */
 export function StaffSessionPanel({ controller, labels, onReauthenticate, onActivity, enabled = true, checkOnWindowFocus = true,
-  clientToolbar = false, accessPending = false }: {
+  clientToolbar = false, accessPending = false, lockInConversation = false }: {
   controller: StaffSessionController;
   labels: StaffSessionLabels;
   onReauthenticate: () => void;
@@ -18,6 +18,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
   checkOnWindowFocus?: boolean;
   clientToolbar?: boolean;
   accessPending?: boolean;
+  lockInConversation?: boolean;
 }) {
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -47,7 +48,8 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
       if (!visible() || !event.isTrusted) return;
       // Explicit session controls own their request. Counting a Lock now
       // pointerdown as routine activity could disable the button before click.
-      if (clientToolbar && event.target instanceof Element && event.target.closest('[data-client-session-toolbar] button')) return;
+      if (clientToolbar && event.target instanceof Element
+        && event.target.closest('[data-client-session-toolbar] button,[data-client-session-lock]')) return;
       if (onActivity) onActivity(event);
       else void controller.activity();
     };
@@ -102,9 +104,12 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     restoreToolbarFocus.current = false;
     if (state.phase === 'ready' && document.visibilityState === 'visible'
       && (document.activeElement === renewButton.current || document.activeElement === document.body)) {
-      toolbar.current?.focus({ preventScroll: true });
+      const target = lockInConversation
+        ? toolbar.current?.closest('main')?.querySelector<HTMLButtonElement>('[data-client-session-lock]:enabled')
+        : toolbar.current;
+      target?.focus({ preventScroll: true });
     }
-  }, [state.phase]);
+  }, [lockInConversation, state.phase]);
 
   if (!enabled) return null;
   const pending = accessPending || state.phase === 'checking' || state.phase === 'concealed';
@@ -124,8 +129,8 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
             restoreToolbarFocus.current = document.activeElement === event.currentTarget;
             void controller.keepWorking();
           }}>{labels.keepWorking}</Button>
-        <Button variant='secondary' data-reserved={pending || undefined} disabled={pending || (warn && state.busy)}
-          onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
+        {!lockInConversation && <ClientSessionLockButton label={labels.lockNow} disabled={pending || (warn && state.busy)}
+          reserved={pending} onLock={controller.lockNow} />}
       </div>
     </div>;
   }
@@ -156,4 +161,11 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
       {!warning && !reauthenticate && !locking && !unconfirmed && <Button variant='secondary' onClick={() => void controller.resume()}>{labels.checkAgain}</Button>}
     </div>
   </section>;
+}
+
+export function ClientSessionLockButton({ label, disabled, reserved, onLock }: {
+  label: string; disabled?: boolean; reserved?: boolean; onLock?: () => Promise<unknown>;
+}) {
+  return <Button variant='secondary' data-client-session-lock='' data-reserved={reserved || undefined} disabled={disabled}
+    onClick={() => void onLock?.()}>{label}</Button>;
 }
