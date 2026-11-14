@@ -19,7 +19,7 @@ export type AuthenticationFlowActions = {
   navigate(screen: AuthenticationScreen): void;
   initializeAuthenticator(password: string): Promise<OnboardingResult>;
   signIn(email: string, password: string): Promise<OnboardingResult>;
-  verifyEmailCode(code: string): Promise<OnboardingResult>;
+  verifyEmailCode(code: string, signupEmail?: string): Promise<OnboardingResult>;
   verifyChallenge(code: string, method: 'totp' | 'recovery-code'): Promise<OnboardingResult>;
   signInWithPasskey(options?: PasskeySignInOptions): Promise<OnboardingResult>;
   refresh(): Promise<OnboardingResult>;
@@ -35,7 +35,7 @@ export type AuthenticationFlowController = {
   resendAvailableAt: number;
   register(values: RegistrationValues): Promise<OnboardingResult>;
   checkEmail(): Promise<OnboardingResult>;
-  resendEmail(): Promise<OnboardingResult>;
+  resendEmail(signupEmail?: string): Promise<OnboardingResult>;
   verifyAuthenticator(code: string): Promise<OnboardingResult>;
   regenerateRecoveryCodes(password?: string): Promise<OnboardingResult>;
   acknowledgeRecoveryCodes(version: string): Promise<OnboardingResult>;

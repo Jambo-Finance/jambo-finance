@@ -956,6 +956,26 @@ removed the fixture. At 15:55 Pacific, the corrected ngrok runtime returned
 cookies were issued and no acceptance warning was emitted. This confirms
 provider acceptance through the app. Inbox delivery for this send is unverified.
 
+**Resuming verification, November 13.** A fresh `/verify-email` page shows the
+signup email field before the existing code field. The form sends both values
+to the native verification operation. If the current flow already has a signup
+address, that address takes precedence. The fresh-tab address stays in the form
+until verification succeeds, then prefills sign-in in memory. Refreshing or
+re-entering an address does not send mail. A separate resend action uses the same
+30-second server limit and `Retry-After` countdown. Verification requires the
+existing code, keeps the user signed out, and preserves validated continuation.
+
+From `apps/web`, `node tests/authentication/run.mjs --web authentication-client
+email-transport` exercises both languages through the installed client, and
+`node tests/authentication/run.mjs email-otp` verifies native OTP and cooldown
+behavior in disposable PostgreSQL. The composed run passed 325 offline Auth and
+36 native OTP checks, web TypeScript and scoped lint. Isolated Chromium passed
+reload and fresh-tab recovery in English at 1280px and Tanzanian Swahili at 360px.
+The browser used synthetic OTP responses and checked invalid/expired codes, 429
+feedback, the original code, clean URLs/storage and ordinary localized sign-in.
+Selected English copy passed Vale. Independent native Swahili review and live
+mail were outside this run. The browser and database fixtures were removed.
+
 The redundant page was `/setup-complete`, not `/api/onboarding/status`. The status API still supplies current server facts used by onboarding and protected-resource admission. Required email, authenticator, exact recovery-batch acknowledgement and normal account/session checks are unchanged.
 
 In `flow-provider.tsx`, `native.finish()` now returns its asynchronous result. Passkey Continue and Skip call it through the existing action handler; it rereads current status and invokes the existing guarded completion callback. The routed host also finishes a terminal setup state without another click. It only does that at the terminal screen, so a true server setup flag after recovery acknowledgement does not skip the optional passkey choice. Guards still reject incomplete, unavailable, busy, unconfirmed-logout and reauthentication states; duplicate and late completion are tested.

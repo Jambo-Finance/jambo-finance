@@ -12,7 +12,7 @@ import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
 import type { AuthenticationScreen } from './contracts';
 import type { PasskeyAvailability } from './passkey-capability';
 import { usePasskeyAvailability } from './use-passkey-availability';
-import { canOpenAccountSetupScreen, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
+import { canOpenAccountSetupScreen, isValidSignupEmail, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
 
 function useOnboardingNavigation() {
   const controller = useAuthenticationFlow();
@@ -133,6 +133,7 @@ function EmailVerificationPanel() {
   const controller = useAuthenticationFlow();
   const navigate = useOnboardingNavigation();
   const action = useOnboardingAction('sendError');
+  const { native, progress: { email: knownEmail } } = controller;
   const [sendingCode, setSendingCode] = useState(false);
   const [now, setNow] = useState(()=>Date.now());
   const remaining = Math.max(0, Math.ceil((controller.resendAvailableAt-now)/1000));
@@ -144,33 +145,56 @@ function EmailVerificationPanel() {
     },500);
     return ()=>clearInterval(timer);
   },[controller.resendAvailableAt]);
-  if (controller.native) return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
+  function readVerificationEmail(form: HTMLFormElement) {
+    const email = knownEmail || readFormText(form, 'email').trim();
+    if (isValidSignupEmail(email)) return email;
+    action.setError('emailInvalid');
+    const field = form.elements.namedItem('email');
+    if (field instanceof HTMLInputElement) field.focus();
+    return undefined;
+  }
+  if (native) return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();
     const form = event.currentTarget;
+    const email = readVerificationEmail(form);
+    if (!email) return;
     const code = readFormText(form,'emailVerificationCode').trim();
     if (!/^\d{6}$/.test(code)) {
       action.setError('native.emailCodeInvalid');
       const input = form.elements.namedItem('emailVerificationCode'); if (input instanceof HTMLElement) input.focus();
       return;
     }
-    void action.run(()=>controller.native!.verifyEmailCode(code),()=>form.reset());
+    void action.run(()=>native.verifyEmailCode(code, email),()=>form.reset());
   }}>
-    {controller.progress.email && <p className='authentication-hint'>{common('native.verificationAddress',{email:controller.progress.email})}</p>}
-    {['requested','sent'].includes(controller.native.emailVerification) && <p className='authentication-status' data-tone='info' role='status'>{t(controller.native.emailVerification === 'requested' ? 'codeRequested' : 'codeSent')}</p>}
-    {controller.native.emailVerification === 'unconfirmed' && <p className='authentication-status' data-tone='info' role='status'>{t('codeUnconfirmed')}</p>}
-    {controller.native.emailVerification === 'delivery-unavailable' && !action.pending && action.error !== 'native.emailCodeDeliveryUnavailable'
+    {knownEmail ? <p className='authentication-hint'>{common('native.verificationAddress',{email:knownEmail})}</p>
+      : <TextField name='email' type='email' label={t('emailLabel')} hint={t('emailHint')}
+        autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254}
+        disabled={action.pending} error={action.error === 'emailInvalid' ? t('emailInvalid') : undefined} />}
+    {['requested','sent'].includes(native.emailVerification) && <p className='authentication-status' data-tone='info' role='status'>{t(native.emailVerification === 'requested' ? 'codeRequested' : 'codeSent')}</p>}
+    {native.emailVerification === 'unconfirmed' && <p className='authentication-status' data-tone='info' role='status'>{t('codeUnconfirmed')}</p>}
+    {native.emailVerification === 'delivery-unavailable' && !action.pending && action.error !== 'native.emailCodeDeliveryUnavailable'
       && <Messages error='native.emailCodeDeliveryUnavailable' notice='' />}
     <VerificationCodeField name='emailVerificationCode' label={t('codeLabel')} hint={t('codeHint')}
-      required disabled={action.pending || !controller.progress.email}
+      required disabled={action.pending}
       error={['native.emailCodeInvalid','native.emailCodeExpired','native.emailCodeRequired'].includes(action.error) ? common(action.error) : undefined} />
-    <Messages error={action.error} notice={action.notice} />
-    <Actions><Button type='submit' disabled={action.pending || !controller.progress.email}>{t(action.pending && !sendingCode ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
-    <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0 || !controller.progress.email}
-      onClick={()=>{setSendingCode(true);void action.run(()=>controller.resendEmail()).finally(()=>{setNow(Date.now());setSendingCode(false);});}}>
-      {sendingCode && action.pending ? t('requestingCode') : remaining>0 ? t('cooldown',{seconds:remaining}) : t(controller.native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
+    <Messages error={action.error === 'emailInvalid' && !knownEmail ? '' : action.error} notice={action.notice} />
+    <Actions><Button type='submit' disabled={action.pending}>{t(action.pending && !sendingCode ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
+    <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0}
+      onClick={event => {
+        const form = event.currentTarget.form;
+        if (!form) return;
+        const email = readVerificationEmail(form);
+        if (!email) return;
+        setSendingCode(true);
+        void action.run(() => controller.resendEmail(email)).finally(() => {
+          setNow(Date.now());
+          setSendingCode(false);
+        });
+      }}>
+      {sendingCode && action.pending ? t('requestingCode') : remaining>0 ? t('cooldown',{seconds:remaining}) : t(native.emailVerification === 'not-requested' ? 'sendCode' : 'resend')}
     </Button></Actions>
     <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('sign-in')}>{t('continueToSignIn')}</button>
-    <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('registration')}>{t('changeEmail')}</button>
+    {knownEmail && <button type='button' className='authentication-secondary-link' disabled={action.pending} onClick={()=>navigate('registration')}>{t('changeEmail')}</button>}
   </form>;
   return <div className='authentication-form' aria-busy={action.pending}>
     <p className='authentication-hint'>{t('sentTo',{email:controller.progress.email})}</p>

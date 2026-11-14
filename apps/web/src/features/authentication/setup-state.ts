@@ -82,10 +82,15 @@ export function advanceAccountSetup(progress: AccountSetupProgress, event: Accou
 }
 
 export type RegistrationValues = { name: string; email: string; password: string; confirmPassword: string };
+
+export function isValidSignupEmail(email: string): boolean {
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 export function validateRegistration(values: RegistrationValues): Partial<Record<keyof RegistrationValues, string>> {
   const errors: Partial<Record<keyof RegistrationValues, string>> = {};
   if (!values.name.trim()) errors.name = 'nameRequired';
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email.trim())) errors.email = 'emailInvalid';
+  if (!isValidSignupEmail(values.email.trim())) errors.email = 'emailInvalid';
   if (values.password.length < 8) errors.password = 'passwordTooShort';
   else if (values.password.length > 128) errors.password = 'passwordTooLong';
   if (values.password !== values.confirmPassword) errors.confirmPassword = 'passwordMismatch';

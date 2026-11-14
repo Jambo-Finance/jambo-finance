@@ -14,6 +14,7 @@ import {
 } from './contracts';
 import {
   initialAccountSetupProgress,
+  isValidSignupEmail,
   type AccountSetupProgress,
   type RegistrationValues,
 } from './setup-state';
@@ -571,16 +572,18 @@ export function createAuthenticationFlowStore(options: {
         return success;
       });
     },
-    resendEmail(pageLanguage?: string) {
+    resendEmail(pageLanguage?: string, signupEmail?: string) {
       return exclusively(async (epoch) => {
-        const { emailHint, resendAvailableAt } = getSnapshot();
-        if (!emailHint) return failed('native.signInRequired');
+        const { emailHint, resendAvailableAt, screen, status } = getSnapshot();
+        if (screen !== 'email-verification' || status.state !== 'signed-out') return failed('native.signInRequired');
+        const email = emailHint || signupEmail?.trim() || '';
+        if (!isValidSignupEmail(email)) return { ok: false, message: 'emailInvalid' };
         if (Date.now() < resendAvailableAt) return failed('native.rateLimited');
         update({ resendAvailableAt: Date.now() + emailVerificationResendCooldownMilliseconds });
         const result = await awaitCurrent(
           epoch,
           options.client.resendVerification(
-            { email: emailHint },
+            { email },
             pageLanguage,
           ),
         );
@@ -606,10 +609,12 @@ export function createAuthenticationFlowStore(options: {
         return success;
       });
     },
-    verifyEmailCode(code: string, pageLanguage?: string) {
+    verifyEmailCode(code: string, pageLanguage?: string, signupEmail?: string) {
       return exclusively(async (epoch) => {
-        const email = getSnapshot().emailHint;
-        if (!email || getSnapshot().status.state !== 'signed-out') return failed('native.signInRequired');
+        const { emailHint, screen, status: currentStatus } = getSnapshot();
+        if (screen !== 'email-verification' || currentStatus.state !== 'signed-out') return failed('native.signInRequired');
+        const email = emailHint || signupEmail?.trim() || '';
+        if (!isValidSignupEmail(email)) return { ok: false, message: 'emailInvalid' };
         if (!/^\d{6}$/.test(code)) return failed('native.emailCodeInvalid');
         const result = await awaitCurrent(epoch, options.client.verifyEmail({ email, otp: code }, pageLanguage));
         if (result.error) return nativeFailure(result, 'email-verification');
@@ -621,7 +626,7 @@ export function createAuthenticationFlowStore(options: {
         const status = await awaitCurrent(epoch, readCurrent(epoch));
         if (status?.state !== 'signed-out') return failed('native.requestUnconfirmed');
         clearSecrets();
-        update({ emailVerification: 'verified', challengePending: false, screen: 'sign-in' });
+        update({ emailHint: email, emailVerification: 'verified', challengePending: false, screen: 'sign-in' });
         return success;
       });
     },

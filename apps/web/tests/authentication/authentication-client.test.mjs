@@ -2900,6 +2900,54 @@ async function registerClientChecks() {
       });
     });
 
+    test('a fresh verification store uses the previously issued code without signup or automatic resend in either language', async () => {
+      const savedFetch = globalThis.fetch;
+      const requests = [];
+      try {
+        globalThis.fetch = async (input, options) => {
+          const request = new Request(input, options);
+          const url = new URL(request.url);
+          assert.equal(url.origin, origin);
+          assert.equal(request.method, 'POST');
+          requests.push({ path: url.pathname, locale: request.headers.get('x-jambo-finance-locale'), body: await request.json() });
+          if (url.pathname === '/api/auth/email-otp/send-verification-otp') {
+            return Response.json({ code: 'EMAIL_VERIFICATION_RESEND_LIMITED' }, { status: 429, headers: { 'Retry-After': '25' } });
+          }
+          assert.equal(url.pathname, verificationPath);
+          return Response.json({ status: true, token: null, user: { id: 'synthetic-originating-user' } });
+        };
+        for (const locale of ['en', 'sw']) {
+          const firstRequest = requests.length;
+          const store = createAuthenticationFlowStore({ client: createAuthenticationClient(origin), initialScreen: 'email-verification',
+            callbackURL: `${origin}/${locale}/sign-in`, async readStatus() { return { state: 'signed-out' }; },
+            async acknowledge() { assert.fail('Verification cannot acknowledge setup'); } });
+          assert.deepEqual(await store.refresh(), { ok: true });
+          assert.equal(store.getSnapshot().screen, 'email-verification');
+          assert.equal(store.getSnapshot().emailHint, '');
+          assert.deepEqual(await store.verifyEmailCode('123456', locale, 'invalid'), { ok: false, message: 'emailInvalid' });
+          assert.equal(requests.length, firstRequest);
+
+          if (locale === 'sw') {
+            assert.deepEqual(await store.resendEmail(locale, email), { ok: false, message: 'native.rateLimited' });
+            assert.deepEqual(await store.resendEmail(locale, email), { ok: false, message: 'native.rateLimited' });
+            assert.ok(store.getSnapshot().resendAvailableAt > Date.now());
+            assert.equal(store.getSnapshot().emailHint, '');
+          }
+
+          assert.deepEqual(await store.verifyEmailCode('123456', locale, ` ${email} `), { ok: true });
+          assert.deepEqual(requests.slice(firstRequest), [
+            ...(locale === 'sw' ? [{ path: '/api/auth/email-otp/send-verification-otp', locale, body: { email, type: 'email-verification' } }] : []),
+            { path: verificationPath, locale, body: { email, otp: '123456' } },
+          ]);
+          const snapshot = store.getSnapshot();
+          assert.equal(snapshot.screen, 'sign-in');
+          assert.equal(snapshot.emailHint, email);
+          assert.equal(snapshot.status.state, 'signed-out');
+          assert.doesNotMatch(JSON.stringify(snapshot), /123456|synthetic-originating-user/);
+        }
+      } finally { globalThis.fetch = savedFetch; }
+    });
+
     test('installed OTP client preserves uncertain receipts and honors server resend timing', async testContext => {
       testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const savedFetch = globalThis.fetch;
@@ -4261,7 +4309,7 @@ async function registerClientChecks() {
         requests.push({ input, language });
         return { data: { status: true, token: null, user: { id: 'DO-NOT-RETAIN-NATIVE-USER' } } };
       };
-      assert.deepEqual(await store.verifyEmailCode('456789', 'sw'), { ok: true });
+      assert.deepEqual(await store.verifyEmailCode('456789', 'sw', 'different@example.invalid'), { ok: true });
       assert.deepEqual(requests, [{ input: { email: 'fixture@example.invalid', otp: '456789' }, language: 'sw' }]);
       assert.equal(store.getSnapshot().screen, 'sign-in');
       assert.equal(store.getSnapshot().emailVerification, 'verified');
