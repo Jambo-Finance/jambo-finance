@@ -204,14 +204,19 @@ async function registerClientChecks() {
 
   test('email ownership codes use their own failure meanings without changing authenticator/reset semantics', () => {
     const { mapNativeAuthenticationError: map } = fixture();
-    assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } }, 'email-verification'), 'native.emailCodeDeliveryUnavailable');
+    assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } }, 'request-email-code'), 'native.emailCodeDeliveryUnavailable');
     assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 503 } }, 'passkey'), 'native.requestUnconfirmed');
-    assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 429 } }, 'email-verification'), 'native.rateLimited');
-    for (const code of ['INVALID_OTP', 'INVALID_CODE']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeInvalid');
-    for (const code of ['OTP_EXPIRED', 'OTP_HAS_EXPIRED']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeExpired');
-    for (const code of ['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS']) assert.equal(map({ error: { code, status: 400 } }, 'email-verification'), 'native.emailCodeRequired');
+    assert.equal(map({ error: { code: 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE', status: 429 } }, 'request-email-code'), 'native.rateLimited');
+    for (const code of ['INVALID_OTP', 'INVALID_CODE']) assert.equal(map({ error: { code, status: 400 } }, 'verify-email-code'), 'native.emailCodeInvalid');
+    for (const code of ['OTP_EXPIRED', 'OTP_HAS_EXPIRED', 'OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS']) {
+      assert.equal(map({ error: { code, status: 400 } }, 'verify-email-code'), 'native.emailCodeExpired');
+      assert.equal(map({ error: { code, status: 429 } }, 'verify-email-code'), 'native.rateLimited');
+    }
     assert.equal(map({ error: { code: 'INVALID_CODE', status: 400 } }, 'challenge'), 'native.codeInvalid');
-    assert.equal(map({ error: { code: 'UNKNOWN_ERROR', status: 500 } }, 'email-verification'), 'native.emailCodeUnconfirmed');
+    for (const error of [{ code: 'UNKNOWN_ERROR', status: 500 }, { code: 'REQUEST_UNCONFIRMED' }]) {
+      assert.equal(map({ error }, 'request-email-code'), 'native.emailCodeUnconfirmed');
+      assert.equal(map({ error }, 'verify-email-code'), 'native.emailVerificationUnconfirmed');
+    }
   });
 
   test('local passkey refusal is neutral without treating a server failure as device incompatibility', () => {
@@ -430,8 +435,8 @@ async function registerClientChecks() {
     const unchanged = {
       'native.invalidCredentials': ['INVALID_EMAIL_OR_PASSWORD', 'USER_NOT_FOUND', 'AUTHENTICATION_FAILED'],
       'native.codeInvalid': ['INVALID_CODE', 'INVALID_BACKUP_CODE'],
-      'native.signInRequired': ['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'],
-      'native.setupChanged': ['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'],
+      'native.signInRequired': ['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED', 'AUTHENTICATOR_SESSION_CHANGED'],
+      'native.setupChanged': ['AUTHENTICATOR_STATE_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'],
       'native.passkeyCancelled': ['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'],
       'native.passkeyDuplicate': ['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'],
       'native.requestUnconfirmed': ['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'],
@@ -2830,10 +2835,10 @@ async function registerClientChecks() {
           status: { state: 'signed-out' }, expected: { ok: true }, reads: 1, screen: 'sign-in' },
         { name: 'native503 stays unconfirmed without a follow-up read or false verification',
           response: { code: 'EMAIL_VERIFICATION_UNAVAILABLE' }, httpStatus: 503,
-          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 0 },
+          expected: { ok: false, message: 'native.emailVerificationUnconfirmed' }, reads: 0 },
         { name: 'missing token acknowledgement cannot be relabelled successful',
           response: { status: true, user: { id: 'existing-user' } },
-          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 0 },
+          expected: { ok: false, message: 'native.emailVerificationUnconfirmed' }, reads: 0 },
         { name: 'a failed authoritative status read remains unavailable after a successful native receipt',
           response: { status: true, token: null, user: { id: 'existing-user' } }, statusFails: true,
           expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1, unavailable: true },
@@ -3430,6 +3435,7 @@ async function registerClientChecks() {
       const routeSource = await compiled('src/features/authentication/route-content.tsx');
       const selectorSource = await compiled('src/components/navigation/language-selector.tsx');
       const experienceSource = await compiled('src/features/authentication/authentication-flow.tsx');
+      const screensSource = await compiled('src/features/authentication/screens.tsx');
       const FormSkeleton = () => null;
       const completedSession = { state: 'authenticated', setupComplete: true,
         account: { id: 'synthetic-account' }, session: { id: 'synthetic-session', factorMethod: 'totp' } };
@@ -3831,32 +3837,71 @@ async function registerClientChecks() {
         assert.deepEqual(f.calls, []);
       });
 
-      test('only routed Auth shows the recovery result and uses confirmed logout for sign-in restart', async () => {
+      test('routed and embedded Auth show the restricted result and use confirmed logout for sign-in restart', async () => {
         const f = fixture();
         let logouts = 0;
         f.state.native = { ...f.state.native, screen: 'setup-complete',
           status: { ...completedSession, session: { id: 'recovery-session', factorMethod: 'recovery-code' } },
           async logout() { logouts++; return { ok: true }; } };
         const Button = () => null;
-        const Panel = () => null;
         const { AuthenticationContent } = evaluate(experienceSource, {
           ...f.dependencies,
           react: { ...f.dependencies.react, useState: value => [value, () => {}], useRef: value => ({ current: value }) },
-          '@/components/controls/button': { Button }, './screens': { OnboardingScreenContent: Panel },
+          '@/components/controls/button': { Button }, './screens': { OnboardingScreenContent: () => null },
         });
         const render = completeAutomatically => AuthenticationContent({ locale: 'en', messages: f.messages, completeAutomatically });
-        const restricted = render(true);
-        assert.equal(restricted.props['data-restricted-recovery'], '');
-        assert.equal(restricted.props.children[0].props.children, 'native.recoveryCodeAccepted');
-        assert.equal(render(false).props.children.props.children[0].type, Panel);
-        const action = restricted.props.children[2].props.children;
-        assert.equal(action.type, Button);
-        action.props.onClick();
-        await Promise.resolve();
-        assert.equal(logouts, 1);
+        for (const completeAutomatically of [true, false]) {
+          const restricted = render(completeAutomatically);
+          assert.equal(restricted.props['data-restricted-recovery'], '');
+          assert.equal(restricted.props.children[0].props.children, 'native.recoveryCodeAccepted');
+          const action = restricted.props.children[2].props.children;
+          assert.equal(action.type, Button);
+          assert.equal(action.props.children, 'native.signInAnotherWay');
+          action.props.onClick();
+          await Promise.resolve();
+        }
+        assert.equal(logouts, 2);
         assert.deepEqual(f.calls, []);
         f.state.native.logoutUnconfirmed = true;
         assert.equal(render(true).props.children[0].props.children, 'native.logoutPendingHeading');
+        assert.equal(render(false).props.children[0].props.children, 'native.logoutPendingHeading');
+      });
+
+      test('embedded recovery challenge explains restricted access without a Support link in both locales', async () => {
+        const Token = () => null;
+        const TextField = () => null;
+        for (const locale of ['en', 'sw']) {
+          const f = fixture({ locale });
+          f.state.native = { ...f.state.native, screen: 'challenge', status: { state: 'signed-out' } };
+          const catalog = JSON.parse(await readFile(path.join(app, `message-catalogs/authentication/challenge/${locale}.json`), 'utf8'));
+          let method = 'totp';
+          const react = { ...f.dependencies.react, useId: () => 'recovery-guidance', useRef: value => ({ current: value }),
+            useState: value => value === 'totp' ? [method, next => { method = next; }] : [value, () => {}] };
+          const screens = evaluate(screensSource, {
+            ...f.dependencies, react, 'next-intl': { ...f.dependencies['next-intl'], useTranslations: () => key => catalog[key] },
+            '@/components/controls/button': { Button: Token }, '@/components/controls/dialog': {},
+            '@/components/controls/password-field': { PasswordField: Token }, '@/components/controls/text-field': { TextField },
+            '@/components/controls/verification-code-field': { VerificationCodeField: Token }, './setup-state': setup,
+            './use-passkey-availability': {},
+          });
+          const { AuthenticationContent } = evaluate(experienceSource, {
+            ...f.dependencies, react, '@/components/controls/button': { Button: Token }, './screens': screens,
+          });
+          const experience = AuthenticationContent({ locale, messages: f.messages });
+          const screen = experience.props.children.props.children[0];
+          const challenge = screen.type(screen.props).props.children[3];
+          assert.equal(challenge.props.recoveryHelp, undefined);
+          const render = () => challenge.type(challenge.props).props.children;
+          let fields = render();
+          assert.equal(fields[3].props.children.props.children, catalog.submit);
+          fields[4].props.onClick();
+          fields = render();
+          assert.equal(fields[0].props.children, catalog.restrictedRecoveryHint);
+          assert.equal(fields[1].type, TextField);
+          assert.equal(fields[1].props['aria-describedby'], fields[0].props.id);
+          assert.equal(fields[3].props.children.props.children, catalog.verifyRecoveryCode);
+          assert.equal(fields[6], undefined);
+        }
       });
 
       test('initial account checks use the same form skeleton on pages and in the compact sign-in dialog', () => {
@@ -3956,6 +4001,12 @@ async function registerClientChecks() {
         compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022,
           jsx: typescript.JsxEmit.ReactJSX },
       }).outputText;
+      const reauthenticationSource = typescript.transpileModule(await readFile(path.join(app,
+        'src/features/authentication/reauthentication-state.ts'), 'utf8'), {
+        compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
+      }).outputText;
+      const reauthenticationState = { exports: {} };
+      new Function('exports', reauthenticationSource)(reauthenticationState.exports);
 
       function authenticated(sessionId = 'current-session', setupComplete = true) {
         return { state: 'authenticated', account: { id: 'current-account', email: 'synthetic@example.invalid', emailVerified: true },
@@ -3966,7 +4017,8 @@ async function registerClientChecks() {
       }
 
       function fixture({ status = { state: 'signed-out' }, completeExistingSession = false, reauthenticationKey,
-        refreshOncePerReturn = false, initiallyFocused = true, refreshOnForeground = true, reauthenticationBaseline } = {}) {
+        refreshOncePerReturn = false, initiallyFocused = true, refreshOnForeground = true, reauthenticationBaseline,
+        completeWithRecoveryCode = false } = {}) {
         const effects = [], cleanups = [], completed = [], published = [];
         let snapshot = { status, screen: 'sign-in', loading: false, unavailable: false, busy: false,
           logoutUnconfirmed: false, reauthenticating: false, emailVerification: 'not-requested',
@@ -4007,6 +4059,7 @@ async function registerClientChecks() {
           './authentication-client': { createAuthenticationClient: () => ({}) },
           './authentication-response': { readAuthenticationResponse: response => response.json() },
           './flow-store': { createAuthenticationFlowStore: () => store, authenticationServerSnapshot: snapshot },
+          './reauthentication-state': reauthenticationState.exports,
         };
         const loaded = { exports: {} };
         const window = Object.assign(new globalThis.EventTarget(), { location: { href: 'https://synthetic.example.invalid/en/sign-in' } });
@@ -4017,7 +4070,7 @@ async function registerClientChecks() {
         }, window, document);
         const element = loaded.exports.AuthenticationFlowProvider({ origin: 'https://synthetic.example.invalid', locale: 'en',
           children: null, initialScreen: 'sign-in', completeExistingSession, reauthenticationKey, refreshOncePerReturn, refreshOnForeground,
-          reauthenticationBaseline,
+          reauthenticationBaseline, completeWithRecoveryCode,
           onComplete: value => completed.push(value), onSessionChange: value => published.push(value) });
         const controller = element.props.value;
         function mountEffects() {
@@ -4078,6 +4131,19 @@ async function registerClientChecks() {
           f.controller.native.finish();
           await Promise.resolve();
           assert.equal(f.completed.length, 1, 'A later completion click cannot duplicate navigation.');
+          f.unmount();
+        }
+      });
+
+      test('recovery proof publishes status and completes only for the explicit replacement recovery flow', async () => {
+        const recovery = { ...authenticated(), session: { id: 'recovery-session', factorMethod: 'recovery-code' } };
+        for (const completeWithRecoveryCode of [false, true]) {
+          const f = fixture({ completeWithRecoveryCode });
+          f.operation(recovery);
+          assert.deepEqual(await f.controller.native.verifyChallenge('synthetic-code', 'recovery-code'), { ok: true });
+          assert.equal(f.published.at(-2), null);
+          assert.deepEqual(f.published.at(-1), recovery);
+          assert.deepEqual(f.completed, completeWithRecoveryCode ? [recovery] : []);
           f.unmount();
         }
       });
@@ -4392,7 +4458,8 @@ async function registerClientChecks() {
       client.verifyEmail = async () => { calls++; return { data: { status: true, token: null } }; };
       for (const code of ['', '12345', '1234567', '12 3456', '١٢٣٤٥٦']) assert.deepEqual(await store.verifyEmailCode(code), { ok: false, message: 'native.emailCodeInvalid' });
       assert.equal(calls, 0);
-      for (const [code, message] of [['INVALID_OTP', 'native.emailCodeInvalid'], ['OTP_EXPIRED', 'native.emailCodeExpired'], ['TOO_MANY_ATTEMPTS', 'native.emailCodeRequired']]) {
+      for (const [code, message] of [['INVALID_OTP', 'native.emailCodeInvalid'], ['OTP_EXPIRED', 'native.emailCodeExpired'],
+        ['OTP_NOT_FOUND', 'native.emailCodeExpired'], ['TOO_MANY_ATTEMPTS', 'native.emailCodeExpired']]) {
         client.verifyEmail = async () => ({ error: { code, status: 400 } });
         assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message });
         assert.equal(store.getSnapshot().screen, 'email-verification');
@@ -4400,7 +4467,7 @@ async function registerClientChecks() {
       }
       for (const data of [null, {}, { status: true }, { status: true, token: 'unexpected-token' }, { status: false, token: null }]) {
         client.verifyEmail = async () => ({ data });
-        assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+        assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.emailVerificationUnconfirmed' });
       }
     });
 
@@ -6015,7 +6082,7 @@ async function registerClientChecks() {
     const state = evaluate(await compile('reauthentication-state.ts'), {});
     const dialogSource = await compile('reauthentication-dialog.tsx');
     const labels = Object.fromEntries(['title', 'description', 'close', 'reopen', 'fullSignIn', 'unavailable',
-      'retry', 'setupRequired', 'recoveryRestricted', 'accessDenied'].map(key => [key, key]));
+      'retry', 'setupRequired', 'accessDenied'].map(key => [key, key]));
     const receipt = (method = 'totp', complete = true) => ({ state: 'authenticated', account: { id: 'user-a' },
       session: { id: 'new-native-session', factorMethod: method }, setupComplete: complete });
     function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
@@ -6201,12 +6268,16 @@ async function registerClientChecks() {
       }
     });
 
-    test('recovery and unfinished setup stay concealed with specific guidance instead of an onboarding wizard', () => {
-      for (const [status, expected] of [[receipt('recovery-code'), 'recoveryRestricted'], [receipt('totp', false), 'setupRequired']]) {
+    test('recovery uses the shared restricted sign-in surface and unfinished setup stays concealed', () => {
+      for (const status of [receipt('recovery-code'), receipt('totp', false)]) {
         const f = fixture(); f.native.status = status; f.native.reauthenticating = false; f.render();
         const content = f.provider().props.children.props.children;
         const rendered = content.type(content.props);
-        assert.equal(rendered.props.role, 'alert'); assert.equal(rendered.props.children, expected);
+        if (status.session.factorMethod === 'recovery-code') assert.equal(rendered.props.presentation, 'dialog');
+        else {
+          assert.equal(rendered.props.role, 'alert');
+          assert.equal(rendered.props.children, 'setupRequired');
+        }
       }
     });
   });

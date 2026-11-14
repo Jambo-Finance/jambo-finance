@@ -88,7 +88,7 @@ export function AuthenticationContent({
   const logoutUnconfirmed = native?.logoutUnconfirmed;
   const unavailable = native?.unavailable;
   const concealed = native?.foregroundPending && native.status.state === 'authenticated' && !native.reauthenticating;
-  const restrictedRecovery = completeAutomatically && hasRecoveryCodeSession(native?.status);
+  const restrictedRecovery = !native?.reauthenticating && hasRecoveryCodeSession(native?.status);
   useEffect(() => {
     if (!loading && !concealed && (document.activeElement === document.body || content.current?.contains(document.activeElement))) {
       content.current?.querySelector('h1')?.focus({ preventScroll: true });

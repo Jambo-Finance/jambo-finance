@@ -8,8 +8,9 @@ import { createAuthenticationClient, type AuthenticationRequestResult } from './
 import { readAuthenticationResponse } from './authentication-response';
 import type { AccountSetupStatus } from './contracts';
 import { createAuthenticationFlowStore, manualAuthenticatorKey } from './flow-store';
+import { hasRecoveryCodeSession } from './reauthentication-state';
 
-export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, refreshOncePerReturn = false, refreshOnForeground = true, preferSignInStatusReceipt = false, onComplete, onSignOut, onSessionChange }: {
+export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, completeWithRecoveryCode = false, refreshOncePerReturn = false, refreshOnForeground = true, preferSignInStatusReceipt = false, onComplete, onSignOut, onSessionChange }: {
   origin: string;
   locale: Locale;
   children: ReactNode;
@@ -18,6 +19,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
   reauthenticationKey?: string | number;
   reauthenticationBaseline?: AccountSetupStatus;
   completeExistingSession?: boolean;
+  completeWithRecoveryCode?: boolean;
   refreshOncePerReturn?: boolean;
   refreshOnForeground?: boolean;
   preferSignInStatusReceipt?: boolean;
@@ -87,10 +89,11 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
     if (!mounted.current || current.loading || current.busy || current.unavailable
       || current.logoutUnconfirmed || current.reauthenticating
       || current.status.state !== 'authenticated' || !current.status.setupComplete
+      || (!completeWithRecoveryCode && hasRecoveryCodeSession(current.status))
       || !callbacks.current.onComplete || completedSession.current === current.status.session.id) return;
     completedSession.current = current.status.session.id;
     callbacks.current.onComplete(current.status);
-  }, [store]);
+  }, [store, completeWithRecoveryCode]);
 
   async function signInAndContinue(work: () => Promise<Awaited<ReturnType<typeof store.signIn>>>) {
     const result = await invalidating(work);

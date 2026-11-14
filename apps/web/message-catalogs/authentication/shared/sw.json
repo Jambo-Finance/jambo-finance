@@ -10,7 +10,6 @@
     "unavailable": "Hatukuweza kuthibitisha ruhusa yako. Jaribu tena.",
     "retry": "Jaribu tena",
     "setupRequired": "Kamilisha kuandaa akaunti yako kwenye ukurasa wa kuingia.",
-    "recoveryRestricted": "Kuingia kwa msimbo wa kurejesha akaunti hakuruhusu kufungua ukurasa huu. Tumia passkey, au nenosiri lako na msimbo wa programu ya uthibitishaji.",
     "accessDenied": "Kwa sasa, huna ruhusa ya kufungua ukurasa huu."
   },
   "Slideshow": {
@@ -96,7 +95,7 @@
       "emailVerified": "Barua pepe imethibitishwa. Ingia ili kuendelea kuandaa akaunti yako.",
       "emailCodeInvalid": "Msimbo huo haukukubaliwa. Angalia barua pepe mpya zaidi, kisha ujaribu tena.",
       "emailCodeExpired": "Muda wa kutumia msimbo huu umeisha au msimbo haupatikani tena. Omba msimbo mpya.",
-      "emailCodeRequired": "Weka msimbo wenye tarakimu sita kutoka kwenye barua pepe yako.",
+      "emailVerificationUnconfirmed": "Hatukuweza kuthibitisha kama anwani yako ya barua pepe imethibitishwa. Jaribu kuingia kwenye akaunti. Ikiwa bado unahitaji kuithibitisha, omba msimbo mpya.",
       "emailCodeUnconfirmed": "Hatukuweza kuthibitisha ombi la msimbo. Angalia barua pepe yako kabla ya kuomba msimbo mwingine.",
       "passkeyUnsupported": "Passkey haitumiki kwenye kivinjari au muunganisho huu. Tumia njia nyingine inayopatikana.",
       "passkeyPlatformUnavailable": "Uthibitishaji wa passkey wa kifaa hiki haupatikani kwenye kivinjari hiki. Unaweza kujaribu kifaa kingine au ufunguo wa usalama unaooana.",

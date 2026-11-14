@@ -315,7 +315,7 @@ function ReplacementForm({ origin, locale, messages }: ReplacementProps) {
 
   if (phase.step === 'sign-in' || phase.step === 'recovery-sign-in') return <AuthenticationFlowProvider origin={origin} locale={locale}
     initialScreen='sign-in' reauthenticationKey={phase.step} reauthenticationBaseline={observedStatus}
-    refreshOncePerReturn refreshOnForeground={false} onComplete={reauthenticated}>
+    refreshOncePerReturn refreshOnForeground={false} completeWithRecoveryCode={phase.step === 'recovery-sign-in'} onComplete={reauthenticated}>
     <ReplacementSignIn locale={locale} messages={messages} forReplacement={phase.step === 'sign-in'} />
   </AuthenticationFlowProvider>;
 

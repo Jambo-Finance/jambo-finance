@@ -4,7 +4,7 @@ import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
 import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, replayDelivery } from '../dist/queue.js';
-import { renderDeliveryEmail } from '../dist/render.js';
+import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
 
 const proofKey = Buffer.alloc(32, 7);
@@ -350,6 +350,21 @@ describe('ZeptoMail transport', () => {
 });
 
 describe('General Support rendering', () => {
+  test('shared queue email directs both locales to the request without promising self-assignment', async () => {
+    const intros = {
+      en: 'A new request was added to General Support. Open it in Staff Workspace to see its status and what you can do next.',
+      sw: 'Kuna ombi jipya la msaada wa jumla. Lifungue kwenye sehemu ya kazi ya wafanyakazi ili uone hali yake na hatua unazoweza kuchukua.',
+    };
+    for (const [locale, intro] of Object.entries(intros)) {
+      const { html, text } = await renderGeneralSupportQueueNotice({ locale, origin: record.origin, sentAt: now, ticketId: record.ticketId });
+      const actionUrl = `${record.origin}/${locale}/staff/work/general-support/${record.ticketId}`;
+      for (const output of [html, text]) {
+        assert.ok(output.includes(intro), locale);
+        assert.ok(output.includes(actionUrl), locale);
+      }
+    }
+  });
+
   test('both locale templates keep proof code separate from ticket-only notification links', async () => {
     for (const locale of ['en', 'sw']) {
       const code = await renderDeliveryEmail({ ...record, locale }, new Date('2030-01-01T00:00:00Z'), '123456');

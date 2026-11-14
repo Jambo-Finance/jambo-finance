@@ -17,10 +17,9 @@ import './reauthentication-dialog.css';
 
 function SignInContent({ locale, messages }: { locale: Locale; messages: AuthenticationMessages }) {
   const native = useAuthenticationFlow().native;
-  const labels = messages.reauthentication;
-  if (native?.status.state === 'authenticated' && !native.reauthenticating && !native.busy && !native.loading) {
-    if (native.status.session.factorMethod === 'recovery-code') return <p role='alert'>{labels.recoveryRestricted}</p>;
-    if (!native.status.setupComplete) return <p role='alert'>{labels.setupRequired}</p>;
+  if (native?.status.state === 'authenticated' && native.status.session.factorMethod !== 'recovery-code'
+    && !native.status.setupComplete && !native.reauthenticating && !native.busy && !native.loading) {
+    return <p role='alert'>{messages.reauthentication.setupRequired}</p>;
   }
   return <AuthenticationContent locale={locale} messages={messages} presentation='dialog' />;
 }

@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "About | Jambo Finance",
-    "description": "Meet the founders of Jambo Finance and learn about our individual tax preparation services, online process and West Covina meeting location."
+    "description": "Meet the founders of Jambo Finance and learn about the planned online service for individual U.S. tax returns."
   },
   "Hero": {
     "headline": "Tax help you can follow",
@@ -34,8 +34,8 @@
     ]
   },
   "Services": {
-    "heading": "Tax returns we prepare",
-    "intro": "We prepare individual U.S. tax returns and review the work needed for your situation.",
+    "heading": "Tax returns we plan to prepare",
+    "intro": "We plan to prepare individual U.S. tax returns and review what each case needs.",
     "items": [
       {
         "id": "personal",

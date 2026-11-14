@@ -21,6 +21,7 @@
     "addPasskey": "Ongeza passkey",
     "cancelPasskey": "Ghairi",
     "passkeyFreshSignIn": "Ingia tena kwenye akaunti ili kuongeza passkey.",
+    "passkeyDuplicate": "Passkey hii imesajiliwa tayari. Tumia passkey nyingine.",
     "sessionTitle": "Kipindi cha sasa",
     "sessionDescription": "Funga kipindi hiki unapoondoka kwa muda.",
     "lockNow": "Funga sasa",

@@ -30,7 +30,7 @@ export type AuthenticationMessage =
   | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'
   | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
   | 'native.passkeyUnavailable' | 'native.passkeyNotRecognized' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
-  | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailCodeRequired'
+  | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailVerificationUnconfirmed'
   | 'native.emailCodeUnconfirmed' | 'native.emailCodeDeliveryUnavailable';
 
 export type OnboardingHttpErrorCode =

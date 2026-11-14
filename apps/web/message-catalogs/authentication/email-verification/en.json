@@ -8,8 +8,8 @@
     "heading": "A familiar welcome.\nA clear next step.",
     "description": "Your documents, questions and next steps—with human care along the way."
   },
-  "heading": "Check your email",
-  "description": "Enter the six-digit code from your email. After verification, sign in to continue setting up your account.",
+  "heading": "Verify your email",
+  "description": "Enter the six-digit code from your email. If you don’t have a code, request one below. After verification, sign in to continue setting up your account.",
   "sentTo": "Verification code requested for {email}.",
   "checkStatus": "I have verified my email",
   "checking": "Checking your verification status…",

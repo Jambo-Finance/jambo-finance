@@ -176,7 +176,7 @@ function EmailVerificationPanel() {
       && <Messages error='native.emailCodeDeliveryUnavailable' notice='' />}
     <VerificationCodeField name='emailVerificationCode' label={t('codeLabel')} hint={t('codeHint')}
       required disabled={action.pending}
-      error={['native.emailCodeInvalid','native.emailCodeExpired','native.emailCodeRequired'].includes(action.error) ? common(action.error) : undefined} />
+      error={['native.emailCodeInvalid','native.emailCodeExpired'].includes(action.error) ? common(action.error) : undefined} />
     <Messages error={action.error === 'emailInvalid' && !knownEmail ? '' : action.error} notice={action.notice} />
     <Actions><Button type='submit' disabled={action.pending}>{t(action.pending && !sendingCode ? 'verifyingCode' : 'verifyCode')}</Button></Actions>
     <Actions><Button type='button' variant='secondary' disabled={action.pending || remaining>0}
@@ -476,7 +476,7 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
   const action = useOnboardingAction('native.requestError');
   const [method, setMethod] = useState<'totp' | 'recovery-code'>('totp');
   const recoveryGuidanceId = useId();
-  const showRecoveryGuidance = method === 'recovery-code' && Boolean(recoveryHelp);
+  const showRecoveryGuidance = method === 'recovery-code';
   if (!native) return null;
   return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();

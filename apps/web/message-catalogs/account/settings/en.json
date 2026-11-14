@@ -21,6 +21,7 @@
     "addPasskey": "Add a passkey",
     "cancelPasskey": "Cancel",
     "passkeyFreshSignIn": "Sign in again to add a passkey.",
+    "passkeyDuplicate": "This passkey is already registered. Use another passkey.",
     "sessionTitle": "Current session",
     "sessionDescription": "Lock this session when you step away.",
     "lockNow": "Lock now",

@@ -39,7 +39,7 @@
     "preheader": "Review the request in Staff Workspace.",
     "category": "Staff Workspace",
     "heading": "New support request",
-    "intro": "A new request was added to General Support. If it’s open and still unassigned, you can claim it in Staff Workspace.",
+    "intro": "A new request was added to General Support. Open it in Staff Workspace to see its status and what you can do next.",
     "referenceLabel": "Request reference",
     "cta": "Open support request",
     "advisory": "Keep customer details in Staff Workspace.",

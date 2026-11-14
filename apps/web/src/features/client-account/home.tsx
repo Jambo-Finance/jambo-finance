@@ -42,6 +42,7 @@ export function ClientAccountHome() {
     'native.requestError': native.requestError,
     'native.requestUnconfirmed': native.requestUnconfirmed,
     'native.signInRequired': settingsLabels.security.passkeyFreshSignIn,
+    'native.passkeyDuplicate': settingsLabels.security.passkeyDuplicate,
   } as Partial<Record<AuthenticationMessage, string>> & { 'native.requestError': string; 'native.requestUnconfirmed': string };
 
   return <>

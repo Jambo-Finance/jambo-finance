@@ -108,7 +108,7 @@
     "email": {
       "subject": "Umealikwa kwenye sehemu ya kazi ya Jambo Finance",
       "heading": "Mwaliko wako wa mfanyakazi",
-      "body": "Ingia au fungua akaunti kwa barua pepe iliyotumika kukualika, kisha ukamilishe maandalizi ya akaunti.",
+      "body": "Ingia kwa anwani ya barua pepe uliyopokelea mwaliko. Ikiwa huna akaunti na huwezi kujisajili kwa anwani hiyo, wasiliana na msimamizi aliyekutumia mwaliko. Baada ya kuingia, kamilisha maandalizi ya akaunti yako.",
       "cta": "Kubali mwaliko",
       "expires": "Kiungo hiki cha mwaliko kinatumika kwa saa 48."
     },
@@ -125,7 +125,7 @@
     "accepting": "Tunakubali mwaliko…",
     "accepted": "Ruhusa yako ya sehemu ya kazi imeanza kutumika.",
     "openWorkspace": "Fungua sehemu ya kazi",
-    "signIn": "Ingia kwenye akaunti ili ukubali mwaliko huu.",
+    "signIn": "Ingia kwa anwani ya barua pepe uliyopokelea mwaliko. Ikiwa huna akaunti na huwezi kujisajili kwa anwani hiyo, wasiliana na msimamizi aliyekutumia mwaliko.",
     "signInRequired": "Ingia kwa msimbo wa programu yako ya uthibitishaji au kwa passkey, kisha ukubali mwaliko.",
     "completeSetup": "Kamilisha maandalizi ya akaunti ili ukubali mwaliko huu.",
     "expiredHint": "Mwombe msimamizi mwaliko mpya."

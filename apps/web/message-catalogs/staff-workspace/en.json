@@ -108,7 +108,7 @@
     "email": {
       "subject": "You’re invited to Jambo Finance Staff Workspace",
       "heading": "Your staff invitation",
-      "body": "Sign in or create an account with the email address used for this invitation, then complete account setup.",
+      "body": "Sign in with the email address that received the invitation. If you don’t have an account and can’t register with that address, contact the admin who invited you. After signing in, complete your account setup.",
       "cta": "Accept invitation",
       "expires": "This invitation link expires after 48 hours."
     },
@@ -125,7 +125,7 @@
     "accepting": "Accepting invitation…",
     "accepted": "Your workspace access is active.",
     "openWorkspace": "Open Staff Workspace",
-    "signIn": "Sign in to accept this invitation.",
+    "signIn": "Sign in with the email address that received the invitation. If you don’t have an account and can’t register with that address, contact the admin who invited you.",
     "signInRequired": "Sign in with your authenticator or passkey, then accept the invitation.",
     "completeSetup": "Complete account setup to accept this invitation.",
     "expiredHint": "Ask an admin for a new invitation."

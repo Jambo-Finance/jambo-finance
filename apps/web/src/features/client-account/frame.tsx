@@ -262,7 +262,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
             lockInConversation={conversationPage} />
         </div>
       </div>}
-      <p role='status' className='sr-only'>{checkingAccess ? labels.access.checking : loadingIntake ? intakeLabels.loading : ''}</p>
+      <p role='status' className='sr-only'>{checkingAccess ? labels.access.checking : (loadingIntake || loadingDashboard) ? intakeLabels.loading : ''}</p>
       {showPageHeading && <>
         {intakePage && <Link href='/dashboard' className='account-back-link' onNavigate={event => {
           if (intake.pendingOperation) {

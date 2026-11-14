@@ -261,6 +261,8 @@ describe('Dashboard session recovery', () => {
     });
     const dashboardLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
       require(`../../message-catalogs/dashboard/${locale}.json`)]));
+    const intakeLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
+      require(`../../message-catalogs/account/intake/${locale}.json`)]));
     let locale = 'en';
     let context;
     const navigation = { useRouter: () => ({}), usePathname: () => '/dashboard',
@@ -296,10 +298,10 @@ describe('Dashboard session recovery', () => {
       './account.css': {}, '../client-dashboard/shell.css': {}, '../authentication/screens.css': {},
     });
     const store = snapshot => ({ subscribe: () => () => {}, getServerSnapshot: () => snapshot, getSnapshot: () => snapshot });
-    function render(policy, staffAccess, sessionPhase = 'ready') {
+    function render(policy, staffAccess, sessionPhase = 'ready', intakePhase = 'summary') {
       const profile = confirmed().profile;
-      context = { locale, labels: { session: {}, access: {} }, intakeLabels: {},
-        controller: { intake: store({ phase: 'summary', drafts: [] }), session: store({ phase: sessionPhase }) },
+      context = { locale, labels: { session: {}, access: {} }, intakeLabels: intakeLabels[locale],
+        controller: { intake: store({ phase: intakePhase, drafts: [] }), session: store({ phase: sessionPhase }) },
         state: { phase: 'active', profile: { ...profile, session: { ...profile.session, policy } },
           reauthenticationKey: null, staffAccess },
       };
@@ -308,6 +310,9 @@ describe('Dashboard session recovery', () => {
 
     for (locale of ['en', 'sw']) {
       const staffHref = `href="/${locale}/staff"`;
+      const loading = render('client', false, 'ready', 'checking');
+      assert.ok(loading.includes(`role="status" class="sr-only">${intakeLabels[locale].loading}</p>`));
+      assert.equal(loading.includes('id="draft-content"'), false);
       for (const policy of ['staff', 'admin']) {
         const html = render(policy, true);
         assert.equal(html.split(staffHref).length - 1, 1);
@@ -315,6 +320,7 @@ describe('Dashboard session recovery', () => {
         assert.match(html, /<a [^>]*data-jambo-finance-button-appearance="secondary"[^>]*>/);
         assert.ok(html.includes(`>${dashboardLabels[locale].navigation.staff}</a>`));
         assert.ok(html.indexOf(`href="/${locale}/home"`) > html.indexOf('id="draft-content"'));
+        assert.ok(html.includes('role="status" class="sr-only"></p>'));
       }
       for (const [policy, staffAccess, phase] of [['client', false], ['staff', false], ['admin', false],
         ['admin', true, 'checking'], ['staff', true, 'locked']]) {

@@ -10,7 +10,6 @@
     "unavailable": "We could not confirm your access. Try again.",
     "retry": "Try again",
     "setupRequired": "Finish setting up your account on the sign-in page.",
-    "recoveryRestricted": "Signing in with a recovery code cannot reopen this page. Use a passkey, or your password and authenticator code.",
     "accessDenied": "You do not currently have access to this page."
   },
   "Slideshow": {
@@ -96,7 +95,7 @@
       "emailVerified": "Email verified. Sign in to continue setting up your account.",
       "emailCodeInvalid": "That code was not accepted. Check the newest email and try again.",
       "emailCodeExpired": "This code has expired or is no longer available. Request a new code.",
-      "emailCodeRequired": "Enter the six-digit code from your email.",
+      "emailVerificationUnconfirmed": "We could not confirm whether your email was verified. Try signing in. If verification is still required, request a new code.",
       "emailCodeUnconfirmed": "We could not confirm the code request. Check your inbox before requesting another code.",
       "passkeyUnsupported": "Passkeys are not supported in this browser or connection. Use another available option.",
       "passkeyPlatformUnavailable": "Built-in passkey verification is unavailable in this browser. You can try another device or a compatible security key.",

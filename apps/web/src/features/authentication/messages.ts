@@ -14,7 +14,6 @@ export type ReauthenticationLabels = Readonly<{
   unavailable: string;
   retry: string;
   setupRequired: string;
-  recoveryRestricted: string;
   accessDenied: string;
 }>;
 

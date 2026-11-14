@@ -599,7 +599,7 @@ export function createAuthenticationFlowStore(options: {
             || (result.error.status !== undefined && result.error.status >= 500)) {
             update({ emailVerification: 'unconfirmed' });
           }
-          return nativeFailure(result, 'email-verification');
+          return nativeFailure(result, 'request-email-code');
         }
         if (!record(result.data) || result.data.success !== true) {
           update({ emailVerification: 'unconfirmed' });
@@ -617,11 +617,11 @@ export function createAuthenticationFlowStore(options: {
         if (!isValidSignupEmail(email)) return { ok: false, message: 'emailInvalid' };
         if (!/^\d{6}$/.test(code)) return failed('native.emailCodeInvalid');
         const result = await awaitCurrent(epoch, options.client.verifyEmail({ email, otp: code }, pageLanguage));
-        if (result.error) return nativeFailure(result, 'email-verification');
+        if (result.error) return nativeFailure(result, 'verify-email-code');
         // Email ownership is not a sign-in factor or authenticated session. The
         // selected native endpoint must acknowledge verification without a token.
         if (!record(result.data) || result.data.status !== true || result.data.token !== null) {
-          return failed('native.requestUnconfirmed');
+          return failed('native.emailVerificationUnconfirmed');
         }
         const status = await awaitCurrent(epoch, readCurrent(epoch));
         if (status?.state !== 'signed-out') return failed('native.requestUnconfirmed');

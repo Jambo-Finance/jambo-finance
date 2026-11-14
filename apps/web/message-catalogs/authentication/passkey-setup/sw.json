@@ -9,7 +9,7 @@
     "description": "Nyaraka zako, maswali na hatua zinazofuata—ukiwa na msaada wa watu."
   },
   "heading": "Ungependa kuongeza passkey?",
-  "description": "Si lazima: unaweza kutumia PIN, biometriki au ufunguo wa usalama unaooana na kifaa chako unapoingia tena. Unaweza kuendelea bila passkey.",
+  "description": "Si lazima: unaweza kutumia PIN ya kifaa, biometriki au ufunguo wa usalama unaooana na kifaa chako unapoingia tena. Unaweza kuendelea bila passkey.",
   "deviceHint": "Kivinjari chako hudhibiti dirisha la passkey. Unaweza kujaribu kifaa kingine au ufunguo wa usalama unaooana. Passkey iliyothibitishwa hukuingiza moja kwa moja; programu yako ya uthibitishaji inaendelea kupatikana.",
   "nameLabel": "Jina la passkey",
   "nameHint": "Chagua jina litakalokusaidia kuitambua passkey hii.",

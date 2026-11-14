@@ -176,7 +176,7 @@ export function createPasswordResetClient(origin: string): PasswordResetClient {
 
 export function mapNativeAuthenticationError(
   result: AuthenticationRequestResult,
-  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'email-verification' | 'passkey' | 'passkey-sign-in' | 'logout',
+  operation?: 'credentials' | 'password' | 'code' | 'challenge' | 'request-email-code' | 'verify-email-code' | 'passkey' | 'passkey-sign-in' | 'logout',
 ): AuthenticationMessage {
   if (operation === 'logout') return 'native.logoutUnconfirmed';
   const code = result.error?.code;
@@ -186,12 +186,16 @@ export function mapNativeAuthenticationError(
   // cannot turn it back into an attempt that can be resumed by waiting.
   if (code === 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE') return 'native.challengeEnded';
   if (result.error?.status === 429 || ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED'].includes(code ?? '')) return 'native.rateLimited';
-  if (operation === 'email-verification') {
+  if (operation === 'request-email-code') {
     if (code === 'EMAIL_VERIFICATION_DELIVERY_UNAVAILABLE') return 'native.emailCodeDeliveryUnavailable';
-    if (['INVALID_OTP', 'INVALID_CODE'].includes(code ?? '')) return 'native.emailCodeInvalid';
-    if (['OTP_EXPIRED', 'OTP_HAS_EXPIRED'].includes(code ?? '')) return 'native.emailCodeExpired';
-    if (['OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS'].includes(code ?? '')) return 'native.emailCodeRequired';
     if (['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(code ?? '')) return 'native.emailCodeUnconfirmed';
+  }
+  const status = result.error?.status;
+  const serverError = status !== undefined && Number.isInteger(status) && status >= 500 && status <= 599;
+  if (operation === 'verify-email-code') {
+    if (['INVALID_OTP', 'INVALID_CODE'].includes(code ?? '')) return 'native.emailCodeInvalid';
+    if (['OTP_EXPIRED', 'OTP_HAS_EXPIRED', 'OTP_NOT_FOUND', 'TOO_MANY_ATTEMPTS'].includes(code ?? '')) return 'native.emailCodeExpired';
+    if (serverError || ['REQUEST_UNCONFIRMED', 'UNKNOWN_ERROR'].includes(code ?? '')) return 'native.emailVerificationUnconfirmed';
   }
   if (code === 'EMAIL_NOT_VERIFIED') return 'native.emailUnverified';
   if (operation === 'passkey-sign-in' && code === 'PASSKEY_NOT_FOUND' && result.error?.status === 401) {
@@ -213,8 +217,8 @@ export function mapNativeAuthenticationError(
     // not establish expiry or that restarting sign-in is its recovery action.
     return 'native.requestUnconfirmed';
   }
-  if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED'].includes(code ?? '')) return 'native.signInRequired';
-  if (['AUTHENTICATOR_STATE_CHANGED', 'AUTHENTICATOR_SESSION_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
+  if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED', 'AUTHENTICATOR_SESSION_CHANGED'].includes(code ?? '')) return 'native.signInRequired';
+  if (['AUTHENTICATOR_STATE_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
   if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';
   // The browser deliberately does not distinguish every cancellation, timeout
   // or refusal. This local ceremony code is not a server/network failure, nor
@@ -226,7 +230,6 @@ export function mapNativeAuthenticationError(
   if (code === 'UNAVAILABLE') return 'native.unavailable';
   if (['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'].includes(code ?? '')) return 'native.requestUnconfirmed';
   // An unrecognized server failure cannot establish whether the write completed.
-  const status = result.error?.status;
-  if (status !== undefined && Number.isInteger(status) && status >= 500 && status <= 599) return 'native.requestUnconfirmed';
+  if (serverError) return 'native.requestUnconfirmed';
   return 'native.requestError';
 }

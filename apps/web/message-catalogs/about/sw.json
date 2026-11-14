@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Kuhusu sisi | Jambo Finance",
-    "description": "Wafahamu waanzilishi wa Jambo Finance na huduma zetu za maandalizi ya ritani binafsi, mchakato wa mtandaoni na mahali pa mikutano huko West Covina."
+    "description": "Wafahamu waanzilishi wa Jambo Finance na usome kuhusu mpango wetu wa kuandaa ritani binafsi za kodi za Marekani mtandaoni."
   },
   "Hero": {
     "headline": "Msaada wa Tax unaoeleweka",
@@ -34,8 +34,8 @@
     ]
   },
   "Services": {
-    "heading": "Ritani tunazoandaa",
-    "intro": "Tunaandaa ritani binafsi za Tax za Marekani, tukipitia hali yako ili kubaini kazi inayohitajika.",
+    "heading": "Ritani tunazopanga kuandaa",
+    "intro": "Tunapanga kuandaa ritani binafsi za kodi za Marekani na kuangalia mahitaji ya kila jalada.",
     "items": [
       {
         "id": "personal",
