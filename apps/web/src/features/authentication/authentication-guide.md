@@ -307,6 +307,28 @@ session calling either TOTP or recovery verification receives
 sign-in is the selected reauthentication path; a browser flag or valid old session
 does not clear its group's lock.
 
+#### Restricted recovery-code sign-in
+
+Routed Auth uses the factor method from the server's existing onboarding status
+read. A valid recovery code shows the restricted result on localized `/sign-in`,
+including after reload. Auth sends the existing fact-free session-change hint and
+keeps the validated return destination for a later full sign-in. The result
+offers the existing localized Support link and **Sign in another way**, which
+uses confirmed logout before reopening normal sign-in. An uncertain logout
+offers a retry. Server resource and factor-change rules are unchanged.
+
+Run `pnpm test authentication-client route-provider` and `pnpm --filter
+@jambo-finance/web test:auth` with `challenges`, `recovery-codes`, `passkeys`,
+or `logout` from the repository root. On November 13, 327 offline Auth checks
+and 145 native checks passed across those four disposable PostgreSQL suites.
+Native checks cover spent-code replay, exact proof, resource denial and
+confirmed revocation. Isolated Chromium ran the real Auth UI with synthetic HTTP
+in English at 1280×900 and Swahili at 360×760. Both passed reload, fresh tab,
+localized Support, failed logout and retry, and full TOTP sign-in. A virtual
+passkey also passed in English. Both full-sign-in paths used their existing
+receipt without an extra status read. TypeScript, scoped lint and selected
+English Vale passed. Independent native Swahili review remains pending.
+
 `getTOTPURI` is allowed only for a consistently **pending, unverified** enrollment
 after its native password check. An active authenticator's URI is never disclosed
 through this endpoint. Otherwise password plus a recovery code could retrieve the

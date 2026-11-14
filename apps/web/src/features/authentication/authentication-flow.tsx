@@ -10,6 +10,7 @@ import type { AuthenticationMessages } from './messages';
 import { AuthenticationFlowProvider } from './flow-provider';
 import { OnboardingScreenContent } from './screens';
 import { AuthenticationFormSkeleton } from './form-skeleton';
+import { hasRecoveryCodeSession } from './reauthentication-state';
 
 export type AuthenticationFlowProps = {
   locale: Locale;
@@ -85,19 +86,27 @@ export function AuthenticationContent({
   const logoutUnconfirmed = native?.logoutUnconfirmed;
   const unavailable = native?.unavailable;
   const concealed = native?.foregroundPending && native.status.state === 'authenticated' && !native.reauthenticating;
+  const restrictedRecovery = completeAutomatically && hasRecoveryCodeSession(native?.status);
   useEffect(() => {
     if (!loading && !concealed && (document.activeElement === document.body || content.current?.contains(document.activeElement))) {
       content.current?.querySelector('h1')?.focus({ preventScroll: true });
     }
-  }, [screen, loading, concealed, logoutUnconfirmed, unavailable]);
+  }, [screen, loading, concealed, logoutUnconfirmed, unavailable, restrictedRecovery]);
   useLayoutEffect(() => {
     const surface = content.current;
     if (!surface || loading || concealed || unavailable || logoutUnconfirmed) return;
     const observer = new ResizeObserver(() => setAdmittedHeight(surface.getBoundingClientRect().height));
     observer.observe(surface);
     return () => observer.disconnect();
-  }, [screen, loading, concealed, unavailable, logoutUnconfirmed]);
+  }, [screen, loading, concealed, unavailable, logoutUnconfirmed, restrictedRecovery]);
   if (!native) throw new Error('Native onboarding requires its provider.');
+  const signOutForSignIn = () => {
+    setLogoutError('');
+    void native.logout().then(
+      (result) => { if (!result.ok) setLogoutError(result.message); },
+      () => setLogoutError('native.logoutUnconfirmed'),
+    );
+  };
   if (native.logoutUnconfirmed)
     return (
       <div
@@ -114,15 +123,7 @@ export function AuthenticationContent({
         <div className='authentication-actions'>
           <Button
             disabled={native.busy}
-            onClick={() => {
-              setLogoutError('');
-              void native.logout().then(
-                (result) => {
-                  if (!result.ok) setLogoutError(result.message);
-                },
-                () => setLogoutError('native.logoutUnconfirmed'),
-              );
-            }}
+            onClick={signOutForSignIn}
           >
             {common('native.retryLogout')}
           </Button>
@@ -147,6 +148,16 @@ export function AuthenticationContent({
           {common('native.unavailable')}
         </p>
         <NativeSessionControls />
+      </div>
+    );
+  if (restrictedRecovery)
+    return (
+      <div ref={content} className='authentication-form' aria-busy={native.busy} data-restricted-recovery=''>
+        <h1 tabIndex={-1} className='authentication-heading'>{common('native.recoveryCodeAccepted')}</h1>
+        <p className='authentication-description'>{common('native.recoveryCodeDescription')}</p>
+        <div className='authentication-actions'>
+          <Button disabled={native.busy} onClick={signOutForSignIn}>{common('native.signInAnotherWay')}</Button>
+        </div>
       </div>
     );
   if (native.screen === 'setup-complete' && completeAutomatically)

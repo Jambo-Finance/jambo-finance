@@ -15,7 +15,7 @@ import { authenticatorReplacementPath } from './authenticator-replacement-contra
 import { defaultAuthenticationContinuation, hasClientRecovery, hasSessionEndNotice, readAuthenticationContinuation,
   withAuthenticationContinuation, withClientRecovery } from './continuation';
 import { completeClientRecovery } from './client-session-recovery';
-import { reauthenticationProof } from './reauthentication-state';
+import { hasRecoveryCodeSession, reauthenticationProof } from './reauthentication-state';
 import { notifySessionChange } from './session-change';
 import { useToast } from '@/components/feedback/toast';
 import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';
@@ -56,8 +56,10 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
     preferSignInStatusReceipt
     reauthenticationKey={sessionEnded || recovering ? 'session-ended' : undefined}
     verificationReturnPath={recovering ? withClientRecovery(verificationPath) : withAuthenticationContinuation(verificationPath, continuation)}
+    onSignOut={notifySessionChange}
     onComplete={status => {
       notifySessionChange();
+      if (hasRecoveryCodeSession(status)) return;
       router.push(recovering ? completeClientRecovery(reauthenticationProof(status)?.userId)
         : continuation ?? defaultAuthenticationContinuation);
     }}>
@@ -72,7 +74,7 @@ function AuthenticationRouteNavigation() {
   const continuation = readAuthenticationContinuation(searchParams);
   const recovering = hasClientRecovery(searchParams);
   const native = useAuthenticationFlow().native;
-  const screen = native?.screen;
+  const screen = hasRecoveryCodeSession(native?.status) ? 'sign-in' : native?.screen;
   const waiting = !native || native.loading || native.foregroundPending || native.busy || native.unavailable || native.logoutUnconfirmed;
 
   useEffect(() => {

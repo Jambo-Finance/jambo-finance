@@ -3431,6 +3431,8 @@ async function registerClientChecks() {
       const selectorSource = await compiled('src/components/navigation/language-selector.tsx');
       const experienceSource = await compiled('src/features/authentication/authentication-flow.tsx');
       const FormSkeleton = () => null;
+      const completedSession = { state: 'authenticated', setupComplete: true,
+        account: { id: 'synthetic-account' }, session: { id: 'synthetic-session', factorMethod: 'totp' } };
 
       function fixture({ pathname = '/sign-in', search = '', locale = 'en', broadcast = 'available' } = {}) {
         const state = { pathname, search, locale,
@@ -3561,7 +3563,7 @@ async function registerClientChecks() {
           const f = fixture({ locale });
           const provider = f.provider();
           assert.equal(provider.type, f.FlowProvider);
-          provider.props.onComplete({ state: 'authenticated' });
+          provider.props.onComplete(completedSession);
           assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard', locale }]);
         }
       });
@@ -3572,7 +3574,6 @@ async function registerClientChecks() {
         for (const [viewer, factorMethod, expected] of [
           ['client-a', 'passkey', pathname],
           ['client-b', 'totp', '/dashboard'],
-          ['client-a', 'recovery-code', '/dashboard'],
         ]) {
           const f = fixture({ locale: 'sw', search: 'notice=session-ended&resume=1&next=/account&token=private' });
           assert.equal(f.recovery.rememberClientRecovery({ pathname, draftId, viewerUserId: 'client-a' }), true);
@@ -3597,6 +3598,31 @@ async function registerClientChecks() {
             f.recovery.clearClientRecovery(admitted);
           } else assert.equal(admitted, null);
           assert.equal(f.storage.size, 0);
+        }
+      });
+
+      test('restricted recovery stays on localized sign-in without completing or consuming the return destination', () => {
+        const recoverySession = { ...completedSession, session: { id: 'recovery-session', factorMethod: 'recovery-code' } };
+        for (const [search, expectedSearch] of [['next=/dashboard/intake&token=private', '?next=%2Fdashboard%2Fintake'],
+          ['resume=1&token=private', '?resume=1']]) {
+          const f = fixture({ pathname: '/challenge', locale: 'sw', search });
+          if (search.startsWith('resume')) assert.equal(f.recovery.rememberClientRecovery({ pathname: '/dashboard/intake',
+            draftId: '11111111-1111-4111-8111-111111111111', viewerUserId: 'synthetic-account' }), true);
+          const storedContinuation = [...f.storage];
+          f.state.native = { ...f.state.native, screen: 'setup-complete', status: recoverySession };
+          f.provider().props.onComplete(recoverySession);
+          assert.deepEqual(f.calls, []);
+          assert.deepEqual(f.channels, [{ name: sessionController.sessionChangeChannel, messages: ['changed'], closed: true }]);
+          assert.deepEqual([...f.storage], storedContinuation);
+          f.navigate();
+          assert.equal(f.state.pathname, '/sign-in');
+          assert.equal(f.state.search, expectedSearch);
+          f.navigate();
+          assert.equal(f.calls.length, 1, 'An existing restricted session must not redirect from its result screen.');
+          f.provider().props.onSignOut();
+          assert.deepEqual(f.channels.at(-1).messages, ['changed']);
+          f.provider().props.onComplete(completedSession);
+          assert.deepEqual(f.calls.at(-1), { method: 'push', destination: '/dashboard/intake', locale: 'sw' });
         }
       });
 
@@ -3640,7 +3666,7 @@ async function registerClientChecks() {
           f.state.native.screen = 'setup-complete';
           f.navigate();
           assert.deepEqual(f.calls, []);
-          f.provider().props.onComplete({ state: 'authenticated' });
+          f.provider().props.onComplete(completedSession);
           assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard/intake', locale }]);
         }
       });
@@ -3649,7 +3675,7 @@ async function registerClientChecks() {
         const f = fixture({ search: '?next=/staff/account' });
         const provider = f.provider();
         assert.deepEqual(f.channels, [], 'Rendering cannot announce a successful session transition.');
-        provider.props.onComplete({ state: 'authenticated', account: { id: 'private-account' }, session: { id: 'private-session' } });
+        provider.props.onComplete({ ...completedSession, account: { id: 'private-account' }, session: { id: 'private-session', factorMethod: 'passkey' } });
         assert.deepEqual(f.sequence, [['open', sessionController.sessionChangeChannel], ['post', 'changed'],
           ['close'], ['navigate', '/staff/account']]);
         assert.deepEqual(f.channels, [{ name: sessionController.sessionChangeChannel, messages: ['changed'], closed: true }]);
@@ -3658,7 +3684,7 @@ async function registerClientChecks() {
       test('missing or failed broadcast support does not block successful routed completion', () => {
         for (const broadcast of ['missing', 'constructor-error', 'post-error', 'close-error']) {
           const f = fixture({ broadcast });
-          f.provider().props.onComplete({ state: 'authenticated' });
+          f.provider().props.onComplete(completedSession);
           assert.deepEqual(f.calls, [{ method: 'push', destination: '/dashboard', locale: 'en' }], broadcast);
           if (broadcast === 'post-error') assert.equal(f.channels[0].closed, true);
         }
@@ -3689,7 +3715,7 @@ async function registerClientChecks() {
           const f = fixture({ search: new URLSearchParams({ next }).toString() });
           const provider = f.provider();
           assert.deepEqual(f.calls, [], 'A continuation alone must not redirect or authorize access.');
-          provider.props.onComplete({ state: 'authenticated' });
+          provider.props.onComplete(completedSession);
           assert.equal(f.calls[0].destination, next);
           const callback = new URL(provider.props.verificationReturnPath, 'https://fixture.example.test');
           assert.deepEqual([...callback.searchParams], [['onboarding', 'sign-in'], ['next', next]]);
@@ -3701,7 +3727,7 @@ async function registerClientChecks() {
           'next=%252Fstaff', 'next=/staff?role=admin', 'token=reset-private&invitation=invite-private']) {
           const f = fixture({ search });
           const provider = f.provider();
-          provider.props.onComplete({ state: 'authenticated' });
+          provider.props.onComplete(completedSession);
           assert.equal(f.calls[0].destination, '/dashboard');
           assert.equal(provider.props.verificationReturnPath, '/en/verify-email?onboarding=sign-in');
         }
@@ -3718,7 +3744,7 @@ async function registerClientChecks() {
         const provider = f.provider();
         assert.equal(provider.props.refreshOncePerReturn, true);
         assert.deepEqual(f.channels, [], 'Screen transitions cannot announce a completed sign-in.');
-        provider.props.onComplete({ state: 'authenticated' });
+        provider.props.onComplete(completedSession);
         assert.equal(f.calls.at(-1).destination, '/staff/account');
       });
 
@@ -3738,7 +3764,7 @@ async function registerClientChecks() {
         assert.equal(new URLSearchParams(f.state.search).get('next'), '/staff');
         const provider = f.provider();
         assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in&next=%2Fstaff');
-        provider.props.onComplete({ state: 'authenticated' });
+        provider.props.onComplete(completedSession);
         assert.deepEqual(f.calls.at(-1), { method: 'push', destination: '/staff', locale: 'sw' });
       });
 
@@ -3747,7 +3773,7 @@ async function registerClientChecks() {
         f.switchLocale('sw');
         assert.deepEqual(new URLSearchParams(f.state.search).getAll('next'), ['/staff', '/account']);
         const provider = f.provider();
-        provider.props.onComplete({ state: 'authenticated' });
+        provider.props.onComplete(completedSession);
         assert.deepEqual(f.calls.at(-1), { method: 'push', destination: '/dashboard', locale: 'sw' });
         assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in');
       });
@@ -3793,6 +3819,34 @@ async function registerClientChecks() {
         assert.equal(confirmation.props.children.props.children[0].type, Panel,
           'An existing Staff invitation cannot be silently accepted or left without its explicit action.');
         assert.deepEqual(f.calls, []);
+      });
+
+      test('only routed Auth shows the recovery result and uses confirmed logout for sign-in restart', async () => {
+        const f = fixture();
+        let logouts = 0;
+        f.state.native = { ...f.state.native, screen: 'setup-complete',
+          status: { ...completedSession, session: { id: 'recovery-session', factorMethod: 'recovery-code' } },
+          async logout() { logouts++; return { ok: true }; } };
+        const Button = () => null;
+        const Panel = () => null;
+        const { AuthenticationContent } = evaluate(experienceSource, {
+          ...f.dependencies,
+          react: { ...f.dependencies.react, useState: value => [value, () => {}], useRef: value => ({ current: value }) },
+          '@/components/controls/button': { Button }, './screens': { OnboardingScreenContent: Panel },
+        });
+        const render = completeAutomatically => AuthenticationContent({ locale: 'en', messages: f.messages, completeAutomatically });
+        const restricted = render(true);
+        assert.equal(restricted.props['data-restricted-recovery'], '');
+        assert.equal(restricted.props.children[0].props.children, 'native.recoveryCodeAccepted');
+        assert.equal(render(false).props.children.props.children[0].type, Panel);
+        const action = restricted.props.children[2].props.children;
+        assert.equal(action.type, Button);
+        action.props.onClick();
+        await Promise.resolve();
+        assert.equal(logouts, 1);
+        assert.deepEqual(f.calls, []);
+        f.state.native.logoutUnconfirmed = true;
+        assert.equal(render(true).props.children[0].props.children, 'native.logoutPendingHeading');
       });
 
       test('initial account checks use the same form skeleton on pages and in the compact sign-in dialog', () => {
