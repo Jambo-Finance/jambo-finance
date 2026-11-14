@@ -5,10 +5,11 @@ import { user } from '../../database/authentication';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { generalSupportStaffAccess, generalSupportTicket } from '../../database/general-support';
 import { getDatabase } from '../database';
-import { recheckCurrentSession, resolveCurrentSession } from '../authentication/current-session';
-import { recheckSessionAccess } from '../authentication/session-access';
+import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
+import { lockResourceSessionAccess, recheckSessionAccess } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { membershipWriteLock, recheckWorkspaceMembership } from '../staff-workspace/access';
+import { fail as failWorkspace } from '../staff-workspace/validation';
 import { generalSupportAuthority } from './capabilities';
 import type { AccountContext, AccountTicketContext, GuestTicketProofProvider, Membership, OperationContext, StaffAccess, StaffAuthority, TicketContext } from './contracts';
 import { accessDenied, operationFailed, uuid, verifiedEmail } from './validation';
@@ -100,6 +101,43 @@ export function withAccountTicket<Result extends object>(headers: Headers, ticke
     await context.assertAccess();
     return work({ ...context, ticket });
   });
+}
+
+type StaffTicketReadContext = Pick<TicketContext, 'transaction' | 'assertAccess'> & {
+  binding: CurrentSessionBinding;
+  authority: StaffAuthority;
+};
+
+export async function withStaffTicketRead<Result extends object>(headers: Headers,
+  read: (context: StaffTicketReadContext) => Promise<Result>,
+) {
+  try {
+    const binding = await resolveCurrentSession(new Headers(headers));
+    return await getDatabase().transaction(async transaction => {
+      await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
+      const [account] = await transaction.select({ email: user.email, emailVerified: user.emailVerified }).from(user)
+        .where(eq(user.id, binding.userId)).for('share');
+      if (!account) accessDenied();
+      verifiedEmail(account.email);
+      const session = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
+      if (!account.emailVerified) accessDenied();
+      await session.assertCurrent();
+
+      const [membership] = await transaction.select().from(workspaceMembership)
+        .where(eq(workspaceMembership.userId, binding.userId)).for('share');
+      if (membership?.state !== 'active') failWorkspace('WORKSPACE_REQUIRED');
+      const [approval] = await transaction.select().from(generalSupportStaffAccess)
+        .where(eq(generalSupportStaffAccess.userId, binding.userId)).for('share');
+      const authority = await generalSupportAuthority(transaction, membership, approval);
+      if (!authority && membership.role === 'admin') failWorkspace('WORKSPACE_REQUIRED');
+      if (!authority) accessDenied();
+
+      const result = await read({ transaction, binding, authority,
+        async assertAccess() { await session.assertCurrent(); } });
+      await session.assertCurrent();
+      return { ...result, viewerUserId: binding.userId, viewerSessionId: binding.sessionId };
+    }, { isolationLevel: 'read committed' });
+  } catch (error) { operationFailed(error); }
 }
 
 export async function withGuest<Result>(headers: Headers, provider: GuestTicketProofProvider | undefined,

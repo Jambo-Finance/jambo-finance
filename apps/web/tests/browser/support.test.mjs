@@ -1650,6 +1650,18 @@ async function runSupportDatabaseChecks() {
       const create = (person = customer, fields = {}) => services.createTicket(person.headers,
         { subject: 'Synthetic account question', body: 'Synthetic initial public message', requestId: randomUUID(), ...fields });
       const read = (ticketId, person = customer) => services[staffKinds.get(person.headers) ? 'readStaffTicket' : 'readTicket'](person.headers, { ticketId });
+      const readStaffOverHttp = (ticketId, person, after, limit) => {
+        const origin = runtime.caseRequestOrigin;
+        const handle = runtime.createGeneralSupportRequestHandler({ origin, services: rawServices });
+        const headers = new Headers(person.headers);
+        headers.set('host', new URL(origin).host);
+        headers.set('origin', origin);
+        headers.set('content-type', 'application/json');
+        headers.set('sec-fetch-site', 'same-origin');
+        return handle(new Request(`${origin}/api/general-support`, { method: 'POST', headers,
+          body: JSON.stringify({ operation: 'readStaff', input: { ticketId,
+            ...(after === undefined ? {} : { after }), ...(limit === undefined ? {} : { limit }) } }) }));
+      };
       const staffReply = (ticketId, person = staff, fields = {}) => services.replyAsStaff(person.headers,
         { ticketId, requestId: randomUUID(), staffRevision: 1, body: 'Synthetic staff reply', ...fields });
       const state = async id => (await owner.query(`SELECT revision,status,last_message_number,assignee_user_id,
@@ -1694,6 +1706,23 @@ async function runSupportDatabaseChecks() {
         assert.equal(result.ok, ok, result.error?.stack);
         if (!ok) assert.equal(result.error.statusCode, status, result.error.stack);
         return result;
+      }
+
+      async function nearAbsoluteExpiry(sessionId) {
+        const { rows: [deadline] } = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
+          UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',
+          absolute_expires_at=clock.now+interval '2 seconds',last_activity_at=clock.now
+          FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1
+          RETURNING p.absolute_expires_at`, [sessionId]);
+        assert.ok(deadline);
+        return deadline.absolute_expires_at;
+      }
+      async function waitForAbsoluteExpiry(deadline) {
+        const deadlineWait = performance.now() + 4500;
+        while (!(await owner.query('SELECT clock_timestamp()>$1::timestamptz AS expired', [deadline])).rows[0].expired) {
+          assert.ok(performance.now() < deadlineWait, 'The fixture database must reach the absolute deadline');
+          await delay(20);
+        }
       }
 
       await t.test('restricted runtime cannot promote Workspace Admins, rewrite ownership/history or change schema', async () => {
@@ -2131,6 +2160,41 @@ async function runSupportDatabaseChecks() {
         assert.deepEqual(await state(ticket.ticketId), before);
         await denied(() => read(ticket.ticketId, temporary), 403);
       });
+      await t.test('General approval revocation winning the actor lock conceals a queued Staff read', async () => {
+        const target = await person({ kind: 'staff' }), ticket = await create();
+        const emptyRead = runtime.observe(() => readStaffOverHttp(ticket.ticketId, target, '1'));
+        const { value: initial } = await outcome(emptyRead, true);
+        assert.equal(initial.status, 200);
+        const { data } = await initial.json();
+        assert.equal(data.ticket.id, ticket.ticketId);
+        assert.equal(data.viewerUserId, target.userId);
+        assert.equal(data.viewerSessionId, target.sessionId);
+        assert.deepEqual(data.messages, []);
+        const statements = emptyRead.queries.map(({ sql }) => sql.trim());
+        assert.equal(statements.filter(sql => /^begin\b/i.test(sql)).length, 1);
+        assert.equal(statements.filter(sql => /^with session_clock as materialized/i.test(sql)).length, 3);
+        assert.ok(statements.length <= 16, `Empty Staff read used ${statements.length} SQL statements`);
+        assert.equal(statements.filter(sql => /from "general_support_ticket".*left join lateral.*from "general_support_message"/i.test(sql)).length, 1);
+        const connection = await owner.connect();
+        let revocation, reading;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
+          revocation = runtime.observe(() => services.setAccess(founder.headers, { targetUserId: target.userId,
+            targetMembershipRevision: 1, expectedRevision: 1, approved: false, requestId: randomUUID(), staffRevision: 1 }));
+          const revokerPid = await waitBlocked(revocation, connection.processID);
+          reading = runtime.observe(() => readStaffOverHttp(ticket.ticketId, target, '1'));
+          await waitBlocked(reading, revokerPid);
+          await connection.query('COMMIT');
+          assert.equal((await outcome(revocation, true)).value.action, 'staff.revoked');
+          const { value: response } = await outcome(reading, true);
+          assert.equal(response.status, 403);
+          assert.deepEqual(await response.json(), { code: 'GENERAL_SUPPORT_ACCESS_DENIED' });
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await Promise.allSettled([revocation?.done, reading?.done].filter(Boolean)); }
+        }
+      });
       await t.test('real Workspace removal winning the user lock prevents a queued general reply', async () => {
         const target = await person({ kind: 'staff' }), ticket = await create();
         const before = await state(ticket.ticketId), connection = await owner.connect();
@@ -2215,28 +2279,86 @@ async function runSupportDatabaseChecks() {
         await outcome(reply, false, 403); assert.equal(delayed, true);
         assert.deepEqual(await state(ticket.ticketId), before);
       });
-      await t.test('ticket detail denies a session that expires during a ticket lock wait', async () => {
-        const requester = await person(), ticket = await create(requester);
-        const gate = await gateTicket(ticket.ticketId);
-        try {
-          const { rows: [deadline] } = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
-          UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',
-            absolute_expires_at=clock.now+interval '1.2 seconds',last_activity_at=clock.now
-          FROM clock,session_reference r WHERE r.sign_in_id=p.sign_in_id AND r.native_session_id=$1
-          RETURNING p.absolute_expires_at`, [requester.sessionId]);
-          assert.ok(deadline);
-          const reading = runtime.observe(() => read(ticket.ticketId, requester));
-          await waitBlocked(reading, gate.pid);
-          const deadlineWait = performance.now() + 4500;
-          while (!(await owner.query('SELECT clock_timestamp()>$1::timestamptz AS expired',
-            [deadline.absolute_expires_at])).rows[0].expired) {
-            assert.ok(performance.now() < deadlineWait, 'The fixture database must reach the absolute deadline');
-            await delay(20);
+      await t.test('ticket detail denies a session that expires during a ticket lock wait', async t => {
+        const requester = await person(), staffViewer = await person({ kind: 'staff' });
+        const ticket = await create(requester);
+        for (const [role, viewer] of [['requester', requester], ['Staff', staffViewer]]) {
+          await t.test(role, async () => {
+            const gate = await gateTicket(ticket.ticketId);
+            let reading;
+            try {
+              const deadline = await nearAbsoluteExpiry(viewer.sessionId);
+              reading = runtime.observe(() => read(ticket.ticketId, viewer));
+              await waitBlocked(reading, gate.pid);
+              await waitForAbsoluteExpiry(deadline);
+              await gate.release();
+              const result = await outcome(reading, false, 403);
+              assert.equal(result.error.body.code, 'SESSION_ABSOLUTE_EXPIRED');
+              assert.ok(!reading.queries.some(({ sql }) => /from "general_support_message"/i.test(sql)),
+                'An expired session must be refused before the message page is read');
+            } finally { await gate.release(); await reading?.done; }
+          });
+        }
+      });
+      await t.test('Staff cursor read rejects expiry after reading the message page', async () => {
+        const viewer = await person({ kind: 'staff' }), ticket = await create();
+        const deadline = await nearAbsoluteExpiry(viewer.sessionId);
+        let readMessagePage = false;
+        const reading = runtime.observe(() => readStaffOverHttp(ticket.ticketId, viewer, '0'), async ({ sql }, run) => {
+          const result = await run();
+          if (!readMessagePage && /from "general_support_message"/i.test(sql)) {
+            assert.equal(result.rows.length, 1);
+            readMessagePage = true;
+            await waitForAbsoluteExpiry(deadline);
           }
-          await gate.release();
-          const result = await outcome(reading, false, 403);
-          assert.equal(result.error.body.code, 'SESSION_ABSOLUTE_EXPIRED');
-        } finally { await gate.release(); }
+          return result;
+        });
+        const { value: response } = await outcome(reading, true);
+        assert.equal(readMessagePage, true);
+        assert.equal(response.status, 403);
+        assert.deepEqual(await response.json(), { code: 'SESSION_ABSOLUTE_EXPIRED' });
+      });
+      await t.test('Staff ticket lock timeout returns the General Support busy response', async () => {
+        const ticket = await create();
+        const gate = await gateTicket(ticket.ticketId);
+        const reading = runtime.observe(() => readStaffOverHttp(ticket.ticketId, staff));
+        try {
+          await waitBlocked(reading, gate.pid);
+          const incremental = await readStaffOverHttp(ticket.ticketId, staff, '0');
+          assert.equal(incremental.status, 200);
+          assert.equal((await incremental.json()).data.messages.length, 1);
+          const { value: response } = await outcome(reading, true);
+          assert.equal(response.status, 409);
+          assert.deepEqual(await response.json(), { code: 'GENERAL_SUPPORT_BUSY' });
+        } finally { await gate.release(); await reading.done; }
+      });
+      await t.test('Staff cursor page stays within the ticket revision while a reply commits', async () => {
+        const ticket = await create();
+        let concurrentReply;
+        const reading = runtime.observe(() => readStaffOverHttp(ticket.ticketId, staff, '0'), async ({ sql }, run) => {
+          const result = await run();
+          if (!concurrentReply && /from "general_support_ticket"/i.test(sql)) {
+            concurrentReply = await services.replyAsRequester(customer.headers, { ticketId: ticket.ticketId,
+              body: 'Synthetic reply during projection', requestId: randomUUID() });
+          }
+          return result;
+        });
+        const { value: response } = await outcome(reading, true);
+        assert.equal(response.status, 200);
+        assert.equal(concurrentReply?.revision, ticket.revision + 1);
+        const { data } = await response.json();
+        assert.equal(data.ticket.revision, ticket.revision);
+        assert.deepEqual(data.messages.map(message => message.number), ['1']);
+        const next = await readStaffOverHttp(ticket.ticketId, staff, '1');
+        assert.equal(next.status, 200);
+        const { data: current } = await next.json();
+        assert.equal(current.ticket.revision, concurrentReply.revision);
+        assert.deepEqual(current.messages.map(message => message.id), [concurrentReply.message.id]);
+        const first = await readStaffOverHttp(ticket.ticketId, staff, '0', 1);
+        assert.equal(first.status, 200);
+        const { data: bounded } = await first.json();
+        assert.deepEqual(bounded.messages.map(message => message.number), ['1']);
+        assert.equal(bounded.nextAfter, '1');
       });
 
       if (process.env.JAMBO_SUPPORT_NATIVE_PERFORMANCE === '1') {
@@ -2279,6 +2401,18 @@ async function runSupportDatabaseChecks() {
               assert.equal(result.ticket.id, longTicket.ticketId);
               assert.equal(result.messages.length, 25);
               assert.equal(result.nextAfter, '25');
+            },
+            staffTicket: async () => {
+              const result = await request('readStaff', { ticketId: longTicket.ticketId }, staff);
+              assert.equal(result.ticket.id, longTicket.ticketId);
+              assert.equal(result.messages.length, 25);
+              assert.equal(result.nextAfter, '25');
+            },
+            staffEmptyPoll: async () => {
+              const result = await request('readStaff', { ticketId: longTicket.ticketId, after: '26' }, staff);
+              assert.equal(result.ticket.id, longTicket.ticketId);
+              assert.deepEqual(result.messages, []);
+              assert.equal(result.nextAfter, null);
             },
             create: async () => {
               const result = await request('create', { subject: 'Synthetic Support benchmark', body: 'Synthetic first message',

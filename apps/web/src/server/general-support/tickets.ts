@@ -1,6 +1,7 @@
 import 'server-only';
 
-import { and, asc, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { user } from '../../database/authentication';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { generalSupportEvent, generalSupportMessage, generalSupportStaffAccess, generalSupportTicket } from '../../database/general-support';
@@ -8,7 +9,7 @@ import type { GeneralSupportAction } from '../../database/general-support';
 import type { Actor, GuestTicketProofProvider, OperationContext, SupportTransaction, Ticket, TicketContext } from './contracts';
 import { generalSupportAuthority } from './capabilities';
 import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportNotificationWriter } from './notifications';
-import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest } from './transactions';
+import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withStaffTicketRead } from './transactions';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
 
 type Message = typeof generalSupportMessage.$inferSelect;
@@ -31,19 +32,25 @@ async function names(transaction: SupportTransaction, ids: (string | null)[]) {
 }
 async function ticketDtos(transaction: SupportTransaction, tickets: Ticket[]) {
   const people = await names(transaction, tickets.flatMap(ticket => [ticket.requesterUserId, ticket.assigneeUserId]));
-  return tickets.map(ticket => ({ id: ticket.id, subject: ticket.subject, status: ticket.status, revision: ticket.revision,
-    requester: { userId: ticket.requesterUserId, fullName: ticket.requesterUserId ? people.get(ticket.requesterUserId) ?? null : null,
+  return tickets.map(ticket => ticketDto(ticket, people.get(ticket.requesterUserId ?? '') ?? null, people.get(ticket.assigneeUserId ?? '') ?? null));
+}
+function ticketDto(ticket: Ticket, requesterName: string | null, assigneeName: string | null) {
+  return { id: ticket.id, subject: ticket.subject, status: ticket.status, revision: ticket.revision,
+    requester: { userId: ticket.requesterUserId, fullName: requesterName,
       role: ticket.requesterUserId ? 'requester' as const : 'guest' as const },
     assignee: ticket.assigneeUserId === null ? null : { userId: ticket.assigneeUserId,
-      fullName: people.get(ticket.assigneeUserId) ?? null, role: ticket.assigneeRole!,
+      fullName: assigneeName, role: ticket.assigneeRole!,
       staffRevision: ticket.assigneeStaffRevision!, membershipRevision: ticket.assigneeMembershipRevision! },
-    createdAt: ticket.createdAt.toISOString(), updatedAt: ticket.updatedAt.toISOString(), resolvedAt: ticket.resolvedAt?.toISOString() ?? null }));
+    createdAt: ticket.createdAt.toISOString(), updatedAt: ticket.updatedAt.toISOString(), resolvedAt: ticket.resolvedAt?.toISOString() ?? null };
 }
 async function messageDtos(transaction: SupportTransaction, messages: Message[]) {
   const people = await names(transaction, messages.map(message => message.authorUserId));
-  return messages.map(message => ({ id: message.id, number: message.messageNumber.toString(), body: message.body,
-    author: { userId: message.authorUserId, fullName: message.authorUserId ? people.get(message.authorUserId) ?? null : null,
-      role: message.authorRole }, createdAt: message.createdAt.toISOString() }));
+  return messages.map(message => messageDto(message, people.get(message.authorUserId ?? '') ?? null));
+}
+function messageDto(message: Pick<Message, 'id' | 'messageNumber' | 'body' | 'authorUserId' | 'authorRole' | 'createdAt'>,
+  fullName: string | null) {
+  return { id: message.id, number: message.messageNumber.toString(), body: message.body,
+    author: { userId: message.authorUserId, fullName, role: message.authorRole }, createdAt: message.createdAt.toISOString() };
 }
 function actorFields(actor: Actor) {
   return actor.kind === 'user' ? { actorKind: 'user' as const, actorUserId: actor.userId, actorSessionId: actor.sessionId }
@@ -122,6 +129,30 @@ async function conversation(context: ConversationContext, after: bigint, limit: 
   const messages = await messageDtos(context.transaction, rows.slice(0, limit));
   return { ticket: (await ticketDtos(context.transaction, [context.ticket]))[0], permissions, messages,
     nextAfter: rows.length > limit ? messages.at(-1)!.number : null };
+}
+async function staffCursorPage(transaction: SupportTransaction, ticketId: string, after: bigint, limit: number) {
+  const requester = alias(user, 'ticket_requester');
+  const assignee = alias(user, 'ticket_assignee');
+  const author = alias(user, 'message_author');
+  // One committed snapshot covers the ticket, message boundary and display names.
+  const page = transaction.select({ id: generalSupportMessage.id, messageNumber: generalSupportMessage.messageNumber,
+    authorUserId: generalSupportMessage.authorUserId, authorRole: generalSupportMessage.authorRole,
+    body: generalSupportMessage.body, createdAt: generalSupportMessage.createdAt }).from(generalSupportMessage)
+    .where(and(eq(generalSupportMessage.ticketId, generalSupportTicket.id), gt(generalSupportMessage.messageNumber, after),
+      lte(generalSupportMessage.messageNumber, generalSupportTicket.lastMessageNumber)))
+    .orderBy(asc(generalSupportMessage.messageNumber)).limit(limit + 1).as('ticket_message_page');
+  const rows = await transaction.select({ ticket: getTableColumns(generalSupportTicket),
+    requesterName: requester.name, assigneeName: assignee.name, authorName: author.name,
+    message: { id: page.id, messageNumber: page.messageNumber, authorUserId: page.authorUserId, authorRole: page.authorRole,
+      body: page.body, createdAt: page.createdAt },
+  }).from(generalSupportTicket).leftJoin(requester, eq(requester.id, generalSupportTicket.requesterUserId))
+    .leftJoin(assignee, eq(assignee.id, generalSupportTicket.assigneeUserId)).leftJoinLateral(page, sql`true`)
+    .leftJoin(author, eq(author.id, page.authorUserId)).where(eq(generalSupportTicket.id, ticketId)).orderBy(asc(page.messageNumber));
+  const first = rows[0];
+  if (!first) accessDenied();
+  const messages = rows.slice(0, limit).flatMap(row => row.message ? [messageDto(row.message, displayName(row.authorName ?? ''))] : []);
+  return { ticket: ticketDto(first.ticket, displayName(first.requesterName ?? ''), displayName(first.assigneeName ?? '')),
+    messages, nextAfter: rows.length > limit ? messages.at(-1)!.number : null, ticketSnapshot: first.ticket };
 }
 /** The caller holds the ticket and has checked current guest access on this transaction. */
 export function readGuestTicketPage(context: ConversationContext, page: ReturnType<typeof messagePage>) {
@@ -242,12 +273,22 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
     },
     async readStaffTicket(headers: Headers, value: unknown) {
       const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
-      return withAccountTicket(headers, ticketId, { write: false, mode: 'staff' }, async context => {
-        const staff = requireStaff(context);
-        return conversation(context, page.after, page.limit, { requester: false, staffRevision: staff.revision,
+      return withStaffTicketRead(headers, async context => {
+        const staff = context.authority;
+        const permissions = (ticket: Ticket) => ({ requester: false, staffRevision: staff.revision,
           membershipRevision: staff.membershipRevision, assign: true, resolve: staff.role === 'admin'
-            || (context.ticket.assigneeUserId === context.actor.userId && context.ticket.assigneeStaffRevision === staff.revision
-              && context.ticket.assigneeMembershipRevision === staff.membershipRevision) });
+            || (ticket.assigneeUserId === context.binding.userId && ticket.assigneeStaffRevision === staff.revision
+              && ticket.assigneeMembershipRevision === staff.membershipRevision) });
+        if (input.after !== undefined) {
+          await context.assertAccess();
+          const { ticketSnapshot, ...result } = await staffCursorPage(context.transaction, ticketId, page.after, page.limit);
+          return { ...result, permissions: permissions(ticketSnapshot) };
+        }
+        const [ticket] = await context.transaction.select().from(generalSupportTicket)
+          .where(eq(generalSupportTicket.id, ticketId)).for('share');
+        if (!ticket) accessDenied();
+        await context.assertAccess();
+        return conversation({ transaction: context.transaction, ticket }, page.after, page.limit, permissions(ticket));
       });
     },
     async readGuestTicket(headers: Headers, value: unknown) {
