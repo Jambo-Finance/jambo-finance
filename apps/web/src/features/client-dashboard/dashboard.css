@@ -66,8 +66,19 @@
   text-wrap: pretty;
 }
 
-.client-dashboard .dashboard-hero-copy > .dashboard-action-group {
+.client-dashboard .dashboard-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: .5rem;
+  min-inline-size: 0;
   margin-block-start: .25rem;
+}
+
+.client-dashboard .dashboard-draft-actions {
+  display: grid;
+  justify-items: start;
+  gap: .5rem;
 }
 
 .client-dashboard .dashboard-action-group {

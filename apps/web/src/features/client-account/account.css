@@ -37,6 +37,8 @@
 .account-status{font-size:1rem;line-height:1.6;color:var(--muted-foreground)}
 .account-status[data-tone=error]{color:var(--destructive)}
 .account-back-link{display:inline-flex;align-items:center;min-height:2.75rem;margin-bottom:1rem;color:var(--primary);text-underline-offset:.2em;font-size:.9375rem}
+.account-intake-conversation{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;padding-block-start:1rem}
+.account-intake-conversation p{color:var(--muted-foreground);font-size:.9375rem;line-height:1.6}
 .account-intake-form{display:grid;gap:1.25rem;max-width:40rem;padding-top:1.75rem}
 .account-intake-form fieldset{display:grid;gap:1.25rem;border:0;margin:0;padding:0;min-width:0}
 .account-intake-field{display:grid;gap:.4rem;min-width:0}

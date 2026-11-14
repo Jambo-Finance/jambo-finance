@@ -760,6 +760,7 @@ describe('Dashboard draft actions', () => {
       '@/localization/navigation': { useRouter: () => ({ push: path => paths.push(path) }) },
       '../client-account/context': { useClientAccount: () => ({ controller, locale, state: controller.getSnapshot() }) },
       '../tax-filing-cases/case-reference': { shortCaseReference: id => id.slice(0, 8) },
+      '../tax-filing-cases/client-conversation-link': { ClientConversationLink: 'filing-conversation-link' },
       '../tax-filing-cases/client-routes': load()('tax-filing-cases/client-routes'),
       './greeting': { useDashboardGreeting: () => null }, './labels': { dashboardLabels }, './dashboard.css': {},
     });

@@ -2347,6 +2347,7 @@ async function runAccountPageChecks() {
       ])));
       const mapped = {
         'react/jsx-runtime': require('react/jsx-runtime'),
+        '@/components/controls/button': { Button: ({ children }) => children },
         '@/localization/navigation': { Link: ({ children, ...props }) => React.createElement('a', props, children) },
         './client-conversation-labels': { clientConversationLabels: catalogs },
       };
@@ -2368,7 +2369,7 @@ async function runAccountPageChecks() {
 
       test('Account can cancel ordinary conversation navigation while modified clicks keep native Link behavior', () => {
         let attempts = 0;
-        const link = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'en', onBeforeNavigate() { attempts++; return false; } });
+        const link = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'en', onBeforeNavigate() { attempts++; return false; } }).props.children;
         const event = overrides => ({ defaultPrevented: false, button: 0, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false,
           preventDefault() { this.defaultPrevented = true; }, ...overrides });
         const ordinary = event(); link.props.onClick(ordinary); assert.equal(ordinary.defaultPrevented, true); assert.equal(attempts, 1);
@@ -2376,7 +2377,7 @@ async function runAccountPageChecks() {
           const modified = event(modifiers); link.props.onClick(modified); assert.equal(modified.defaultPrevented, false);
         }
         assert.equal(attempts, 1);
-        const allowed = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'sw', onBeforeNavigate: () => true });
+        const allowed = ClientConversationLink({ taxFilingCaseId: caseId, locale: 'sw', onBeforeNavigate: () => true }).props.children;
         const normal = event(); allowed.props.onClick(normal); assert.equal(normal.defaultPrevented, false);
         assert.equal(allowed.props.href, `/dashboard/tax-filing-cases/${caseId}/conversation`);
         for (const invalid of ['../other', ...['\n', '\r', '\u2028', '\u2029'].map(ending => caseId + ending)]) {
@@ -4675,7 +4676,8 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const otherViewerCaseId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
   const exactIntakePath = id => `/dashboard/tax-filing-cases/${id}/intake`;
-  const conversationPath = `/dashboard/tax-filing-cases/${caseId}/conversation`;
+  const exactConversationPath = id => `/dashboard/tax-filing-cases/${id}/conversation`;
+  const conversationPath = exactConversationPath(caseId);
   const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const freshSignInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
   const intakeViewers = {
@@ -4703,6 +4705,7 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     settings: await readJson(`message-catalogs/account/settings/${locale}.json`),
     intake: await readJson(`message-catalogs/account/intake/${locale}.json`),
     dashboard: await readJson(`message-catalogs/dashboard/${locale}.json`),
+    conversation: await readJson(`message-catalogs/tax-filing-cases/client-conversation/${locale}.json`),
     identity: await readJson(`message-catalogs/client-identity/${locale}.json`),
   };
 
@@ -4711,6 +4714,9 @@ async function runAccountBrowser(args, startWorkspaceHost) {
       'src/app/[locale]/(client)/account/intake/page.tsx',
       'src/app/[locale]/(client)/dashboard/intake/page.tsx',
       'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page.tsx',
+      'message-catalogs/tax-filing-cases/client-conversation/en.json',
+      'message-catalogs/tax-filing-cases/client-conversation/sw.json',
+      'src/features/tax-filing-cases/client-conversation-link.tsx',
       'src/features/tax-filing-cases/client-routes.ts', 'src/features/tax-filing-cases/client-conversation.css',
       'src/features/tax-filing-cases/client-conversation.tsx', 'src/lib/route-identifiers.ts',
       'tests/browser/client-account-fixture.tsx', 'tests/browser/account.test.mjs',
@@ -4831,7 +4837,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
       passwordResetResponse: { status: 200, value: { status: true } }, expired: null,
       nativeSession: 'synthetic-native-session', signInId, pendingViewer: null, conversationMessageCount: 24 };
-    const calls = [], activityBodies = [], createBodies = [], saveBodies = [], passwordResetRequests = [], receipts = new Map();
+    const calls = [], activityBodies = [], createBodies = [], saveBodies = [], conversationReads = [], passwordResetRequests = [], receipts = new Map();
     const intake = (taxFilingCaseId = caseId) => {
       const record = taxFilingCaseId === otherViewerCaseId || recoverySignIn && taxFilingCaseId === caseId
         ? { revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null } } : state;
@@ -4967,11 +4973,13 @@ export default function Page(){return <SyntheticDestination destination='public-
           state: 'not-submitted', submission: null, collectionEnabled: false, taxDocumentUploadEnabled: false } });
       }
       if (url.pathname === '/api/tax-filing-cases/conversation' && input.operation === 'read') {
-        assert.equal(input.input.taxFilingCaseId, caseId);
+        const { taxFilingCaseId } = input.input;
+        assert.ok(drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId));
         assert.equal(input.input.expectedViewerUserId, state.viewer);
         assert.equal(input.input.expectedViewerSessionId, state.nativeSession);
+        conversationReads.push(taxFilingCaseId);
         return reply({ viewerUserId: state.viewer, viewerSessionId: state.nativeSession,
-          workspace: { taxFilingCase: { id: caseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
+          workspace: { taxFilingCase: { id: taxFilingCaseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
             membershipRevision: 1, nextAfter: null,
             messages: Array.from({ length: state.conversationMessageCount }, (_, index) => ({
               id: requestRevision(index + 1), number: String(index + 1), authorUserId: state.viewer,
@@ -5013,7 +5021,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (state.nextSave === 'commit-unconfirmed') { state.nextSave = 'normal'; return { fail: true }; }
       return reply(result);
     }
-    return { state, calls, activityBodies, createBodies, saveBodies, passwordResetRequests, handle };
+    return { state, calls, activityBodies, createBodies, saveBodies, conversationReads, passwordResetRequests, handle };
   }
 
   async function waitFor(page, fn, argument, timeout = 15_000) {
@@ -5492,6 +5500,69 @@ export default function Page(){return <SyntheticDestination destination='public-
           receipt.flows.push({ name: 'Dashboard replaces the matching skeleton in place after one authorized read',
             variant: hasList ? 'draft list' : 'welcome', locale, width, height, scroll: dashboardLayout.scroll, shifts });
         } finally { cold.resolve(); admission.resolve(); await covering?.close(); await current.close(); }
+      }
+    }
+
+    async function mobileFilingQuestions() {
+      const link = 'a.client-conversation-link';
+      for (const [locale, theme, draftIds] of [['en', 'light', [caseId]], ['sw', 'dark', [caseId, secondCaseId]]]) {
+        const current = await scenario(theme, 390, 844);
+        const { page, model } = current;
+        const dashboard = `/${locale}/dashboard`;
+        const casePath = id => `/${locale}${exactConversationPath(id)}`;
+        const openConversation = pathname => waitFor(page, pathname => location.pathname === pathname
+          && Boolean(document.querySelector('.client-conversation-private:not([hidden]) .client-conversation-composer textarea')), pathname);
+        model.state.extraDraft = draftIds.length > 1;
+        model.state.conversationMessageCount = 1;
+        try {
+          await current.goto(dashboard);
+          await waitFor(page, ({ link, count }) => document.querySelectorAll(link).length === count, { link, count: draftIds.length });
+          const rendered = await page.eval(link => [...document.querySelectorAll(link)].map(anchor => ({
+            href: anchor.getAttribute('href'), text: anchor.textContent.trim(),
+            targetHeight: anchor.getBoundingClientRect().height,
+            draftId: anchor.closest('.dashboard-draft-row,.dashboard-hero')?.querySelector('[data-dashboard-draft]')?.dataset.dashboardDraft,
+          })), link);
+          assert.deepEqual(rendered.map(({ href, text, draftId }) => ({ href, text, draftId })).sort((a, b) => a.href.localeCompare(b.href)),
+            draftIds.map(draftId => ({ href: casePath(draftId), text: catalog[locale].conversation.openConversation, draftId })));
+          assert.ok(rendered.every(({ targetHeight }) => targetHeight >= 44));
+          assert.deepEqual(model.conversationReads, [], 'Dashboard only reads a conversation after opening it.');
+          for (const id of draftIds) {
+            const readCount = model.conversationReads.length;
+            await click(page, `${link}[href="${casePath(id)}"]`);
+            await openConversation(casePath(id));
+            assert.deepEqual([...new Set(model.conversationReads.slice(readCount))], [id]);
+            await click(page, '.client-conversation-back');
+            await waitFor(page, ({ dashboard, link, count }) => location.pathname === dashboard
+              && document.querySelectorAll(link).length === count, { dashboard, link, count: draftIds.length });
+          }
+          receipt.flows.push({ name: 'Mobile Dashboard opens the exact conversation beside each draft', locale, theme, draftCount: draftIds.length });
+
+          const selected = draftIds.at(-1), intakePath = `/${locale}${exactIntakePath(selected)}`;
+          await current.goto(intakePath);
+          await waitFor(page, link => Boolean(document.querySelector(link) && document.querySelector('#intake-dependents')), link);
+          assert.deepEqual(await page.eval(link => {
+            const anchor = document.querySelector(link), area = anchor.getBoundingClientRect();
+            const form = document.querySelector('.account-intake-form').getBoundingClientRect();
+            return { href: anchor.getAttribute('href'), text: anchor.textContent.trim(),
+              aboveForm: area.bottom <= form.top, inViewport: area.top >= 0 && area.bottom <= window.innerHeight
+                && area.left >= 0 && area.right <= innerWidth };
+          }, link), { href: casePath(selected), text: catalog[locale].conversation.openConversation, aboveForm: true, inViewport: true });
+          await typeNumber(page, 2);
+          const dialogs = receipt.dialogs.length, readCount = model.conversationReads.length;
+          await click(page, link);
+          assert.equal(await page.eval(() => location.pathname), intakePath);
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependents')?.value), '2');
+          assert.equal(model.conversationReads.length, readCount);
+          model.state.dialogDecision = true;
+          await click(page, link);
+          await openConversation(casePath(selected));
+          assert.deepEqual([...new Set(model.conversationReads.slice(readCount))], [selected]);
+          assert.deepEqual(receipt.dialogs.slice(dialogs), [false, true].map(accepted => ({
+            type: 'confirm', message: catalog[locale].intake.leaveWarning, accepted,
+          })));
+          assert.deepEqual(model.saveBodies, []);
+          receipt.flows.push({ name: 'Mobile Intake opens the same filing conversation after the unsaved changes confirmation', locale, theme });
+        } finally { await current.close(); }
       }
     }
 
@@ -6085,6 +6156,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (runFlows || selection === 'access-layout') {
         await dashboardAccessLayout();
         await accountAccessLayout();
+        await mobileFilingQuestions();
         await conversationSlotLayout();
       }
       if (runFlows) await runExistingFlows();

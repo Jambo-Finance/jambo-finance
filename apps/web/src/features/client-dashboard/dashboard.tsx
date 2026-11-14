@@ -5,6 +5,7 @@ import { Button } from '@/components/controls/button';
 import { Link, useRouter } from '@/localization/navigation';
 import { useClientAccount } from '../client-account/context';
 import { shortCaseReference } from '../tax-filing-cases/case-reference';
+import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 import { FilingArtwork } from './filing-artwork';
 import { useDashboardGreeting } from './greeting';
@@ -46,7 +47,10 @@ export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: {
             <p className='dashboard-draft-progress dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-28 max-w-full rounded-md' /></p>
             <p className='dashboard-caption dashboard-skeleton-line'><span className='dashboard-skeleton-fill h-3.5 w-40 max-w-full rounded-md' /></p>
           </div>
-          <span className='dashboard-skeleton-fill h-11 w-32 max-w-full rounded-lg' />
+          <div className='dashboard-draft-actions w-full'>
+            <span className='dashboard-skeleton-fill h-11 w-32 max-w-full rounded-lg' />
+            <span className='dashboard-skeleton-fill h-11 w-44 max-w-full rounded-lg' />
+          </div>
         </li>)}
       </ul>
     </div> : <>
@@ -61,7 +65,10 @@ export function ClientDashboardSkeleton({ title, description, draftRows = 0 }: {
           <p className='dashboard-hero-description dashboard-skeleton-description'>
             <span className='invisible'>{description}</span>
           </p>
-          <span className='dashboard-skeleton-fill mt-1 h-11 w-48 max-w-full rounded-lg' />
+          <div className='dashboard-hero-actions w-full'>
+            <span className='dashboard-skeleton-fill h-11 w-48 max-w-full rounded-lg' />
+            {draftRows === 1 && <span className='dashboard-skeleton-fill h-11 w-44 max-w-full rounded-lg' />}
+          </div>
         </div>
         <div className='dashboard-art'>
           <span className='dashboard-skeleton-fill absolute inset-x-[13%] inset-y-[14%] rounded-2xl' />
@@ -171,21 +178,25 @@ export function ClientDashboard() {
       <ul className='dashboard-draft-list' role='list'>
         {sortedDrafts.map(item => {
           const id = item.taxFilingCaseId;
+          const draftHeadingId = `dashboard-draft-${id}`;
           return <li key={id} className='dashboard-draft-row'>
             <div>
-              <h2 aria-label={draftLabels.number.replace('{reference}', id)}>
+              <h2 id={draftHeadingId} aria-label={draftLabels.number.replace('{reference}', id)}>
                 {draftLabels.number.replace('{reference}', shortCaseReference(id))}
               </h2>
               {item.answeredCount !== undefined && <p className='dashboard-draft-progress'>{progressLabels[item.answeredCount]}</p>}
               <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={item.updatedAt}>{formatDraftDate(locale, item.updatedAt)}</time></p>
             </div>
-            <div className='dashboard-action-group'>
-              <Button variant='secondary' className='dashboard-action'
-                aria-label={draftLabels.resumeNamed.replace('{reference}', id)} data-dashboard-draft={id}
-                disabled={actionDisabled(id)} onClick={() => void openIntake(id)}>
-                {draftLabels.resume}{arrow}
-              </Button>
-              <p className='dashboard-action-status' role='status'>{openingMessage(id)}</p>
+            <div className='dashboard-draft-actions'>
+              <div className='dashboard-action-group'>
+                <Button variant='secondary' className='dashboard-action'
+                  aria-label={draftLabels.resumeNamed.replace('{reference}', id)} data-dashboard-draft={id}
+                  disabled={actionDisabled(id)} onClick={() => void openIntake(id)}>
+                  {draftLabels.resume}{arrow}
+                </Button>
+                <p className='dashboard-action-status' role='status'>{openingMessage(id)}</p>
+              </div>
+              <ClientConversationLink taxFilingCaseId={id} locale={locale} descriptionId={draftHeadingId} />
             </div>
           </li>;
         })}
@@ -203,12 +214,15 @@ export function ClientDashboard() {
           </div>}
           {!returning && <p className='dashboard-hero-description'>{filing.firstBody}</p>}
           {returning && count === undefined && <p className='dashboard-hero-description'>{filing.resumeBody}</p>}
-          <div className='dashboard-action-group'>
-            <Button className='dashboard-action' disabled={actionDisabled(draft?.taxFilingCaseId)} data-dashboard-draft={draft?.taxFilingCaseId}
-              onClick={() => void openIntake(draft?.taxFilingCaseId)}>
-              {pendingSave ? draftLabels.resume : count === 3 ? filing.reviewAnswers : returning ? filing.finish : filing.start}{arrow}
-            </Button>
-            <p className='dashboard-action-status' role='status'>{openingMessage(draft?.taxFilingCaseId)}</p>
+          <div className='dashboard-hero-actions'>
+            <div className='dashboard-action-group'>
+              <Button className='dashboard-action' disabled={actionDisabled(draft?.taxFilingCaseId)} data-dashboard-draft={draft?.taxFilingCaseId}
+                onClick={() => void openIntake(draft?.taxFilingCaseId)}>
+                {pendingSave ? draftLabels.resume : count === 3 ? filing.reviewAnswers : returning ? filing.finish : filing.start}{arrow}
+              </Button>
+              <p className='dashboard-action-status' role='status'>{openingMessage(draft?.taxFilingCaseId)}</p>
+            </div>
+            {draft && <ClientConversationLink taxFilingCaseId={draft.taxFilingCaseId} locale={locale} />}
           </div>
         </div>
         <div className='dashboard-art' aria-hidden='true'>

@@ -9,6 +9,7 @@ import { residenceStates } from './residence-states';
 import { ClientIdentityPanel } from '../client-identity/panel';
 import { FilingArtwork } from '../client-dashboard/filing-artwork';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
+import { clientConversationLabels } from '../tax-filing-cases/client-conversation-labels';
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 
 const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
@@ -79,6 +80,12 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
           if (state.pendingOperation === 'create') createDraft(); else void current.retrySave();
         }}>{labels.retry}</Button>}
       </div>}
+      {state.phase === 'editing' && state.intake && <div className='account-intake-conversation'>
+        <ClientConversationLink taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
+          descriptionId='intake-conversation-hint'
+          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
+        <p id='intake-conversation-hint'>{clientConversationLabels[locale].openConversationHint}</p>
+      </div>}
       {state.phase === 'editing' && state.intake && state.answers && <form className='account-intake-form' data-intake-activity onSubmit={submit}>
         <p>{labels.draftOnly}</p>
         <fieldset disabled={disabled}>
@@ -118,14 +125,11 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
           <FilingArtwork stage='documents' />
         </div>
       </form>}
-      {state.phase === 'editing' && state.intake && <>
-        <ClientConversationLink taxFilingCaseId={state.intake.taxFilingCaseId} locale={locale}
-          onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />
-        {showIdentityReview && <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
+      {state.phase === 'editing' && state.intake && showIdentityReview
+        && <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
           viewerUserId={account.profile.viewer.userId} taxFilingCaseId={state.intake.taxFilingCaseId}
           locale={locale} onAccessDenied={() => { void controller.refreshAccess(); }}
           onBeforeNavigate={() => !state.hasUnsavedWork || window.confirm(labels.leaveWarning)} />}
-      </>}
     </section>
   </>;
 }
