@@ -86,12 +86,26 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const fullSignInHref = intakePage || conversationPage ? withClientRecovery(signInPath)
     : withAuthenticationContinuation(signInPath, continuation ? sessionRecoveryContinuation(continuation) : null);
   const rememberRecovery = useCallback(() => controller.rememberRecovery(pathname), [controller, pathname]);
+  const newCaseSignInHref = useCallback(() => {
+    // A fresh protected link has no earlier viewer to recover. The Case still
+    // checks current participation after the new sign-in.
+    if (!conversationPage || controller.hasPriorAdmission(pathname)) return null;
+    const destination = authenticationContinuationForPathname(pathname);
+    return destination ? withAuthenticationContinuation(signInPath, destination) : null;
+  }, [controller, conversationPage, pathname, signInPath]);
   const sessionEndedHref = useCallback(() => {
+    const destination = newCaseSignInHref();
+    if (destination) return destination;
     rememberRecovery();
     return fullSignInHref;
-  }, [rememberRecovery, fullSignInHref]);
+  }, [newCaseSignInHref, rememberRecovery, fullSignInHref]);
+  const reauthenticateSession = useCallback(() => {
+    const destination = newCaseSignInHref();
+    if (destination) router.replace(destination);
+    else controller.reauthenticate('dialog');
+  }, [controller, newCaseSignInHref, router]);
   useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null || recoveringDashboard,
-    onReauthenticate: () => controller.reauthenticate('dialog'), sessionEndedHref });
+    onReauthenticate: reauthenticateSession, sessionEndedHref });
 
   useEffect(() => {
     if (dialog && !state.reauthenticationOpen) reopen.current?.focus();
@@ -243,7 +257,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
       data-dashboard-recovery={recoveringDashboard || undefined}>
       {showSessionToolbar && <div ref={sessionToolbar} className='account-session' hidden={recoveringDashboard}>
         <div hidden={Boolean(sessionProblem)}>
-          <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={() => controller.reauthenticate('dialog')}
+          <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticateSession}
             checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight}
             lockInConversation={conversationPage} />
         </div>

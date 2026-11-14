@@ -67,6 +67,7 @@ export function createClientAccountController(options: {
   let applyingIntakeAdmission = false;
   let pendingIntakeActivity = false;
   let intakeActivityTimer: ReturnType<typeof setTimeout> | undefined;
+  let hasAdmittedProfile = false;
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
   let announcedSession: string | null = null;
@@ -283,6 +284,7 @@ export function createClientAccountController(options: {
   function acceptProfile(profile: AccountProfile, staffAccess: boolean | null) {
     if (viewer !== null && viewer !== profile.viewer.userId) intake.invalidate();
     viewer = profile.viewer.userId;
+    hasAdmittedProfile = true;
     lastAdmission = { userId: profile.viewer.userId, sessionId: profile.viewer.sessionId, signInId: profile.session.signInId! };
     update({ phase: 'active', profile, staffAccess, error: null });
   }
@@ -526,6 +528,9 @@ export function createClientAccountController(options: {
       conceal(); session.invalidate(); update({ reauthenticationKey: ++reauthenticationSequence, reauthenticationOpen: true });
     },
     resumeAfterReauthentication, exitReauthentication, rememberRecovery,
+    hasPriorAdmission(pathname: string) {
+      return hasAdmittedProfile || Boolean(readAdmittedClientRecovery(pathname));
+    },
     setRecoveryPathname(pathname: string) { recoveryPathname = pathname; },
     completeReauthentication() {
       notifySessionChange();

@@ -4678,6 +4678,7 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const exactIntakePath = id => `/dashboard/tax-filing-cases/${id}/intake`;
   const exactConversationPath = id => `/dashboard/tax-filing-cases/${id}/conversation`;
   const conversationPath = exactConversationPath(caseId);
+  const legacyConversationPath = `/account/tax-filing-cases/${caseId}/conversation`;
   const signInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const freshSignInId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc';
   const intakeViewers = {
@@ -4712,7 +4713,9 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   async function hashes() {
     const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
       'src/app/[locale]/(client)/account/intake/page.tsx',
+      'src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx',
       'src/app/[locale]/(client)/dashboard/intake/page.tsx',
+      'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx',
       'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page.tsx',
       'message-catalogs/tax-filing-cases/client-conversation/en.json',
       'message-catalogs/tax-filing-cases/client-conversation/sw.json',
@@ -4739,6 +4742,12 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     await mkdir(conversation);
     const casePage = path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/conversation/page.tsx');
     await writeFile(path.join(conversation, 'page.tsx'), `export {default,generateMetadata,viewport} from ${JSON.stringify(casePage)};\n`);
+    if (useRecoverySignIn) {
+      const legacy = path.join(account, 'tax-filing-cases', '[caseId]', 'conversation');
+      await mkdir(legacy, { recursive: true });
+      const legacyPage = path.join(app, 'src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx');
+      await writeFile(path.join(legacy, 'page.tsx'), `export {default} from ${JSON.stringify(legacyPage)};\n`);
+    }
     const fixtureImport = JSON.stringify(fixtureFile);
     const source = name => JSON.stringify(path.join(app, 'src', name));
     // The locale is a root parameter in the real application. Remove only the
@@ -4974,10 +4983,13 @@ export default function Page(){return <SyntheticDestination destination='public-
       }
       if (url.pathname === '/api/tax-filing-cases/conversation' && input.operation === 'read') {
         const { taxFilingCaseId } = input.input;
-        assert.ok(drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId));
         assert.equal(input.input.expectedViewerUserId, state.viewer);
         assert.equal(input.input.expectedViewerSessionId, state.nativeSession);
         conversationReads.push(taxFilingCaseId);
+        if (recoverySignIn && !drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId)) {
+          return reply({ code: 'TAX_FILING_CASE_ACCESS_DENIED' }, 403);
+        }
+        assert.ok(drafts().some(draft => draft.taxFilingCaseId === taxFilingCaseId));
         return reply({ viewerUserId: state.viewer, viewerSessionId: state.nativeSession,
           workspace: { taxFilingCase: { id: taxFilingCaseId, taxYear: 2026, workflowState: 'DRAFT', revision: 1 },
             membershipRevision: 1, nextAfter: null,
@@ -5212,6 +5224,102 @@ export default function Page(){return <SyntheticDestination destination='public-
         stopFetch(); stopDialog(); await page.close(); stopNetwork(); } };
     }
 
+    async function completeRoutedSignIn(page, locale, viewer, { resume = null, next = null } = {}) {
+      const atForm = (pathname, selector) => waitFor(page, ({ pathname, selector, resume, next }) => {
+        const query = new URLSearchParams(location.search);
+        const input = document.querySelector(selector);
+        return location.pathname === pathname && query.get('resume') === resume && query.get('next') === next
+          && !query.has('notice') && input !== null && !input.disabled;
+      }, { pathname: `/${locale}/${pathname}`, selector, resume, next });
+      const type = async (selector, value) => {
+        await waitFor(page, selector => {
+          const field = document.querySelector(selector);
+          if (!field || field.disabled) return false;
+          field.focus();
+          field.select();
+          return document.activeElement === field;
+        }, selector);
+        await page.send('Input.insertText', { text: value });
+        assert.equal(await page.eval(({ selector, value }) => document.querySelector(selector)?.value === value,
+          { selector, value }), true, `Synthetic input accepted: ${selector}`);
+      };
+      await atForm('sign-in', 'input[name="email"]');
+      await type('input[name="email"]', intakeViewers[viewer]);
+      await type('input[name="currentPassword"]', fixturePassword);
+      await click(page, '.authentication-form button[type="submit"]');
+      await atForm('challenge', 'input[name="signInCode"]');
+      assert.equal(await page.eval(() => Boolean(document.querySelector('.account-intake-form,.client-conversation-composer textarea'))), false);
+      await type('input[name="signInCode"]', fixtureTotp);
+      await click(page, '.authentication-form button[type="submit"]');
+    }
+
+    async function caseLinkSignIn() {
+      for (const [locale, viewer, sessionReason, policy] of [
+        ['en', 'synthetic-client-a', 'SESSION_IDLE_EXPIRED', 'admin'],
+        ['sw', 'synthetic-client-a', 'SESSION_ABSOLUTE_EXPIRED', 'client'],
+        ['en', 'synthetic-client-b', 'SESSION_REQUIRED', 'client'],
+        ['sw', 'synthetic-client-a', 'SESSION_LOCKED', 'admin'],
+      ]) {
+        const current = await scenario('light', 390, 844);
+        const { page, model } = current;
+        try {
+          model.state.locked = sessionReason === 'SESSION_LOCKED';
+          model.state.expired = sessionReason.endsWith('_EXPIRED') ? sessionReason : null;
+          model.state.active = sessionReason !== 'SESSION_REQUIRED';
+          model.state.policy = policy;
+          const entry = model.state.locked ? conversationPath : legacyConversationPath;
+          await page.goto(publicOrigin + `/${locale}${entry}`);
+          if (model.state.locked) {
+            await waitFor(page, () => Boolean(document.querySelector('.staff-session-actions button')));
+            await click(page, '.staff-session-actions button');
+          }
+          await completeRoutedSignIn(page, locale, viewer, { next: conversationPath });
+          const authorized = viewer === 'synthetic-client-a';
+          const destination = `/${locale}${conversationPath}`;
+          if (authorized) {
+            await waitFor(page, destination => location.pathname === destination
+              && document.querySelector('.client-conversation-messages')?.textContent.includes('Synthetic conversation message 1.')
+              && Boolean(document.querySelector('.client-conversation-composer textarea')), destination);
+          } else {
+            await waitFor(page, destination => location.pathname === destination
+              && Boolean(document.querySelector('.client-conversation-notice[role="alert"]')), destination);
+            assert.equal(await page.eval(() => Boolean(document.querySelector('.client-conversation-messages,.client-conversation-composer textarea'))), false);
+          }
+          assert.deepEqual(model.conversationReads, [caseId]);
+          assert.equal(await page.eval(() => sessionStorage.getItem('jambo-finance:client-session-recovery')), null);
+          receipt.flows.push({ name: 'Protected Case link through routed sign-in', locale, sessionReason, policy, authorized });
+        } finally { await current.close(); }
+      }
+
+      for (const viewer of Object.keys(intakeViewers)) {
+        const current = await scenario('light', 390, 844);
+        const { page, model } = current;
+        const composer = '.client-conversation-composer textarea';
+        let covering;
+        try {
+          await current.goto(`/en${conversationPath}`);
+          await waitFor(page, selector => Boolean(document.querySelector(selector)), composer);
+          covering = await coverPage(page, composer);
+          model.state.expired = 'SESSION_IDLE_EXPIRED';
+          await page.send('Page.bringToFront');
+          const readsBeforeSignIn = model.conversationReads.length;
+          await completeRoutedSignIn(page, 'en', viewer, { resume: '1' });
+          const sameViewer = viewer === 'synthetic-client-a';
+          if (sameViewer) {
+            await waitFor(page, ({ pathname, composer }) => location.pathname === pathname
+              && Boolean(document.querySelector(composer)), { pathname: `/en${conversationPath}`, composer });
+            assert.deepEqual(model.conversationReads.slice(readsBeforeSignIn), [caseId]);
+          } else {
+            await waitFor(page, () => location.pathname === '/en/dashboard' && Boolean(document.querySelector('[data-dashboard-draft]')));
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), composer), false);
+            assert.equal(model.conversationReads.length, readsBeforeSignIn);
+          }
+          assert.equal(await page.eval(() => sessionStorage.getItem('jambo-finance:client-session-recovery')), null);
+          receipt.flows.push({ name: 'Previously admitted Case through same-tab recovery', sameViewer });
+        } finally { await covering?.close(); await current.close(); }
+      }
+    }
+
     async function intakeRecovery() {
       const fields = '#intake-dependents';
       for (const [locale, viewer, expiry] of [
@@ -5263,16 +5371,7 @@ export default function Page(){return <SyntheticDestination destination='public-
           assert.equal(recovery.hint.pathname, exactIntakePath(secondCaseId));
           assert.equal(recovery.hint.state, 'pending');
           const afterExpiry = model.calls.length;
-          const type = async (selector, value) => { await click(page, selector); await page.send('Input.insertText', { text: value }); };
-          await type('input[name="email"]', intakeViewers[viewer]);
-          await type('input[name="currentPassword"]', fixturePassword);
-          await click(page, '.authentication-form button[type="submit"]');
-          await waitFor(page, locale => location.pathname === `/${locale}/challenge`
-            && new URLSearchParams(location.search).get('resume') === '1'
-            && Boolean(document.querySelector('input[name="signInCode"]')), locale);
-          assert.equal(await page.eval(() => Boolean(document.querySelector('.account-intake-form'))), false);
-          await type('input[name="signInCode"]', fixtureTotp);
-          await click(page, '.authentication-form button[type="submit"]');
+          await completeRoutedSignIn(page, locale, viewer, { resume: '1' });
           if (viewer === 'synthetic-client-a') {
             await waitFor(page, pathname => location.pathname === pathname
               && document.querySelector('#intake-dependents')?.value === '2'
@@ -6151,7 +6250,10 @@ export default function Page(){return <SyntheticDestination destination='public-
       const runFlows = selection === 'all' || selection === '--flows-only';
       if (runFlows || selection === 'keep-working') await keepWorking();
       if (runFlows || selection === 'session-retry') await retrySession();
-      if (recoverySignIn) await intakeRecovery();
+      if (recoverySignIn) {
+        await caseLinkSignIn();
+        await intakeRecovery();
+      }
       if (runFlows || selection === 'password-reset') await requestPasswordReset();
       if (runFlows || selection === 'access-layout') {
         await dashboardAccessLayout();

@@ -100,6 +100,12 @@ Session recovery returns the same viewer to the authorized draft, ticket or
 conversation. Dashboard is the fallback when there is no work destination,
 access is gone, or the identity changes. Temporary failures keep their Retry action.
 
+A fresh Case link keeps its localized conversation destination through sign-in
+and the authenticator challenge. The conversation checks the signed-in client's
+current Case access before showing messages or the reply form. The existing
+`pnpm test account browser-intake-recovery` section exercises fresh links,
+same-account recovery and account changes with synthetic responses.
+
 The Case conversation uses the Account conversation slot. When it fits,
 history scrolls inside the slot with the reply controls in view. Very short or zoomed views use page scrolling to reach the controls.
 On narrow Case views, long history keeps its own scroll region in that
