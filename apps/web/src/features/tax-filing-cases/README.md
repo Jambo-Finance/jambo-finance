@@ -361,7 +361,9 @@ handler behavior with synthetic dependencies. The three native sections need
 existing disposable PostgreSQL tools. They retain separate socket fixtures and
 verify the facade and mounted Staff/Account APIs with actual services, native
 cookies, seeded factor evidence and restricted logins. Race checks observe
-independent connections and PostgreSQL lock waits.
+independent connections and PostgreSQL lock waits. The incremental read combines the active assignment with
+the bounded message page, and verifies the session after the Case lock and
+again before returning that page.
 
 The Staff refresh pilot uses Chromium and disposable PostgreSQL. It opens one
 synthetic Staff conversation and measures ten committed client replies. It
@@ -369,7 +371,7 @@ checks the draft, caret, focus and history anchor, then tests real tab hiding,
 the Staff lock and grant revocation. An empty page leaves session activity
 unchanged. The one-to-two-second interval applies only to this fixture. See the
 [execution board](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#proposed-conversation-refresh-sequence--november-12)
-for the measured results and open Neon checks.
+for the measured results and Neon scale-to-zero comparison.
 
 The Staff detail tests simulate the 15-second deadline while awaiting headers
 and reading the response body. They check that caller cancellation stays

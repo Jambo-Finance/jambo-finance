@@ -98,8 +98,12 @@ export async function lockActor(
   policy: TaxFilingCaseOperationPolicy = {},
 ): Promise<ActorContext> {
   const { recheckResourceAccess, lockStaffReadAccess } = policy;
-  await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-  await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+  if (lockStaffReadAccess) {
+    await transaction.execute(sql`select set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
+  } else {
+    await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
+    await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+  }
   for (const id of [...new Set([binding.userId, ...userIds])].sort()) {
     const [account] = await transaction.select({ id: user.id }).from(user)
       .where(eq(user.id, id)).for('share');

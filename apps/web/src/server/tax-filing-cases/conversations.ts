@@ -6,7 +6,7 @@ import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-fil
 import { taxFilingCaseMessage } from '../../database/tax-filing-case-messages';
 import { accessDenied, accountId, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withTaxFilingCase } from './transactions';
 import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
-import { canPickSupportStaff, currentSupportGrant, supportTeamPage } from './support-team';
+import { canPickSupportStaff, currentSupportGrant, currentSupportGrantQuery, supportTeamPage } from './support-team';
 import { enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
 import type { CaseReplyNotificationWriter } from './notifications';
 import type { CaseEmailDelivery } from './notification-state';
@@ -136,18 +136,35 @@ export async function readStaffCaseMessages(headers: Headers, value: unknown, po
     await lockWorkspaceMembershipForAdmittedDashboard(transaction, binding);
     return assertCurrent;
   } }, async context => {
-    if (!await currentSupportGrant(context, grantId)) accessDenied();
-    return { taxFilingCaseId, ...await readMessagePage(context, after, 25) };
+    const grant = currentSupportGrantQuery(context, grantId)?.as('admitted_case_grant');
+    if (!grant) accessDenied();
+    const limit = 25;
+    const page = messagePageQuery(context, after, limit).as('case_message_page');
+    const rows = await context.transaction.select().from(grant)
+      .leftJoin(page, sql`true`).orderBy(asc(page.messageNumber));
+    // An active grant with no new messages has one null page row.
+    if (!rows.length) accessDenied();
+    const messages = rows.flatMap(({ case_message_page: message }) => message ? [message] : []);
+    return { taxFilingCaseId, ...await formatMessagePage(context, messages, limit) };
   });
 }
 
-async function readMessagePage(context: TaxFilingCaseContext, after: bigint, limit: number, recipientUserId?: string) {
-  const taxFilingCaseId = context.taxFilingCase.id;
-  const messages = await context.transaction.select().from(taxFilingCaseMessage).where(and(
-    eq(taxFilingCaseMessage.taxFilingCaseId, taxFilingCaseId), gt(taxFilingCaseMessage.messageNumber, after),
+function messagePageQuery(context: TaxFilingCaseContext, after: bigint, limit: number) {
+  return context.transaction.select().from(taxFilingCaseMessage).where(and(
+    eq(taxFilingCaseMessage.taxFilingCaseId, context.taxFilingCase.id), gt(taxFilingCaseMessage.messageNumber, after),
   )).orderBy(asc(taxFilingCaseMessage.messageNumber)).limit(limit + 1);
+}
+
+async function readMessagePage(context: TaxFilingCaseContext, after: bigint, limit: number, recipientUserId?: string) {
+  const messages = await messagePageQuery(context, after, limit);
+  return formatMessagePage(context, messages, limit, recipientUserId);
+}
+
+async function formatMessagePage(context: TaxFilingCaseContext, messages: (typeof taxFilingCaseMessage.$inferSelect)[],
+  limit: number, recipientUserId?: string) {
   const visible = messages.slice(0, limit);
-  const states = await readCaseEmailDelivery(context.transaction, taxFilingCaseId, visible.map(message => message.id), recipientUserId);
+  const states = await readCaseEmailDelivery(context.transaction, context.taxFilingCase.id,
+    visible.map(message => message.id), recipientUserId);
   const page = visible.map(message => messageDto(message, states.get(message.id)));
   return { messages: page, nextAfter: messages.length > limit ? page[page.length - 1].number : null };
 }

@@ -3188,6 +3188,15 @@ describe('Staff route', () => {
       assert.ok(Buffer.byteLength(emptyBody) < Buffer.byteLength(fullBody));
       assert.equal(empty.queries.filter(query => /^begin\b/i.test(query.sql.trim())).length, 1);
       assert.ok(empty.queries.every(query => !/^(insert|update|delete)\b/i.test(query.sql.trim())));
+      const statements = empty.queries.map(query => query.sql.trim());
+      const isClockRead = sql => /^with session_clock as materialized/i.test(sql);
+      const isGrantPage = sql => /from \(select .*from "tax_filing_case_support_grant".*left join \(select .*from "tax_filing_case_message"/i.test(sql);
+      assert.equal(statements.filter(sql => /^select set_config\('lock_timeout'.*set_config\('statement_timeout'/i.test(sql)).length, 1);
+      assert.equal(statements.filter(isGrantPage).length, 1);
+      assert.equal(statements.filter(isClockRead).length, 3);
+      const grantPageIndex = statements.findIndex(isGrantPage);
+      assert.ok(statements.slice(0, grantPageIndex).some(isClockRead));
+      assert.ok(statements.slice(grantPageIndex + 1).some(isClockRead));
       t.diagnostic(`Empty page: full read ${baseline.queries.length} statements/${Buffer.byteLength(fullBody)} bytes, incremental read ${empty.queries.length} statements/${Buffer.byteLength(emptyBody)} bytes. Disposable route fixture.`);
       assert.deepEqual(await caseCounts(filing.id), initialCounts);
       assert.deepEqual(await readSession(), sessionBefore);
@@ -3206,14 +3215,75 @@ describe('Staff route', () => {
       await owner.query('DELETE FROM staff_workspace_membership WHERE user_id=$1', [target.userId]);
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
       await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')`, [target.userId]);
-      await conversation(founder, 'revoke', { taxFilingCaseId: filing.id, grantId: grant.grantId,
-        expectedTaxFilingCaseRevision: (await caseCounts(filing.id)).revision,
-        reason: 'Synthetic probe revocation', requestId: randomUUID() });
+      const revoking = await owner.connect();
+      let pendingRead;
+      try {
+        await revoking.query('BEGIN');
+        await revoking.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+        pendingRead = observe('readNewMessages', input);
+        let blockedByRevocation = false;
+        const deadline = Date.now() + 4000;
+        while (!blockedByRevocation && Date.now() < deadline) {
+          for (const pid of pendingRead.pids) {
+            blockedByRevocation ||= (await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked',
+              [revoking.processID, pid])).rows[0].blocked;
+          }
+          if (!blockedByRevocation) await delay(5);
+        }
+        assert.equal(blockedByRevocation, true);
+        await revoking.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Synthetic probe revocation' WHERE id=$1`, [grant.grantId, founder.userId]);
+        await revoking.query('UPDATE tax_filing_case SET revision=revision+1 WHERE id=$1', [filing.id]);
+        await revoking.query('COMMIT');
+      } catch (error) {
+        await revoking.query('ROLLBACK');
+        throw error;
+      } finally {
+        revoking.release();
+      }
+      const revokedWhileWaiting = await pendingRead.done;
+      assert.equal(revokedWhileWaiting.ok, true, revokedWhileWaiting.error?.message);
+      assert.equal(revokedWhileWaiting.value.status, 403);
+      privateResponse(revokedWhileWaiting.value);
+      assert.deepEqual(await revokedWhileWaiting.value.json(), { code: 'FORBIDDEN' });
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
       const { receipt: replacement } = await assign(filing, target);
       assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
       const replacementInput = { ...input, grantId: replacement.grantId };
       assert.equal((await conversation(target, 'readNewMessages', replacementInput)).messages.length, 1);
+      for (let number = 2; number <= 26; number++) {
+        await runtime.replyAsClient(client.headers, { taxFilingCaseId: filing.id, membershipRevision: 1,
+          clientRequestId: randomUUID(), body: `Synthetic page message ${number}` });
+      }
+      const firstPage = await conversation(target, 'readNewMessages', replacementInput);
+      assert.deepEqual(firstPage.messages.map(row => row.number), Array.from({ length: 25 }, (_, index) => String(index + 1)));
+      assert.equal(firstPage.nextAfter, '25');
+      const lastPage = await conversation(target, 'readNewMessages', { ...replacementInput, after: firstPage.nextAfter });
+      assert.deepEqual(lastPage.messages.map(row => row.number), ['26']);
+      assert.equal(lastPage.nextAfter, null);
+      for (const checkpoint of ['case lock', 'message page']) {
+        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
+          [target.sessionId]);
+        let crossedDeadline = false;
+        const delayed = runtime.observe(() => runtime.caseRoutes.workspace.POST(request(target, 'workspace', {
+          operation: 'readNewMessages', input: replacementInput,
+        })), async ({ sql }, run) => {
+          const result = await run();
+          const atCheckpoint = checkpoint === 'case lock' ? /from "tax_filing_case".*for share/i.test(sql) : isGrantPage(sql);
+          if (atCheckpoint) {
+            await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
+              [target.sessionId]);
+            crossedDeadline = true;
+          }
+          return result;
+        });
+        const expired = await delayed.done;
+        assert.equal(expired.ok, true, expired.error?.message);
+        assert.equal(crossedDeadline, true, checkpoint);
+        assert.equal(expired.value.status, 401);
+        privateResponse(expired.value);
+        assert.deepEqual(await expired.value.json(), { code: 'UNAUTHORIZED' });
+      }
       await owner.query('DELETE FROM session WHERE id=$1', [target.sessionId]);
       assert.deepEqual(await conversation(target, 'readNewMessages', replacementInput, 401), { code: 'UNAUTHORIZED' });
     });

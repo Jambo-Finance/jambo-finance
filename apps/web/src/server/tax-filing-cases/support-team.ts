@@ -47,17 +47,20 @@ function person(row: { userId: string; name: string; founder: boolean }) {
     role: row.founder ? 'founder' as const : 'supportStaff' as const };
 }
 
-export async function currentSupportGrant(context: TaxFilingCaseContext, grantId?: string) {
+export function currentSupportGrantQuery(context: TaxFilingCaseContext, grantId?: string) {
   const staff = context.staff.get(context.actor.userId);
   if (!handlesSupport(staff)) return undefined;
-  const [grant] = await context.transaction.select({ id: taxFilingCaseSupportGrant.id })
+  return context.transaction.select({ id: taxFilingCaseSupportGrant.id })
     .from(taxFilingCaseSupportGrant).where(and(
       eq(taxFilingCaseSupportGrant.taxFilingCaseId, context.taxFilingCase.id),
       eq(taxFilingCaseSupportGrant.staffUserId, context.actor.userId),
       eq(taxFilingCaseSupportGrant.staffRevision, staff.revision), isNull(taxFilingCaseSupportGrant.revokedAt),
       grantId ? eq(taxFilingCaseSupportGrant.id, grantId) : undefined,
-    ));
-  return grant;
+    )).limit(1);
+}
+
+export async function currentSupportGrant(context: TaxFilingCaseContext, grantId?: string) {
+  return (await currentSupportGrantQuery(context, grantId))?.[0];
 }
 
 export async function canPickSupportStaff(context: Pick<TaxFilingCaseContext, 'staff' | 'actor' | 'transaction'>): Promise<boolean> {
