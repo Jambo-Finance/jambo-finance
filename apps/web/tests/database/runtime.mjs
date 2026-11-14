@@ -33,6 +33,8 @@ const sourceNames = [
   'server/authentication/session-access',
   'server/authentication/logout',
   'server/staff-session/policy-selection', 'server/staff-session/founder-evidence', 'server/staff-session/support-eligibility',
+  'database/general-support', 'server/general-support/capabilities',
+  'server/staff-workspace/access', 'server/staff-workspace/validation',
   'server/tax-filing-cases/transactions', 'server/tax-filing-cases/support-assignments',
   'server/tax-filing-cases/session-access',
   'server/tax-filing-cases/creation',

@@ -163,6 +163,7 @@ const webSuites = {
     },
     commands: {
       'conversation-host': { label: 'Native Case conversation fixture', args: ['--conversation-host'] },
+      'browser-quiet-refresh': { label: 'One Staff conversation refresh in Chromium', args: ['--conversation-host', '--quiet-refresh'] },
       'conversation-preview': { label: 'Case conversation preview', args: ['--conversation-preview'] },
     },
   },

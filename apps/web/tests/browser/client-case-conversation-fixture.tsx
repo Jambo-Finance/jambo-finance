@@ -1,13 +1,14 @@
 'use client';
 
 // A disposable loopback operator and real application-parent composition only.
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { NextIntlClientProvider } from 'next-intl';
 import { ThemeProvider } from '@/components/theme/theme-provider';
 import type { AuthenticationMessages } from '@/features/authentication/messages';
 import { clientCaseConversationPath } from '@/features/tax-filing-cases/client-routes';
-import { WorkspaceProvider } from '@/features/staff-workspace/context';
+import { useWorkspace, WorkspaceProvider } from '@/features/staff-workspace/context';
+import { usePathname } from '@/localization/navigation';
 import { WorkspaceFrame } from '@/features/staff-workspace/frame';
 import { workspaceLabels } from '@/features/staff-workspace/labels';
 import type { Locale } from '@/localization/routing';
@@ -20,8 +21,8 @@ export function ClientCaseAccountFrame(props: { children: ReactNode; locale: Loc
   return <ClientAccountFixtureLayout {...props} />;
 }
 
-export function ClientCaseStaffFrame({ children, locale, origin, authenticationMessages }: {
-  children: ReactNode; locale: Locale; origin: string; authenticationMessages: AuthenticationMessages;
+export function ClientCaseStaffFrame({ children, locale, origin, authenticationMessages, pilotCaseId }: {
+  children: ReactNode; locale: Locale; origin: string; authenticationMessages: AuthenticationMessages; pilotCaseId?: string;
 }) {
   const messages = locale === 'sw' ? sw : en;
   const navigationLabels = { home: messages.LocaleNavigation.home, language: messages.LocaleNavigation.label,
@@ -29,8 +30,32 @@ export function ClientCaseStaffFrame({ children, locale, origin, authenticationM
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={messages}>
     <ThemeProvider><WorkspaceProvider locale={locale} origin={origin} labels={workspaceLabels[locale]}>
       <WorkspaceFrame navigationLabels={navigationLabels} authenticationMessages={authenticationMessages}>{children}</WorkspaceFrame>
+      {pilotCaseId && <StaffCaseRefreshPilot caseId={pilotCaseId} />}
     </WorkspaceProvider></ThemeProvider>
   </NextIntlClientProvider>;
+}
+
+function StaffCaseRefreshPilot({ caseId }: { caseId: string }) {
+  const { controller, state } = useWorkspace();
+  const pathname = usePathname();
+  const viewer = state.admission?.viewer;
+  const epoch = state.epoch;
+  const selected = pathname === `/staff/work/conversations/${caseId}`;
+  const active = state.phase === 'active' && state.reauthenticationKey === null;
+  const userId = viewer?.userId, sessionId = viewer?.sessionId;
+  useEffect(() => {
+    if (!selected || !active || !userId || !sessionId) return;
+    return controller.conversation.startQuietRefresh({ caseId, viewer: { userId, sessionId },
+      intervalMs: 1_000, backoffLimitMs: 2_000,
+      hasCurrentAdmission() {
+        const current = controller.getSnapshot();
+        return current.epoch === epoch && current.phase === 'active' && current.reauthenticationKey === null
+          && current.admission?.capabilities.caseConversations === true
+          && current.admission.viewer.userId === userId && current.admission.viewer.sessionId === sessionId;
+      },
+    });
+  }, [active, caseId, controller, epoch, selected, sessionId, userId]);
+  return null;
 }
 
 export default function ClientCaseConversationFixture({ actors, taxFilingCaseId, mailEnabled = false }: {

@@ -7,8 +7,15 @@ const emptyRevocation = (): SupportRevocationState => ({ target: null, reason: '
 const initial = (): ConversationState => ({ phase: 'idle', taxFilingCaseId: null, viewerUserId: null,
   workspace: null, draft: '', sending: false, replyUncertain: false, loadingMessages: false,
   loadingTeam: false, notice: null, picker: emptyPicker(), revocation: emptyRevocation() });
-type Channel = 'read' | 'messages' | 'team' | 'staff' | 'reply' | 'assignment' | 'revocation';
+type Channel = 'read' | 'messages' | 'newMessages' | 'team' | 'staff' | 'reply' | 'assignment' | 'revocation';
 type Ticket = { epoch: number; abort: AbortController };
+type QuietRefreshPilot = {
+  caseId: string;
+  viewer: { userId: string; sessionId: string };
+  intervalMs: number;
+  backoffLimitMs: number;
+  hasCurrentAdmission: () => boolean;
+};
 
 function statusOf(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return;
@@ -27,6 +34,21 @@ function internal(envelope: ConversationResponse, caseId: string): boolean {
 }
 function unique<T>(rows: T[], key: (row: T) => string): T[] {
   return [...new Map(rows.map((row) => [key(row), row])).values()];
+}
+
+function mergeMessages(first: ConversationResponse['workspace']['messages'], second: typeof first) {
+  return unique([...first, ...second], row => row.id)
+    .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
+}
+
+function contiguousMessageEnd(messages: ConversationResponse['workspace']['messages']) {
+  let cursor = BigInt(0);
+  for (const message of messages) {
+    const number = BigInt(message.number);
+    if (number !== cursor + BigInt(1)) break;
+    cursor = number;
+  }
+  return cursor.toString();
 }
 
 /** Presentation state only. All real permissions remain in server services. */
@@ -54,6 +76,7 @@ export function createConversationController(port: ConversationOperations, optio
     requests.clear();
   }
   function start(channel: Channel): Ticket {
+    if (channel !== 'newMessages') stopNewMessages();
     requests.get(channel)?.abort.abort();
     const ticket = { epoch, abort: new AbortController() };
     requests.set(channel, ticket);
@@ -61,6 +84,9 @@ export function createConversationController(port: ConversationOperations, optio
   }
   const active = (channel: Channel, ticket: Ticket) =>
     ticket.epoch === epoch && requests.get(channel) === ticket && !ticket.abort.signal.aborted;
+  function stopNewMessages() {
+    requests.get('newMessages')?.abort.abort();
+  }
   function forget() {
     retainedDraft = ''; retainedViewer = null; pendingReply = null;
     pendingAssignment = null; retainedPicker = emptyPicker();
@@ -139,6 +165,84 @@ export function createConversationController(port: ConversationOperations, optio
     cancelAll();
     update({ ...initial(), taxFilingCaseId: state.taxFilingCaseId, phase: 'concealed' });
   }
+  async function refreshNewMessages(viewer: { userId: string; sessionId: string }, canPublish = () => true) {
+    const view = state.workspace;
+    const grantId = view?.permissions.staffReply?.grantId;
+    if (!port.readNewMessages || !view || !grantId || !viewer.sessionId || viewer.userId !== state.viewerUserId
+      || state.phase !== 'ready' || state.sending || state.loadingMessages || state.loadingTeam
+      || state.picker.open || state.revocation.target || requests.has('newMessages')) return 'paused';
+    const after = contiguousMessageEnd(view.messages);
+    const ticket = start('newMessages');
+    try {
+      const page = await port.readNewMessages({ taxFilingCaseId: view.taxFilingCase.id, after, grantId,
+        expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId }, ticket.abort.signal);
+      if (!active('newMessages', ticket) || state.workspace !== view || !canPublish()) return 'paused';
+      if (!sameViewer(page)) return 'paused';
+      if (page.taxFilingCaseId !== view.taxFilingCase.id) { invalidate(); return 'paused'; }
+      if (page.messages.length === 0) return 'empty';
+      update({ workspace: { ...view, messages: mergeMessages(view.messages, page.messages), nextAfter: page.nextAfter } });
+      return 'updated';
+    } catch (error) {
+      if (!active('newMessages', ticket) || !canPublish()) return 'paused';
+      const status = statusOf(error);
+      if (status === 401 || status === 403) {
+        invalidate(status === 401 ? 'sessionExpired' : 'accessLost');
+        return 'paused';
+      }
+      return 'failed';
+    } finally {
+      if (requests.get('newMessages') === ticket) requests.delete('newMessages');
+    }
+  }
+
+  /** Only a selected, freshly admitted Staff route opts into the trial. */
+  function startQuietRefresh(pilot: QuietRefreshPilot) {
+    const { caseId, viewer, intervalMs, backoffLimitMs, hasCurrentAdmission } = pilot;
+    if (!Number.isSafeInteger(intervalMs) || intervalMs < 1_000
+      || !Number.isSafeInteger(backoffLimitMs) || backoffLimitMs < intervalMs || backoffLimitMs > 300_000) {
+      throw new RangeError('The Case refresh trial requires a bounded interval.');
+    }
+    let stopped = false;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const admitted = () => !stopped && hasCurrentAdmission() && state.phase === 'ready'
+      && state.taxFilingCaseId === caseId && state.viewerUserId === viewer.userId && !!state.workspace?.permissions.staffReply;
+    const eligible = () => admitted() && document.visibilityState === 'visible' && document.hasFocus();
+    function pause() {
+      clearTimeout(timer);
+      timer = undefined;
+      stopNewMessages();
+    }
+    function schedule(delay: number) {
+      if (timer !== undefined || inFlight || !eligible()) return;
+      timer = setTimeout(async () => {
+        timer = undefined;
+        if (!eligible()) return;
+        inFlight = true;
+        const result = await refreshNewMessages(viewer, eligible);
+        inFlight = false;
+        const next = result === 'empty' || result === 'failed' ? Math.min(delay * 2, backoffLimitMs) : intervalMs;
+        schedule(next);
+      }, delay);
+    }
+    function reconcile() {
+      if (eligible()) schedule(intervalMs);
+      else pause();
+    }
+    listeners.add(reconcile);
+    document.addEventListener('visibilitychange', reconcile);
+    window.addEventListener('focus', reconcile);
+    window.addEventListener('blur', reconcile);
+    reconcile();
+    return () => {
+      stopped = true;
+      listeners.delete(reconcile);
+      document.removeEventListener('visibilitychange', reconcile);
+      window.removeEventListener('focus', reconcile);
+      window.removeEventListener('blur', reconcile);
+      pause();
+    };
+  }
   async function loadMoreMessages() {
     const view = state.workspace;
     if (state.phase !== 'ready' || !view?.nextAfter || state.loadingMessages || state.sending
@@ -150,8 +254,7 @@ export function createConversationController(port: ConversationOperations, optio
       if (!active('messages', ticket)) return;
       if (!sameViewer(envelope)) return;
       if (!accept(envelope, view.taxFilingCase.id) || !active('messages', ticket)) return;
-      const messages = unique([...(state.workspace?.messages ?? []), ...envelope.workspace.messages], (row) => row.id)
-        .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
+      const messages = mergeMessages(state.workspace?.messages ?? [], envelope.workspace.messages);
       // Conversation pagination refreshes permission hints, but does not replace
       // a separately paged team with the workspace endpoint's first25 members.
       // Team rows remain display facts from their last read; explicit workspace
@@ -231,7 +334,7 @@ export function createConversationController(port: ConversationOperations, optio
       if (!sameViewer(receipt)) return;
       pendingReply = null; retainedDraft = '';
       update({ draft: '', sending: false, replyUncertain: false, notice: 'sent',
-        workspace: { ...state.workspace, messages: unique([...state.workspace.messages, receipt], (row) => row.id) } });
+        workspace: { ...state.workspace, messages: mergeMessages(state.workspace.messages, [receipt]) } });
     } catch (error) {
       if (!active('reply', ticket)) return;
       const status = statusOf(error);
@@ -364,7 +467,7 @@ export function createConversationController(port: ConversationOperations, optio
   }
   return { getSnapshot: () => state, subscribe: (listener: () => void) => {
     listeners.add(listener); return () => { listeners.delete(listener); };
-  }, open, refresh, conceal, invalidate, loadMoreMessages, loadMoreTeam,
+  }, open, refresh, refreshNewMessages, startQuietRefresh, conceal, invalidate, loadMoreMessages, loadMoreTeam,
   openPicker: () => staffPage(false), loadMoreStaff: () => staffPage(true), selectStaff,
   setAssignmentKind, setAssignmentReason, closePicker, assignSupportStaff, retryAssignment,
   chooseRevocation, cancelRevocation, setRevocationReason, revokeSupportAssignment, retryRevocation,

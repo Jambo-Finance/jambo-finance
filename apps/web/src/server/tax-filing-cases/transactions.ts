@@ -15,8 +15,15 @@ export type TaxFilingCaseResourceAccess = (
   transaction: TaxFilingCaseTransaction,
   binding: CurrentSessionBinding,
 ) => Promise<void>;
+export type TaxFilingCaseStaffReadAccess = (
+  transaction: TaxFilingCaseTransaction,
+  binding: CurrentSessionBinding,
+) => Promise<() => Promise<void>>;
 export type TaxFilingCaseOperationPolicy = Readonly<{
   recheckResourceAccess?: TaxFilingCaseResourceAccess;
+  // Only mounted Staff reads use the locked session guard. They must also
+  // establish current support eligibility inside the resource transaction.
+  lockStaffReadAccess?: TaxFilingCaseStaffReadAccess;
 }>;
 export type StaffAccess = typeof staffAccess.$inferSelect;
 export type ActorContext = {
@@ -90,7 +97,7 @@ export async function lockActor(
   userIds: readonly string[] = [],
   policy: TaxFilingCaseOperationPolicy = {},
 ): Promise<ActorContext> {
-  const recheckResourceAccess = policy.recheckResourceAccess;
+  const { recheckResourceAccess, lockStaffReadAccess } = policy;
   await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
   await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
   for (const id of [...new Set([binding.userId, ...userIds])].sort()) {
@@ -98,7 +105,7 @@ export async function lockActor(
       .where(eq(user.id, id)).for('share');
     if (!account) accessDenied();
   }
-  const assertSessionAccess = async () => {
+  const assertSessionAccess = lockStaffReadAccess ? await lockStaffReadAccess(transaction, binding) : async () => {
     const current = await recheckCurrentSession(transaction, binding);
     if (!current.emailVerified) accessDenied();
     // A host-selected assurance policy uses this connection and the locks we
@@ -135,7 +142,8 @@ export async function withTaxFilingCase<T>(
   options: OperationOptions,
   operation: (context: TaxFilingCaseContext) => Promise<T>,
 ): Promise<T> {
-  const policy = { recheckResourceAccess: options.recheckResourceAccess };
+  const policy = { recheckResourceAccess: options.recheckResourceAccess,
+    lockStaffReadAccess: options.write ? undefined : options.lockStaffReadAccess };
   try {
     const binding = await resolveCurrentSession(headers);
     const database = getDatabase();
@@ -163,6 +171,7 @@ export async function withTaxFilingCase<T>(
           .where(eq(staffAccess.userId, id)).for('share');
         if (record) staff.set(id, record);
       }
+      if (policy.lockStaffReadAccess && !handlesSupport(staff.get(binding.userId))) accessDenied();
       if (options.includeSupportGrantOwners) {
         const manager = staff.get(binding.userId);
         if (!handlesSupport(manager) || !manager.canManageSupport) accessDenied();

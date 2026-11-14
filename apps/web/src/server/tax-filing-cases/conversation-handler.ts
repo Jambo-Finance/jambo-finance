@@ -1,14 +1,14 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import type { TaxFilingCaseResourceAccess } from './transactions';
+import type { TaxFilingCaseResourceAccess, TaxFilingCaseStaffReadAccess } from './transactions';
 import { createCaseConversationOperations } from './conversation-operations';
 import { readRequestBody } from './request';
 
 // A valid 32 KiB reply can expand sixfold through JSON escaping; leave bounded
 // room for the operation metadata without shrinking the existing service limit.
 const maximumBodyBytes = 204_800;
-const operations = ['read', 'team', 'staff', 'reply', 'assign', 'revoke'] as const;
+const operations = ['read', 'readNewMessages', 'team', 'staff', 'reply', 'assign', 'revoke'] as const;
 type Operation = typeof operations[number];
 
 function response(value: unknown, status = 200): Response {
@@ -31,13 +31,18 @@ export function createCaseConversationRequestHandler(options: {
   origin: string;
   assertResourceAccess: (headers: Headers) => Promise<void>;
   recheckResourceAccess?: TaxFilingCaseResourceAccess;
+  lockStaffReadAccess?: TaxFilingCaseStaffReadAccess;
 }) {
   const origin = new URL(options.origin).origin;
   if (origin !== options.origin || !['http:', 'https:'].includes(new URL(origin).protocol)
     || typeof options.assertResourceAccess !== 'function') throw new Error('Explicit origin and resource policy required.');
+  const { assertResourceAccess, lockStaffReadAccess } = options;
   const resourcePolicy = Object.freeze({ recheckResourceAccess: options.recheckResourceAccess });
   if (resourcePolicy.recheckResourceAccess !== undefined && typeof resourcePolicy.recheckResourceAccess !== 'function') {
     throw new Error('The transaction resource policy must be a function.');
+  }
+  if (lockStaffReadAccess !== undefined && typeof lockStaffReadAccess !== 'function') {
+    throw new Error('The Staff read access guard must be a function.');
   }
 
   return async function handle(request: Request): Promise<Response> {
@@ -63,8 +68,10 @@ export function createCaseConversationRequestHandler(options: {
       // The browser cannot provide a principal. Services resolve and recheck the
       // native session and case permissions on their own transaction connection.
       const headers = new Headers(request.headers);
-      await options.assertResourceAccess(headers);
-      const port = createCaseConversationOperations(headers, resourcePolicy);
+      if (fields.operation === 'readNewMessages' && !lockStaffReadAccess) return failure(403);
+      const readGuard = fields.operation === 'readNewMessages' ? lockStaffReadAccess : undefined;
+      if (!readGuard) await assertResourceAccess(headers);
+      const port = createCaseConversationOperations(headers, readGuard ? { lockStaffReadAccess: readGuard } : resourcePolicy);
       // Input validation remains in the existing service; the operation envelope
       // contains no authority, grant inference or role selection.
       const run = port[fields.operation as Operation] as (input: unknown, signal: AbortSignal) => Promise<unknown>;

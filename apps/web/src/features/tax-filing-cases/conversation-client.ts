@@ -58,7 +58,14 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
     }
     checkCancellation();
     if (!record(value) || typeof value.viewerUserId !== 'string' || !value.viewerUserId
-      || (operation === 'read' && !record(value.workspace))) {
+      || (operation === 'read' && !record(value.workspace))
+      || (operation === 'readNewMessages' && (typeof value.taxFilingCaseId !== 'string'
+        || !Array.isArray(value.messages) || value.messages.length > 25
+        || !value.messages.every(row => record(row) && typeof row.id === 'string'
+          && typeof row.number === 'string' && /^[1-9][0-9]{0,18}$/.test(row.number)
+          && typeof row.authorUserId === 'string' && typeof row.body === 'string' && typeof row.createdAt === 'string')
+        || !(value.nextAfter === null || (typeof value.nextAfter === 'string'
+          && value.nextAfter === value.messages.at(-1)?.number))))) {
       throw requestFailed(502);
     }
     return value as T;
@@ -68,6 +75,9 @@ export function createConversationHttpClient(endpoint = '/api/tax-filing-cases/w
   // of the wire contract even if a JavaScript caller supplies extra properties.
   return {
     read: ({ taxFilingCaseId, after }, signal) => request('read', { taxFilingCaseId, after }, signal),
+    readNewMessages: ({ taxFilingCaseId, after, grantId, expectedViewerUserId, expectedViewerSessionId }, signal) => request(
+      'readNewMessages', { taxFilingCaseId, after, grantId, expectedViewerUserId, expectedViewerSessionId }, signal,
+    ),
     team: ({ taxFilingCaseId, cursor }, signal) => request('team', {
       taxFilingCaseId, cursor: { userId: cursor.userId, supportRole: cursor.supportRole },
     }, signal),

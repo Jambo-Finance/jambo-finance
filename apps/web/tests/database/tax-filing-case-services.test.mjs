@@ -3156,6 +3156,68 @@ describe('Staff route', () => {
       assert.equal(runtime.caseRoutes.inbox.dynamic, 'force-dynamic');
     });
 
+    await t.test('quiet message reads bind Staff membership, session and grant before returning an incremental page', async t => {
+      const filing = await newCase();
+      const target = await person({ staff: true });
+      await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')`, [target.userId]);
+      const { receipt: grant } = await assign(filing, target);
+      const input = { taxFilingCaseId: filing.id, after: '0', grantId: grant.grantId,
+        expectedViewerUserId: target.userId, expectedViewerSessionId: target.sessionId };
+      const observe = (operation, value) => runtime.observe(() => runtime.caseRoutes.workspace.POST(
+        request(target, 'workspace', { operation, input: value }),
+      ));
+      const initialCounts = await caseCounts(filing.id);
+      const readSession = async () => (await owner.query(`SELECT to_jsonb(s) AS session, to_jsonb(p) AS policy
+        FROM session s JOIN session_reference r ON r.native_session_id=s.id AND r.user_id=s.user_id
+        JOIN sign_in_policy p ON p.sign_in_id=r.sign_in_id AND p.user_id=r.user_id WHERE s.id=$1`, [target.sessionId])).rows;
+      const sessionBefore = await readSession();
+      assert.equal(sessionBefore.length, 1);
+      const baseline = observe('read', { taxFilingCaseId: filing.id, after: '0' });
+      const fullResult = await baseline.done;
+      // The mounted Staff profile already has this column grant for row locks.
+      // Keep the other route cases on their existing read-only membership role.
+      await owner.query(`GRANT UPDATE (updated_at) ON staff_workspace_membership TO ${runtimeRole}`);
+      t.after(() => owner.query(`REVOKE UPDATE (updated_at) ON staff_workspace_membership FROM ${runtimeRole}`));
+      const empty = observe('readNewMessages', input);
+      const emptyResult = await empty.done;
+      assert.equal(fullResult.value?.status, 200);
+      assert.equal(emptyResult.value?.status, 200);
+      privateResponse(emptyResult.value);
+      const [fullBody, emptyBody] = await Promise.all([fullResult.value.text(), emptyResult.value.text()]);
+      assert.deepEqual(JSON.parse(emptyBody), { viewerUserId: target.userId, taxFilingCaseId: filing.id, messages: [], nextAfter: null });
+      assert.ok(Buffer.byteLength(emptyBody) < Buffer.byteLength(fullBody));
+      assert.equal(empty.queries.filter(query => /^begin\b/i.test(query.sql.trim())).length, 1);
+      assert.ok(empty.queries.every(query => !/^(insert|update|delete)\b/i.test(query.sql.trim())));
+      t.diagnostic(`Empty page: full read ${baseline.queries.length} statements/${Buffer.byteLength(fullBody)} bytes, incremental read ${empty.queries.length} statements/${Buffer.byteLength(emptyBody)} bytes. Disposable route fixture.`);
+      assert.deepEqual(await caseCounts(filing.id), initialCounts);
+      assert.deepEqual(await readSession(), sessionBefore);
+
+      await runtime.replyAsClient(client.headers, { taxFilingCaseId: filing.id, membershipRevision: 1,
+        clientRequestId: randomUUID(), body: 'Synthetic probe match' });
+      const page = await conversation(target, 'readNewMessages', input);
+      assert.deepEqual(page.messages.map(row => [row.number, row.body]), [['1', 'Synthetic probe match']]);
+      assert.equal(page.nextAfter, null);
+      assert.deepEqual((await conversation(target, 'readNewMessages', { ...input, after: '1' })).messages, []);
+      for (const patch of [{ expectedViewerSessionId: 'wrong-session' }, { expectedViewerUserId: worker.userId },
+        { grantId: randomUUID() }, { taxFilingCaseId: randomUUID() }]) {
+        assert.deepEqual(await conversation(target, 'readNewMessages', { ...input, ...patch }, 403), { code: 'FORBIDDEN' });
+      }
+      await conversation(target, 'readNewMessages', { ...input, after: '9223372036854775808' }, 400);
+      await owner.query('DELETE FROM staff_workspace_membership WHERE user_id=$1', [target.userId]);
+      assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
+      await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')`, [target.userId]);
+      await conversation(founder, 'revoke', { taxFilingCaseId: filing.id, grantId: grant.grantId,
+        expectedTaxFilingCaseRevision: (await caseCounts(filing.id)).revision,
+        reason: 'Synthetic probe revocation', requestId: randomUUID() });
+      assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
+      const { receipt: replacement } = await assign(filing, target);
+      assert.deepEqual(await conversation(target, 'readNewMessages', input, 403), { code: 'FORBIDDEN' });
+      const replacementInput = { ...input, grantId: replacement.grantId };
+      assert.equal((await conversation(target, 'readNewMessages', replacementInput)).messages.length, 1);
+      await owner.query('DELETE FROM session WHERE id=$1', [target.sessionId]);
+      assert.deepEqual(await conversation(target, 'readNewMessages', replacementInput, 401), { code: 'UNAUTHORIZED' });
+    });
+
     await t.test('founder list, picker, assignment and roster use real current names/roles and immutable receipts', async () => {
       const filing = await newCase();
       const candidates = await conversation(founder, 'staff', { taxFilingCaseId: filing.id });
@@ -3601,7 +3663,7 @@ describe('HTTP transport', async () => {
     const origin = 'http://127.0.0.1:59000';
     const defaultInput = { taxFilingCaseId: 'synthetic-case' };
 
-    function fixture({ result = { saved: true }, policy, operation } = {}) {
+    function fixture({ result = { saved: true }, policy, operation, lockStaffReadAccess } = {}) {
       const calls = [];
       const dependencies = {
         'server-only': {},
@@ -3609,7 +3671,7 @@ describe('HTTP transport', async () => {
         './request': requestModule.exports,
         './conversation-operations': { createCaseConversationOperations(headers, requestPolicy) {
           calls.push({ type: 'port', cookie: headers.get('cookie'), policy: requestPolicy });
-          return Object.fromEntries(['read', 'team', 'staff', 'reply', 'assign', 'revoke'].map((name) => [name, async (input, signal) => {
+          return Object.fromEntries(['read', 'readNewMessages', 'team', 'staff', 'reply', 'assign', 'revoke'].map((name) => [name, async (input, signal) => {
             calls.push({ type: 'operation', name, input, signal });
             if (operation) return operation(name, input, signal);
             return result;
@@ -3628,7 +3690,7 @@ describe('HTTP transport', async () => {
       const handle = create({ origin, async assertResourceAccess(headers) {
         calls.push({ type: 'policy', cookie: headers.get('cookie') });
         if (policy) await policy(headers);
-      } });
+      }, lockStaffReadAccess });
       return { calls, handle, create };
     }
 
@@ -3649,6 +3711,21 @@ describe('HTTP transport', async () => {
       assert.equal(response.headers.get('vary'), 'Cookie, Origin');
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
+
+    test('the quiet operation requires the mounted Staff read guard and never enters the write policy', async () => {
+      const body = { operation: 'readNewMessages', input: { ...defaultInput, after: '0' } };
+      const withoutGuard = fixture();
+      assert.equal((await withoutGuard.handle(request({ body }))).status, 403);
+      assert.deepEqual(withoutGuard.calls, []);
+      const lockStaffReadAccess = async () => async () => {};
+      const guarded = fixture({ lockStaffReadAccess });
+      const response = await guarded.handle(request({ body }));
+      assertPrivate(response);
+      assert.equal(response.status, 200);
+      assert.deepEqual(guarded.calls.map(call => call.type), ['port', 'operation']);
+      assert.equal(guarded.calls[0].policy.lockStaffReadAccess, lockStaffReadAccess);
+      assert.equal(guarded.calls[1].name, 'readNewMessages');
+    });
 
     test('workspace dispatcher requires an explicit exact origin and resource policy', () => {
       const { create } = fixture();
@@ -4068,6 +4145,7 @@ describe('HTTP transport', async () => {
       const transaction = {};
       const binding = { userId: 'server-viewer', sessionId: 'private-session' };
       const check = async (tx, actor) => { state.policies.push({ tx, actor }); };
+      const lockStaffReadAccess = async (tx, actor) => async () => check(tx, actor);
       const identity = { async resolveCurrentSession(headers) {
         state.calls.push({ name: 'resolveCurrentSession', cookie: headers.get('cookie') });
         return binding;
@@ -4094,7 +4172,13 @@ describe('HTTP transport', async () => {
       const operations = evaluate('src/server/tax-filing-cases/conversation-operations.ts', configuration, name => {
         if (name === 'server-only') return {};
         if (name === '../authentication/current-session') return identity;
-        if (name === './conversations') return { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply') };
+        if (name === './conversations') return { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply'),
+          async readStaffCaseMessages(headers, input, policy) {
+            state.calls.push({ name: 'readNewMessages', cookie: headers.get('cookie'), input });
+            const assertCurrent = await policy.lockStaffReadAccess(transaction, binding);
+            await assertCurrent();
+            return service ? service('readNewMessages', input) : { saved: 'readNewMessages' };
+          } };
         if (name === './support-team') return { readTaxFilingCaseSupportTeam: call('team'), listAssignableSupportStaff: call('staff') };
         if (name === './support-assignments') return { assignSupport: call('assign'), revokeSupport: call('revoke') };
         assert.fail(`Unexpected facade dependency ${name}`);
@@ -4119,7 +4203,7 @@ describe('HTTP transport', async () => {
         state.imports.push(name);
         if (importError) throw importError;
         if (name === '../staff-session/support-eligibility') return staff;
-        if (name === './session-access') return { recheckTaxFilingCaseSessionAccess: check };
+        if (name === './session-access') return { recheckTaxFilingCaseSessionAccess: check, lockTaxFilingCaseStaffReadAccess: lockStaffReadAccess };
         const actual = name === './conversation-handler' ? conversation
           : name === './list-handler' ? listing : assert.fail(`Unexpected dispatcher dependency ${name}`);
         const factory = name === './conversation-handler' ? 'createCaseConversationRequestHandler' : 'createCaseListRequestHandler';
@@ -4127,6 +4211,7 @@ describe('HTTP transport', async () => {
           assert.equal(options.origin, profiles[profile].origin);
           assert.equal(options.assertResourceAccess, staff.assertCurrentSupportStaff);
           assert.equal(options.recheckResourceAccess, check);
+          assert.equal(options.lockStaffReadAccess, name === './conversation-handler' ? lockStaffReadAccess : undefined);
           if (factoryError) throw factoryError;
           const handle = actual[factory](options);
           return request => { state.delivered.push(request); return handle(request); };
@@ -4157,6 +4242,17 @@ describe('HTTP transport', async () => {
       assert.equal(response.headers.get('cache-control'), 'private, no-store');
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
+    test('mounted quiet Case read uses only the transaction-bound Staff guard', async () => {
+      const f = fixture();
+      const input = { taxFilingCaseId: caseId, after: '0', grantId: caseId,
+        expectedViewerUserId: f.binding.userId, expectedViewerSessionId: f.binding.sessionId };
+      const response = await f.entries.workspace.POST(request('local', 'workspace', { body: { operation: 'readNewMessages', input } }));
+      assert.equal(response.status, 200);
+      privateResponse(response);
+      assert.deepEqual(await response.json(), { saved: 'readNewMessages', viewerUserId: f.binding.userId });
+      assert.deepEqual(f.state.calls.map(call => call.name), ['readNewMessages']);
+      assert.deepEqual(f.state.policies, [{ tx: f.transaction, actor: f.binding }]);
+    });
     for (const profile of Object.keys(profiles)) {
       test(`${profile}: mounted conversation entry delegates all six operations with the transaction guard`, async () => {
         for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
@@ -5156,7 +5252,9 @@ async function conversationHost(args) {
   const { Headers, Request, Response } = globalThis;
   const app = fileURLToPath(new URL('../..', import.meta.url));
   const fixtureFile = fileURLToPath(new URL('../browser/client-case-conversation-fixture.tsx', import.meta.url));
-  assert.ok(args.length <= 1 && (!args.length || ['--preview', '--run'].includes(args[0])), 'Use --preview (default) or --run.');
+  assert.ok(args.length <= 1 && (!args.length || ['--preview', '--run', '--quiet-refresh'].includes(args[0])),
+    'Use --preview (default), --run or --quiet-refresh.');
+  const quietRefresh = args[0] === '--quiet-refresh';
   const plan = { mode: 'owned-disposable-only', privateEnvironmentRead: false, retainedDatabase: false,
     liveEmail: false, applicationRoutesChanged: false,
     ui: 'Actual client Account and Staff Workspace providers/frames and conversation page bodies',
@@ -5164,7 +5262,7 @@ async function conversationHost(args) {
     handlers: 'Actual Account profile/session, Workspace admission/session and mounted client/staff case APIs',
     mail: 'Actual disposable PostgreSQL delivery/queue schema and reviewed Case producer/processor with fake SES only',
     launch: 'pnpm test cases conversation-host --run' };
-  if (args[0] !== '--run') { console.log(JSON.stringify(plan, null, 2)); return; }
+  if (args[0] !== '--run' && !quietRefresh) { console.log(JSON.stringify(plan, null, 2)); return; }
 
   async function freePort() {
     const server = net.createServer();
@@ -5187,7 +5285,7 @@ import {${wrapper}} from ${JSON.stringify(fixtureFile)};
 import {getAuthenticationMessages} from ${JSON.stringify(path.join(app, 'src/features/authentication/messages'))};
 export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}){
  const {locale}=await params;if(locale!=='en'&&locale!=='sw')notFound();
- return <${wrapper} locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}>{children}</${wrapper}>;
+ return <${wrapper} locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}${quietRefresh && scope === 'staff' ? ` pilotCaseId=${JSON.stringify(fixture.taxFilingCase.id)}` : ''}>{children}</${wrapper}>;
 }\n`);
     }
     for (const [target, source] of [
@@ -5213,7 +5311,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
   try {
     const port = await freePort(), publicOrigin = `http://localhost:${port}`;
     fixture = await createClientCaseConversationBrowserFixture({
-      prepareMail: context => prepareCaseNotificationMail(context, { origin: publicOrigin }),
+      prepareMail: quietRefresh ? undefined : context => prepareCaseNotificationMail(context, { origin: publicOrigin }),
     });
     const capability = randomBytes(32).toString('base64url');
     const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
@@ -5221,6 +5319,23 @@ export default async function Layout({children,params}:{children:ReactNode;param
     const paths = new Set(['/api/account/profile', '/api/account/session/status', '/api/account/session/activity', '/api/account/session/lock',
       '/api/staff-workspace', '/api/staff-workspace/session/status', '/api/staff-workspace/session/activity', '/api/staff-workspace/session/lock',
       '/api/tax-filing-cases/conversation', '/api/tax-filing-cases/workspace', '/api/tax-filing-cases/inbox']);
+    let pilotGrantId, pilotReplyNumber = 0;
+    const caseId = fixture.taxFilingCase.id;
+
+    async function pilotReply(body) {
+      await fixture.runtime.replyAsClient(fixture.actors.client.headers, { taxFilingCaseId: caseId, membershipRevision: 1,
+        body, clientRequestId: randomUUID() });
+    }
+    async function pilotRevision() {
+      return (await fixture.owner.query('SELECT revision FROM tax_filing_case WHERE id=$1', [caseId])).rows[0].revision;
+    }
+    if (quietRefresh) {
+      const grant = await fixture.runtime.assignSupport(fixture.actors.founder.headers, { taxFilingCaseId: caseId,
+        staffUserId: fixture.actors.staff.userId, kind: 'primary', expectedTaxFilingCaseRevision: await pilotRevision(),
+        reason: 'Disposable Staff refresh trial', requestId: randomUUID() });
+      pilotGrantId = grant.grantId;
+      for (let row = 1; row <= 25; row++) await pilotReply(`Synthetic history ${row} for scroll verification.`);
+    }
 
     async function operator(body) {
       const input = JSON.parse(body.toString('utf8'));
@@ -5238,6 +5353,16 @@ export default async function Layout({children,params}:{children:ReactNode;param
       }
       if (input.operation === 'revoke-membership') { await fixture.revokeMembership(input.actor); return json({ completed: true }); }
       if (input.operation === 'revoke-session') { await fixture.revokeSession(input.actor); return json({ completed: true }); }
+      if (quietRefresh && input.actor === 'client' && input.operation === 'pilot-reply') {
+        const marker = `Synthetic quiet refresh reply ${++pilotReplyNumber}.`;
+        await pilotReply(marker);
+        return json({ marker, committedAt: Date.now() });
+      }
+      if (quietRefresh && input.actor === 'founder' && input.operation === 'pilot-revoke-grant') {
+        await fixture.runtime.revokeSupport(fixture.actors.founder.headers, { taxFilingCaseId: caseId, grantId: pilotGrantId,
+          expectedTaxFilingCaseRevision: await pilotRevision(), reason: 'End disposable Staff refresh trial', requestId: randomUUID() });
+        return json({ completed: true });
+      }
       if (input.operation === 'mail-step' && fixture.mail.enabled && fixture.mail.step) return json(await fixture.mail.step());
       if (input.operation === 'mail-inspect' && fixture.mail.enabled && fixture.mail.inspect) return json(await fixture.mail.inspect());
       return json({ code: 'NOT_FOUND' }, 404);
@@ -5288,7 +5413,12 @@ export default async function Layout({children,params}:{children:ReactNode;param
       pageProps: { actors: Object.entries(fixture.actors).map(([key, actor]) => ({ key, name: actor.name, kind: actor.kind })),
         taxFilingCaseId: fixture.taxFilingCase.id, mailEnabled: fixture.mail.enabled },
       bridge: { origin: bridgeOrigin, capability }, prepare: preparePages,
-      onReady({ publicOrigin, temporaryDirectory, child }) {
+      async onReady({ publicOrigin, temporaryDirectory, child }) {
+        if (quietRefresh) {
+          try { await checkQuietRefreshBrowser(publicOrigin, caseId); }
+          finally { child.kill('SIGTERM'); }
+          return;
+        }
         console.log(JSON.stringify({ status: 'owned-client-case-browser-ready', publicOrigin,
           operator: publicOrigin + '/', client: `${publicOrigin}/en/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
           swClient: `${publicOrigin}/sw/dashboard/tax-filing-cases/${fixture.taxFilingCase.id}/conversation`,
@@ -5307,6 +5437,144 @@ export default async function Layout({children,params}:{children:ReactNode;param
     console.log(JSON.stringify({ status: 'owned-client-case-browser-closed', fixtureClosed: Boolean(fixture) }));
   }
   if (failure) throw failure;
+}
+
+async function checkQuietRefreshBrowser(origin, caseId) {
+  const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
+  const browser = await Browser.launch();
+  const probes = [];
+  const activity = [];
+  const route = `${origin}/en/staff/work/conversations/${caseId}`;
+  const history = '[data-scroll-region="conversation"]';
+  const draft = '[data-testid="reply-body"]';
+  const lock = '.staff-session-toolbar button:enabled';
+  const draftText = 'Synthetic Staff draft stays here.';
+
+  async function until(check, description, timeoutMs = 12_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const result = await check();
+      if (result) return result;
+      await delay(35);
+    }
+    assert.fail(description);
+  }
+
+  try {
+    const page = await browser.newPage({ width: 1440, height: 900 });
+    await page.send('Network.enable');
+    const active = new Map();
+    let maximumConcurrent = 0;
+    browser.on(page.sessionId, 'Network.requestWillBeSent', ({ request, requestId }) => {
+      if (request.url === `${origin}/api/staff-workspace/session/activity`) activity.push(requestId);
+      if (request.url !== `${origin}/api/tax-filing-cases/workspace` || !request.postData) return;
+      const payload = JSON.parse(request.postData);
+      if (payload.operation !== 'readNewMessages') return;
+      const row = { caseId: payload.input.taxFilingCaseId, status: null };
+      probes.push(row);
+      active.set(requestId, row);
+      maximumConcurrent = Math.max(maximumConcurrent, active.size);
+    });
+    browser.on(page.sessionId, 'Network.responseReceived', ({ requestId, response }) => {
+      if (active.has(requestId)) active.get(requestId).status = response.status;
+    });
+    for (const event of ['Network.loadingFinished', 'Network.loadingFailed']) {
+      browser.on(page.sessionId, event, ({ requestId }) => active.delete(requestId));
+    }
+    async function action(operation, actor) {
+      return page.eval(async input => {
+        const response = await globalThis.fetch('/api/fixture-operator', { method: 'POST', cache: 'no-store',
+          credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) });
+        if (!response.ok) throw new Error(`Synthetic fixture operation failed: ${response.status}`);
+        return response.json();
+      }, { operation, actor });
+    }
+    const ready = () => page.eval(selector => !!globalThis.document.querySelector(selector), draft);
+    const concealed = () => page.eval(selector => !globalThis.document.querySelector(selector), history);
+    async function signInStaff() {
+      await page.goto(origin, { settleMs: 300 });
+      await action('session', 'staff');
+      await page.goto(route, { settleMs: 300 });
+      await page.send('Page.bringToFront');
+      await until(ready, 'The assigned Staff conversation did not open', 25_000);
+    }
+    async function proveQuiet(name, duration = 2_350) {
+      const count = probes.length;
+      await delay(duration);
+      assert.equal(probes.length, count, `Further polls after ${name}`);
+    }
+    async function historyState() {
+      return page.eval(({ history, draft }) => {
+        const scroller = globalThis.document.querySelector(history);
+        const input = globalThis.document.querySelector(draft);
+        const firstVisible = Array.from(scroller.querySelectorAll('li')).find(row =>
+          row.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top);
+        return { scrollTop: scroller.scrollTop, anchor: firstVisible?.textContent, draft: input.value,
+          caret: input.selectionStart, focused: globalThis.document.activeElement === input };
+      }, { history, draft });
+    }
+    await signInStaff();
+    await until(() => probes.some(row => row.status === 200), 'The selected conversation did not poll');
+    await page.eval(selector => globalThis.document.querySelector(selector).focus(), draft);
+    await page.send('Input.insertText', { text: draftText });
+    assert.equal(await page.eval(({ history, draft }) => {
+      const scroller = globalThis.document.querySelector(history);
+      scroller.scrollTop = 180;
+      globalThis.document.querySelector(draft).setSelectionRange(6, 6);
+      return scroller.scrollTop > 0;
+    }, { history, draft }), true, 'Synthetic history must overflow its own region');
+    const before = await historyState();
+    assert.equal(before.draft, draftText);
+    assert.ok(before.focused && before.anchor);
+    const activeAtStart = activity.length;
+    const latencies = [];
+    for (let sample = 0; sample < 10; sample++) {
+      const { marker, committedAt } = await action('pilot-reply', 'client');
+      const paintedAt = await until(() => page.eval(({ history, marker }) => {
+        const matches = Array.from(globalThis.document.querySelectorAll(`${history} li p`)).filter(node => node.textContent === marker);
+        return matches.length === 1 ? Date.now() : 0;
+      }, { history, marker }), 'The newly committed reply did not appear exactly once');
+      latencies.push(paintedAt - committedAt);
+      assert.deepEqual(await historyState(), before);
+    }
+    assert.equal(activity.length, activeAtStart, 'Quiet probes do not renew session activity');
+
+    const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
+    const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+    const covering = new Page(browser, targetId, sessionId);
+    await covering.send('Page.bringToFront');
+    await until(() => page.eval(selector => globalThis.document.visibilityState === 'hidden' && !globalThis.document.querySelector(selector), history),
+      'The covered tab did not conceal history');
+    await proveQuiet('hide');
+    await covering.close();
+    await page.send('Page.bringToFront');
+    await until(ready, 'Staff readmission after tab return did not restore the thread');
+    await until(() => page.eval(selector => !!globalThis.document.querySelector(selector), lock), 'The Staff lock control did not return');
+    const lockResponse = new Promise(resolve => {
+      const off = browser.on(page.sessionId, 'Network.responseReceived', ({ response }) => {
+        if (response.url === `${origin}/api/staff-workspace/session/lock`) { off(); resolve(response.status); }
+      });
+    });
+    await page.eval(selector => globalThis.document.querySelector(selector).click(), lock);
+    await until(concealed, 'Lock did not conceal the thread');
+    assert.equal(await Promise.race([lockResponse, delay(8_000, null, { ref: false })]), 200);
+    await proveQuiet('lock');
+
+    await signInStaff();
+    await action('pilot-revoke-grant', 'founder');
+    await until(() => probes.some(row => row.status === 403), 'The mounted Case service did not reject the revoked grant');
+    await until(concealed, 'Grant revocation did not conceal the thread');
+    await proveQuiet('grant revocation');
+    assert.ok(probes.every(row => row.caseId === caseId));
+    assert.equal(maximumConcurrent, 1);
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    assert.ok(p95 <= 3_000, `Warm single-conversation p95 exceeded 3 seconds: ${p95} ms`);
+    globalThis.console.log(JSON.stringify({ status: 'quiet-refresh-browser-passed', samplesMs: latencies, p95Ms: p95,
+      preserved: ['draft', 'caret', 'focus', 'history scroll', 'first visible message'],
+      stoppedAfter: ['true tab hide', 'explicit lock', 'grant revocation'], probes: probes.length, maximumConcurrent,
+      initialIntervalMs: 1000, maximumIntervalMs: 2000, database: 'disposable local PostgreSQL' }));
+  } finally { await browser.close(); }
 }
 
 async function conversationPreview(args) {

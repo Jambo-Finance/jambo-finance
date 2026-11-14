@@ -17,7 +17,7 @@ export async function handleCaseRequest(request: Request): Promise<Response> {
   try {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeCaseRequest();
-    const [{ assertCurrentSupportStaff }, { recheckTaxFilingCaseSessionAccess }] = await Promise.all([
+    const [{ assertCurrentSupportStaff }, { recheckTaxFilingCaseSessionAccess, lockTaxFilingCaseStaffReadAccess }] = await Promise.all([
       import('../staff-session/support-eligibility'), import('./session-access'),
     ]);
     const options = {
@@ -26,7 +26,7 @@ export async function handleCaseRequest(request: Request): Promise<Response> {
       recheckResourceAccess: recheckTaxFilingCaseSessionAccess,
     };
     const handle = url.pathname === conversationPath
-      ? (await import('./conversation-handler')).createCaseConversationRequestHandler(options)
+      ? (await import('./conversation-handler')).createCaseConversationRequestHandler({ ...options, lockStaffReadAccess: lockTaxFilingCaseStaffReadAccess })
       : (await import('./list-handler')).createCaseListRequestHandler(options);
     return await handle(admitted);
   } catch {

@@ -1,19 +1,20 @@
 import 'server-only';
 
 import type { ConversationOperations } from '../../features/tax-filing-cases/conversation-contracts';
-import type { TaxFilingCaseOperationPolicy, TaxFilingCaseResourceAccess } from './transactions';
-import { readTaxFilingCaseConversation, replyAsStaff } from './conversations';
+import type { TaxFilingCaseOperationPolicy, TaxFilingCaseResourceAccess, TaxFilingCaseStaffReadAccess } from './transactions';
+import { readStaffCaseMessages, readTaxFilingCaseConversation, replyAsStaff } from './conversations';
 import { assignSupport, revokeSupport } from './support-assignments';
 import { listAssignableSupportStaff, readTaxFilingCaseSupportTeam } from './support-team';
 
 /** Request-scoped server bridge; never serialize this object to a browser. */
-export function createCaseConversationOperations(headers: Headers, policy: TaxFilingCaseOperationPolicy = {}): ConversationOperations {
+export function createCaseConversationOperations(headers: Headers, policy: TaxFilingCaseOperationPolicy = {}) {
   // Retain this request's credentials privately. Later caller mutation must not
   // switch the viewer or any delegated operation to a different cookie.
   const requestHeaders = new Headers(headers);
-  const recheckResourceAccess = policy.recheckResourceAccess;
+  const { recheckResourceAccess, lockStaffReadAccess } = policy;
 
-  async function viewed<Result extends object>(work: (requestPolicy: TaxFilingCaseOperationPolicy) => Promise<Result>) {
+  async function viewed<Result extends object>(work: (requestPolicy: TaxFilingCaseOperationPolicy) => Promise<Result>,
+    lockRead?: TaxFilingCaseStaffReadAccess) {
     let viewerUserId: string | undefined;
     const captureViewer: TaxFilingCaseResourceAccess = async (transaction, binding) => {
       await recheckResourceAccess?.(transaction, binding);
@@ -22,7 +23,13 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
       // concurrent calls and hosts that supply no additional resource policy.
       viewerUserId = binding.userId;
     };
-    const requestPolicy: TaxFilingCaseOperationPolicy = Object.freeze({ recheckResourceAccess: captureViewer });
+    const captureReadViewer: TaxFilingCaseStaffReadAccess | undefined = lockRead && (async (transaction, binding) => {
+      const assertCurrent = await lockRead(transaction, binding);
+      viewerUserId = binding.userId;
+      return assertCurrent;
+    });
+    const requestPolicy: TaxFilingCaseOperationPolicy = Object.freeze(captureReadViewer
+      ? { lockStaffReadAccess: captureReadViewer } : { recheckResourceAccess: captureViewer });
     const result = await work(requestPolicy);
     if (!viewerUserId) throw new Error('The case operation did not establish its viewer.');
     return { ...result, viewerUserId };
@@ -34,6 +41,10 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
       return viewed(async requestPolicy => ({
         workspace: await readTaxFilingCaseConversation(requestHeaders, input, requestPolicy),
       }));
+    },
+    async readNewMessages(input, signal) {
+      signal.throwIfAborted();
+      return viewed(requestPolicy => readStaffCaseMessages(requestHeaders, input, requestPolicy), lockStaffReadAccess);
     },
     async team(input, signal) {
       signal.throwIfAborted();
@@ -55,7 +66,7 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
       signal.throwIfAborted();
       return viewed(requestPolicy => assignSupport(requestHeaders, input, requestPolicy));
     },
-  };
+  } satisfies ConversationOperations;
 }
 
 // Each service owns its current-session/permission transaction. This bridge adds

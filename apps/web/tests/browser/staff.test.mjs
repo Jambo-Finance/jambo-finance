@@ -1069,6 +1069,115 @@ async function runStaffPageChecks() {
         await controller.openPicker(); controller.selectStaff('staff-b'); controller.setAssignmentReason('Additional support requested');
       }
 
+      test('quiet refresh fills a sequence gap without resetting the active draft or duplicating a reply receipt', async () => {
+        const probes = [];
+        const f = fixture({ reply: async () => message('4'), async readNewMessages(input) {
+          probes.push(input);
+          return { viewerUserId: 'founder', taxFilingCaseId: 'case-a', messages: [message('2'), message('3'), message('4')], nextAfter: null };
+        } });
+        await f.controller.open('case-a');
+        f.controller.setDraft('First reply'); await f.controller.sendReply();
+        f.controller.setDraft('Still editing');
+        const before = f.controller.getSnapshot();
+        assert.equal(await f.controller.refreshNewMessages({ userId: 'founder', sessionId: 'admitted-session' }), 'updated');
+        const current = f.controller.getSnapshot();
+        assert.deepEqual(probes, [{ taxFilingCaseId: 'case-a', after: '1', grantId: 'grant-original',
+          expectedViewerUserId: 'founder', expectedViewerSessionId: 'admitted-session' }]);
+        assert.deepEqual(current.workspace.messages.map(row => row.number), ['1', '2', '3', '4']);
+        assert.equal(current.draft, 'Still editing');
+        assert.equal(current.notice, before.notice);
+        assert.equal(current.workspace.supportTeam, before.workspace.supportTeam);
+      });
+
+      test('quiet refresh coalesces, ignores late responses on concealment, and clears protected state on denial', async () => {
+        const late = deferred();
+        let calls = 0;
+        let signal;
+        const f = fixture({ async readNewMessages(_input, currentSignal) {
+          signal = currentSignal;
+          if (++calls === 1) return late.promise;
+          throw error(403);
+        } });
+        const viewer = { userId: 'founder', sessionId: 'admitted-session' };
+        await f.controller.open('case-a');
+        const request = f.controller.refreshNewMessages(viewer);
+        assert.equal(await f.controller.refreshNewMessages(viewer), 'paused');
+        assert.equal(await f.controller.refreshNewMessages({ ...viewer, userId: 'different' }), 'paused');
+        f.controller.conceal();
+        assert.equal(signal.aborted, true);
+        late.resolve({ viewerUserId: 'founder', taxFilingCaseId: 'case-a', messages: [message('2')], nextAfter: null });
+        assert.equal(await request, 'paused');
+        assert.equal(f.controller.getSnapshot().workspace, null);
+        assert.equal(await f.controller.refreshNewMessages(viewer), 'paused');
+        assert.equal(calls, 1);
+        await f.controller.refresh();
+        assert.equal(await f.controller.refreshNewMessages(viewer), 'paused');
+        assert.equal(f.controller.getSnapshot().notice, 'accessLost');
+        assert.equal(f.controller.getSnapshot().workspace, null);
+      });
+
+      test('the Staff drill timer backs off when quiet and does not run after blur, concealment or unmount', async () => {
+        const { EventTarget, Event } = globalThis;
+        const documentTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+        let focused = true;
+        documentTarget.hasFocus = () => focused;
+        const windowTarget = new EventTarget();
+        const timers = new Map();
+        let timerId = 0;
+        const loaded = { exports: {} };
+        new Function('module', 'exports', 'document', 'window', 'setTimeout', 'clearTimeout', compiled)(
+          loaded, loaded.exports, documentTarget, windowTarget,
+          (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+          id => timers.delete(id),
+        );
+        async function tick(delay) {
+          assert.equal(timers.size, 1);
+          const [id, timer] = [...timers][0];
+          assert.equal(timer.delay, delay);
+          timers.delete(id);
+          await timer.callback();
+        }
+        let probes = 0;
+        let admitted = true;
+        const request = deferred();
+        const controller = loaded.exports.createConversationController({
+          async read() { return envelope(); },
+          async readNewMessages() {
+            if (++probes === 2) return request.promise;
+            return { viewerUserId: 'founder', taxFilingCaseId: 'case-a', messages: [], nextAfter: null };
+          },
+        });
+        await controller.open('case-a');
+        const stop = controller.startQuietRefresh({ caseId: 'case-a', viewer: { userId: 'founder', sessionId: 'session' },
+          intervalMs: 8_000, backoffLimitMs: 60_000, hasCurrentAdmission: () => admitted });
+        windowTarget.dispatchEvent(new Event('focus'));
+        documentTarget.dispatchEvent(new Event('visibilitychange'));
+        await tick(8_000);
+        const held = tick(16_000);
+        focused = false;
+        windowTarget.dispatchEvent(new Event('blur'));
+        documentTarget.visibilityState = 'hidden';
+        documentTarget.dispatchEvent(new Event('visibilitychange'));
+        admitted = false;
+        controller.conceal();
+        request.resolve({ viewerUserId: 'founder', taxFilingCaseId: 'case-a', messages: [message('2')], nextAfter: null });
+        await held;
+        assert.equal(controller.getSnapshot().workspace, null);
+        assert.deepEqual([...timers], []);
+        focused = true;
+        documentTarget.visibilityState = 'visible';
+        windowTarget.dispatchEvent(new Event('focus'));
+        assert.deepEqual([...timers], [], 'Focus alone cannot restore admission');
+        admitted = true;
+        await controller.refresh();
+        await tick(8_000);
+        stop();
+        assert.deepEqual([...timers], []);
+        windowTarget.dispatchEvent(new Event('focus'));
+        assert.deepEqual([...timers], []);
+        assert.equal(probes, 3);
+      });
+
       test('workspace UI controller: privacy, ordering and retry contracts', async (t) => {
         await t.test('loads only current internal envelopes and keeps management distinct from reply rights', async () => {
           const f = fixture({}, envelope('case-a', { reply: false }));

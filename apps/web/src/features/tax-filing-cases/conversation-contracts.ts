@@ -1,4 +1,4 @@
-import type { readTaxFilingCaseConversation, replyAsStaff } from '../../server/tax-filing-cases/conversations';
+import type { readStaffCaseMessages, readTaxFilingCaseConversation, replyAsStaff } from '../../server/tax-filing-cases/conversations';
 import type { listAssignableSupportStaff, readTaxFilingCaseSupportTeam } from '../../server/tax-filing-cases/support-team';
 import type { assignSupport } from '../../server/tax-filing-cases/support-assignments';
 
@@ -14,6 +14,8 @@ export type StaffMember = SupportStaffPage['staff'][number];
 export type SupportMember = SupportTeamPage['members'][number];
 export type ConversationResponse = { viewerUserId: string; workspace: ConversationSnapshot };
 export type ViewedResponse<Result> = Result & { viewerUserId: string };
+export type StaffCaseMessageRead = { taxFilingCaseId: string; after: string; grantId: string;
+  expectedViewerUserId: string; expectedViewerSessionId: string };
 
 export type StaffReplyInput = { taxFilingCaseId: string; grantId: string; clientRequestId: string; body: string };
 // The retained wire/storage value 'escalation' means additional support.
@@ -26,6 +28,7 @@ export type SupportRevocationInput = { taxFilingCaseId: string; grantId: string;
 // creates their transport; every request is authorized again on the server.
 export interface ConversationOperations {
   read(input: { taxFilingCaseId: string; after?: string }, signal: AbortSignal): Promise<ConversationResponse>;
+  readNewMessages?(input: StaffCaseMessageRead, signal: AbortSignal): Promise<ViewedResponse<Awaited<ReturnType<typeof readStaffCaseMessages>>>>;
   team(input: { taxFilingCaseId: string; cursor: TeamCursor }, signal: AbortSignal): Promise<ViewedResponse<SupportTeamPage>>;
   staff(input: { taxFilingCaseId: string; afterUserId?: string }, signal: AbortSignal): Promise<ViewedResponse<SupportStaffPage>>;
   reply(input: StaffReplyInput, signal: AbortSignal): Promise<ViewedResponse<ConversationMessage>>;
