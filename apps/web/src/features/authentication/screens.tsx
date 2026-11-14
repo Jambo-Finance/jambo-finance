@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useTranslations } from 'next-intl';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
@@ -466,12 +466,17 @@ function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}
   </div>;
 }
 
-function SignInChallengePanel({ allowRecoveryCode = true }: { allowRecoveryCode?: boolean } = {}) {
+function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
+  allowRecoveryCode?: boolean;
+  recoveryHelp?: ReactNode;
+}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
   const action = useOnboardingAction('native.requestError');
   const [method, setMethod] = useState<'totp' | 'recovery-code'>('totp');
+  const recoveryGuidanceId = useId();
+  const showRecoveryGuidance = method === 'recovery-code' && Boolean(recoveryHelp);
   if (!native) return null;
   return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();
@@ -480,20 +485,27 @@ function SignInChallengePanel({ allowRecoveryCode = true }: { allowRecoveryCode?
     if (!code || (method === 'totp' && !/^\d{6}$/.test(code))) { action.setError('native.codeInvalid'); return; }
     void action.run(()=>native.verifyChallenge(code,method),()=>form.reset());
   }}>
+    {showRecoveryGuidance && <p id={recoveryGuidanceId} className='authentication-hint' data-recovery-code-guidance=''>
+      {t('restrictedRecoveryHint')}
+    </p>}
     {method === 'totp'
       ? <VerificationCodeField key='totp' name='signInCode' label={t('codeLabel')} hint={t('codeHint')}
           required disabled={action.pending || native.busy} />
       : <TextField key='recovery-code' name='signInCode' label={t('recoveryLabel')} hint={t('recoveryHint')}
           autoComplete='off' autoCapitalize='none' spellCheck={false} maxLength={128}
+          aria-describedby={showRecoveryGuidance ? recoveryGuidanceId : undefined}
           required disabled={action.pending || native.busy} />}
     <Messages error={action.error} notice={action.notice} />
-    <Actions><Button type='submit' disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
+    <Actions><Button type='submit' disabled={action.pending || native.busy}>
+      {t(action.pending ? 'pending' : showRecoveryGuidance ? 'verifyRecoveryCode' : 'submit')}
+    </Button></Actions>
     {allowRecoveryCode && <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
       onClick={()=>{setMethod(method === 'totp' ? 'recovery-code' : 'totp');action.setError('');}}>
       {t(method === 'totp' ? 'useRecovery' : 'useAuthenticator')}
     </button>}
     <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
       onClick={()=>native.navigate('sign-in')}>{t('backToSignIn')}</button>
+    {showRecoveryGuidance && recoveryHelp}
   </form>;
 }
 
@@ -504,10 +516,11 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true }: {
+export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp }: {
   screen: AuthenticationScreen;
   presentation?: 'page' | 'dialog';
   allowRecoveryCode?: boolean;
+  recoveryHelp?: ReactNode;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -534,7 +547,7 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
     {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
     {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : screen === 'challenge'
-      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} /> : <Panel /> : <div className='authentication-form'>
+      ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>
         : <Button asChild><Link href='/register'>{common('start')}</Link></Button>}</Actions>

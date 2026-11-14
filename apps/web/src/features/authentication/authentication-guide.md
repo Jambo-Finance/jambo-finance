@@ -317,10 +317,30 @@ offers the existing localized Support link and **Sign in another way**, which
 uses confirmed logout before reopening normal sign-in. An uncertain logout
 offers a retry. Server resource and factor-change rules are unchanged.
 
+The routed challenge shows the access limit before a user submits a one-use
+code. The recovery input describes both that limit and the existing single-use
+hint. **Verify recovery code** submits the code. **Back to sign in** preserves
+the validated destination, and **Get support** opens the fixed localized public
+route with no Auth query parameters. The routed host supplies this help entry.
+
+Run `pnpm test authentication-client browser-recovery-code` with local Chrome
+from the repository root for the EN/SW browser regression. It uses isolated
+loopback Auth, synthetic HTTP replies and inert destinations. On November 13,
+English at 1280×900 and Swahili at 360×760 passed guidance placement, the
+input description, return navigation and localized Support. At 360×760 the
+submit button fits on screen and Support sits below the fold. Switching methods
+or leaving the form sent zero verification requests. Invalid and spent codes
+were rejected, a valid code opened the restricted result, and TOTP reached the
+test dashboard with one verification request and zero extra status reads.
+All 321 offline checks passed on the isolated commit candidate. The earlier
+working-copy run passed 328 offline checks and 105 disposable PostgreSQL checks
+across `challenges`, `recovery-codes` and `passkeys`.
+
 Run `pnpm test authentication-client route-provider` and `pnpm --filter
 @jambo-finance/web test:auth` with `challenges`, `recovery-codes`, `passkeys`,
-or `logout` from the repository root. On November 13, 327 offline Auth checks
-and 145 native checks passed across those four disposable PostgreSQL suites.
+or `logout` from the repository root. For the November 13 restricted result
+checkpoint, 327 offline Auth checks and 145 native checks passed across those
+four disposable PostgreSQL suites.
 Native checks cover spent-code replay, exact proof, resource denial and
 confirmed revocation. Isolated Chromium ran the real Auth UI with synthetic HTTP
 in English at 1280×900 and Swahili at 360×760. Both passed reload, fresh tab,

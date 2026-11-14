@@ -3757,6 +3757,16 @@ async function registerClientChecks() {
         }
       });
 
+      test('leaving the routed challenge for another sign-in method preserves only the validated continuation', () => {
+        for (const locale of ['en', 'sw']) {
+          const f = fixture({ pathname: '/challenge', locale, search: 'next=/dashboard/intake&token=private' });
+          f.navigate();
+          assert.deepEqual(f.calls, [{ method: 'replace', destination: '/sign-in?next=%2Fdashboard%2Fintake',
+            options: { scroll: false }, locale }]);
+          assert.deepEqual(f.channels, []);
+        }
+      });
+
       test('the existing Auth language selector retains a safe continuation through a locale switch', () => {
         const f = fixture({ pathname: '/challenge', search: '?next=%2Fstaff&onboarding=sign-in' });
         f.switchLocale('sw');
@@ -16271,10 +16281,10 @@ async function checkProduction(flags) {
 
 async function runAuthBrowser(arguments_) {
   if (arguments_.length === 0 || (arguments_.length === 1 && arguments_[0] === '--help')) {
-    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout]\nDisposable loopback and synthetic HTTP DTOs only.\n');
+    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code]\nDisposable loopback and synthetic HTTP DTOs only.\n');
     return;
   }
-  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
+  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
   const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
 
@@ -16286,6 +16296,7 @@ async function runAuthBrowser(arguments_) {
   const toastOnly = arguments_.includes('--toast-only');
   const modalOnly = arguments_.includes('--modal-only');
   const accessLayout = arguments_.includes('--access-layout');
+  const recoveryCodeOnly = arguments_.includes('--recovery-code');
   const id = '11111111-1111-4111-8111-111111111111', freshId = '44444444-4444-4444-8444-444444444444', revision = '22222222-2222-4222-8222-222222222222';
   const batch = '33333333-3333-4333-8333-333333333333';
   const email = 'synthetic-browser@example.invalid', password = 'Synthetic-Browser-Only-Password-18!';
@@ -16301,6 +16312,8 @@ async function runAuthBrowser(arguments_) {
     const names = ['src/app/globals.css', 'src/fonts/outfit-variable.woff2', 'message-catalogs/en.json', 'message-catalogs/sw.json',
       'src/app/[locale]/(client)/account/intake/page.tsx', 'src/app/[locale]/(client)/dashboard/intake/page.tsx',
       'tests/authentication/authentication-client.test.mjs', 'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs'];
+    if (recoveryCodeOnly) names.push('src/features/general-support/sign-in-entry.tsx',
+      'message-catalogs/general-support/entry/en.json', 'message-catalogs/general-support/entry/sw.json');
     for (const folder of ['src/features/authentication', 'src/features/client-account', 'src/features/client-dashboard', 'src/features/account-settings', 'src/features/staff-session',
       'src/features/notifications', 'src/components/feedback', 'src/components/controls', 'src/components/theme', 'src/components/navigation',
       'src/components/branding', 'src/localization', 'message-catalogs/authentication', 'message-catalogs/account', 'message-catalogs/notifications']) {
@@ -16322,20 +16335,29 @@ export default async function Layout({children,params}:{children:ReactNode;param
  const {locale}=await params; return <html lang={locale==='sw'?'sw-TZ':'en'} className={outfit.variable} suppressHydrationWarning><body>
  <AuthSessionRoot locale={locale} notifications={await getNotificationMessages(locale)}>{children}</AuthSessionRoot></body></html>;}
 `);
-    const client = path.join(localeRoot, '(client)'), account = path.join(client, 'account');
-    await mkdir(path.join(account, 'intake'), { recursive: true });
-    const dashboard = path.join(client, 'dashboard');
-    await mkdir(path.join(dashboard, 'intake'), { recursive: true });
-    await writeFile(path.join(client, 'layout.tsx'), `import type {ReactNode} from 'react'; import {AuthSessionAccount} from ${fixture};
+    if (recoveryCodeOnly) {
+      // Only exercise public Auth. These destinations prove route selection
+      // without loading actual Support or protected application data.
+      for (const destination of ['support', 'dashboard']) {
+        const folder = path.join(localeRoot, destination); await mkdir(folder);
+        await writeFile(path.join(folder, 'page.tsx'), `export default function Page(){return <main data-fixture-destination=${JSON.stringify(destination)} />;}`);
+      }
+    } else {
+      const client = path.join(localeRoot, '(client)'), account = path.join(client, 'account');
+      await mkdir(path.join(account, 'intake'), { recursive: true });
+      const dashboard = path.join(client, 'dashboard');
+      await mkdir(path.join(dashboard, 'intake'), { recursive: true });
+      await writeFile(path.join(client, 'layout.tsx'), `import type {ReactNode} from 'react'; import {AuthSessionAccount} from ${fixture};
 import {getAuthenticationMessages} from ${source('features/authentication/messages')};
 export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:'en'|'sw'}>}){
  const {locale}=await params;return <AuthSessionAccount locale={locale} origin=${JSON.stringify(publicOrigin)} messages={await getAuthenticationMessages(locale)}>{children}</AuthSessionAccount>;}
 `);
-    await writeFile(path.join(account, 'page.tsx'), `export {ClientAccountHome as default} from ${source('features/client-account/home')};\n`);
-    await writeFile(path.join(dashboard, 'page.tsx'), `export {ClientDashboard as default} from ${source('features/client-dashboard/dashboard')};\n`);
-    for (const [name, directory] of [['account', account], ['dashboard', dashboard]]) {
-      const intakeEntry = source(`app/[locale]/(client)/${name}/intake/page`);
-      await writeFile(path.join(directory, 'intake', 'page.tsx'), `export {default} from ${intakeEntry};\n`);
+      await writeFile(path.join(account, 'page.tsx'), `export {ClientAccountHome as default} from ${source('features/client-account/home')};\n`);
+      await writeFile(path.join(dashboard, 'page.tsx'), `export {ClientDashboard as default} from ${source('features/client-dashboard/dashboard')};\n`);
+      for (const [name, directory] of [['account', account], ['dashboard', dashboard]]) {
+        const intakeEntry = source(`app/[locale]/(client)/${name}/intake/page`);
+        await writeFile(path.join(directory, 'intake', 'page.tsx'), `export {default} from ${intakeEntry};\n`);
+      }
     }
     const authentication = path.join(localeRoot, '(authentication)'); await mkdir(authentication);
     await writeFile(path.join(authentication, 'layout.tsx'), `import {Suspense,type ReactNode} from 'react'; import {AuthSessionAuthentication} from ${fixture};
@@ -16350,6 +16372,7 @@ import {getAuthenticationMessages} from ${source('features/authentication/messag
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){const {locale}=await params;return <AuthenticationRouteContent locale={locale} messages={await getAuthenticationMessages(locale)}/>;}
 `);
     }
+    if (recoveryCodeOnly) return;
     const review = path.join(localeRoot, 'toast-review'); await mkdir(review);
     await writeFile(path.join(review, 'page.tsx'), `import {ToastInteractionFixture} from ${fixture};import {getNotificationMessages} from ${source('features/notifications/messages')};
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){const {locale}=await params;return <ToastInteractionFixture notifications={await getNotificationMessages(locale)}/>;}
@@ -16361,10 +16384,13 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
 
   function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false } = {}) {
     const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, capturedCode: '123456', setupGate: null };
+    const recoveryCode = 'fixture-recovery-code';
+    let recoveryCodeSpent = false;
     const calls = [];
     const setup = () => state.native === 'signed-out' || state.native === 'challenge' ? { state: 'signed-out' } : {
       state: 'authenticated', account: { id: 'synthetic-account', email, emailVerified: true },
-      session: { id: state.native === 'fresh' ? 'synthetic-fresh-session' : 'synthetic-old-session', factorMethod: 'totp' },
+      session: { id: state.native === 'fresh' ? 'synthetic-fresh-session' : 'synthetic-old-session',
+        factorMethod: state.native === 'recovery' ? 'recovery-code' : 'totp' },
       authenticator: setupPending ? 'pending' : 'verified', recoveryCodesVersion: batch,
       recoveryCodesAcknowledgedVersion: setupPending ? null : batch, hasPasskey: false, setupComplete: !setupPending,
     };
@@ -16395,11 +16421,26 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       }
       if (pathname === '/api/auth/two-factor/verify-totp') {
         assert(state.pendingChallenge); assert.equal(input.code, state.capturedCode); assert.equal(input.trustDevice, false);
-        state.pendingChallenge = false; state.native = 'fresh'; state.access = 'active'; return reply({ status: true });
+        state.pendingChallenge = false; state.native = 'fresh'; state.access = 'active';
+        if (recoveryCodeOnly) {
+          assert.equal(request.headers['x-jambo-finance-onboarding-status'], '1');
+          const status = setup();
+          return reply({ user: status.account, onboardingStatus: status });
+        }
+        return reply({ status: true });
+      }
+      if (recoveryCodeOnly && pathname === '/api/auth/two-factor/verify-backup-code') {
+        assert(state.pendingChallenge); assert.equal(input.trustDevice, false);
+        if (input.code !== recoveryCode || recoveryCodeSpent) return reply({ code: 'INVALID_BACKUP_CODE' }, 401);
+        recoveryCodeSpent = true;
+        state.pendingChallenge = false;
+        state.native = 'recovery';
+        return reply({ status: true });
       }
       if (pathname === '/api/auth/sign-out') { state.native = 'signed-out'; return reply({ success: true }); }
       if (pathname === '/api/auth/passkey/generate-authenticate-options') return reply({ code: 'PASSKEY_NOT_FOUND' }, 401);
       if (pathname === '/api/auth/get-session') return reply(state.native === 'signed-out' ? null : { user: setup().account, session: setup().session });
+      if (recoveryCodeOnly) assert.fail('Unexpected Auth fixture request: ' + pathname);
       const session = sessionPolicy();
       const profile = session.state === 'active' ? { viewer: { userId: 'synthetic-account', sessionId: setup().session.id },
         account: { id: 'synthetic-account', name: 'Amina Example', email, emailVerified: true },
@@ -16415,7 +16456,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === '/api/account/intake' && input.operation === 'list') return reply({ data: { viewerUserId: 'synthetic-account', drafts: [] } });
       return reply({ code: 'SYNTHETIC_FIXTURE_CLOSED' }, 503);
     }
-    return { state, calls, handle };
+    return { state, calls, handle, recoveryCode };
   }
 
   async function waitFor(page, predicate, argument, timeout = 15_000) {
@@ -16458,8 +16499,9 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   async function run({ publicOrigin, child }) {
     await mkdir(output, { recursive: true });
     const before = await hashes();
-    const receipt = { status: 'running', runId, mode: toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
-      scope: 'Actual ToastProvider, routed Auth/client/store and ClientAccountFrame; only browser HTTP boundaries substituted by declared synthetic DTOs.',
+    const receipt = { status: 'running', runId, mode: recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
+      scope: recoveryCodeOnly ? 'Actual routed Auth UI/client/store with synthetic HTTP and inert destinations.'
+        : 'Actual ToastProvider, routed Auth/client/store and ClientAccountFrame; only browser HTTP boundaries substituted by declared synthetic DTOs.',
       limits: ['No native Auth backend, database, owner account, mail, provider, retained configuration or physical-device ceremony.',
         'Password/TOTP values are synthetic fixture inputs; HTTP success is not cryptographic/backend authentication proof.',
         'Auth layout chrome uses saved classes plus actual header/slideshow; its server-only translation adapter is outside this client fixture.',
@@ -16547,11 +16589,121 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
       const until = Date.now() + 60_000;
       for (;;) { try { if ((await fetch(publicOrigin + '/en/sign-in', { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* Owned loopback compilation only. */ }
         if (Date.now() >= until) throw new Error('Owned synthetic host startup timed out.'); await delay(100); }
-      // Compile the covering route before an admitted page is open. First-route
-      // dev compilation must not Fast Refresh the fixture during a hide test.
-      assert.equal((await fetch(publicOrigin + '/en/toast-review', { signal: AbortSignal.timeout(15_000) })).ok, true);
+      if (!recoveryCodeOnly) {
+        // Compile the covering route before an admitted page is open. First-route
+        // dev compilation must not Fast Refresh the fixture during a hide test.
+        assert.equal((await fetch(publicOrigin + '/en/toast-review', { signal: AbortSignal.timeout(15_000) })).ok, true);
+      }
       browser = await Browser.launch();
-      if (accessLayout) {
+      if (recoveryCodeOnly) {
+        for (const [locale, width, height] of [['en', 1280, 900], ['sw', 360, 760]]) {
+          const current = await scenario({ locale, width, height, native: 'signed-out' });
+          const { page, model } = current;
+          const messages = async (family) => JSON.parse(await readFile(path.join(app, 'message-catalogs', family, `${locale}.json`), 'utf8'));
+          const challenge = await messages('authentication/challenge');
+          const common = (await messages('authentication/shared')).Onboarding.native;
+          const support = await messages('general-support/entry');
+          const panel = '#authentication-content', form = panel + ' form';
+          const code = `${form} input[name="signInCode"]`;
+          const guidance = '[data-recovery-code-guidance]';
+          const supportLink = `${form} a[href="/${locale}/support"]`;
+          const callsTo = path => model.calls.filter(call => call.pathname === path).length;
+          const verificationPosts = () => model.calls.filter(call => call.method === 'POST' && call.pathname.startsWith('/api/auth/two-factor/verify-')).length;
+          const inAuth = (route, next) => page.eval(({ pathname, next }) => location.pathname === pathname
+            && new URLSearchParams(location.search).get('next') === next, { pathname: `/${locale}/${route}`, next });
+          async function replaceInput(selector, value) {
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            await page.send('Input.insertText', { text: value });
+          }
+          async function passwordChallenge() {
+            await waitFor(page, selector => !!document.querySelector(selector), `${form} button[type="submit"]:not(:disabled)`);
+            await replaceInput(`${form} input[name="email"]`, email);
+            await type(page, `${form} input[name="currentPassword"]`, password);
+            await click(page, `${form} button[type="submit"]`);
+            await waitFor(page, locale => location.pathname === `/${locale}/challenge`
+              && !!document.querySelector('input[name="signInCode"]'), locale);
+          }
+          async function submitCode(value, error) {
+            await replaceInput(code, value);
+            await click(page, `${form} button[type="submit"]`);
+            if (error) await waitFor(page, message => document.querySelector('#authentication-content [role="alert"]')?.textContent?.trim() === message
+              && !!document.querySelector('#authentication-content button[type="submit"]:not(:disabled)'), error);
+          }
+          try {
+            await current.goto(`/${locale}/sign-in?next=%2Fdashboard`);
+            await passwordChallenge();
+            assert.equal(await page.eval(selector => !!document.querySelector(selector), guidance), false);
+            await clickText(page, `${form} button`, challenge.useRecovery);
+            await waitFor(page, selector => !!document.querySelector(selector), guidance);
+            assert.deepEqual(await page.eval(({ code, guidance, supportLink }) => {
+              const hint = document.querySelector(guidance), input = document.querySelector(code);
+              const link = document.querySelector(supportLink);
+              return { hint: hint?.textContent, described: input?.getAttribute('aria-describedby')?.split(/\s+/).includes(hint?.id),
+                submit: input?.form?.querySelector('button[type="submit"]')?.textContent, support: link?.textContent,
+                href: link?.getAttribute('href') };
+            }, { code, guidance, supportLink }), { hint: challenge.restrictedRecoveryHint, described: true,
+              submit: challenge.verifyRecoveryCode, support: support.link, href: `/${locale}/support` });
+            const recoveryLayout = await page.eval(({ form, guidance }) => {
+              const fits = selector => {
+                const { left, right, top, bottom, width, height } = document.querySelector(selector).getBoundingClientRect();
+                return width > 0 && height > 0 && left >= 0 && right <= innerWidth && top >= 0 && bottom <= innerHeight;
+              };
+              return { noHorizontalOverflow: document.documentElement.scrollWidth <= innerWidth,
+                guidanceFits: fits(guidance), submitFits: fits(`${form} button[type="submit"]`) };
+            }, { form, guidance });
+            assert.deepEqual(recoveryLayout, { noHorizontalOverflow: true, guidanceFits: true, submitFits: true });
+            await recordScreenshot(current, 'recovery-code-guidance');
+            await clickText(page, `${form} button`, challenge.useAuthenticator);
+            await waitFor(page, selector => !document.querySelector(selector), guidance);
+            assert.equal(await page.eval(selector => !!document.querySelector(selector), supportLink), false);
+            await clickText(page, `${form} button`, challenge.useRecovery);
+            await clickText(page, `${form} button`, challenge.backToSignIn);
+            await waitFor(page, locale => location.pathname === `/${locale}/sign-in` && !!document.querySelector('input[name="email"]'), locale);
+            assert.equal(await inAuth('sign-in', '/dashboard'), true);
+            assert.equal(verificationPosts(), 0);
+
+            await passwordChallenge();
+            await clickText(page, `${form} button`, challenge.useRecovery);
+            await waitFor(page, selector => !!document.querySelector(selector), supportLink);
+            await click(page, supportLink);
+            await waitFor(page, locale => location.pathname === `/${locale}/support` && !location.search
+              && !!document.querySelector('[data-fixture-destination="support"]'), locale);
+            assert.equal(verificationPosts(), 0, 'Switching methods and leaving for help cannot spend a recovery code.');
+
+            await current.goto(`/${locale}/sign-in?next=%2Fdashboard`);
+            await passwordChallenge();
+            await clickText(page, `${form} button`, challenge.useRecovery);
+            const recoveryEndpoint = '/api/auth/two-factor/verify-backup-code';
+            await submitCode('fixture-invalid-code', common.codeInvalid);
+            assert.equal(callsTo(recoveryEndpoint), 1);
+            assert.equal(model.state.native, 'challenge');
+            await submitCode(model.recoveryCode);
+            await waitFor(page, ({ locale, heading }) => location.pathname === `/${locale}/sign-in`
+              && document.querySelector('[data-restricted-recovery] h1')?.textContent === heading,
+            { locale, heading: common.recoveryCodeAccepted });
+            assert.equal(await inAuth('sign-in', '/dashboard'), true);
+            assert.equal(callsTo(recoveryEndpoint), 2);
+            assert.equal(current.navigations.includes(`/${locale}/dashboard`), false);
+
+            await clickText(page, `${panel} button`, common.signInAnotherWay);
+            await passwordChallenge();
+            await clickText(page, `${form} button`, challenge.useRecovery);
+            await submitCode(model.recoveryCode, common.codeInvalid);
+            assert.equal(callsTo(recoveryEndpoint), 3);
+            assert.equal(model.state.native, 'challenge');
+            await clickText(page, `${form} button`, challenge.useAuthenticator);
+            const statusReads = callsTo('/api/onboarding/status');
+            await submitCode(model.state.capturedCode);
+            await waitFor(page, locale => location.pathname === `/${locale}/dashboard`
+              && !!document.querySelector('[data-fixture-destination="dashboard"]'), locale);
+            assert.equal(callsTo('/api/auth/two-factor/verify-totp'), 1);
+            assert.equal(callsTo('/api/onboarding/status'), statusReads, 'The TOTP receipt must avoid an extra status read.');
+            receipt.flows.push({ name: 'Recovery-code guidance, no-write exits, invalid/one-use/restricted result and normal TOTP continuation',
+              locale, width, recoveryLayout, recoveryVerificationPosts: 3, totpVerificationPosts: 1, extraTotpStatusReads: 0 });
+          } finally { await current.close(); }
+        }
+      } else if (accessLayout) {
         for (const [locale, width, height] of [['en', 1440, 900], ['sw', 390, 650]]) {
           const current = await scenario({ locale, width, height, setupPending: true, reducedMotion: true });
           const { page, model } = current;

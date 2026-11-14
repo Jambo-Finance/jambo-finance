@@ -53,6 +53,7 @@ const webSuites = {
       'passkey-options': { label: 'Offline passkey options', args: ['--passkey-options'] },
       'session-reference': { label: 'Offline session reference', args: ['--session-reference'] },
       browser: { label: 'Auth session browser', args: ['--browser', '--run'] },
+      'browser-recovery-code': { label: 'Routed recovery-code challenge in the browser', args: ['--browser', '--run', '--recovery-code'] },
       'dialog-review': { label: 'Dialog review host', args: ['--dialog-review'] },
     },
   },

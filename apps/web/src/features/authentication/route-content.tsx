@@ -104,13 +104,14 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   const screen = authenticationScreenForPathname(pathname);
   const setup = screen === 'authenticator-setup' || screen === 'recovery-codes'
     || screen === 'passkey-setup' || screen === 'setup-complete';
-  const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically />;
+  const supportEntry = <GeneralSupportSignInEntry locale={locale} />;
+  const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically recoveryHelp={supportEntry} />;
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{
     Common: messages.common, VerificationReturn: messages.pages['email-verification'],
   }}>
     <AuthenticationRouteNavigation />
     <VerificationReturnNotice error={verificationReturnError} />
     {setup ? <div data-authentication-setup=''>{content}</div> : content}
-    {pathname === '/sign-in' && <GeneralSupportSignInEntry locale={locale} />}
+    {pathname === '/sign-in' && supportEntry}
   </NextIntlClientProvider>;
 }

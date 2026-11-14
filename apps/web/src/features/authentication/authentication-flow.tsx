@@ -1,7 +1,7 @@
 'use client';
 
 import { NextIntlClientProvider, useTranslations } from 'next-intl';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import type { Locale } from '@/localization/routing';
 import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
@@ -70,11 +70,13 @@ export function AuthenticationContent({
   messages,
   presentation = 'page',
   completeAutomatically = false,
+  recoveryHelp,
 }: {
   locale: Locale;
   messages: AuthenticationMessages;
   presentation?: 'page' | 'dialog';
   completeAutomatically?: boolean;
+  recoveryHelp?: ReactNode;
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
@@ -180,7 +182,7 @@ export function AuthenticationContent({
       }}
     >
       <div ref={content} aria-busy={native.busy}>
-        <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation} />
+        <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation} recoveryHelp={recoveryHelp} />
         <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />
         </div>
