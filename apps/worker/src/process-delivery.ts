@@ -1,6 +1,6 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
-import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderCaseSupportQueueNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
 import { ZeptoMailAcknowledgmentError, type EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
@@ -88,6 +88,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
         ...rendered,
         clientReference: record.id,
         omitReplyTo: record.kind === 'proof-code' || isQueueNotice,
+        ...(isQueueNotice ? { fromAddress: supportQueueAddress } : {}),
         ...(isGeneralSupportNotice ? { replyToAddress: generalSupportQueueAddress } : {}),
       };
     } catch {

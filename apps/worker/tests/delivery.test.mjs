@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import test, { describe } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -93,22 +94,36 @@ test('all General Support notices use the support mailbox with the configured Fr
 });
 
 test('the internal queue notice uses the exact staff ticket link and fixed mailbox', async () => {
+  const taxFilingCaseId = '55555555-5555-4555-8555-555555555555';
   for (const locale of ['en', 'sw']) {
-    const f = fixture({ kind: 'support-queue', locale, requesterUserId: null, recipientEmail: 'support@jambofinance.com',
-      subject: 'Synthetic private ticket subject', body: 'Synthetic private ticket body' });
-    const requests = captureZeptoMail(f);
-    assert.equal((await f.process(base.id)).state, 'accepted');
-    assert.equal((await f.process(base.id)).state, 'already-terminal');
-    assert.equal(requests.length, 1);
-    const [request] = requests;
-    const url = `${base.origin}/${locale}/staff/work/general-support/${base.ticketId}`;
-    assert.deepEqual(request.from, { address: 'worker@example.invalid' });
-    assert.deepEqual(request.to, [{ email_address: { address: 'support@jambofinance.com' } }]);
-    assert.equal(request.client_reference, base.id);
-    assert.equal(Object.hasOwn(request, 'reply_to'), false);
-    assert.ok(request.htmlbody.includes(url));
-    assert.ok(request.textbody.includes(url));
-    assert.ok(!JSON.stringify(request).includes('Synthetic private ticket'));
+    const readCatalog = async family => JSON.parse(await readFile(new URL(
+      `../../../packages/mail/src/message-catalogs/${family}/${locale}.json`, import.meta.url), 'utf8'));
+    const general = await readCatalog('general-support');
+    const caseSupport = await readCatalog('case-support');
+    assert.notEqual(general.queueNotice.subject, caseSupport.subject);
+    const cases = [
+      { record: { kind: 'support-queue' }, route: `general-support/${base.ticketId}`, subject: general.queueNotice.subject },
+      { record: { kind: 'case-support-queue', ticketId: null, taxFilingCaseId },
+        route: `conversations/${taxFilingCaseId}`, subject: caseSupport.subject },
+    ];
+    for (const { record, route, subject } of cases) {
+      const f = fixture({ ...record, locale, requesterUserId: null, recipientEmail: 'support@jambofinance.com',
+        subject: 'Synthetic private ticket subject', body: 'Synthetic private ticket body' });
+      const requests = captureZeptoMail(f);
+      assert.equal((await f.process(base.id)).state, 'accepted');
+      assert.equal((await f.process(base.id)).state, 'already-terminal');
+      assert.equal(requests.length, 1);
+      const [request] = requests;
+      const url = `${base.origin}/${locale}/staff/work/${route}`;
+      assert.deepEqual(request.from, { address: 'support@jambofinance.com' });
+      assert.deepEqual(request.to, [{ email_address: { address: 'support@jambofinance.com' } }]);
+      assert.equal(request.client_reference, base.id);
+      assert.equal(request.subject, subject);
+      assert.equal(Object.hasOwn(request, 'reply_to'), false);
+      assert.ok(request.htmlbody.includes(url));
+      assert.ok(request.textbody.includes(url));
+      assert.ok(!JSON.stringify(request).includes('Synthetic private ticket'));
+    }
   }
 });
 
@@ -395,6 +410,7 @@ describe('Case delivery', () => {
     assert.equal((await f.process(base.id)).state, 'already-terminal');
     assert.deepEqual(f.calls.sent, [{ to: base.recipientEmail, ...payload, clientReference: base.id, omitReplyTo: false }]);
     assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].from, { address: 'worker@example.invalid' });
     assert.deepEqual(requests[0].reply_to, [{ address: 'replies@example.invalid' }]);
     assert.equal(f.calls.eligibility, 2);
     const logs = JSON.stringify(f.calls.logs);

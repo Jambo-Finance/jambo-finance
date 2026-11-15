@@ -6,6 +6,7 @@ export type EmailMessage = Readonly<{
   text: string;
   html?: string;
   clientReference?: string;
+  fromAddress?: string;
   omitReplyTo?: boolean;
   replyToAddress?: string;
 }>;
@@ -90,8 +91,11 @@ async function readReceipt(response: Response, signal: AbortSignal): Promise<unk
 
 export function createZeptoMailSender(settings: ZeptoMailSettings, request = globalThis.fetch) {
   return async ({
-    to, subject, text, html, clientReference, omitReplyTo, replyToAddress,
+    to, subject, text, html, clientReference, fromAddress, omitReplyTo, replyToAddress,
   }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+    if (fromAddress !== undefined && (typeof fromAddress !== 'string' || !singleAddress.test(fromAddress))) {
+      throw new Error('Email From must contain one sender address.');
+    }
     if (!omitReplyTo && replyToAddress !== undefined
       && (typeof replyToAddress !== 'string' || !singleAddress.test(replyToAddress))) {
       throw new Error('Email Reply-To must contain one mailbox address.');
@@ -110,7 +114,7 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
           Accept: 'application/json',
         },
         body: JSON.stringify({
-          from: { address: settings.fromAddress },
+          from: { address: fromAddress ?? settings.fromAddress },
           to: [{ email_address: { address: to } }],
           subject, textbody: text, htmlbody: html || undefined,
           reply_to: replyTo ? [{ address: replyTo }] : undefined,

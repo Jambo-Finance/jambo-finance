@@ -255,6 +255,33 @@ describe('ZeptoMail transport', () => {
     assert.equal(await sender(syntheticMail), 'zeptomail:req-synthetic');
   });
 
+  test('ZeptoMail applies a per-message From without changing the default sender or Reply-To', async () => {
+    const settings = readZeptoMailSettings(zeptoEnvironment);
+    const requests = [];
+    const sender = createZeptoMailSender(settings, async (_, request) => {
+      requests.push(JSON.parse(request.body));
+      return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+    });
+    const fromAddress = 'support@jambofinance.com';
+    await sender({ ...syntheticMail, fromAddress });
+    await sender(syntheticMail);
+    assert.deepEqual(requests.map(request => request.from), [{ address: fromAddress }, { address: settings.fromAddress }]);
+    assert.deepEqual(requests.map(request => request.reply_to), [[{ address: settings.replyToAddress }], [{ address: settings.replyToAddress }]]);
+  });
+
+  test('ZeptoMail rejects an invalid per-message From before submitting', async () => {
+    let requests = 0;
+    const sender = createZeptoMailSender(readZeptoMailSettings(zeptoEnvironment), async () => {
+      requests++;
+      return Response.json({ data: [{ code: 'EM_104' }], request_id: 'req-synthetic' });
+    });
+    for (const fromAddress of ['', 'one@example.invalid,two@example.invalid',
+      'one@example.invalid\r\nBcc: two@example.invalid', ['one@example.invalid'], null]) {
+      await assert.rejects(sender({ ...syntheticMail, fromAddress }), /From.*sender address/i);
+    }
+    assert.equal(requests, 0);
+  });
+
   test('ZeptoMail selects a message Reply-To before the configured default and honors omission', async () => {
     const override = 'support@jambofinance.com';
     const overridden = { replyToAddress: override };
