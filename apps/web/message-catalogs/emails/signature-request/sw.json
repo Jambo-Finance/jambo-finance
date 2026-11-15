@@ -1,18 +1,18 @@
 {
-  "subject": "Unaombwa kuidhinisha taarifa yako ya kodi | Jambo Finance",
+  "subject": "Unaombwa kuidhinisha ritani yako ya tax | Jambo Finance",
   "preheader": "Fungua akaunti yako uone maelekezo ya kusaini.",
-  "category": "Idhini ya taarifa ya kodi",
+  "category": "Idhini ya ritani",
   "heading": "Idhini yako inaombwa",
-  "intro": "Timu ya jalada lako imekuomba ukague na uidhinishe taarifa ya kodi iliyotajwa kwenye akaunti yako. Fungua akaunti yako uone maelekezo yaliyoidhinishwa ya kusaini.",
+  "intro": "Timu ya jalada lako imekuomba ukague na uidhinishe ritani ya tax iliyotajwa kwenye akaunti yako. Fungua akaunti yako uone maelekezo yaliyoidhinishwa ya kusaini.",
   "cta": "Angalia maelekezo ya kusaini",
-  "advisory": "Ni mtu aliyetajwa kusaini pekee anayeruhusiwa kutoa idhini ya taarifa yake ya kodi. Kufungua kiungo hiki hakukamilishi saini wala kuwasilisha taarifa ya kodi.",
+  "advisory": "Ni mtu aliyetajwa kusaini pekee anayeruhusiwa kutoa idhini ya ritani yake. Kufungua kiungo hiki hakukamilishi saini wala kuwasilisha ritani.",
   "details": {
     "case": {
       "label": "Jalada",
       "value": "{caseReference}"
     },
     "return": {
-      "label": "Taarifa ya kodi",
+      "label": "Ritani",
       "value": "Toleo lililotajwa kwenye akaunti yako"
     },
     "nextStep": {

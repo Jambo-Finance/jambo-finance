@@ -16,7 +16,7 @@
     "support": "Msaada",
     "administration": "Usimamizi",
     "myAccount": "Akaunti yangu",
-    "caseConversations": "Mazungumzo ya majalada ya kodi",
+    "caseConversations": "Mazungumzo ya majalada ya tax",
     "staffDirectory": "Orodha ya wafanyakazi",
     "staffInvitations": "Mialiko ya wafanyakazi",
     "permissions": "Ruhusa"
@@ -85,7 +85,7 @@
   },
   "permissions": {
     "title": "Ruhusa",
-    "caseConversations": "Mazungumzo ya majalada ya kodi",
+    "caseConversations": "Mazungumzo ya majalada ya tax",
     "caseConversationsHint": "Ruhusu kupewa majukumu katika mazungumzo ya majalada.",
     "enabled": "Imewashwa",
     "notEnabled": "Haijawashwa"

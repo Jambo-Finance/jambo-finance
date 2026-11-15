@@ -7,8 +7,8 @@
   "description": "Anza kwa kujaza taarifa zako za msingi. Unaweza kuhifadhi majibu yako na kuyarudia baadaye.",
   "backToAccount": "Rudi kwenye akaunti yangu",
   "fields": {
-    "taxYear": "Mwaka wa kodi",
-    "filingStatus": "Kundi katika taarifa ya kodi (filing status)",
+    "taxYear": "Mwaka wa tax",
+    "filingStatus": "Kundi katika ritani ya tax (filing status)",
     "residenceState": "Jimbo unaloishi",
     "dependentCount": "Idadi ya wategemezi"
   },
@@ -37,6 +37,6 @@
   "updatedOn": "Imesasishwa",
   "draftTitle": "Rasimu ya taarifa za awali",
   "noDraft": "Bado hakuna rasimu inayopatikana.",
-  "draftOnly": "Majibu haya ni rasimu. Kuyahifadhi si kuyawasilisha kwa ajili ya kuandaa taarifa ya kodi wala kuthibitisha kuwa unastahili kundi ulilochagua.",
-  "documentsUnavailable": "Bado huwezi kuwasilisha ushahidi wa utambulisho au kupakia nyaraka za kodi hapa."
+  "draftOnly": "Majibu haya ni rasimu. Kuyahifadhi si kuyawasilisha kwa ajili ya kuandaa ritani ya tax wala kuthibitisha kuwa unastahili kundi ulilochagua.",
+  "documentsUnavailable": "Bado huwezi kuwasilisha ushahidi wa utambulisho au kupakia nyaraka za tax hapa."
 }

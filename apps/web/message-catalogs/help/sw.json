@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Msaada | Jambo Finance",
-    "description": "Pata majibu kuhusu Jambo Finance, soma miongozo na ujue jinsi ya kupata msaada kuhusu akaunti au jalada lako la kodi."
+    "description": "Pata majibu kuhusu Jambo Finance, soma miongozo na ujue jinsi ya kupata msaada kuhusu akaunti au jalada lako la tax."
   },
   "HeroImageAlt": "Mwanamume anaonyesha kwa kidole sehemu ya ubao wa taarifa kando ya barabara.",
   "Intro": {
@@ -18,7 +18,7 @@
       "description": "Pata msaada hata kama huwezi kuingia kwenye akaunti yako."
     },
     "case": {
-      "label": "Uliza kuhusu jalada lako la kodi",
+      "label": "Uliza kuhusu jalada lako la tax",
       "description": "Fungua mazungumzo ya jalada lako."
     }
   },
@@ -35,7 +35,7 @@
     "service": {
       "question": "Ninaweza kufanya nini katika toleo hili la majaribio?",
       "answer": "Ukipewa ruhusa ya kutumia toleo la majaribio, unaweza kujaza taarifa za awali kwa kutumia majibu ya mfano na kuhifadhi rasimu yako.",
-      "terms": "ritani za kodi kujiajiri"
+      "terms": "ritani za kodi kujiajiri tax return"
     },
     "account": {
       "question": "Ninaweza kupata msaada kuhusu akaunti bila kuingia?",
@@ -44,8 +44,8 @@
     },
     "privacy": {
       "question": "Ni taarifa gani nisijumuishe katika ombi la msaada?",
-      "answer": "Usijumuishe nywila, misimbo ya uthibitisho au nyaraka za kodi.",
-      "terms": "faragha nenosiri"
+      "answer": "Usijumuishe nywila, misimbo ya uthibitisho au nyaraka za tax.",
+      "terms": "faragha nenosiri nyaraka za kodi"
     },
     "additional": {
       "passwordReset": {
@@ -69,26 +69,26 @@
         "terms": "ombi lililofungwa jibu"
       },
       "caseConversation": {
-        "question": "Niulize wapi kuhusu jalada langu la kodi?",
-        "answer": "Ingia kwenye akaunti, fungua jalada lako la kodi na uende kwenye mazungumzo ya jalada hilo. Kwa matatizo ya akaunti au tovuti, tumia huduma ya msaada wa jumla.",
-        "terms": "ujumbe timu ya jalada"
+        "question": "Niulize wapi kuhusu jalada langu la tax?",
+        "answer": "Ingia kwenye akaunti, fungua jalada lako la tax na uende kwenye mazungumzo ya jalada hilo. Kwa matatizo ya akaunti au tovuti, tumia huduma ya msaada wa jumla.",
+        "terms": "ujumbe timu ya jalada jalada la kodi"
       },
       "websiteHelp": {
-        "question": "Je, ninaweza kuuliza kuhusu tovuti bila kuwa na jalada la kodi?",
+        "question": "Je, ninaweza kuuliza kuhusu tovuti bila kuwa na jalada la tax?",
         "answer": "Ndiyo. Tumia huduma ya msaada wa jumla kwa matatizo ya kuingia kwenye akaunti au kutumia tovuti.",
-        "terms": "tatizo la kiufundi"
+        "terms": "tatizo la kiufundi jalada la kodi"
       }
     }
   },
   "Guides": {
     "heading": "Miongozo",
     "preparation": {
-      "heading": "Angalia hatua tunazopanga kwa ajili ya uwasilishaji wa kodi",
-      "description": "Fahamu hatua zinazopangwa za kuanza, kuandaa ritani ya kodi na kuikagua."
+      "heading": "Angalia hatua tunazopanga kwa ajili ya kuwasilisha ritani ya tax",
+      "description": "Fahamu hatua zinazopangwa za kuanza, kuandaa ritani na kuikagua."
     },
     "documents": {
-      "heading": "Maswali kuhusu nyaraka za kodi",
-      "description": "Ikiwa una jalada la kodi, fungua mazungumzo yake. Iulize timu inayolishughulikia ni nyaraka gani uandae."
+      "heading": "Maswali kuhusu nyaraka za tax",
+      "description": "Ikiwa una jalada la tax, fungua mazungumzo yake. Iulize timu inayolishughulikia ni nyaraka gani uandae."
     },
     "requests": {
       "heading": "Rudi kwenye ombi la msaada",
@@ -109,7 +109,7 @@
       "steps": {
         "screen": "Taja ukurasa au skrini uliyokuwa ukitumia.",
         "expected": "Eleza ulichokijaribu na ulichotarajia kitokee.",
-        "observed": "Eleza ulichoona. Usijumuishe nenosiri, misimbo ya uthibitishaji, nambari za utambulisho wa mlipa kodi au nyaraka za kodi."
+        "observed": "Eleza ulichoona. Usijumuishe nenosiri, misimbo ya uthibitishaji, nambari za utambulisho wa mlipakodi au nyaraka za tax."
       }
     }
   },
@@ -122,7 +122,7 @@
       "accountAction": "Fungua sehemu ya msaada kwenye akaunti yako"
     },
     "case": {
-      "heading": "Jalada lako la kodi",
+      "heading": "Jalada lako la tax",
       "description": "Fungua jalada lako kwenye muhtasari wa akaunti yako. Tumia mazungumzo ya jalada hilo kutuma ujumbe kwa timu inayolishughulikia.",
       "action": "Fungua muhtasari wako"
     },

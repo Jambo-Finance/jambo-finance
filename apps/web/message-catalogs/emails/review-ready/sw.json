@@ -1,10 +1,10 @@
 {
-  "subject": "Taarifa yako ya kodi iko tayari kukaguliwa | Jambo Finance",
-  "preheader": "Fungua akaunti yako usome taarifa ya kodi na maelekezo ya hatua inayofuata.",
-  "category": "Ukaguzi wa taarifa ya kodi",
-  "heading": "Kagua taarifa yako ya kodi",
-  "intro": "Timu ya jalada lako imeweka taarifa ya kodi iliyoandaliwa ili uikague. Fungua akaunti yako uisome pamoja na maelekezo ya hatua inayofuata.",
-  "cta": "Kagua taarifa ya kodi",
+  "subject": "Ritani yako ya tax iko tayari kukaguliwa | Jambo Finance",
+  "preheader": "Fungua akaunti yako usome ritani na maelekezo ya hatua inayofuata.",
+  "category": "Ukaguzi wa ritani",
+  "heading": "Kagua ritani yako ya tax",
+  "intro": "Timu ya jalada lako imeweka ritani iliyoandaliwa ili uikague. Fungua akaunti yako uisome pamoja na maelekezo ya hatua inayofuata.",
+  "cta": "Kagua ritani",
   "advisory": "Ukaguzi ni hatua tofauti na kusaini au kuwasilisha. Iulize timu ya jalada lako ikiwa kuna jambo linaloonekana si sahihi.",
   "details": {
     "case": {
@@ -12,7 +12,7 @@
       "value": "{caseReference}"
     },
     "return": {
-      "label": "Taarifa ya kodi",
+      "label": "Ritani",
       "value": "Toleo lililokaguliwa lililo kwenye akaunti yako"
     },
     "nextStep": {

@@ -1,8 +1,8 @@
 {
   "title": "Uhakiki wa utambulisho",
-  "description": "Hali ya uhakiki wa utambulisho kwa jalada hili la uwasilishaji wa kodi.",
+  "description": "Hali ya uhakiki wa utambulisho kwa jalada hili la tax.",
   "emailNote": "Kuthibitisha barua pepe yako hakukamilishi uhakiki huu.",
-  "taxYear": "Mwaka wa kodi",
+  "taxYear": "Mwaka wa tax",
   "loading": "Tunafungua taarifa za uhakiki wa utambulisho…",
   "unavailable": "Hatukuweza kufungua hali ya uhakiki wa utambulisho. Jaribu tena.",
   "retry": "Jaribu tena",
@@ -10,13 +10,13 @@
   "submittedOn": "Ziliwasilishwa",
   "correctionReason": "Mabadiliko yaliyoombwa",
   "collectionUnavailable": "Bado huwezi kuwasilisha taarifa za utambulisho hapa. Unaweza kuendelea kuhifadhi rasimu ya taarifa za awali, kusimamia usalama wa akaunti na kupata msaada.",
-  "taxDocumentsUnavailable": "Huwezi kupakia nyaraka za kodi katika sehemu hii.",
-  "scopeNote": "Uhakiki wa utambulisho ni tofauti na ukaguzi na utiaji saini wa taarifa ya kodi.",
+  "taxDocumentsUnavailable": "Huwezi kupakia nyaraka za tax katika sehemu hii.",
+  "scopeNote": "Uhakiki wa utambulisho ni tofauti na kukagua na kusaini ritani ya tax.",
   "getHelp": "Pata msaada",
   "states": {
-    "not-submitted": { "title": "Taarifa hazijawasilishwa", "description": "Taarifa zako za sasa za utambulisho hazijawasilishwa kwa uhakiki katika jalada hili la uwasilishaji wa kodi." },
+    "not-submitted": { "title": "Taarifa hazijawasilishwa", "description": "Taarifa zako za sasa za utambulisho hazijawasilishwa kwa uhakiki katika jalada hili la tax." },
     "pending": { "title": "Taarifa zinasubiri uhakiki", "description": "Taarifa zako za utambulisho zilizowasilishwa zinasubiri uamuzi." },
     "corrections-requested": { "title": "Mabadiliko yameombwa", "description": "Taarifa zako za utambulisho zilizowasilishwa zinahitaji mabadiliko." },
-    "approved": { "title": "Taarifa zimeidhinishwa", "description": "Taarifa zako za utambulisho zimeidhinishwa kwa jalada hili la uwasilishaji wa kodi." }
+    "approved": { "title": "Taarifa zimeidhinishwa", "description": "Taarifa zako za utambulisho zimeidhinishwa kwa jalada hili la tax." }
   }
 }

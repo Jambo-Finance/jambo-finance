@@ -1,7 +1,7 @@
 {
   "Metadata": {
     "title": "Muhtasari | Jambo Finance",
-    "description": "Anza kujibu maswali kuhusu kodi yako au endelea ulipoishia katika Jambo Finance."
+    "description": "Anza kujibu maswali kuhusu tax yako au endelea ulipoishia katika Jambo Finance."
   },
   "title": "Muhtasari",
   "skipToContent": "Ruka hadi maudhui makuu",
@@ -23,14 +23,14 @@
     "evening": "Habari za jioni"
   },
   "filing": {
-    "title": "Uwasilishaji wa kodi yako",
-    "taxYear": "Mwaka wa kodi",
-    "start": "Anza kujibu maswali kuhusu kodi yako",
-    "finish": "Kamilisha kujibu maswali kuhusu kodi yako",
-    "firstBody": "Anza kwa kujibu maswali kuhusu kundi lako katika taarifa ya kodi, jimbo unaloishi na idadi ya wategemezi. Hifadhi rasimu ili uendelee baadaye.",
+    "title": "Uwasilishaji wako wa tax",
+    "taxYear": "Mwaka wa tax",
+    "start": "Anza kujibu maswali kuhusu tax yako",
+    "finish": "Kamilisha kujibu maswali kuhusu tax yako",
+    "firstBody": "Anza kwa kujibu maswali kuhusu kundi lako katika ritani ya tax, jimbo unaloishi na idadi ya wategemezi. Hifadhi rasimu ili uendelee baadaye.",
     "resumeBody": "Fungua rasimu ili upitie majibu yako au uendelee kujibu.",
-    "resumeTitle": "Unaendelea kujibu maswali kuhusu kodi yako",
-    "reviewAnswers": "Pitia majibu yako kuhusu kodi",
+    "resumeTitle": "Unaendelea kujibu maswali kuhusu tax yako",
+    "reviewAnswers": "Pitia majibu yako kuhusu tax",
     "notStarted": "Bado hujaanza",
     "inProgress": "Unaendelea",
     "nextDependents": "Swali linalofuata linahusu wategemezi.",
@@ -53,8 +53,8 @@
     "count": "{count, plural, =0 {Hakuna rasimu} one {Rasimu moja} other {Rasimu #}}"
   },
   "access": {
-    "opening": "Tunafungua maswali kuhusu kodi yako…",
-    "openFailed": "Hatukuweza kufungua maswali kuhusu kodi yako.",
+    "opening": "Tunafungua maswali kuhusu tax yako…",
+    "openFailed": "Hatukuweza kufungua maswali kuhusu tax yako.",
     "openUnconfirmed": "Hatukuweza kuthibitisha kuwa rasimu yako imefunguliwa.",
     "saveUnconfirmed": "Hatukuweza kuthibitisha kuwa majibu yako yamehifadhiwa. Fungua rasimu yako kisha ujaribu kuhifadhi tena.",
     "unavailable": "Hatukuweza kufungua rasimu zako.",
@@ -82,9 +82,9 @@
       "previous": "Picha iliyotangulia",
       "next": "Picha inayofuata",
       "slides": {
-        "prepare": { "title": "Jiandae kwa msimu wa kuwasilisha kodi", "alt": "Watu wawili wanaangalia daftari na kikokotoo." },
-        "options": { "title": "Tambua nafuu za kodi zinazoweza kukuhusu", "alt": "Mtu mmoja anaonyesha jambo kwenye kompyuta mpakato huku mwingine akiangalia." },
-        "help": { "title": "Jadili maswali yako kuhusu kodi", "alt": "Wanawake wawili wanazungumza wakiwa wameketi kwenye meza karibu na dirisha." }
+        "prepare": { "title": "Jiandae kwa msimu wa tax", "alt": "Watu wawili wanaangalia daftari na kikokotoo." },
+        "options": { "title": "Tambua nafuu za tax zinazoweza kukuhusu", "alt": "Mtu mmoja anaonyesha jambo kwenye kompyuta mpakato huku mwingine akiangalia." },
+        "help": { "title": "Jadili maswali yako kuhusu tax", "alt": "Wanawake wawili wanazungumza wakiwa wameketi kwenye meza karibu na dirisha." }
       }
     }
   }

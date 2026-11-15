@@ -1,8 +1,8 @@
 {
-  "workspace": "Sehemu ya kushughulikia jalada la kodi",
-  "taxYear": "Mwaka wa kodi",
+  "workspace": "Sehemu ya kushughulikia jalada la tax",
+  "taxYear": "Mwaka wa tax",
   "status": "Hali",
-  "caseReference": "Jalada la kodi",
+  "caseReference": "Jalada la tax",
   "workflowStates": {
     "DRAFT": "Rasimu",
     "COLLECTING_DOCUMENTS": "Kukusanya nyaraka",
@@ -46,7 +46,7 @@
   "you": "Wewe",
   "moreMessages": "Pakia ujumbe zaidi",
   "reply": "Jibu lako",
-  "replyPlaceholder": "Andika jibu kuhusu jalada hili la kodi.",
+  "replyPlaceholder": "Andika jibu kuhusu jalada hili la tax.",
   "send": "Tuma jibu",
   "sending": "Inatuma…",
   "replyNotAllowed": "Unahitaji kupewa jukumu la msaada kwa jalada hili kabla ya kujibu. Jipe jukumu hilo ikiwa una ruhusa, au mwombe mwanzilishi akugawie.",

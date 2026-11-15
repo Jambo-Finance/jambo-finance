@@ -1,8 +1,8 @@
 {
   "Metadata": {
     "title": "Jambo Finance",
-    "description": "Maandalizi ya kodi kwa mwongozo binafsi.",
-    "socialImageAlt": "Jambo Finance. Msaada binafsi wa kodi, ukiwa na msaidizi anayekuongoza. Utepe wa zambarau umezunguka folda ya nyaraka kwenye mandhari ya rangi ya pembe za ndovu."
+    "description": "Maandalizi ya tax kwa mwongozo binafsi.",
+    "socialImageAlt": "Jambo Finance. Msaada binafsi wa tax, ukiwa na msaidizi anayekuongoza. Utepe wa zambarau umezunguka folda ya nyaraka kwenye mandhari ya rangi ya pembe za ndovu."
   },
   "Landing": {
     "Hero": {
@@ -36,13 +36,13 @@
       },
       "Begin": {
         "heading": "Mwanzo ulio wazi. Hatua inayofuata yenye manufaa.",
-        "availability": "Ukurasa huu unaeleza hatua tunazopanga za uwasilishaji wa kodi. Ukipewa ruhusa ya kutumia toleo la majaribio, unaweza kujaza taarifa za awali kwa kutumia majibu ya mfano na kuhifadhi rasimu yako. Toleo hili halina orodha za nyaraka, sehemu ya kupakia nyaraka wala sehemu ya kukagua ritani.",
-        "copy": "Fungua na uthibitishe akaunti yako, kisha tueleze kuhusu hali yako ya uwasilishaji wa kodi na kaya yako. Orodha yako inaeleza nyaraka zinazohitajika kwa jalada lako.",
+        "availability": "Ukurasa huu unaeleza hatua tunazopanga za kuwasilisha ritani ya tax. Ukipewa ruhusa ya kutumia toleo la majaribio, unaweza kujaza taarifa za awali kwa kutumia majibu ya mfano na kuhifadhi rasimu yako. Toleo hili halina orodha za nyaraka, sehemu ya kupakia nyaraka wala sehemu ya kukagua ritani.",
+        "copy": "Fungua na uthibitishe akaunti yako, kisha tueleze kuhusu hali yako ya kuwasilisha ritani ya tax na kuhusu kaya yako. Orodha yako inaeleza nyaraka zinazohitajika kwa jalada lako.",
         "note": "Hatua ya ziada ya uthibitishaji husaidia kulinda ufikiaji wa taarifa za mlipakodi. Nyaraka zinazopakiwa hukaguliwa kabla ya kupatikana kwa mapitio.",
         "journeyHeading": "Hatua za kuanza",
         "Household": {
           "question": "Kwa nini tunauliza kuhusu kaya yako?",
-          "answer": "Majibu yako husaidia kuamua maswali yanayofuata na nyaraka zinazohitajika. Chaguo lako la kundi katika taarifa ya kodi (filing status) hupitiwa; kulichagua pekee hakuthibitishi kuwa unastahili."
+          "answer": "Majibu yako husaidia kuamua maswali yanayofuata na nyaraka zinazohitajika. Chaguo lako la kundi katika ritani ya tax (filing status) hupitiwa. Kulichagua pekee hakuthibitishi kuwa unastahili."
         },
         "Steps": {
           "register": {
@@ -55,7 +55,7 @@
           },
           "situation": {
             "heading": "Eleza hali yako",
-            "copy": "Chagua kundi linalokuhusu katika taarifa yako ya Tax (filing status), kisha ujibu maswali kuhusu kaya yako. Majibu yako husaidia kuamua maswali yanayofuata na nyaraka za kuomba."
+            "copy": "Chagua kundi linalokuhusu katika ritani yako ya tax (filing status), kisha ujibu maswali kuhusu kaya yako. Majibu yako husaidia kuamua maswali yanayofuata na nyaraka za kuomba."
           },
           "documents": {
             "heading": "Nyaraka ulizoombwa",
@@ -65,7 +65,7 @@
       },
       "People": {
         "heading": "Unahudumiwa na watu.",
-        "copy": "Mwandaaji hushughulikia jalada lako, na mhakiki hukagua ritani ya kodi iliyoandaliwa. Maombi ya taarifa zaidi hubaki pamoja na nyaraka na hatua zinazofuata zinazohusiana nayo.",
+        "copy": "Mwandaaji hushughulikia jalada lako, na mhakiki hukagua ritani ya tax iliyoandaliwa. Maombi ya taarifa zaidi hubaki pamoja na nyaraka na hatua zinazofuata zinazohusiana nayo.",
         "note": "Unatoa taarifa na kujibu maswali. Timu huandaa, hukagua na hueleza kinachohitaji kushughulikiwa."
       },
       "Support": {
@@ -76,11 +76,11 @@
       },
       "Review": {
         "heading": "Elewa matokeo. Toa maoni yako.",
-        "copy": "Pitia ritani yako yote ya kodi iliyoandaliwa, pamoja na kiasi kilichohakikiwa cha fedha za kurejeshewa au kodi inayodaiwa. Kamilisha idhini na saini zinazohitajika kabla timu haijafanya ukaguzi wa mwisho wa uwasilishaji.",
-        "note": "Hesabu za ritani iliyoandaliwa hutokana na programu za kitaalamu za kodi. Hatua za uwasilishaji ni tofauti na malipo ya fedha za kurejeshewa; ufuatiliaji rasmi hubaki katika jalada lako.",
+        "copy": "Pitia ritani yako yote ya tax iliyoandaliwa, pamoja na kiasi kilichohakikiwa cha fedha za kurejeshewa au tax inayodaiwa. Kamilisha idhini na saini zinazohitajika kabla timu haijafanya ukaguzi wa mwisho wa uwasilishaji.",
+        "note": "Hesabu za ritani iliyoandaliwa hutokana na programu za kitaalamu za tax. Hatua za uwasilishaji ni tofauti na malipo ya fedha za kurejeshewa. Ufuatiliaji rasmi hubaki katika jalada lako.",
         "Scene": {
-          "heading": "Ritani yako ya kodi iliyoandaliwa",
-          "readReturn": "Soma ritani yote ya kodi.",
+          "heading": "Ritani yako ya tax iliyoandaliwa",
+          "readReturn": "Soma ritani yote.",
           "signatures": "Pitia na ukamilishe saini zinazohitajika.",
           "filingFollowUp": "Idhini → Ufuatiliaji wa uwasilishaji"
         }
@@ -99,7 +99,7 @@
           },
           "checklist": {
             "question": "Nitahitaji nyaraka zipi?",
-            "answer": "Orodha yako ya nyaraka hutegemea majibu yako kuhusu uwasilishaji wa kodi na kaya yako, pamoja na mahitaji yaliyopitiwa kwa jalada lako."
+            "answer": "Orodha yako ya nyaraka hutegemea majibu yako kuhusu kuwasilisha ritani ya tax na kuhusu kaya yako, pamoja na mahitaji yaliyopitiwa kwa jalada lako."
           },
           "replacement": {
             "question": "Je, ninaweza kubadilisha hati isiyo wazi?",
@@ -107,7 +107,7 @@
           },
           "filing": {
             "question": "Nini hutokea kabla ya uwasilishaji?",
-            "answer": "Maandalizi na mapitio yanayofanywa na watu hutangulia. Unapitia ritani yote ya kodi iliyoandaliwa na kukamilisha idhini na saini zinazohitajika kabla ya uwasilishaji."
+            "answer": "Maandalizi na mapitio yanayofanywa na watu hutangulia. Unapitia ritani yote ya tax iliyoandaliwa na kukamilisha idhini na saini zinazohitajika kabla ya uwasilishaji."
           }
         }
       },
@@ -117,7 +117,7 @@
         "registrationHelper": "Fungua akaunti yako ili kuanza."
       },
       "Footer": {
-        "description": "Maandalizi ya kodi za Marekani, kwa mwongozo wa watu",
+        "description": "Maandalizi ya tax ya Marekani, kwa mwongozo wa watu",
         "about": "Kuhusu sisi",
         "privacy": "Faragha",
         "terms": "Masharti"

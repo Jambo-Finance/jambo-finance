@@ -70,7 +70,7 @@
           "role": "Historical bounded copy-review receipt; read before extending its scope"
         }
       ],
-      "notes": "This is a retained-token decision, not a universal tax-to-Tax translation rule. It does not approve the surrounding current sentence, every occurrence, new domains or all English loanwords. Native/legal readiness remains separate.",
+      "notes": "Keep the historical heading choice here. For other authored Swahili taxation copy, follow the owner override in swahili-taxation-terms.",
       "reviewStatus": {
         "ownerSelection": "approved_within_evidence_scope",
         "nativeReadiness": "not_inferred",
@@ -82,6 +82,31 @@
         "path": "apps/web/message-catalogs/sw.json",
         "retainedToken": "Tax",
         "meaning": "Token presence verified; surrounding current sentence is not approved by this check"
+      }
+    },
+    {
+      "id": "swahili-taxation-terms",
+      "concept": "Owner terminology override for taxation in Jambo Finance’s Swahili copy",
+      "sourceLocale": "sw-TZ",
+      "targetLocale": "sw-TZ",
+      "source": "kodi",
+      "target": "tax",
+      "scope": {
+        "base": ".",
+        "use": "Use tax or taxes when kodi means taxation in Jambo Finance’s authored Swahili UI, articles, metadata, image text and transactional messages. Use lowercase in running text and normal capitalization in titles."
+      },
+      "evidence": [
+        {
+          "path": "docs/architecture/DEVELOPMENT_HANDOFF.md",
+          "anchorText": "Swahili taxation terminology — November 15",
+          "role": "Owner direction relayed by Public Website & Frontend for Reading Desk and future Swahili copy reviews"
+        }
+      ],
+      "notes": "Use tax for one tax or taxation in general and taxes for multiple taxes. Use ritani ya tax for one return and ritani za tax for multiple returns, with matching Swahili agreement. Ritani alone works when the subject is clear. In Reading Desk, kuwasilisha taarifa yako ya tax retains the earlier phrasing and makes the filing action explicit. Use nyaraka za tax for tax records and mwaka wa tax for one tax year. Keep the return, filing process, case and refund distinct. Retain mandated wording, direct quotations and other meanings of kodi, such as rent. Preserve the established role noun mlipakodi for taxpayer.",
+      "reviewStatus": {
+        "ownerSelection": "approved_within_evidence_scope",
+        "nativeReadiness": "not_inferred",
+        "wholeCatalogApproval": "not_inferred"
       }
     }
   ],

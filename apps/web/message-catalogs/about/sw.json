@@ -1,11 +1,11 @@
 {
   "Metadata": {
     "title": "Kuhusu sisi | Jambo Finance",
-    "description": "Wafahamu waanzilishi wa Jambo Finance na usome kuhusu mpango wetu wa kuandaa ritani binafsi za kodi za Marekani mtandaoni."
+    "description": "Wafahamu waanzilishi wa Jambo Finance na usome kuhusu mpango wetu wa kuandaa ritani za tax za Marekani kwa watu binafsi mtandaoni."
   },
   "Hero": {
     "headline": "Msaada wa Tax unaoeleweka",
-    "supporting": "Waandaaji wawili wa ritani walianzisha Jambo Finance ili kufanya mchakato ueleweke zaidi, huku maswali yako yakipata nafasi."
+    "supporting": "Waandaaji wawili wa ritani za tax walianzisha Jambo Finance ili kufanya mchakato ueleweke zaidi, huku maswali yako yakipata nafasi."
   },
   "HeroImageAlt": "Watu wawili wamekaa pamoja wakiwa na kompyuta mpakato na daftari.",
   "Actions": {
@@ -15,13 +15,13 @@
   "Story": {
     "heading": "Historia yetu",
     "paragraphs": [
-      "Tulianzisha Jambo Finance baada ya kuona jinsi maandalizi ya Tax yalivyoweza kutawanyika kwenye ujumbe wa WhatsApp na kuhitaji ziara za mara kwa mara. Wakati mwingine, haikuwa rahisi kufahamu taarifa zilizohitajika au hatua iliyofikiwa katika maandalizi ya ritani.",
+      "Tulianzisha Jambo Finance baada ya kuona jinsi maandalizi ya tax yalivyoweza kutawanyika kwenye ujumbe wa WhatsApp na kuhitaji ziara za mara kwa mara. Wakati mwingine, haikuwa rahisi kufahamu taarifa zilizohitajika au hatua iliyofikiwa katika maandalizi ya ritani.",
       "Tulitaka huduma ya mtandaoni inayoeleweka, yenye nafasi ya kuuliza maswali na kujua hatua inayofuata. Lengo hilo ndilo linaloongoza mawasiliano na msaada binafsi tunaotoa."
     ]
   },
   "Founders": {
     "heading": "Waanzilishi wa Jambo Finance",
-    "experience": "Kila mwanzilishi ana uzoefu wa miaka mitatu au zaidi wa kuandaa ritani za Tax.",
+    "experience": "Kila mwanzilishi ana uzoefu wa miaka mitatu au zaidi wa kuandaa ritani za tax.",
     "people": [
       {
         "name": "Saint Tarila Brisbe",
@@ -35,16 +35,16 @@
   },
   "Services": {
     "heading": "Ritani tunazopanga kuandaa",
-    "intro": "Tunapanga kuandaa ritani binafsi za kodi za Marekani na kuangalia mahitaji ya kila jalada.",
+    "intro": "Tunapanga kuandaa ritani za tax za Marekani kwa watu binafsi na kuangalia mahitaji ya kila jalada.",
     "items": [
       {
         "id": "personal",
-        "heading": "Ritani binafsi za shirikisho na majimbo",
-        "copy": "Ritani binafsi za serikali ya shirikisho na ritani za majimbo zinazohusu hali yako."
+        "heading": "Ritani za tax za shirikisho na majimbo kwa watu binafsi",
+        "copy": "Ritani za tax za watu binafsi kwa serikali ya shirikisho na ritani za majimbo zinazohusu hali yako."
       },
       {
         "id": "self-employment",
-        "heading": "Ritani za wanaojiajiri",
+        "heading": "Ritani za tax za wanaojiajiri",
         "copy": "Mapato kutokana na kujiajiri, kazi za kujitegemea au za mikataba, pamoja na gharama zinazohusika kwenye Schedule C."
       },
       {
@@ -55,10 +55,10 @@
       {
         "id": "amended-prior",
         "heading": "Marekebisho na ritani za miaka iliyopita",
-        "copy": "Marekebisho ya ritani binafsi na ritani za miaka iliyopita. Uwasilishaji wa kielektroniki hutegemea mwaka na aina ya fomu; baadhi ya ritani hutumwa kwa posta."
+        "copy": "Marekebisho ya ritani za watu binafsi na ritani za miaka ya tax iliyopita. Uwasilishaji wa kielektroniki hutegemea mwaka na aina ya fomu. Baadhi ya ritani hutumwa kwa posta."
       }
     ],
-    "scopeNote": "Huduma hii inalenga ritani binafsi. Ritani tofauti za kampuni au ubia hazijajumuishwa.",
+    "scopeNote": "Huduma hii inalenga ritani za tax za watu binafsi. Ritani za kampuni au ubia hazijajumuishwa.",
     "formContext": {
       "label": "Fomu zinazoweza kuhusika",
       "forms": [
