@@ -832,7 +832,7 @@ async function runStaffPageChecks() {
           '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
           '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
           '@/localization/navigation': { Link: component, usePathname: () => pathname, useRouter: () => router },
-          '@/features/tax-filing-cases/conversation-inbox': { CaseConversationInboxSkeleton: CaseSkeleton },
+          '@/features/tax-filing-cases/conversation-inbox-skeleton': { CaseConversationInboxSkeleton: CaseSkeleton },
           '@/features/tax-filing-cases/conversation-labels': { conversationLabels: { en: {} } },
           '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: {} } },
           '@/lib/route-identifiers': { isUuidV4: value => value === caseId },
@@ -2291,8 +2291,8 @@ async function runStaffPageChecks() {
           },
         };
         const dependencies = { react, 'react/jsx-runtime': jsx, './conversation-list': { CaseConversationList: List },
-          './conversation-workspace': { CaseConversationWorkspace: Workspace }, './conversation-inbox.css': {},
-          '@/components/feedback/skeleton': { Skeleton: () => null } };
+          './conversation-workspace': { CaseConversationWorkspace: Workspace },
+          './conversation-inbox-skeleton': { CaseQueueSkeleton: () => null, CaseThreadSkeleton: () => null } };
         const entry = { exports: {} };
         new Function('module', 'exports', 'require', 'ResizeObserver', 'queueMicrotask', source)(entry, entry.exports, name => {
           assert.ok(Object.hasOwn(dependencies, name), 'Unexpected inbox dependency: ' + name);
@@ -3291,6 +3291,9 @@ async function runStaffWorkspaceDatabaseChecks() {
   const { createStaffWorkspaceFixture, createStaffWorkspaceRuntime, staffWorkspaceSql } = await import('../database/staff-workspace-fixture.mjs');
 
   const { Client, Pool } = createRequire(new URL('../../package.json', import.meta.url))('pg');
+  async function grantApprovalRead(owner, role) {
+    await owner.query(`GRANT SELECT,UPDATE(revision) ON general_support_staff_access TO ${role}`);
+  }
 
   describe('Services', () => {
     const { Headers, Request } = globalThis;
@@ -3430,7 +3433,17 @@ async function runStaffWorkspaceDatabaseChecks() {
         await denied(() => api.entry(recipient.headers, input), 'WORKSPACE_REQUIRED');
         await denied(() => api.entry(staff.headers, { case: { scope: 'manager' } }), 'INVALID_REQUEST');
         const noCaseWork = await person({ role: 'staff' });
-        assert.equal((await api.entry(noCaseWork.headers, input)).case, undefined);
+        await db.query('DELETE FROM staff_access WHERE user_id=$1', [noCaseWork.userId]);
+        await db.query(`INSERT INTO general_support_staff_access(user_id,status,membership_revision)
+          VALUES($1,'active',1)`, [noCaseWork.userId]);
+        const generalOnly = await api.entry(noCaseWork.headers, input);
+        assert.equal(generalOnly.case, undefined);
+        assert.deepEqual(generalOnly.admission.capabilities, {
+          caseConversations: false, manageCaseConversations: false, generalSupport: true, manageGeneralSupport: false,
+        });
+        assert.deepEqual(generalOnly.admission.capabilities, (await api.admission(noCaseWork.headers)).capabilities);
+        await db.query('UPDATE general_support_staff_access SET membership_revision=2 WHERE user_id=$1', [noCaseWork.userId]);
+        assert.equal((await api.entry(noCaseWork.headers, input)).admission.capabilities.generalSupport, false);
         const unassigned = await api.entry(staff.headers, { case: {} });
         assert.equal(unassigned.case.data.scope, 'staff');
         assert.deepEqual(unassigned.case.data.taxFilingCases, []);
@@ -3459,6 +3472,49 @@ async function runStaffWorkspaceDatabaseChecks() {
           SET revoked_at=clock_timestamp(),revoked_by_user_id=$2,revocation_reason='Synthetic entry cleanup'
           WHERE tax_filing_case_id=$1`, [filing.id, adminA.userId]);
         assert.deepEqual((await api.entry(staff.headers, input)).case, { kind: 'conversation', status: 403 });
+      });
+      await t.test('Staff Case entry locks Case eligibility before General approval and returns their committed revocations', async () => {
+        const actor = await person({ role: 'staff', support: true });
+        await db.query(`INSERT INTO general_support_staff_access(user_id,status,membership_revision)
+          VALUES($1,'active',1)`, [actor.userId]);
+        const input = { case: {} };
+        const admitted = await api.entry(actor.headers, input);
+        assert.equal(admitted.case.kind, 'inbox');
+        assert.equal(admitted.admission.capabilities.generalSupport, true);
+
+        const writer = await db.connect();
+        let operation;
+        try {
+          await writer.query('BEGIN');
+          // Intentionally hold the existing Case row directly to exercise the
+          // lock executor. Normal eligibility writers serialize on the user first.
+          await writer.query(`UPDATE staff_access SET status='suspended', revision=revision+1
+            WHERE user_id=$1`, [actor.userId]);
+          operation = runtime.observe(() => api.entry(actor.headers, input));
+          const deadline = Date.now() + 4000;
+          let blocked = false;
+          while (Date.now() < deadline && !blocked) {
+            const statement = operation.queries.find(({ sql }) => /with case_eligibility as materialized/i.test(sql));
+            if (statement) blocked = (await db.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked',
+              [writer.processID, statement.processId])).rows[0].blocked;
+            if (!blocked) await delay(10);
+          }
+          assert.equal(blocked, true);
+          await writer.query('SELECT user_id FROM general_support_staff_access WHERE user_id=$1 FOR UPDATE NOWAIT', [actor.userId]);
+          await writer.query(`UPDATE general_support_staff_access SET status='suspended',revision=revision+1
+            WHERE user_id=$1`, [actor.userId]);
+          await writer.query('COMMIT');
+        } finally {
+          try { await writer.query('ROLLBACK'); } finally { writer.release(); }
+          if (operation) await operation.done;
+        }
+        const read = await operation.done;
+        assert.equal(read.ok, true, read.error?.message);
+        assert.equal(read.value.case, undefined);
+        assert.deepEqual(read.value.admission.capabilities, {
+          caseConversations: false, manageCaseConversations: false, generalSupport: false, manageGeneralSupport: false,
+        });
+        assert.equal(operation.queries.filter(({ sql }) => /\b(?:staff_access|general_support_staff_access)"?\s+where.*for share/is.test(sql)).length, 1);
       });
       await t.test('a bundled Case read can expire at the case lock or after its roster projection', async t => {
         const { rows: [filing] } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
@@ -3591,6 +3647,7 @@ async function runStaffWorkspaceDatabaseChecks() {
         await db.query(`GRANT INSERT,UPDATE ON staff_workspace_invitation,staff_workspace_admin_removal TO ${role}`);
         await db.query(`GRANT INSERT(actor_user_id,actor_session_id,target_user_id,request_id,action,payload_hash,resource_id,revision,reason) ON staff_workspace_event TO ${role}`);
         await db.query(`GRANT INSERT(user_id,status,can_handle_support,revision),UPDATE(status,can_handle_support,revision) ON staff_access TO ${role}`);
+        await grantApprovalRead(db, role);
         const pool = new Pool({ ...db.options, user: role, max: 3 });
         let bounded;
         try {
@@ -4073,6 +4130,7 @@ async function runStaffWorkspaceDatabaseChecks() {
       await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
       await owner.query(`GRANT CONNECT ON DATABASE postgres TO ${role}`);
       for (const statement of buildNeonRuntimeGrantStatements(role, { staffWorkspace: true })) await owner.query(statement);
+      await grantApprovalRead(owner, role);
       pool = new Pool({ ...owner.options, user: role, max: 3 });
       runtime = await createStaffWorkspaceRuntime(pool, { fixtureOwnerPool: owner });
       const services = runtime.createStaffWorkspaceServices();

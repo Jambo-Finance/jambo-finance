@@ -9,9 +9,9 @@ import { accessDenied, accountId, boundedText, changed, handlesSupport, inputObj
 import type { ActorContext, StaffAccess, TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
 import { currentSupportGrant, currentSupportGrantQuery, formatSupportTeamPage, supportFounderEvidence,
   supportTeamPage, supportTeamProjection } from './support-team';
-import { enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
+import { caseEmailDeliveryStates, enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
 import type { CaseReplyNotificationWriter } from './notifications';
-import type { CaseEmailDelivery } from './notification-state';
+import { caseEmailDelivery, type CaseEmailDelivery } from './notification-state';
 
 function messageDto(message: typeof taxFilingCaseMessage.$inferSelect, emailDelivery: CaseEmailDelivery = 'not-requested') {
   return { id: message.id, number: message.messageNumber.toString(), authorUserId: message.authorUserId,
@@ -178,7 +178,9 @@ async function readConversationPage(context: TaxFilingCaseContext, after: bigint
   else if (grantId) access = { kind: 'staff', grantId };
   else if (membershipRevision !== null) access = { kind: 'client', membershipRevision };
   else accessDenied();
-  const page = await readMessagePage(context, after, limit, access.kind === 'client' ? context.actor.userId : undefined);
+  const page = workspaceScope
+    ? await readWorkspaceMessagePage(context, after, limit)
+    : await readMessagePage(context, after, limit, access.kind === 'client' ? context.actor.userId : undefined);
   // Reading/management and each reply mode are independent. These are current
   // UI hints, not credentials; every subsequent mutation rechecks its own grant.
   const internal = access.kind !== 'client';
@@ -194,6 +196,24 @@ function messagePageQuery(context: TaxFilingCaseContext, after: bigint, limit: n
   return context.transaction.select().from(taxFilingCaseMessage).where(and(
     eq(taxFilingCaseMessage.taxFilingCaseId, context.taxFilingCase.id), gt(taxFilingCaseMessage.messageNumber, after),
   )).orderBy(asc(taxFilingCaseMessage.messageNumber)).limit(limit + 1);
+}
+
+/** Caller has admitted an internal viewer under the Case row lock. */
+async function readWorkspaceMessagePage(context: TaxFilingCaseContext, after: bigint, limit: number) {
+  const { transaction } = context;
+  const bounded = transaction.$with('bounded_case_messages').as(messagePageQuery(context, after, limit));
+  const page = transaction.$with('visible_case_messages').as(
+    transaction.select().from(bounded).orderBy(asc(bounded.messageNumber)).limit(limit));
+  // The delivery lookup is confined to the visible page, excluding the
+  // lookahead row. The same transaction still rechecks the session at exit.
+  const rows = await transaction.with(bounded, page).select({
+    message: { id: page.id, taxFilingCaseId: page.taxFilingCaseId, messageNumber: page.messageNumber,
+      authorUserId: page.authorUserId, clientRequestId: page.clientRequestId, body: page.body, createdAt: page.createdAt },
+    deliveryStates: caseEmailDeliveryStates(transaction, context.taxFilingCase.id, page.id),
+    hasMore: sql<boolean>`(SELECT count(*) > ${limit} FROM ${bounded})`,
+  }).from(page).orderBy(asc(page.messageNumber));
+  const messages = rows.map(({ message, deliveryStates }) => messageDto(message, caseEmailDelivery(deliveryStates)));
+  return { messages, nextAfter: rows[0]?.hasMore ? messages.at(-1)!.number : null };
 }
 
 async function readMessagePage(context: TaxFilingCaseContext, after: bigint, limit: number, recipientUserId?: string) {

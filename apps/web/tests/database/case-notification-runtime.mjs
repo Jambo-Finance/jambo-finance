@@ -133,7 +133,8 @@ export async function prepareCaseNotificationMail({ owner, runtimeRole }, option
     async function close() { if (ended) return; ended = true; await workerPool.end(); deliveryKey.fill(0); }
     return { liveEmail: false, engine, services, repository, processor, workerPool, workerRole,
       deliveryKey, captured, safeLogs, setTransport(value) { assert.equal(typeof value, 'function'); transport = value; },
-      runtimeOptions: { caseNotifications: { enqueueCaseReplyNotification: writer, readCaseEmailDelivery: services.readCaseEmailDelivery } },
+      runtimeOptions: { caseNotifications: { enqueueCaseReplyNotification: writer,
+        readCaseEmailDelivery: services.readCaseEmailDelivery, caseEmailDeliveryStates: services.caseEmailDeliveryStates } },
       async connect() {}, step, inspect, close };
   } catch (error) {
     if (workerPool) await workerPool.end(); deliveryKey.fill(0); throw error;

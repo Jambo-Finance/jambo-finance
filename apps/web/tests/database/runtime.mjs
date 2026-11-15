@@ -12,6 +12,7 @@ const appDirectory = fileURLToPath(new URL('../../', import.meta.url));
 const appRequire = createRequire(path.join(appDirectory, 'package.json'));
 const typescript = appRequire('typescript');
 const { drizzle } = appRequire('drizzle-orm/node-postgres');
+const { sql } = appRequire('drizzle-orm');
 const { drizzleAdapter } = appRequire('better-auth/adapters/drizzle');
 const { betterAuth } = appRequire('better-auth/minimal');
 const { Headers } = globalThis;
@@ -39,6 +40,7 @@ const sourceNames = [
   'server/tax-filing-cases/session-access',
   'server/tax-filing-cases/creation',
   'server/tax-filing-cases/conversations',
+  'server/tax-filing-cases/notification-state',
   'server/tax-filing-cases/case-lists',
   'server/tax-filing-cases/support-team',
   'server/tax-filing-cases/conversation-operations',
@@ -173,6 +175,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
         return caseNotifications ?? {
           enqueueCaseReplyNotification: async () => 'not-requested',
           readCaseEmailDelivery: async () => new Map(),
+          caseEmailDeliveryStates: () => sql`ARRAY[]::text[]`,
         };
       }
       if (loaded.has(filename)) return loaded.get(filename).exports;
@@ -315,6 +318,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       ...load(path.join(appDirectory, 'src/server/staff-session/founder-evidence.ts')),
       assertCurrentSupportStaff,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
+      readWorkspaceEntry: loadNamed('server/staff-workspace/access').readWorkspaceEntry,
       createCaseConversationOperations,
       recheckTaxFilingCaseSessionAccess,
       caseRoutes, caseRequestOrigin: origin,

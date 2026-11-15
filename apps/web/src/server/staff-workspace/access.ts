@@ -4,13 +4,14 @@ import { APIError, isAPIError } from 'better-auth/api';
 import { and, asc, eq, getTableColumns, gt, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
+import { generalSupportStaffAccess } from '../../database/general-support';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { staffAccess } from '../../database/staff-access';
 import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
 import { lockResourceSessionAccess, recheckSessionAccess } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
-import { readGeneralSupportCapabilities } from '../general-support/capabilities';
+import { readGeneralSupportCapabilities, type GeneralSupportApproval } from '../general-support/capabilities';
 import type { ActorContext, StaffAccess } from '../tax-filing-cases/transactions';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
@@ -143,7 +144,48 @@ export async function withWorkspaceActor<Result>(headers: Headers, options: {
 
 export async function lockWorkspaceCaseEligibility(transaction: WorkspaceTransaction, userId: string) {
   const [eligibility] = await transaction.select().from(staffAccess).where(eq(staffAccess.userId, userId)).for('share');
+  return activeCaseEligibility(eligibility);
+}
+
+function activeCaseEligibility(eligibility: StaffAccess | undefined) {
   return eligibility?.status === 'active' && eligibility.canHandleSupport ? eligibility : null;
+}
+
+type CaseEligibilityRow = Omit<StaffAccess, 'createdAt' | 'updatedAt'> & {
+  createdAt: string; updatedAt: string;
+};
+
+async function lockStaffCaseEntryEligibility(transaction: WorkspaceTransaction, userId: string) {
+  // Workspace already holds the shared user and membership locks. Eligibility
+  // writers take the conflicting user lock before either eligibility row. Match
+  // each row by identity only so FOR SHARE reprojects a concurrently updated row.
+  // The approval's scalar lookup waits on the Case row first, even if the Case
+  // row is absent. Absence still allows an independent General Support approval.
+  const { rows: [row] } = await transaction.execute<
+    (CaseEligibilityRow | { userId: null }) & { generalApproval: GeneralSupportApproval | null }
+  >(sql`
+    WITH case_eligibility AS MATERIALIZED (
+      SELECT ${staffAccess.userId} AS "userId", ${staffAccess.status} AS status,
+        ${staffAccess.canHandleSupport} AS "canHandleSupport", ${staffAccess.canManageSupport} AS "canManageSupport",
+        ${staffAccess.revision} AS revision, ${staffAccess.createdAt} AS "createdAt", ${staffAccess.updatedAt} AS "updatedAt"
+      FROM ${staffAccess} WHERE ${staffAccess.userId}=${userId} FOR SHARE
+    ), general_approval AS MATERIALIZED (
+      SELECT ${generalSupportStaffAccess.userId} AS user_id, ${generalSupportStaffAccess.status} AS status,
+        ${generalSupportStaffAccess.membershipRevision} AS membership_revision
+      FROM ${generalSupportStaffAccess}
+      WHERE ${generalSupportStaffAccess.userId}=coalesce((SELECT "userId" FROM case_eligibility), ${userId})
+      FOR SHARE
+    )
+    SELECT case_eligibility.*, (SELECT jsonb_build_object('userId', user_id, 'status', status,
+      'membershipRevision', membership_revision) FROM general_approval) AS "generalApproval"
+    FROM (VALUES (true)) AS anchor(present) LEFT JOIN case_eligibility ON true
+  `);
+  if (row.userId === null) return { eligibility: null, generalApproval: row.generalApproval };
+  // Raw Drizzle execution returns the PostgreSQL timestamp representations.
+  const { generalApproval, createdAt, updatedAt, ...eligibility } = row;
+  return { eligibility: activeCaseEligibility({ ...eligibility,
+    createdAt: new Date(createdAt), updatedAt: new Date(updatedAt),
+  }), generalApproval };
 }
 
 async function readAdmission(
@@ -151,12 +193,15 @@ async function readAdmission(
   binding: CurrentSessionBinding,
   membership: Membership,
   lockedViewer?: ViewerIdentity,
+  caseEntry = false,
 ) {
   const viewer = lockedViewer ?? (await transaction.select(viewerIdentityColumns)
     .from(user).where(eq(user.id, binding.userId)))[0];
   if (!viewer) fail('WORKSPACE_REQUIRED');
-  const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
-  const generalSupport = await readGeneralSupportCapabilities(transaction, membership);
+  const locked = caseEntry && membership.role === 'staff'
+    ? await lockStaffCaseEntryEligibility(transaction, binding.userId) : undefined;
+  const eligibility = locked ? locked.eligibility : await lockWorkspaceCaseEligibility(transaction, binding.userId);
+  const generalSupport = await readGeneralSupportCapabilities(transaction, membership, locked?.generalApproval);
   const admission: Omit<WorkspaceAdmission, 'sessionPolicy'> = {
     viewer: { ...viewer, sessionId: binding.sessionId, fullName: viewer.fullName.trim() || null },
     membership: { role: membership.role, state: 'active', revision: membership.revision },
@@ -245,7 +290,7 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
   return withWorkspaceRead(headers, async ({ transaction, binding, viewer, membership, session }) => {
     const initial = await session.readStatus();
     if (initial.reason !== null) return { sessionPolicy: initial, admission: null };
-    const { admission, eligibility } = await readAdmission(transaction, binding, membership, viewer);
+    const { admission, eligibility } = await readAdmission(transaction, binding, membership, viewer, readCase !== undefined);
     const caseRead = !readCase || !eligibility ? undefined : await readEntryCase(readCase, { transaction, actor: binding,
       async assertSessionAccess() { await session.assertCurrent(); },
     }, eligibility, admission.capabilities.manageCaseConversations ? 'manager' : 'staff');

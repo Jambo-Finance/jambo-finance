@@ -51,8 +51,12 @@ export async function createStaffWorkspaceFixture() {
   const statements = (await readFile(path.join(app, 'migrations/drafts/staff-workspace.sql'), 'utf8'))
     .split('--> statement-breakpoint').map(value => value.trim()).filter(Boolean);
   for (const statement of statements) assert.match(statement, /^CREATE (TABLE|(?:UNIQUE )?INDEX)/);
+  const approvalStatements = (await readFile(path.join(app, 'migrations/0011_general_support.sql'), 'utf8'))
+    .split('--> statement-breakpoint').map(value => value.trim())
+    .filter(statement => /^(?:CREATE|ALTER) TABLE "general_support_staff_access"\s/.test(statement));
+  assert.equal(approvalStatements.length, 2);
   const fixture = await createFixture();
-  try { for (const statement of statements) await fixture.pool.query(statement); return fixture; }
+  try { for (const statement of [...statements, ...approvalStatements]) await fixture.pool.query(statement); return fixture; }
   catch (error) { await fixture.close(); throw error; }
 }
 
@@ -60,12 +64,6 @@ export async function createStaffWorkspaceRuntime(pool, options) {
   const runtime = await createRuntime(pool, options);
   try {
     const replacements = new Map([
-      // This retained Workspace unit fixture intentionally has the pre-G1b
-      // schema. General-support admission is exercised with the real helper and
-      // real tables in general-support integration tests, never through this seam.
-      [file('server/general-support/capabilities'), { readGeneralSupportCapabilities: async (_transaction, membership) => ({
-        generalSupport: membership.role === 'admin', manageGeneralSupport: membership.role === 'admin',
-      }) }],
       [file('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: runtime.selectApplicationSessionPolicy }],
       [file('server/staff-session/founder-evidence'), runtime],
       [file('server/database'), { getDatabase: () => runtime.database }],
@@ -75,7 +73,7 @@ export async function createStaffWorkspaceRuntime(pool, options) {
       [file('server/tax-filing-cases/conversations'), runtime],
     ]);
     const names = ['database/authentication', 'database/staff-access', 'database/audit-events',
-      'database/tax-filing-cases', 'database/staff-workspace',
+      'database/tax-filing-cases', 'database/staff-workspace', 'database/general-support', 'server/general-support/capabilities',
       'server/staff-workspace/contracts', 'server/staff-workspace/validation',
       'server/staff-workspace/access', 'server/staff-workspace/services', 'server/staff-workspace/http-handler'];
     const load = await loader(names, replacements);

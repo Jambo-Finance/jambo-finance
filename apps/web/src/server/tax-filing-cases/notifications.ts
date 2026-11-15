@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, ne, notExists, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, ne, notExists, sql, type SQLWrapper } from 'drizzle-orm';
 import { enqueueCaseReply, enqueueCaseSupportQueueNotice, fromDrizzle } from '@jambo-finance/mail/queue';
 import { mailDelivery } from '@jambo-finance/mail/delivery-schema';
 import { canonicalEmail, canonicalOrigin } from '@jambo-finance/mail/config';
@@ -103,15 +103,26 @@ export const enqueueCaseReplyNotification: CaseReplyNotificationWriter = async (
   } finally { deliveryKey.fill(0); }
 };
 
+function caseReplyDeliveries(taxFilingCaseId: string, recipientUserId?: string) {
+  return and(eq(mailDelivery.kind, 'case-reply'), eq(mailDelivery.taxFilingCaseId, taxFilingCaseId),
+    recipientUserId === undefined ? undefined : eq(mailDelivery.requesterUserId, recipientUserId));
+}
+
+/** Project only delivery states for an admitted Workspace message row. */
+export function caseEmailDeliveryStates(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, messageId: SQLWrapper) {
+  const states = transaction.select({ state: mailDelivery.state }).from(mailDelivery)
+    .where(and(caseReplyDeliveries(taxFilingCaseId), eq(mailDelivery.caseMessageId, messageId)));
+  return sql<string[]>`ARRAY(${states})`;
+}
+
 /** Client reads select only their own email copy. Staff sees aggregate progress
  * after its independent case authorization, with no addresses/provider IDs. */
 export async function readCaseEmailDelivery(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string,
   messageIds: readonly string[], recipientUserId?: string): Promise<Map<string, CaseEmailDelivery>> {
   if (!messageIds.length) return new Map();
   const rows = await transaction.select({ messageId: mailDelivery.caseMessageId, state: mailDelivery.state })
-    .from(mailDelivery).where(and(eq(mailDelivery.kind, 'case-reply'),
-      eq(mailDelivery.taxFilingCaseId, taxFilingCaseId), inArray(mailDelivery.caseMessageId, [...messageIds]),
-      recipientUserId === undefined ? undefined : eq(mailDelivery.requesterUserId, recipientUserId)));
+    .from(mailDelivery).where(and(caseReplyDeliveries(taxFilingCaseId, recipientUserId),
+      inArray(mailDelivery.caseMessageId, [...messageIds])));
   const groups = new Map<string, string[]>();
   for (const row of rows) if (row.messageId) {
     const group = groups.get(row.messageId) ?? []; group.push(row.state); groups.set(row.messageId, group);

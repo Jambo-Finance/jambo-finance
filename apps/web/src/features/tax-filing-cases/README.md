@@ -463,6 +463,130 @@ Historical exact-source receipts, patches, captures and recovery materials
 remain referenced evidence. The execution board records current decisions and
 commit windows. [Case handoff](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board).
 
+### November 15, 2026 · Staff Case Desk with a full first page
+
+`988a748` combines queue discovery and ordered Case locks. The next SQL
+statement rechecks assignment using a fresh snapshot. Its mounted race test
+proves a revocation during the lock wait returns a private 409 and the retry
+finds an empty page. `139b801` overlaps protected queue and detail requests
+and adopts their results under the exact current Staff admission. Exact tracked
+`054aa65` passed 11 mounted Staff route, 38 inbox and 29 Support team tests.
+
+Headless Chromium opened pinned Next.js 16.4.5 in development mode over
+loopback with restricted access to disposable PostgreSQL 17.11. The fixture had
+26 assigned cases, one unassigned control and 26 messages. Each profile used
+three warm-ups and 20 timed opens and native tab returns, with HTTP cache off.
+Each desktop response proved the first 25 case and message IDs in order.
+Untimed cursor reads returned message 26 and only the remaining authorized
+queue rows. Hidden tabs removed private content while retaining empty skeletons.
+Narrow layouts issued zero queue calls and verified message continuation.
+
+| Profile | Direct p50 / p95 / maximum | Tab return p50 / p95 / maximum |
+| --- | --- | --- |
+| Staff 1440 × 900, both panes | 1.423 / 2.136 / 2.146 s | 0.077 / 0.126 / 0.142 s |
+| Admin 1440 × 900, both panes | 1.322 / 2.030 / 2.861 s | 0.056 / 0.114 / 0.141 s |
+| Staff 393 × 852, thread | 1.160 / 1.406 / 1.522 s | 0.067 / 0.098 / 0.132 s |
+| Admin 393 × 852, thread | 1.350 / 1.686 / 1.907 s | 0.058 / 0.086 / 0.090 s |
+
+All listed samples passed browser and access assertions. An earlier desktop
+cohort produced an Admin direct p95 of 3.143 s and stopped tab returns because
+the probe counted decorative skeleton rows. On the corrected run the slow
+Staff opens waited about 2 s to dispatch the first Case request. The Admin
+tail similarly varied before dispatch. Staff received the startup trace. The
+runs exercised the committed queue and access checks. The warm Ohio Neon result with a
+one-thread, one-queue-row fixture was 1.902 s direct and 1.709 s on real return
+at p95. [Prior Neon receipt](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#staff-case-real-tab-return-neon-2026-11-14).
+
+Two private startup comparisons kept the same fixture and 20 attempts per
+flow and desktop profile. Deferring reauthentication code gave 2.626 s Staff
+and 2.405 s Admin direct p95, above the matching 2.136/2.030 s baseline. Moving
+the existing skeleton to a leaf module reduced the encoded development Staff
+layout chunk from 1,174,167 to 1,100,032 bytes. Against its separate baseline,
+direct p95 changed from 2.099 to 1.451 s for Staff and 1.173 to 1.413 s for
+Admin. Return p95 changed from 0.086 to 0.128 s and 0.080 to 0.106 s. All
+browser attempts, 34 Staff Workspace checks and 78 Staff Case detail checks
+passed on the skeleton candidate. The longest baseline downloads ended at the
+shared Next development script. The reauthentication experiment stayed private.
+
+At 03:08–03:14 Pacific, the shared Ohio branch supplied an isolated database
+and restricted verified-TLS pool for each arm. Each arm used PostgreSQL 18.7,
+the same synthetic 26-case/26-message fixture shape and the same cache-off
+1440 × 900 Staff browser profile. The baseline was `054aa65`. The candidate
+added only the skeleton extraction, the Frame import and the two named test
+fixture updates. Its patch SHA-256 began `7e833bcfa24a`.
+
+| Warm ordinary Staff on Ohio Neon | Baseline p50 / p95 / maximum | Skeleton split p50 / p95 / maximum |
+| --- | --- | --- |
+| Direct, thread | 2.412 / 3.066 / 3.167 s | 2.405 / 2.489 / 2.822 s |
+| Direct, both panes | 2.413 / 3.066 / 3.167 s | 2.405 / 2.489 / 2.822 s |
+| Real tab return, both panes | 1.670 / 1.697 / 1.860 s | 1.667 / 1.726 / 1.739 s |
+
+Every row represents 20 timed attempts per arm and zero browser failures.
+Timed responses matched the exact active Staff session and all 25 ordered
+first-page rows. The 26th authorized Case and message returned through the
+normal cursors. The unassigned Case stayed outside Staff's results. Each real
+tab return required the private panes to disappear on hide and to reload
+under fresh admission. The direct candidate met the three-second goal.
+Direct remains above the project two-second target. First request dispatch
+p95 stayed near 0.8 s while the direct thread handler changed from 2.304 to
+1.658 s p95. The layout bytes show the module effect directly. The browser
+timings include run-to-run variability in both handlers.
+
+Staff released the narrow source window. The current working copy now uses the
+Case skeleton module from the Staff pending-page shell and the live Inbox.
+The composed Staff Workspace suite passed 52 checks, Case detail passed 80,
+and Web TypeScript passed. The hosted timings apply to the isolated baseline
+and candidate above. The integration follows the existing Staff checkpoint.
+
+The Case app, browsers and both restricted/owner pools had closed by 03:14:38
+Pacific, and the local synthetic manifests were removed. Monorepo received
+the Account handoff. The matched Admin and narrow Ohio profiles remain open.
+The shared branch owner retains responsibility for child branch and fixture
+database removal after the remaining benchmark windows. The two Case arms
+recorded zero mail jobs. The temporary app, dependency copy and mixed server
+logs were removed after extracting the timed evidence. [Shared Neon window](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#application-performance-priority-work) · [Timed samples and source pins](../../../../../docs/output/.tmp/staff-case-representative.sPaNOagP/receipt.json).
+
+### November 15, 2026 · Staff Case direct-open follow-up
+
+Both arms pinned `5ebd823` and the existing Case skeleton split. The private
+candidate keeps the Staff eligibility rows in Case-before-General lock order
+and reads them in one statement. The bounded thread read projects delivery
+states for the 25 visible messages in the same statement. Message 26 remains
+the paging sentinel. The final session check, per-client delivery mapping,
+and separate fallback and polling paths use their existing contracts.
+
+The matched Turbopack comparison used headless Chromium, cache disabled,
+1440 × 900, and the same synthetic fixture shape on disposable Unix-socket
+PostgreSQL 17.11. Each arm and flow had three warm-ups followed by 20 timed
+attempts and zero failures. The separate delay diagnostic added 84 ms after
+each successful SQL statement. Hosted Neon timing awaits an authorized
+disposable fixture.
+
+| Both-pane timing | Baseline p50 / p95 / maximum | Combined p50 / p95 / maximum |
+| --- | --- | --- |
+| Socket direct | 0.343 / 0.381 / 0.457 s | 0.355 / 0.393 / 0.515 s |
+| Socket real return | 0.065 / 0.108 / 0.139 s | 0.060 / 0.096 / 0.102 s |
+| Added delay direct | 1.928 / 2.053 / 2.179 s | 1.643 / 1.689 / 1.689 s |
+| Added delay real return | 1.648 / 1.667 / 1.673 s | 1.465 / 1.501 / 1.503 s |
+
+The trace counted 18 → 16 thread statements and 16 → 15 queue statements.
+In the delayed direct cohort, the p95 to first dispatch was 0.324 → 0.216 s,
+from dispatch to the later guarded response was 1.731 → 1.411 s, and from
+that response to usable panes was 0.071 → 0.080 s. Browser startup varied
+across runs. Webpack showed a roughly 0.27 s median gap between the last
+script and dispatch. The comparable Turbopack gap was roughly 0.04 s. A
+layout-effect kickoff was ruled out because development effect replay can
+abort and duplicate the first read.
+
+Native tests passed for Staff Workspace (47), mounted Staff Case routes (11),
+and Case notifications (15), including the two eligibility revocations, the
+ordered-lock wait, both expiry checkpoints, exact delivery states and the
+continuation. TypeScript and scoped source lint passed. Narrow socket runs
+had zero queue requests and reached the thread at 0.262 s direct and 0.060 s
+on real return at p95, with 20 attempts and zero failures each. The app and
+fixture sessions closed. The private patches and sanitized timing receipt
+remain available for the next hosted comparison. [Timed samples and source pins](../../../../../docs/output/.tmp/staff-case-direct-subtwo.Sd5H3TP4/receipt.json).
+
 Source renames do not rerun those results or select a visual. Physical passkeys,
 assistive technology, native language, live mail, real staff provisioning,
 application shell/portal, whole-host memory and deployment remain separate checks.

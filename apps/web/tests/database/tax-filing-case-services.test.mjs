@@ -5120,7 +5120,33 @@ describe('Case notifications', () => {
     await t.test('worker acceptance purges derived payload, repeat job acknowledgement does not send again, UI progress exposes no recipient metadata', async () => {
       const filing = await newCase(); const saved = await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
       const rows = await deliveries(filing), calls = mail.captured.length;
-      for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'accepted');
+      const firstCopy = rows.find(row => row.requester_user_id === client.userId);
+      const secondCopy = rows.find(row => row.requester_user_id === spouse.userId);
+      assert.equal((await mail.processor(firstCopy.id)).state, 'accepted');
+      await owner.query(`INSERT INTO tax_filing_case_message(tax_filing_case_id,message_number,author_user_id,client_request_id,body)
+        SELECT $1,n,$2,gen_random_uuid(),'Synthetic bounded history ' || n FROM generate_series(2,26) AS n`,
+      [filing.id, client.userId]);
+      await owner.query('UPDATE tax_filing_case SET last_message_number=26 WHERE id=$1', [filing.id]);
+      const initial = runtime.observe(() => runtime.readWorkspaceEntry(staff.headers, { case: { taxFilingCaseId: filing.id } }));
+      const projected = await initial.done;
+      assert.equal(projected.ok, true, projected.error?.message);
+      const workspace = projected.value.case.data.workspace;
+      assert.equal(workspace.messages.length, 25);
+      assert.equal(workspace.nextAfter, '25');
+      assert.equal(workspace.messages[0].id, saved.id);
+      assert.equal(workspace.messages[0].emailDelivery, 'queued', 'The second recipient still has a pending copy');
+      assert.ok(workspace.messages.slice(1).every(message => !Object.hasOwn(message, 'emailDelivery')));
+      const pageReads = initial.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
+      assert.equal(pageReads.length, 1);
+      assert.match(pageReads[0].sql, /visible_case_messages/);
+      for (const row of rows) assert.ok(!JSON.stringify(workspace).includes(row.recipient_email) && !JSON.stringify(workspace).includes(row.id));
+      assert.equal((await runtime.readClientCaseConversation(client.headers, { taxFilingCaseId: filing.id, ...binding(client) }))
+        .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'accepted');
+      assert.equal((await runtime.readClientCaseConversation(spouse.headers, { taxFilingCaseId: filing.id, ...binding(spouse) }))
+        .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'queued');
+      assert.equal((await runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.id, after: '25' }, policy))
+        .messages[0].number, '26');
+      assert.equal((await mail.processor(secondCopy.id)).state, 'accepted');
       assert.equal(mail.captured.length, calls + 2);
       for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'already-terminal');
       assert.equal(mail.captured.length, calls + 2);

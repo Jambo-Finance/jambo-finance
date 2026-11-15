@@ -3,7 +3,7 @@
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
-import { CaseConversationInboxSkeleton } from '@/features/tax-filing-cases/conversation-inbox';
+import { CaseConversationInboxSkeleton } from '@/features/tax-filing-cases/conversation-inbox-skeleton';
 import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
 import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import { isUuidV4 } from '@/lib/route-identifiers';
