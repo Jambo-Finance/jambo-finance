@@ -15,14 +15,14 @@ export function createConversationListController(port: ConversationListOperation
   const listeners = new Set<() => void>();
   function update(next: ConversationListState) { state = next; for (const listener of listeners) listener(); }
   function cancel() { epoch++; request?.abort(); request = undefined; }
-  async function load(scope: ConversationListScope, next?: ConversationListCursor) {
+  async function load(scope: ConversationListScope, next?: ConversationListCursor, read = port.list) {
     cancel(); const generation = epoch; const current = request = new AbortController();
     cursor = next;
     options.onConceal?.();
     if (epoch !== generation || current.signal.aborted) return;
     update(empty('loading', scope));
     try {
-      const page = await port.list({ scope, cursor: next }, current.signal);
+      const page = await read({ scope, cursor: next }, current.signal);
       if (epoch !== generation || current.signal.aborted) return;
       if (page.scope !== scope || !page.viewerUserId) throw new Error('Invalid list response.');
       if (viewer !== null && viewer !== page.viewerUserId) {
@@ -50,7 +50,7 @@ export function createConversationListController(port: ConversationListOperation
   return {
     getSnapshot: () => state,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    open: (scope: ConversationListScope = 'staff') => load(scope),
+    open: (scope: ConversationListScope = 'staff', read?: ConversationListOperations['list']) => load(scope, undefined, read),
     refresh: () => load(state.scope, cursor),
     nextPage: () => state.phase === 'ready' && state.nextCursor ? load(state.scope, state.nextCursor) : Promise.resolve(),
     firstPage: () => load(state.scope),

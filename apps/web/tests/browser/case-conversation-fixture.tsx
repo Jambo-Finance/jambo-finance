@@ -265,11 +265,11 @@ export default function TaxFilingWorkspaceFixture() {
   const [locale, setLocale] = useState<'en' | 'sw'>('en');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [slow, setSlow] = useState(false);
+  const [visible, setVisible] = useState(true);
+  const [admissionEpoch, setAdmissionEpoch] = useState(1);
   const [reviewNotice, setReviewNotice] = useState('Synthetic data only. No messages leave this browser.');
   const controller = useMemo(() => createConversationController(engine.port), [engine]);
-  const listController = useMemo(() => createConversationListController(engine.listPort, {
-    onConceal: () => controller.conceal(), onViewerChanged: () => controller.invalidate(),
-  }), [controller, engine]);
+  const listController = useMemo(() => createConversationListController(engine.listPort), [engine]);
   // Subscribe only to keep the visible fixture counters current. These do not
   // confer admission or replace the real stores used by the inbox.
   useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getSnapshot);
@@ -279,23 +279,26 @@ export default function TaxFilingWorkspaceFixture() {
     if (controller.getSnapshot().taxFilingCaseId === id) await controller.refresh();
     else await controller.open(id);
   }, [controller]);
+  const loadList = useCallback(async () => {
+    const { phase } = listController.getSnapshot();
+    if (phase !== 'ready' && phase !== 'loading') await listController.open(viewer === 'founder' ? 'manager' : 'staff');
+  }, [listController, viewer]);
 
   useEffect(() => {
-    controller.invalidate();
-    engine.controls.configure({ viewer, revoked: false, sessionExpired: false });
-    void listController.open(viewer === 'founder' ? 'manager' : 'staff');
     function visibility() {
-      if (document.visibilityState === 'hidden') listController.conceal();
-      else void listController.refresh();
+      const shown = document.visibilityState !== 'hidden';
+      if (!shown) { listController.conceal(); controller.conceal(); }
+      setVisible(shown);
     }
     document.addEventListener('visibilitychange', visibility);
+    visibility();
     // Conceal aborts pending work and permits Strict Mode's setup/cleanup replay.
     // No permanent dispose is used for that development-only lifecycle replay.
     return () => {
       document.removeEventListener('visibilitychange', visibility);
       listController.conceal(); controller.conceal();
     };
-  }, [controller, engine, listController, viewer]);
+  }, [controller, listController]);
   useEffect(() => { document.documentElement.lang = locale === 'sw' ? 'sw-TZ' : 'en'; }, [locale]);
   useEffect(() => { document.documentElement.dataset.theme = theme; }, [theme]);
   useEffect(() => { engine.controls.configure({ delayMs: slow ? 1800 : 180 }); }, [engine, slow]);
@@ -303,6 +306,17 @@ export default function TaxFilingWorkspaceFixture() {
   function nextFailure(value: Failure, message: string) {
     engine.controls.configure({ nextFailure: value });
     setReviewNotice(message);
+  }
+
+  function changeViewer(value: Viewer) {
+    listController.invalidate(); controller.invalidate();
+    engine.controls.configure({ viewer: value, revoked: false, sessionExpired: false });
+    setViewer(value);
+  }
+
+  function reread() {
+    listController.conceal(); controller.conceal();
+    setAdmissionEpoch(previous => previous + 1);
   }
 
   return <>
@@ -314,7 +328,7 @@ export default function TaxFilingWorkspaceFixture() {
     <aside data-workspace-review-controls aria-label='Synthetic browser review controls' style={reviewStyle}>
       <p style={{ margin: '0 0 12px', fontWeight: 700 }}>Jambo Finance · browser review · synthetic data</p>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px 20px' }}>
-        <label>Review actor <select value={viewer} onChange={(event) => setViewer(event.target.value as Viewer)}>
+        <label>Review actor <select value={viewer} onChange={(event) => changeViewer(event.target.value as Viewer)}>
           <option value='founder'>Founder — Maya Mbeki</option>
           <option value='staff'>Assigned staff — Amina Wanjiku</option>
           <option value='client'>Client-only access — rejected by staff UI</option>
@@ -346,9 +360,9 @@ export default function TaxFilingWorkspaceFixture() {
           <button type='button' onClick={() => { engine.controls.configure({ revoked: true }); listController.invalidate(); controller.invalidate();
             setReviewNotice('Current synthetic case access is revoked.'); }}>Revoke current access</button>
           <button type='button' onClick={() => { engine.controls.configure({ sessionExpired: true });
-            void listController.refresh(); setReviewNotice('The next read is denied as an expired synthetic session.'); }}>Expire session</button>
+            reread(); setReviewNotice('The next read is denied as an expired synthetic session.'); }}>Expire session</button>
           <button type='button' onClick={() => { engine.controls.configure({ revoked: false, sessionExpired: false, nextFailure: null });
-            void listController.firstPage(); setReviewNotice('Synthetic current access restored.'); }}>Restore review access</button>
+            reread(); setReviewNotice('Synthetic current access restored.'); }}>Restore review access</button>
         </div>
       </details>
       <p role='status' style={{ margin: '12px 0 0', fontSize: 14 }}>{reviewNotice}</p>
@@ -360,8 +374,8 @@ export default function TaxFilingWorkspaceFixture() {
     <div style={reviewStyle}>
       <CaseConversationInbox conversations={listController} conversation={controller}
         labels={conversationLabels[locale]} listLabels={conversationListLabels[locale]} locale={locale}
-        selectedId={caseId} viewerUserId={viewerIds[viewer]} admissionEpoch={viewer === 'founder' ? 1 : viewer === 'staff' ? 2 : 3}
-        active={viewer !== 'client'} onOpen={openConversation} onSelect={setCaseId}
+        selectedId={caseId} viewerUserId={viewerIds[viewer]} admissionEpoch={admissionEpoch}
+        active={visible && viewer !== 'client'} onLoadList={loadList} onOpen={openConversation} onSelect={setCaseId}
         backNavigation={blocked => <Button className='conversation-inbox-back' variant='secondary' disabled={blocked}
           aria-label={conversationLabels[locale].phoneActions.backToConversations}
           onClick={() => setCaseId(undefined)}>

@@ -139,6 +139,16 @@ type OperationOptions = TaxFilingCaseOperationPolicy & {
   authorizeManagement?: (context: ActorContext & { staff: ReadonlyMap<string, StaffAccess> }) => Promise<void>;
 };
 
+/** The caller already holds its user/session locks and any earlier-order Staff locks. */
+export async function lockTaxFilingCase(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, write: boolean) {
+  const [filing] = await transaction.select({
+    id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
+    workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
+  }).from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId)).for(write ? 'update' : 'share');
+  if (!filing) accessDenied();
+  return filing;
+}
+
 // No request principal or credential can be supplied through operation input.
 export async function withTaxFilingCase<T>(
   headers: Headers,
@@ -183,12 +193,7 @@ export async function withTaxFilingCase<T>(
       // Authorize management before a changed lock-target snapshot can reveal a
       // conflict. This callback uses the actor/staff locks already held.
       await options.authorizeManagement?.({ ...actor, staff });
-      const [filing] = await transaction.select({
-        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
-        workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
-      }).from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId))
-        .for(options.write ? 'update' : 'share');
-      if (!filing) accessDenied();
+      const filing = await lockTaxFilingCase(transaction, taxFilingCaseId, options.write);
       await assertSessionAccess(); // Expiry may have occurred while waiting for domain locks.
       if (options.includeSupportGrantOwners) {
         const currentSupportGrants = await transaction.select({

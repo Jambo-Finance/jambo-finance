@@ -11,6 +11,8 @@ import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './trans
 
 type SupportRole = 'primary' | 'additional';
 type TeamCursor = { supportRole: SupportRole; userId: string };
+type SupportTeamRow = Pick<typeof taxFilingCaseSupportGrant.$inferSelect, 'kind'>
+  & { grantId: string; userId: string; name: string; founder: boolean };
 
 // The controlled provisioner writes this retained initial evidence atomically.
 // History establishes founder identity, never current eligibility or case access.
@@ -74,12 +76,17 @@ export async function canPickSupportStaff(context: Pick<TaxFilingCaseContext, 's
 // Internal helper: caller must first authorize this case through the locked
 // context. Read other people's display/eligibility facts in one statement; never
 // take earlier-order user/staff locks after acquiring the case lock.
-export async function supportTeamPage(context: TaxFilingCaseContext, limit: number, cursor?: TeamCursor) {
+function supportTeamRows(context: TaxFilingCaseContext, limit: number, cursor?: TeamCursor) {
   const rank = sql<number>`CASE WHEN ${taxFilingCaseSupportGrant.kind} = 'primary' THEN 0 ELSE 1 END`;
   const after = cursor ? sql`(${rank}, ${user.id}) >
     (${cursor.supportRole === 'primary' ? 0 : 1}::integer, ${cursor.userId}::text)` : undefined;
-  const rows = await context.transaction.select({
-    grantId: taxFilingCaseSupportGrant.id, userId: user.id, name: user.name, founder: supportFounderEvidence, kind: taxFilingCaseSupportGrant.kind,
+  return context.transaction.select({
+    grantId: sql<string>`${taxFilingCaseSupportGrant.id}`.as('grantId'),
+    userId: sql<string>`${user.id}`.as('userId'),
+    name: sql<string>`${user.name}`.as('name'),
+    founder: supportFounderEvidence.as('founder'),
+    kind: sql<SupportTeamRow['kind']>`${taxFilingCaseSupportGrant.kind}`.as('kind'),
+    rank: rank.as('rank'),
   }).from(taxFilingCaseSupportGrant)
     .innerJoin(staffAccess, eq(staffAccess.userId, taxFilingCaseSupportGrant.staffUserId))
     .innerJoin(user, eq(user.id, taxFilingCaseSupportGrant.staffUserId))
@@ -87,6 +94,23 @@ export async function supportTeamPage(context: TaxFilingCaseContext, limit: numb
       isNull(taxFilingCaseSupportGrant.revokedAt), eq(staffAccess.status, 'active'),
       eq(staffAccess.canHandleSupport, true), eq(staffAccess.revision, taxFilingCaseSupportGrant.staffRevision), after))
     .orderBy(asc(rank), asc(user.id)).limit(limit + 1);
+}
+
+/** Allows Workspace to project the same bounded rows through its authority read. */
+export function supportTeamProjection(context: TaxFilingCaseContext, limit: number) {
+  const alias = sql.identifier('bounded_support_team');
+  const column = (name: keyof SupportTeamRow | 'rank') => sql`${alias}.${sql.identifier(name)}`;
+  return sql<SupportTeamRow[]>`(
+    SELECT COALESCE(jsonb_agg(to_jsonb(${alias}) ORDER BY ${column('rank')}, ${column('userId')}), '[]'::jsonb)
+    FROM (${supportTeamRows(context, limit)}) AS ${alias}
+  )`;
+}
+
+export async function supportTeamPage(context: TaxFilingCaseContext, limit: number, cursor?: TeamCursor) {
+  return formatSupportTeamPage(await supportTeamRows(context, limit, cursor), limit);
+}
+
+export function formatSupportTeamPage(rows: readonly SupportTeamRow[], limit: number) {
   const members = rows.slice(0, limit).map((row) => ({ ...person(row), grantId: row.grantId,
     supportRole: row.kind === 'primary' ? 'primary' as const : 'additional' as const }));
   const last = members.at(-1);

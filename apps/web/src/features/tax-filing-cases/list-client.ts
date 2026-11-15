@@ -1,9 +1,23 @@
-import type { ConversationListOperations, ConversationListResponse } from './list-contracts';
+import type { ConversationListOperations, ConversationListResponse, ConversationListScope } from './list-contracts';
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 function failed(statusCode: number) {
   return Object.assign(new Error('Conversation list request failed.'), { statusCode });
+}
+
+export function readConversationListResponse(value: unknown, scope: ConversationListScope): ConversationListResponse {
+  if (!record(value) || typeof value.viewerUserId !== 'string' || !value.viewerUserId || value.scope !== scope
+    || !Array.isArray(value.taxFilingCases) || value.taxFilingCases.length > 50
+    || !value.taxFilingCases.every(row => record(row) && typeof row.id === 'string'
+      && typeof row.taxYear === 'number' && typeof row.workflowState === 'string' && typeof row.revision === 'number'
+      && typeof row.createdAt === 'string' && (row.primarySupport === null || (record(row.primarySupport)
+        && typeof row.primarySupport.userId === 'string'
+        && (row.primarySupport.fullName === null || typeof row.primarySupport.fullName === 'string')
+        && ['founder', 'supportStaff'].includes(row.primarySupport.role as string) && row.primarySupport.supportRole === 'primary')))
+    || !(value.nextCursor === null || (record(value.nextCursor)
+      && typeof value.nextCursor.id === 'string' && typeof value.nextCursor.createdAt === 'string'))) throw failed(502);
+  return value as ConversationListResponse;
 }
 
 /** Same-origin transport; selected list scope is a request, never authority. */
@@ -30,16 +44,6 @@ export function createConversationListHttpClient(endpoint = '/api/tax-filing-cas
       throw failed(502);
     }
     signal.throwIfAborted();
-    if (!record(value) || typeof value.viewerUserId !== 'string' || !value.viewerUserId || value.scope !== scope
-      || !Array.isArray(value.taxFilingCases) || value.taxFilingCases.length > 50
-      || !value.taxFilingCases.every(row => record(row) && typeof row.id === 'string'
-        && typeof row.taxYear === 'number' && typeof row.workflowState === 'string' && typeof row.revision === 'number'
-        && typeof row.createdAt === 'string' && (row.primarySupport === null || (record(row.primarySupport)
-          && typeof row.primarySupport.userId === 'string'
-          && (row.primarySupport.fullName === null || typeof row.primarySupport.fullName === 'string')
-          && ['founder', 'supportStaff'].includes(row.primarySupport.role as string) && row.primarySupport.supportRole === 'primary')))
-      || !(value.nextCursor === null || (record(value.nextCursor)
-        && typeof value.nextCursor.id === 'string' && typeof value.nextCursor.createdAt === 'string'))) throw failed(502);
-    return value as ConversationListResponse;
+    return readConversationListResponse(value, scope);
   } };
 }

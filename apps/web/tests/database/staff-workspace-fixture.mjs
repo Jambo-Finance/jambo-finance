@@ -67,11 +67,12 @@ export async function createStaffWorkspaceRuntime(pool, options) {
         generalSupport: membership.role === 'admin', manageGeneralSupport: membership.role === 'admin',
       }) }],
       [file('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: runtime.selectApplicationSessionPolicy }],
-      [file('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: runtime.hasRetainedFounderEvidence }],
+      [file('server/staff-session/founder-evidence'), runtime],
       [file('server/database'), { getDatabase: () => runtime.database }],
       [file('server/authentication/current-session'), { resolveCurrentSession: runtime.resolveCurrentSession, recheckCurrentSession: runtime.recheckCurrentSession }],
       [file('server/authentication/session-access'), runtime],
       [file('server/tax-filing-cases/case-lists'), runtime],
+      [file('server/tax-filing-cases/conversations'), runtime],
     ]);
     const names = ['database/authentication', 'database/staff-access', 'database/audit-events',
       'database/tax-filing-cases', 'database/staff-workspace',

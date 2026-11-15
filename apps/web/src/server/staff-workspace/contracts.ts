@@ -1,4 +1,6 @@
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
+import type { ConversationResponse } from '../../features/tax-filing-cases/conversation-contracts';
+import type { ConversationListResponse } from '../../features/tax-filing-cases/list-contracts';
 
 export type WorkspaceRole = 'admin' | 'staff';
 export type WorkspaceMember = {
@@ -20,9 +22,16 @@ export type WorkspaceMembersPage = {
   members: WorkspaceMember[];
   nextAfter: string | null;
 };
+export type WorkspaceCaseEntryTarget = { taxFilingCaseId?: string };
+export type WorkspaceEntryTarget = WorkspaceCaseEntryTarget | { members: true };
+export type WorkspaceEntryCase =
+  | { kind: 'conversation'; data: ConversationResponse }
+  | { kind: 'inbox'; data: ConversationListResponse }
+  | { kind: 'conversation' | 'inbox'; status: 403 | 409 };
 export type WorkspaceEntry = {
   sessionPolicy: SessionPolicyStatus;
   admission: WorkspaceAdmission | null;
+  case?: WorkspaceEntryCase;
   membersPage?: WorkspaceMembersPage;
 };
 export type WorkspaceSummary = {

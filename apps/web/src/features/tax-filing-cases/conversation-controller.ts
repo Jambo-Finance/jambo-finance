@@ -128,7 +128,7 @@ export function createConversationController(port: ConversationOperations, optio
     }
     return true;
   }
-  async function load(caseId: string, preserve: boolean) {
+  async function load(caseId: string, preserve: boolean, read = port.read) {
     if (!preserve) forget();
     else if (state.phase === 'ready') {
       retainedDraft = state.draft; retainedViewer = state.viewerUserId;
@@ -139,7 +139,7 @@ export function createConversationController(port: ConversationOperations, optio
     update({ ...initial(), phase: 'loading', taxFilingCaseId: caseId });
     const ticket = start('read');
     try {
-      const envelope = await port.read({ taxFilingCaseId: caseId }, ticket.abort.signal);
+      const envelope = await read({ taxFilingCaseId: caseId }, ticket.abort.signal);
       if (!active('read', ticket) || !accept(envelope, caseId) || !active('read', ticket)) return;
       const picker = pendingAssignment ? { ...retainedPicker, open: true, loading: false,
         submitting: false, uncertain: true, error: 'assignmentFailed' as const } : emptyPicker();
@@ -152,9 +152,9 @@ export function createConversationController(port: ConversationOperations, optio
       if (!failure(error, 'loadFailed')) update({ phase: 'error', workspace: null });
     }
   }
-  async function open(taxFilingCaseId: string) { await load(taxFilingCaseId, false); }
-  async function refresh() {
-    if (state.taxFilingCaseId && !state.sending && !state.picker.submitting && !state.revocation.submitting) await load(state.taxFilingCaseId, true);
+  async function open(taxFilingCaseId: string, read?: ConversationOperations['read']) { await load(taxFilingCaseId, false, read); }
+  async function refresh(read?: ConversationOperations['read']) {
+    if (state.taxFilingCaseId && !state.sending && !state.picker.submitting && !state.revocation.submitting) await load(state.taxFilingCaseId, true, read);
   }
   function conceal() {
     if (!state.taxFilingCaseId || state.phase === 'unavailable') return;

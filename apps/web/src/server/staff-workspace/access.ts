@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import { and, asc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, eq, getTableColumns, gt, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { workspaceMembership } from '../../database/staff-workspace';
@@ -11,11 +11,12 @@ import { lockResourceSessionAccess, recheckSessionAccess } from '../authenticati
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities } from '../general-support/capabilities';
+import type { ActorContext, StaffAccess } from '../tax-filing-cases/transactions';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
-import type { PageInput, WorkspaceAdmission, WorkspaceEntry, WorkspaceMember, WorkspaceMembersPage } from './contracts';
-import { fail, object } from './validation';
+import type { PageInput, WorkspaceAdmission, WorkspaceEntry, WorkspaceEntryCase, WorkspaceMember, WorkspaceMembersPage } from './contracts';
+import { fail, object, uuid } from './validation';
 
 export const membershipWriteLock = 'jambo-finance.staff-workspace-membership.v1';
 export type WorkspaceTransaction = AuthenticationTransaction;
@@ -25,6 +26,8 @@ export type WorkspaceContext = {
   membership: Membership | null; sessionPolicy: SessionPolicyStatus;
   assertLive(): Promise<void>;
 };
+type ViewerIdentity = Pick<WorkspaceAdmission['viewer'], 'userId' | 'email'> & { fullName: string };
+const viewerIdentityColumns = { userId: user.id, fullName: user.name, email: user.email };
 
 export async function databaseNow(transaction: WorkspaceTransaction): Promise<Date> {
   const result = await transaction.execute(sql`SELECT clock_timestamp() AS now`);
@@ -43,6 +46,21 @@ async function lockActiveMembership(transaction: WorkspaceTransaction, userId: s
   return membership;
 }
 
+export async function lockActiveMembershipForRead(transaction: WorkspaceTransaction, userId: string): Promise<Membership> {
+  const [result] = await transaction.select({ membership: getTableColumns(workspaceMembership),
+    allowed: activeMembershipAuthority(userId),
+  }).from(workspaceMembership)
+    .where(and(eq(workspaceMembership.userId, userId), eq(workspaceMembership.state, 'active'))).for('share');
+  if (result?.allowed !== true) fail('WORKSPACE_REQUIRED');
+  return result.membership;
+}
+
+function activeMembershipAuthority(userId: string) {
+  return sql<boolean>`CASE WHEN ${workspaceMembership.role} = 'admin' THEN EXISTS (
+    SELECT 1 FROM ${auditEvent} WHERE ${retainedFounderEvidencePredicate(userId)}
+  ) ELSE true END`;
+}
+
 /** Dashboard has already admitted this binding and holds the session locks.
  * It rechecks the session after the membership wait before publishing any data. */
 export async function lockWorkspaceMembershipForAdmittedDashboard(
@@ -51,9 +69,7 @@ export async function lockWorkspaceMembershipForAdmittedDashboard(
 ): Promise<void> {
   // The user lock serializes membership changes, and bootstrap evidence is retained.
   const [membership] = await transaction.select({
-    allowed: sql<boolean>`CASE WHEN ${workspaceMembership.role} = 'admin' THEN EXISTS (
-      SELECT 1 FROM ${auditEvent} WHERE ${retainedFounderEvidencePredicate(binding.userId)}
-    ) ELSE true END`,
+    allowed: activeMembershipAuthority(binding.userId),
   }).from(workspaceMembership)
     .where(and(eq(workspaceMembership.userId, binding.userId), eq(workspaceMembership.state, 'active')))
     .for('share');
@@ -134,22 +150,26 @@ async function readAdmission(
   transaction: WorkspaceTransaction,
   binding: CurrentSessionBinding,
   membership: Membership,
-): Promise<Omit<WorkspaceAdmission, 'sessionPolicy'>> {
-  const [viewer] = await transaction.select({ userId: user.id, fullName: user.name, email: user.email })
-    .from(user).where(eq(user.id, binding.userId));
+  lockedViewer?: ViewerIdentity,
+) {
+  const viewer = lockedViewer ?? (await transaction.select(viewerIdentityColumns)
+    .from(user).where(eq(user.id, binding.userId)))[0];
   if (!viewer) fail('WORKSPACE_REQUIRED');
   const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
   const generalSupport = await readGeneralSupportCapabilities(transaction, membership);
-  return { viewer: { ...viewer, sessionId: binding.sessionId, fullName: viewer.fullName.trim() || null },
+  const admission: Omit<WorkspaceAdmission, 'sessionPolicy'> = {
+    viewer: { ...viewer, sessionId: binding.sessionId, fullName: viewer.fullName.trim() || null },
     membership: { role: membership.role, state: 'active', revision: membership.revision },
     capabilities: { ...generalSupport, caseConversations: eligibility !== null,
-      manageCaseConversations: eligibility?.canManageSupport === true && membership.role === 'admin' } };
+      manageCaseConversations: eligibility?.canManageSupport === true && membership.role === 'admin' },
+  };
+  return { admission, eligibility };
 }
 
 export async function readWorkspaceAdmission(headers: Headers): Promise<WorkspaceAdmission> {
   return withWorkspaceActor(headers, {}, async context => {
     if (!context.membership) fail('WORKSPACE_REQUIRED');
-    const admission = await readAdmission(context.transaction, context.binding, context.membership);
+    const { admission } = await readAdmission(context.transaction, context.binding, context.membership);
     await context.assertLive();
     return { ...admission, sessionPolicy: context.sessionPolicy };
   });
@@ -158,6 +178,7 @@ export async function readWorkspaceAdmission(headers: Headers): Promise<Workspac
 type WorkspaceSessionReadContext = {
   transaction: WorkspaceTransaction;
   binding: CurrentSessionBinding;
+  viewer: ViewerIdentity;
   session: Awaited<ReturnType<typeof lockResourceSessionAccess>>;
 };
 
@@ -169,11 +190,12 @@ export async function withWorkspaceSessionRead<Result>(
   const binding = await resolveCurrentSession(new Headers(headers));
   try {
     return await getDatabase().transaction(async transaction => {
-      await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-      await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
-      await transaction.select({ id: user.id }).from(user).where(eq(user.id, binding.userId)).for('share');
+      await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true),
+        set_config('statement_timeout', '10s', true)`);
+      const [viewer] = await transaction.select(viewerIdentityColumns).from(user).where(eq(user.id, binding.userId)).for('share');
       const session = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
-      return read({ transaction, binding, session });
+      if (!viewer) fail('WORKSPACE_REQUIRED');
+      return read({ transaction, binding, viewer, session });
     }, { isolationLevel: 'read committed' });
   } catch (error) {
     if (isAPIError(error)) throw error;
@@ -186,7 +208,7 @@ export function withWorkspaceRead<Result>(
   read: (context: WorkspaceSessionReadContext & { membership: Membership }) => Promise<Result>,
 ): Promise<Result> {
   return withWorkspaceSessionRead(headers, async context => {
-    const membership = await lockActiveMembership(context.transaction, context.binding.userId);
+    const membership = await lockActiveMembershipForRead(context.transaction, context.binding.userId);
     return read({ ...context, membership });
   });
 }
@@ -207,13 +229,19 @@ export async function readWorkspaceMembersPage(transaction: WorkspaceTransaction
 }
 
 export async function readWorkspaceEntry(headers: Headers, value: unknown = {}): Promise<WorkspaceEntry> {
-  const input = object(value, ['members']);
-  if (Object.hasOwn(input, 'members') && input.members !== true) fail('INVALID_REQUEST', 'BAD_REQUEST');
+  const input = object(value, ['case', 'members']);
   const includeMembers = input.members === true;
-  return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
+  if (Object.keys(input).length > 1 || (Object.hasOwn(input, 'members') && !includeMembers)) fail('INVALID_REQUEST', 'BAD_REQUEST');
+  const caseInput = input.case === undefined ? undefined : object(input.case, ['taxFilingCaseId']);
+  const taxFilingCaseId = caseInput?.taxFilingCaseId === undefined ? undefined : uuid(caseInput.taxFilingCaseId);
+  const readCase = caseInput === undefined ? undefined : await loadEntryCaseReader(taxFilingCaseId ?? null);
+  return withWorkspaceRead(headers, async ({ transaction, binding, viewer, membership, session }) => {
     const initial = await session.readStatus();
     if (initial.reason !== null) return { sessionPolicy: initial, admission: null };
-    const admission = await readAdmission(transaction, binding, membership);
+    const { admission, eligibility } = await readAdmission(transaction, binding, membership, viewer);
+    const caseRead = !readCase || !eligibility ? undefined : await readEntryCase(readCase, { transaction, actor: binding,
+      async assertSessionAccess() { await session.assertCurrent(); },
+    }, eligibility, admission.capabilities.manageCaseConversations ? 'manager' : 'staff');
     let membersPage: WorkspaceMembersPage | undefined;
     if (includeMembers && membership.role === 'admin') {
       const beforePage = await session.readStatus();
@@ -228,7 +256,7 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
     }
     const sessionPolicy = await session.readStatus();
     if (sessionPolicy.reason !== null) return { sessionPolicy, admission: null };
-    const entry = { sessionPolicy, admission: { ...admission, sessionPolicy } };
+    const entry = { sessionPolicy, admission: { ...admission, sessionPolicy }, ...(caseRead ? { case: caseRead } : {}) };
     if (membersPage) {
       const combined = { ...entry, membersPage };
       // Preserve the Workspace client's default response budget for the bundle.
@@ -236,6 +264,41 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
     }
     return entry;
   });
+}
+
+type EntryCaseReader = {
+  kind: WorkspaceEntryCase['kind'];
+  read(actor: ActorContext, eligibility: StaffAccess, scope: 'staff' | 'manager'): Promise<WorkspaceEntryCase>;
+};
+
+async function loadEntryCaseReader(taxFilingCaseId: string | null): Promise<EntryCaseReader> {
+  if (taxFilingCaseId === null) {
+    const { readWorkspaceCaseInbox } = await import('../tax-filing-cases/case-lists');
+    return { kind: 'inbox', async read(actor, eligibility, scope) {
+      return { kind: 'inbox', data: await readWorkspaceCaseInbox(actor, eligibility, scope) };
+    } };
+  }
+  const { readWorkspaceCaseConversation } = await import('../tax-filing-cases/conversations');
+  return { kind: 'conversation', async read(actor, eligibility, scope) {
+    const workspace = await readWorkspaceCaseConversation(actor, eligibility, scope, taxFilingCaseId);
+    return { kind: 'conversation', data: { viewerUserId: actor.actor.userId, workspace } };
+  } };
+}
+
+async function readEntryCase(reader: EntryCaseReader, actor: ActorContext, eligibility: StaffAccess,
+  scope: 'staff' | 'manager'): Promise<WorkspaceEntryCase | undefined> {
+  try {
+    return await reader.read(actor, eligibility, scope);
+  } catch (error) {
+    // Domain denials and conflicts leave this transaction usable. If the
+    // policy timer elapsed, let the final status read drive the lock screen.
+    if (isAPIError(error)) {
+      if (error.body?.code === 'TAX_FILING_CASE_ACCESS_DENIED') return { kind: reader.kind, status: 403 };
+      if (error.body?.code === 'TAX_FILING_CASE_ACCESS_CHANGED') return { kind: reader.kind, status: 409 };
+      if (error.body?.code === 'SESSION_IDLE_EXPIRED' || error.body?.code === 'SESSION_ABSOLUTE_EXPIRED') return;
+    }
+    throw error;
+  }
 }
 
 /** Eligibility callback for the native policy status/activity/lock facade. It must

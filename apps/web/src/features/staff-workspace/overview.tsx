@@ -29,6 +29,9 @@ export function WorkspaceOverviewPage() {
     return () => abort.abort();
   }, [admin, controller, epoch]);
   const hasCaseWork = state.admission?.capabilities.caseConversations;
+  useEffect(() => {
+    if (hasCaseWork) void controller.loadConversations();
+  }, [controller, epoch, hasCaseWork]);
   const hasGeneralSupport = state.admission?.capabilities.generalSupport;
   return <WorkspaceOverviewSurface title={labels.nav.overview} role={state.admission && labels.roles[state.admission.membership.role]}
     summary={(admin || hasCaseWork) && <>

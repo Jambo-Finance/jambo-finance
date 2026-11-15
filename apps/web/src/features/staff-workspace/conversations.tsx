@@ -15,6 +15,7 @@ function WorkspaceConversationInbox({ caseId }: { caseId?: string }) {
     labels={conversationLabels[locale]} listLabels={conversationListLabels[locale]} locale={locale}
     selectedId={caseId} active={state.phase === 'active' && state.reauthenticationKey === null}
     viewerUserId={state.admission.viewer.userId} admissionEpoch={state.epoch}
+    onLoadList={controller.loadConversations}
     onOpen={controller.selectConversation}
     onSelect={id => router.push(`/staff/work/conversations/${encodeURIComponent(id)}`)}
     backNavigation={blocked => <Link href='/staff/work/conversations' className='conversation-inbox-back'

@@ -1,5 +1,6 @@
-import type { WorkspaceAdmission, WorkspaceEntry } from '@/server/staff-workspace/contracts';
+import type { WorkspaceAdmission, WorkspaceEntry, WorkspaceEntryTarget } from '@/server/staff-workspace/contracts';
 import { readStaffSessionStatus } from '../staff-session/http-client';
+import { readConversationListResponse } from '../tax-filing-cases/list-client';
 
 export class WorkspaceRequestError extends Error {
   constructor(public readonly code: string, public readonly status: number) {
@@ -14,7 +15,8 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) {
     throw new Error('A same-origin workspace endpoint is required.');
   }
-  async function request<Result>(operation: string, input: object = {}, signal?: AbortSignal, locale: 'en' | 'sw' = 'en'): Promise<Result> {
+  async function request<Result>(operation: string, input: object = {}, signal?: AbortSignal, locale: 'en' | 'sw' = 'en',
+    maximumBytes = 262_144): Promise<Result> {
     const timeout = AbortSignal.timeout(15_000);
     const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let response: Response;
@@ -39,7 +41,7 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
         const chunk = await reader.read();
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
-        if (bytes > 262_144) throw new Error('Response too large.');
+        if (bytes > maximumBytes) throw new Error('Response too large.');
         chunks.push(chunk.value);
       }
     } catch {
@@ -84,11 +86,18 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
   async function admission(signal?: AbortSignal) {
     return validateAdmission(await request<WorkspaceAdmission>('admission', {}, signal));
   }
-  async function membersEntry(signal: AbortSignal): Promise<WorkspaceEntry> {
-    const data = await request<WorkspaceEntry>('entry', { members: true }, signal);
+  async function entry(signal: AbortSignal, target?: WorkspaceEntryTarget): Promise<WorkspaceEntry> {
+    const requestMembers = target !== undefined && 'members' in target;
+    const caseTarget = target && !('members' in target) ? target : undefined;
+    const input = requestMembers ? { members: true } : caseTarget ? { case: caseTarget } : {};
+    // A first page can contain 25 bounded case messages, including JSON escapes.
+    const data = await request<WorkspaceEntry>('entry', input, signal, 'en',
+      caseTarget?.taxFilingCaseId ? 6 * 1024 * 1024 : undefined);
     const sessionPolicy = readStaffSessionStatus(data?.sessionPolicy);
     if (sessionPolicy.state !== 'active' && sessionPolicy.state !== 'warning') {
-      if (data.admission !== null || data.membersPage !== undefined) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      if (data.admission !== null || data.case !== undefined || data.membersPage !== undefined) {
+        throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      }
       return { sessionPolicy, admission: null };
     }
     const admitted = validateAdmission(data.admission);
@@ -96,8 +105,25 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
       || admitted.sessionPolicy.policy !== sessionPolicy.policy || admitted.sessionPolicy.state !== sessionPolicy.state) {
       throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
     }
+    const result = data.case;
+    if (result !== undefined) {
+      if (!caseTarget || !admitted.capabilities.caseConversations || !result
+        || result.kind !== (caseTarget.taxFilingCaseId ? 'conversation' : 'inbox')) {
+        throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      }
+      if ('status' in result) {
+        if (![403, 409].includes(result.status)) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      } else if (!result.data || result.data.viewerUserId !== admitted.viewer.userId
+        || (result.kind === 'conversation' && result.data.workspace?.taxFilingCase?.id !== caseTarget.taxFilingCaseId?.toLowerCase())
+        || (result.kind === 'inbox' && result.data.scope !== (admitted.capabilities.manageCaseConversations ? 'manager' : 'staff'))) {
+        throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      }
+      if (result.kind === 'inbox' && 'data' in result) {
+        readConversationListResponse(result.data, admitted.capabilities.manageCaseConversations ? 'manager' : 'staff');
+      }
+    }
     const membersPage = data.membersPage;
-    if (membersPage !== undefined && (admitted.membership.role !== 'admin'
+    if (membersPage !== undefined && (!requestMembers || admitted.membership.role !== 'admin'
       || membersPage?.viewer?.userId !== admitted.viewer.userId || membersPage.viewer.sessionId !== admitted.viewer.sessionId
       || !Array.isArray(membersPage.members) || membersPage.members.length > 50
       || membersPage.members.some(member => !member || typeof member.userId !== 'string' || !member.userId
@@ -109,7 +135,8 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
         || membersPage.nextAfter !== membersPage.members.at(-1)?.userId)))) {
       throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
     }
-    return { sessionPolicy, admission: { ...admitted, sessionPolicy }, ...(membersPage ? { membersPage } : {}) };
+    return { sessionPolicy, admission: { ...admitted, sessionPolicy }, ...(result ? { case: result } : {}),
+      ...(membersPage ? { membersPage } : {}) };
   }
-  return { request, admission, membersEntry };
+  return { request, admission, entry };
 }

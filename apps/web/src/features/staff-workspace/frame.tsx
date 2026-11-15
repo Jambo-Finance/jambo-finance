@@ -3,6 +3,10 @@
 import { ChevronDown } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
+import { CaseConversationInboxSkeleton } from '@/features/tax-filing-cases/conversation-inbox';
+import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
+import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
+import { isUuidV4 } from '@/lib/route-identifiers';
 import { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/components/controls/dialog';
 import { NavigationPopover } from '@/components/controls/navigation-popover';
 import { Logo } from '@/components/branding/logo';
@@ -34,10 +38,19 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
 }) {
   const { controller, labels, locale, state, origin } = useWorkspace();
   const pathname = usePathname(), router = useRouter();
-  const membersRoute = pathname === '/staff/administration/members';
+  const content = useRef<HTMLElement>(null);
+  const caseRoute = '/staff/work/conversations';
+  const candidateId = pathname.startsWith(caseRoute + '/') ? pathname.slice(caseRoute.length + 1) : undefined;
+  const caseId = candidateId && isUuidV4(candidateId) ? candidateId : undefined;
   useLayoutEffect(() => {
-    controller.setMembersEntryActive(membersRoute);
-  }, [controller, membersRoute]);
+    if (pathname === '/staff/administration/members') controller.setEntryTarget({ members: true });
+    else if (pathname === caseRoute) controller.setEntryTarget({});
+    else if (caseId) controller.setEntryTarget({ taxFilingCaseId: caseId }, () => {
+      const queue = content.current?.querySelector('.conversation-inbox[data-view="thread"] .conversation-inbox-queue');
+      return !document.hidden && Boolean(queue?.getClientRects().length);
+    });
+    else controller.setEntryTarget(undefined);
+  }, [controller, pathname, caseId]);
   const [drawerEpoch, setDrawerEpoch] = useState<number | null>(null);
   const [desktopMenu, setDesktopMenu] = useState<{ name: DesktopMenu; epoch: number; pathname: string } | null>(null);
   const lastOpenedDesktopMenu = useRef<DesktopMenu | null>(null);
@@ -166,7 +179,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
         <StaffSessionPanel controller={controller.session} labels={staffSessionLabels[locale]}
           enabled={!logoutPending && reauthenticationKey === null} onReauthenticate={reauthenticate} />
       </div>
-      <main id='staff-content' className='workspace-main'>
+      <main id='staff-content' className='workspace-main' ref={content}>
         {logoutPending ? <section className='workspace-access'><h1>{labels.common.signOut}</h1>
           {logoutFailed && <><p role='alert'>{labels.account.signOutUnconfirmed}</p>
             <Button onClick={() => void signOut()}>{labels.common.signOut}</Button></>}</section>
@@ -184,7 +197,10 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
                 <AuthenticationContent locale={locale} messages={authenticationMessages} />
               </NextIntlClientProvider>
             </AuthenticationFlowProvider>
-          </section> : allowed ? children : <section className='workspace-access' aria-busy={state.phase === 'checking'}>
+          </section> : allowed ? children
+          : (pathname === caseRoute || caseId) && (state.phase === 'checking' || state.phase === 'concealed')
+            ? <CaseConversationInboxSkeleton labels={conversationLabels[locale]} listLabels={conversationListLabels[locale]} thread={caseId !== undefined} />
+            : <section className='workspace-access' aria-busy={state.phase === 'checking'}>
             <h1>{labels.title}</h1>{state.phase !== 'concealed' && <p role='status'>{state.phase === 'checking'
               ? labels.common.loading : state.error === 'WORKSPACE_REQUIRED' ? labels.admission.unavailableBody : labels.notices.loadFailed}</p>}
             {state.phase === 'unavailable' && <div className='workspace-actions'><Button variant='secondary' onClick={() => void controller.refresh()}>{labels.admission.checkAgain}</Button>

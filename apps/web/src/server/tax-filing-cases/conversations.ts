@@ -2,11 +2,13 @@ import 'server-only';
 
 import { and, asc, eq, gt, isNull, sql } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit-events';
+import { user } from '../../database/authentication';
 import { taxFilingCaseClientAccess, taxFilingCase } from '../../database/tax-filing-cases';
 import { taxFilingCaseMessage } from '../../database/tax-filing-case-messages';
-import { accessDenied, accountId, boundedText, changed, handlesSupport, inputObject, invalidInput, revision, uuid, withTaxFilingCase } from './transactions';
-import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
-import { canPickSupportStaff, currentSupportGrant, currentSupportGrantQuery, supportTeamPage } from './support-team';
+import { accessDenied, accountId, boundedText, changed, handlesSupport, inputObject, invalidInput, lockTaxFilingCase, revision, uuid, withTaxFilingCase } from './transactions';
+import type { ActorContext, StaffAccess, TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
+import { currentSupportGrant, currentSupportGrantQuery, formatSupportTeamPage, supportFounderEvidence,
+  supportTeamPage, supportTeamProjection } from './support-team';
 import { enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
 import type { CaseReplyNotificationWriter } from './notifications';
 import type { CaseEmailDelivery } from './notification-state';
@@ -95,28 +97,8 @@ export async function readTaxFilingCaseConversation(headers: Headers, value: unk
   const limit = input.limit ?? 25;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalidInput();
 
-  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false }, async (context) => {
-    const staff = context.staff.get(context.actor.userId);
-    const manageSupport = handlesSupport(staff) && staff.canManageSupport;
-    const grant = await currentSupportGrant(context);
-    const [membership] = await context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
-      .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCaseId),
-        eq(taxFilingCaseClientAccess.userId, context.actor.userId), isNull(taxFilingCaseClientAccess.revokedAt)));
-    let access: { kind: 'manager' | 'staff' | 'client'; grantId?: string; membershipRevision?: number };
-    if (manageSupport) access = { kind: 'manager' };
-    else if (grant) access = { kind: 'staff', grantId: grant.id };
-    else if (membership) access = { kind: 'client', membershipRevision: membership.revision };
-    else accessDenied();
-    const page = await readMessagePage(context, after, limit, access.kind === 'client' ? context.actor.userId : undefined);
-    // Reading/management and each reply mode are independent. These are current
-    // UI hints, not credentials; every subsequent mutation rechecks its own grant.
-    const internal = access.kind !== 'client';
-    return { taxFilingCase: context.taxFilingCase, access,
-      permissions: { manageSupport, staffReply: grant ? { grantId: grant.id } : null,
-        clientReply: membership ? { membershipRevision: membership.revision } : null,
-        ...(internal ? { pickSupportStaff: await canPickSupportStaff(context) } : {}) },
-      ...(internal ? { supportTeam: await supportTeamPage(context, 25) } : {}), ...page };
-  });
+  return withTaxFilingCase(headers, taxFilingCaseId, { ...policy, write: false },
+    context => readConversationPage(context, after, limit));
 }
 
 /** Polling is a read of one admitted Staff thread, with no session activity. */
@@ -147,6 +129,65 @@ export async function readStaffCaseMessages(headers: Headers, value: unknown, po
     const messages = rows.flatMap(({ case_message_page: message }) => message ? [message] : []);
     return { taxFilingCaseId, ...await formatMessagePage(context, messages, limit) };
   });
+}
+
+/** The Workspace caller holds current admission and this actor's eligibility.
+ * It checks the session again after the projection, before returning anything. */
+export async function readWorkspaceCaseConversation(
+  actor: ActorContext,
+  eligibility: StaffAccess,
+  scope: 'staff' | 'manager',
+  taxFilingCaseId: string,
+) {
+  if (eligibility.userId !== actor.actor.userId || !handlesSupport(eligibility)
+    || (scope === 'manager' && !eligibility.canManageSupport)) accessDenied();
+  const taxFilingCase = await lockTaxFilingCase(actor.transaction, taxFilingCaseId, false);
+  await actor.assertSessionAccess();
+  return readConversationPage({ ...actor, taxFilingCase, staff: new Map([[eligibility.userId, eligibility]]) }, BigInt(0), 25, scope);
+}
+
+async function readConversationPage(context: TaxFilingCaseContext, after: bigint, limit: number,
+  workspaceScope?: 'staff' | 'manager') {
+  const { id: taxFilingCaseId } = context.taxFilingCase;
+  const staff = context.staff.get(context.actor.userId);
+  const manageSupport = workspaceScope !== 'staff' && handlesSupport(staff) && staff.canManageSupport;
+  const grant = currentSupportGrantQuery(context);
+  const membership = context.transaction.select({ revision: taxFilingCaseClientAccess.revision })
+    .from(taxFilingCaseClientAccess).where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCaseId),
+      eq(taxFilingCaseClientAccess.userId, context.actor.userId), isNull(taxFilingCaseClientAccess.revokedAt))).limit(1);
+  const rosterLimit = 25;
+  const rosterAllowed = manageSupport ? sql`TRUE` : grant ? sql`EXISTS (${grant})` : sql`FALSE`;
+  // The guarded Workspace projection only reads roster rows if the same
+  // post-lock snapshot admits the viewer to the internal conversation.
+  const roster = workspaceScope ? sql<NonNullable<Parameters<typeof formatSupportTeamPage>[0]>>`
+    CASE WHEN ${rosterAllowed} THEN ${supportTeamProjection(context, rosterLimit)} ELSE '[]'::jsonb END`
+    : sql<null>`NULL`;
+  // These are independent facts on the same post-lock snapshot. Read them
+  // together, including the founder evidence that governs the picker.
+  const [authority] = await context.transaction.select({
+    grantId: grant ? sql<string | null>`(${grant})` : sql<null>`NULL`,
+    membershipRevision: sql<number | null>`(${membership})`,
+    pickSupportStaff: manageSupport ? supportFounderEvidence : sql<boolean>`false`,
+    roster,
+  }).from(user).where(eq(user.id, context.actor.userId));
+  if (!authority) accessDenied();
+  const { grantId, membershipRevision, pickSupportStaff } = authority;
+  if (workspaceScope && !manageSupport && !grantId) accessDenied();
+  let access: { kind: 'manager' | 'staff' | 'client'; grantId?: string; membershipRevision?: number };
+  if (manageSupport) access = { kind: 'manager' };
+  else if (grantId) access = { kind: 'staff', grantId };
+  else if (membershipRevision !== null) access = { kind: 'client', membershipRevision };
+  else accessDenied();
+  const page = await readMessagePage(context, after, limit, access.kind === 'client' ? context.actor.userId : undefined);
+  // Reading/management and each reply mode are independent. These are current
+  // UI hints, not credentials; every subsequent mutation rechecks its own grant.
+  const internal = access.kind !== 'client';
+  return { taxFilingCase: context.taxFilingCase, access,
+    permissions: { manageSupport, staffReply: grantId ? { grantId } : null,
+      clientReply: membershipRevision === null ? null : { membershipRevision },
+      ...(internal ? { pickSupportStaff } : {}) },
+    ...(internal ? { supportTeam: authority.roster === null ? await supportTeamPage(context, rosterLimit)
+      : formatSupportTeamPage(authority.roster, rosterLimit) } : {}), ...page };
 }
 
 function messagePageQuery(context: TaxFilingCaseContext, after: bigint, limit: number) {

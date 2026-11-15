@@ -121,7 +121,7 @@ async function runStaffPageChecks() {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const { Response } = globalThis;
       const names = ['staff-workspace/controller', 'staff-workspace/http-client', 'staff-session/controller', 'staff-session/http-client',
-        'tax-filing-cases/conversation-controller', 'tax-filing-cases/list-controller', 'authentication/reauthentication-state'];
+        'tax-filing-cases/conversation-controller', 'tax-filing-cases/list-controller', 'tax-filing-cases/list-client', 'authentication/reauthentication-state'];
       const sources = new Map(await Promise.all(names.map(async name => {
         const filename = path.join(app, 'src/features', `${name}.ts`);
         return [filename, ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions: {
@@ -136,13 +136,11 @@ async function runStaffPageChecks() {
           const entry = { exports: {} }; cache.set(filename, entry);
           function require(name) {
             if (name.endsWith('authentication/session-change')) return { notifySessionChange: () => ports.notify?.() };
-            if (name.endsWith('staff-session/http-client')) return {
-              ...read(path.resolve(path.dirname(filename), `${name}.ts`)),
-              createStaffSessionHttpPort: endpoint => {
-                assert.equal(endpoint, '/api/staff-workspace/session'); return ports.session;
-              },
-            };
-            if (name.endsWith('tax-filing-cases/list-client')) return { createConversationListHttpClient: () => ports.list };
+            if (name.endsWith('staff-session/http-client')) return { ...read(path.resolve(path.dirname(filename), `${name}.ts`)), createStaffSessionHttpPort: endpoint => {
+              assert.equal(endpoint, '/api/staff-workspace/session'); return ports.session;
+            } };
+            if (name.endsWith('tax-filing-cases/list-client')) return { ...read(path.resolve(path.dirname(filename), `${name}.ts`)),
+              createConversationListHttpClient: () => ports.list };
             if (name.endsWith('tax-filing-cases/conversation-client')) return { createConversationHttpClient: () => ports.conversation };
             return read(path.resolve(path.dirname(filename), `${name}.ts`));
           }
@@ -173,8 +171,14 @@ async function runStaffPageChecks() {
           } }, conversation: options.conversation ?? {},
         };
         const modules = load(ports), exports = modules('staff-workspace/controller');
-        const client = { admission: options.admission ?? (async () => admission()), membersEntry: options.membersEntry,
-          request: async () => ({}) };
+        const readAdmission = options.admission ?? (async () => admission());
+        const client = { admission: readAdmission, request: async () => ({}), async entry(signal, target) {
+          if (options.entry) return options.entry(signal, target);
+          const sessionPolicy = await ports.session.status(signal);
+          const admitted = sessionPolicy.state === 'active' || sessionPolicy.state === 'warning';
+          const access = admitted ? await readAdmission(signal) : null;
+          return { sessionPolicy, admission: access ? { ...access, sessionPolicy } : null };
+        } };
         return { controller: exports.createWorkspaceController(client), calls,
           WorkspaceRequestError: modules('staff-workspace/http-client').WorkspaceRequestError };
       }
@@ -191,78 +195,280 @@ async function runStaffPageChecks() {
           const f = fixture({ admission: async () => admission('staff-a', manager) });
           await ready(f.controller);
           assert.equal(f.controller.getSnapshot().phase, 'active');
+          assert.equal(f.calls.length, 0);
+          await f.controller.loadConversations();
+          await f.controller.loadConversations();
+          assert.equal(f.calls.length, 1);
           assert.equal(f.calls[0].input.scope, manager ? 'manager' : 'staff');
           f.controller.dispose();
         }
         const noWork = fixture({ admission: async () => admission('staff-a', false, false) });
-        await ready(noWork.controller); assert.equal(noWork.calls.length, 0);
+        await ready(noWork.controller); await noWork.controller.loadConversations(); assert.equal(noWork.calls.length, 0);
         assert.equal(noWork.controller.getSnapshot().phase, 'active'); noWork.controller.dispose();
-      });
-
-      test('Members admits once, clears on hide or navigation, and defers the Case inbox outside the directory', async () => {
-        const pending = deferred(), current = admission('staff-a', true);
-        const membersPage = { viewer: { userId: current.viewer.userId, sessionId: current.viewer.sessionId }, members: [], nextAfter: null };
-        const entry = { sessionPolicy: current.sessionPolicy, admission: current, membersPage };
-        let result = pending.promise, entryCalls = 0, statusCalls = 0, admissionCalls = 0;
-        const f = fixture({ membersEntry: async () => { entryCalls++; return result; },
-          admission: async () => { admissionCalls++; return current; },
-          session: { status: async () => { statusCalls++; return current.sessionPolicy; } } });
-        const { controller } = f;
-        try {
-          controller.setMembersEntryActive(true);
-          const loading = controller.refresh(); await setImmediate();
-          controller.setMembersEntryActive(false);
-          controller.setMembersEntryActive(true);
-          pending.resolve(entry); await loading; await setImmediate();
-          assert.equal(controller.readEntryMembersPage(), undefined);
-          assert.equal(admissionCalls, 1);
-          assert.equal(f.calls.length, 0);
-          await ready(controller);
-          assert.equal(controller.readEntryMembersPage(), membersPage);
-          assert.deepEqual([entryCalls, statusCalls, admissionCalls], [2, 0, 1]);
-          controller.session.conceal(); hidden(controller);
-          assert.equal(controller.readEntryMembersPage(), undefined);
-          result = Promise.resolve({ ...entry, membersPage: { ...membersPage, viewer: { ...membersPage.viewer, sessionId: 'previous-session' } } });
-          await ready(controller);
-          assert.equal(controller.readEntryMembersPage(), undefined);
-          assert.equal(f.calls.length, 0);
-          controller.setMembersEntryActive(false);
-          await setImmediate();
-          assert.equal(f.calls.length, 1);
-          await ready(controller);
-          assert.deepEqual([entryCalls, statusCalls, admissionCalls], [3, 1, 2]);
-        } finally { controller.dispose(); }
-      });
-
-      test('Members HTTP trusts only a page for the admitted Admin and exact native session', async () => {
-        const { createWorkspaceClient } = load()('staff-workspace/http-client'), saved = globalThis.fetch;
-        const admin = admission('admin-a', true), sessionPolicy = admin.sessionPolicy;
-        const page = { viewer: { userId: admin.viewer.userId, sessionId: admin.viewer.sessionId }, members: [], nextAfter: null };
-        const envelope = { sessionPolicy, admission: admin, membersPage: page };
-        async function entry(data) {
-          globalThis.fetch = async (_endpoint, init) => {
-            assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: { members: true } });
-            return Response.json({ data });
-          };
-          return createWorkspaceClient().membersEntry(signal());
-        }
-        try {
-          assert.deepEqual(await entry(envelope), envelope);
-          await assert.rejects(entry({ ...envelope, admission: admission('admin-a') }), { statusCode: 502 });
-          await assert.rejects(entry({ ...envelope, membersPage: { ...page, viewer: { ...page.viewer, sessionId: 'previous-session' } } }), { statusCode: 502 });
-          await assert.rejects(entry({ ...envelope, membersPage: { ...page, nextAfter: 'forged-cursor' } }), { statusCode: 502 });
-          const locked = policy({ state: 'locked', reason: 'SESSION_LOCKED' });
-          await assert.rejects(entry({ ...envelope, admission: null, sessionPolicy: locked }), { statusCode: 502 });
-        } finally { globalThis.fetch = saved; }
       });
 
       test('hidden-tab concealment aborts late admission before any module read', async () => {
         const pending = deferred(); let signal;
         const f = fixture({ admission: current => { signal = current; return pending.promise; } });
-        await f.controller.refresh(); f.controller.session.conceal(); hidden(f.controller);
+        const refresh = f.controller.refresh(); await setImmediate(); f.controller.session.conceal(); hidden(f.controller);
         assert.equal(signal.aborted, true);
-        pending.resolve(admission()); await setImmediate(); hidden(f.controller); assert.equal(f.calls.length, 0);
+        pending.resolve(admission()); await refresh; hidden(f.controller); assert.equal(f.calls.length, 0);
         f.controller.dispose();
+      });
+
+      test('case entry and tab return consume a fresh response once, after current admission', async () => {
+        const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
+        let entries = 0, reads = 0;
+        const f = fixture({
+          entry: async (_signal, target) => {
+            assert.deepEqual(target, { taxFilingCaseId: id });
+            const current = admission();
+            return { sessionPolicy: current.sessionPolicy, admission: current, case: { kind: 'conversation', data: {
+              viewerUserId: current.viewer.userId, workspace: { taxFilingCase: { id }, access: { kind: 'staff' },
+                supportTeam: {}, permissions: {}, messages: [{ number: String(++entries) }] },
+            } } };
+          },
+          conversation: { async read() { reads++; throw new Error('Unexpected second read'); } },
+        });
+        f.controller.setEntryTarget({ taxFilingCaseId: id });
+        await ready(f.controller); await f.controller.selectConversation(id);
+        assert.equal(f.controller.conversation.getSnapshot().workspace.messages[0].number, '1');
+        f.controller.conversation.setDraft('Unsaved reply');
+        f.controller.session.conceal(); hidden(f.controller);
+        await ready(f.controller); await f.controller.selectConversation(id);
+        assert.equal(f.controller.conversation.getSnapshot().workspace.messages[0].number, '2');
+        assert.equal(f.controller.conversation.getSnapshot().draft, 'Unsaved reply');
+        assert.equal(reads, 0);
+        f.controller.dispose();
+      });
+
+      function detailEntry(caseId, current) {
+        return { sessionPolicy: current.sessionPolicy, admission: current, case: { kind: 'conversation', data: {
+          viewerUserId: current.viewer.userId, workspace: { taxFilingCase: { id: caseId }, access: { kind: 'staff' },
+            supportTeam: {}, permissions: {}, messages: [{ number: '1' }] },
+        } } };
+      }
+      function queueEntry(current, rows, scope = 'staff') {
+        return { sessionPolicy: current.sessionPolicy, admission: current, case: { kind: 'inbox', data: {
+          scope, viewerUserId: current.viewer.userId, taxFilingCases: rows, nextCursor: null,
+        } } };
+      }
+
+      test('visible case detail dispatches the queue concurrently and renders the admitted thread without it', async () => {
+        const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
+        const current = admission(), primary = deferred(), queue = deferred(), targets = [];
+        const row = { id, revision: 1 };
+        const f = fixture({
+          entry: async (_signal, target) => {
+            targets.push(target);
+            return target.taxFilingCaseId ? primary.promise : queue.promise;
+          },
+          conversation: { async read() { throw new Error('Unexpected second thread read'); } },
+        });
+        try {
+          f.controller.setEntryTarget({ taxFilingCaseId: id }, () => true);
+          const refresh = f.controller.refresh();
+          await setImmediate();
+          assert.equal(targets.length, 2);
+          assert.ok(targets.some(target => target.taxFilingCaseId === id));
+          assert.ok(targets.some(target => Object.keys(target).length === 0));
+          assert.equal(f.controller.getSnapshot().admission, null);
+          primary.resolve(detailEntry(id, current));
+          await setImmediate();
+          assert.equal(f.controller.getSnapshot().phase, 'active');
+          await f.controller.selectConversation(id);
+          assert.equal(f.controller.conversation.getSnapshot().workspace.taxFilingCase.id, id);
+          assert.deepEqual(f.controller.conversations.getSnapshot().rows, []);
+
+          const opening = f.controller.loadConversations();
+          const repeated = f.controller.loadConversations();
+          await setImmediate();
+          assert.deepEqual(f.controller.conversations.getSnapshot().rows, []);
+          queue.resolve(queueEntry(current, [row]));
+          await Promise.all([opening, repeated, refresh]);
+          await f.controller.loadConversations();
+          assert.deepEqual(f.controller.conversations.getSnapshot().rows, [row]);
+          assert.equal(f.calls.length, 0);
+          assert.equal(targets.length, 2);
+        } finally { f.controller.dispose(); }
+      });
+
+      test('a queue transport failure uses the protected list while conflicting admission conceals the workspace', async () => {
+        const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
+        const current = admission(), fallbackRow = { id: 'fallback' };
+        for (const variant of ['failure', 'denial', 'session', 'retained sign-in', 'membership', 'scope']) {
+          let queueEntries = 0;
+          const f = fixture({
+            entry: async (_signal, target) => {
+              if (target.taxFilingCaseId) return detailEntry(id, current);
+              queueEntries++;
+              if (variant === 'failure') throw new Error('Synthetic queue failure');
+              if (variant === 'denial') return { sessionPolicy: current.sessionPolicy, admission: null };
+              const companion = structuredClone(current);
+              if (variant === 'session') companion.viewer.sessionId = 'different-native-session';
+              if (variant === 'retained sign-in') companion.sessionPolicy.signInId = 'different-sign-in';
+              if (variant === 'membership') companion.membership.revision++;
+              return queueEntry(companion, [{ id: 'unusable' }], variant === 'scope' ? 'manager' : 'staff');
+            },
+            list: async input => ({ scope: input.scope, viewerUserId: current.viewer.userId,
+              taxFilingCases: [fallbackRow], nextCursor: null }),
+          });
+          try {
+            f.controller.setEntryTarget({ taxFilingCaseId: id }, () => true);
+            await ready(f.controller);
+            await f.controller.loadConversations();
+            assert.equal(queueEntries, 1, variant);
+            if (variant === 'failure') {
+              assert.deepEqual(f.controller.conversations.getSnapshot().rows, [fallbackRow]);
+              assert.equal(f.calls.length, 1);
+              assert.equal(f.calls[0].input.scope, 'staff');
+            } else {
+              assert.deepEqual(f.controller.conversations.getSnapshot().rows, [], variant);
+              assert.equal(f.controller.getSnapshot().admission, null, variant);
+              assert.equal(f.calls.length, 0, variant);
+            }
+          } finally { f.controller.dispose(); }
+        }
+      });
+
+      test('hidden-width detail skips queue prefetch and concealment discards a late wide response', async () => {
+        const id = '0597cd38-1dd8-4b10-a345-a17068691da1', current = admission(), late = deferred();
+        let wide = false, queueSignal, queued = 0;
+        const f = fixture({
+          entry: async (signal, target) => {
+            if (target.taxFilingCaseId) return detailEntry(id, current);
+            queued++;
+            queueSignal = signal;
+            return queued === 1 ? late.promise : queueEntry(current, [{ id: 'fresh' }]);
+          },
+        });
+        try {
+          f.controller.setEntryTarget({ taxFilingCaseId: id }, () => wide);
+          await ready(f.controller);
+          assert.equal(queued, 0);
+          assert.equal(f.calls.length, 0);
+          wide = true;
+          await ready(f.controller);
+          assert.equal(queued, 1);
+          const opening = f.controller.loadConversations();
+          f.controller.session.conceal();
+          hidden(f.controller);
+          assert.equal(queueSignal.aborted, true);
+          late.resolve(queueEntry(current, [{ id: 'late' }]));
+          await opening;
+          hidden(f.controller);
+          await ready(f.controller);
+          await f.controller.loadConversations();
+          assert.equal(queued, 2);
+          assert.equal(f.calls.length, 0);
+          assert.deepEqual(f.controller.conversations.getSnapshot().rows, [{ id: 'fresh' }]);
+        } finally { f.controller.dispose(); }
+      });
+
+      test('a late Case queue cannot replace rows or a cursor after the same user signs in again', async () => {
+        const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
+        const sessionA = admission(), sessionB = structuredClone(sessionA);
+        sessionB.viewer.sessionId = 'replacement-native-session';
+        sessionB.sessionPolicy.signInId = 'c28d79db-9eae-4d1c-8487-17b6d46c1cc4';
+        const late = deferred(), calls = [], visibleRows = [];
+        const currentRow = { id: 'current-case' }, oldRow = { id: 'old-case' };
+        const currentCursor = { id: currentRow.id, createdAt: '2026-11-14T18:00:01.000001Z' };
+        const oldCursor = { id: oldRow.id, createdAt: '2026-11-14T18:00:00.000001Z' };
+        function queue(viewer, row, cursor) {
+          const result = queueEntry(viewer, [row]);
+          result.case.data.nextCursor = cursor;
+          return result;
+        }
+        let current = sessionA;
+        const f = fixture({
+          entry: async (signal, target) => {
+            if (target.taxFilingCaseId) return detailEntry(id, current);
+            calls.push({ viewer: current.viewer, signal });
+            // Simulate a response received despite transport cancellation.
+            return current === sessionA ? late.promise : queue(sessionB, currentRow, currentCursor);
+          },
+          list: async input => ({ scope: input.scope, viewerUserId: sessionB.viewer.userId, taxFilingCases: [], nextCursor: null }),
+        });
+        const controller = f.controller;
+        const stop = controller.conversations.subscribe(() => visibleRows.push(...controller.conversations.getSnapshot().rows));
+        try {
+          controller.setEntryTarget({ taxFilingCaseId: id }, () => true);
+          await ready(controller);
+          await controller.selectConversation(id);
+          const oldOpening = controller.loadConversations();
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0].viewer.sessionId, sessionA.viewer.sessionId);
+
+          controller.session.conceal();
+          hidden(controller);
+          assert.equal(calls[0].signal.aborted, true);
+          current = sessionB;
+          await ready(controller);
+          await controller.selectConversation(id);
+          await controller.loadConversations();
+          assert.equal(calls.length, 2);
+          assert.equal(calls[1].viewer.sessionId, sessionB.viewer.sessionId);
+          assert.deepEqual(controller.conversations.getSnapshot().rows, [currentRow]);
+          assert.deepEqual(controller.conversations.getSnapshot().nextCursor, currentCursor);
+
+          late.resolve(queue(sessionA, oldRow, oldCursor));
+          await oldOpening;
+          assert.equal(controller.getSnapshot().admission.viewer.sessionId, sessionB.viewer.sessionId);
+          assert.deepEqual(controller.conversations.getSnapshot().rows, [currentRow]);
+          assert.deepEqual(controller.conversations.getSnapshot().nextCursor, currentCursor);
+          assert.equal(visibleRows.some(row => row.id === oldRow.id), false);
+          assert.equal(f.calls.length, 0);
+          await controller.conversations.nextPage();
+          assert.deepEqual(f.calls.map(call => call.input.cursor), [currentCursor]);
+        } finally {
+          stop();
+          controller.dispose();
+        }
+      });
+
+      test('a case entry whose route changed while waiting cannot supply another inbox or thread', async () => {
+        const pending = deferred(); let seenTarget;
+        const f = fixture({ entry: async (_signal, target) => { seenTarget = target; return pending.promise; } });
+        f.controller.setEntryTarget({ taxFilingCaseId: '0597cd38-1dd8-4b10-a345-a17068691da1' });
+        const refresh = f.controller.refresh(); await setImmediate();
+        assert.ok(seenTarget.taxFilingCaseId);
+        f.controller.setEntryTarget({});
+        const current = admission();
+        pending.resolve({ sessionPolicy: current.sessionPolicy, admission: current, case: { kind: 'conversation', status: 403 } });
+        await refresh;
+        await f.controller.loadConversations();
+        assert.equal(f.calls.length, 1);
+        assert.deepEqual(f.controller.conversations.getSnapshot().rows, []);
+        f.controller.dispose();
+      });
+
+      test('Members entry data follows fresh admission and cannot cross a route change or session', async () => {
+        const pending = deferred();
+        const current = admission('admin-a', true);
+        const membersPage = { viewer: { userId: current.viewer.userId, sessionId: current.viewer.sessionId }, members: [], nextAfter: null };
+        let next = pending.promise;
+        const f = fixture({ entry: async (_signal, target) => {
+          assert.deepEqual(target, { members: true });
+          return { sessionPolicy: current.sessionPolicy, admission: current, membersPage: await next };
+        } });
+        try {
+          const controller = f.controller;
+          controller.setEntryTarget({ members: true });
+          const read = controller.refresh(); await setImmediate();
+          controller.setEntryTarget(undefined);
+          controller.setEntryTarget({ members: true });
+          pending.resolve(membersPage); await read;
+          assert.equal(controller.readEntryMembersPage(), undefined);
+          next = Promise.resolve(membersPage);
+          await ready(controller);
+          assert.deepEqual(controller.readEntryMembersPage(), membersPage);
+          assert.deepEqual(controller.readEntryMembersPage(), membersPage, 'Effect replay retains the same admitted first page');
+          controller.session.conceal(); hidden(controller);
+          assert.equal(controller.readEntryMembersPage(), undefined);
+          next = Promise.resolve({ ...membersPage, viewer: { ...membersPage.viewer, sessionId: 'previous-session' } });
+          await ready(controller);
+          assert.equal(controller.readEntryMembersPage(), undefined);
+        } finally { f.controller.dispose(); }
       });
 
       test('a restored account must receive fresh admission and cannot reuse the previous list', async () => {
@@ -270,10 +476,13 @@ async function runStaffPageChecks() {
         const f = fixture({ admission: async () => admission(viewer), list: async ({ scope }) => ({
           scope, viewerUserId: viewer, taxFilingCases: [{ id: viewer }], nextCursor: null,
         }) });
-        await ready(f.controller); assert.equal(f.controller.conversations.getSnapshot().rows[0].id, 'staff-a');
+        await ready(f.controller); await f.controller.loadConversations();
+        assert.equal(f.controller.conversations.getSnapshot().rows[0].id, 'staff-a');
         f.controller.session.conceal(); hidden(f.controller);
         viewer = 'staff-b'; await ready(f.controller);
         assert.equal(f.controller.getSnapshot().admission.viewer.userId, 'staff-b');
+        assert.deepEqual(f.controller.conversations.getSnapshot().rows, []);
+        await f.controller.loadConversations();
         assert.deepEqual(f.controller.conversations.getSnapshot().rows.map(row => row.id), ['staff-b']);
         f.controller.dispose();
       });
@@ -281,7 +490,7 @@ async function runStaffPageChecks() {
       test('a cookie identity change between admission and module response conceals the workspace', async () => {
         const f = fixture({ list: async ({ scope }) => ({ scope, viewerUserId: 'staff-b',
           taxFilingCases: [{ id: 'PRIVATE_OTHER_ACCOUNT' }], nextCursor: null }) });
-        await ready(f.controller); hidden(f.controller, 'unavailable');
+        await ready(f.controller); await f.controller.loadConversations(); hidden(f.controller, 'unavailable');
         assert.ok(!JSON.stringify(f.controller.getSnapshot()).includes('PRIVATE_OTHER_ACCOUNT'));
         f.controller.dispose();
       });
@@ -316,6 +525,7 @@ async function runStaffPageChecks() {
           });
           await ready(f.controller);
           if (surface === 'detail') { await f.controller.selectConversation('33333333-3333-4333-8333-333333333333'); await setImmediate(); }
+          else { await f.controller.loadConversations(); await setImmediate(); }
           if (statusCode === 401) {
             assert.equal(reads, 2); hidden(f.controller);
             assert.equal(f.controller.session.getSnapshot().phase, 'reauthenticate');
@@ -328,14 +538,14 @@ async function runStaffPageChecks() {
         }
       });
 
-      test('admission401 rechecks the current session instead of classifying it as staff permission loss', async () => {
+      test('entry401 gives the sign-in path with no second admission request', async () => {
         let reads = 0;
         const f = fixture({
           session: { status: async () => { if (++reads === 1) return policy(); throw Object.assign(new Error('Synthetic missing session'), { statusCode: 401 }); } },
           admission: async () => { throw new f.WorkspaceRequestError('SESSION_REQUIRED', 401); },
         });
         await ready(f.controller); hidden(f.controller);
-        assert.equal(reads, 2); assert.equal(f.controller.session.getSnapshot().sessionRequired, true);
+        assert.equal(reads, 1); assert.equal(f.controller.session.getSnapshot().sessionRequired, true);
         assert.equal(f.calls.length, 0); f.controller.dispose();
       });
 
@@ -348,10 +558,10 @@ async function runStaffPageChecks() {
             return { scope, viewerUserId: 'staff-a', taxFilingCases: [], nextCursor: null };
           },
         });
-        await ready(f.controller); await setImmediate(); hidden(f.controller, 'unavailable');
+        await ready(f.controller); await f.controller.loadConversations(); await setImmediate(); hidden(f.controller, 'unavailable');
         assert.equal(reads, 2); assert.equal(f.calls.length, 1);
         assert.equal(f.controller.session.getSnapshot().sessionRequired, false);
-        unavailable = false; await ready(f.controller);
+        unavailable = false; await ready(f.controller); await f.controller.loadConversations();
         assert.equal(reads, 3); assert.equal(f.calls.length, 2); assert.equal(f.controller.getSnapshot().phase, 'active');
         f.controller.dispose();
       });
@@ -365,8 +575,8 @@ async function runStaffPageChecks() {
 
       test('disposing an active request prevents late state and module work', async () => {
         const gate = deferred(); const f = fixture({ admission: () => gate.promise });
-        await f.controller.refresh(); f.controller.dispose(); const last = f.controller.getSnapshot();
-        gate.resolve(admission()); await setImmediate(); assert.equal(f.controller.getSnapshot(), last); assert.equal(f.calls.length, 0);
+        const refresh = f.controller.refresh(); await setImmediate(); f.controller.dispose(); const last = f.controller.getSnapshot();
+        gate.resolve(admission()); await refresh; assert.equal(f.controller.getSnapshot(), last); assert.equal(f.calls.length, 0);
       });
 
       test('workspace HTTP transport rejects redirects, HTML, oversized and malformed responses', async () => {
@@ -481,6 +691,77 @@ async function runStaffPageChecks() {
         } finally { globalThis.fetch = saved; }
       });
 
+      test('entry requires current policy and admission together and rejects protected data on lock', async () => {
+        const { createWorkspaceClient } = load()('staff-workspace/http-client'); const saved = globalThis.fetch;
+        try {
+          const allowed = admission(), current = allowed.sessionPolicy;
+          const locked = policy({ state: 'locked', reason: 'SESSION_LOCKED' });
+          const cases = [
+            [{ sessionPolicy: current, admission: allowed }, true],
+            [{ sessionPolicy: locked, admission: null }, true],
+            [{ sessionPolicy: current, admission: null }, false],
+            [{ sessionPolicy: locked, admission: allowed }, false],
+            [{ sessionPolicy: locked, admission: null, case: { kind: 'inbox', status: 403 } }, false],
+            [{ sessionPolicy: current, admission: { ...allowed, sessionPolicy: { ...current, revision: nextGroup } } }, false],
+          ];
+          for (const [data, valid] of cases) {
+            globalThis.fetch = async (_endpoint, init) => {
+              assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: {} });
+              return Response.json({ data });
+            };
+            const entry = createWorkspaceClient().entry(signal());
+            if (valid) assert.deepEqual(await entry, data);
+            else await assert.rejects(entry, error => error.statusCode === 502);
+          }
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('entry validates the requested Case envelope and its admitted viewer', async () => {
+        const { createWorkspaceClient } = load()('staff-workspace/http-client'), saved = globalThis.fetch;
+        const allowed = admission(), target = { taxFilingCaseId: '0597cd38-1dd8-4b10-a345-a17068691da1' };
+        const base = { sessionPolicy: allowed.sessionPolicy, admission: allowed };
+        const data = { viewerUserId: allowed.viewer.userId, workspace: { taxFilingCase: { id: target.taxFilingCaseId } } };
+        try {
+          const read = (result, selected = target) => {
+            globalThis.fetch = async (_endpoint, init) => {
+              assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: { case: selected } });
+              return Response.json({ data: { ...base, case: result } });
+            };
+            return createWorkspaceClient().entry(signal(), selected);
+          };
+          assert.deepEqual((await read({ kind: 'conversation', data })).case, { kind: 'conversation', data });
+          await assert.rejects(read({ kind: 'conversation', data: { ...data, viewerUserId: 'staff-b' } }), { statusCode: 502 });
+          await assert.rejects(read({ kind: 'conversation', data: { ...data, workspace: { taxFilingCase: { id: 'other' } } } }), { statusCode: 502 });
+          const inbox = { viewerUserId: data.viewerUserId, scope: 'staff', taxFilingCases: [], nextCursor: null };
+          assert.deepEqual((await read({ kind: 'inbox', data: inbox }, {})).case.data, inbox);
+          await assert.rejects(read({ kind: 'inbox', data: { ...inbox, taxFilingCases: [{ id: 'invalid' }] } }, {}), { statusCode: 502 });
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('entry accepts only a requested Members page for the exact active Admin session', async () => {
+        const { createWorkspaceClient } = load()('staff-workspace/http-client'), original = globalThis.fetch;
+        const admin = admission('admin-a', true), current = admin.sessionPolicy;
+        const page = { viewer: { userId: admin.viewer.userId, sessionId: admin.viewer.sessionId }, members: [], nextAfter: null };
+        const target = { members: true };
+        const envelope = { sessionPolicy: current, admission: admin, membersPage: page };
+        try {
+          async function entry(data, requestTarget) {
+            globalThis.fetch = async (_endpoint, init) => {
+              assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: requestTarget ?? {} });
+              return Response.json({ data });
+            };
+            return createWorkspaceClient().entry(signal(), requestTarget);
+          }
+          assert.deepEqual(await entry(envelope, target), envelope);
+          await assert.rejects(entry(envelope), { statusCode: 502 });
+          await assert.rejects(entry({ ...envelope, admission: admission('admin-a') }, target), { statusCode: 502 });
+          await assert.rejects(entry({ ...envelope, membersPage: { ...page, viewer: { ...page.viewer, sessionId: 'previous-session' } } }, target), { statusCode: 502 });
+          await assert.rejects(entry({ ...envelope, membersPage: { ...page, nextAfter: 'forged-cursor' } }, target), { statusCode: 502 });
+          const locked = policy({ state: 'locked', reason: 'SESSION_LOCKED' });
+          await assert.rejects(entry({ ...envelope, admission: null, sessionPolicy: locked }, target), { statusCode: 502 });
+        } finally { globalThis.fetch = original; }
+      });
+
       test('general-only Staff admission remains independent of case work and rejects malformed management capability', async () => {
         const generalOnly = { ...admission('staff-a', false, false),
           capabilities: { caseConversations: false, manageCaseConversations: false,
@@ -515,6 +796,8 @@ async function runStaffPageChecks() {
         fileName: 'frame.tsx', compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
       }).outputText;
       const Button = () => null, component = () => null;
+      const CaseSkeleton = () => null;
+      const caseId = 'b44d0020-78c1-4040-9701-000000000001';
       const SlideshowControls = () => null;
       const WorkspaceBackdrop = ({ active, children }) => children(active ? { type: SlideshowControls, props: {} } : null);
 
@@ -525,25 +808,34 @@ async function runStaffPageChecks() {
         return { ...element, props: { ...element.props, children: expandBackdrop(element.props.children) } };
       }
       function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
-      function fixture() {
-        const events = [], slots = []; let cursor = 0, tree, pending = deferred();
-        const state = { phase: 'active', reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false,
+      function fixture({ pathname = '/staff', phase = 'active' } = {}) {
+        const events = [], slots = [], entry = {};
+        const visibility = { hidden: false, queueShown: false };
+        const content = { querySelector(selector) {
+          assert.equal(selector, '.conversation-inbox[data-view="thread"] .conversation-inbox-queue');
+          return { getClientRects: () => visibility.queueShown ? [{}] : [] };
+        } }; let cursor = 0, tree, pending = deferred();
+        const state = { phase, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false,
           admission: { viewer: { userId: 'synthetic-staff', sessionId: 'synthetic-native', email: 'synthetic@example.invalid', fullName: 'Synthetic Staff' },
             membership: { role: 'staff' }, capabilities: { caseConversations: false } } };
-        const controller = { setMembersEntryActive() {}, conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
+        const controller = { setEntryTarget(target, queueVisible) { Object.assign(entry, { target, queueVisible }); }, conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
           session: { invalidate() { events.push('early-invalidate'); } } };
         const router = { replace(path) { events.push(['navigate', path]); } };
         const dependencies = {
           'react/jsx-runtime': requireApp('react/jsx-runtime'),
           'lucide-react': { ChevronDown: component },
-          react: { useEffect(callback) { callback(); }, useLayoutEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+          react: { useEffect(callback) { callback(); }, useLayoutEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: i === 0 ? content : value }; },
             useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
           '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
           '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
           '@/components/controls/navigation-popover': { NavigationPopover: component },
           '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
           '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
-          '@/localization/navigation': { Link: component, usePathname: () => '/staff', useRouter: () => router },
+          '@/localization/navigation': { Link: component, usePathname: () => pathname, useRouter: () => router },
+          '@/features/tax-filing-cases/conversation-inbox': { CaseConversationInboxSkeleton: CaseSkeleton },
+          '@/features/tax-filing-cases/conversation-labels': { conversationLabels: { en: {} } },
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: {} } },
+          '@/lib/route-identifiers': { isUuidV4: value => value === caseId },
           '@/features/authentication/authentication-client': { createAuthenticationClient(origin) {
             assert.equal(origin, 'https://fixture.invalid'); return { async signOut() {
               events.push('native-start'); const value = await pending.promise; events.push('native-confirmed-response'); return value;
@@ -562,10 +854,10 @@ async function runStaffPageChecks() {
           './workspace.css': {}, '@/features/authentication/screens.css': {},
         };
         const loaded = { exports: {} };
-        new Function('module', 'exports', 'require', source)(loaded, loaded.exports, name => {
+        new Function('module', 'exports', 'require', 'document', source)(loaded, loaded.exports, name => {
           assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Workspace frame dependency: ' + name); return dependencies[name];
-        });
-        return { events,
+        }, visibility);
+        return { events, entry, visibility,
           render() { cursor = 0; tree = expandBackdrop(loaded.exports.WorkspaceFrame({ children: 'PRIVATE_WORKSPACE',
             navigationLabels: { home: 'Home', language: 'Language', toNight: 'Dark', toDay: 'Light' }, authenticationMessages: {} })); return tree; },
           clickSignOut() { const button = find(tree, element => element.type === Button && element.props.children === labels.common.signOut);
@@ -582,6 +874,19 @@ async function runStaffPageChecks() {
         const nav = children.findIndex(child => child?.props?.className === 'workspace-nav workspace-nav-top');
         assert.ok(brand >= 0 && nav === brand + 1);
         assert.ok(find(tree, child => child.type === SlideshowControls));
+      });
+
+      test('Staff Case entry reserves the thread and reports only a visible queue', () => {
+        const f = fixture({ pathname: '/staff/work/conversations/' + caseId, phase: 'checking' });
+        const tree = f.render();
+        assert.ok(find(tree, element => element.type === CaseSkeleton && element.props.thread === true));
+        assert.doesNotMatch(JSON.stringify(tree), /PRIVATE_WORKSPACE/);
+        assert.deepEqual(f.entry.target, { taxFilingCaseId: caseId });
+        assert.equal(f.entry.queueVisible(), false);
+        f.visibility.queueShown = true;
+        assert.equal(f.entry.queueVisible(), true);
+        f.visibility.hidden = true;
+        assert.equal(f.entry.queueVisible(), false);
       });
 
       test('Workspace logout conceals while pending and never broadcasts confirmed success for failed/malformed results', async () => {
@@ -1957,9 +2262,17 @@ async function runStaffPageChecks() {
       /** Deterministic component-wiring checks, matching the existing dialog harness.
        * React/browser scheduling, rendering and subscriptions are verified separately
        * in the maintained browser fixture; these checks do not simulate a browser. */
-      function fixture() {
-        const effects = [], slots = [], events = [];
-        let cursor = 0, tree;
+      function fixture(wide = true) {
+        const effects = [], slots = [], events = [], reads = [], dispatches = [];
+        let cursor = 0, tree, observeQueue, queueVisible = wide;
+        function flushRequests() { for (const dispatch of dispatches.splice(0)) dispatch(); }
+        const queue = { getClientRects: () => queueVisible ? [{}] : [] };
+        const queueRef = { current: queue };
+        class QueueObserver {
+          constructor(callback) { this.callback = callback; }
+          observe(element) { assert.equal(element, queue); observeQueue = this.callback; }
+          disconnect() { if (observeQueue === this.callback) observeQueue = undefined; }
+        }
         const conversations = store({ phase: 'ready', viewerUserId: 'viewer-a', scope: 'staff',
           rows: [], nextCursor: null, notice: null });
         const conversation = { ...store({ phase: 'ready', viewerUserId: 'viewer-a', taxFilingCaseId: selectedId,
@@ -1967,6 +2280,7 @@ async function runStaffPageChecks() {
           picker: { submitting: false, uncertain: false }, revocation: { submitting: false, uncertain: false, target: null } }),
         conceal() { events.push('conceal'); } };
         const react = {
+          useRef() { return queueRef; },
           useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); },
           useEffect(effect, deps) {
             const index = cursor++, previous = slots[index];
@@ -1977,34 +2291,39 @@ async function runStaffPageChecks() {
           },
         };
         const dependencies = { react, 'react/jsx-runtime': jsx, './conversation-list': { CaseConversationList: List },
-          './conversation-workspace': { CaseConversationWorkspace: Workspace }, './conversation-inbox.css': {} };
+          './conversation-workspace': { CaseConversationWorkspace: Workspace }, './conversation-inbox.css': {},
+          '@/components/feedback/skeleton': { Skeleton: () => null } };
         const entry = { exports: {} };
-        new Function('module', 'exports', 'require', source)(entry, entry.exports, name => {
+        new Function('module', 'exports', 'require', 'ResizeObserver', 'queueMicrotask', source)(entry, entry.exports, name => {
           assert.ok(Object.hasOwn(dependencies, name), 'Unexpected inbox dependency: ' + name);
           return dependencies[name];
-        });
+        }, QueueObserver, dispatch => dispatches.push(dispatch));
         const props = { conversations, conversation, labels: { workspace: 'Tax filing case', concealed: 'Concealed',
           loading: 'Loading', workflowStates: {}, unknownStatus: 'Unknown' }, listLabels: { notices: {
           loadFailed: 'Could not load', accessLost: 'Access changed', sessionExpired: 'Sign in', changed: 'Refresh',
         } }, locale: 'en', selectedId, viewerUserId: 'viewer-a', admissionEpoch: 1, active: true,
-        async onOpen(id) { events.push('open:' + id); }, onSelect(id) { events.push('select:' + id); },
+        async onLoadList() { reads.push('queue'); },
+        async onOpen(id) { reads.push('thread'); events.push('open:' + id); }, onSelect(id) { events.push('select:' + id); },
         backNavigation(blocked) { return jsx.jsx('button', { disabled: blocked, children: 'Back' }); } };
-        return { props, conversations, conversation, events,
-          render(patch = {}) {
+        return { props, conversations, conversation, events, reads, flushRequests,
+          render(patch = {}, flush = true) {
             Object.assign(props, patch); cursor = 0;
             tree = entry.exports.CaseConversationInbox(props);
             for (const effect of effects.splice(0)) effect();
+            if (flush) flushRequests();
             return tree;
           },
           list: () => find(tree, List), workspace: () => find(tree, Workspace),
-          unmount() { for (const slot of slots) slot?.cleanup?.(); },
+          setQueueVisible(shown) { queueVisible = shown; observeQueue?.(); },
+          unmount() { for (const slot of slots.splice(0)) slot?.cleanup?.(); },
         };
       }
 
-      test('a current successful page fresh-reads the selected route once, including an off-page case', () => {
+      test('a current admitted viewer reads the selected case before the wide queue, including an off-page case', () => {
         const f = fixture();
         f.render();
         assert.deepEqual(f.events, ['open:' + selectedId]);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
         assert.ok(f.list()); assert.ok(f.workspace());
         assert.equal(f.list().props.selectedId, selectedId);
         assert.deepEqual(f.conversations.getSnapshot().rows, [], 'Page membership does not determine case access.');
@@ -2012,28 +2331,54 @@ async function runStaffPageChecks() {
         assert.deepEqual(f.events, ['open:' + selectedId], 'An unrelated detail update does not repeat the read.');
       });
 
-      test('each completed current page rereads detail even when no intermediate loading render was observed', () => {
+      test('effect replay dispatches one case read and one wide queue read', () => {
+        const f = fixture(); f.render({}, false); f.unmount(); f.render({}, false);
+        assert.deepEqual(f.reads, []);
+        f.flushRequests();
+        assert.deepEqual(f.reads, ['thread', 'queue']);
+      });
+
+      test('queue pagination does not reopen or conceal the selected case', () => {
         const f = fixture(); f.render();
         f.conversations.set({ rows: [{ id: otherId }], nextCursor: { id: otherId } });
         f.render();
-        assert.deepEqual(f.events, ['open:' + selectedId, 'conceal', 'open:' + selectedId]);
+        assert.deepEqual(f.events, ['open:' + selectedId]);
         f.render();
-        assert.equal(f.events.filter(event => event.startsWith('open:')).length, 2);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
       });
 
-      test('loading, errors, concealment, denial and wrong-viewer pages cannot restore selected detail', () => {
+      test('pending queue and case reads reserve the inbox before protected rows or messages mount', () => {
+        const f = fixture();
+        f.conversations.set({ phase: 'loading', rows: [{ id: otherId }] });
+        f.conversation.set({ phase: 'loading' });
+        const pending = f.render();
+        assert.equal(pending.props['data-view'], 'thread');
+        assert.equal(pending.props['data-staff-resource-pending'], true);
+        assert.equal(f.list(), null);
+        assert.equal(f.workspace(), null);
+        f.conversations.set({ phase: 'ready' });
+        f.conversation.set({ phase: 'ready' });
+        assert.equal(f.render().props['data-staff-resource-pending'], undefined);
+        assert.ok(f.list());
+        assert.ok(f.workspace());
+      });
+
+      test('the selected case read is independent of queue loading, errors, concealment and denial', () => {
         for (const patch of [{ phase: 'loading' }, { phase: 'error', notice: 'loadFailed' },
-          { phase: 'concealed' }, { phase: 'unavailable', notice: 'accessLost' },
-          { phase: 'ready', viewerUserId: 'viewer-b' }]) {
+          { phase: 'concealed' }, { phase: 'unavailable', notice: 'accessLost' }]) {
           const f = fixture(); f.conversations.set(patch); f.render();
-          assert.equal(f.workspace(), null);
-          assert.deepEqual(f.events, []);
-          if (patch.viewerUserId === 'viewer-b') assert.equal(f.list(), null, 'A different viewer page is never rendered.');
+          assert.ok(f.workspace());
+          assert.deepEqual(f.events, ['open:' + selectedId]);
         }
+      });
+
+      test('a different queue viewer, inactive admission and an anonymous viewer conceal both panes', () => {
+        const different = fixture(); different.conversations.set({ viewerUserId: 'viewer-b' }); different.render();
+        assert.equal(different.list(), null); assert.equal(different.workspace(), null); assert.deepEqual(different.reads, []);
         const inactive = fixture(); inactive.render({ active: false });
-        assert.equal(inactive.list(), null); assert.equal(inactive.workspace(), null); assert.deepEqual(inactive.events, []);
+        assert.equal(inactive.list(), null); assert.equal(inactive.workspace(), null); assert.deepEqual(inactive.reads, []);
         const anonymous = fixture(); anonymous.render({ viewerUserId: null });
-        assert.equal(anonymous.list(), null); assert.equal(anonymous.workspace(), null); assert.deepEqual(anonymous.events, []);
+        assert.equal(anonymous.list(), null); assert.equal(anonymous.workspace(), null); assert.deepEqual(anonymous.reads, []);
       });
 
       test('detail from another case or viewer stays hidden even when the queue is current', () => {
@@ -2055,12 +2400,24 @@ async function runStaffPageChecks() {
         epoch.render({ active: false }); assert.equal(epoch.events.at(-1), 'conceal'); assert.equal(epoch.workspace(), null);
       });
 
-      test('list-to-detail restoration waits for the ready page and retains the selected route off page', () => {
-        const f = fixture(); f.render();
-        f.conversations.set({ phase: 'loading', rows: [], viewerUserId: null }); f.render();
-        assert.equal(f.workspace(), null); assert.equal(f.events.at(-1), 'conceal');
-        f.conversations.set({ phase: 'ready', viewerUserId: 'viewer-a', rows: [{ id: otherId }] }); f.render();
-        assert.equal(f.events.at(-1), 'open:' + selectedId); assert.ok(f.workspace());
+      test('a narrow direct case starts its own read and loads the queue only when it becomes visible', () => {
+        const f = fixture(false); f.render();
+        assert.deepEqual(f.reads, ['thread']);
+        f.setQueueVisible(false);
+        assert.deepEqual(f.reads, ['thread']);
+        f.setQueueVisible(true);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
+        f.setQueueVisible(false); f.setQueueVisible(true);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
+      });
+
+      test('the list route loads the queue directly and disconnects the narrow case observer', () => {
+        const f = fixture(false); f.render(); f.render({ selectedId: undefined });
+        assert.deepEqual(f.events, ['open:' + selectedId, 'conceal']);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
+        f.setQueueVisible(true);
+        assert.deepEqual(f.reads, ['thread', 'queue']);
+        assert.equal(f.workspace(), null);
       });
 
       test('pending, uncertain and removal states block queue selection and Back', () => {
@@ -3059,6 +3416,76 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(expired.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
         assert.equal(expired.value.admission, null);
         assert.equal(expired.value.membersPage, undefined);
+      });
+      await t.test('case entry uses current workspace and case permissions for both projections', async () => {
+        const { rows: [filing] } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
+          VALUES (2025,$1,gen_random_uuid()) RETURNING id`, [recipient.userId]);
+        const input = { case: { taxFilingCaseId: filing.id } };
+        const deniedCase = await api.entry(staff.headers, input);
+        assert.equal(deniedCase.admission.viewer.sessionId, staff.sessionId);
+        assert.deepEqual(deniedCase.case, { kind: 'conversation', status: 403 });
+        await denied(() => api.entry(recipient.headers, input), 'WORKSPACE_REQUIRED');
+        await denied(() => api.entry(staff.headers, { case: { scope: 'manager' } }), 'INVALID_REQUEST');
+        const noCaseWork = await person({ role: 'staff' });
+        assert.equal((await api.entry(noCaseWork.headers, input)).case, undefined);
+        const unassigned = await api.entry(staff.headers, { case: {} });
+        assert.equal(unassigned.case.data.scope, 'staff');
+        assert.deepEqual(unassigned.case.data.taxFilingCases, []);
+
+        await db.query(`INSERT INTO tax_filing_case_support_grant
+          (tax_filing_case_id,staff_user_id,staff_revision,kind,granted_by_user_id,grant_reason)
+          VALUES ($1,$2,1,'primary',$3,'Synthetic entry grant')`, [filing.id, staff.userId, adminA.userId]);
+        const assigned = await api.entry(staff.headers, input);
+        assert.equal(assigned.case.kind, 'conversation');
+        assert.equal(assigned.case.data.viewerUserId, staff.userId);
+        assert.equal(assigned.case.data.workspace.taxFilingCase.id, filing.id);
+        assert.equal(assigned.case.data.workspace.access.kind, 'staff');
+        const roster = assigned.case.data.workspace.supportTeam;
+        assert.equal(roster.nextCursor, null);
+        assert.deepEqual(roster.members.map(({ userId, role, supportRole }) => ({ userId, role, supportRole })), [
+          { userId: staff.userId, role: 'supportStaff', supportRole: 'primary' },
+        ]);
+        const inbox = await api.entry(staff.headers, { case: {} });
+        assert.deepEqual(inbox.case.data.taxFilingCases.map(row => row.id), [filing.id]);
+        const manager = await api.entry(adminA.headers, input);
+        assert.equal(manager.case.data.workspace.access.kind, 'manager');
+
+        await db.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+          VALUES ($1,$2,$3)`, [filing.id, staff.userId, adminA.userId]);
+        await db.query(`UPDATE tax_filing_case_support_grant
+          SET revoked_at=clock_timestamp(),revoked_by_user_id=$2,revocation_reason='Synthetic entry cleanup'
+          WHERE tax_filing_case_id=$1`, [filing.id, adminA.userId]);
+        assert.deepEqual((await api.entry(staff.headers, input)).case, { kind: 'conversation', status: 403 });
+      });
+      await t.test('a bundled Case read can expire at the case lock or after its roster projection', async t => {
+        const { rows: [filing] } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
+          VALUES (2025,$1,gen_random_uuid()) RETURNING id`, [recipient.userId]);
+        const entry = { case: { taxFilingCaseId: filing.id } };
+        for (const [checkpoint, statement] of [
+          ['while locking the case', /from "tax_filing_case".*for share/i],
+          ['after projecting the roster', /bounded_support_team/i],
+        ]) await t.test(checkpoint, async () => {
+          const actor = await person({ role: 'admin', founder: true });
+          await ageAdmin(actor);
+          await db.query(`UPDATE sign_in_policy SET last_activity_at=clock_timestamp()-interval '29 minutes 58 seconds'
+            WHERE user_id=$1`, [actor.userId]);
+          let reachedCheckpoint = false;
+          const observed = runtime.observe(() => api.entry(actor.headers, entry), async ({ sql }, run) => {
+            const rows = await run();
+            if (statement.test(sql)) {
+              reachedCheckpoint = true;
+              await db.query(`SELECT pg_sleep(GREATEST(0, extract(epoch FROM last_activity_at
+                + interval '30 minutes' - clock_timestamp())) + 0.01) FROM sign_in_policy WHERE user_id=$1`, [actor.userId]);
+            }
+            return rows;
+          });
+          const result = await observed.done;
+          assert.equal(result.ok, true, result.error?.message);
+          assert.equal(reachedCheckpoint, true);
+          assert.equal(result.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
+          assert.equal(result.value.admission, null);
+          assert.equal(result.value.case, undefined);
+        });
       });
       await t.test('invitation stores only hash; exact create replay has no recoverable delivery token', async () => {
         const input = { email: recipient.email, requestId: randomUUID(), canHandleCaseConversations: true };

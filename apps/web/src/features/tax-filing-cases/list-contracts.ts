@@ -1,7 +1,7 @@
-import type { listTaxFilingCases } from '../../server/tax-filing-cases/case-lists';
+import type { readWorkspaceCaseInbox } from '../../server/tax-filing-cases/case-lists';
 
-type Page = Awaited<ReturnType<typeof listTaxFilingCases>>;
-export type ConversationListRow = Extract<Page['taxFilingCases'][number], { primarySupport: unknown }>;
+type Page = Awaited<ReturnType<typeof readWorkspaceCaseInbox>>;
+export type ConversationListRow = Page['taxFilingCases'][number];
 export type ConversationListCursor = NonNullable<Page['nextCursor']>;
 export type ConversationListScope = 'staff' | 'manager';
 export type ConversationListResponse = { viewerUserId: string; scope: ConversationListScope;
