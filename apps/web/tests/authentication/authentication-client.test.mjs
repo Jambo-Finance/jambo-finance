@@ -7010,6 +7010,37 @@ async function registerResourcePolicy() {
       assert(begin >= 0 && userLock > begin && sessionLock > userLock && policyLock > sessionLock && commit > policyLock);
       assert(operation.queries.slice(begin, commit + 1).every(query => query.processId === operation.queries[begin].processId));
       assert(!operation.queries.slice(begin, commit + 1).some(({sql}) => /^delete/i.test(sql)));
+      assert.match(operation.queries[sessionLock].sql, /as materialized[\s\S]*from locked_session where expires_at > clock_timestamp\(\)/i);
+      assert.equal(policyLock, sessionLock + 1, 'the initial expiry check shares the native-session lock query');
+      assert(operation.queries.slice(policyLock + 1, commit).some(({sql}) => /session_clock/i.test(sql)),
+        'the later clock check remains a separate statement');
+    });
+    await check('the exact native-session lock rejects expiry, token changes and revocation during its wait', async () => {
+      for (const change of ['expire', 'replace-token', 'revoke']) {
+        const person = await ready();
+        const expiresAt = change === 'expire' ? await shortenNativeSession(person) : undefined;
+        const gate = await owner.connect();
+        let operation;
+        try {
+          await gate.query('BEGIN');
+          await gate.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [person.session.id]);
+          operation = observe(() => lockedOperation(person));
+          await waitForBlock(operation, gate.processID);
+          assert.match(operation.queries.at(-1).sql, /WITH locked_session/i);
+          if (expiresAt) await waitForNativeExpiry(expiresAt);
+          if (change === 'replace-token') {
+            await gate.query('UPDATE session SET token=$2 WHERE id=$1', [person.session.id, randomUUID()]);
+          }
+          if (change === 'revoke') await gate.query('DELETE FROM session WHERE id=$1', [person.session.id]);
+          await gate.query('COMMIT');
+          expectDenied(await operation.done, 'UNAUTHORIZED', 401);
+          assert(!operation.queries.some(({sql}) => /for share of "sign_in_policy"/i.test(sql)), change);
+        } finally {
+          await gate.query('ROLLBACK');
+          gate.release();
+          await operation?.done;
+        }
+      }
     });
     await check('missing or forged cookies return the fixed signed-out policy DTO', async () => {
       for (const headers of [new Headers(),new Headers({cookie:'better-auth.session_token=forged'})]) {

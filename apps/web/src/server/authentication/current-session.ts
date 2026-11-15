@@ -94,21 +94,25 @@ export async function recheckCurrentSession(
   binding: CurrentSessionBinding,
 ) {
   try {
-    const current = await lockCurrentSessionRow(transaction, binding);
-
-    // SELECT expressions can be evaluated before a row-lock wait. Use a
-    // separate statement after acquiring the lock and PostgreSQL wall time,
-    // rather than the transaction-start time returned by now().
-    const [expiry] = await transaction
-      .select({ isLive: sql<boolean>`${session.expiresAt} > clock_timestamp()` })
-      .from(session)
-      .where(matchesCurrentSession(binding));
-
-    if (expiry?.isLive !== true) {
-      throw sessionRequired();
-    }
-
-    return current;
+    const lockedSession = selectCurrentSessionForShare(transaction, binding);
+    // The outer scan checks wall time only after the locking query yields
+    // the exact session. Keep the predicate outside the materialized lock.
+    const { rows: [current] } = await transaction.execute<{
+      user_id: string; session_id: string; expires_at: string; email_verified: boolean;
+    }>(sql`
+      WITH locked_session (user_id, session_id, expires_at, email_verified) AS MATERIALIZED (
+        ${lockedSession}
+      )
+      SELECT user_id, session_id, expires_at, email_verified
+      FROM locked_session WHERE expires_at > clock_timestamp()
+    `);
+    if (!current) throw sessionRequired();
+    return {
+      userId: current.user_id,
+      sessionId: current.session_id,
+      expiresAt: session.expiresAt.mapFromDriverValue(current.expires_at),
+      emailVerified: current.email_verified,
+    };
   } catch (error) {
     if (isAPIError(error)) {
       throw new APIError(error.status, error.body);
@@ -117,16 +121,20 @@ export async function recheckCurrentSession(
   }
 }
 
-/** Use only when the caller checks expiry in a separate post-lock statement. */
-export async function lockCurrentSessionRow(transaction: Transaction, binding: CurrentSessionBinding) {
+function selectCurrentSessionForShare(transaction: Transaction, binding: CurrentSessionBinding) {
   const matchesRequest = matchesCurrentSession(binding);
-  const [current] = await transaction.select({
+  return transaction.select({
     userId: user.id,
     sessionId: session.id,
     expiresAt: session.expiresAt,
     emailVerified: user.emailVerified,
   }).from(session).innerJoin(user, eq(user.id, session.userId))
     .where(matchesRequest).for('share', { of: session });
+}
+
+/** Use only when the caller checks expiry in a separate post-lock statement. */
+export async function lockCurrentSessionRow(transaction: Transaction, binding: CurrentSessionBinding) {
+  const [current] = await selectCurrentSessionForShare(transaction, binding);
   if (!current) throw sessionRequired();
   return current;
 }

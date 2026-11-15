@@ -610,6 +610,68 @@ TypeScript and scoped lint. The isolated fixtures were removed.
 [Better Auth rate limiting](https://better-auth.com/docs/concepts/rate-limit) ·
 [PostgreSQL transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html).
 
+#### Exact-session admission and warm browser timing — November 15
+
+`recheckCurrentSession` now sends one query instead of two. The inner
+materialized query takes `FOR SHARE OF session` using the same private
+session ID, user ID and token. The outer scan reads `clock_timestamp()` only
+after it receives that locked row. Native identity resolution still happens
+before the caller transaction. Callers still take the user lock first and
+recheck retained sign-in, policy and expiry after later waits and before
+returning or committing protected work. A copied binding is rejected before
+database access. This change needs no migration or dependency.
+
+Run `pnpm test authentication-client resource-policy` for the restricted
+PostgreSQL suite. The lock-order assertion now verifies one initial native
+lock/expiry statement and a separate later clock check. The independent
+locker holds the native session until expiry, replaces its token, or revokes
+it. Each case must fail with 401 before the policy lock. The pinned candidate
+passed all 43 policy, 19 onboarding, 37 native passkey, 38 native recovery-code
+and 323 offline Auth checks, Next route type generation, Web TypeScript and
+scoped lint. The existing recovery-code Chrome section passed in both
+languages and removed its temporary Chrome profile.
+
+For the browser comparison, both private source variants used `054aa65`, with
+only the candidate's session guard changed in application code. The connected
+disposable fixture reused the routed Auth provider, native handler and
+restricted runtime role.
+The test bridge forwarded the existing receipt header and the destination
+exposed its control after the real own-account admission check. Both arms
+used the same fixture-only snapshot for the pending Case mail constraints,
+PostgreSQL 17.11, Node 26.13.0 and Chrome 158 at 1440 × 900 in English.
+Two warmups preceded 20 timed attempts per path. Delay between groups
+preserved native quotas outside the stopwatch. The password clock ended at
+the enabled control on the challenge route. The factor clocks ended at the
+authorized destination control. The combined clock adds the two measured
+actions, with user dwell omitted. Chrome used a virtual verified passkey.
+
+| Warm Chrome action | Baseline p50 / p95 / max, ms | Candidate p50 / p95 / max, ms |
+| --- | ---: | ---: |
+| Password submit to challenge | 247 / 337 / 371 | 175 / 246 / 282 |
+| TOTP submit to authorized control | 108 / 202 / 204 | 77 / 145 / 168 |
+| Passkey click to authorized control | 193 / 455 / 653 | 121 / 188 / 188 |
+| Combined password and TOTP actions | 395 / 490 / 492 | 256 / 378 / 414 |
+
+Both arms had zero failures. Each returned 20 TOTP and 20 passkey receipts
+with zero follow-up requests to `/api/onboarding/status`. The p95 inside the
+loopback bridge was 204 → 139 ms for `POST /api/auth/sign-in/email`, 30 → 20 ms
+for TOTP verification, 10 → 6 ms for passkey options, 33 → 25 ms for passkey
+verification, and 32 → 21 ms for the destination's admission read (40 samples
+per arm). Chrome's admission response p95 was 75 → 54 ms. The query-count
+test establishes one saved SQL round trip per guard invocation. The local
+sign-in handler variances also reflect test host load.
+
+The single fresh signup pass in each arm exercised captured verification,
+authenticator setup, recovery-code acknowledgement and passkey enrollment.
+It included first-route compilation. Neon/browser transport, mobile and
+warm setup/recovery timing remain open. Both temporary hosts and their
+restricted databases closed and reported cleanup. The isolated source copies,
+temporary test driver and raw trial output were removed after recording these
+results. The test used only synthetic data and captured mail.
+
+[PostgreSQL materialization](https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-CTE-MATERIALIZATION) ·
+[PostgreSQL row-lock behavior](https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED).
+
 ### Passkey enrollment and management
 
 Registration options and registration verification both require current resource
