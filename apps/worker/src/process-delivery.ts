@@ -1,7 +1,7 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
 import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
-import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
+import { renderCaseSupportQueueNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
 import { ZeptoMailAcknowledgmentError, type EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
 import type { SendPacer } from './rate-limit.js';
@@ -70,10 +70,12 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
     let message: EmailMessage;
     try {
       const isGeneralSupportNotice = record.kind === 'received' || record.kind === 'staff-reply' || record.kind === 'resolved';
-      const isQueueNotice = record.kind === 'support-queue';
+      const isQueueNotice = record.kind === 'support-queue' || record.kind === 'case-support-queue';
       let rendered;
-      if (isQueueNotice) {
+      if (record.kind === 'support-queue') {
         rendered = await renderGeneralSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), ticketId: record.ticketId ?? '' });
+      } else if (record.kind === 'case-support-queue') {
+        rendered = await renderCaseSupportQueueNotice({ locale: record.locale, origin, sentAt: now(), taxFilingCaseId: record.taxFilingCaseId ?? '' });
       } else if (record.kind === 'case-reply') {
         rendered = decryptCaseReply(record.encryptedPayload ?? '', record, options.deliveryKey);
       } else {

@@ -341,6 +341,28 @@ or connect to retained databases. Its factor evidence is seeded and does not
 prove a physical authentication ceremony. Exact current checks belong to the
 execution board and dated Case receipt.
 
+### Shared mailbox alert for new Case support
+
+With `CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true`, the first newly saved portal
+client message queues one alert per case to `support@jambofinance.com` in the
+same transaction as the message and audit. Draft creation, Staff messages
+and exact retries generate no alert. Existing history has no reliable
+client-versus-Staff provenance. The first new client message after activation
+can alert on an existing case, with no historical replay.
+
+The worker checks the case and triggering message IDs before building the
+localized Staff Workspace link. The alert carries an opaque reference and link.
+The link requires the recipient's current Jambo Finance sign-in and Case access.
+The first author's current case email preference selects English or Tanzanian
+Swahili, with English fallback. Client copies keep their own delivery state.
+
+The schema change is a [migration draft](../../../migrations/drafts/case-support-queue-notice.sql).
+Register it after the selected mail migration chain, verify the compatible
+worker and feedback path, and expose the Web-only flag in release configuration
+before activation. Keep the flag off during rollback and account for queued or
+held notices before reverting to an older worker. The existing `pnpm test cases
+notifications` section uses an owned PostgreSQL fixture and fake transport.
+
 ## Verification
 
 From the repository root with existing workspace dependencies:

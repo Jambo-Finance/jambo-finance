@@ -5,10 +5,12 @@ import type { DeliveryRecord, MailLocale } from './contracts.js';
 import { canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import en from './message-catalogs/general-support/en.json' with { type: 'json' };
 import sw from './message-catalogs/general-support/sw.json' with { type: 'json' };
+import caseSupportEn from './message-catalogs/case-support/en.json' with { type: 'json' };
+import caseSupportSw from './message-catalogs/case-support/sw.json' with { type: 'json' };
 
 export async function renderDeliveryEmail(record: DeliveryRecord, sentAt: Date, code?: string): Promise<RenderedEmail> {
   if (record.kind === 'case-reply') throw new Error('Case reply rendering requires its authenticated snapshot.');
-  if (record.kind === 'support-queue') throw new Error('Queue notices require the dedicated renderer.');
+  if (record.kind === 'support-queue' || record.kind === 'case-support-queue') throw new Error('Queue notices require the dedicated renderer.');
   if (!Number.isFinite(sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
   const locale = requireLocale(record.locale);
   const catalog = locale === 'sw' ? sw : en;
@@ -53,15 +55,33 @@ export async function renderGeneralSupportQueueNotice(input: Readonly<{
   const [, , version, variant] = ticketId.split('-');
   if (!version.startsWith('4') || !/^[89ab]/.test(variant)) throw new Error('Invalid support ticket identifier.');
   const catalog = locale === 'sw' ? sw : en;
-  const { referenceLabel, ...copy } = catalog.queueNotice;
+  return renderQueueNotice(locale, catalog.queueNotice, ticketId,
+    new URL(`/${locale}/staff/work/general-support/${ticketId}`, origin).href, input.sentAt);
+}
+
+export async function renderCaseSupportQueueNotice(input: Readonly<{
+  locale: MailLocale; origin: string; sentAt: Date; taxFilingCaseId: string;
+}>): Promise<RenderedEmail> {
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  if (!Number.isFinite(input.sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
+  const caseId = requireUuid(input.taxFilingCaseId).toLowerCase();
+  const [, , version, variant] = caseId.split('-');
+  if (!version.startsWith('4') || !/^[89ab]/.test(variant)) throw new Error('Invalid tax filing case identifier.');
+  return renderQueueNotice(locale, locale === 'sw' ? caseSupportSw : caseSupportEn, caseId,
+    new URL(`/${locale}/staff/work/conversations/${caseId}`, origin).href, input.sentAt);
+}
+
+async function renderQueueNotice(locale: MailLocale, notice: typeof caseSupportEn,
+  reference: string, actionUrl: string, sentAt: Date): Promise<RenderedEmail> {
+  const catalog = locale === 'sw' ? sw : en;
+  const { referenceLabel, ...copy } = notice;
   const content: EmailContent = {
     ...copy,
     fallback: catalog.common.fallback,
     copyright: catalog.common.copyright,
-    details: [{ label: referenceLabel, value: ticketId }],
+    details: [{ label: referenceLabel, value: reference }],
   };
-  const actionUrl = new URL(`/${locale}/staff/work/general-support/${ticketId}`, origin).href;
-  const copyrightText = content.copyright.replace('{year}', String(input.sentAt.getUTCFullYear()));
+  const copyrightText = content.copyright.replace('{year}', String(sentAt.getUTCFullYear()));
   const html = await render(<GuidingThreadEmail locale={locale} content={content}
     actionUrl={actionUrl} copyrightText={copyrightText} />);
   const text = toPlainText(html, {

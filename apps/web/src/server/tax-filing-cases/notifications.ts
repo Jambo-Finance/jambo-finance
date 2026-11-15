@@ -1,8 +1,8 @@
 import 'server-only';
 
 import { randomUUID } from 'node:crypto';
-import { and, eq, inArray, isNull, ne, sql } from 'drizzle-orm';
-import { enqueueCaseReply, fromDrizzle } from '@jambo-finance/mail/queue';
+import { and, eq, inArray, isNull, ne, notExists, sql } from 'drizzle-orm';
+import { enqueueCaseReply, enqueueCaseSupportQueueNotice, fromDrizzle } from '@jambo-finance/mail/queue';
 import { mailDelivery } from '@jambo-finance/mail/delivery-schema';
 import { canonicalEmail, canonicalOrigin } from '@jambo-finance/mail/config';
 import { readDeliveryKey } from '@jambo-finance/mail/crypto';
@@ -18,13 +18,43 @@ type Message = typeof taxFilingCaseMessage.$inferSelect;
 export type CaseReplyNotificationWriter = (context: TaxFilingCaseContext, message: Message,
   senderKind: 'support' | 'client') => Promise<CaseEmailDelivery>;
 
+/** The portal writer holds the case row lock across the message and this intent.
+ * Retained messages have no contribution role, so activation starts a new notice
+ * boundary. The queue also enforces one notice per case. */
+async function enqueueFirstCaseSupportNotice(context: TaxFilingCaseContext, message: Message, origin: string) {
+  const { transaction } = context;
+  const existing = transaction.select({ id: mailDelivery.id }).from(mailDelivery).where(and(
+    eq(mailDelivery.kind, 'case-support-queue'), eq(mailDelivery.sourceId, message.taxFilingCaseId),
+  ));
+  const [candidate] = await transaction.select({ locale: taxFilingCaseNotificationPreference.locale })
+    .from(taxFilingCaseClientAccess).leftJoin(taxFilingCaseNotificationPreference, and(
+      eq(taxFilingCaseNotificationPreference.taxFilingCaseId, taxFilingCaseClientAccess.taxFilingCaseId),
+      eq(taxFilingCaseNotificationPreference.userId, taxFilingCaseClientAccess.userId),
+      eq(taxFilingCaseNotificationPreference.membershipRevision, taxFilingCaseClientAccess.revision),
+    )).where(and(
+      eq(taxFilingCaseClientAccess.taxFilingCaseId, message.taxFilingCaseId),
+      eq(taxFilingCaseClientAccess.userId, context.actor.userId),
+      isNull(taxFilingCaseClientAccess.revokedAt), notExists(existing),
+    ));
+  if (!candidate) return;
+  await enqueueCaseSupportQueueNotice(fromDrizzle(transaction, sql), {
+    taxFilingCaseId: message.taxFilingCaseId, messageId: message.id,
+    locale: candidate.locale ?? 'en', origin,
+  });
+}
+
 /** Only canonical message IDs are enqueued; the protected caller's transaction
  * owns both intent and queue insertion. No network send occurs under its locks. */
-export function createCaseReplyNotificationWriter(options: { origin: string; deliveryKey: Buffer }): CaseReplyNotificationWriter {
+export function createCaseReplyNotificationWriter(options: {
+  origin: string; deliveryKey: Buffer; caseSupportQueueNoticeEnabled?: boolean;
+}): CaseReplyNotificationWriter {
   const origin = canonicalOrigin(options.origin);
   return async (context, message, senderKind) => {
     if (message.taxFilingCaseId !== context.taxFilingCase.id || message.authorUserId !== context.actor.userId) {
       throw new Error('The notification must belong to this case contribution.');
+    }
+    if (options.caseSupportQueueNoticeEnabled && senderKind === 'client') {
+      await enqueueFirstCaseSupportNotice(context, message, origin);
     }
     const transaction = context.transaction;
     // Do not acquire recipient user locks after the case lock. A concurrent
@@ -66,8 +96,11 @@ export const enqueueCaseReplyNotification: CaseReplyNotificationWriter = async (
   // its configured canonical portal, independently of the request's origin.
   const origin = canonicalOrigin(process.env.PUBLIC_APP_ORIGIN ?? '');
   const deliveryKey = readDeliveryKey(process.env.MAIL_DELIVERY_KEY);
-  try { return await createCaseReplyNotificationWriter({ origin, deliveryKey })(context, message, senderKind); }
-  finally { deliveryKey.fill(0); }
+  try {
+    return await createCaseReplyNotificationWriter({ origin, deliveryKey,
+      caseSupportQueueNoticeEnabled: process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED === 'true',
+    })(context, message, senderKind);
+  } finally { deliveryKey.fill(0); }
 };
 
 /** Client reads select only their own email copy. Staff sees aggregate progress

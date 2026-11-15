@@ -5,7 +5,7 @@ import { pgTable, uuid, text, integer, timestamp, check, uniqueIndex, index } fr
  * independently recheck the current source, requester and verified contact. */
 export const mailDelivery = pgTable('mail_delivery', {
   id: uuid('id').primaryKey(),
-  kind: text('kind', { enum: ['proof-code', 'received', 'staff-reply', 'resolved', 'case-reply'] }).notNull(),
+  kind: text('kind', { enum: ['proof-code', 'received', 'staff-reply', 'resolved', 'support-queue', 'case-reply', 'case-support-queue'] }).notNull(),
   sourceId: uuid('source_id').notNull(),
   ticketId: uuid('ticket_id'),
   taxFilingCaseId: uuid('tax_filing_case_id'),
@@ -43,16 +43,30 @@ export const mailDelivery = pgTable('mail_delivery', {
   uniqueIndex('mail_delivery_case_recipient_uq').on(t.caseMessageId, t.requesterUserId).where(sql`${t.kind} = 'case-reply'`),
   index('mail_delivery_review_ix').on(t.state, t.updatedAt, t.id),
   index('mail_delivery_case_expiry_ix').on(t.expiresAt, t.id).where(sql`${t.kind} = 'case-reply' AND ${t.encryptedPayload} IS NOT NULL`),
-  check('mail_delivery_kind_ck', sql`${t.kind} IN ('proof-code','received','staff-reply','resolved','case-reply')`),
-  check('mail_delivery_domain_ck', sql`
-    (${t.kind} = 'case-reply' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
-      AND ${t.caseMessageId} IS NOT NULL AND ${t.membershipRevision} IS NOT NULL AND ${t.membershipRevision} > 0
-      AND ${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL
-      AND ${t.casePayloadHash} IS NOT NULL AND ${t.casePayloadHash} ~ '^[0-9a-f]{64}$')
-    OR (${t.kind} != 'case-reply' AND ${t.ticketId} IS NOT NULL AND ${t.taxFilingCaseId} IS NULL
-      AND ${t.caseMessageId} IS NULL AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)`),
-  check('mail_delivery_recipient_ck', sql`(${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL)
-    OR (${t.requesterUserId} IS NULL AND ${t.requesterGuestId} IS NOT NULL)`),
+  check(
+    'mail_delivery_kind_ck',
+    sql`${t.kind} IN ('proof-code','received','staff-reply','resolved','support-queue','case-reply','case-support-queue')`,
+  ),
+  check(
+    'mail_delivery_domain_ck',
+    sql`
+  (${t.kind} = 'case-reply' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
+    AND ${t.caseMessageId} IS NOT NULL AND ${t.membershipRevision} IS NOT NULL AND ${t.membershipRevision} > 0
+    AND ${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL
+    AND ${t.casePayloadHash} IS NOT NULL AND ${t.casePayloadHash} ~ '^[0-9a-f]{64}$')
+  OR (${t.kind} = 'case-support-queue' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
+    AND ${t.sourceId} = ${t.taxFilingCaseId} AND ${t.caseMessageId} IS NOT NULL
+    AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)
+  OR (${t.kind} NOT IN ('case-reply','case-support-queue') AND ${t.ticketId} IS NOT NULL AND ${t.taxFilingCaseId} IS NULL
+    AND ${t.caseMessageId} IS NULL AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)`,
+  ),
+  check(
+    'mail_delivery_recipient_ck',
+    sql`(${t.kind} IN ('support-queue','case-support-queue') AND ${t.requesterUserId} IS NULL AND ${t.requesterGuestId} IS NULL
+    AND ${t.recipientEmail} = 'support@jambofinance.com')
+  OR (${t.kind} NOT IN ('support-queue','case-support-queue') AND ((${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL)
+    OR (${t.requesterUserId} IS NULL AND ${t.requesterGuestId} IS NOT NULL)))`,
+  ),
   check('mail_delivery_email_ck', sql`${t.recipientEmail} ~ '[^[:space:]]' AND ${t.recipientEmail} !~ '[[:cntrl:]]'
     AND octet_length(${t.recipientEmail}) <= 320`),
   check('mail_delivery_locale_ck', sql`${t.locale} IN ('en','sw')`),

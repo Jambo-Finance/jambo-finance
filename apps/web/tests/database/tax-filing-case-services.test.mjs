@@ -4726,12 +4726,13 @@ describe('Case notifications', () => {
     const staff = await person('Synthetic Support Full Name', true);
     const extraClient = await person('Synthetic Additional Test Client');
     function binding(actor) { return { expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId }; }
-    async function newCase(members = [client, spouse]) {
+    async function newCase(members = [client, spouse], { assign = true } = {}) {
       const filing = (await runtime.createTaxFilingCase(members[0].headers, {
         taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
       }, policy)).taxFilingCase;
       for (const actor of members.slice(1)) await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
       VALUES($1,$2,$3)`, [filing.id, actor.userId, staff.userId]);
+      if (!assign) return filing;
       const grant = await runtime.assignSupport(staff.headers, { taxFilingCaseId: filing.id, staffUserId: staff.userId,
         kind: 'primary', expectedTaxFilingCaseRevision: filing.revision, reason: 'Synthetic notification support assignment', requestId: randomUUID() }, policy);
       return { ...filing, grantId: grant.grantId };
@@ -4935,6 +4936,107 @@ describe('Case notifications', () => {
         await refusedUnchanged(expired);
         await refusedUnchanged(await row(expired.id));
       } finally { await operator.end(); }
+    });
+    const queueNoticeWriter = mail.services.createCaseReplyNotificationWriter({
+      origin: runtime.caseRequestOrigin, deliveryKey: mail.deliveryKey, caseSupportQueueNoticeEnabled: true,
+    });
+    const caseQueueNotices = async filing => (await owner.query(`SELECT id,source_id,tax_filing_case_id,case_message_id,
+      ticket_id,requester_user_id,requester_guest_id,recipient_email,locale,encrypted_payload
+      FROM mail_delivery WHERE tax_filing_case_id=$1 AND kind='case-support-queue'`, [filing.id])).rows;
+    const clientCommand = (filing, body) => ({
+      taxFilingCaseId: filing.id, membershipRevision: 1, clientRequestId: randomUUID(), body,
+    });
+    await t.test('only the first portal client message queues a private Case alert, even with competing clients and retries', async () => {
+      await owner.query(await readFile(new URL('../../migrations/drafts/case-support-queue-notice.sql', import.meta.url), 'utf8'));
+      for (const locale of ['en', 'sw']) {
+        const filing = await newCase();
+        assert.deepEqual(await caseQueueNotices(filing), [], 'A draft and support grant do not alert the mailbox');
+        const earlier = staffCommand(filing, 'Synthetic private staff opener');
+        const staffMessage = await runtime.replyAsStaff(staff.headers, earlier, policy, queueNoticeWriter);
+        assert.equal(staffMessage.number, '1');
+        assert.deepEqual(await caseQueueNotices(filing), [], 'A staff-authored opener does not alert the mailbox');
+
+        const people = [client, spouse];
+        if (locale === 'sw') for (const person of people) {
+          const headers = new Headers(person.headers);
+          headers.set('x-jambo-finance-locale', locale);
+          await runtime.readClientCaseConversation(headers, { taxFilingCaseId: filing.id, ...binding(person) });
+        }
+        const commands = people.map((_, index) => clientCommand(filing, `Synthetic private client message ${index + 1}`));
+        const post = (index, command = commands[index]) =>
+          runtime.replyAsClient(people[index].headers, command, policy, queueNoticeWriter);
+        const messages = await Promise.all(commands.map((command, index) => post(index, command)));
+        assert.deepEqual(messages.map(message => message.number).sort(), ['2', '3']);
+        const firstIndex = messages.findIndex(message => message.number === '2');
+        const notices = await caseQueueNotices(filing);
+        assert.equal(notices.length, 1);
+        const [notice] = notices;
+        assert.deepEqual(notice, {
+          id: notice.id, source_id: filing.id, tax_filing_case_id: filing.id, case_message_id: messages[firstIndex].id,
+          ticket_id: null, requester_user_id: null, requester_guest_id: null, recipient_email: 'support@jambofinance.com',
+          locale, encrypted_payload: null,
+        });
+        if (locale === 'en') {
+          await assert.rejects(() => owner.query('UPDATE mail_delivery SET recipient_email=$2 WHERE id=$1',
+            [notice.id, 'other@example.test']), { code: '23514', constraint: 'mail_delivery_recipient_ck' });
+          await owner.query('UPDATE mail_delivery SET case_message_id=$2 WHERE id=$1', [notice.id, randomUUID()]);
+          const saved = (await mail.workerPool.query(`SELECT id, kind, source_id AS "sourceId", ticket_id AS "ticketId",
+            tax_filing_case_id AS "taxFilingCaseId", case_message_id AS "caseMessageId", recipient_email AS "recipientEmail",
+            requester_user_id AS "requesterUserId", requester_guest_id AS "requesterGuestId"
+            FROM mail_delivery WHERE id=$1`, [notice.id])).rows[0];
+          assert.equal(await mail.repository.eligibility(saved), 'source-unavailable');
+          await owner.query('UPDATE mail_delivery SET case_message_id=$2 WHERE id=$1', [notice.id, notice.case_message_id]);
+        }
+        const jobs = (await owner.query("SELECT data FROM application_jobs.job WHERE data->>'deliveryId'=$1", [notice.id])).rows;
+        assert.deepEqual(jobs, [{ data: { deliveryId: notice.id } }]);
+        const beforeRetry = await state(filing);
+        assert.equal((await post(firstIndex)).id, messages[firstIndex].id);
+        await assert.rejects(() => post(firstIndex, { ...commands[firstIndex], body: 'Changed Case alert retry' }),
+          error => error.statusCode === 409);
+        assert.deepEqual(await state(filing), beforeRetry);
+        await post(firstIndex, clientCommand(filing, 'Synthetic later client reply'));
+        assert.deepEqual(await caseQueueNotices(filing), notices);
+
+        const sent = mail.captured.length;
+        assert.equal((await mail.processor(notice.id)).state, 'accepted');
+        assert.equal((await mail.processor(notice.id)).state, 'already-terminal');
+        assert.equal(mail.captured.length, sent + 1);
+        const [email] = mail.captured.slice(sent);
+        assert.equal(email.to, 'support@jambofinance.com');
+        assert.equal(email.clientReference, notice.id);
+        assert.equal(email.omitReplyTo, true);
+        const action = `${runtime.caseRequestOrigin}/${locale}/staff/work/conversations/${filing.id}`;
+        assert.ok(email.text.includes(action) && email.html.includes(action));
+        assert.doesNotMatch(JSON.stringify(email),
+          /Synthetic (?:private|later|First Client|Second Client|Support Full)|\.pdf|[?&]token=/i);
+      }
+    });
+    await t.test('an inactive Case alert adds no job; a failed active alert rolls back until an exact retry commits', async () => {
+      const inactive = await newCase([extraClient], { assign: false });
+      const earlier = clientCommand(inactive, 'Saved before Case alert activation');
+      const old = await runtime.replyAsClient(extraClient.headers, earlier, policy);
+      assert.equal((await runtime.replyAsClient(extraClient.headers, earlier, policy, queueNoticeWriter)).id, old.id);
+      assert.deepEqual(await caseQueueNotices(inactive), []);
+      const active = await runtime.replyAsClient(extraClient.headers, clientCommand(inactive, 'First fresh Case support message'),
+        policy, queueNoticeWriter);
+      assert.equal(active.number, '2');
+      assert.deepEqual((await caseQueueNotices(inactive)).map(notice => notice.case_message_id), [active.id]);
+
+      const filing = await newCase([extraClient], { assign: false }), before = await state(filing);
+      const command = clientCommand(filing, 'Synthetic private retried Case request');
+      await owner.query(`CREATE FUNCTION fail_case_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'Synthetic queue insertion failure'; END$$`);
+      await owner.query('CREATE TRIGGER fail_case_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_queue_fixture()');
+      try {
+        await assert.rejects(() => runtime.replyAsClient(extraClient.headers, command, policy, queueNoticeWriter),
+          error => error.statusCode === 500);
+      } finally {
+        await owner.query('DROP TRIGGER fail_case_queue_fixture ON application_jobs.job');
+        await owner.query('DROP FUNCTION fail_case_queue_fixture()');
+      }
+      assert.deepEqual(await state(filing), before);
+      const saved = await runtime.replyAsClient(extraClient.headers, command, policy, queueNoticeWriter);
+      assert.equal(saved.number, '1');
+      assert.deepEqual((await caseQueueNotices(filing)).map(notice => notice.case_message_id), [saved.id]);
     });
     await t.test('new staff reply commits one message/audit and isolated encrypted per-recipient delivery plus ID-only jobs; exact retry adds nothing', async () => {
       const filing = await newCase(); const before = await state(filing), command = staffCommand(filing, 'PRIVATE CASE BODY — retained only in protected history/encrypted delivery');

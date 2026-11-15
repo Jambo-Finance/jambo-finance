@@ -3,7 +3,7 @@ import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput } from './contracts.js';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, supportQueueAddress, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput, type CaseSupportQueueNoticeInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -128,6 +128,20 @@ function strictCaseUuid(value: string): string {
   if (match?.[0] !== value) throw new Error('Invalid case mail correlation.');
   return value.toLowerCase();
 }
+/** Source is the case, so the first eligible message keeps its correlation even
+ * when another client submits concurrently or the same request is retried. */
+export async function enqueueCaseSupportQueueNotice(db: Db, input: CaseSupportQueueNoticeInput): Promise<void> {
+  const taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId), messageId = strictCaseUuid(input.messageId);
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const deliveryId = derivedJobId('case-support-queue', taxFilingCaseId);
+  const result = await db.executeSql(`INSERT INTO mail_delivery
+    (id,kind,source_id,tax_filing_case_id,case_message_id,recipient_email,locale,origin)
+    VALUES ($1,'case-support-queue',$2,$2,$3,$4,$5,$6)
+    ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [deliveryId, taxFilingCaseId, messageId, supportQueueAddress, locale, origin]);
+  if (result.rows.length === 1) await schedule(db, deliveryId, deliveryId);
+}
+
 export async function enqueueCaseReply(db: Db, input: CaseReplyInput, dependencies: QueueDependencies): Promise<string> {
   const id = strictCaseUuid(input.deliveryId), taxFilingCaseId = strictCaseUuid(input.taxFilingCaseId), caseMessageId = strictCaseUuid(input.messageId);
   const requesterUserId = input.recipientUserId;
