@@ -163,11 +163,13 @@ export async function createIdentityReviewRuntime(pool, options) {
       }],
       [file('server/authentication/session-access'), {
         recheckSessionAccess: runtime.recheckSessionAccess,
+        lockResourceSessionAccess: runtime.lockResourceSessionAccess,
         readSessionPolicyStatus: runtime.readSessionPolicyStatus,
         lockCurrentSignIn: runtime.lockCurrentSignIn, recordSessionActivity: runtime.recordSessionActivity,
       }],
       [file('server/staff-session/policy-selection'), { selectApplicationSessionPolicy: runtime.selectApplicationSessionPolicy }],
-      [file('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: runtime.hasRetainedFounderEvidence }],
+      [file('server/staff-session/founder-evidence'), { hasRetainedFounderEvidence: runtime.hasRetainedFounderEvidence,
+        retainedFounderEvidencePredicate: runtime.retainedFounderEvidencePredicate }],
     ]);
     const load = await loader(names, replacements, runtime.caseRequestOrigin);
     return { ...runtime, ...load('server/identity-review/services'), ...load('server/authentication/own-account'),

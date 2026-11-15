@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { createHmac } from 'node:crypto';
-import { and, asc, desc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import {
   identityReviewSubject as subjects, identityReviewCaseAssociation as associations,
@@ -11,12 +11,13 @@ import {
   identityReviewCommand as commands, identityReviewEvent as events,
 } from '../../database/identity-review';
 import { taxFilingCase, taxFilingCaseClientAccess } from '../../database/tax-filing-cases';
+import { workspaceMembership } from '../../database/staff-workspace';
 import type { IdentityStatusResult } from '../../features/client-identity/contracts';
 import { getDatabase } from '../database';
 import { resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
 import { selectAccountSessionPolicy } from '../authentication/account-session-policy';
-import { recheckSessionAccess } from '../authentication/session-access';
-import { recheckWorkspaceMembership } from '../staff-workspace/access';
+import { lockResourceSessionAccess, recheckSessionAccess } from '../authentication/session-access';
+import { lockActiveMembershipForRead, recheckWorkspaceMembership } from '../staff-workspace/access';
 import { lockActor, type ActorContext, type TaxFilingCaseTransaction } from '../tax-filing-cases/transactions';
 import { unavailableIdentityCustody, type IdentityEvidenceCustody, type ReadyIdentityArtifact } from './custody';
 import { fail, fields, id, identityOperationFailed, revision, text } from './errors';
@@ -35,6 +36,7 @@ type Context = ActorContext & { filing: Filing; assertAccess(): Promise<void>; r
   grant: ReviewerGrant; membershipRevision: number;
 } };
 const purpose = 'document_collection' as const;
+const reviewQueueLimit = 50;
 
 export type IdentityReviewQueueItem = Readonly<{
   taxFilingCaseId: string; taxYear: number; taxpayerSubjectId: string;
@@ -342,45 +344,98 @@ export function createIdentityReviewService(options: {
       submissionId: submission.id, inputRevision: submission.inputRevision, submissionRevision: submission.submissionRevision,
       submittedAt: submission.submittedAt.toISOString(), claim: claim ? { id: claim.id, revision: claim.revision, mine: claim.reviewerUserId === context.actor.userId } : null };
   }
+  function reviewerMayReviewCase(userId: string) {
+    // Any retained link to any taxpayer on the case disqualifies the reviewer.
+    return sql`
+      ${taxFilingCase.createdByUserId} <> ${userId}
+      AND NOT EXISTS (SELECT 1 FROM ${taxFilingCaseClientAccess} c WHERE c.tax_filing_case_id = ${taxFilingCase.id} AND c.user_id = ${userId})
+      AND NOT EXISTS (SELECT 1 FROM ${associations} a WHERE a.tax_filing_case_id = ${taxFilingCase.id} AND a.user_id = ${userId})
+      AND NOT EXISTS (SELECT 1 FROM ${subjects} s WHERE s.tax_filing_case_id = ${taxFilingCase.id} AND s.taxpayer_user_id = ${userId})
+    `;
+  }
+  const currentPendingSubmission = sql`
+    ${submissions.inputRevision} = ${subjects.currentInputRevision}
+    AND NOT EXISTS (SELECT 1 FROM ${submissions} later WHERE later.taxpayer_subject_id = ${submissions.taxpayerSubjectId}
+      AND later.submission_revision > ${submissions.submissionRevision})
+    AND NOT EXISTS (SELECT 1 FROM ${decisions} WHERE ${decisions.submissionId} = ${submissions.id})
+  `;
+
   async function listIdentityReviews(headers: Headers): Promise<IdentityReviewQueue> {
     try {
       const binding = await resolveCurrentSession(new Headers(headers));
       return await getDatabase().transaction(async transaction => {
-        const current = await actor(transaction, binding, false);
-        const eligibility = await assertReviewer(current);
-        // Exclude conflicts before returning even queue metadata. Revoked
-        // memberships remain conflict evidence; do not trim a hidden51st row.
-        const rows = await transaction.select({ caseId: taxFilingCase.id }).from(taxFilingCase).where(sql`
-          ${taxFilingCase.createdByUserId} <> ${binding.userId}
-          AND NOT EXISTS (SELECT 1 FROM ${taxFilingCaseClientAccess} c WHERE c.tax_filing_case_id = ${taxFilingCase.id} AND c.user_id = ${binding.userId})
-          AND NOT EXISTS (SELECT 1 FROM ${associations} a WHERE a.tax_filing_case_id = ${taxFilingCase.id} AND a.user_id = ${binding.userId})
-          AND NOT EXISTS (SELECT 1 FROM ${subjects} s WHERE s.tax_filing_case_id = ${taxFilingCase.id} AND s.taxpayer_user_id = ${binding.userId})
-          AND EXISTS (SELECT 1 FROM ${submissions} q JOIN ${subjects} s ON s.id=q.taxpayer_subject_id
-            WHERE q.tax_filing_case_id=${taxFilingCase.id} AND s.current_input_revision=q.input_revision
-              AND NOT EXISTS(SELECT 1 FROM ${submissions} later WHERE later.taxpayer_subject_id=q.taxpayer_subject_id AND later.submission_revision>q.submission_revision)
-              AND NOT EXISTS(SELECT 1 FROM ${decisions} d WHERE d.submission_id=q.id))
-        `).orderBy(asc(taxFilingCase.id)).limit(51);
-        const items: IdentityReviewQueueItem[] = [];
-        for (const row of rows.slice(0, 50)) {
-          const [filing] = await transaction.select().from(taxFilingCase).where(eq(taxFilingCase.id, row.caseId)).for('share');
-          await current.assertSessionAccess();
-          if (!filing) fail('IDENTITY_CHANGED', 'CONFLICT');
-          const context: Context = { ...current, filing, reviewer: eligibility, async assertAccess() {
-            await current.assertSessionAccess();
-            const next = await assertReviewer(current);
-            if (next.grant.id !== eligibility.grant.id || next.grant.revision !== eligibility.grant.revision) fail('FORBIDDEN');
-            await noOwnCase(current, filing);
-          } };
-          await context.assertAccess();
-          const represented = await transaction.select().from(subjects).where(eq(subjects.taxFilingCaseId, filing.id)).orderBy(asc(subjects.id));
-          for (const subject of represented) {
-            const submission = await currentSubmission(context, subject);
-            if (submission && !await decision(context, submission)) items.push(queueItem(context, subject, submission, await currentClaim(context, submission)));
-          }
-          await context.assertAccess();
+        await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true),
+          set_config('statement_timeout', '10s', true)`);
+        const [account] = await transaction.select({ id: user.id }).from(user)
+          .where(eq(user.id, binding.userId)).for('share');
+        if (!account) fail('UNAUTHORIZED', 'UNAUTHORIZED');
+        const session = await lockResourceSessionAccess(transaction, binding, selectAccountSessionPolicy);
+        await session.assertCurrent();
+        const membership = await lockActiveMembershipForRead(transaction, binding.userId);
+        if (membership.role !== 'admin') fail('FORBIDDEN');
+        const [grant] = await transaction.select({ id: grants.id, revision: grants.revision }).from(grants).where(and(
+          eq(grants.userId, binding.userId), eq(grants.membershipRevision, membership.revision), isNull(grants.revokedAt),
+        ));
+        if (!grant) fail('FORBIDDEN');
+
+        // The user and membership locks serialize approved permission writers.
+        // Check the exact grant and Admin generation with the fresh session clock.
+        const currentReviewer = sql<boolean>`EXISTS (
+          SELECT 1 FROM ${grants} JOIN ${workspaceMembership} ON ${workspaceMembership.userId} = ${grants.userId}
+          WHERE ${grants.id} = ${grant.id} AND ${grants.userId} = ${binding.userId}
+            AND ${grants.revision} = ${grant.revision} AND ${grants.revokedAt} IS NULL
+            AND ${workspaceMembership.revision} = ${membership.revision} AND ${grants.membershipRevision} = ${workspaceMembership.revision}
+            AND ${workspaceMembership.role} = 'admin' AND ${workspaceMembership.state} = 'active'
+        )`;
+        const mayReview = reviewerMayReviewCase(binding.userId);
+        const { rows: [page] } = await transaction.execute<{ candidate_ids: string[]; locked_ids: string[] }>(sql`
+          WITH candidates AS MATERIALIZED (
+            SELECT ${taxFilingCase.id} AS id FROM ${taxFilingCase}
+            WHERE ${mayReview} AND EXISTS (
+              SELECT 1 FROM ${subjects} JOIN ${submissions} ON ${submissions.taxpayerSubjectId} = ${subjects.id}
+              WHERE ${subjects.taxFilingCaseId} = ${taxFilingCase.id} AND ${currentPendingSubmission}
+            )
+            ORDER BY ${taxFilingCase.id} LIMIT ${reviewQueueLimit + 1}
+          ), locked AS MATERIALIZED (
+            SELECT ${taxFilingCase.id} AS id FROM ${taxFilingCase}
+            JOIN (SELECT id FROM candidates ORDER BY id LIMIT ${reviewQueueLimit}) selected ON selected.id = ${taxFilingCase.id}
+            ORDER BY ${taxFilingCase.id} FOR SHARE OF ${taxFilingCase}
+          )
+          SELECT ARRAY(SELECT id FROM candidates ORDER BY id) AS candidate_ids,
+            ARRAY(SELECT id FROM locked ORDER BY id) AS locked_ids
+        `);
+        const selected = page.candidate_ids.slice(0, reviewQueueLimit);
+        // Use a new READ COMMITTED snapshot after the ordered Case locks. A
+        // newly conflicted selected case rejects the whole page, even without a visible item.
+        await session.assertCurrent(selected.length ? sql<boolean>`${currentReviewer} AND NOT EXISTS (
+          SELECT 1 FROM ${taxFilingCase} WHERE ${inArray(taxFilingCase.id, selected)} AND NOT (${mayReview})
+        )` : currentReviewer);
+        if (selected.length !== page.locked_ids.length || selected.some((id, index) => id !== page.locked_ids[index])) {
+          fail('IDENTITY_CHANGED', 'CONFLICT');
         }
-        await current.assertSessionAccess(); await assertReviewer(current);
-        return { viewerUserId: binding.userId, items: items.slice(0, 50), hasMore: rows.length > 50 || items.length > 50 };
+        if (!selected.length) return { viewerUserId: binding.userId, items: [], hasMore: false };
+
+        const rows = await transaction.select({
+          taxFilingCaseId: taxFilingCase.id, taxYear: taxFilingCase.taxYear, taxpayerSubjectId: subjects.id,
+          submissionId: submissions.id, inputRevision: submissions.inputRevision, submissionRevision: submissions.submissionRevision,
+          submittedAt: submissions.submittedAt, claim: { id: claims.id, revision: claims.revision, reviewerUserId: claims.reviewerUserId },
+        }).from(taxFilingCase)
+          .innerJoin(subjects, eq(subjects.taxFilingCaseId, taxFilingCase.id))
+          .innerJoin(submissions, eq(submissions.taxpayerSubjectId, subjects.id))
+          .leftJoin(claims, and(eq(claims.submissionId, submissions.id), isNull(claims.endedAt)))
+          .where(and(inArray(taxFilingCase.id, selected), currentPendingSubmission))
+          .orderBy(asc(taxFilingCase.id), asc(subjects.id)).limit(reviewQueueLimit + 1);
+        const items = rows.slice(0, reviewQueueLimit).map(({ submittedAt, claim, ...item }) => ({
+          ...item, submittedAt: submittedAt.toISOString(),
+          claim: claim ? { id: claim.id, revision: claim.revision, mine: claim.reviewerUserId === binding.userId } : null,
+        }));
+        const extra = page.candidate_ids[reviewQueueLimit];
+        // The extra case is never locked or projected. Check its eligibility
+        // again before its presence can affect the pagination hint.
+        const [extraAllowed] = extra ? await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+          .where(and(eq(taxFilingCase.id, extra), mayReview)).limit(1) : [];
+        await session.assertCurrent(currentReviewer);
+        return { viewerUserId: binding.userId, items, hasMore: Boolean(extraAllowed) || rows.length > reviewQueueLimit };
       }, { isolationLevel: 'read committed' });
     } catch (error) { identityOperationFailed(error); }
   }

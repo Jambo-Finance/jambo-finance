@@ -780,6 +780,98 @@ test('C2 actual identity services use draft SQL, native sessions and narrowly re
       'TRUNCATE identity_review_submission',
     ]) await assert.rejects(() => pool.query(statement), error => error.code === '42501');
   });
+
+  await t.test('reviewer queue rechecks whole-case conflicts and native expiry after an observed case-lock wait', async () => {
+    const record = await prepare();
+    for (const condition of ['conflict', 'expiry']) {
+      const viewer = await person({ admin: true, grant: true });
+      if (condition === 'expiry') await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [viewer.sessionId]);
+      const held = await gate('tax_filing_case', record.caseId);
+      let operation;
+      try {
+        operation = runtime.observe(() => runtime.staffIdentityRoute.GET(request(viewer, '/api/staff/identity-review')));
+        await blocked(operation, held.pid);
+        if (condition === 'conflict') {
+          await held.connection.query(`INSERT INTO identity_review_case_association(tax_filing_case_id,user_id,kind,recorded_by_user_id)
+            VALUES($1,$2,'taxpayer',$2)`, [record.caseId, viewer.userId]);
+        } else await expired(viewer);
+        await held.close();
+        const response = await value(operation);
+        assert.equal(response.status, condition === 'conflict' ? 403 : 401);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.deepEqual(await response.json(), { code: condition === 'conflict' ? 'FORBIDDEN' : 'UNAUTHORIZED' });
+      } finally { await held.close(); await operation?.done; }
+    }
+  });
+
+  await t.test('reviewer queue suppresses the projected page when the native session has expired', async () => {
+    const viewer = await person({ admin: true, grant: true });
+    await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [viewer.sessionId]);
+    let projected = false;
+    const operation = runtime.observe(() => runtime.staffIdentityRoute.GET(request(viewer, '/api/staff/identity-review')),
+      async (query, run) => {
+        const result = await run();
+        if (/left join "identity_review_claim"/i.test(query.sql)) {
+          projected = true;
+          await expired(viewer);
+        }
+        return result;
+      });
+    const response = await value(operation);
+    assert.equal(projected, true);
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { code: 'UNAUTHORIZED' });
+  });
+
+  await t.test('reviewer queue selects current pending rows and holds query count flat through 50 cases', async () => {
+    const viewer = await person({ admin: true, grant: true });
+    // Hide every pre-existing synthetic case from this one reviewer so the
+    // queue sizes and eligibility sentinel come from this cohort alone.
+    await owner.query(`INSERT INTO identity_review_case_association(tax_filing_case_id,user_id,kind,recorded_by_user_id)
+      SELECT id,$1,'taxpayer',$1 FROM tax_filing_case`, [viewer.userId]);
+    const records = [];
+    let fullQueueStatementCount;
+    for (const size of [0, 1, 25, 50]) {
+      while (records.length < size) records.push(await prepare());
+      const query = runtime.observe(() => runtime.staffIdentityRoute.GET(request(viewer, '/api/staff/identity-review')));
+      const response = await value(query);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      const { data } = await response.json();
+      assert.deepEqual(data, { viewerUserId: viewer.userId, hasMore: false,
+        items: records.map(record => ({
+          taxFilingCaseId: record.caseId, taxYear: 2026, taxpayerSubjectId: record.subjectId,
+          submissionId: record.submitted.submission.id, inputRevision: 1, submissionRevision: 1,
+          submittedAt: record.submitted.submission.submittedAt, claim: null,
+        })).sort((left, right) => left.taxFilingCaseId.localeCompare(right.taxFilingCaseId)),
+      });
+      const caseLocks = query.queries.filter(event => /\bfor share of "tax_filing_case"/i.test(event.sql));
+      // The bounded statement runs once even for an empty queue.
+      assert.equal(caseLocks.length, 1);
+      if (size) {
+        fullQueueStatementCount ??= query.queries.length;
+        assert.equal(query.queries.length, fullQueueStatementCount);
+      }
+    }
+    const extra = await prepare();
+    const allCases = [...records, extra].sort((left, right) => left.caseId.localeCompare(right.caseId));
+    const last = allCases.at(-1);
+    const held = await gate('tax_filing_case', last.caseId);
+    try {
+      const queue = await service.listIdentityReviews(viewer.headers);
+      assert.equal(queue.hasMore, true);
+      assert.deepEqual(queue.items.map(item => item.taxFilingCaseId), allCases.slice(0, 50).map(record => record.caseId));
+    } finally { await held.close(); }
+    const [mine, other, decided] = allCases;
+    const mineClaim = (await claim(mine, viewer)).acknowledgement;
+    const otherClaim = (await claim(other, secondReviewer)).acknowledgement;
+    await approve(decided, viewer);
+    const queue = await service.listIdentityReviews(viewer.headers);
+    assert.equal(queue.hasMore, false);
+    assert.deepEqual(queue.items[0].claim, { id: mineClaim.claimId, revision: mineClaim.revision, mine: true });
+    assert.deepEqual(queue.items[1].claim, { id: otherClaim.claimId, revision: otherClaim.revision, mine: false });
+    assert.ok(!queue.items.some(item => item.taxFilingCaseId === decided.caseId));
+  });
 });
 
 describe('Identity review policy', async () => {
