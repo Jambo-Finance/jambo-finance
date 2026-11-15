@@ -12,6 +12,7 @@ import { useAuthenticationFlow, type OnboardingResult } from './flow-context';
 import type { AuthenticationScreen } from './contracts';
 import type { PasskeyAvailability } from './passkey-capability';
 import { usePasskeyAvailability } from './use-passkey-availability';
+import { signInHelpPath } from './sign-in-help-route';
 import { canOpenAccountSetupScreen, isValidSignupEmail, onboardingRoutes, onboardingScreens, validateRegistration, type AccountSetupScreen, type RegistrationValues } from './setup-state';
 
 function useOnboardingNavigation() {
@@ -414,7 +415,7 @@ function SetupCompletionPanel() {
   </div>;
 }
 
-function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}) {
+function SignInPanel({ preferPasskey = false, routedSignIn = false }: { preferPasskey?: boolean; routedSignIn?: boolean } = {}) {
   const t = useTranslations('Page');
   const controller = useAuthenticationFlow();
   const native = controller.native;
@@ -440,6 +441,11 @@ function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}
       </Button>
     </Actions>}
   </>;
+  const accountLinks = <>
+    <Link href='/forgot-password' className='authentication-secondary-link'>{t('forgotPassword')}</Link>
+    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
+      onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
+  </>;
   return <div className='authentication-form'>
     {native.emailVerification === 'verified' && <p className='authentication-status' data-tone='success' role='status'>{common('native.emailVerified')}</p>}
     {preferPasskey && <><Messages error={action.error} notice={action.notice} />{passkeyAction}</>}
@@ -460,9 +466,10 @@ function SignInPanel({ preferPasskey = false }: { preferPasskey?: boolean } = {}
         disabled={action.pending || native.busy}>{t(action.pending ? 'pending' : 'submit')}</Button></Actions>
     </form>
     {!preferPasskey && passkeyAction}
-    <Link href='/forgot-password' className='authentication-secondary-link'>{t('forgotPassword')}</Link>
-    <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || native.reauthenticating}
-      onClick={()=>native.navigate('registration')}>{t('createAccount')}</button>
+    {routedSignIn ? <div className='authentication-sign-in-links'>
+      {accountLinks}
+      <Link href={signInHelpPath} prefetch={false} className='authentication-secondary-link'>{t('getHelpSigningIn')}</Link>
+    </div> : accountLinks}
   </div>;
 }
 
@@ -516,11 +523,12 @@ const panels = {
   'sign-in':SignInPanel, challenge:SignInChallengePanel,
 };
 
-export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp }: {
+export function OnboardingScreenContent({ screen, presentation = 'page', allowRecoveryCode = true, recoveryHelp, routedSignIn }: {
   screen: AuthenticationScreen;
   presentation?: 'page' | 'dialog';
   allowRecoveryCode?: boolean;
   recoveryHelp?: ReactNode;
+  routedSignIn?: boolean;
 }) {
   const t = useTranslations('Page');
   const common = useTranslations('Common');
@@ -546,7 +554,7 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
     {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
     <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
     {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
-    {screenAllowed ? compactSignIn ? <SignInPanel preferPasskey /> : screen === 'challenge'
+    {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn} /> : screen === 'challenge'
       ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>
       <Actions>{native ? <Button onClick={()=>native.navigate('sign-in')}>{common('native.continueToSignIn')}</Button>

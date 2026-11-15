@@ -17,6 +17,7 @@ import { defaultAuthenticationContinuation, hasClientRecovery, hasSessionEndNoti
 import { completeClientRecovery } from './client-session-recovery';
 import { hasRecoveryCodeSession, reauthenticationProof } from './reauthentication-state';
 import { notifySessionChange } from './session-change';
+import { signInHelpPath } from './sign-in-help-route';
 import { useToast } from '@/components/feedback/toast';
 import { GeneralSupportSignInEntry } from '@/features/general-support/sign-in-entry';
 
@@ -42,9 +43,8 @@ export function AuthenticationRouteProvider({ origin, locale, children, sessionE
     // or arbitrary query values from an earlier page.
     router.replace(recovering ? withClientRecovery('/sign-in') : withAuthenticationContinuation('/sign-in', continuation), { scroll: false });
   }, [sessionEnded, sessionEndedNotice.title, sessionEndedNotice.body, toast, router, continuation, recovering]);
-  // Password reset and authenticator replacement own their transient forms
-  // and destination independently of onboarding navigation.
-  if (isPasswordResetPathname(pathname) || pathname === authenticatorReplacementPath) return children;
+  // Standalone Auth pages use the shell without onboarding reads or navigation.
+  if (pathname === signInHelpPath || isPasswordResetPathname(pathname) || pathname === authenticatorReplacementPath) return children;
   const requestedScreen = authenticationScreenForPathname(pathname);
   const initialScreen = requestedScreen === 'registration' || requestedScreen === 'email-verification'
     || requestedScreen === 'challenge' ? requestedScreen : 'sign-in';
@@ -105,13 +105,13 @@ export function AuthenticationRouteContent({ locale, messages, verificationRetur
   const setup = screen === 'authenticator-setup' || screen === 'recovery-codes'
     || screen === 'passkey-setup' || screen === 'setup-complete';
   const supportEntry = <GeneralSupportSignInEntry locale={locale} />;
-  const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically recoveryHelp={supportEntry} />;
+  const content = <AuthenticationContent locale={locale} messages={messages} completeAutomatically
+    recoveryHelp={supportEntry} routedSignIn={pathname === '/sign-in'} />;
   return <NextIntlClientProvider locale={locale} timeZone='UTC' messages={{
     Common: messages.common, VerificationReturn: messages.pages['email-verification'],
   }}>
     <AuthenticationRouteNavigation />
     <VerificationReturnNotice error={verificationReturnError} />
     {setup ? <div data-authentication-setup=''>{content}</div> : content}
-    {pathname === '/sign-in' && supportEntry}
   </NextIntlClientProvider>;
 }

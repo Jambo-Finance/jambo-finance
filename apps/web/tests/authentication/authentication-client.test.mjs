@@ -1278,7 +1278,7 @@ async function registerClientChecks() {
     const { NextURL } = require('next/dist/server/web/next-url.js');
     const { getRelativeURL } = require('next/dist/shared/lib/router/utils/relativize-url.js');
     const origin = 'http://localhost:3000';
-    const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator',
+    const pages = ['register', 'verify-email', 'sign-in', 'get-help-signing-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator',
       'recovery-codes', 'setup-passkey', 'setup-complete'];
     const compiled = await Promise.all(['src/configuration/authentication-access.ts', 'next.config.ts']
       .map(async filename => typescript.transpileModule(await readFile(path.join(app, filename), 'utf8'), {
@@ -1348,7 +1348,8 @@ async function registerClientChecks() {
         assert.equal(destination(route, '/en/register', host), undefined, host);
       }
       for (const pathname of ['/register', '/en', '/fr/register', '/en/registering', '/en/register/extra',
-        '/en/preview/slideshow', '/api/auth/sign-up/email', '/api/auth/verify-email', '/api/onboarding/status']) {
+        '/en/preview/slideshow', '/api/auth/sign-up/email', '/api/auth/verify-email', '/api/onboarding/status',
+        '/get-help-signing-in', '/fr/get-help-signing-in', '/en/get-help-signing-in/extra']) {
         assert.equal(destination(route, pathname, '127.0.0.1:3000'), undefined, pathname);
       }
     });
@@ -1582,13 +1583,14 @@ async function registerClientChecks() {
 
       test('HTML path recognition is exact and does not expose adjacent preview or application paths', () => {
         const config = load();
-        const pages = ['register', 'verify-email', 'sign-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator', 'recovery-codes', 'setup-passkey', 'setup-complete'];
+        const pages = ['register', 'verify-email', 'sign-in', 'get-help-signing-in', 'challenge', 'forgot-password', 'reset-password', 'setup-authenticator', 'recovery-codes', 'setup-passkey', 'setup-complete'];
         for (const locale of ['en', 'sw']) for (const page of pages) {
           assert.equal(config.isAuthenticationPagePath(`/${locale}/${page}`), true);
           assert.equal(config.isAuthenticationPagePath(`/${locale}/${page}/`), true);
         }
         for (const pathname of ['/register', '/en', '/en/preview/slideshow', '/en/register/details', '/fr/register',
-          '/en/register?x=1', '/en/registering', '/api/auth/sign-up/email']) {
+          '/en/register?x=1', '/en/registering', '/api/auth/sign-up/email', '/get-help-signing-in',
+          '/fr/get-help-signing-in', '/en/get-help-signing-in/reset', '/sw/get-help-signing-in-extra']) {
           assert.equal(config.isAuthenticationPagePath(pathname), false, pathname);
         }
       });
@@ -3430,6 +3432,7 @@ async function registerClientChecks() {
       const routes = evaluate(await compiled('src/features/authentication/routes.ts'), { './setup-state': setup });
       const reset = evaluate(await compiled('src/features/authentication/password-reset-state.ts'), {});
       const replacement = evaluate(await compiled('src/features/authentication/authenticator-replacement-contract.ts'), {});
+      const signInHelp = evaluate(await compiled('src/features/authentication/sign-in-help-route.ts'), {});
       const sessionController = evaluate(await compiled('src/features/staff-session/controller.ts'), {});
       const sessionChangeSource = await compiled('src/features/authentication/session-change.ts');
       const routeSource = await compiled('src/features/authentication/route-content.tsx');
@@ -3494,7 +3497,7 @@ async function registerClientChecks() {
           react: { useEffect(effect) { effects.push(effect); }, useLayoutEffect() {} },
           'next-intl': { NextIntlClientProvider: () => null, useTranslations: () => key => key },
           'next/navigation': { useSearchParams: () => new URLSearchParams(state.search) },
-          '@/localization/navigation': { usePathname: () => state.pathname, useRouter: () => router },
+          '@/localization/navigation': { usePathname: () => state.pathname, useRouter: () => router, Link: () => null },
           '@/components/feedback/toast': { useToast: () => ({ toast: input => { toasts.push(input); return input.id; } }) },
           './session-change': evaluate(sessionChangeSource, { '@/features/staff-session/controller': sessionController },
             {}, broadcast === 'missing' ? undefined : HintChannel),
@@ -3505,6 +3508,7 @@ async function registerClientChecks() {
           './routes': routes,
           './password-reset-state': reset,
           './authenticator-replacement-contract': replacement,
+          './sign-in-help-route': signInHelp,
           './continuation': continuation,
           './client-session-recovery': recovery,
           './reauthentication-state': reauthenticationState,
@@ -3794,11 +3798,13 @@ async function registerClientChecks() {
         assert.equal(provider.props.verificationReturnPath, '/sw/verify-email?onboarding=sign-in');
       });
 
-      test('password reset and authenticator replacement keep their independent children', () => {
-        for (const pathname of ['/forgot-password', '/reset-password', '/replace-authenticator']) {
+      test('password reset, authenticator replacement and sign-in help keep their independent children', () => {
+        for (const pathname of ['/forgot-password', '/reset-password', '/replace-authenticator', signInHelp.signInHelpPath]) {
           const f = fixture({ pathname, search: 'next=/staff&token=reset-private' });
           assert.equal(f.provider(), 'route-child');
+          f.flushEffects();
           assert.deepEqual(f.calls, []);
+          assert.deepEqual(f.toasts, []);
         }
       });
 
@@ -16008,6 +16014,7 @@ async function checkProduction(flags) {
     challenge: 'challenge', 'authenticator-setup': 'setup-authenticator', 'recovery-codes': 'recovery-codes',
     'passkey-setup': 'setup-passkey', 'setup-complete': 'setup-complete',
     'forgot-password': 'forgot-password', 'reset-password': 'reset-password',
+    'get-help-signing-in': 'get-help-signing-in',
   };
   const artworkPages = new Set(['registration', 'email-verification', 'authenticator-setup', 'recovery-codes', 'passkey-setup']);
   const hash = value => createHash('sha256').update(value).digest('hex');
@@ -16352,10 +16359,10 @@ async function checkProduction(flags) {
 
 async function runAuthBrowser(arguments_) {
   if (arguments_.length === 0 || (arguments_.length === 1 && arguments_[0] === '--help')) {
-    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code]\nDisposable loopback and synthetic HTTP DTOs only.\n');
+    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code|--sign-in-help]\nDisposable loopback and synthetic HTTP DTOs only.\n');
     return;
   }
-  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
+  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code', '--run --sign-in-help'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
   const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
 
@@ -16368,6 +16375,8 @@ async function runAuthBrowser(arguments_) {
   const modalOnly = arguments_.includes('--modal-only');
   const accessLayout = arguments_.includes('--access-layout');
   const recoveryCodeOnly = arguments_.includes('--recovery-code');
+  const signInHelpOnly = arguments_.includes('--sign-in-help');
+  const authOnly = recoveryCodeOnly || signInHelpOnly;
   const id = '11111111-1111-4111-8111-111111111111', freshId = '44444444-4444-4444-8444-444444444444', revision = '22222222-2222-4222-8222-222222222222';
   const batch = '33333333-3333-4333-8333-333333333333';
   const email = 'synthetic-browser@example.invalid', password = 'Synthetic-Browser-Only-Password-18!';
@@ -16383,8 +16392,9 @@ async function runAuthBrowser(arguments_) {
     const names = ['src/app/globals.css', 'src/fonts/outfit-variable.woff2', 'message-catalogs/en.json', 'message-catalogs/sw.json',
       'src/app/[locale]/(client)/account/intake/page.tsx', 'src/app/[locale]/(client)/dashboard/intake/page.tsx',
       'tests/authentication/authentication-client.test.mjs', 'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs'];
-    if (recoveryCodeOnly) names.push('src/features/general-support/sign-in-entry.tsx',
+    if (authOnly) names.push('src/features/general-support/sign-in-entry.tsx',
       'message-catalogs/general-support/entry/en.json', 'message-catalogs/general-support/entry/sw.json');
+    if (signInHelpOnly) names.push('src/app/[locale]/(authentication)/get-help-signing-in/page.tsx');
     for (const folder of ['src/features/authentication', 'src/features/client-account', 'src/features/client-dashboard', 'src/features/account-settings', 'src/features/staff-session',
       'src/features/notifications', 'src/components/feedback', 'src/components/controls', 'src/components/theme', 'src/components/navigation',
       'src/components/branding', 'src/localization', 'message-catalogs/authentication', 'message-catalogs/account', 'message-catalogs/notifications']) {
@@ -16406,7 +16416,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
  const {locale}=await params; return <html lang={locale==='sw'?'sw-TZ':'en'} className={outfit.variable} suppressHydrationWarning><body>
  <AuthSessionRoot locale={locale} notifications={await getNotificationMessages(locale)}>{children}</AuthSessionRoot></body></html>;}
 `);
-    if (recoveryCodeOnly) {
+    if (authOnly) {
       // Only exercise public Auth. These destinations prove route selection
       // without loading actual Support or protected application data.
       for (const destination of ['support', 'dashboard']) {
@@ -16443,7 +16453,17 @@ import {getAuthenticationMessages} from ${source('features/authentication/messag
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){const {locale}=await params;return <AuthenticationRouteContent locale={locale} messages={await getAuthenticationMessages(locale)}/>;}
 `);
     }
-    if (recoveryCodeOnly) return;
+    if (signInHelpOnly) {
+      const help = path.join(authentication, 'get-help-signing-in'); await mkdir(help);
+      await writeFile(path.join(help, 'page.tsx'), `export {default, generateMetadata} from ${source('app/[locale]/(authentication)/get-help-signing-in/page')};\n`);
+      // Server-rendered Help links use the real next-intl request configuration.
+      const nextConfig = path.join(temporaryDirectory, 'next.config.mjs');
+      const config = await readFile(nextConfig, 'utf8');
+      await writeFile(path.join(temporaryDirectory, 'intl-request.ts'), `export {default} from ${source('localization/request')};\n`);
+      await writeFile(nextConfig, `import createNextIntlPlugin from 'next-intl/plugin';\n${config.replace('export default {', 'const config = {')}
+export default createNextIntlPlugin('./intl-request.ts')(config);\n`);
+    }
+    if (authOnly) return;
     const review = path.join(localeRoot, 'toast-review'); await mkdir(review);
     await writeFile(path.join(review, 'page.tsx'), `import {ToastInteractionFixture} from ${fixture};import {getNotificationMessages} from ${source('features/notifications/messages')};
 export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}){const {locale}=await params;return <ToastInteractionFixture notifications={await getNotificationMessages(locale)}/>;}
@@ -16511,7 +16531,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === '/api/auth/sign-out') { state.native = 'signed-out'; return reply({ success: true }); }
       if (pathname === '/api/auth/passkey/generate-authenticate-options') return reply({ code: 'PASSKEY_NOT_FOUND' }, 401);
       if (pathname === '/api/auth/get-session') return reply(state.native === 'signed-out' ? null : { user: setup().account, session: setup().session });
-      if (recoveryCodeOnly) assert.fail('Unexpected Auth fixture request: ' + pathname);
+      if (authOnly) assert.fail('Unexpected Auth fixture request: ' + pathname);
       const session = sessionPolicy();
       const profile = session.state === 'active' ? { viewer: { userId: 'synthetic-account', sessionId: setup().session.id },
         account: { id: 'synthetic-account', name: 'Amina Example', email, emailVerified: true },
@@ -16570,8 +16590,8 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   async function run({ publicOrigin, child }) {
     await mkdir(output, { recursive: true });
     const before = await hashes();
-    const receipt = { status: 'running', runId, mode: recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
-      scope: recoveryCodeOnly ? 'Actual routed Auth UI/client/store with synthetic HTTP and inert destinations.'
+    const receipt = { status: 'running', runId, mode: signInHelpOnly ? 'sign-in-help' : recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
+      scope: authOnly ? 'Actual routed Auth UI/client/store with synthetic HTTP and inert destinations.'
         : 'Actual ToastProvider, routed Auth/client/store and ClientAccountFrame; only browser HTTP boundaries substituted by declared synthetic DTOs.',
       limits: ['No native Auth backend, database, owner account, mail, provider, retained configuration or physical-device ceremony.',
         'Password/TOTP values are synthetic fixture inputs; HTTP success is not cryptographic/backend authentication proof.',
@@ -16660,13 +16680,125 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
       const until = Date.now() + 60_000;
       for (;;) { try { if ((await fetch(publicOrigin + '/en/sign-in', { signal: AbortSignal.timeout(2000) })).ok) break; } catch { /* Owned loopback compilation only. */ }
         if (Date.now() >= until) throw new Error('Owned synthetic host startup timed out.'); await delay(100); }
-      if (!recoveryCodeOnly) {
+      if (!authOnly) {
         // Compile the covering route before an admitted page is open. First-route
         // dev compilation must not Fast Refresh the fixture during a hide test.
         assert.equal((await fetch(publicOrigin + '/en/toast-review', { signal: AbortSignal.timeout(15_000) })).ok, true);
       }
       browser = await Browser.launch();
-      if (recoveryCodeOnly) {
+      if (signInHelpOnly) {
+        const help = 'get-help-signing-in';
+        const panel = '#authentication-content';
+        const signInLinks = `${panel} .authentication-sign-in-links`;
+        const helpActions = `${panel} .authentication-recovery-actions`;
+        const helpCatalogs = {};
+        for (const locale of ['en', 'sw']) helpCatalogs[locale] = JSON.parse(await readFile(
+          path.join(app, 'message-catalogs/authentication', help, `${locale}.json`), 'utf8'));
+
+        async function waitForHelp(page, locale) {
+          await waitFor(page, ({ locale, help, helpActions, title }) => location.pathname === `/${locale}/${help}`
+            && !!document.querySelector(helpActions) && document.title === title,
+          { locale, help, helpActions, title: helpCatalogs[locale].Metadata.title });
+          return page.eval(({ panel, helpActions }) => ({
+            language: document.documentElement.lang,
+            heading: document.querySelector(`${panel} h1`)?.textContent?.trim(),
+            description: document.querySelector('meta[name="description"]')?.content,
+            robots: document.querySelector('meta[name="robots"]')?.content,
+            referrer: document.querySelector('meta[name="referrer"]')?.content,
+            actions: [...document.querySelectorAll(`${helpActions} a`)].map(anchor => [anchor.textContent.trim(), anchor.getAttribute('href')]),
+            forms: document.querySelectorAll(`${panel} form`).length,
+            search: location.search,
+          }), { panel, helpActions });
+        }
+
+        async function assertHelp(page, locale) {
+          const catalog = helpCatalogs[locale];
+          assert.deepEqual(await waitForHelp(page, locale), {
+            language: locale === 'sw' ? 'sw-TZ' : 'en', heading: catalog.heading, description: catalog.Metadata.description,
+            robots: 'noindex, nofollow', referrer: 'no-referrer',
+            actions: [[catalog.getSupport, `/${locale}/support`], [catalog.backToSignIn, `/${locale}/sign-in`]],
+            forms: 0, search: '',
+          });
+        }
+
+        async function assertLinkLayout(page, selector, labels, stacked) {
+          const metrics = await page.eval(({ panel, selector }) => {
+            const frame = document.querySelector(panel), bounds = frame.getBoundingClientRect();
+            const targets = [...document.querySelectorAll(`${selector} a,${selector} button`)].map(node => {
+              const { left, right, top, width, height } = node.getBoundingClientRect();
+              return { label: node.textContent.trim(), left, right, top: Math.round(top), width, height };
+            });
+            const form = frame.querySelector('form');
+            return { targets, panelLeft: bounds.left, panelRight: bounds.right,
+              fits: document.documentElement.scrollWidth <= innerWidth + 1,
+              innerScroll: [frame, form].some(node => node && /^(auto|scroll)$/.test(getComputedStyle(node).overflowY)) };
+          }, { panel, selector });
+          assert.deepEqual(metrics.targets.map(target => target.label), labels);
+          const rows = new Set(metrics.targets.map(target => target.top)).size;
+          assert.equal(rows, stacked ? labels.length : 1);
+          assert(metrics.fits && !metrics.innerScroll);
+          assert(metrics.targets.every(target => target.width >= 44 && target.height >= 44
+            && target.left >= metrics.panelLeft && target.right <= metrics.panelRight));
+          return rows;
+        }
+
+        for (const [locale, width, height] of [['en', 1440, 960], ['sw', 1440, 960], ['en', 390, 844], ['sw', 360, 800]]) {
+          const current = await scenario({ locale, width, height, native: 'signed-out', reducedMotion: true });
+          const { page, model } = current;
+          const signIn = signInCatalogs[locale], helpPath = `/${locale}/${help}`;
+          const signInPath = `/${locale}/sign-in`;
+          const alternateLocale = locale === 'en' ? 'sw' : 'en';
+          const helpLink = `${signInLinks} a[href="${helpPath}"]`;
+          const read = { pathname: '/api/onboarding/status', method: 'GET', operation: null };
+          try {
+            await current.goto(helpPath);
+            await assertHelp(page, locale);
+            const firstDocument = await page.eval(() => window.performance.timeOrigin);
+            await current.goto(helpPath);
+            await assertHelp(page, locale);
+            assert(await page.eval(() => window.performance.timeOrigin) > firstDocument, 'Reload must render a fresh document.');
+            assert.deepEqual(model.calls, [], 'Direct entry and reload must not read or mutate Auth.');
+
+            await current.goto(`${signInPath}?next=%2Fdashboard&token=fixture-only`);
+            await waitFor(page, selector => !!document.querySelector(selector), helpLink);
+            const signInLabels = [signIn.forgotPassword, signIn.createAccount, signIn.getHelpSigningIn];
+            const signInRows = await assertLinkLayout(page, signInLinks, signInLabels, width < 500);
+            await recordScreenshot(current, 'sign-in-help-entry');
+            assert.deepEqual(model.calls, [read], 'Normal sign-in still makes one onboarding read.');
+            await page.eval(selector => document.querySelector(selector).focus(), `${signInLinks} a[href="/${locale}/forgot-password"]`);
+            for (const expected of signInLabels.slice(1)) {
+              await key(page, 'Tab', 'Tab', 9);
+              assert.equal(await page.eval(() => document.activeElement?.textContent?.trim()), expected);
+            }
+            await key(page, 'Enter', 'Enter', 13);
+            await assertHelp(page, locale);
+            const helpRows = await assertLinkLayout(page, helpActions,
+              [helpCatalogs[locale].getSupport, helpCatalogs[locale].backToSignIn], locale === 'sw' && width < 500);
+            await recordScreenshot(current, 'sign-in-help-page');
+
+            await page.eval(locale => {
+              const selector = document.querySelector('select.authentication-language');
+              selector.value = locale;
+              selector.dispatchEvent(new Event('change', { bubbles: true }));
+            }, alternateLocale);
+            await assertHelp(page, alternateLocale);
+            assert.deepEqual(model.calls, [read], 'Help navigation and locale switches must not add Auth requests.');
+            await click(page, `${helpActions} a[href="/${alternateLocale}/support"]`);
+            await waitFor(page, locale => location.pathname === `/${locale}/support` && !location.search
+              && !!document.querySelector('[data-fixture-destination="support"]'), alternateLocale);
+            assert.deepEqual(model.calls, [read], 'Support handoff must use a clean link and avoid Auth requests.');
+
+            await current.goto(helpPath);
+            await assertHelp(page, locale);
+            await click(page, `${helpActions} a[href="${signInPath}"]`);
+            await waitFor(page, ({ signInPath, helpLink }) => location.pathname === signInPath && !location.search
+              && !!document.querySelector(helpLink), { signInPath, helpLink });
+            assert.deepEqual(model.calls, [read, read], 'Only returning to sign-in starts the usual onboarding read.');
+            receipt.flows.push({ name: 'Localized sign-in help, clean destinations, and no Auth calls until Back',
+              locale, width, height, signInRows, helpRows, onboardingReads: model.calls.length });
+          } finally { await current.close(); }
+        }
+      } else if (recoveryCodeOnly) {
         for (const [locale, width, height] of [['en', 1280, 900], ['sw', 360, 760]]) {
           const current = await scenario({ locale, width, height, native: 'signed-out' });
           const { page, model } = current;
@@ -16756,6 +16888,8 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             assert.equal(await inAuth('sign-in', '/dashboard'), true);
             assert.equal(callsTo(recoveryEndpoint), 2);
             assert.equal(current.navigations.includes(`/${locale}/dashboard`), false);
+            assert.equal(await page.eval(({ panel, locale }) => document.querySelector(`${panel} a[href="/${locale}/support"]`)?.textContent?.trim(),
+              { panel, locale }), support.link, 'The restricted result keeps direct localized Support.');
 
             await clickText(page, `${panel} button`, common.signInAnotherWay);
             await passwordChallenge();

@@ -11,5 +11,6 @@
   "passkey": "Ingia kwa passkey",
   "passkeyFromNearbyDevice": "Tumia kifaa kingine",
   "createAccount": "Fungua akaunti",
-  "forgotPassword": "Umesahau nenosiri?"
+  "forgotPassword": "Umesahau nenosiri?",
+  "getHelpSigningIn": "Pata msaada wa kuingia"
 }

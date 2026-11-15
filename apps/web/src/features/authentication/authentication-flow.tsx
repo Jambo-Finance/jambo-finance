@@ -71,12 +71,14 @@ export function AuthenticationContent({
   presentation = 'page',
   completeAutomatically = false,
   recoveryHelp,
+  routedSignIn = false,
 }: {
   locale: Locale;
   messages: AuthenticationMessages;
   presentation?: 'page' | 'dialog';
   completeAutomatically?: boolean;
   recoveryHelp?: ReactNode;
+  routedSignIn?: boolean;
 }) {
   const common = useTranslations('Common');
   const native = useAuthenticationFlow().native;
@@ -102,6 +104,8 @@ export function AuthenticationContent({
     return () => observer.disconnect();
   }, [screen, loading, concealed, unavailable, logoutUnconfirmed, restrictedRecovery]);
   if (!native) throw new Error('Native onboarding requires its provider.');
+  const signInSupport = routedSignIn ? recoveryHelp : undefined;
+  const withSignInSupport = (panel: ReactNode) => signInSupport ? <>{panel}{signInSupport}</> : panel;
   const signOutForSignIn = () => {
     setLogoutError('');
     void native.logout().then(
@@ -110,7 +114,7 @@ export function AuthenticationContent({
     );
   };
   if (native.logoutUnconfirmed)
-    return (
+    return withSignInSupport(
       <div
         ref={content}
         className='authentication-form'
@@ -135,13 +139,13 @@ export function AuthenticationContent({
   if (native.loading || concealed) {
     const fields = native.screen === 'registration' ? 4
       : native.screen === 'challenge' || native.screen === 'email-verification' ? 1 : 2;
-    return <div style={concealed ? { minBlockSize: admittedHeight } : undefined}>
+    return withSignInSupport(<div style={concealed ? { minBlockSize: admittedHeight } : undefined}>
       <AuthenticationFormSkeleton fields={fields} status={common('native.checkingSetup')}
         showHeading={presentation === 'page' || native.screen !== 'sign-in'} />
-    </div>;
+    </div>);
   }
   if (native.unavailable)
-    return (
+    return withSignInSupport(
       <div ref={content} className='authentication-form'>
         <h1 tabIndex={-1} className='authentication-heading'>
           {common('native.refreshSetup')}
@@ -153,7 +157,7 @@ export function AuthenticationContent({
       </div>
     );
   if (restrictedRecovery)
-    return (
+    return withSignInSupport(
       <div ref={content} className='authentication-form' aria-busy={native.busy} data-restricted-recovery=''>
         <h1 tabIndex={-1} className='authentication-heading'>{common('native.recoveryCodeAccepted')}</h1>
         <p className='authentication-description'>{common('native.recoveryCodeDescription')}</p>
@@ -163,7 +167,7 @@ export function AuthenticationContent({
       </div>
     );
   if (native.screen === 'setup-complete' && completeAutomatically)
-    return <AuthenticationFormSkeleton status={common('native.checkingSetup')} />;
+    return withSignInSupport(<AuthenticationFormSkeleton status={common('native.checkingSetup')} />);
   const sessionKey =
     native.status.state === 'authenticated'
       ? `${native.status.account.id}:${native.status.session.id}`
@@ -182,10 +186,12 @@ export function AuthenticationContent({
       }}
     >
       <div ref={content} aria-busy={native.busy}>
-        <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation} recoveryHelp={recoveryHelp} />
+        <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation}
+          recoveryHelp={recoveryHelp} routedSignIn={routedSignIn} />
         <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />
         </div>
+        {native.screen !== 'sign-in' && signInSupport}
       </div>
     </NextIntlClientProvider>
   );

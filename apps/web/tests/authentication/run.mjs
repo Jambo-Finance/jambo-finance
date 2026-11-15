@@ -54,6 +54,7 @@ const webSuites = {
       'session-reference': { label: 'Offline session reference', args: ['--session-reference'] },
       browser: { label: 'Auth session browser', args: ['--browser', '--run'] },
       'browser-recovery-code': { label: 'Routed recovery-code challenge in the browser', args: ['--browser', '--run', '--recovery-code'] },
+      'browser-sign-in-help': { label: 'Localized sign-in help in the browser', args: ['--browser', '--run', '--sign-in-help'] },
       'dialog-review': { label: 'Dialog review host', args: ['--dialog-review'] },
     },
   },

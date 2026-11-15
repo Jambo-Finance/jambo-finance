@@ -80,6 +80,22 @@
 
 .authentication-passkey-actions { display: grid; gap: .625rem; }
 
+.authentication-sign-in-links,
+.authentication-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.authentication-sign-in-links { column-gap: clamp(.875rem, 3cqi, 1.5rem); }
+.authentication-recovery-actions { column-gap: 1.25rem; }
+.authentication-sign-in-help .authentication-description { margin-block-end: 0; }
+
+@container authentication-panel (max-width: 22rem) {
+  .authentication-sign-in-links { flex-direction: column; align-items: start; }
+}
+
 .authentication-secondary-link {
   display: inline-flex;
   align-items: center;

@@ -238,5 +238,5 @@ export function admitAuthenticationRequest(
 }
 
 export function isAuthenticationPagePath(pathname: string): boolean {
-  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|challenge|forgot-password|reset-password|replace-authenticator|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
+  return /^\/(?:en|sw)\/(?:register|verify-email|sign-in|get-help-signing-in|challenge|forgot-password|reset-password|replace-authenticator|setup-authenticator|recovery-codes|setup-passkey|setup-complete)\/?$/.test(pathname);
 }

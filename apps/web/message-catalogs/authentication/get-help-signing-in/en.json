@@ -1,0 +1,11 @@
+{
+  "Metadata": {
+    "title": "Get help signing in | Jambo Finance",
+    "description": "Find out how to contact Support if you can’t use any of your sign-in methods."
+  },
+  "heading": "Get help signing in",
+  "description": "If you can’t use a passkey, your authenticator app or any recovery code, contact Support for help with your account.",
+  "supportMessage": "Use an email address you can check so Support can reply. Keep passwords, codes and identity documents out of your support message.",
+  "getSupport": "Get support",
+  "backToSignIn": "Back to sign in"
+}

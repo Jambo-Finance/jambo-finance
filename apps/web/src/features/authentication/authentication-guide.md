@@ -374,6 +374,30 @@ advances the authenticator version and revokes all native sessions in one
 transaction. The recovery batch and registered passkeys carry over. This
 service is exercised in the disposable fixture and has no mounted route.
 
+#### Manual recovery after losing every sign-in method
+
+**Selected entry.** Normal routed sign-in groups **Forgot your password?**,
+**Create an account**, and **Get help signing in** under the primary actions.
+The row wraps by the Auth panel's width and stacks in narrow panels. The
+dedicated `/{locale}/get-help-signing-in` page uses its own EN/SW catalog and
+metadata. It keeps the existing shell and ingress policy without mounting
+the onboarding flow. Its links use fixed localized `/support` and `/sign-in`
+destinations. The in-progress challenge and restricted recovery result retain
+their direct Support links.
+
+**Acceptance.** Use `pnpm test authentication-client browser-sign-in-help`
+from the repository root with installed dependencies and local Chromium. It
+checks localized help navigation and metadata, panel-level layout and keyboard
+order, and zero Auth requests during help. Use the existing `browser-recovery-code`
+check for the challenge and restricted result. On November 14, the implemented
+page and sign-in row passed EN/SW desktop at 1440 px, EN phone at 390 px and SW
+phone at 360 px. Both desktops used a single row on each page. Both phones
+stacked the three sign-in links, and the explainer linked side by side in EN
+and wrapped in SW. Each sign-in visit used one Auth status read. The explainer
+made zero Auth requests. The full mounted Next.js page also rendered both
+locales at the admitted origin and returned a private no-store 404 for an
+unconfigured origin. Native-language acceptance of the new SW copy is pending.
+
 ### Why passkeys have a transaction wrapper
 
 `passkey-operations.ts` calls the maintained endpoints; it does not implement

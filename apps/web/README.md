@@ -56,6 +56,7 @@ The homepage and its alias link to Dashboard when the current session allows acc
 ### Sign-in and account setup
 
 - `/sign-in`
+- `/get-help-signing-in` explains how to contact Support after losing sign-in methods.
 - `/register`
 - `/verify-email`
 - `/forgot-password`

@@ -11,5 +11,6 @@
   "passkey": "Sign in with a passkey",
   "passkeyFromNearbyDevice": "Use another device",
   "createAccount": "Create an account",
-  "forgotPassword": "Forgot your password?"
+  "forgotPassword": "Forgot your password?",
+  "getHelpSigningIn": "Get help signing in"
 }
