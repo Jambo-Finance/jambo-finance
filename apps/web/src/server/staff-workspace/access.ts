@@ -1,6 +1,6 @@
 import 'server-only';
 
-import { isAPIError } from 'better-auth/api';
+import { APIError, isAPIError } from 'better-auth/api';
 import { and, asc, eq, getTableColumns, gt, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
@@ -214,8 +214,8 @@ export function withWorkspaceRead<Result>(
 }
 
 export async function readWorkspaceMembersPage(transaction: WorkspaceTransaction, binding: CurrentSessionBinding,
-  input: PageInput & { limit: number }): Promise<WorkspaceMembersPage> {
-  const rows = await transaction.select({ userId: workspaceMembership.userId, role: workspaceMembership.role,
+  input: PageInput & { limit: number }, onQueryError?: (error: unknown) => never): Promise<WorkspaceMembersPage> {
+  const query = transaction.select({ userId: workspaceMembership.userId, role: workspaceMembership.role,
     state: workspaceMembership.state, revision: workspaceMembership.revision,
     fullName: user.name, email: user.email, emailVerified: user.emailVerified,
     canHandleCaseConversations: sql<boolean>`coalesce(${workspaceMembership.state}='active' AND ${staffAccess.status}='active' AND ${staffAccess.canHandleSupport},false)` }).from(workspaceMembership)
@@ -223,9 +223,16 @@ export async function readWorkspaceMembersPage(transaction: WorkspaceTransaction
     .leftJoin(staffAccess, eq(staffAccess.userId, workspaceMembership.userId))
     .where(input.after ? gt(workspaceMembership.userId, input.after) : undefined)
     .orderBy(asc(workspaceMembership.userId)).limit(input.limit + 1);
+  const rows = await (onQueryError ? query.catch(onQueryError) : query);
   const members: WorkspaceMember[] = rows.slice(0, input.limit).map(row => ({ ...row, fullName: row.fullName.trim() || null }));
   return { viewer: { userId: binding.userId, sessionId: binding.sessionId }, members,
     nextAfter: rows.length > input.limit ? members.at(-1)!.userId : null };
+}
+
+class MembersPageReadError extends APIError {
+  constructor() {
+    super('SERVICE_UNAVAILABLE', { code: 'WORKSPACE_UNAVAILABLE' });
+  }
 }
 
 export async function readWorkspaceEntry(headers: Headers, value: unknown = {}): Promise<WorkspaceEntry> {
@@ -246,13 +253,9 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
     if (includeMembers && membership.role === 'admin') {
       const beforePage = await session.readStatus();
       if (beforePage.reason !== null) return { sessionPolicy: beforePage, admission: null };
-      try {
-        membersPage = await transaction.transaction(savepoint =>
-          readWorkspaceMembersPage(savepoint, binding, { limit: 50 }));
-      } catch {
-        // Keep the shell admitted if the optional directory read fails. The
-        // Members page can retry through the independently guarded endpoint.
-      }
+      membersPage = await readWorkspaceMembersPage(transaction, binding, { limit: 50 }, () => {
+        throw new MembersPageReadError();
+      });
     }
     const sessionPolicy = await session.readStatus();
     if (sessionPolicy.reason !== null) return { sessionPolicy, admission: null };
@@ -263,6 +266,11 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
       if (new TextEncoder().encode(JSON.stringify({ data: combined })).byteLength <= 262_144) return combined;
     }
     return entry;
+  }).catch(error => {
+    if (!(error instanceof MembersPageReadError)) throw error;
+    // The failed query rolled back. Admit the shell using fresh native and
+    // Workspace checks before the Members page tries its guarded endpoint.
+    return readWorkspaceEntry(headers);
   });
 }
 

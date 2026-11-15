@@ -3370,7 +3370,10 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(outcome.ok, true, outcome.error?.message);
         assert.equal(outcome.value.admission.viewer.sessionId, adminA.sessionId);
         assert.equal(outcome.value.membersPage, undefined);
-        assert.ok(failure.queries.some(({ sql }) => /^rollback to savepoint/i.test(sql)));
+        const statements = failure.queries.map(({ sql }) => sql.trim());
+        assert.deepEqual(statements.filter(sql => /^(?:begin|rollback|commit|savepoint|release)\b/i.test(sql))
+          .map(sql => sql.split(/\s+/)[0].toLowerCase()), ['begin', 'rollback', 'begin', 'commit']);
+        assert.equal(statements.filter(sql => /from "staff_workspace_membership" inner join "user"/i.test(sql)).length, 1);
 
         const { rows: [count] } = await db.query('SELECT count(*)::int AS count FROM staff_workspace_membership');
         const insertPageRows = count => db.query(`WITH people AS (
