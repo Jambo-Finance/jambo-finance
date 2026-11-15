@@ -3311,6 +3311,43 @@ describe('Staff route', () => {
       assert.deepEqual(unauthorizedReply, { code: 'FORBIDDEN' });
     });
 
+    await t.test('Staff inbox rechecks the assignment after waiting for its ordered case locks', async () => {
+      const filing = await newCase();
+      const target = await person({ staff: true });
+      const { receipt: grant } = await assign(filing, target);
+      assert.equal((await api(target, 'inbox', { scope: 'staff' })).taxFilingCases[0].id, filing.id);
+      const revoking = await owner.connect();
+      let pending;
+      try {
+        await revoking.query('BEGIN');
+        await revoking.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+        pending = runtime.observe(() => runtime.caseRoutes.inbox.POST(request(target, 'inbox', { scope: 'staff' })));
+        const deadline = Date.now() + 2_000;
+        let blocked = false;
+        while (!blocked && Date.now() < deadline) {
+          for (const pid of pending.pids) {
+            const result = await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [revoking.processID, pid]);
+            blocked ||= result.rows[0].blocked;
+          }
+          if (!blocked) await delay(5);
+        }
+        assert.equal(blocked, true);
+        await revoking.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2, revocation_reason='Synthetic inbox permission race' WHERE id=$1`,
+        [grant.grantId, founder.userId]);
+        await revoking.query('COMMIT');
+        const read = await pending.done;
+        assert.equal(read.ok, true, read.error?.message);
+        assert.equal(read.value.status, 409);
+        privateResponse(read.value);
+        assert.deepEqual(await read.value.json(), { code: 'CONFLICT' });
+        assert.deepEqual((await api(target, 'inbox', { scope: 'staff' })).taxFilingCases, []);
+      } finally {
+        try { await revoking.query('ROLLBACK'); } finally { revoking.release(); }
+        await pending?.done;
+      }
+    });
+
     await t.test('actual routed staff replies deduplicate and founder revoke blocks old read/retry without losing history', async () => {
       const filing = await newCase();
       const { receipt: grant } = await assign(filing);

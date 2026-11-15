@@ -30,16 +30,20 @@ function assertSameCases(expected: readonly string[], rows: readonly { id: strin
 }
 
 async function lockCasePage(transaction: TaxFilingCaseTransaction, predicate: SQL | undefined, limit: number) {
-  const candidates = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
-    .where(predicate).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(limit);
-  const ids = candidates.map(row => row.id);
-  if (ids.length) {
-    // Lock bounded IDs in one stable order before evaluating case grants again.
-    const locked = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
-      .where(inArray(taxFilingCase.id, ids)).orderBy(asc(taxFilingCase.id)).for('share');
-    assertSameCases([...ids].sort(), locked);
-  }
-  return ids;
+  // Preserve page order separately from lock order. A fresh statement after
+  // these locks still checks access against changes committed during the wait.
+  const { rows: [page] } = await transaction.execute<{ candidate_ids: string[]; locked_ids: string[] }>(sql`
+    WITH candidates AS MATERIALIZED (
+      SELECT ${taxFilingCase.id} AS id, ${taxFilingCase.createdAt} AS created_at
+      FROM ${taxFilingCase} ${predicate ? sql`WHERE ${predicate}` : sql``}
+      ORDER BY ${taxFilingCase.createdAt}, ${taxFilingCase.id} LIMIT ${limit}
+    ), locked AS MATERIALIZED (
+      SELECT ${taxFilingCase.id} AS id FROM ${taxFilingCase} JOIN candidates ON candidates.id = ${taxFilingCase.id} ORDER BY ${taxFilingCase.id} FOR SHARE OF ${taxFilingCase}
+    )
+    SELECT ARRAY(SELECT id FROM candidates ORDER BY created_at, id) AS candidate_ids,
+      ARRAY(SELECT id FROM locked ORDER BY id) AS locked_ids`);
+  assertSameCases([...page.candidate_ids].sort(), page.locked_ids.map(id => ({ id })));
+  return page.candidate_ids;
 }
 
 /** Caller holds the same user, session and eligibility locks as the inbox. */
@@ -108,37 +112,33 @@ export async function listTaxFilingCases(headers: Headers, value: unknown = {}, 
         'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
       const ids = await lockCasePage(transaction, and(permitted, after), limit + 1);
       await assertSessionAccess();
-      const rows = ids.length ? await transaction.select({
-        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear, workflowState: taxFilingCase.workflowState,
-        revision: taxFilingCase.revision, createdAt,
-      }).from(taxFilingCase).where(and(inArray(taxFilingCase.id, ids), permitted))
-        .orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)) : [];
-      assertSameCases(ids, rows);
-      const page = rows.slice(0, limit);
-      // Only a current internal reader receives this display fact. The active
-      // primary index permits at most one row per authorized case, so this is one
-      // bounded join, not a per-case directory/roster query. Never take earlier
-      // user/staff locks after the case locks; names/roles are statement-time
-      // labels and do not authorize a later action.
-      const primaryRows = selectedScope !== 'client' && page.length ? await transaction.select({
-        taxFilingCaseId: taxFilingCaseSupportGrant.taxFilingCaseId,
-        userId: user.id, name: user.name, founder: supportFounderEvidence,
+      // The active-primary constraint keeps this correlated label to one row.
+      // It is display data; the assignment predicate and session checks authorize the page.
+      const primary = transaction.select({
+        person: sql`jsonb_build_object('userId', ${user.id}, 'name', ${user.name}, 'founder', ${supportFounderEvidence})`,
       }).from(taxFilingCaseSupportGrant)
         .innerJoin(staffAccess, eq(staffAccess.userId, taxFilingCaseSupportGrant.staffUserId))
         .innerJoin(user, eq(user.id, taxFilingCaseSupportGrant.staffUserId))
-        .where(and(inArray(taxFilingCaseSupportGrant.taxFilingCaseId, page.map((row) => row.id)),
+        .where(and(eq(taxFilingCaseSupportGrant.taxFilingCaseId, taxFilingCase.id),
           eq(taxFilingCaseSupportGrant.kind, 'primary'), isNull(taxFilingCaseSupportGrant.revokedAt),
           eq(staffAccess.status, 'active'), eq(staffAccess.canHandleSupport, true),
           eq(staffAccess.revision, taxFilingCaseSupportGrant.staffRevision)))
-        .limit(limit) : [];
-      const primaryByCase = new Map(primaryRows.map((row) => [row.taxFilingCaseId, {
-        userId: row.userId, fullName: row.name.trim() || null,
-        role: row.founder ? 'founder' as const : 'supportStaff' as const,
-        supportRole: 'primary' as const,
-      }]));
+        .limit(1);
+      const primarySupport = selectedScope === 'client'
+        ? sql<null>`NULL` : sql<{ userId: string; name: string; founder: boolean } | null>`(${primary})`;
+      const rows = ids.length ? await transaction.select({
+        id: taxFilingCase.id, taxYear: taxFilingCase.taxYear, workflowState: taxFilingCase.workflowState,
+        revision: taxFilingCase.revision, createdAt, primarySupport,
+      }).from(taxFilingCase).where(and(inArray(taxFilingCase.id, ids), permitted))
+        .orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)) : [];
+      assertSameCases(ids, rows);
       await assertSessionAccess();
-      const taxFilingCases = page.map((row) => selectedScope === 'client'
-        ? row : { ...row, primarySupport: primaryByCase.get(row.id) ?? null });
+      const taxFilingCases = rows.slice(0, limit).map(({ primarySupport: person, ...row }) =>
+        selectedScope === 'client' ? row : { ...row, primarySupport: person ? {
+          userId: person.userId, fullName: person.name.trim() || null,
+          role: person.founder ? 'founder' as const : 'supportStaff' as const,
+          supportRole: 'primary' as const,
+        } : null });
       const last = taxFilingCases.at(-1);
       return { taxFilingCases,
         nextCursor: rows.length > limit && last ? { createdAt: last.createdAt, id: last.id } : null };
