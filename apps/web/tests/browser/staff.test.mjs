@@ -120,7 +120,7 @@ async function runStaffPageChecks() {
     describe('Controller', async () => {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const { Response } = globalThis;
-      const names = ['staff-workspace/controller', 'staff-workspace/http-client', 'staff-session/controller',
+      const names = ['staff-workspace/controller', 'staff-workspace/http-client', 'staff-session/controller', 'staff-session/http-client',
         'tax-filing-cases/conversation-controller', 'tax-filing-cases/list-controller', 'authentication/reauthentication-state'];
       const sources = new Map(await Promise.all(names.map(async name => {
         const filename = path.join(app, 'src/features', `${name}.ts`);
@@ -136,9 +136,12 @@ async function runStaffPageChecks() {
           const entry = { exports: {} }; cache.set(filename, entry);
           function require(name) {
             if (name.endsWith('authentication/session-change')) return { notifySessionChange: () => ports.notify?.() };
-            if (name.endsWith('staff-session/http-client')) return { createStaffSessionHttpPort: endpoint => {
-              assert.equal(endpoint, '/api/staff-workspace/session'); return ports.session;
-            } };
+            if (name.endsWith('staff-session/http-client')) return {
+              ...read(path.resolve(path.dirname(filename), `${name}.ts`)),
+              createStaffSessionHttpPort: endpoint => {
+                assert.equal(endpoint, '/api/staff-workspace/session'); return ports.session;
+              },
+            };
             if (name.endsWith('tax-filing-cases/list-client')) return { createConversationListHttpClient: () => ports.list };
             if (name.endsWith('tax-filing-cases/conversation-client')) return { createConversationHttpClient: () => ports.conversation };
             return read(path.resolve(path.dirname(filename), `${name}.ts`));
@@ -170,7 +173,8 @@ async function runStaffPageChecks() {
           } }, conversation: options.conversation ?? {},
         };
         const modules = load(ports), exports = modules('staff-workspace/controller');
-        const client = { admission: options.admission ?? (async () => admission()), request: async () => ({}) };
+        const client = { admission: options.admission ?? (async () => admission()), membersEntry: options.membersEntry,
+          request: async () => ({}) };
         return { controller: exports.createWorkspaceController(client), calls,
           WorkspaceRequestError: modules('staff-workspace/http-client').WorkspaceRequestError };
       }
@@ -193,6 +197,63 @@ async function runStaffPageChecks() {
         const noWork = fixture({ admission: async () => admission('staff-a', false, false) });
         await ready(noWork.controller); assert.equal(noWork.calls.length, 0);
         assert.equal(noWork.controller.getSnapshot().phase, 'active'); noWork.controller.dispose();
+      });
+
+      test('Members admits once, clears on hide or navigation, and defers the Case inbox outside the directory', async () => {
+        const pending = deferred(), current = admission('staff-a', true);
+        const membersPage = { viewer: { userId: current.viewer.userId, sessionId: current.viewer.sessionId }, members: [], nextAfter: null };
+        const entry = { sessionPolicy: current.sessionPolicy, admission: current, membersPage };
+        let result = pending.promise, entryCalls = 0, statusCalls = 0, admissionCalls = 0;
+        const f = fixture({ membersEntry: async () => { entryCalls++; return result; },
+          admission: async () => { admissionCalls++; return current; },
+          session: { status: async () => { statusCalls++; return current.sessionPolicy; } } });
+        const { controller } = f;
+        try {
+          controller.setMembersEntryActive(true);
+          const loading = controller.refresh(); await setImmediate();
+          controller.setMembersEntryActive(false);
+          controller.setMembersEntryActive(true);
+          pending.resolve(entry); await loading; await setImmediate();
+          assert.equal(controller.readEntryMembersPage(), undefined);
+          assert.equal(admissionCalls, 1);
+          assert.equal(f.calls.length, 0);
+          await ready(controller);
+          assert.equal(controller.readEntryMembersPage(), membersPage);
+          assert.deepEqual([entryCalls, statusCalls, admissionCalls], [2, 0, 1]);
+          controller.session.conceal(); hidden(controller);
+          assert.equal(controller.readEntryMembersPage(), undefined);
+          result = Promise.resolve({ ...entry, membersPage: { ...membersPage, viewer: { ...membersPage.viewer, sessionId: 'previous-session' } } });
+          await ready(controller);
+          assert.equal(controller.readEntryMembersPage(), undefined);
+          assert.equal(f.calls.length, 0);
+          controller.setMembersEntryActive(false);
+          await setImmediate();
+          assert.equal(f.calls.length, 1);
+          await ready(controller);
+          assert.deepEqual([entryCalls, statusCalls, admissionCalls], [3, 1, 2]);
+        } finally { controller.dispose(); }
+      });
+
+      test('Members HTTP trusts only a page for the admitted Admin and exact native session', async () => {
+        const { createWorkspaceClient } = load()('staff-workspace/http-client'), saved = globalThis.fetch;
+        const admin = admission('admin-a', true), sessionPolicy = admin.sessionPolicy;
+        const page = { viewer: { userId: admin.viewer.userId, sessionId: admin.viewer.sessionId }, members: [], nextAfter: null };
+        const envelope = { sessionPolicy, admission: admin, membersPage: page };
+        async function entry(data) {
+          globalThis.fetch = async (_endpoint, init) => {
+            assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: { members: true } });
+            return Response.json({ data });
+          };
+          return createWorkspaceClient().membersEntry(signal());
+        }
+        try {
+          assert.deepEqual(await entry(envelope), envelope);
+          await assert.rejects(entry({ ...envelope, admission: admission('admin-a') }), { statusCode: 502 });
+          await assert.rejects(entry({ ...envelope, membersPage: { ...page, viewer: { ...page.viewer, sessionId: 'previous-session' } } }), { statusCode: 502 });
+          await assert.rejects(entry({ ...envelope, membersPage: { ...page, nextAfter: 'forged-cursor' } }), { statusCode: 502 });
+          const locked = policy({ state: 'locked', reason: 'SESSION_LOCKED' });
+          await assert.rejects(entry({ ...envelope, admission: null, sessionPolicy: locked }), { statusCode: 502 });
+        } finally { globalThis.fetch = saved; }
       });
 
       test('hidden-tab concealment aborts late admission before any module read', async () => {
@@ -469,13 +530,13 @@ async function runStaffPageChecks() {
         const state = { phase: 'active', reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false,
           admission: { viewer: { userId: 'synthetic-staff', sessionId: 'synthetic-native', email: 'synthetic@example.invalid', fullName: 'Synthetic Staff' },
             membership: { role: 'staff' }, capabilities: { caseConversations: false } } };
-        const controller = { conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
+        const controller = { setMembersEntryActive() {}, conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
           session: { invalidate() { events.push('early-invalidate'); } } };
         const router = { replace(path) { events.push(['navigate', path]); } };
         const dependencies = {
           'react/jsx-runtime': requireApp('react/jsx-runtime'),
           'lucide-react': { ChevronDown: component },
-          react: { useEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+          react: { useEffect(callback) { callback(); }, useLayoutEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
             useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
           '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
           '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
@@ -2933,6 +2994,72 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(dto.capabilities.caseConversations, true);
         assert.equal(dto.capabilities.manageCaseConversations, false);
       });
+      await t.test('Admin Members entry matches the first directory page and falls back on a projection failure', async () => {
+        const target = { members: true };
+        const standard = await api.listMembers(adminA.headers, { limit: 50 });
+        const entry = await api.entry(adminA.headers, target);
+        assert.deepEqual(entry.membersPage, standard);
+        assert.equal(entry.admission.viewer.sessionId, standard.viewer.sessionId);
+        const ordinary = await api.entry(staff.headers, target);
+        assert.equal(ordinary.admission.membership.role, 'staff');
+        assert.equal(ordinary.membersPage, undefined);
+        await denied(() => api.entry(adminA.headers, { members: false }), 'INVALID_REQUEST');
+        await denied(() => api.entry(adminA.headers, { members: true, case: {} }), 'INVALID_REQUEST');
+        const failure = runtime.observe(() => api.entry(adminA.headers, target), async ({ sql }, run) => {
+          if (/from "staff_workspace_membership" inner join "user"/i.test(sql)) throw new Error('Synthetic directory unavailable');
+          return run();
+        });
+        const outcome = await failure.done;
+        assert.equal(outcome.ok, true, outcome.error?.message);
+        assert.equal(outcome.value.admission.viewer.sessionId, adminA.sessionId);
+        assert.equal(outcome.value.membersPage, undefined);
+        assert.ok(failure.queries.some(({ sql }) => /^rollback to savepoint/i.test(sql)));
+
+        const { rows: [count] } = await db.query('SELECT count(*)::int AS count FROM staff_workspace_membership');
+        const insertPageRows = count => db.query(`WITH people AS (
+          INSERT INTO "user"(id,name,email,email_verified)
+          SELECT 'fixture-members-' || gen_random_uuid(),'Synthetic directory member',gen_random_uuid() || '@example.invalid',true
+          FROM generate_series(1,$1::int) RETURNING id)
+          INSERT INTO staff_workspace_membership(user_id,role,state) SELECT id,'staff','active' FROM people`, [count]);
+        try {
+          await insertPageRows(50 - count.count);
+          const full = (await api.entry(adminA.headers, target)).membersPage;
+          assert.equal(full.members.length, 50);
+          assert.equal(full.nextAfter, null);
+          await insertPageRows(1);
+          const first = (await api.entry(adminA.headers, target)).membersPage;
+          assert.deepEqual(first, await api.listMembers(adminA.headers, { limit: 50 }));
+          assert.equal(first.nextAfter, first.members.at(-1).userId);
+          const last = await api.listMembers(adminA.headers, { limit: 50, after: first.nextAfter });
+          assert.equal(last.members.length, 1);
+          assert.ok(!first.members.some(member => member.userId === last.members[0].userId));
+          assert.equal(last.nextAfter, null);
+        } finally {
+          await db.query("DELETE FROM staff_workspace_membership WHERE starts_with(user_id,'fixture-members-')");
+          await db.query(`DELETE FROM "user" WHERE starts_with(id,'fixture-members-')`);
+        }
+
+        const expiring = await person({ role: 'admin', founder: true });
+        await ageAdmin(expiring);
+        await db.query(`UPDATE sign_in_policy SET last_activity_at=clock_timestamp()-interval '29 minutes 58 seconds'
+          WHERE user_id=$1`, [expiring.userId]);
+        let directoryRead = false;
+        const delayed = runtime.observe(() => api.entry(expiring.headers, target), async ({ sql }, run) => {
+          const rows = await run();
+          if (/from "staff_workspace_membership" inner join "user"/i.test(sql)) {
+            directoryRead = Array.isArray(rows.rows) && rows.rows.length > 0;
+            await db.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM last_activity_at
+              + interval '30 minutes' - clock_timestamp())) + 0.01) FROM sign_in_policy WHERE user_id=$1`, [expiring.userId]);
+          }
+          return rows;
+        });
+        const expired = await delayed.done;
+        assert.equal(expired.ok, true, expired.error?.message);
+        assert.equal(directoryRead, true);
+        assert.equal(expired.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
+        assert.equal(expired.value.admission, null);
+        assert.equal(expired.value.membersPage, undefined);
+      });
       await t.test('invitation stores only hash; exact create replay has no recoverable delivery token', async () => {
         const input = { email: recipient.email, requestId: randomUUID(), canHandleCaseConversations: true };
         const issue = await api.invite(adminA.headers, input);
@@ -3754,6 +3881,12 @@ async function runStaffWorkspaceHttpChecks() {
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
     for (const profile of Object.keys(profiles)) {
+      test(`${profile}: Members entry reaches the current Staff handler privately`, async () => {
+        const f = fixture(profile), input = { members: true };
+        const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation: 'entry', input } }));
+        assert.equal(response.status, 200); privateResponse(response);
+        assert.deepEqual(f.state.calls, [{ name: 'entry', cookie: 'synthetic-native-cookie=opaque', input }]);
+      });
       test(`${profile}: actual workspace entry dispatches domain operations without a production-only closure`, async () => {
         for (const operation of ['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'cancelInvitation', 'invitationStatus', 'acceptInvitation',
           'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval']) {

@@ -1,9 +1,12 @@
-import type { WorkspaceAdmission } from '@/server/staff-workspace/contracts';
+import type { WorkspaceAdmission, WorkspaceEntry } from '@/server/staff-workspace/contracts';
+import { readStaffSessionStatus } from '../staff-session/http-client';
 
 export class WorkspaceRequestError extends Error {
   constructor(public readonly code: string, public readonly status: number) {
     super('Staff Workspace request failed.');
   }
+
+  get statusCode() { return this.status; }
 }
 
 export type WorkspaceClient = ReturnType<typeof createWorkspaceClient>;
@@ -60,8 +63,7 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
     if (!('data' in value)) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
     return value.data as Result;
   }
-  async function admission(signal?: AbortSignal) {
-    const data = await request<WorkspaceAdmission>('admission', {}, signal);
+  function validateAdmission(data: WorkspaceAdmission | null) {
     if (!data || !data.viewer || Object.keys(data.viewer).sort().join(',') !== 'email,fullName,sessionId,userId'
       || typeof data.viewer.userId !== 'string' || !data.viewer.userId
       || typeof data.viewer.sessionId !== 'string' || !data.viewer.sessionId
@@ -79,5 +81,35 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
     }
     return data;
   }
-  return { request, admission };
+  async function admission(signal?: AbortSignal) {
+    return validateAdmission(await request<WorkspaceAdmission>('admission', {}, signal));
+  }
+  async function membersEntry(signal: AbortSignal): Promise<WorkspaceEntry> {
+    const data = await request<WorkspaceEntry>('entry', { members: true }, signal);
+    const sessionPolicy = readStaffSessionStatus(data?.sessionPolicy);
+    if (sessionPolicy.state !== 'active' && sessionPolicy.state !== 'warning') {
+      if (data.admission !== null || data.membersPage !== undefined) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      return { sessionPolicy, admission: null };
+    }
+    const admitted = validateAdmission(data.admission);
+    if (admitted.sessionPolicy.signInId !== sessionPolicy.signInId || admitted.sessionPolicy.revision !== sessionPolicy.revision
+      || admitted.sessionPolicy.policy !== sessionPolicy.policy || admitted.sessionPolicy.state !== sessionPolicy.state) {
+      throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+    }
+    const membersPage = data.membersPage;
+    if (membersPage !== undefined && (admitted.membership.role !== 'admin'
+      || membersPage?.viewer?.userId !== admitted.viewer.userId || membersPage.viewer.sessionId !== admitted.viewer.sessionId
+      || !Array.isArray(membersPage.members) || membersPage.members.length > 50
+      || membersPage.members.some(member => !member || typeof member.userId !== 'string' || !member.userId
+        || !(member.fullName === null || typeof member.fullName === 'string') || typeof member.email !== 'string'
+        || typeof member.emailVerified !== 'boolean' || typeof member.canHandleCaseConversations !== 'boolean'
+        || !['admin', 'staff'].includes(member.role) || !['active', 'revoked'].includes(member.state)
+        || !Number.isSafeInteger(member.revision) || member.revision < 1)
+      || (membersPage.nextAfter !== null && (membersPage.members.length !== 50
+        || membersPage.nextAfter !== membersPage.members.at(-1)?.userId)))) {
+      throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+    }
+    return { sessionPolicy, admission: { ...admitted, sessionPolicy }, ...(membersPage ? { membersPage } : {}) };
+  }
+  return { request, admission, membersEntry };
 }

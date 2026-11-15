@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, sql } from 'drizzle-orm';
 import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { workspaceMembership } from '../../database/staff-workspace';
@@ -14,8 +14,8 @@ import { readGeneralSupportCapabilities } from '../general-support/capabilities'
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
-import type { WorkspaceAdmission, WorkspaceEntry } from './contracts';
-import { fail } from './validation';
+import type { PageInput, WorkspaceAdmission, WorkspaceEntry, WorkspaceMember, WorkspaceMembersPage } from './contracts';
+import { fail, object } from './validation';
 
 export const membershipWriteLock = 'jambo-finance.staff-workspace-membership.v1';
 export type WorkspaceTransaction = AuthenticationTransaction;
@@ -191,13 +191,50 @@ export function withWorkspaceRead<Result>(
   });
 }
 
-export function readWorkspaceEntry(headers: Headers): Promise<WorkspaceEntry> {
+export async function readWorkspaceMembersPage(transaction: WorkspaceTransaction, binding: CurrentSessionBinding,
+  input: PageInput & { limit: number }): Promise<WorkspaceMembersPage> {
+  const rows = await transaction.select({ userId: workspaceMembership.userId, role: workspaceMembership.role,
+    state: workspaceMembership.state, revision: workspaceMembership.revision,
+    fullName: user.name, email: user.email, emailVerified: user.emailVerified,
+    canHandleCaseConversations: sql<boolean>`coalesce(${workspaceMembership.state}='active' AND ${staffAccess.status}='active' AND ${staffAccess.canHandleSupport},false)` }).from(workspaceMembership)
+    .innerJoin(user, eq(user.id, workspaceMembership.userId))
+    .leftJoin(staffAccess, eq(staffAccess.userId, workspaceMembership.userId))
+    .where(input.after ? gt(workspaceMembership.userId, input.after) : undefined)
+    .orderBy(asc(workspaceMembership.userId)).limit(input.limit + 1);
+  const members: WorkspaceMember[] = rows.slice(0, input.limit).map(row => ({ ...row, fullName: row.fullName.trim() || null }));
+  return { viewer: { userId: binding.userId, sessionId: binding.sessionId }, members,
+    nextAfter: rows.length > input.limit ? members.at(-1)!.userId : null };
+}
+
+export async function readWorkspaceEntry(headers: Headers, value: unknown = {}): Promise<WorkspaceEntry> {
+  const input = object(value, ['members']);
+  if (Object.hasOwn(input, 'members') && input.members !== true) fail('INVALID_REQUEST', 'BAD_REQUEST');
+  const includeMembers = input.members === true;
   return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
     const initial = await session.readStatus();
     if (initial.reason !== null) return { sessionPolicy: initial, admission: null };
     const admission = await readAdmission(transaction, binding, membership);
+    let membersPage: WorkspaceMembersPage | undefined;
+    if (includeMembers && membership.role === 'admin') {
+      const beforePage = await session.readStatus();
+      if (beforePage.reason !== null) return { sessionPolicy: beforePage, admission: null };
+      try {
+        membersPage = await transaction.transaction(savepoint =>
+          readWorkspaceMembersPage(savepoint, binding, { limit: 50 }));
+      } catch {
+        // Keep the shell admitted if the optional directory read fails. The
+        // Members page can retry through the independently guarded endpoint.
+      }
+    }
     const sessionPolicy = await session.readStatus();
-    return { sessionPolicy, admission: sessionPolicy.reason === null ? { ...admission, sessionPolicy } : null };
+    if (sessionPolicy.reason !== null) return { sessionPolicy, admission: null };
+    const entry = { sessionPolicy, admission: { ...admission, sessionPolicy } };
+    if (membersPage) {
+      const combined = { ...entry, membersPage };
+      // Preserve the Workspace client's default response budget for the bundle.
+      if (new TextEncoder().encode(JSON.stringify({ data: combined })).byteLength <= 262_144) return combined;
+    }
+    return entry;
   });
 }
 

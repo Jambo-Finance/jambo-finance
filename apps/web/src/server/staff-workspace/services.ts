@@ -8,8 +8,8 @@ import { auditEvent } from '../../database/audit-events';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership, workspaceInvitation, workspaceAdminRemoval, workspaceEvent } from '../../database/staff-workspace';
 import { countStaffCasePage } from '../tax-filing-cases/case-lists';
-import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readWorkspaceAdmission, readWorkspaceEntry, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
-import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceMember, WorkspaceOverview, WorkspaceSummary } from './contracts';
+import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readWorkspaceAdmission, readWorkspaceEntry, readWorkspaceMembersPage, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
+import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { email, fail, hash, object, payloadHash, revision, text, uuid } from './validation';
 
 const invitationLifetimeMs = 48 * 60 * 60 * 1000;
@@ -127,19 +127,14 @@ export function createStaffWorkspaceServices() {
       });
     },
 
-    async listMembers(headers: Headers, value: unknown = {}): Promise<{ members: WorkspaceMember[]; nextAfter: string | null }> {
+    async listMembers(headers: Headers, value: unknown = {}) {
       const input = page(value);
-      return withWorkspaceActor(headers, { admin: true }, async context => {
-        const rows = await context.transaction.select({ userId: workspaceMembership.userId, role: workspaceMembership.role,
-          state: workspaceMembership.state, revision: workspaceMembership.revision,
-          fullName: user.name, email: user.email, emailVerified: user.emailVerified,
-          canHandleCaseConversations: sql<boolean>`coalesce(${workspaceMembership.state}='active' AND ${staffAccess.status}='active' AND ${staffAccess.canHandleSupport},false)` }).from(workspaceMembership)
-          .innerJoin(user, eq(user.id, workspaceMembership.userId))
-          .leftJoin(staffAccess, eq(staffAccess.userId, workspaceMembership.userId))
-          .where(input.after ? gt(workspaceMembership.userId, input.after) : undefined)
-          .orderBy(workspaceMembership.userId).limit(input.limit + 1);
-        const members = rows.slice(0, input.limit).map(row => ({ ...row, fullName: row.fullName.trim() || null }));
-        return { members, nextAfter: rows.length > input.limit ? members.at(-1)!.userId : null };
+      return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
+        await session.assertCurrent();
+        if (membership.role !== 'admin') fail('WORKSPACE_ADMIN_REQUIRED');
+        const result = await readWorkspaceMembersPage(transaction, binding, input);
+        await session.assertCurrent();
+        return result;
       });
     },
 

@@ -4,7 +4,7 @@ import { createConversationListController } from '../tax-filing-cases/list-contr
 import { createConversationListHttpClient } from '../tax-filing-cases/list-client';
 import { createStaffSessionController } from '../staff-session/controller';
 import { createStaffSessionHttpPort } from '../staff-session/http-client';
-import type { WorkspaceAdmission } from '@/server/staff-workspace/contracts';
+import type { WorkspaceAdmission, WorkspaceEntry } from '@/server/staff-workspace/contracts';
 import type { AccountSetupStatus } from '../authentication/contracts';
 import { notifySessionChange } from '../authentication/session-change';
 import { reauthenticationProof, type ReauthenticationBinding, type ReauthenticationResult } from '../authentication/reauthentication-state';
@@ -27,6 +27,10 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   let snapshot = initial, generation = 0, disposed = false;
   let request: AbortController | undefined;
   let currentViewer: string | null = null;
+  let membersRoute: symbol | undefined;
+  let pendingMembersEntry: { route: symbol; entry: WorkspaceEntry } | undefined;
+  let membersPage: WorkspaceEntry['membersPage'];
+  let deferredCaseOpen = false;
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
   let announcedSession: string | null = null;
@@ -45,6 +49,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   }
   function conceal() {
     generation++; request?.abort(); request = undefined;
+    pendingMembersEntry = undefined; membersPage = undefined; deferredCaseOpen = false;
     conversations.conceal(); conversation.conceal();
     update({ phase: 'concealed', admission: null, error: null, epoch: generation });
   }
@@ -84,15 +89,32 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     if (phase === 'denied' || phase === 'unavailable') update({ phase: 'unavailable', admission: null,
       error: phase === 'denied' ? 'WORKSPACE_REQUIRED' : 'WORKSPACE_UNAVAILABLE' });
   }
-  const session = createStaffSessionController(createStaffSessionHttpPort('/api/staff-workspace/session'), {
-    onConceal() { conceal(); reflectSessionFailure(); },
-  });
+  const sessionPort = createStaffSessionHttpPort('/api/staff-workspace/session');
+  const session = createStaffSessionController({
+    ...sessionPort,
+    async status(signal) {
+      const route = membersRoute;
+      if (!route || sessionRecheck || snapshot.reauthenticationKey !== null) return sessionPort.status(signal);
+      const entry = await client.membersEntry(signal);
+      signal.throwIfAborted();
+      if (route === membersRoute) pendingMembersEntry = { route, entry };
+      return entry.sessionPolicy;
+    },
+  }, { onConceal() { conceal(); reflectSessionFailure(); } });
+  async function openCaseConversations(admission: WorkspaceAdmission) {
+    if (!admission.capabilities.caseConversations) { conversations.invalidate(); return; }
+    if (membersRoute) { deferredCaseOpen = true; return; }
+    await conversations.open(admission.capabilities.manageCaseConversations ? 'manager' : 'staff');
+  }
   async function admit() {
     if (disposed || snapshot.reauthenticationKey !== null) return;
     generation++; request?.abort(); const active = request = new AbortController(), epoch = generation;
+    const bundled = pendingMembersEntry;
+    pendingMembersEntry = undefined;
     update({ phase: 'checking', admission: null, error: null, epoch });
     try {
-      const admission = await client.admission(active.signal);
+      const entry = bundled && bundled.route === membersRoute ? bundled.entry : undefined;
+      const admission = entry?.admission ?? await client.admission(active.signal);
       if (disposed || active.signal.aborted || generation !== epoch) return;
       if (!['ready', 'warning'].includes(session.getSnapshot().phase)) return;
       if (admission.sessionPolicy.signInId !== session.getSnapshot().status?.signInId
@@ -104,12 +126,11 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       }
       currentViewer = admission.viewer.userId;
       lastAdmission = { userId: admission.viewer.userId, sessionId: admission.viewer.sessionId, signInId: admission.sessionPolicy.signInId! };
+      membersPage = bundled && bundled.route === membersRoute ? entry?.membersPage : undefined;
       update({ phase: 'active', admission, error: null, epoch });
       if (disposed || active.signal.aborted || generation !== epoch || snapshot.phase !== 'active') return;
       // This is a requested view. The case server independently checks its scope.
-      if (admission.capabilities.caseConversations) {
-        await conversations.open(admission.capabilities.manageCaseConversations ? 'manager' : 'staff');
-      } else conversations.invalidate();
+      await openCaseConversations(admission);
     } catch (error) {
       if (disposed || active.signal.aborted || generation !== epoch) return;
       conversations.invalidate(); conversation.invalidate(); currentViewer = null;
@@ -158,7 +179,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       reauthenticationBinding = null;
       update({ phase: 'active', admission, error: null, epoch, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
       if (!disposed && generation === epoch && snapshot.phase === 'active' && admission.capabilities.caseConversations) {
-        await conversations.open(admission.capabilities.manageCaseConversations ? 'manager' : 'staff');
+        await openCaseConversations(admission);
       }
       return 'resumed';
     } catch (error) {
@@ -171,6 +192,21 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     getSnapshot: () => snapshot,
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    setMembersEntryActive(active: boolean) {
+      if (active === Boolean(membersRoute)) return;
+      membersRoute = active ? Symbol() : undefined;
+      pendingMembersEntry = undefined; membersPage = undefined;
+      if (!active && deferredCaseOpen && snapshot.phase === 'active' && snapshot.admission) {
+        deferredCaseOpen = false;
+        void openCaseConversations(snapshot.admission);
+      }
+    },
+    readEntryMembersPage() {
+      const admission = snapshot.admission;
+      if (!membersRoute || snapshot.phase !== 'active' || admission?.membership.role !== 'admin'
+        || membersPage?.viewer.userId !== admission.viewer.userId || membersPage.viewer.sessionId !== admission.viewer.sessionId) return;
+      return membersPage;
+    },
     conceal,
     async refresh() { if (sessionRecheck) await sessionRecheck; if (!disposed) await session.resume(); },
     recheckSession,

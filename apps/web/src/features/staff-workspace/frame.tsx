@@ -1,7 +1,7 @@
 'use client';
 
 import { ChevronDown } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogTrigger, DialogContent, DialogTitle } from '@/components/controls/dialog';
 import { NavigationPopover } from '@/components/controls/navigation-popover';
@@ -34,6 +34,10 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
 }) {
   const { controller, labels, locale, state, origin } = useWorkspace();
   const pathname = usePathname(), router = useRouter();
+  const membersRoute = pathname === '/staff/administration/members';
+  useLayoutEffect(() => {
+    controller.setMembersEntryActive(membersRoute);
+  }, [controller, membersRoute]);
   const [drawerEpoch, setDrawerEpoch] = useState<number | null>(null);
   const [desktopMenu, setDesktopMenu] = useState<{ name: DesktopMenu; epoch: number; pathname: string } | null>(null);
   const lastOpenedDesktopMenu = useRef<DesktopMenu | null>(null);

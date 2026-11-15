@@ -73,7 +73,7 @@ export function createStaffWorkspaceRequestHandler(options: {
       || !operations.includes(fields.operation as Operation)
       || !fields.input || typeof fields.input !== 'object' || Array.isArray(fields.input)) return failure('INVALID_REQUEST', 400);
     const operation = fields.operation as Operation;
-    if (['admission', 'entry', 'overview', 'summary'].includes(operation) && Object.keys(fields.input).length) return failure('INVALID_REQUEST', 400);
+    if (['admission', 'overview', 'summary'].includes(operation) && Object.keys(fields.input).length) return failure('INVALID_REQUEST', 400);
     try {
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);

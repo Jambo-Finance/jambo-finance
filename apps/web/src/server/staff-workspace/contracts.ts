@@ -15,7 +15,16 @@ export type WorkspaceAdmission = {
     generalSupport: boolean; manageGeneralSupport: boolean;
   };
 };
-export type WorkspaceEntry = { sessionPolicy: SessionPolicyStatus; admission: WorkspaceAdmission | null };
+export type WorkspaceMembersPage = {
+  viewer: Pick<WorkspaceAdmission['viewer'], 'userId' | 'sessionId'>;
+  members: WorkspaceMember[];
+  nextAfter: string | null;
+};
+export type WorkspaceEntry = {
+  sessionPolicy: SessionPolicyStatus;
+  admission: WorkspaceAdmission | null;
+  membersPage?: WorkspaceMembersPage;
+};
 export type WorkspaceSummary = {
   viewer: Pick<WorkspaceAdmission['viewer'], 'userId' | 'sessionId'>;
   activeMembers: number | null;
