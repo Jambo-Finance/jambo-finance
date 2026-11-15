@@ -4170,6 +4170,24 @@ async function runIntakeDatabaseChecks() {
         { kind: 'selected', ...await read(actor, secondId) });
       await api(actor, 'open', { exactTaxFilingCaseId: foreignId }, 403, 'FORBIDDEN');
       assert.deepEqual(await actorCounts(actor), before);
+      const observedChooser = () => runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'admit', { open: {} })));
+      const twoDrafts = observedChooser();
+      assert.deepEqual((await routedOutcome(twoDrafts, 200)).data.draft, chooser);
+      await api(actor, 'save', saveInput(secondId, 0));
+      const draftIds = [firstId, secondId];
+      while (draftIds.length < 10) draftIds.push(await legacyCase(actor));
+
+      const beforeChooser = await actorCounts(actor), tenDrafts = observedChooser();
+      const { data: admitted } = await routedOutcome(tenDrafts, 200);
+      assert.equal(admitted.profile.viewer.sessionId, actor.sessionId);
+      assert.deepEqual(admitted.draft, { kind: 'chooser', ...await api(actor, 'list', {}) });
+      assert.deepEqual(admitted.draft.drafts.map(draft => draft.taxFilingCaseId), draftIds);
+      assert.equal(tenDrafts.queries.length, twoDrafts.queries.length);
+      for (const table of ['tax_filing_case', 'tax_filing_case_intake']) {
+        const lock = tenDrafts.queries.findIndex(({ sql }) => new RegExp(`^select.*from "${table}".*order by.*for share`, 'is').test(sql));
+        assert.ok(lock >= 0 && checksCurrentDraft(tenDrafts.queries[lock + 1]));
+      }
+      assert.deepEqual(await actorCounts(actor), beforeChooser);
       for (const input of [{ preferredTaxFilingCaseId: firstId, exactTaxFilingCaseId: secondId },
         { exactTaxFilingCaseId: 'invalid' }, { viewerUserId: actor.userId }]) {
         const result = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'open', input)));
@@ -4514,9 +4532,11 @@ async function runIntakeDatabaseChecks() {
     const existingDraftCommand = (operation, id) => operation === 'admit' ? { open: {} }
       : operation === 'open' ? { exactTaxFilingCaseId: id }
       : operation === 'read' ? { taxFilingCaseId: id } : saveInput(id, 1);
-    for (const operation of ['read', 'open', 'admit', 'save']) for (const table of ['user', 'tax_filing_case', 'tax_filing_case_intake']) {
-      await t.test(`post-wait resource policy rejects ${operation} after the ${table} lock crosses native expiry`, async () => {
+    for (const scenario of ['read', 'open', 'admit', 'admit chooser', 'save']) for (const table of ['user', 'tax_filing_case', 'tax_filing_case_intake']) {
+      await t.test(`post-wait resource policy rejects ${scenario} after the ${table} lock crosses native expiry`, async () => {
         const actor = await person(), id = (await create(actor)).intake.taxFilingCaseId;
+        if (scenario === 'admit chooser') await legacyCase(actor);
+        const operation = scenario === 'admit chooser' ? 'admit' : scenario;
         const command = existingDraftCommand(operation, id);
         const before = await state(id);
         await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [actor.sessionId]);

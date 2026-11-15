@@ -243,6 +243,12 @@ export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransacti
     return { viewerUserId: binding.userId, drafts: [] };
   }
 
+  return summarizeLockedDrafts(transaction, binding, candidates, assertAccess, true);
+}
+
+async function summarizeLockedDrafts(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding,
+  candidates: readonly { id: string }[], assertAccess: (check: SQL<boolean>) => Promise<unknown>,
+  includeProgress: boolean): Promise<IntakeListResult> {
   const ids = candidates.map(row => row.id);
   const caseIds = inArray(taxFilingCase.id, ids);
   const ownsAllDrafts = sql<boolean>`(SELECT count(*) FROM ${taxFilingCase}
@@ -268,7 +274,8 @@ export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransacti
   return { viewerUserId: binding.userId, drafts: ids.map(taxFilingCaseId => {
     const intake = intakeById.get(taxFilingCaseId);
     return { taxFilingCaseId, taxYear, revision: intake?.revision ?? 0,
-      updatedAt: instant(intake?.updatedAt ?? caseById.get(taxFilingCaseId)!.updatedAt), answeredCount: intake?.answeredCount ?? 0 };
+      updatedAt: instant(intake?.updatedAt ?? caseById.get(taxFilingCaseId)!.updatedAt),
+      ...(includeProgress ? { answeredCount: intake?.answeredCount ?? 0 } : {}) };
   }) };
 }
 
@@ -319,7 +326,10 @@ export async function openIntakeInTransaction(actor: IntakeActor, input: IntakeO
     const context = await checkLockedDraft(actor, selected.filing);
     return { kind: 'selected', viewerUserId: actor.actor.userId, intake: await readIntake(context, false) };
   }
-  return { kind: 'chooser', ...await summarizeDrafts(actor, drafts, false) };
+  const summaries = drafts.length && actor.assertCurrentDraftAccess
+    ? await summarizeLockedDrafts(actor.transaction, actor.actor, drafts, actor.assertCurrentDraftAccess, false)
+    : await summarizeDrafts(actor, drafts, false);
+  return { kind: 'chooser', ...summaries };
 }
 
 export async function openOwnIntake(headers: Headers, value: unknown,
