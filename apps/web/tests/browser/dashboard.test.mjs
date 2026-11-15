@@ -78,7 +78,7 @@ describe('Dashboard session recovery', () => {
       assert.deepEqual(await late.read(), expected);
       assert.deepEqual(late.projections, ['drafts', 'profile']);
       assert.deepEqual(late.proofChecks, [1]);
-      assert.deepEqual(late.finalChecks, [1]);
+      assert.deepEqual(late.finalChecks, [draftFailure ? 2 : 1]);
     }
   });
 
@@ -101,17 +101,32 @@ describe('Dashboard session recovery', () => {
       assert.deepEqual(server.projections, ['workspace', 'drafts', 'profile']);
       assert.deepEqual(server.proofChecks, [1]);
       assert.deepEqual(server.finalChecks, [1]);
+      assert.equal(server.attempts, 1);
     }
     const finalLock = { ...session, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' };
     const late = dashboardServerFixture(admitted, { workspaceAllowed: true, finalLock });
     assert.deepEqual(await late.read(), { session: finalLock, profile: null, drafts: null, staffAccess: false });
   });
 
+  test('a failed Workspace query rolls back before the other Dashboard reads', async () => {
+    const base = confirmed([draft(caseA, 2)]);
+    const session = { ...base.session, policy: 'admin' };
+    const admitted = { ...base, session, profile: { ...base.profile, session } };
+    const server = dashboardServerFixture(admitted, { workspaceFailure: true });
+    assert.deepEqual(await server.read(), { ...admitted, staffAccess: false });
+    assert.deepEqual(server.projections, ['workspace', 'drafts', 'profile']);
+    assert.deepEqual(server.rollbacks, [1]);
+    assert.deepEqual(server.proofChecks, [2]);
+    assert.deepEqual(server.finalChecks, [2]);
+  });
+
   test('the Dashboard server keeps the profile on a failed draft read after confirming access again', async () => {
     const admitted = confirmed([draft(caseA, 2)]);
     const server = dashboardServerFixture(admitted, { draftFailure: true });
     assert.deepEqual(await server.read(), { ...admitted, drafts: null });
-    assert.equal(server.attempts, 1);
+    assert.equal(server.attempts, 2);
+    assert.deepEqual(server.rollbacks, [1]);
+    assert.deepEqual(server.finalChecks, [2]);
   });
 
   test('a draft lock timeout retries once in a fresh Dashboard transaction', async () => {
@@ -124,20 +139,36 @@ describe('Dashboard session recovery', () => {
 
     const persistent = dashboardServerFixture(admitted, { draftLockTimeouts: 2 });
     assert.deepEqual(await persistent.read(), { ...admitted, drafts: null });
-    assert.equal(persistent.attempts, 2);
+    assert.equal(persistent.attempts, 3);
     assert.deepEqual(persistent.proofChecks, [1, 2]);
-    assert.deepEqual(persistent.finalChecks, [2]);
+    assert.deepEqual(persistent.rollbacks, [1, 2]);
+    assert.deepEqual(persistent.finalChecks, [3]);
   });
 
   test('a lock confirmed before the retry keeps drafts concealed', async () => {
     const admitted = confirmed([draft(caseA, 2)]);
     const locked = { ...sessionPolicy, state: 'locked', reason: 'SESSION_LOCKED' };
-    const server = dashboardServerFixture(admitted, { draftLockTimeouts: 1, retryLock: locked });
-    assert.deepEqual(await server.read(), { session: locked, profile: null, drafts: null, staffAccess: false });
-    assert.equal(server.attempts, 2);
-    assert.deepEqual(server.projections, ['drafts']);
-    assert.deepEqual(server.proofChecks, [1]);
-    assert.deepEqual(server.finalChecks, []);
+    for (const failure of [{ draftLockTimeouts: 1 }, { draftAccessLock: locked }]) {
+      const server = dashboardServerFixture(admitted, { ...failure, retryLock: locked });
+      assert.deepEqual(await server.read(), { session: locked, profile: null, drafts: null, staffAccess: false });
+      assert.equal(server.attempts, 2);
+      assert.deepEqual(server.projections, ['drafts']);
+      assert.deepEqual(server.proofChecks, [1]);
+      assert.deepEqual(server.finalChecks, []);
+    }
+  });
+
+  test('an abandoned Dashboard request does not start a new transaction', async () => {
+    const admitted = confirmed([draft(caseA, 2)]);
+    const locked = { ...sessionPolicy, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' };
+    for (const failure of [{ draftFailure: true }, { finalLock: locked }]) {
+      const request = new globalThis.AbortController();
+      const server = dashboardServerFixture(admitted, { ...failure, onRollback: () => request.abort() });
+      assert.deepEqual(await server.read({ signal: request.signal, status: 503 }), { code: 'ACCOUNT_UNAVAILABLE' });
+      assert.deepEqual(server.rollbacks, [1]);
+      assert.equal(server.attempts, 1);
+      assert.equal(server.statusRechecks.length, 0);
+    }
   });
 
   test('entry and visible return each confirm access and drafts with one Dashboard read', async t => {
@@ -371,13 +402,13 @@ describe('Dashboard session recovery', () => {
 });
 
 function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus = admitted.session,
-  draftFailure, draftLockTimeouts = 0, retryLock, workspaceAllowed = false } = {}) {
+  draftFailure, draftLockTimeouts = 0, draftAccessLock, retryLock, workspaceAllowed = false, workspaceFailure, onRollback } = {}) {
   const require = createRequire(import.meta.url);
   const { APIError, isAPIError } = require('better-auth/api');
   const auth = { isAPIError };
   const databaseSchema = { user: { id: 'id', name: 'name', email: 'email', emailVerified: 'email_verified' },
     passkey: { userId: 'user_id' } };
-  const projections = [], proofChecks = [], finalChecks = [];
+  const projections = [], proofChecks = [], finalChecks = [], rollbacks = [], statusRechecks = [];
   let aborted = false;
   let attempts = 0, open = false;
   let profileRead = false;
@@ -389,7 +420,7 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
         then(resolve, reject) {
           return Promise.resolve().then(() => {
             assert.ok(Object.hasOwn(fields, 'hasPasskey'));
-            assert.equal(aborted, false, 'The failed draft savepoint must roll back before the profile read.');
+            assert.equal(aborted, false, 'The failed Dashboard transaction must roll back before the profile read.');
             projections.push('profile');
             profileRead = true;
             return [{ ...admitted.profile.account, hasPasskey: admitted.profile.security.hasPasskey }];
@@ -397,10 +428,6 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
         },
       };
       return query;
-    },
-    async transaction(work) {
-      try { return await work(transaction); }
-      catch (error) { aborted = false; throw error; }
     },
   };
   const { readOwnDashboard } = loadDashboardService({
@@ -412,6 +439,12 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
       attempts++;
       profileRead = false;
       try { return await work(transaction); }
+      catch (error) {
+        aborted = false;
+        rollbacks.push(attempts);
+        onRollback?.();
+        throw error;
+      }
       finally { open = false; }
     } }) },
     '../staff-workspace/access': { async lockWorkspaceMembershipForAdmittedDashboard(connection, binding) {
@@ -419,9 +452,15 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
       assert.deepEqual(binding, admitted.profile.viewer);
       assert.equal(open, true);
       projections.push('workspace');
+      if (workspaceFailure) {
+        aborted = true;
+        throw new Error('Workspace query failed.');
+      }
       if (!workspaceAllowed) throw new APIError('FORBIDDEN', { code: 'WORKSPACE_REQUIRED' });
     } },
-    '../tax-filing-cases/intake': { async listOwnDashboardDrafts(_savepoint, _binding, assertCurrent) {
+    '../tax-filing-cases/intake': { async listOwnDashboardDrafts(connection, binding, assertCurrent) {
+      assert.equal(connection, transaction);
+      assert.deepEqual(binding, admitted.profile.viewer);
       projections.push('drafts');
       await assertCurrent();
       if (attempts <= draftLockTimeouts) {
@@ -438,6 +477,7 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
       './account-session-policy': { selectAccountSessionPolicy() { assert.fail('Dashboard must reuse its bound proof.'); } },
       './session-access': { async readSessionPolicyStatus() {
         assert.equal(open, false, 'Classify a denial after releasing the Dashboard locks.');
+        statusRechecks.push(attempts);
         return finalLock;
       } },
     }),
@@ -448,6 +488,7 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
         assert.ok(open && attempt === attempts, 'The Dashboard proof must belong to the current transaction.');
         if (!profileRead) {
           proofChecks.push(attempt);
+          if (draftAccessLock) throw new APIError('FORBIDDEN', { code: draftAccessLock.reason });
           return status;
         }
         finalChecks.push(attempt);
@@ -460,12 +501,14 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
     'server-only': {}, './own-dashboard': { readOwnDashboard },
     './session-policy-handler': loadSessionHandler({ 'server-only': {}, 'better-auth/api': auth }),
   });
-  return { projections, proofChecks, finalChecks, get attempts() { return attempts; }, async read() {
+  return { projections, proofChecks, finalChecks, rollbacks, statusRechecks, get attempts() { return attempts; },
+  async read({ signal, status = 200 } = {}) {
     const origin = 'https://dashboard.example.invalid';
     const response = await handleDashboardRequest(new globalThis.Request(`${origin}/api/account/dashboard`, {
       headers: { host: new URL(origin).host, 'sec-fetch-site': 'same-origin' },
+      signal,
     }), { origin });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, status);
     assert.equal(response.headers.get('cache-control'), 'private, no-store');
     return response.json();
   } };
