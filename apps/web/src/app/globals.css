@@ -1,4 +1,4 @@
-@import "tailwindcss";
+@import "tailwindcss" source("../");
 @import "./[locale]/(public)/_components/hero/bronze-greeting.css";
 @import "./[locale]/(public)/_components/hero/hero.css";
 @import "./[locale]/(public)/_components/continuation/continuation.css";

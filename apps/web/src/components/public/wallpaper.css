@@ -1,0 +1,57 @@
+.public-wallpaper-scope {
+  --public-wallpaper: url("data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%22480%22%20height=%22360%22%20viewBox=%220%200%20480%20360%22%20fill=%22none%22%20stroke=%22%23000%22%20stroke-width=%222.1%22%20stroke-linecap=%22round%22%20stroke-linejoin=%22round%22%3E%3Cpath%20transform=%22translate(45%2038)%20rotate(-12)%22%20d=%22M0%2029V1h27v28l-5-4-5%204-5-4-5%204-4-3M7%209h13M7%2016h8%22/%3E%3Cpath%20transform=%22translate(190%2020)%20rotate(10)%22%20d=%22M0%2024V0m0%2024h36m-29-6v-5m10%205V8m10%2010V2%22/%3E%3Cpath%20transform=%22translate(341%2066)%20rotate(-10)%22%20d=%22M0%2025V0h31M0%207h31M10%200v25M20%207v18M10%2016h13%22/%3E%3Cpath%20transform=%22translate(87%20139)%20rotate(12)%22%20d=%22M0%2028V0h27v27M6%207h15M7%2018h12m-6-5v10%22/%3E%3Cpath%20transform=%22translate(240%20118)%20rotate(-14)%22%20d=%22M0%2031V1h22l7%207v9M22%201v8h7m-21%202h8m-8%208%205%205%2011-12%22/%3E%3Cpath%20transform=%22translate(410%20181)%20rotate(15)%22%20d=%22M20%206C6-1%200%209%2010%2013s16%2011%202%2014c-4%201-8%200-12-2M12%200v32%22/%3E%3Cpath%20transform=%22translate(30%20251)%20rotate(-8)%22%20d=%22M1%2020V5h13l4%205h23l-4%2017H1m11-13h12%22/%3E%3Cpath%20transform=%22translate(206%20283)%20rotate(11)%22%20d=%22M0%2027V3c8-3%2013-2%2019%202%207-4%2012-5%2020-2v24c-7-2-13-1-20%203-6-4-12-5-19-3M19%205v25%22/%3E%3Cpath%20transform=%22translate(355%20301)%20rotate(-15)%22%20d=%22M0%2021h35m-30-7%209-7%208%204%2012-10m-8%201%208-1-1%208%22/%3E%3C/svg%3E");
+  --public-wallpaper-ink: color-mix(in srgb, var(--primary) 15%, transparent);
+  position: relative;
+  isolation: isolate;
+}
+
+:root[data-theme="dark"] .public-wallpaper-scope {
+  --public-wallpaper-ink: color-mix(in srgb, var(--primary) 17%, transparent);
+}
+
+:where(.public-wallpaper-scope .public-glass-surface, .public-page-shell > footer) {
+  position: relative;
+}
+
+:where(.public-wallpaper-scope .public-glass-surface, .public-page-shell > footer)::before {
+  --public-surface-ground: var(--public-surface, var(--background));
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--public-surface-ground);
+}
+
+@supports (color: color-mix(in srgb, black, white)) {
+  :where(.public-wallpaper-scope .public-glass-surface, .public-page-shell > footer)::before {
+    --public-surface-ground: color-mix(in srgb, var(--public-surface, var(--background)), var(--public-glass-shade, transparent) var(--public-glass-strength, 0%));
+  }
+}
+
+@supports (color: color-mix(in srgb, black, white)) and (mask-image: url("")) and ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  @media (prefers-reduced-transparency: no-preference) and (forced-colors: none) {
+    .public-wallpaper-scope::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      z-index: -2;
+      pointer-events: none;
+      background: var(--public-wallpaper-ink);
+      mask: var(--public-wallpaper) var(--public-wallpaper-position, 0 0) / 480px 360px repeat;
+    }
+
+    :where(.public-wallpaper-scope .public-glass-surface, .public-page-shell > footer)::before {
+      background: color-mix(in srgb, var(--public-surface-ground) var(--public-surface-opacity, 42%), transparent);
+      -webkit-backdrop-filter: blur(1.55px) saturate(1.1);
+      backdrop-filter: blur(1.55px) saturate(1.1);
+    }
+
+    /* A card inside a softened section needs its own tint, with one blur pass. */
+    .public-wallpaper-scope :where(.public-glass-surface .public-glass-surface)::before {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+  }
+}

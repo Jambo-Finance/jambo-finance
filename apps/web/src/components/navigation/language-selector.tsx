@@ -12,6 +12,31 @@ type LanguageSelectorProps = {
   beforeChange?: () => boolean;
 };
 
+export const publicLanguageNames = {
+  en: { name: 'English', lang: 'en' },
+  sw: { name: 'Kiswahili', lang: 'sw-TZ' },
+} as const satisfies Record<Locale, { name: string; lang: string }>;
+
+export function useLocaleChange({
+  currentLocale,
+  preserveSearchParams = false,
+  beforeChange,
+}: Pick<LanguageSelectorProps, 'currentLocale' | 'preserveSearchParams' | 'beforeChange'>) {
+  const pathname = usePathname();
+  const router = useRouter();
+
+  return (nextLocale: string) => {
+    if (!hasLocale(routing.locales, nextLocale) || nextLocale === currentLocale) return;
+    if (beforeChange && !beforeChange()) return;
+
+    // next-intl owns locale prefixes and the configured preference cookie.
+    // Auth link parameters belong to the current URL; retain duplicates
+    // so the receiving page can reject ambiguous token/error values.
+    const destination = preserveSearchParams ? `${pathname}${window.location.search}` : pathname;
+    router.replace(destination, { locale: nextLocale, scroll: false });
+  };
+}
+
 export function LanguageSelector({
   currentLocale,
   label,
@@ -19,8 +44,7 @@ export function LanguageSelector({
   preserveSearchParams = false,
   beforeChange,
 }: LanguageSelectorProps) {
-  const pathname = usePathname();
-  const router = useRouter();
+  const changeLocale = useLocaleChange({ currentLocale, preserveSearchParams, beforeChange });
 
   return (
     <span className='relative inline-flex shrink-0 text-foreground'>
@@ -28,30 +52,14 @@ export function LanguageSelector({
         aria-label={label}
         value={currentLocale}
         data-jambo-finance-glass-surface=''
-        onChange={(event) => {
-          const nextLocale = event.target.value;
-          if (
-            hasLocale(routing.locales, nextLocale) &&
-            nextLocale !== currentLocale
-          ) {
-            if (beforeChange && !beforeChange()) return;
-            // next-intl owns locale prefixes and the configured preference cookie.
-            // Auth link parameters belong to the current URL; retain duplicates
-            // so the receiving page can reject ambiguous token/error values.
-            const destination = preserveSearchParams ? `${pathname}${window.location.search}` : pathname;
-            router.replace(destination, {
-              locale: nextLocale,
-              scroll: false,
-            });
-          }
-        }}
+        onChange={(event) => changeLocale(event.target.value)}
         className={className}
       >
-        <option value='en' lang='en'>
-          English
+        <option value='en' lang={publicLanguageNames.en.lang}>
+          {publicLanguageNames.en.name}
         </option>
-        <option value='sw' lang='sw-TZ' aria-label='Kiswahili, Tanzania'>
-          Kiswahili
+        <option value='sw' lang={publicLanguageNames.sw.lang} aria-label='Kiswahili, Tanzania'>
+          {publicLanguageNames.sw.name}
         </option>
       </select>
       <svg

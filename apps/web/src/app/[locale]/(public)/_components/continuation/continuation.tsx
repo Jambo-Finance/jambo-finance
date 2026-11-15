@@ -140,14 +140,14 @@ export function LandingContinuation({
       </section>
       <section
         id="welcome-faq"
-        className="landing-chapter faq-chapter"
+        className="landing-chapter faq-chapter public-wallpaper-scope"
         aria-labelledby="welcome-faq-heading"
       >
         <div className="landing-section-content">
           <h2 id="welcome-faq-heading">{labels.FAQ.heading}</h2>
           <div className="faq-grid">
             {Object.entries(labels.FAQ.Questions).map(([id, item]) => (
-              <article key={id} className="faq-card">
+              <article key={id} className="faq-card public-glass-surface">
                 <h3>{item.question}</h3>
                 <p>{item.answer}</p>
               </article>

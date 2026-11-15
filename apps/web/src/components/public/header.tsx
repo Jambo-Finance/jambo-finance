@@ -1,8 +1,11 @@
 import { Button } from "@/components/controls/button";
-import { LanguageSelector } from "@/components/navigation/language-selector";
 import { ThemeSwitch } from "@/components/theme/theme-switch";
 import type { Locale } from "@/localization/routing";
 import { Logo } from "@/components/branding/logo";
+import { dashboardLabels } from "@/features/client-dashboard/labels";
+import { PublicEntryProvider } from "./entry-context";
+import { PublicHeaderFrame } from "./header-frame";
+import { PublicLanguageSelector } from "./language-selector";
 import { PublicNavigationLinks, type PublicLinkLabels, type PublicPageName } from "./navigation-links";
 import { PublicMenu } from "./menu";
 
@@ -30,28 +33,36 @@ export function PublicHeader({
   appearance = "hero",
 }: PublicHeaderProps) {
   const themeLabels = { toNight: labels.toNight, toDay: labels.toDay };
+  const dashboardLabel = appearance === "hero" || currentPage
+    ? dashboardLabels[currentLocale].navigation.dashboard
+    : undefined;
+  const themeControl = (
+    <span className="public-theme-control">
+      <Button asChild variant="secondary" size="icon">
+        <ThemeSwitch labels={themeLabels} />
+      </Button>
+    </span>
+  );
 
-  return (
-    <header className="public-header" data-appearance={appearance}>
+  const header = (
+    <PublicHeaderFrame appearance={appearance}>
       <Logo locale={currentLocale} homeLabel={labels.home} appearance={appearance === "hero" ? "shadow" : "plain"} />
       <nav className="public-page-links" aria-label={labels.navigation}>
-        <PublicNavigationLinks labels={labels} currentLocale={currentLocale} currentPage={currentPage} howItWorksHref={howItWorksHref} />
+        <PublicNavigationLinks labels={labels} currentLocale={currentLocale} currentPage={currentPage}
+          howItWorksHref={howItWorksHref} dashboardLabel={dashboardLabel} />
       </nav>
       <div className="public-navigation">
-        <LanguageSelector
-          currentLocale={currentLocale}
-          label={labels.language}
-          className="language-selector min-h-11 cursor-pointer appearance-none rounded-lg border py-2.5 ps-3 pe-8 text-base forced-colors:appearance-auto focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
-        />
-        <span className="public-theme-control">
-          <Button asChild variant="secondary" size="icon">
-            <ThemeSwitch labels={themeLabels} />
-          </Button>
-        </span>
+        <PublicLanguageSelector currentLocale={currentLocale} label={labels.language} placement="header" />
+        {themeControl}
       </div>
-      <PublicMenu labels={labels}>
-        <PublicNavigationLinks labels={labels} currentLocale={currentLocale} currentPage={currentPage} icons howItWorksHref={howItWorksHref} />
+      <PublicMenu labels={labels} preferences={<>
+        <PublicLanguageSelector currentLocale={currentLocale} label={labels.language} placement="menu" />
+        {themeControl}
+      </>}>
+        <PublicNavigationLinks labels={labels} currentLocale={currentLocale} currentPage={currentPage}
+          icons howItWorksHref={howItWorksHref} dashboardLabel={dashboardLabel} />
       </PublicMenu>
-    </header>
+    </PublicHeaderFrame>
   );
+  return dashboardLabel ? <PublicEntryProvider>{header}</PublicEntryProvider> : header;
 }

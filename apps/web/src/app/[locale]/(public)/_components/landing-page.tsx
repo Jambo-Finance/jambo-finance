@@ -8,7 +8,7 @@ import { PublicFooter } from "@/components/public/footer";
 import type { LandingContinuationLabels } from "./continuation/continuation-labels";
 import { PublicHeader } from "@/components/public/header";
 import { routing } from "@/localization/routing";
-import { LandingEntryProvider } from "./get-started-button";
+import { LandingEntryProvider } from "./landing-entry";
 
 export async function getLandingMetadata({
   params,
@@ -83,21 +83,21 @@ export async function PublicLandingPage({
         setup: getHeroTranslation("finishSetup"),
         signIn: getHeroTranslation("signInAgain"),
       }}>
+        <PublicHeader currentLocale={locale} labels={{
+          home: getNavigationTranslation("home"),
+          navigation: getNavigationTranslation("navigation"),
+          language: getNavigationTranslation("label"),
+          howItWorks: getHeroTranslation("howItWorks"),
+          toNight: getThemeTranslation("toNight"),
+          toDay: getThemeTranslation("toDay"),
+          about: continuationLabels.Footer.about,
+          help: getLandingTranslation("Navigation.help"),
+          blog: getLandingTranslation("Navigation.blog"),
+          openMenu: getLandingTranslation("Navigation.openMenu"),
+          closeMenu: getLandingTranslation("Navigation.closeMenu"),
+        }} />
         <main id="jambo-finance-main" aria-labelledby="jambo-finance-hero-purpose" tabIndex={-1}>
           <LandingHero
-            header={<PublicHeader currentLocale={locale} labels={{
-              home: getNavigationTranslation("home"),
-              navigation: getNavigationTranslation("navigation"),
-              language: getNavigationTranslation("label"),
-              howItWorks: getHeroTranslation("howItWorks"),
-              toNight: getThemeTranslation("toNight"),
-              toDay: getThemeTranslation("toDay"),
-              about: continuationLabels.Footer.about,
-              help: getLandingTranslation("Navigation.help"),
-              blog: getLandingTranslation("Navigation.blog"),
-              openMenu: getLandingTranslation("Navigation.openMenu"),
-              closeMenu: getLandingTranslation("Navigation.closeMenu"),
-            }} />}
             labels={{
               heading: getHeroTranslation("heading"),
               guide: getHeroTranslation("guide"),

@@ -1,6 +1,5 @@
 "use client";
 
-import Image from "next/image";
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { journeyArtwork, type JourneyScene } from "./artwork-data";
 
@@ -24,6 +23,22 @@ export function JourneyArtwork({ scene, sizes, sources }: JourneyArtworkProps) {
   const markLoaded = useCallback((part: keyof typeof loaded) => {
     setLoaded(current => current[part] ? current : { ...current, [part]: true });
   }, []);
+
+  const showWebpFallback = useCallback(() => {
+    setFailed(true);
+    setUseOriginal(true);
+  }, []);
+  const checkStill = useCallback((image: HTMLImageElement | null) => {
+    // The still may have loaded or failed before React attached its handlers.
+    if (!image?.complete || !image.currentSrc) return;
+    if (!image.naturalWidth) {
+      showWebpFallback();
+      return;
+    }
+    void image.decode().catch(() => undefined).then(() => {
+      if (image.isConnected && image.naturalWidth) markLoaded("still");
+    });
+  }, [markLoaded, showWebpFallback]);
 
   useEffect(() => {
     if (assets !== "loading") root.current?.dispatchEvent(new Event("journey:assets-ready", { bubbles: true }));
@@ -50,15 +65,15 @@ export function JourneyArtwork({ scene, sizes, sources }: JourneyArtworkProps) {
       <picture>
         {!useOriginal && <source type="image/avif" srcSet={sources.avif} sizes={sizes} />}
         <source type="image/webp" srcSet={sources.webp} sizes={sizes} />
-        <Image
+        <img
           className="journey-artwork-source"
           data-journey-erase={eraseArrow ? "" : undefined}
           src={`/images/journey/sage-${scene}-1280.webp`}
-          style={{ aspectRatio }}
+          style={{ aspectRatio, color: "transparent" }}
           width={width} height={height} alt="" loading="lazy" decoding="async" fetchPriority="low"
-          unoptimized
-          onLoad={() => markLoaded("still")}
-          onError={() => { setFailed(true); setUseOriginal(true); }}
+          ref={checkStill}
+          onLoad={event => checkStill(event.currentTarget)}
+          onError={showWebpFallback}
         />
       </picture>
       {loaded.still && !failed && (

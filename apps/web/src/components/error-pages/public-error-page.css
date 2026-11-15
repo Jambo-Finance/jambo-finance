@@ -12,7 +12,7 @@
   --error-paper-edge: #493b53;
   --error-sage: #73876e;
 }
-.public-error-page .error-header-wrap { background: var(--background); }
+.public-error-page .error-header-wrap { display: contents; }
 .error-recovery-main {
   display: grid;
   grid-template-columns: 1.12fr 1fr;

@@ -1,6 +1,5 @@
 "use client";
 
-import Image from "next/image";
 import { useId, useRef, useState, type RefObject } from "react";
 import { useTheme } from "next-themes";
 import { getBronzeRevealPath, getBronzeWordPosition, bronzeGreetings, bronzePaintFrames, type BronzeTheme } from "./greeting-data";
@@ -10,6 +9,7 @@ import { useGreetingAnimation } from "./use-greeting-animation";
 function BronzeAppearance({ theme, active, greetingIndex }: { theme: BronzeTheme; active: boolean; greetingIndex: RefObject<number> }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [useWebpFallback, setUseWebpFallback] = useState(false);
+  const showWebpFallback = () => setUseWebpFallback(true);
   const identifier = useId().replaceAll(":", "");
   const revealIdentifier = `bronze-reveal-${identifier}`;
   const featherIdentifier = `bronze-feather-${identifier}`;
@@ -24,12 +24,13 @@ function BronzeAppearance({ theme, active, greetingIndex }: { theme: BronzeTheme
         <picture>
           {!useWebpFallback && <source type="image/avif" sizes={bronzeImageSizes[theme]} srcSet={getBronzeImageSourceSet(theme, "avif")} />}
           <source type="image/webp" sizes={bronzeImageSizes[theme]} srcSet={getBronzeImageSourceSet(theme, "webp")} />
-          <Image
+          <img
             data-jambo-finance-bronze-image=""
             src={getBronzeImageSource(theme)}
             width={1254} height={627} alt="" loading="lazy" decoding="async" fetchPriority="low"
-            unoptimized
-            onError={() => setUseWebpFallback(true)}
+            style={{ color: "transparent" }}
+            ref={image => { if (image?.complete && !image.naturalWidth && image.currentSrc) showWebpFallback(); }}
+            onError={showWebpFallback}
             className="jambo-finance-bronze-image"
           />
         </picture>

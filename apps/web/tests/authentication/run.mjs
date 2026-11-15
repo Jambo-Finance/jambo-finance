@@ -61,7 +61,7 @@ const webSuites = {
   home: {
     label: 'Public homepage',
     file: 'tests/browser/home.test.mjs',
-    sections: { entry: 'Homepage entry' },
+    sections: { entry: 'Homepage entry', 'public-shell': 'Shared public page shell' },
   },
   dashboard: {
     label: 'Client Dashboard',

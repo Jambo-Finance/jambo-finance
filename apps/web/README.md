@@ -204,6 +204,17 @@ requires current admission. None of these controls grants preparation/document a
 
 ## Rendering and assets
 
+The public header renders its closed language selector with the page. It loads
+the existing Radix Select options on activation, and next-intl handles locale
+changes. The homepage shares a session read across its calls to action and
+dashboard link. Button styling renders on the server, while the client link
+reflects the session result. Tailwind scans application source for utilities.
+
+From the repository root with locked dependencies installed, run
+`pnpm test home entry` for the session-aware links, FAQ and Journey checks,
+and `pnpm test home public-shell` for the localized picker. Both sections
+are available in `pnpm test --menu`. These checks use local fixtures.
+
 English `/en` and Tanzanian Swahili `/sw` use next-intl navigation and catalogs.
 Public homepage content is prepared on the server; controls and native finite motion
 use small client components. The approved journey is vertical on all screens;

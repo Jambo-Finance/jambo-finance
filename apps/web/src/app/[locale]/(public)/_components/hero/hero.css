@@ -6,7 +6,7 @@
   background: var(--hero-fallback);
   color: #fff8eb;
 }
-.hero-content { width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max)); margin-inline: auto; }
+.hero-content { width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max)); margin-inline: auto; padding-block-start: var(--public-header-height); }
 .hero-landscape { position: absolute; inset: 0; z-index: -3; }
 .hero-landscape img { object-position: 50% 55%; }
 .landing-hero::before,
@@ -18,8 +18,9 @@
 :root[data-theme="dark"] .landing-hero::after { background: none; }
 .hero-copy { position: relative; z-index: 1; display: grid; justify-items: start; gap: 1.4375rem; width: 58%; min-width: 0; padding-block: 3.875rem 9.375rem; }
 .hero-scope { max-width: 29ch; margin: 0; font-size: .9375rem; line-height: 1.4; }
-.hero-copy h1 { max-width: 10ch; margin: 0; font-size: clamp(3rem,6.8vw,5.875rem); font-weight: 500; line-height: 1.04; letter-spacing: -.045em; text-wrap: balance; }
-.hero-guide { max-width: 26ch; margin: 0; font-size: clamp(1.25rem,2.25vw,1.8125rem); line-height: 1.35; text-wrap: pretty; }
+/* Match Outfit’s copy widths with a measure that stays stable during the font swap. */
+.hero-copy h1 { max-width: 6.55em; margin: 0; font-size: clamp(3rem,6.8vw,5.875rem); font-weight: 500; line-height: 1.04; letter-spacing: -.045em; text-wrap: balance; }
+.hero-guide { max-width: 17.056em; margin: 0; font-size: clamp(1.25rem,2.25vw,1.8125rem); line-height: 1.35; text-wrap: pretty; }
 .hero-action { display: grid; gap: .8125rem; margin-top: .4375rem; }
 .hero-registration { margin: 0; font-size: .9375rem; line-height: 1.5; }
 .hero-copy .jambo-finance-get-started-button { background: #f2e9fc; color: #382047; border-color: transparent; }
@@ -33,7 +34,7 @@
   .hero-copy { width: 100%; gap: 1.125rem; padding-block: 3rem .625rem; }
   .hero-scope { max-width: 30ch; font-size: .875rem; }
   .hero-copy h1 { font-size: clamp(2.5rem,12.3vw,3rem); letter-spacing: -.035em; }
-  .hero-guide { max-width: 25ch; font-size: 1.3125rem; }
+  .hero-guide { max-width: 16.4em; font-size: 1.3125rem; }
   .hero-registration { font-size: .875rem; }
   .hero-art { position: relative; right: auto; bottom: auto; width: 92%; max-width: 26.25rem; margin: 2.8125rem 0 .9375rem auto; }
 }

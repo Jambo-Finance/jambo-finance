@@ -7,9 +7,11 @@ const PublicMenuPopover = lazy(() => import("./menu-popover"));
 export function PublicMenu({
   children,
   labels,
+  preferences,
 }: {
   children: ReactNode;
   labels: { navigation: string; openMenu: string; closeMenu: string };
+  preferences: ReactNode;
 }) {
   const [activated, setActivated] = useState(false);
   const renderTrigger = (open = false, loading = false) => (
@@ -32,7 +34,7 @@ export function PublicMenu({
     <div className="public-menu">
       {activated ? (
         <Suspense fallback={renderTrigger(false, true)}>
-          <PublicMenuPopover navigationLabel={labels.navigation} renderTrigger={renderTrigger}>
+          <PublicMenuPopover navigationLabel={labels.navigation} renderTrigger={renderTrigger} preferences={preferences}>
             {children}
           </PublicMenuPopover>
         </Suspense>

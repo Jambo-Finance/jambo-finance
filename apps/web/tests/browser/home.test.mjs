@@ -8,56 +8,86 @@ import { URL, URLSearchParams } from 'node:url';
 const { Event, EventTarget } = globalThis;
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
-const filename = 'get-started-button.tsx';
-const source = await readFile(new URL(
-  '../../src/app/[locale]/(public)/_components/' + filename, import.meta.url,
-), 'utf8');
-const compiled = ts.transpileModule(source, {
-  fileName: filename,
-  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-}).outputText;
-const evaluate = new Function('module', 'exports', 'require', 'document', 'BroadcastChannel', compiled);
+const jsxRuntime = require('react/jsx-runtime');
 const labels = { registration: 'Get started', dashboard: 'Go to dashboard', setup: 'Finish account setup', signIn: 'Sign in again' };
 
-function fixture() {
+async function loadPublicComponent(path, imports, globals = {}) {
+  const source = await readFile(new URL('../../src/' + path, import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    fileName: path,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+  });
+  const loaded = { exports: {} };
+  new Function('module', 'exports', 'require', 'document', 'BroadcastChannel', outputText)(loaded, loaded.exports, name => {
+    if (name === 'react/jsx-runtime') return jsxRuntime;
+    assert.ok(Object.hasOwn(imports, name), name);
+    return imports[name];
+  }, globals.document, globals.BroadcastChannel);
+  return loaded.exports;
+}
+
+async function fixture() {
   let entry;
   let effect;
   const requests = [];
   const document = new EventTarget();
   document.hidden = false;
-  const context = {};
-  const loaded = { exports: {} };
-  const imports = {
-    react: {
-      createContext: () => context,
-      useState(initial) { entry ??= initial; return [entry, value => { entry = value; }]; },
-      useEffect(callback) { effect = callback; },
-      useContext: () => context.value,
-    },
-    'react/jsx-runtime': require('react/jsx-runtime'),
-    '@/components/controls/button': { Button: () => null },
-    '@/features/authentication/continuation': {
-      defaultAuthenticationContinuation: '/dashboard',
-      withAuthenticationContinuation: (href, next) => href + (href.includes('?') ? '&' : '?') + new URLSearchParams({ next }),
-    },
+  const react = {
+    createContext: value => ({ value }),
+    useState(initial) { entry ??= initial; return [entry, value => { entry = value; }]; },
+    useEffect(callback) { effect = callback; },
+    useContext: context => context.value,
+  };
+  const Link = () => null;
+  const continuation = {
+    defaultAuthenticationContinuation: '/dashboard',
+    withAuthenticationContinuation: (href, next) => href + (href.includes('?') ? '&' : '?') + new URLSearchParams({ next }),
+  };
+  const publicEntry = await loadPublicComponent('components/public/entry-context.tsx', {
+    react,
+    '@/features/authentication/continuation': continuation,
     '@/features/staff-session/controller': { sessionChangeChannel: 'test-session-change' },
     '@/features/staff-session/http-client': {
       createAccountSessionHttpPort: () => ({ status(signal) {
         return new Promise((resolve, reject) => requests.push({ resolve, reject, signal }));
       } }),
     },
-    '@/localization/navigation': { Link: () => null },
-  };
-  evaluate(loaded, loaded.exports, name => {
-    assert.ok(Object.hasOwn(imports, name), name);
-    return imports[name];
-  }, document, undefined);
-  const { LandingEntryProvider, GetStartedButton } = loaded.exports;
+    '@/localization/navigation': { Link },
+  }, { document });
+  const landingEntry = await loadPublicComponent(
+    'app/[locale]/(public)/_components/landing-entry.tsx', {
+      react,
+      '@/components/public/entry-context': publicEntry,
+      '@/features/authentication/continuation': continuation,
+      '@/localization/navigation': { Link },
+    },
+  );
+  const { GetStartedButton } = await loadPublicComponent(
+    'app/[locale]/(public)/_components/get-started-button.tsx', {
+      '@/components/controls/button': { Button: () => null },
+      './landing-entry': landingEntry,
+    },
+  );
+  const landing = landingEntry.LandingEntryProvider({ labels });
+  const entryLabels = landing.props.children;
+  entryLabels.type.value = entryLabels.props.value;
+  const reader = landing.type(landing.props);
+  function renderEntry() {
+    const state = reader.type(reader.props);
+    state.type.value = state.props.value;
+  }
+  function dashboard(reserveSpace) {
+    renderEntry();
+    return publicEntry.DashboardNavigationLink({ locale: 'sw', children: 'Muhtasari', reserveSpace });
+  }
   function buttons() {
-    context.value = LandingEntryProvider({ labels }).props.value;
+    renderEntry();
     return ['Hero signup helper', 'Closing signup helper'].map(registrationHelper => {
-      const [control, helper] = GetStartedButton({ registrationHelper }).props.children;
-      const link = control.props.children.props.children;
+      const [control, helperElement] = GetStartedButton({ registrationHelper }).props.children;
+      const linkElement = control.props.children.props.children;
+      const link = linkElement.type(linkElement.props);
+      const helper = helperElement.type(helperElement.props);
+      assert.equal(link.props.prefetch, false);
       const labelOptions = link.props.children[0].props.children;
       assert.deepEqual(labelOptions.map(option => option.props.children), Object.values(labels));
       const visibleLabels = labelOptions.filter(option => !option.props['aria-hidden']);
@@ -66,7 +96,7 @@ function fixture() {
     });
   }
   buttons();
-  return { buttons, document, requests, unmount: effect() };
+  return { buttons, dashboard, document, requests, unmount: effect() };
 }
 
 describe('Homepage entry', () => {
@@ -81,19 +111,32 @@ describe('Homepage entry', () => {
       ['recovery-restricted', '/sign-in?notice=session-ended&next=%2Fdashboard', labels.signIn, true],
       ['unavailable', '/register', labels.registration, false],
     ]) {
-      const f = fixture();
+      const f = await fixture();
       t.after(f.unmount);
       assert.deepEqual(f.buttons(), Array(2).fill({ href: '/register', label: labels.registration, signupHidden: false }));
+      assert.equal(f.dashboard(false), null);
+      assert.equal(f.dashboard(true).props['aria-hidden'], 'true');
       assert.equal(f.requests.length, 1);
       f.requests[0].resolve({ state });
       await setImmediate();
       assert.deepEqual(f.buttons(), Array(2).fill({ href, label, signupHidden }));
+      if (state === 'active' || state === 'warning') {
+        for (const reserveSpace of [true, false]) {
+          const link = f.dashboard(reserveSpace);
+          assert.equal(link.props.href, '/dashboard');
+          assert.equal(link.props.locale, 'sw');
+          assert.equal(link.props.prefetch, false);
+        }
+      } else {
+        assert.equal(f.dashboard(false), null);
+        assert.equal(f.dashboard(true).props.href, undefined);
+      }
       assert.equal(f.requests.length, 1);
     }
   });
 
   test('foreground refresh ignores a stale admitted response and falls back when access cannot be checked', async t => {
-    const f = fixture();
+    const f = await fixture();
     t.after(f.unmount);
     f.document.hidden = true;
     f.document.dispatchEvent(new Event('visibilitychange'));
@@ -104,5 +147,159 @@ describe('Homepage entry', () => {
     f.requests[0].resolve({ state: 'active' });
     await setImmediate();
     assert.equal(f.buttons()[0].href, '/register');
+  });
+
+  test('applies the wallpaper only to the FAQ and keeps its localized answers and Help link visible', async () => {
+    const Link = () => null;
+    const { LandingContinuation } = await loadPublicComponent(
+      'app/[locale]/(public)/_components/continuation/continuation.tsx',
+      {
+        '../get-started-button': { GetStartedButton: () => null },
+        '../journey/journey': { Journey: () => null },
+        '@/components/imagery/client-at-home': { ClientAtHomeImage: () => null },
+        '@/localization/navigation': { Link },
+      },
+    );
+
+    for (const locale of ['en', 'sw']) {
+      const catalog = JSON.parse(await readFile(new URL(`../../message-catalogs/${locale}.json`, import.meta.url), 'utf8'));
+      const labels = catalog.Landing.Continuation;
+      const continuation = LandingContinuation({ locale, labels });
+      const sections = continuation.props.children;
+      assert.doesNotMatch(continuation.props.className, /\bpublic-wallpaper-scope\b/);
+      const patternedSections = sections.filter(section => /\bpublic-wallpaper-scope\b/.test(section.props.className));
+      assert.deepEqual(patternedSections.map(section => section.props.id), ['welcome-faq']);
+      const [faq] = patternedSections;
+      const [heading, grid, help] = faq.props.children.props.children;
+      assert.equal(faq.props['aria-labelledby'], heading.props.id);
+      assert.equal(heading.props.children, labels.FAQ.heading);
+      assert.equal(grid.props.children.length, 5);
+      for (const [index, card] of grid.props.children.entries()) {
+        const [question, answer] = card.props.children;
+        const expected = Object.values(labels.FAQ.Questions)[index];
+        assert.equal(card.type, 'article');
+        assert.match(card.props.className, /\bpublic-glass-surface\b/);
+        assert.deepEqual([question.type, question.props.children], ['h3', expected.question]);
+        assert.deepEqual([answer.type, answer.props.children], ['p', expected.answer]);
+      }
+      assert.equal(help.type, Link);
+      assert.equal(help.props.href, '/help');
+      assert.equal(help.props.locale, locale);
+      assert.equal(help.props.children, labels.FAQ.moreHelp);
+    }
+  });
+
+  test('enhances a still that finished before hydration and falls back when it failed', async () => {
+    const { JourneyArtwork } = await loadPublicComponent(
+      'app/[locale]/(public)/_components/journey/artwork.tsx',
+      {
+        react: {
+          useCallback: callback => callback,
+          useEffect: () => {},
+          useId: () => 'scene',
+          useRef: current => ({ current }),
+          useState: initial => {
+            const index = stateIndex++;
+            if (index === state.length) state.push(initial);
+            return [state[index], update => {
+              state[index] = typeof update === 'function' ? update(state[index]) : update;
+            }];
+          },
+        },
+        './artwork-data': { journeyArtwork: { register: {
+          size: [480, 480], patch: [0, 0, 480, 480], details: [],
+        } } },
+      },
+    );
+    const state = [];
+    let stateIndex = 0;
+    function render() {
+      stateIndex = 0;
+      return JourneyArtwork({ scene: 'register', sizes: '240px', sources: {
+        avif: '/still.avif 480w', webp: '/still.webp 480w',
+      } });
+    }
+
+    let tree = render();
+    const image = tree.props.children[0].props.children[2];
+    assert.equal(image.type, 'img');
+    assert.equal(tree.props.children[1], false);
+    image.props.ref({ complete: true, currentSrc: '/still.avif', naturalWidth: 480,
+      isConnected: true, decode: async () => {} });
+    await setImmediate();
+    tree = render();
+    assert.equal(tree.props.children[1].type, 'svg');
+    assert.equal(tree.props['data-journey-assets'], 'loading');
+
+    state.length = 0;
+    tree = render();
+    tree.props.children[0].props.children[2].props.ref({
+      complete: true, currentSrc: '/still.avif', naturalWidth: 0,
+    });
+    tree = render();
+    assert.equal(tree.props.children[0].props.children[0], false);
+    assert.equal(tree.props.children[0].props.children[1].props.srcSet, '/still.webp 480w');
+    assert.equal(tree.props.children[1], false);
+    assert.equal(tree.props['data-journey-assets'], 'unavailable');
+  });
+});
+
+describe('Shared public page shell', () => {
+  test('uses the reviewed flags and locale names in both public language placements', async () => {
+    const react = {
+      useEffect: () => {},
+      useRef: current => ({ current }),
+      useState: initial => [initial, () => {}],
+    };
+    const navigation = {
+      publicLanguageNames: { en: { name: 'English', lang: 'en' }, sw: { name: 'Kiswahili', lang: 'sw-TZ' } },
+      useLocaleChange: () => changeLocale,
+    };
+    const localeChanges = [];
+    const changeLocale = locale => localeChanges.push(locale);
+    const routing = { routing: { locales: ['en', 'sw'] } };
+    const publicLanguage = await loadPublicComponent('components/public/language-selector.tsx', {
+      react,
+      'lucide-react': { ChevronDownIcon: () => null },
+      '@/components/navigation/language-selector': navigation,
+      '@/localization/routing': routing,
+    });
+    const Select = () => null;
+    const SelectTrigger = () => null;
+    const SelectContent = () => null;
+    const options = await loadPublicComponent('components/public/language-options.tsx', {
+      './language-selector': publicLanguage,
+      '@/components/navigation/language-selector': navigation,
+      '@/components/ui/select': { Select, SelectTrigger, SelectContent, SelectItem: () => null, SelectValue: () => null },
+      '@/localization/routing': routing,
+    });
+    for (const [currentLocale, flag, name] of [['en', '🇺🇸', 'English'], ['sw', '🇹🇿', 'Kiswahili']]) {
+      for (const placement of ['header', 'menu']) {
+        const props = { currentLocale, label: 'Page language', placement };
+        const closed = publicLanguage.PublicLanguageSelector(props);
+        assert.equal(closed.props.role, 'combobox');
+        assert.equal(closed.props['aria-expanded'], false);
+        assert.equal(closed.props['aria-label'], 'Page language, ' + name);
+        assert.equal(closed.props['data-placement'], placement);
+        const value = publicLanguage.PublicLanguageValue({ locale: currentLocale });
+        assert.equal(value.props.children[1].props.children, name);
+        assert.equal(publicLanguage.PublicLanguageFlag(value.props.children[0].props).props.children, flag);
+        closed.props.onKeyDown({ key: currentLocale === 'en' ? 'k' : 'e' });
+
+        const control = options.default({ ...props, onChange: changeLocale });
+        assert.equal(control.type, Select);
+        assert.equal(control.props.value, currentLocale);
+        assert.equal(control.props.onValueChange, changeLocale);
+        assert.equal(control.props.defaultOpen, true);
+        const [trigger, content] = control.props.children;
+        assert.equal(trigger.type, SelectTrigger);
+        assert.equal(trigger.props['data-placement'], placement);
+        assert.equal(trigger.props['aria-label'], 'Page language, ' + name);
+        assert.equal(content.type, SelectContent);
+        assert.equal(content.props.position, 'popper');
+        assert.deepEqual(content.props.children.map(item => item.props.value), ['en', 'sw']);
+      }
+    }
+    assert.deepEqual(localeChanges, ['sw', 'sw', 'en', 'en']);
   });
 });
