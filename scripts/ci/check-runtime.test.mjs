@@ -23,7 +23,7 @@ const valid = () => ({
 });
 const script = fileURLToPath(new URL('../../apps/web/scripts/check-runtime.mjs', import.meta.url));
 
-function fixture({ failAt, row = {}, tls = true, closeFails = false } = {}) {
+function fixture({ failAt, row = {}, tls = true, closeFails = false, caseAlertSchema = false } = {}) {
   const calls = [];
   let options;
   let errorHandler;
@@ -33,11 +33,13 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false } = {}) {
     on(event, handler) { assert.equal(event, 'error'); errorHandler = handler; },
     async connect() { calls.push('CONNECT'); if (failAt === 'CONNECT') throw new Error(marker); },
     async query(sql) {
-      const name = sql.startsWith('SELECT current_database') ? 'IDENTITY' : sql;
+      const name = sql.startsWith('SELECT current_database') ? 'IDENTITY'
+        : sql.includes('pg_catalog.pg_constraint') ? 'CASE_ALERT_SCHEMA' : sql;
       calls.push(name);
       if (failAt === name) throw new Error(marker);
       if (failAt === 'IDLE_ERROR' && name === 'SELECT 1 AS ready') errorHandler(new Error(marker));
       if (name === 'SELECT 1 AS ready') return { rows: [{ ready: 1 }] };
+      if (name === 'CASE_ALERT_SCHEMA') return { rows: [{ ready: caseAlertSchema }] };
       if (name === 'IDENTITY') return { rows: [{ database_name: 'fixture_db', role_name: 'fixture_runtime',
         rolsuper: false, rolcreaterole: false, rolcreatedb: false, rolbypassrls: false,
         rolreplication: false, owns_database: false, ...row }] };
@@ -60,6 +62,20 @@ test('minimal config is valid but makes no network/readiness claim', () => {
   assert.equal(result.checks.databaseConnection, undefined);
   assert.match(result.limits.join(' '), /do not prove/);
   assert.doesNotMatch(JSON.stringify(result), /DISPOSABLE_PRIVATE_MARKER|fixture_runtime|ep-fixture/);
+});
+
+test('Case alert readiness refuses to switch Web until the database supports its delivery kind', async () => {
+  for (const ready of [false, true]) {
+    const fake = fixture({ caseAlertSchema: ready });
+    const result = await checkReadiness({ ...valid(), CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, fake.dependencies);
+    assert.equal(result.ok, ready);
+    assert.equal(result.checks.caseAlertSchema, ready);
+    assert.equal(result.errors.includes('CASE_ALERT_SCHEMA_REQUIRED'), !ready);
+    assert.deepEqual(fake.calls.slice(-3), ['CASE_ALERT_SCHEMA', 'ROLLBACK', 'END']);
+  }
+  const flagsOff = fixture();
+  assert.equal((await checkReadiness(valid(), flagsOff.dependencies)).ok, true);
+  assert.equal(flagsOff.calls.includes('CASE_ALERT_SCHEMA'), false);
 });
 
 for (const key of ['BETTER_AUTH_URL', 'BETTER_AUTH_SECRET', 'PUBLIC_APP_ORIGIN', 'MAIL_DELIVERY_KEY',
@@ -269,7 +285,7 @@ describe('Saved mail release and rollback', () => {
   const deploy = readFileSync(new URL('../../infrastructure/deploy.sh', import.meta.url), 'utf8');
   const functions = ['value', 'release_path', 'pointer', 'set_pointer', 'check_runtime_file',
     'has_runtime', 'has_worker', 'check_mail_pair', 'check_staff_pair', 'staff_profile', 'release_staff_profile',
-    'release_mail_transport', 'check_saved_runtime', 'check_staff_transition', 'start_release',
+    'release_mail_transport', 'check_saved_runtime', 'runtime_check', 'staff_worker_config', 'check_staff_transition', 'start_release',
     'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending'].map(name => {
     const signature = name + '() {';
     const start = deploy.indexOf(signature);
@@ -287,18 +303,20 @@ describe('Saved mail release and rollback', () => {
   const web = shared + 'BETTER_AUTH_SECRET=disposable-auth-secret\nMAIL_WAKE_RELAY_SECRET='
     + Buffer.alloc(32, 9).toString('base64') + '\nDATABASE_URL=postgresql://jambo_web:fixture@' + pooler + '?sslmode=verify-full\n';
   const worker = shared + 'DATABASE_URL=postgresql://jambo_mail_worker:' + 'a'.repeat(43) + '@' + pooler + '?sslmode=verify-full\n';
-  const digest = service => 'ghcr.io/jambo-finance/' + service + '@sha256:' + 'a'.repeat(64);
+  const digest = (service, digit = 'a') => 'ghcr.io/jambo-finance/' + service + '@sha256:' + digit.repeat(64);
   const staffConsumer = 'STAFF_NOTICE_DELIVERY_ENABLED=true\n';
   const staffProducer = 'GENERAL_SUPPORT_STAFF_NOTICES_ENABLED=true\n' + staffConsumer;
+  const caseAlert = 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true\n';
+  const sharedAlerts = 'GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=true\n' + caseAlert;
 
   function snapshot(state, name, transport, {
     webMail = transport === 'ses' ? legacy : zeptomail,
     workerMail = transport === 'ses' ? legacy + 'AWS_ACCESS_KEY_ID=fixture\nAWS_SECRET_ACCESS_KEY=fixture\n' : zeptomail,
-    profile,
+    profile, workerImage = digest('worker'),
   } = {}) {
     const directory = join(state, 'releases', name);
     mkdirSync(directory, { mode: 0o700 });
-    const metadata = ['WEB_IMAGE=' + digest('web'), 'PROXY_IMAGE=' + digest('nginx'), 'WORKER_IMAGE=' + digest('worker')];
+    const metadata = ['WEB_IMAGE=' + digest('web'), 'PROXY_IMAGE=' + digest('nginx'), 'WORKER_IMAGE=' + workerImage];
     if (transport !== 'ses') metadata.push('MAIL_TRANSPORT=' + transport);
     if (profile) metadata.push('STAFF_NOTICE_PROFILE=' + profile);
     writeFileSync(join(directory, 'release.env'), metadata.join('\n') + '\n', { mode: 0o600 });
@@ -320,6 +338,8 @@ state=$1
 shift
 export LC_ALL=C
 STAFF_READY=true
+CASE_ALERT_CAPABILITY=false
+WEB_CASE_SCHEMA_CHECK=false
 # These disposable fixtures exercise provider decisions without host root access.
 mv() { [ "$1" = '-Tf' ] || return 1; node --input-type=module -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' "$2" "$3"; }
 stat() {
@@ -332,9 +352,25 @@ compose() {
   printf 'compose %s %s %s\n' "$(basename "$1")" "$2" "$3";
 }
 service_container() { printf '%s\n' "fixture-$1"; }
+timeout() {
+  local mode
+  for mode in "$@"; do :; done
+  case "$mode" in
+    readiness)
+      if [[ $WEB_CASE_SCHEMA_CHECK == true ]]; then
+        printf '%s\n' '{"ok":true,"checks":{"staffClaimGate":true,"caseAlertSchema":true}}'
+      else
+        printf '%s\n' '{"ok":true,"checks":{"staffClaimGate":true}}'
+      fi ;;
+    staff-config) return 0 ;;
+    case-alert-config) [[ $CASE_ALERT_CAPABILITY == true ]] ;;
+    *) return 2 ;;
+  esac
+}
 docker() {
   case "$1" in
     inspect)
+      [[ $2 != jambo-finance-worker-check-* && $2 != jambo-finance-runtime-check-* ]] || return 1
       if [[ $3 == *config-hash* ]]; then
         if [[ $SAME_SAFE_CONFIG == true ]]; then printf '%064d\n' 0; else printf '%064d\n' 1; fi
       else printf 'true|ghcr.io/jambo-finance/web@sha256:%064d\n' 0 | tr '0' 'a'; fi ;;
@@ -431,6 +467,69 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
     }
   });
 
+  test('a Case alert is a Web-only boolean and needs the compatible worker', t => {
+    const state = fixture(t);
+    const cases = [
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer, expected: true },
+      { profile: 'bridge', webMail: zeptomail + caseAlert.replace('true', 'false'), workerMail: zeptomail + staffConsumer, expected: true },
+      { profile: 'live', webMail: zeptomail + caseAlert, workerMail: zeptomail + staffConsumer, expected: true },
+      { profile: 'live', webMail: zeptomail + sharedAlerts, workerMail: zeptomail + staffConsumer, expected: true },
+      { profile: 'live', webMail: zeptomail + caseAlert },
+      { profile: 'bridge', webMail: zeptomail + caseAlert, workerMail: zeptomail + staffConsumer },
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + caseAlert.replace('true', 'false') },
+      { profile: 'bridge', webMail: zeptomail + caseAlert.replace('true', 'yes'), workerMail: zeptomail + staffConsumer },
+    ];
+    for (const [index, { expected = false, ...settings }] of cases.entries()) {
+      const directory = snapshot(state, 'case-' + index, 'zeptomail', settings);
+      const result = run(state, 'check_saved_runtime "$1"', directory);
+      assert.equal(result.status, expected ? 0 : 1, `case ${index}: ${result.stderr}`);
+    }
+  });
+
+  test('first Case activation requires the accepted bridge worker and a quiet Case capability check', t => {
+    const state = fixture(t);
+    const workerMail = zeptomail + staffConsumer;
+    const bridge = snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail });
+    const gated = snapshot(state, 'gated', 'zeptomail', { profile: 'gated' });
+    const general = snapshot(state, 'general', 'zeptomail', { profile: 'live', workerMail,
+      webMail: zeptomail + 'GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=true\n' });
+    const live = snapshot(state, 'live', 'zeptomail', { profile: 'live', workerMail, webMail: zeptomail + caseAlert });
+    const otherWorker = snapshot(state, 'other', 'zeptomail', { profile: 'live', workerMail, webMail: zeptomail + caseAlert,
+      workerImage: digest('worker', 'b') });
+    for (const [from, to, expected] of [[gated, live, 1], [general, live, 1], [bridge, otherWorker, 1], [bridge, live, 0]]) {
+      const result = run(state, 'check_saved_runtime "$1" && check_saved_runtime "$2" && check_staff_transition "$1" "$2"', from, to);
+      assert.equal(result.status, expected, result.stderr);
+    }
+    assert.equal(run(state, 'staff_worker_config "$1"', bridge).status, 0);
+    assert.equal(run(state, 'staff_worker_config "$1"', live).status, 1);
+    assert.equal(run(state, 'CASE_ALERT_CAPABILITY=true staff_worker_config "$1"', live).status, 0);
+    assert.equal(run(state, 'runtime_check "$1" readiness', bridge).status, 0);
+    assert.equal(run(state, 'runtime_check "$1" readiness', live).status, 1);
+    assert.equal(run(state, 'WEB_CASE_SCHEMA_CHECK=true runtime_check "$1" readiness', live).status, 0);
+  });
+
+  test('Case worker preflight fails silently without the installed Case renderer', t => {
+    const state = fixture(t);
+    const checker = join(state, 'check-mail-worker.mjs');
+    const mail = join(state, 'node_modules', '@jambo-finance', 'mail');
+    mkdirSync(mail, { recursive: true });
+    mkdirSync(join(state, 'dist'));
+    mkdirSync(join(state, 'mail-wake'));
+    writeFileSync(checker, readFileSync(new URL('../../infrastructure/check-mail-worker.mjs', import.meta.url)));
+    writeFileSync(join(state, 'package.json'), '{"type":"module"}');
+    writeFileSync(join(state, 'mail-wake', 'wake.js'), 'export function readMailWorkerSnapshot() { throw new Error("No fixture socket"); }\n');
+    writeFileSync(join(state, 'dist', 'settings.js'),
+      'export const readWorkerSettings = () => ({ deliveryKey: Buffer.alloc(32), staffNotices: true });\n');
+    writeFileSync(join(mail, 'package.json'), '{"type":"module","exports":{"./render":"./render.js"}}');
+    const render = join(mail, 'render.js');
+    for (const [moduleSource, expected] of [['export {};', 1], ['export function renderCaseSupportQueueNotice() {}', 0]]) {
+      writeFileSync(render, moduleSource);
+      const result = spawnSync(process.execPath, [checker, 'case-alert-config'], { encoding: 'utf8' });
+      assert.equal(result.status, expected, result.error?.message);
+      assert.equal(result.stdout + result.stderr, '');
+    }
+  });
+
   test('a failed Staff producer restores its exact two-queue bridge before serving Web', t => {
     const state = fixture(t);
     const bridge = snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
@@ -467,17 +566,19 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
   });
 
   test('owner rollback recovery keeps both accepted snapshots and activates the exact bridge', t => {
-    const state = fixture(t);
-    snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
-    snapshot(state, 'live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
-    symlinkSync('releases/live', join(state, 'current'));
-    symlinkSync('releases/bridge', join(state, 'previous'));
-    writeFileSync(join(state, 'pending'), 'live bridge none staff-rollback\n');
-    const result = run(state, 'recover_pending && pointer current && pointer previous');
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /compose bridge worker up\nprobe fixture-worker staff-ready\ncompose bridge web up\ncompose bridge nginx up/);
-    assert.match(result.stdout, /\nbridge\nlive\n$/);
-    assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
+    for (const webFlags of [staffProducer, sharedAlerts]) {
+      const state = fixture(t);
+      snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+      snapshot(state, 'live', 'zeptomail', { profile: 'live', webMail: zeptomail + webFlags, workerMail: zeptomail + staffConsumer });
+      symlinkSync('releases/live', join(state, 'current'));
+      symlinkSync('releases/bridge', join(state, 'previous'));
+      writeFileSync(join(state, 'pending'), 'live bridge none staff-rollback\n');
+      const result = run(state, 'recover_pending && pointer current && pointer previous');
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /compose bridge worker up\nprobe fixture-worker staff-ready\ncompose bridge web up\ncompose bridge nginx up/);
+      assert.match(result.stdout, /\nbridge\nlive\n$/);
+      assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
+    }
   });
 
   test('Push is staged on a bridge before enabling its producer and the bridge settings survive rollback', t => {

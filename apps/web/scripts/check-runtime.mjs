@@ -114,6 +114,8 @@ export async function checkReadiness(env, { createDatabaseClient = defaultDataba
   const result = { ...validateRuntime(env), mode: 'readiness' };
   result.checks = { ...result.checks, databaseConnection: false, databaseIdentity: false,
     restrictedDatabaseRole: false };
+  const caseAlertEnabled = env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED === 'true';
+  if (caseAlertEnabled) result.checks.caseAlertSchema = false;
   if (!result.ok) return result;
 
   const expected = database(env.DATABASE_URL);
@@ -145,6 +147,15 @@ export async function checkReadiness(env, { createDatabaseClient = defaultDataba
     result.checks.restrictedDatabaseRole = Boolean(row && ['rolsuper', 'rolcreaterole', 'rolcreatedb',
       'rolbypassrls', 'rolreplication', 'owns_database'].every(key => row[key] === false));
     if (databaseError || !result.checks.databaseIdentity || !result.checks.restrictedDatabaseRole) throw new Error();
+    if (caseAlertEnabled) {
+      const schema = await client.query(`SELECT count(*)::int = 3 AS ready
+        FROM pg_catalog.pg_constraint WHERE conrelid=to_regclass('public.mail_delivery')
+          AND contype='c' AND convalidated
+          AND conname IN ('mail_delivery_kind_ck','mail_delivery_domain_ck','mail_delivery_recipient_ck')
+          AND strpos(pg_get_constraintdef(oid), '''case-support-queue''') > 0`);
+      result.checks.caseAlertSchema = schema.rows?.length === 1 && schema.rows[0].ready === true;
+      if (!result.checks.caseAlertSchema) result.errors.push('CASE_ALERT_SCHEMA_REQUIRED');
+    }
   } catch {
     result.errors.push('DATABASE_READINESS_FAILED');
   } finally {

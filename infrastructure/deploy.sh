@@ -104,9 +104,9 @@ check_runtime_file() {
       *:*:PUBLIC_APP_ORIGIN|*:*:MAIL_DELIVERY_KEY|*:*:DATABASE_URL) ;;
       ses:*:AWS_REGION|ses:*:SES_FROM_ADDRESS|ses:*:SES_CONFIGURATION_SET|ses:*:SES_REPLY_TO_ADDRESS|ses:*:SES_FEEDBACK_ADDRESS|ses:*:AWS_ACCESS_KEY_ID|ses:*:AWS_SECRET_ACCESS_KEY|ses:*:AWS_SESSION_TOKEN) ;;
       zeptomail:*:ZEPTOMAIL_API_URL|zeptomail:*:ZEPTOMAIL_FROM_ADDRESS|zeptomail:*:ZEPTOMAIL_REPLY_TO_ADDRESS|zeptomail:*:ZEPTOMAIL_SEND_TOKEN) ;;
-      zeptomail:web:GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|zeptomail:web:GENERAL_SUPPORT_STAFF_NOTICES_ENABLED|zeptomail:*:STAFF_NOTICE_DELIVERY_ENABLED|zeptomail:*:STAFF_WEB_PUSH_ENABLED)
+      zeptomail:web:CASE_SUPPORT_QUEUE_NOTICE_ENABLED|zeptomail:web:GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|zeptomail:web:GENERAL_SUPPORT_STAFF_NOTICES_ENABLED|zeptomail:*:STAFF_NOTICE_DELIVERY_ENABLED|zeptomail:*:STAFF_WEB_PUSH_ENABLED)
         [[ ${line#*=} == true || ${line#*=} == false ]] || {
-          printf 'Staff notice flags must use true or false.\n' >&2; return 1;
+          printf 'Mail notice flags must use true or false.\n' >&2; return 1;
         } ;;
       zeptomail:*:STAFF_WEB_PUSH_PUBLIC_KEY|zeptomail:worker:STAFF_WEB_PUSH_PRIVATE_KEY|zeptomail:worker:STAFF_WEB_PUSH_SUBJECT) ;;
       *:web:BETTER_AUTH_URL|*:web:BETTER_AUTH_SECRET|*:web:GENERAL_SUPPORT_PROOF_KEY|*:web:MAIL_WAKE_RELAY_SECRET) ;;
@@ -119,9 +119,10 @@ check_runtime_file() {
 }
 check_staff_pair() {
   local web=$1 worker=$2 public_key worker_public private_key subject
-  local web_push worker_push delivery personal queue consumer
+  local web_push worker_push delivery personal queue case_queue consumer
   personal=$(sed -n 's/^GENERAL_SUPPORT_STAFF_NOTICES_ENABLED=//p' "$web")
   queue=$(sed -n 's/^GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=//p' "$web")
+  case_queue=$(sed -n 's/^CASE_SUPPORT_QUEUE_NOTICE_ENABLED=//p' "$web")
   delivery=$(sed -n 's/^STAFF_NOTICE_DELIVERY_ENABLED=//p' "$web")
   consumer=$(sed -n 's/^STAFF_NOTICE_DELIVERY_ENABLED=//p' "$worker")
   web_push=$(sed -n 's/^STAFF_WEB_PUSH_ENABLED=//p' "$web")
@@ -131,7 +132,7 @@ check_staff_pair() {
   private_key=$(sed -n 's/^STAFF_WEB_PUSH_PRIVATE_KEY=//p' "$worker")
   subject=$(sed -n 's/^STAFF_WEB_PUSH_SUBJECT=//p' "$worker")
   if [[ $delivery == true && $personal != true ]] ||
-     [[ ( $queue == true || $personal == true || $worker_push == true ) && $consumer != true ]]; then
+     [[ ( $queue == true || $case_queue == true || $personal == true || $worker_push == true ) && $consumer != true ]]; then
     printf 'Staff notice producers require the compatible Staff consumer and matching notice flags.\n' >&2; return 1
   fi
   if [[ $web_push == true && ( $delivery != true || $worker_push != true ) ]]; then
@@ -152,7 +153,7 @@ check_staff_pair() {
   fi
 }
 staff_profile() {
-  if grep -Eq '^(GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|GENERAL_SUPPORT_STAFF_NOTICES_ENABLED)=true$' "$1/web.env"; then
+  if grep -Eq '^(CASE_SUPPORT_QUEUE_NOTICE_ENABLED|GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|GENERAL_SUPPORT_STAFF_NOTICES_ENABLED)=true$' "$1/web.env"; then
     printf '%s\n' live
   elif grep -qx 'STAFF_NOTICE_DELIVERY_ENABLED=true' "$1/worker.env"; then
     printf '%s\n' bridge
@@ -298,17 +299,23 @@ runtime_check() {
   }
   runtime_claim_gate=false
   if printf '%s\n' "$output" | grep -Eq '^\{"ok":true,.*"staffClaimGate":true'; then runtime_claim_gate=true; fi
+  if [[ $mode == readiness ]] && grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$directory/web.env" &&
+     ! printf '%s\n' "$output" | grep -Eq '^\{"ok":true,.*"caseAlertSchema":true'; then
+    printf 'The Case alert requires a Web image that verifies migration 0018 before switching services.\n' >&2
+    return 1
+  fi
 }
 staff_worker_config() {
-  local directory=$1 profile status=0
+  local directory=$1 profile status=0 mode=staff-config
   profile=$(release_staff_profile "$directory") || return 1
   [[ $profile == bridge || $profile == live ]] || return 0
+  if grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$directory/web.env"; then mode=case-alert-config; fi
   runtime_check_container=jambo-finance-worker-check-$$
   # Settings validation runs without starting the worker or calling a provider.
   timeout 15s docker --config /root/.docker --host unix:///var/run/docker.sock \
     compose --project-name jambo-finance-worker --env-file "$directory/release.env" \
     --file "$directory/compose.worker.yaml" run --rm --no-deps --pull never \
-    --name "$runtime_check_container" -T worker node /app/check-mail-worker.mjs staff-config >/dev/null 2>&1 || status=$?
+    --name "$runtime_check_container" -T worker node /app/check-mail-worker.mjs "$mode" >/dev/null 2>&1 || status=$?
   docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
   if docker inspect "$runtime_check_container" >/dev/null 2>&1; then
     printf 'Staff worker preflight container cleanup failed.\n' >&2; return 1
@@ -451,6 +458,19 @@ check_staff_transition() {
     bridge:live|live:live) ;;
     *) printf 'The Staff release requires an accepted, compatible Claim and worker checkpoint.\n' >&2; return 1 ;;
   esac
+  if grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$target/web.env" &&
+     ! grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$baseline/web.env"; then
+    # Rollback turns off the producer but must retain a worker that can
+    # safely process Case alerts that are already queued.
+    [[ $current == bridge && $(value "$baseline" WORKER_IMAGE) == "$(value "$target" WORKER_IMAGE)" ]] || {
+      printf 'First Case alert activation requires the same worker in an accepted bridge.\n' >&2; return 1
+    }
+  elif grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$baseline/web.env" &&
+       ! grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$target/web.env"; then
+    [[ $(value "$baseline" WORKER_IMAGE) == "$(value "$target" WORKER_IMAGE)" ]] || {
+      printf 'Keep the Case alert worker when disabling its producer.\n' >&2; return 1
+    }
+  fi
   for name in STAFF_WEB_PUSH_ENABLED STAFF_WEB_PUSH_PUBLIC_KEY STAFF_WEB_PUSH_PRIVATE_KEY STAFF_WEB_PUSH_SUBJECT; do
     [[ $(sed -n "s/^$name=//p" "$baseline/worker.env") == "$(sed -n "s/^$name=//p" "$target/worker.env")" ]] || {
       printf 'The saved Staff worker must retain matching Push settings for rollback.\n' >&2; return 1;
