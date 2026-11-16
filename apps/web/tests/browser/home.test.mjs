@@ -9,7 +9,9 @@ const { Event, EventTarget } = globalThis;
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const jsxRuntime = require('react/jsx-runtime');
-const labels = { registration: 'Get started', dashboard: 'Go to dashboard', setup: 'Finish account setup', signIn: 'Sign in again' };
+const labels = { registration: 'Get started', dashboard: 'Go to dashboard', setup: 'Finish account setup',
+  signIn: 'Sign in again', returningSignIn: 'Sign in' };
+const signInHistoryKey = 'jambo-finance-has-signed-in';
 
 async function loadPublicComponent(path, imports, globals = {}) {
   const source = await readFile(new URL('../../src/' + path, import.meta.url), 'utf8');
@@ -18,25 +20,44 @@ async function loadPublicComponent(path, imports, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
   const loaded = { exports: {} };
-  new Function('module', 'exports', 'require', 'document', 'BroadcastChannel', outputText)(loaded, loaded.exports, name => {
+  new Function('module', 'exports', 'require', 'document', 'BroadcastChannel', 'window', outputText)(loaded, loaded.exports, name => {
     if (name === 'react/jsx-runtime') return jsxRuntime;
     assert.ok(Object.hasOwn(imports, name), name);
     return imports[name];
-  }, globals.document, globals.BroadcastChannel);
+  }, globals.document, globals.BroadcastChannel, globals.window);
   return loaded.exports;
 }
 
-async function fixture() {
+async function fixture({ hasHistory = false, storageBlocked = false } = {}) {
   let entry;
   let effect;
+  let hydrated = false;
+  let unsubscribeFromHistory;
+  let historyNotifications = 0;
   const requests = [];
   const document = new EventTarget();
   document.hidden = false;
+  const window = new EventTarget();
+  const storedValues = new Map(hasHistory ? [[signInHistoryKey, '1']] : []);
+  const localStorage = {
+    getItem: key => storedValues.get(key) ?? null,
+    setItem: (key, value) => storedValues.set(key, value),
+  };
+  Object.defineProperty(window, 'localStorage', { get() {
+    if (storageBlocked) throw new Error('Storage access blocked');
+    return localStorage;
+  } });
+  const signInHistory = await loadPublicComponent('features/authentication/returning-browser.ts', {}, { window });
   const react = {
     createContext: value => ({ value }),
     useState(initial) { entry ??= initial; return [entry, value => { entry = value; }]; },
     useEffect(callback) { effect = callback; },
     useContext: context => context.value,
+    useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
+      if (!hydrated) return getServerSnapshot();
+      unsubscribeFromHistory ??= subscribe(() => { historyNotifications++; });
+      return getSnapshot();
+    },
   };
   const Link = () => null;
   const continuation = {
@@ -46,6 +67,7 @@ async function fixture() {
   const publicEntry = await loadPublicComponent('components/public/entry-context.tsx', {
     react,
     '@/features/authentication/continuation': continuation,
+    '@/features/authentication/returning-browser': signInHistory,
     '@/features/staff-session/controller': { sessionChangeChannel: 'test-session-change' },
     '@/features/staff-session/http-client': {
       createAccountSessionHttpPort: () => ({ status(signal) {
@@ -95,8 +117,17 @@ async function fixture() {
       return { href: link.props.href, label: visibleLabels[0].props.children, signupHidden: Boolean(helper.props['aria-hidden']) };
     });
   }
-  buttons();
-  return { buttons, dashboard, document, requests, unmount: effect() };
+  const initialButtons = buttons();
+  hydrated = true;
+  const stopStatus = effect();
+  return { initialButtons, buttons, dashboard, document, requests, signInHistory, storedValues,
+    get historyNotifications() { return historyNotifications; },
+    clearStorage() {
+      storedValues.clear();
+      window.dispatchEvent(Object.assign(new Event('storage'), { key: null, storageArea: localStorage }));
+    },
+    unmount() { stopStatus(); unsubscribeFromHistory?.(); },
+  };
 }
 
 describe('Homepage entry', () => {
@@ -147,6 +178,54 @@ describe('Homepage entry', () => {
     f.requests[0].resolve({ state: 'active' });
     await setImmediate();
     assert.equal(f.buttons()[0].href, '/register');
+  });
+
+  test('a remembered browser offers plain sign-in after hydration without an extra status read', async t => {
+    for (const [state, href, label] of [
+      ['signed-out', '/sign-in', labels.returningSignIn],
+      ['unavailable', '/sign-in', labels.returningSignIn],
+      ['active', '/dashboard', labels.dashboard],
+      ['setup-required', '/sign-in?next=%2Fdashboard', labels.setup],
+      ['reauthentication-required', '/sign-in?notice=session-ended&next=%2Fdashboard', labels.signIn],
+    ]) {
+      const f = await fixture({ hasHistory: true });
+      t.after(f.unmount);
+      assert.deepEqual(f.initialButtons, Array(2).fill({ href: '/register', label: labels.registration, signupHidden: false }));
+      assert.deepEqual(f.buttons(), Array(2).fill({ href: '/sign-in', label: labels.returningSignIn, signupHidden: true }));
+      assert.equal(f.dashboard(false), null);
+      assert.equal(f.requests.length, 1);
+      f.requests[0].resolve({ state });
+      await setImmediate();
+      assert.deepEqual(f.buttons(), Array(2).fill({ href, label, signupHidden: true }));
+      assert.equal(f.dashboard(false)?.props.href, state === 'active' ? '/dashboard' : undefined);
+      assert.equal(f.requests.length, 1);
+    }
+  });
+
+  test('the homepage reacts to the single sign-in marker being written or cleared and tolerates blocked storage', async t => {
+    const f = await fixture();
+    t.after(f.unmount);
+    assert.equal(f.buttons()[0].href, '/register');
+    f.requests[0].resolve({ state: 'signed-out' });
+    await setImmediate();
+    f.signInHistory.rememberSuccessfulSignIn();
+    f.signInHistory.rememberSuccessfulSignIn();
+    assert.deepEqual([...f.storedValues], [[signInHistoryKey, '1']]);
+    assert.equal(f.historyNotifications, 1);
+    assert.equal(f.buttons()[0].href, '/sign-in');
+    f.clearStorage();
+    assert.equal(f.historyNotifications, 2);
+    assert.equal(f.buttons()[0].href, '/register');
+    assert.equal(f.requests.length, 1);
+
+    const blocked = await fixture({ hasHistory: true, storageBlocked: true });
+    t.after(blocked.unmount);
+    blocked.signInHistory.rememberSuccessfulSignIn();
+    assert.equal(blocked.buttons()[0].href, '/register');
+    blocked.requests[0].reject(new Error('Unavailable'));
+    await setImmediate();
+    assert.equal(blocked.buttons()[0].href, '/register');
+    assert.equal(blocked.requests.length, 1);
   });
 
   test('applies the wallpaper only to the FAQ and keeps its localized answers and Help link visible', async () => {

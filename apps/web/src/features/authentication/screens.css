@@ -235,6 +235,12 @@
 .authentication-footer { margin: 1rem 0 0; color: var(--form-field-secondary); font-size: .875rem; line-height: 1.5; overflow-wrap: anywhere; }
 .authentication-form > .authentication-footer { margin: 0; }
 .authentication-footer .authentication-secondary-link:disabled { min-block-size: 1.5rem; padding: 0; }
+.authentication-registration-sign-in-before-fields { display: none; }
+
+@container authentication (max-width: 53.75rem) {
+  .authentication-registration-sign-in-before-fields { display: block; }
+  .authentication-registration-sign-in-after-fields { display: none; }
+}
 
 .authentication-qr-figure { display: grid; gap: .625rem; margin: 0; }
 .authentication-qr-figure figcaption { text-align: center; }

@@ -107,7 +107,11 @@ function RegistrationForm() {
     }
     await action.run(()=>controller.register(values), ()=>{form.reset();navigate('email-verification');});
   }
+  const signInPrompt = <>{t('signInPrompt')} <button type='button' className='authentication-secondary-link'
+    disabled={!controller.native} title={controller.native ? undefined : common('signInNext')}
+    onClick={()=>navigate('sign-in')}>{t('signInLink')}</button></>;
   return <form method='post' className='authentication-form' noValidate onSubmit={submit} aria-busy={action.pending}>
+    <p className='authentication-footer authentication-registration-sign-in-before-fields'>{signInPrompt}</p>
     <div className='authentication-fields'>
     <TextField name='name' label={t('nameLabel')} autoComplete='name' required maxLength={200} disabled={action.pending} error={errors.name && t(errors.name)} />
     <TextField name='email' label={t('emailLabel')} hint={t('emailHint')} type='email' autoComplete='email' autoCapitalize='none' spellCheck={false} required maxLength={254} disabled={action.pending} error={errors.email && t(errors.email)} />
@@ -122,9 +126,7 @@ function RegistrationForm() {
     </div>
     <Messages error={action.error} notice={action.notice} />
     <Actions><Button type='submit' disabled={action.pending}>{t(action.pending ? 'pending' : 'submit')}<span aria-hidden='true'>→</span></Button></Actions>
-    <p className='authentication-footer'>{t('signInPrompt')} <button type='button' className='authentication-secondary-link'
-      disabled={!controller.native} title={controller.native ? undefined : common('signInNext')}
-      onClick={()=>navigate('sign-in')}>{t('signInLink')}</button></p>
+    <p className='authentication-footer authentication-registration-sign-in-after-fields'>{signInPrompt}</p>
   </form>;
 }
 

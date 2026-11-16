@@ -1,13 +1,14 @@
 "use client";
 
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import { defaultAuthenticationContinuation } from "@/features/authentication/continuation";
+import { hasSignedInBefore, subscribeToSignInHistory } from "@/features/authentication/returning-browser";
 import { sessionChangeChannel } from "@/features/staff-session/controller";
 import { createAccountSessionHttpPort } from "@/features/staff-session/http-client";
 import { Link } from "@/localization/navigation";
 import type { Locale } from "@/localization/routing";
 
-export type PublicEntry = "registration" | "dashboard" | "setup" | "signIn";
+export type PublicEntry = "registration" | "returningSignIn" | "dashboard" | "setup" | "signIn";
 
 const PublicEntryContext = createContext<PublicEntry | null>(null);
 
@@ -16,7 +17,9 @@ export function usePublicEntry() {
 }
 
 function PublicEntryReader({ children }: { children: ReactNode }) {
-  const [entry, setEntry] = useState<PublicEntry>("registration");
+  const [sessionEntry, setSessionEntry] = useState<PublicEntry | null>(null);
+  const returningBrowser = useSyncExternalStore(subscribeToSignInHistory, hasSignedInBefore, () => false);
+  const entry = sessionEntry ?? (returningBrowser ? "returningSignIn" : "registration");
 
   useEffect(() => {
     const session = createAccountSessionHttpPort();
@@ -30,15 +33,15 @@ function PublicEntryReader({ children }: { children: ReactNode }) {
         if (signal.aborted) return;
         switch (status.state) {
           case "active":
-          case "warning": setEntry("dashboard"); break;
-          case "setup-required": setEntry("setup"); break;
+          case "warning": setSessionEntry("dashboard"); break;
+          case "setup-required": setSessionEntry("setup"); break;
           case "locked":
           case "reauthentication-required":
-          case "recovery-restricted": setEntry("signIn"); break;
-          default: setEntry("registration");
+          case "recovery-restricted": setSessionEntry("signIn"); break;
+          default: setSessionEntry(null);
         }
       }).catch(() => {
-        if (!current.signal.aborted) setEntry("registration");
+        if (!current.signal.aborted) setSessionEntry(null);
       });
     }
 

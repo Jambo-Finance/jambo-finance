@@ -4066,6 +4066,7 @@ async function registerClientChecks() {
           './authentication-response': { readAuthenticationResponse: response => response.json() },
           './flow-store': { createAuthenticationFlowStore: () => store, authenticationServerSnapshot: snapshot },
           './reauthentication-state': reauthenticationState.exports,
+          './returning-browser': { rememberSuccessfulSignIn() {} },
         };
         const loaded = { exports: {} };
         const window = Object.assign(new globalThis.EventTarget(), { location: { href: 'https://synthetic.example.invalid/en/sign-in' } });
@@ -4368,6 +4369,7 @@ async function registerClientChecks() {
         async signOut() { call('signOut'); if (state.logoutFails) return { error: { code: 'LOGOUT_NOT_CONFIRMED', status: 503 } }; state.status = { state: 'signed-out' }; return { data: { success: true } }; },
       };
       const store = createAuthenticationFlowStore({ client,
+        onVerifiedSignIn() { state.verifiedSignIns = (state.verifiedSignIns ?? 0) + 1; },
         async readStatus() {
           state.statusReads++;
           if (state.readFailure) throw new Error('Synthetic transport outage.');
@@ -4741,9 +4743,11 @@ async function registerClientChecks() {
             client.signIn = async () => ({ data: { twoFactorRedirect: true } });
             client.verifyTotp = verify;
             assert.equal((await store.signIn(email, 'synthetic-password')).ok, true);
+            assert.equal(state.verifiedSignIns, undefined, 'a pending challenge must not remember the browser');
           } else client.signInWithPasskey = (_, options) => verify(undefined, options);
           const result = factor === 'totp' ? await store.verifyChallenge('123456', 'totp') : await store.signInWithPasskey();
           assert.equal(result.ok, scenario !== 'wrong-account');
+          assert.equal(state.verifiedSignIns, scenario === 'wrong-account' ? undefined : 1);
           assert.equal(state.statusReads, scenario === 'receipt' ? 0 : 1);
           assert.deepEqual(store.getSnapshot().status, scenario === 'wrong-account' ? { state: 'signed-out' } : expected);
         }
@@ -4751,10 +4755,11 @@ async function registerClientChecks() {
     });
 
     test('a recovery sign-in remains explicitly distinguishable from TOTP assurance', async () => {
-      const { store } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion, recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
+      const { store, state } = fixture(account({ authenticator: 'verified', recoveryCodesVersion: firstVersion, recoveryCodesAcknowledgedVersion: firstVersion, setupComplete: true }));
       await store.verifyChallenge('synthetic-recovery-code', 'recovery-code');
       assert.equal(store.getSnapshot().status.session.factorMethod, 'recovery-code');
       assert.equal(store.getSnapshot().status.setupComplete, true);
+      assert.equal(state.verifiedSignIns, undefined);
     });
 
     test('overlapping duplicate operations issue only one native write', async () => {
@@ -16722,9 +16727,11 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
         const panel = '#authentication-content';
         const signInLinks = `${panel} .authentication-sign-in-links`;
         const helpActions = `${panel} .authentication-recovery-actions`;
-        const helpCatalogs = {};
+        const helpCatalogs = {}, registrationCatalogs = {};
         for (const locale of ['en', 'sw']) helpCatalogs[locale] = JSON.parse(await readFile(
           path.join(app, 'message-catalogs/authentication', help, `${locale}.json`), 'utf8'));
+        for (const locale of ['en', 'sw']) registrationCatalogs[locale] = JSON.parse(await readFile(
+          path.join(app, 'message-catalogs/authentication/registration', `${locale}.json`), 'utf8'));
 
         async function waitForHelp(page, locale) {
           await waitFor(page, ({ locale, help, helpActions, title }) => location.pathname === `/${locale}/${help}`
@@ -16771,6 +16778,51 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           assert(metrics.targets.every(target => target.width >= 44 && target.height >= 44
             && target.left >= metrics.panelLeft && target.right <= metrics.panelRight));
           return rows;
+        }
+
+        async function checkRegistrationSignIn(current, signInPath, read) {
+          const { page, model, locale, width, height } = current;
+          const callsBefore = model.calls.length;
+          const next = '%2Fdashboard';
+          const phone = width < 500;
+          const signInLabel = registrationCatalogs[locale].signInLink;
+          const registerPath = `/${locale}/register`;
+          await current.goto(`${registerPath}?next=${next}`);
+          await waitFor(page, panel => !!document.querySelector(`${panel} input[name="name"]`), panel);
+          const layout = await page.eval(({ panel, signInLabel, phone }) => {
+            const frame = document.querySelector(panel);
+            const field = frame.querySelector('input[name="name"]');
+            const submit = frame.querySelector('button[type="submit"]');
+            const prompts = [...frame.querySelectorAll('.authentication-secondary-link')]
+              .filter(node => node.textContent.trim() === signInLabel && node.getClientRects().length > 0);
+            const target = prompts[0]?.getBoundingClientRect();
+            const firstField = field.getBoundingClientRect();
+            const submitButton = submit.getBoundingClientRect();
+            // Tab from the heading on phone and the submit button on desktop.
+            (phone ? frame.querySelector('h1') : submit).focus();
+            return { count: prompts.length, fits: document.documentElement.scrollWidth <= innerWidth + 1,
+              aboveFields: target?.bottom <= firstField.top, belowSubmit: target?.top >= submitButton.bottom,
+              touchTarget: target?.width >= 44 && target?.height >= 44,
+              inPhoneViewport: target?.top >= 0 && target?.bottom <= innerHeight };
+          }, { panel, signInLabel, phone });
+          assert.equal(layout.count, 1, 'Registration exposes one sign-in control at this viewport.');
+          assert(layout.fits && layout.touchTarget);
+          assert(phone ? layout.aboveFields && layout.inPhoneViewport : layout.belowSubmit);
+          await key(page, 'Tab', 'Tab', 9);
+          assert.equal(await page.eval(() => document.activeElement?.textContent?.trim()), signInLabel);
+          await page.eval(() => {
+            const control = document.activeElement;
+            control.addEventListener('keydown', () => { window.__registrationSignInStartedAt = window.performance.now(); }, { once: true });
+          });
+          await key(page, 'Enter', 'Enter', 13);
+          await waitFor(page, ({ signInPath, panel }) => location.pathname === signInPath
+            && new URLSearchParams(location.search).get('next') === '/dashboard'
+            && !!document.querySelector(`${panel} input[name="currentPassword"]:not(:disabled)`), { signInPath, panel });
+          const navigationMs = await page.eval(() => window.performance.now() - window.__registrationSignInStartedAt);
+          assert(Number.isFinite(navigationMs));
+          assert.deepEqual(model.calls.slice(callsBefore), [read], 'The registration read is shared with the transition to sign-in.');
+          receipt.flows.push({ name: 'Registration sign-in placement and keyboard navigation', locale, width, height,
+            position: phone ? 'above-fields' : 'after-submit', onboardingReads: 1, warmNavigationMs: Math.round(navigationMs) });
         }
 
         for (const [locale, width, height] of [['en', 1440, 960], ['sw', 1440, 960], ['en', 390, 844], ['sw', 360, 800]]) {
@@ -16827,6 +16879,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             assert.deepEqual(model.calls, [read, read], 'Only returning to sign-in starts the usual onboarding read.');
             receipt.flows.push({ name: 'Localized sign-in help, clean destinations, and no Auth calls until Back',
               locale, width, height, signInRows, helpRows, onboardingReads: model.calls.length });
+            await checkRegistrationSignIn(current, signInPath, read);
           } finally { await current.close(); }
         }
       } else if (recoveryCodeOnly) {

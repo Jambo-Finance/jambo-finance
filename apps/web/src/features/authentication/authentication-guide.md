@@ -69,7 +69,11 @@ so singleton/cookies/redirect/passkey settings agree. Do not expose settings her
 `configuration/authentication-access.ts` checks exact localhost/ngrok/Nginx transport
 and origin shapes before native runtime imports. `proxy.ts` applies admission to
 Auth HTML before next-intl routing; standard Next config handles selected local
-canonical redirects. Public homepage registration is a real locale Link. Native
+canonical redirects. Public homepage entry uses locale links. Verified TOTP and
+passkey sign-ins record a browser-local hint for that entry. The hint survives
+logout and contains one bit. Session and resource checks continue to use server
+state. On the single-panel registration layout, the sign-in prompt appears
+before the first field. On split layouts it appears below Create account. Native
 Origin/CSRF, secure cookies, factors and rate limits remain enabled. Private Nginx
 ingress, www/apex canonicalization, trusted visitor-IP attribution and actual deployed
 settings acceptance are separate responsibilities.
@@ -968,6 +972,13 @@ that a real DB/mail configuration is ready. The separate error-page runner tests
 native recovery and metadata limits.
 
 ### Browser, local and Neon boundaries
+
+Run `pnpm test authentication-client browser-sign-in-help` to check the
+registration prompt and sign-in help with synthetic HTTP in disposable Chromium.
+On November 16, both locales passed at desktop and phone widths. Each of the
+four keyboard transitions made zero requests beyond the one registration
+status read. Warm sign-in form readiness was 69–75 ms with zero failures.
+One attempt per profile is a smoke check. The representative p95 remains open.
 
 The current [connected browser guide](../../../tests/browser/README.md#connected-native-auth-and-cases) distinguishes
 owned disposable clusters from the explicit existing-development-Neon mode. Both

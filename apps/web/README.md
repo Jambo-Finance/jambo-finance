@@ -208,19 +208,30 @@ The public header renders its closed language selector with the page. It loads
 the existing Radix Select options on activation, and next-intl handles locale
 changes. The homepage shares a session read across its calls to action and
 dashboard link. Button styling renders on the server, while the client link
-reflects the session result. Tailwind scans application source for utilities.
+reflects the session result. The homepage renders **Get started** on the server.
+After hydration, a browser that has completed sign-in can show **Sign in** in
+the same CTA slot. A current server result still selects Dashboard, setup or
+reauthentication. The local hint adds no request.
+Tailwind scans application source for utilities.
 
 From the repository root with locked dependencies installed, run
-`pnpm test home entry` for the session-aware links, FAQ and Journey checks,
+`pnpm test home entry` for both entry links, the returning-browser fallback,
+one shared status read, the FAQ and Journey image readiness,
 and `pnpm test home public-shell` for the localized picker. Both sections
 are available in `pnpm test --menu`. These checks use local fixtures.
+On November 16, disposable Chromium measured zero button movement across
+hydration in EN and SW at 390 and 1440 CSS px. The 20 warm runs from
+navigation start to both localized sign-in links had zero failures, 733 ms
+pooled p95 and a 760 ms maximum. The fixture intercepted one status request
+per visit with development effect replay disabled. Five attempts per profile
+leave the representative p95 open.
 
 English `/en` and Tanzanian Swahili `/sw` use next-intl navigation and catalogs.
 Public homepage content is prepared on the server; controls and native finite motion
 use small client components. The approved journey is vertical on all screens;
-household content and all five FAQ answers remain visible. The registration action
-is a real locale-aware `/register` link. Its destination requires valid instance
-configuration; footer destinations retain their individual implementation limits.
+household content and all five FAQ answers remain visible. The entry action
+uses locale-aware links. Auth destinations require valid instance configuration.
+Footer destinations retain their individual implementation limits.
 
 The Blog index is `/en/blog` or `/sw/blog`. Its Server Component and metadata use
 the route's server-only loader for `message-catalogs/blog/{en,sw}.json`; Blog copy

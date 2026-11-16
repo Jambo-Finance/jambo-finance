@@ -212,6 +212,7 @@ export function createAuthenticationFlowStore(options: {
   client: AuthenticationClient;
   readStatus(): Promise<unknown>;
   acknowledge(version: string): Promise<AuthenticationRequestResult>;
+  onVerifiedSignIn?(): void;
   callbackURL: string;
   initialStatus?: AccountSetupStatus;
   preferSignInStatusReceipt?: boolean;
@@ -436,16 +437,19 @@ export function createAuthenticationFlowStore(options: {
         result,
         factor === 'passkey' ? 'passkey-sign-in' : factor ? 'challenge' : 'credentials',
       );
-    if (signInStatusReceiptOptions() && (factor === 'totp' || factor === 'passkey')) {
+    const usedAuthenticatorOrPasskey = factor === 'totp' || factor === 'passkey';
+    if (signInStatusReceiptOptions() && usedAuthenticatorOrPasskey) {
       const expectedEmail = factor === 'totp' ? getSnapshot().emailHint : undefined;
       const receipt = parseSignInStatusReceipt(result.data, factor, expectedEmail);
       if (receipt) {
         reconcile(receipt, undefined, 'sign-in');
-        return success;
+      } else {
+        const status = await awaitCurrent(epoch, readCurrent(epoch, undefined, 'sign-in',
+          status => matchesSignInStatus(status, result.data, factor, expectedEmail)));
+        if (!status) return failed('native.requestUnconfirmed');
       }
-      const status = await awaitCurrent(epoch, readCurrent(epoch, undefined, 'sign-in',
-        status => matchesSignInStatus(status, result.data, factor, expectedEmail)));
-      return status ? success : failed('native.requestUnconfirmed');
+      options.onVerifiedSignIn?.();
+      return success;
     }
     const status = await awaitCurrent(epoch, readCurrent(epoch));
     if (
@@ -461,6 +465,7 @@ export function createAuthenticationFlowStore(options: {
     reauthenticationSessionId = null;
     update({ reauthenticating: false, challengePending: false });
     routeToCurrent();
+    if (usedAuthenticatorOrPasskey) options.onVerifiedSignIn?.();
     return success;
   }
   const store = {

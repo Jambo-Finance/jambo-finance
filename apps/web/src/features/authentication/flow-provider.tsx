@@ -9,6 +9,7 @@ import { readAuthenticationResponse } from './authentication-response';
 import type { AccountSetupStatus } from './contracts';
 import { createAuthenticationFlowStore, manualAuthenticatorKey } from './flow-store';
 import { hasRecoveryCodeSession } from './reauthentication-state';
+import { rememberSuccessfulSignIn } from './returning-browser';
 
 export function AuthenticationFlowProvider({ origin, locale, children, initialScreen, verificationReturnPath = '/', reauthenticationKey, reauthenticationBaseline, completeExistingSession = false, completeWithRecoveryCode = false, refreshOncePerReturn = false, refreshOnForeground = true, preferSignInStatusReceipt = false, onComplete, onSignOut, onSessionChange }: {
   origin: string;
@@ -42,6 +43,7 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       initialScreen,
       initialStatus,
       preferSignInStatusReceipt,
+      onVerifiedSignIn: rememberSuccessfulSignIn,
       callbackURL: verificationReturnPath === '/' ? `${origin}/?onboarding=sign-in` : `${origin}${verificationReturnPath}`,
       async readStatus() {
         const response = await fetch(`${origin}/api/onboarding/status`, {

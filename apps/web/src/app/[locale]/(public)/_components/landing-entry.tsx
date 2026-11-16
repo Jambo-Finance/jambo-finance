@@ -9,6 +9,7 @@ type EntryLabels = Record<PublicEntry, string>;
 const EntryLabelsContext = createContext<EntryLabels | null>(null);
 const destinations = {
   registration: "/register",
+  returningSignIn: "/sign-in",
   dashboard: defaultAuthenticationContinuation,
   setup: withAuthenticationContinuation("/sign-in", defaultAuthenticationContinuation),
   signIn: withAuthenticationContinuation("/sign-in?notice=session-ended", defaultAuthenticationContinuation),

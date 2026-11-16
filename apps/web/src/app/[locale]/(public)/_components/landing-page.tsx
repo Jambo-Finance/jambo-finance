@@ -79,6 +79,7 @@ export async function PublicLandingPage({
       </a>
       <LandingEntryProvider labels={{
         registration: getHeroTranslation("getStarted"),
+        returningSignIn: getHeroTranslation("signIn"),
         dashboard: getHeroTranslation("openDashboard"),
         setup: getHeroTranslation("finishSetup"),
         signIn: getHeroTranslation("signInAgain"),
