@@ -1,4 +1,4 @@
-import type { Operation, SupportClient, Viewer } from './contracts';
+import { staffNoticeKinds, type Operation, type StaffNotice, type SupportClient, type Viewer } from './contracts';
 
 export class GeneralSupportRequestError extends Error {
   constructor(public readonly code: string, public readonly statusCode: number) {
@@ -9,6 +9,8 @@ const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const text = (value: unknown, maximum = 4096): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= maximum;
+const uuid = (value: unknown) => typeof value === 'string'
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const nullableText = (value: unknown) => value === null || text(value);
 const revision = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
 const date = (value: unknown) => text(value, 40) && Number.isFinite(Date.parse(value));
@@ -37,6 +39,15 @@ const member = (value: unknown) => record(value) && identity(value, ['staff']) &
 const array = (value: unknown, item: (value: unknown) => boolean, maximum = 50) =>
   Array.isArray(value) && value.length <= maximum && value.every(item);
 
+const claim = (value: unknown) => record(value)
+  && exact(value, ['claimId', 'ticketId', 'state', 'requestedAt'], ['requester', 'eligibleToApprove'])
+  && uuid(value.claimId) && uuid(value.ticketId) && date(value.requestedAt)
+  && ['pending', 'approved', 'declined', 'superseded'].includes(String(value.state))
+  && (Object.hasOwn(value, 'requester')
+    ? record(value.requester) && exact(value.requester, ['userId', 'fullName']) && text(value.requester.userId)
+      && nullableText(value.requester.fullName) && typeof value.eligibleToApprove === 'boolean'
+    : !Object.hasOwn(value, 'eligibleToApprove'));
+
 export function validateGeneralSupportResult(operation: Operation, value: unknown): asserts value is Viewer {
   const unavailable = () => { throw new GeneralSupportRequestError('GENERAL_SUPPORT_UNAVAILABLE', 502); };
   if (!record(value) || !text(value.viewerUserId, 512) || !text(value.viewerSessionId, 512)) unavailable();
@@ -53,6 +64,19 @@ export function validateGeneralSupportResult(operation: Operation, value: unknow
       || typeof permission.requester !== 'boolean' || typeof permission.assign !== 'boolean' || typeof permission.resolve !== 'boolean'
       || !(permission.staffRevision === null || revision(permission.staffRevision))
       || !(permission.membershipRevision === null || revision(permission.membershipRevision))) unavailable();
+  } else if (operation === 'listStaffNotices') {
+    if (!exact(data, [...viewer, 'notices', 'nextAfterId']) || !array(data.notices, value => record(value)
+      && exact(value, ['id', 'ticketId', 'claimId', 'kind', 'createdAt'])
+      && uuid(value.id) && uuid(value.ticketId) && (value.claimId === null || uuid(value.claimId))
+      && staffNoticeKinds.includes(value.kind as StaffNotice['kind']) && date(value.createdAt))
+      || !(data.nextAfterId === null || uuid(data.nextAfterId))) unavailable();
+  } else if (operation === 'listClaims') {
+    if (!exact(data, [...viewer, 'claims', 'nextAfterId']) || !array(data.claims, claim)
+      || !(data.nextAfterId === null || uuid(data.nextAfterId))) unavailable();
+  } else if (operation === 'requestClaim' || operation === 'decideClaim') {
+    const property = operation === 'requestClaim' ? 'initialState' : 'state';
+    if (!exact(data, [...viewer, 'ticketId', 'claimId', property]) || !uuid(data.ticketId) || !uuid(data.claimId)
+      || (property === 'initialState' ? data.initialState !== 'pending' : data.state !== 'approved' && data.state !== 'declined')) unavailable();
   } else if (operation === 'staff') {
     if (!exact(data, [...viewer, 'staff', 'nextAfterUserId']) || !array(data.staff, staff) || !cursor(data.nextAfterUserId)) unavailable();
   } else if (operation === 'listAccess') {
@@ -70,12 +94,18 @@ export function validateGeneralSupportResult(operation: Operation, value: unknow
 
 const fields: Record<Operation, readonly string[]> = {
   create: ['subject', 'body', 'requestId', 'expectedViewerUserId'],
-  listOwn: ['afterId', 'limit'], listStaff: ['afterId', 'limit'],
+  listOwn: ['afterId', 'limit'], listStaff: ['afterId', 'limit', 'queue'],
   read: ['ticketId', 'after', 'limit'], readStaff: ['ticketId', 'after', 'limit'],
   replyRequester: ['ticketId', 'body', 'requestId', 'expectedViewerUserId'],
   replyStaff: ['ticketId', 'body', 'requestId', 'expectedViewerUserId', 'staffRevision', 'membershipRevision'],
   assign: ['ticketId', 'requestId', 'expectedViewerUserId', 'expectedRevision', 'staffRevision', 'membershipRevision',
     'targetUserId', 'targetStaffRevision', 'targetMembershipRevision'],
+  listStaffNotices: ['afterId', 'limit'],
+  listClaims: ['ticketId', 'afterId', 'limit', 'pendingOnly'],
+  requestClaim: ['ticketId', 'requestId', 'expectedViewerUserId', 'expectedRevision', 'staffRevision', 'membershipRevision'],
+  claimForSelf: ['ticketId', 'requestId', 'expectedViewerUserId', 'expectedRevision', 'staffRevision', 'membershipRevision'],
+  decideClaim: ['ticketId', 'claimId', 'requestId', 'expectedViewerUserId', 'expectedRevision', 'staffRevision', 'membershipRevision',
+    'targetUserId', 'decision'],
   resolve: ['ticketId', 'requestId', 'expectedViewerUserId', 'expectedRevision', 'staffRevision', 'membershipRevision'],
   reopen: ['ticketId', 'requestId', 'expectedViewerUserId', 'expectedRevision'],
   staff: ['afterUserId', 'limit'], listAccess: ['afterUserId', 'limit'],

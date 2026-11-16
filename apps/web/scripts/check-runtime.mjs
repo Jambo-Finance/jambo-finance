@@ -81,6 +81,9 @@ export function validateRuntime(env) {
     productionRuntime: check('RUNTIME_CONSTANTS_INVALID', env.NODE_ENV === 'production'
       && env.HOSTNAME === '0.0.0.0' && env.PORT === '3000'),
     noOperatorOverrides: check('FORBIDDEN_RUNTIME_OVERRIDE', forbiddenKeys.every(key => env[key] === undefined)),
+    // This revision ships the Admin-only Claim assignment boundary. Older
+    // standalone images omit this release capability from their fixed checks.
+    staffClaimGate: true,
   };
   const encodedAuthSecret = typeof env.BETTER_AUTH_SECRET === 'string'
     ? Buffer.from(env.BETTER_AUTH_SECRET, 'utf8').toString('base64') : undefined;

@@ -1,21 +1,24 @@
 'use client';
 
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
+import { Skeleton } from '@/components/feedback/skeleton';
 import { Button } from '@/components/controls/button';
 import { TextField } from '@/components/controls/text-field';
 import { Timestamp } from '@/components/formatting/timestamp';
 import { MessageField } from './message-field';
 import { Link, useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
+import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { useWorkspace } from '../staff-workspace/context';
 import { useClientAccount } from '../client-account/context';
 import { connectGeneralSupportBoundary, type SupportParent } from './boundary';
-import type { AccessMember, Binding, Message, StaffIdentity } from './contracts';
+import type { AccessMember, Binding, Message, StaffIdentity, StaffQueue, Ticket } from './contracts';
 import { createGeneralSupportController, type GeneralSupportController, type SupportSnapshot } from './controller';
+import { CustomerSupportHeading, CustomerSupportHistorySkeleton, CustomerSupportLayout,
+  GeneralSupportBodySkeleton } from './customer-support-skeleton';
 import { clearSupportHistory, rememberSupportHistory, restoreSupportHistory } from './history-position';
 import { createGeneralSupportClient } from './http-client';
 import { generalSupportLabels, type GeneralSupportLabels } from './labels';
-import './support.css';
 
 function currentSession(phase: string) { return phase === 'ready' || phase === 'warning'; }
 function sameBinding(a: Binding | null, b: Binding | null) {
@@ -23,6 +26,10 @@ function sameBinding(a: Binding | null, b: Binding | null) {
     && a.mode === b.mode && a.manageAccess === b.manageAccess;
 }
 type Perform = (target: 'composer' | 'heading', action: () => Promise<unknown>, confirmed?: boolean) => Promise<void>;
+function staffQueueHref(queue: StaffQueue, ticketId?: string) {
+  const path = '/staff/work/general-support' + (ticketId ? `/${ticketId}` : '');
+  return queue === 'all' ? path : `${path}?queue=${queue}`;
+}
 
 type SupportPageParent = SupportParent & { historyOwner: object; signInId(): string | null };
 
@@ -35,7 +42,7 @@ function historyScope(parent: SupportPageParent, state: SupportSnapshot, locale:
     binding.manageAccess, view.permissions.staffRevision, view.permissions.membershipRevision]);
 }
 
-export function StaffGeneralSupportPage({ ticketId }: { ticketId?: string }) {
+export function StaffGeneralSupportPage({ ticketId, queue = 'all' }: { ticketId?: string; queue?: StaffQueue }) {
   const { controller, locale, state: workspaceState } = useWorkspace();
   const parent = useMemo<SupportPageParent>(() => ({
     historyOwner: controller,
@@ -58,11 +65,11 @@ export function StaffGeneralSupportPage({ ticketId }: { ticketId?: string }) {
       <Button variant='secondary' onClick={() => void controller.refresh()}>{generalSupportLabels[locale].refresh}</Button>
     </section>;
   }
-  return <SupportPage parent={parent} locale={locale} mode='staff' ticketId={ticketId} />;
+  return <SupportPage parent={parent} locale={locale} mode='staff' ticketId={ticketId} queue={queue} />;
 }
 
 export function CustomerGeneralSupportPage({ ticketId }: { ticketId?: string }) {
-  const { controller, locale, intakeLabels } = useClientAccount();
+  const { controller, locale } = useClientAccount();
   const parent = useMemo<SupportPageParent>(() => ({
     historyOwner: controller,
     signInId: () => controller.getSnapshot().profile?.session.signInId ?? null,
@@ -76,12 +83,14 @@ export function CustomerGeneralSupportPage({ ticketId }: { ticketId?: string }) 
     subscribe(listener) { const a = controller.subscribe(listener), b = controller.session.subscribe(listener); return () => { a(); b(); }; },
     conceal: controller.conceal, resume: controller.refresh, deny: controller.deny,
   }), [controller]);
-  return <><Link href='/account' className='account-back-link'>{intakeLabels.backToAccount}</Link>
-    <SupportPage parent={parent} locale={locale} mode='requester' ticketId={ticketId} /></>;
+  if (ticketId) return <SupportPage parent={parent} locale={locale} mode='requester' ticketId={ticketId} />;
+  return <CustomerSupportLayout locale={locale}>
+    <SupportPage parent={parent} locale={locale} mode='requester' />
+  </CustomerSupportLayout>;
 }
 
-function SupportPage({ parent, locale, mode, ticketId }: {
-  parent: SupportPageParent; locale: Locale; mode: Binding['mode']; ticketId?: string;
+function SupportPage({ parent, locale, mode, ticketId, queue }: {
+  parent: SupportPageParent; locale: Locale; mode: Binding['mode']; ticketId?: string; queue?: StaffQueue;
 }) {
   const router = useRouter();
   const privateContent = useRef<HTMLDivElement>(null);
@@ -93,6 +102,14 @@ function SupportPage({ parent, locale, mode, ticketId }: {
   const [controller] = useState(() => createGeneralSupportController(createGeneralSupportClient(), {
     onViewerChanged: parent.deny,
     onSessionEnded() { parent.conceal(); void parent.resume(); },
+    onRequesterRead(binding, id, result) {
+      const pathname = id ? `/account/support/${id}` : '/account/support';
+      if (document.hidden || window.location.pathname !== `/${locale}${pathname}` || !sameBinding(parent.binding(), binding)) return;
+      const intent = readAdmittedClientRecovery(pathname, binding.userId);
+      if (!intent) return;
+      clearClientRecovery(intent);
+      if (result === 'denied') router.replace('/dashboard');
+    },
   }));
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   useLayoutEffect(() => controller.subscribe(() => {
@@ -114,7 +131,7 @@ function SupportPage({ parent, locale, mode, ticketId }: {
     document.addEventListener('visibilitychange', rememberBeforeConcealment, true);
     return () => document.removeEventListener('visibilitychange', rememberBeforeConcealment, true);
   }, [controller, parent, locale, ticketId]);
-  useEffect(() => connectGeneralSupportBoundary(parent, controller, ticketId, document), [parent, controller, ticketId]);
+  useEffect(() => connectGeneralSupportBoundary(parent, controller, ticketId, document, queue), [parent, controller, ticketId, queue]);
   useLayoutEffect(() => {
     if (privateContent.current) privateContent.current.hidden = !(state.phase === 'ready'
       && !document.hidden && sameBinding(parent.binding(), state.binding));
@@ -168,14 +185,37 @@ function SupportPage({ parent, locale, mode, ticketId }: {
     setFocusRevision(value => value + 1);
   };
   const labels = generalSupportLabels[locale];
-  const ready = state.phase === 'ready' && state.binding !== null;
+  const requester = mode === 'requester';
+  const loadingPage = ['idle', 'loading', 'concealed'].includes(state.phase);
+  const loadingHistory = requester && state.history === 'loading';
+  const ready = state.phase === 'ready' && sameBinding(parent.binding(), state.binding);
   const busy = state.busy || state.loadingMore || state.uncertain || state.refreshRequired || state.notice === 'changed';
-  return <section className='general-support' data-general-support-mode={mode} aria-busy={state.phase === 'loading' || state.busy || state.loadingMore}>
-    <header className='support-heading'><h1>{labels.title}</h1>
-      {ticketId && <Link className='support-back' href={base}>{labels.back}</Link>}
-      {!ticketId && mode === 'requester' && <p>{labels.intro}</p>}
-    </header>
-    {(state.phase === 'loading' || state.loadingMore) && <p role='status'>{labels.loading}</p>}
+  useEffect(() => {
+    if (mode !== 'staff' || !ticketId || state.phase !== 'ready' || busy) return;
+    const wide = window.matchMedia('(min-width: 68rem)');
+    const load = () => { if (wide.matches) void controller.showQueue(); };
+    wide.addEventListener('change', load);
+    load();
+    return () => wide.removeEventListener('change', load);
+  }, [controller, mode, ticketId, state.phase, busy, state.binding]);
+  return <section className='general-support' data-general-support-mode={mode}
+    data-client-resource-pending={requester && (loadingPage || loadingHistory) || undefined}
+    data-staff-resource-pending={!requester && loadingPage || undefined}
+    aria-busy={loadingPage || state.busy || state.loadingMore}>
+    {!(requester && ticketId && ready && state.view) && (requester ? <CustomerSupportHeading locale={locale} ticket={!!ticketId} />
+      : <header className={ticketId ? 'support-heading support-staff-heading' : 'support-heading'}><h1>{labels.title}</h1>
+      {ticketId && <div className='support-staff-heading-actions'>
+        <Link className='support-back' href={staffQueueHref(state.queue)}>{labels.back}</Link>
+        {ready ? <Button variant='secondary' disabled={state.busy || state.uncertain}
+          onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.refresh}</Button>
+          : loadingPage && <Skeleton className='h-11 w-20 rounded-lg' />}
+      </div>}
+    </header>)}
+    <span className='sr-only' role='status'>{loadingPage ? labels.loading : ''}</span>
+    {loadingPage && <div className='support-body-pending' aria-busy='true'>
+      <GeneralSupportBodySkeleton locale={locale} ticket={!!ticketId} mode={mode} />
+    </div>}
+    {state.loadingMore && <p role='status'>{labels.loading}</p>}
     {state.notice && state.notice !== 'saved' && <p role='alert' className='support-notice'>{labels[state.notice]}</p>}
     {state.notice === 'saved' && <p role='status'>{labels.saved}</p>}
     {state.uncertain && <div className='support-notice' role='alert'><p>{labels.uncertain}</p>
@@ -183,33 +223,34 @@ function SupportPage({ parent, locale, mode, ticketId }: {
         onClick={() => void perform('composer', () => controller.retry())}>{labels.retry}</Button>
         <Button variant='secondary' disabled={state.busy} onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.discard}</Button></div>
     </div>}
-    <div ref={privateContent} hidden={!ready}>
+    <div ref={privateContent} hidden={!ready} className={!requester && ticketId ? 'support-case-desk' : undefined}>
       {ready && <>
-        <div className='support-toolbar'>
+        {!ticketId && <div className='support-toolbar'>
           <Button variant='secondary' disabled={state.busy || state.uncertain || state.history === 'loading'}
             onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.refresh}</Button>
           {state.binding?.manageAccess && !ticketId && <Button variant='secondary' disabled={busy}
             onClick={() => state.accessOpen ? controller.closeAccess() : void controller.loadAccess()}>
             {state.accessOpen ? labels.closeAccess : labels.manageAccess}</Button>}
-        </div>
+        </div>}
         {state.accessOpen && <AccessPanel state={state} controller={controller} labels={labels} disabled={busy} perform={perform} />}
+        {!requester && <StaffQueuePanel state={state} controller={controller} labels={labels}
+          locale={locale} disabled={busy} detail={!!ticketId} />}
         {state.view ? <TicketDetail state={state} controller={controller} labels={labels} locale={locale}
-          disabled={busy} perform={perform} history={history} /> : <>
-          {mode === 'requester' && <CreateRequest state={state} controller={controller} labels={labels} disabled={busy}
-            onCreate={() => void perform('composer', () => controller.create())} />}
-          <section className='support-list-section' aria-labelledby='general-support-list-title'>
-            <h2 id='general-support-list-title' tabIndex={-1} data-support-focus='heading'>{mode === 'staff' ? labels.inbox : labels.history}</h2>
-            {state.history === 'loading' && <p role='status'>{labels.loading}</p>}
+          disabled={busy} perform={perform} history={history}
+          onRefresh={() => void perform('heading', () => controller.refresh(), false)} /> : requester && <>
+          <CreateRequest state={state} controller={controller} labels={labels} disabled={busy}
+            onCreate={() => void perform('composer', () => controller.create())} />
+          <section className='support-list-section' aria-labelledby='general-support-list-title' aria-busy={loadingHistory}>
+            <h2 id='general-support-list-title' tabIndex={-1} data-support-focus='heading'>{labels.history}</h2>
+            {loadingHistory && <CustomerSupportHistorySkeleton />}
             {state.history === 'unavailable' && !state.busy && !state.uncertain && state.notice !== 'saved'
               && <p role='alert'>{labels.unavailable}</p>}
-            {(mode === 'staff' || state.history === 'ready') && (!state.tickets.length
+            {state.history === 'ready' && (!state.tickets.length
               ? <p className='support-empty'>{labels.empty}</p>
               : <ul className='support-list'>
                 {state.tickets.map(ticket => <li key={ticket.id}>
                   <Link href={`${base}/${ticket.id}`} className='support-ticket-link'>
                     <strong>{ticket.subject}</strong><span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
-                    {mode === 'staff' && <span>{labels.requester}: {ticket.requester.fullName ?? labels.nameUnavailable}</span>}
-                    {mode === 'staff' && <span>{labels.assignedTo}: <StaffName person={ticket.assignee} labels={labels} /></span>}
                     <span className='support-secondary'>{labels.updated}: <Timestamp value={ticket.updatedAt} locale={locale} /></span>
                   </Link>
                 </li>)}
@@ -222,6 +263,46 @@ function SupportPage({ parent, locale, mode, ticketId }: {
     {state.phase === 'error' && <Button variant='secondary' onClick={() => void perform('heading', () => controller.refresh(), false)}>{labels.refresh}</Button>}
     {state.phase === 'unavailable' && <Button variant='secondary' onClick={() => void parent.resume()}>{labels.refresh}</Button>}
   </section>;
+}
+
+function StaffQueuePanel({ state, controller, labels, locale, disabled, detail }: {
+  state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; locale: Locale;
+  disabled: boolean; detail: boolean;
+}) {
+  const admin = state.binding?.manageAccess;
+  const filters: StaffQueue[] = ['all', 'active', 'available', admin ? 'needsApproval' : 'myRequests', 'myWork'];
+  return <section className='support-list-section support-case-queue' data-detail={detail || undefined}
+    aria-labelledby='general-support-queue-title' aria-busy={state.queueStatus === 'loading'}>
+    <h2 id='general-support-queue-title' tabIndex={-1} data-support-focus={detail ? undefined : 'heading'}>{labels.inbox}</h2>
+    <div className='support-queue-filters' role='group' aria-label={labels.queue.filter}>
+      {filters.map(queue => <Button key={queue} variant={state.queue === queue ? 'primary' : 'secondary'}
+        aria-pressed={state.queue === queue} disabled={disabled}
+        onClick={() => void controller.changeQueue(queue)}>{labels.queue[queue]}</Button>)}
+    </div>
+    {state.queueStatus === 'loading' && <p role='status'>{labels.loading}</p>}
+    {state.queueStatus === 'unavailable' && <p role='alert'>{labels.unavailable}</p>}
+    {state.queueStatus === 'ready' && !state.tickets.length && <p className='support-empty'>{labels.queue.empty}</p>}
+    {!!state.tickets.length && <ul className='support-list'>
+      {state.tickets.map(ticket => <li key={ticket.id}><StaffQueueLink ticket={ticket} labels={labels}
+        locale={locale} queue={state.queue} current={state.ticketId === ticket.id} /></li>)}
+    </ul>}
+    {state.nextAfterId && state.queueStatus === 'ready' && <Button variant='secondary' disabled={disabled}
+      onClick={() => void controller.moreTickets()}>{labels.loadMore}</Button>}
+    {state.queueStatus === 'unavailable' && <Button variant='secondary' disabled={disabled}
+      onClick={() => void controller.changeQueue(state.queue)}>{labels.refresh}</Button>}
+  </section>;
+}
+
+function StaffQueueLink({ ticket, labels, locale, current, queue }: {
+  ticket: Ticket; labels: GeneralSupportLabels; locale: Locale; current: boolean; queue: StaffQueue;
+}) {
+  return <Link href={staffQueueHref(queue, ticket.id)} className='support-ticket-link'
+    aria-current={current ? 'page' : undefined}>
+    <strong>{ticket.subject}</strong>
+    <span className='support-status' data-status={ticket.status}>{labels[ticket.status]}</span>
+    <span>{ticket.requester.fullName ?? labels.nameUnavailable}</span>
+    <span className='support-secondary'><StaffName person={ticket.assignee} labels={labels} /> · <Timestamp value={ticket.updatedAt} locale={locale} /></span>
+  </Link>;
 }
 
 function StaffName({ person, labels }: { person: StaffIdentity | null; labels: GeneralSupportLabels }) {
@@ -248,24 +329,47 @@ function CreateRequest({ state, controller, labels, disabled, onCreate }: {
     </form>
   </section>;
 }
-function TicketDetail({ state, controller, labels, locale, disabled, perform, history }: {
+function TicketDetail({ state, controller, labels, locale, disabled, perform, history, onRefresh }: {
   state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; locale: Locale; disabled: boolean; perform: Perform;
   history: RefObject<HTMLElement | null>;
+  onRefresh(): void;
 }) {
   const view = state.view!;
   const assignmentId = useId();
+  const requester = state.binding?.mode === 'requester';
+  const admin = state.binding?.mode === 'staff' && state.binding.manageAccess && view.permissions.assign;
   const hasGaps = view.messages.some((message, index) => index > 0
     && BigInt(message.number) > BigInt(view.messages[index - 1].number) + BigInt(1));
   return <article className='support-detail'>
-    <header className='support-ticket-heading'><h2 tabIndex={-1} data-support-focus='heading'>{view.ticket.subject}</h2>
+    {requester ? <header className='support-ticket-heading support-requester-heading'>
+      <div className='support-requester-actions'>
+        <Link className='support-back' href='/account/support'>{labels.back}</Link>
+        <Button variant='secondary' disabled={state.busy || state.uncertain || state.history === 'loading'}
+          onClick={onRefresh}>{labels.refresh}</Button>
+      </div>
+      <h1 tabIndex={-1} data-support-focus='heading'>{view.ticket.subject}</h1>
+      <div className='support-requester-details'>
+        <span className='support-status' data-status={view.ticket.status}>{labels[view.ticket.status]}</span>
+        <details>
+          <summary>{labels.requestDetails}</summary>
+          <dl className='support-facts'>
+            <div><dt>{labels.created}</dt><dd><Timestamp value={view.ticket.createdAt} locale={locale} /></dd></div>
+            <div><dt>{labels.updated}</dt><dd><Timestamp value={view.ticket.updatedAt} locale={locale} /></dd></div>
+          </dl>
+        </details>
+      </div>
+    </header> : <header className='support-ticket-heading'><h2 tabIndex={-1} data-support-focus='heading'>{view.ticket.subject}</h2>
       <span className='support-status' data-status={view.ticket.status}>{labels[view.ticket.status]}</span>
-      <dl className='support-facts'><div><dt>{labels.created}</dt><dd><Timestamp value={view.ticket.createdAt} locale={locale} /></dd></div>
-        <div><dt>{labels.updated}</dt><dd><Timestamp value={view.ticket.updatedAt} locale={locale} /></dd></div>
+      <dl className='support-facts'><div className='support-ticket-timestamp'><dt>{labels.created}</dt><dd><Timestamp value={view.ticket.createdAt} locale={locale} /></dd></div>
+        <div className='support-ticket-timestamp'><dt>{labels.updated}</dt><dd><Timestamp value={view.ticket.updatedAt} locale={locale} /></dd></div>
         {state.binding?.mode === 'staff' && <><div><dt>{labels.requester}</dt><dd>{view.ticket.requester.fullName ?? labels.nameUnavailable}</dd></div>
           <div><dt>{labels.assignedTo}</dt><dd><StaffName person={view.ticket.assignee} labels={labels} /></dd></div></>}
       </dl>
-    </header>
-    <div className='support-detail-grid'><div className='support-conversation'>
+    </header>}
+    <div className='support-detail-grid'>
+      {!requester && <TicketActions state={state} controller={controller} labels={labels} locale={locale}
+        disabled={disabled} perform={perform} assignmentId={assignmentId} admin={admin} />}
+      <div className='support-conversation'>
       <section ref={history} className='support-history' tabIndex={0} aria-label={labels.message}>
         <ol className='support-messages'>{view.messages.flatMap((message, index) => {
           const previous = view.messages[index - 1];
@@ -281,33 +385,85 @@ function TicketDetail({ state, controller, labels, locale, disabled, perform, hi
       </section>
       {view.ticket.status === 'resolved' && <p className='support-secondary'>{labels.resolvedHint}</p>}
       <form name='general-support-reply' className='support-compose' onSubmit={event => { event.preventDefault(); void perform('composer', () => controller.reply()); }}>
-        <MessageField label={labels.reply} value={state.body} disabled={disabled} data-support-focus='composer' onChange={body => controller.edit({ body })} />
+        <MessageField label={labels.reply} value={state.body} disabled={disabled} rows={requester ? 5 : 2} data-support-focus='composer' onChange={body => controller.edit({ body })} />
         <p className='support-secondary'>{labels.privacy}</p>
         <Button type='submit' disabled={disabled}>{state.busy ? labels.saving : labels.sendReply}</Button>
       </form>
     </div>
-      <aside className='support-ticket-actions' aria-label={labels.actions}>
-        {state.binding?.mode === 'staff' && view.permissions.resolve && view.ticket.status === 'open'
-          && <Button disabled={disabled} onClick={() => void perform('heading', () => controller.resolve())}>{labels.resolve}</Button>}
-        {state.binding?.mode === 'requester' && view.permissions.requester && view.ticket.status === 'resolved'
-          && <Button disabled={disabled} onClick={() => void perform('heading', () => controller.reopen())}>{labels.reopen}</Button>}
-        {state.binding?.mode === 'staff' && view.permissions.assign && <section className='support-assignment'>
-          <h3>{labels.assign}</h3>
-          {!state.staffOpen ? <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff()}>{labels.assign}</Button> : <>
-            {state.staff.length ? <form name='general-support-assignment' onSubmit={event => { event.preventDefault(); void perform('heading', () => controller.assign()); }}>
-              <label className='support-field' htmlFor={assignmentId}>{labels.assignTo}<select id={assignmentId} name='targetUserId'
-                required disabled={disabled} value={state.selectedStaff} onChange={event => controller.edit({ selectedStaff: event.target.value })}>
-                <option value=''>{labels.assignTo}</option>{state.staff.map(person => <option key={person.userId} value={person.userId}>
-                  {person.fullName ?? labels.nameUnavailable} · {labels[person.role]}</option>)}
-              </select></label><Button type='submit' disabled={disabled}>{labels.assign}</Button>
-            </form> : <p>{labels.noStaff}</p>}
-            {state.nextStaff && <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff(true)}>{labels.loadMore}</Button>}
-          </>}
-        </section>}
-      </aside>
+      {requester && view.permissions.requester && view.ticket.status === 'resolved'
+        && <aside className='support-ticket-actions' aria-label={labels.actions}>
+          <Button disabled={disabled} onClick={() => void perform('heading', () => controller.reopen())}>{labels.reopen}</Button>
+        </aside>}
     </div>
   </article>;
 }
+function TicketActions({ state, controller, labels, locale, disabled, perform, assignmentId, admin }: {
+  state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; locale: Locale;
+  disabled: boolean; perform: Perform; assignmentId: string; admin: boolean;
+}) {
+  const view = state.view!;
+  return <aside className='support-ticket-actions' aria-label={labels.actions}>
+    <ClaimPanel state={state} controller={controller} labels={labels} locale={locale}
+      disabled={disabled} perform={perform} admin={admin} />
+    {view.permissions.resolve && view.ticket.status === 'open'
+      && <Button disabled={disabled} onClick={() => void perform('heading', () => controller.resolve())}>{labels.resolve}</Button>}
+    {admin && <section className='support-assignment'>
+      {!state.staffOpen ? <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff()}>{labels.assign}</Button> : <>
+        {state.staff.length ? <form name='general-support-assignment' onSubmit={event => { event.preventDefault(); void perform('heading', () => controller.assign()); }}>
+          <label className='support-field' htmlFor={assignmentId}>{labels.assignTo}<select id={assignmentId} name='targetUserId'
+            required disabled={disabled} value={state.selectedStaff} onChange={event => controller.edit({ selectedStaff: event.target.value })}>
+            <option value=''>{labels.assignTo}</option>{state.staff.map(person => <option key={person.userId} value={person.userId}>
+              {person.fullName ?? labels.nameUnavailable} · {labels[person.role]}</option>)}
+          </select></label><Button type='submit' disabled={disabled}>{labels.assign}</Button>
+        </form> : <p>{labels.noStaff}</p>}
+        {state.nextStaff && <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadStaff(true)}>{labels.loadMore}</Button>}
+      </>}
+    </section>}
+  </aside>;
+}
+
+function ClaimPanel({ state, controller, labels, locale, disabled, perform, admin }: {
+  state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; locale: Locale;
+  disabled: boolean; perform: Perform; admin: boolean;
+}) {
+  const ticket = state.view!.ticket;
+  const available = ticket.status === 'open' && ticket.assignee === null;
+  const claims = state.claims?.claims ?? [];
+  if (admin && !available) return null;
+  if (!admin && !available && !claims.length && state.claimStatus !== 'loading') return null;
+  return <section className='support-claims' aria-label={labels.claim.title}>
+    {admin && <Button disabled={disabled} onClick={() => void perform('heading', () => controller.claimForSelf())}>{labels.claim.self}</Button>}
+    {state.claimStatus === 'loading' && <p role='status'>{labels.loading}</p>}
+    {state.claimStatus === 'unavailable' && <>
+      <p role='alert'>{labels.claim.unavailable}</p>
+      <Button variant='secondary' disabled={disabled} onClick={() => void controller.loadClaims()}>{labels.refresh}</Button>
+    </>}
+    {state.claimStatus === 'ready' && (admin ? <>
+      {claims.length > 0 && <details className='support-claim-review'>
+        <summary>{labels.claim.title}</summary>
+        <ul className='support-claim-list'>{claims.map(claim => claim.requester && <li key={claim.claimId}>
+        <strong>{claim.requester.fullName ?? labels.nameUnavailable}</strong>
+        <Timestamp value={claim.requestedAt} locale={locale} />
+        {!claim.eligibleToApprove && <p className='support-secondary'>{labels.claim.noLongerEligible}</p>}
+        <div className='support-claim-actions'>
+          <Button disabled={disabled || !claim.eligibleToApprove}
+            onClick={() => void perform('heading', () => controller.decideClaim(claim, 'approved'))}>{labels.claim.approve}</Button>
+          <Button variant='secondary' disabled={disabled}
+            onClick={() => void perform('heading', () => controller.decideClaim(claim, 'declined'))}>{labels.claim.decline}</Button>
+        </div>
+        </li>)}</ul>
+        {state.claims?.nextAfterId && <Button variant='secondary' disabled={disabled}
+          onClick={() => void controller.loadClaims(true)}>{labels.loadMore}</Button>}
+      </details>}
+      {!claims.length && <p className='support-secondary'>{labels.claim.empty}</p>}
+    </> : <>
+      {claims[0] && <p role='status'><strong>{labels.claim[claims[0].state]}</strong></p>}
+      {available && !claims.some(claim => claim.state === 'pending') && <Button disabled={disabled}
+        onClick={() => void perform('heading', () => controller.requestClaim())}>{labels.claim.request}</Button>}
+    </>)}
+  </section>;
+}
+
 function AccessPanel({ state, controller, labels, disabled, perform }: {
   state: SupportSnapshot; controller: GeneralSupportController; labels: GeneralSupportLabels; disabled: boolean; perform: Perform;
 }) {

@@ -1,7 +1,7 @@
 import { render, toPlainText } from 'react-email';
 import { GuidingThreadEmail } from './components/guiding-thread-email.js';
 import type { EmailContent, EmailVerificationCodeContent, RenderedEmail } from './types.js';
-import type { DeliveryRecord, MailLocale } from './contracts.js';
+import type { DeliveryRecord, MailLocale, StaffNoticeKind } from './contracts.js';
 import { canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import en from './message-catalogs/general-support/en.json' with { type: 'json' };
 import sw from './message-catalogs/general-support/sw.json' with { type: 'json' };
@@ -92,4 +92,22 @@ async function renderQueueNotice(locale: MailLocale, notice: typeof caseSupportE
     ],
   });
   return { subject: content.subject, html, text };
+}
+
+export async function renderGeneralSupportStaffNotice(input: Readonly<{
+  kind: StaffNoticeKind; locale: MailLocale; origin: string; ticketId: string; sentAt: Date;
+}>): Promise<RenderedEmail> {
+  const locale = requireLocale(input.locale);
+  const origin = canonicalOrigin(input.origin), ticketId = requireUuid(input.ticketId);
+  if (!Number.isFinite(input.sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
+  const catalog = locale === 'sw' ? sw : en;
+  if (!Object.hasOwn(catalog.staffNotices, input.kind)) throw new Error('Unsupported Staff notification.');
+  const subject = catalog.staffNotices[input.kind];
+  const { preheader, category, advisory, footer, cta } = catalog.queueNotice;
+  const content: EmailContent = { subject, heading: subject, intro: preheader, preheader, category, advisory, footer, cta,
+    fallback: catalog.common.fallback, copyright: catalog.common.copyright, details: [] };
+  const actionUrl = new URL(`/${locale}/staff/work/general-support/${ticketId}`, origin).href;
+  const copyrightText = content.copyright.replace('{year}', String(input.sentAt.getUTCFullYear()));
+  const html = await render(<GuidingThreadEmail locale={locale} content={content} actionUrl={actionUrl} copyrightText={copyrightText} />);
+  return { subject, html, text: toPlainText(html, { wordwrap: false }) };
 }

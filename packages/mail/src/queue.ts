@@ -3,7 +3,10 @@ import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, supportQueueAddress, type ProofCodeInput, type SupportNoticeInput, type CaseReplyInput, type CaseSupportQueueNoticeInput } from './contracts.js';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress,
+  staffNoticeMaximumAttempts, staffNoticeQueueName, type ProofCodeInput, type SupportNoticeInput, type SupportQueueNoticeInput,
+  type CaseReplyInput, type CaseSupportQueueNoticeInput, type MailLocale, type StaffNoticeDeliveryInput,
+  type StaffPushTestInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -116,6 +119,76 @@ export async function enqueueSupportNotice(db: Db, input: SupportNoticeInput): P
   }
   await schedule(db, id, id);
   return id;
+}
+
+export async function enqueueSupportQueueNotice(db: Db, input: SupportQueueNoticeInput): Promise<string> {
+  const id = requireUuid(input.deliveryId), sourceId = requireUuid(input.eventId), ticketId = strictCaseUuid(input.ticketId);
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const result = await db.executeSql(`INSERT INTO mail_delivery (id,kind,source_id,ticket_id,recipient_email,locale,origin)
+    VALUES ($1,'support-queue',$2,$3,$4,$5,$6) ON CONFLICT (kind,source_id) DO NOTHING RETURNING id`,
+  [id, sourceId, ticketId, generalSupportQueueAddress, locale, origin]);
+  if (result.rows.length === 1) return schedule(db, id, id);
+  const [previous] = (await db.executeSql(`SELECT id,ticket_id,recipient_email,locale,origin
+    FROM mail_delivery WHERE kind='support-queue' AND source_id=$1`, [sourceId])).rows;
+  if (!previous || previous.id !== id || previous.ticket_id !== ticketId || previous.recipient_email !== generalSupportQueueAddress
+    || previous.locale !== locale || previous.origin !== origin) throw new Error('Support queue notice correlation conflicts.');
+  return id;
+}
+
+type StaffNoticeDestination = { channel: 'email' | 'push'; email: string | null; subscriptionId: string | null; locale: MailLocale };
+
+async function enqueueStaffNoticeDelivery(db: Db, noticeId: string | null, testRequestId: string | null, destination: StaffNoticeDestination) {
+  const { channel, email, subscriptionId, locale } = destination;
+  const id = derivedJobId('staff-notice-delivery', JSON.stringify([noticeId, testRequestId, channel, subscriptionId]));
+  const result = await db.executeSql(`INSERT INTO staff_notice_delivery
+    (id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale)
+    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id`,
+  [id, noticeId, testRequestId, channel, subscriptionId, email, locale]);
+  if (result.rows.length === 0) {
+    const [previous] = (await db.executeSql(`SELECT notice_id,test_request_id,channel,subscription_id,recipient_email,locale
+      FROM staff_notice_delivery WHERE id=$1`, [id])).rows;
+    if (!previous || previous.notice_id !== noticeId || previous.test_request_id !== testRequestId || previous.channel !== channel
+      || previous.subscription_id !== subscriptionId || previous.recipient_email !== email || previous.locale !== locale) {
+      throw new Error('Staff notice delivery correlation conflicts.');
+    }
+    return id;
+  }
+  const job = await db.executeSql(`INSERT INTO application_jobs.job
+    (id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,expire_seconds,deletion_seconds,keep_until,start_after)
+    VALUES ($1,$2,$3::jsonb,'standard',$4,30,true,120,120,604800,clock_timestamp()+interval '1 day',clock_timestamp())
+    RETURNING id`, [id, staffNoticeQueueName, JSON.stringify({ deliveryId: id }), staffNoticeMaximumAttempts - 1]);
+  if (job.rows.length !== 1) throw new Error('Staff notice job was not queued.');
+  await armMailWorker(db);
+  return id;
+}
+
+/** A new authorized notice and its delivery jobs use the same caller transaction. */
+export async function enqueueGeneralSupportStaffNotice(db: Db, input: StaffNoticeDeliveryInput): Promise<void> {
+  const noticeId = requireUuid(input.noticeId).toLowerCase();
+  const locale = requireLocale(input.locale);
+  if (input.subscriptions.length > 10) throw new Error('Staff notice subscription limit exceeded.');
+  const subscriptions = input.subscriptions.map(subscription => ({ id: requireUuid(subscription.id).toLowerCase(), locale: requireLocale(subscription.locale) }));
+  if (input.recipientEmail !== null) await enqueueStaffNoticeDelivery(db, noticeId, null,
+    { channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale });
+  for (const subscription of subscriptions) await enqueueStaffNoticeDelivery(db, noticeId, null,
+    { channel: 'push', email: null, subscriptionId: subscription.id, locale: subscription.locale });
+}
+
+export class StaffPushTestRateLimitError extends Error {
+  constructor() { super('A test notification was recently queued for this device.'); }
+}
+
+/** The caller serializes test actions for this authorized subscription. */
+export async function enqueueStaffPushTest(db: Db, input: StaffPushTestInput): Promise<string> {
+  const requestId = requireUuid(input.requestId).toLowerCase();
+  const subscriptionId = requireUuid(input.subscriptionId).toLowerCase(), locale = requireLocale(input.locale);
+  const recent = await db.executeSql(`SELECT 1 FROM staff_notice_delivery rec
+    WHERE rec.subscription_id=$1 AND rec.test_request_id IS NOT NULL
+      AND rec.created_at > clock_timestamp()-interval '1 minute'
+      AND NOT EXISTS (SELECT 1 FROM staff_notice_delivery previous WHERE previous.subscription_id=$1 AND previous.test_request_id=$2)
+    LIMIT 1`, [subscriptionId, requestId]);
+  if (recent.rows.length) throw new StaffPushTestRateLimitError();
+  return enqueueStaffNoticeDelivery(db, null, requestId, { channel: 'push', email: null, subscriptionId, locale });
 }
 
 /** Case correlation is message plus recipient, never a reusable access secret.

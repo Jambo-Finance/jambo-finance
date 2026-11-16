@@ -1763,6 +1763,10 @@ describe('Support and mail migrations', () => {
   const { generateDrizzleJson, generateMigration } = require('drizzle-kit/api');
   const addedTags = ['0011_general_support', '0012_general_support_mail',
     '0013_tax_filing_case_notifications', '0014_case_mail_delivery'];
+  const noticeTags = ['0015_general_support_queue_notice', '0016_general_support_claim_requests',
+    '0017_general_support_staff_notices'];
+  const caseNoticeTag = '0018_case_support_queue_notice';
+  const caseNoticeChecks = ['mail_delivery_kind_ck', 'mail_delivery_domain_ck', 'mail_delivery_recipient_ck'];
   const caseColumns = ['case_message_id', 'case_payload_hash', 'membership_revision', 'tax_filing_case_id'];
   const read = name => readFile(path.join(migrations, name), 'utf8');
   const snapshot = async index => JSON.parse(await read(`meta/${String(index).padStart(4, '0')}_snapshot.json`));
@@ -1773,10 +1777,11 @@ describe('Support and mail migrations', () => {
   // Inspect only selected additive schemas and their explicit FK dependencies.
   // Frozen0010 supplies the historical base; unrelated live Staff/Auth schema WIP
   // is neither loaded nor adopted by this activation test.
-  async function selectedSchemaSnapshot() {
+  async function selectedSchemaSnapshot({ staffNotices = false } = {}) {
     const dependencies = ['authentication', 'staff-access', 'tax-filing-cases'];
     const selected = ['general-support', 'general-support-access', 'general-support-notifications',
       'tax-filing-case-notifications'];
+    if (staffNotices) selected.push('general-support-claims', 'general-support-staff-notices', 'staff-push-subscriptions');
     const files = new Map([...dependencies, ...selected].map(name =>
       [name, path.join(app, 'src/database', `${name}.ts`)]));
     files.set('mail-delivery', path.resolve(app, '../../packages/mail/src/delivery-schema.ts'));
@@ -1797,17 +1802,32 @@ describe('Support and mail migrations', () => {
       return entry.exports;
     }
     const base = await snapshot(10);
-    const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign({},
-      ...[...selected, 'mail-delivery'].map(load)))));
-    assert.equal(Object.keys(additions.tables).length, 10);
+    const { mailDelivery, staffNoticeDelivery } = load('mail-delivery');
+    const mailTables = staffNotices ? { mailDelivery, staffNoticeDelivery } : { mailDelivery };
+    const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign(mailTables, ...selected.map(load)))));
+    assert.equal(Object.keys(additions.tables).length, staffNotices ? 14 : 10);
     for (const name of Object.keys(additions.tables)) assert.ok(!Object.hasOwn(base.tables, name));
     return { ...base, tables: { ...base.tables, ...additions.tables } };
   }
 
+  async function copyStage(directory, journal, count, fail = false) {
+    const folder = path.join(directory, `registered-stage-${count}${fail ? '-failure' : ''}`);
+    await mkdir(path.join(folder, 'meta'), { recursive: true });
+    const entries = journal.entries.slice(0, count);
+    await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries }));
+    for (const entry of entries) {
+      let sql = await read(`${entry.tag}.sql`);
+      if (fail && entry.idx === count - 1) sql += '\n--> statement-breakpoint\nSELECT 1/0;\n';
+      await writeFile(path.join(folder, `${entry.tag}.sql`), sql);
+    }
+    return folder;
+  }
+
   test('registered0011–0014 preserve the frozen prefix and reproduce only the selected support/mail schemas', async () => {
     const journal = JSON.parse(await read('meta/_journal.json'));
-    assert.deepEqual(journal.entries.map(entry => entry.tag), [...intakeMigrationTags, ...addedTags]);
-    for (const [index, entry] of journal.entries.entries()) {
+    const historicalEntries = journal.entries.slice(0, 15);
+    assert.deepEqual(historicalEntries.map(entry => entry.tag), [...intakeMigrationTags, ...addedTags]);
+    for (const [index, entry] of historicalEntries.entries()) {
       assert.equal(entry.idx, index); assert.equal(entry.version, '7'); assert.equal(entry.breakpoints, true);
       assert.ok(Number.isSafeInteger(entry.when));
       if (index) assert.ok(entry.when > journal.entries[index - 1].when);
@@ -1833,8 +1853,12 @@ describe('Support and mail migrations', () => {
     assert.equal(normalized(await read('0014_case_mail_delivery.sql')),
       normalized(await read('drafts/case-mail-delivery.sql')));
     const current = await selectedSchemaSnapshot();
-    assert.deepEqual(previous.tables, current.tables);
-    assert.deepEqual(await generateMigration(previous, current), []);
+    for (const name of Object.keys(previous.tables)) {
+      if (name !== 'public.mail_delivery') assert.deepEqual(previous.tables[name], current.tables[name]);
+    }
+    const savedGeneralQueue = await snapshot(15);
+    assert.deepEqual(statements(await read(`${noticeTags[0]}.sql`)),
+      (await generateMigration(previous, savedGeneralQueue)).map(value => value.trim()));
     const configuration = await readFile(path.join(app, 'drizzle.config.ts'), 'utf8');
     for (const name of ['general-support', 'general-support-access', 'general-support-notifications', 'tax-filing-case-notifications']) {
       assert.ok(configuration.includes(`'./src/database/${name}.ts'`));
@@ -1878,17 +1902,6 @@ describe('Support and mail migrations', () => {
     const database = drizzle({ client: pool });
     const prefix = await copyIntakeMigrationPrefix(fixture.directory);
     const journal = JSON.parse(await read('meta/_journal.json'));
-    async function copyStage(count, fail = false) {
-      const folder = path.join(fixture.directory, `registered-stage-${count}${fail ? '-failure' : ''}`);
-      await mkdir(path.join(folder, 'meta'), { recursive: true });
-      await writeFile(path.join(folder, 'meta/_journal.json'), JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }));
-      for (const entry of journal.entries.slice(0, count)) {
-        let sql = await read(`${entry.tag}.sql`);
-        if (fail && entry.idx === count - 1) sql += '\n--> statement-breakpoint\nSELECT 1/0;\n';
-        await writeFile(path.join(folder, `${entry.tag}.sql`), sql);
-      }
-      return folder;
-    }
     const history = () => owner.query('SELECT id,hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id').then(result => result.rows);
     async function retained(tables) {
       const relations = (await owner.query(`SELECT c.relname,c.oid::text,
@@ -1922,7 +1935,7 @@ describe('Support and mail migrations', () => {
     await pool.query(`INSERT INTO tax_filing_case_intake(tax_filing_case_id,filing_status,residence_state,dependent_count) VALUES($1,'single','CA',0)`, [caseId]);
     const baseTables = Object.keys((await snapshot(10)).tables).map(name => name.slice(7)).sort();
     const before = await retained(baseTables), oldHistory = await history();
-    const generalStage = await copyStage(13);
+    const generalStage = await copyStage(fixture.directory, journal, 13);
     await migrate(database, { migrationsFolder: generalStage });
     assert.deepEqual(await retained(baseTables), before);
     assert.deepEqual((await history()).slice(0, 11), oldHistory);
@@ -1946,25 +1959,349 @@ describe('Support and mail migrations', () => {
     const mailRows = () => owner.query(`SELECT id,xmin::text,ctid::text,(to_jsonb(d)-$1::text[])::text AS retained
     FROM mail_delivery d ORDER BY id`, [caseColumns]).then(result => result.rows);
     const beforeMail = await mailRows();
-    await assert.rejects(migrate(database, { migrationsFolder: await copyStage(15, true) }),
+    await assert.rejects(migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 15, true) }),
       error => error.cause?.code === '22012');
     assert.deepEqual(await retained(generalTables), beforeCase);
     assert.deepEqual(await history(), generalHistory);
     assert.equal((await owner.query("SELECT to_regclass('public.tax_filing_case_notification_preference') AS name")).rows[0].name, null);
-    await migrate(database, { migrationsFolder: migrations });
+    const historicalStage = await copyStage(fixture.directory, journal, 15);
+    await migrate(database, { migrationsFolder: historicalStage });
     assert.deepEqual(await retained(baseTables), before);
     assert.deepEqual(await retained(unchangedGeneralTables), unchangedGeneral);
     assert.deepEqual(await mailRows(), beforeMail);
     const accepted = await history();
     assert.equal(accepted.length, 15); assert.deepEqual(accepted.slice(0, 13), generalHistory);
     assert.deepEqual(accepted.map(({ hash, createdAt }) => ({ hash, createdAt })),
-      readMigrationFiles({ migrationsFolder: migrations }).map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+      readMigrationFiles({ migrationsFolder: historicalStage }).map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     assert.equal((await owner.query("SELECT count(*)::int AS count FROM pg_tables WHERE schemaname='public'")).rows[0].count, 31);
     assert.equal((await owner.query("SELECT to_regnamespace('application_jobs') AS name")).rows[0].name, null,
       'Application migrations never construct or grant the separately reviewed queue schema');
-    await migrate(database, { migrationsFolder: migrations });
+    await migrate(database, { migrationsFolder: historicalStage });
     assert.deepEqual(await history(), accepted); assert.deepEqual(await mailRows(), beforeMail);
     assert.deepEqual(await retained(baseTables), before);
+  });
+
+  test('Claim and Staff notice rollback on the registered schema', { timeout: 120000 }, async t => {
+    const journal = JSON.parse(await read('meta/_journal.json'));
+    assert.deepEqual(journal.entries.map(entry => entry.tag), [...intakeMigrationTags, ...addedTags, ...noticeTags, caseNoticeTag]);
+    const expanded = await selectedSchemaSnapshot({ staffNotices: true });
+    const reviewedTables = [[], ['public.general_support_claim_request'],
+      ['public.general_support_staff_notice', 'public.staff_notice_delivery', 'public.staff_push_subscription']];
+    let predecessor = await snapshot(14);
+    for (const [offset, tag] of noticeTags.entries()) {
+      const index = 15 + offset, successor = await snapshot(index), entry = journal.entries[index];
+      assert.equal(entry.idx, index);
+      assert.equal(entry.version, '7');
+      assert.equal(entry.breakpoints, true);
+      assert.ok(Number.isSafeInteger(entry.when) && entry.when > journal.entries[index - 1].when);
+      assert.equal(successor.prevId, predecessor.id);
+      assert.notEqual(successor.id, predecessor.id);
+      assert.deepEqual(Object.keys(successor.tables).filter(name => !Object.hasOwn(predecessor.tables, name)).sort(), reviewedTables[offset]);
+      for (const [name, table] of Object.entries(predecessor.tables)) {
+        if (offset !== 0 || name !== 'public.mail_delivery') assert.deepEqual(successor.tables[name], table, name);
+      }
+      assert.deepEqual(statements(await read(`${tag}.sql`)), (await generateMigration(predecessor, successor)).map(sql => sql.trim()));
+      predecessor = successor;
+    }
+    const successor = await snapshot(18), caseEntry = journal.entries[18];
+    assert.equal(caseEntry.idx, 18);
+    assert.equal(caseEntry.version, '7');
+    assert.equal(caseEntry.breakpoints, true);
+    assert.ok(Number.isSafeInteger(caseEntry.when) && caseEntry.when > journal.entries[17].when);
+    assert.equal(successor.prevId, predecessor.id);
+    assert.notEqual(successor.id, predecessor.id);
+    assert.deepEqual(successor.tables, expanded.tables);
+
+    const projectedBridge = globalThis.structuredClone(successor.tables);
+    for (const name of caseNoticeChecks) {
+      const check = predecessor.tables['public.mail_delivery'].checkConstraints[name];
+      assert.notDeepEqual(projectedBridge['public.mail_delivery'].checkConstraints[name], check);
+      projectedBridge['public.mail_delivery'].checkConstraints[name] = check;
+    }
+    assert.deepEqual(projectedBridge, predecessor.tables);
+    const caseSql = statements(await read(`${caseNoticeTag}.sql`));
+    assert.equal(caseSql.length, 6);
+    assert.deepEqual(caseSql, (await generateMigration(predecessor, successor)).map(sql => sql.trim()));
+    assert.ok(caseSql.every(sql => /^ALTER TABLE "mail_delivery" (?:DROP|ADD) CONSTRAINT/.test(sql)));
+    for (const name of caseNoticeChecks) assert.equal(caseSql.filter(sql => sql.includes(`CONSTRAINT "${name}"`)).length, 2);
+
+    const [
+      { buildGeneralSupportGrantStatements }, { buildGeneralSupportMailGrantStatements },
+      { buildCaseNotificationGrantStatements }, { deliveryQueueName, staffNoticeQueueName },
+      { enqueueCaseSupportQueueNotice, enqueueGeneralSupportStaffNotice, enqueueSupportNotice, enqueueSupportQueueNotice, fromDrizzle },
+      { startWorker }, { readMailWorkerSnapshot },
+    ] = await Promise.all([
+      import('../../scripts/general-support-permissions.mjs'), import('../../scripts/general-support-mail-permissions.mjs'),
+      import('../../scripts/case-notification-permissions.mjs'), import('@jambo-finance/mail/contracts'), import('@jambo-finance/mail/queue'),
+      import('../../../worker/dist/main.js'), import('@jambo-finance/mail/wake'),
+    ]);
+    const fixture = await createFixture({ schema: 'empty' }), owner = fixture.pool;
+    const roles = { migration: 'fixture_claim_migrator', web: 'fixture_claim_web', worker: 'fixture_claim_worker' };
+    const pools = [];
+    let worker;
+    const wakeVariables = ['MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET'];
+    const priorWake = wakeVariables.map(name => process.env[name]);
+    wakeVariables.forEach(name => { delete process.env[name]; });
+    t.after(async () => {
+      wakeVariables.forEach((name, index) => {
+        if (priorWake[index] === undefined) delete process.env[name]; else process.env[name] = priorWake[index];
+      });
+      try { await worker?.stop(); }
+      finally { try { await Promise.all(pools.map(pool => pool.end())); } finally { await fixture.close(); } }
+    });
+    assert.ok(Number((await owner.query('SHOW server_version_num')).rows[0].server_version_num) >= 170000);
+    await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    for (const role of Object.values(roles)) {
+      await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+    }
+    await owner.query(`GRANT CREATE ON DATABASE postgres TO ${roles.migration}`);
+    await owner.query(`GRANT CREATE ON SCHEMA public TO ${roles.migration}`);
+    const migration = new Pool({ ...owner.options, user: roles.migration, max: 1 });
+    const web = new Pool({ ...owner.options, user: roles.web, max: 1 });
+    pools.push(migration, web);
+    const database = drizzle({ client: migration }), { sql } = require('drizzle-orm');
+    const write = callback => drizzle({ client: web }).transaction(tx => callback(fromDrizzle(tx, sql)));
+    const history = async () => (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    const bridgeCount = 18;
+    const bridgeStage = await copyStage(fixture.directory, journal, bridgeCount);
+    await migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 15) });
+    await migration.query(await read('drafts/application-jobs.sql'));
+    for (const statement of buildGeneralSupportMailGrantStatements(roles.web, 'web')) await migration.query(statement);
+
+    const origin = 'https://mail-rollback.example.invalid', requester = 'fixture-requester', staff = 'fixture-staff';
+    const requesterEmail = 'requester@example.invalid', staffEmail = 'staff@example.invalid';
+    await owner.query('INSERT INTO "user"(id,name,email,email_verified) VALUES($1,$1,$2,true),($3,$3,$4,true)',
+      [requester, requesterEmail, staff, staffEmail]);
+    await owner.query("INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,'staff','active')", [staff]);
+    await owner.query("INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES($1,'active',1)", [staff]);
+    const ticket = randomUUID(), message = randomUUID(), creation = randomUUID(), legacyDelivery = randomUUID();
+    await owner.query(`INSERT INTO general_support_ticket(id,requester_user_id,requester_email,subject,creation_request_id,last_message_number)
+      VALUES($1,$2,$3,'Synthetic retained ticket',$4,1)`, [ticket, requester, requesterEmail, randomUUID()]);
+    await owner.query(`INSERT INTO general_support_message(id,ticket_id,message_number,request_id,body,author_role,author_user_id)
+      VALUES($1,$2,1,$3,'Synthetic retained message','requester',$4)`, [message, ticket, randomUUID(), requester]);
+    await owner.query(`INSERT INTO general_support_event(id,ticket_id,actor_kind,actor_user_id,actor_session_id,request_id,action,revision,message_id)
+      VALUES($1,$2,'user',$3,'fixture-requester-session',$4,'ticket.created',1,$5)`, [creation, ticket, requester, randomUUID(), message]);
+    await write(db => enqueueSupportNotice(db, { deliveryId: legacyDelivery, eventId: creation, ticketId: ticket,
+      kind: 'received', recipient: { userId: requester, guestId: null }, recipientEmail: requesterEmail, locale: 'sw', origin }));
+    const retained = async () => (await owner.query(`SELECT
+      (SELECT to_jsonb(t) FROM general_support_ticket t WHERE id=$1) AS ticket,
+      (SELECT to_jsonb(m) FROM general_support_message m WHERE id=$2) AS message,
+      (SELECT to_jsonb(e) FROM general_support_event e WHERE id=$3) AS event,
+      (SELECT to_jsonb(d) FROM mail_delivery d WHERE id=$4) AS delivery,
+      (SELECT to_jsonb(j) FROM application_jobs.job j WHERE name=$5 AND id=$4) AS job`,
+    [ticket, message, creation, legacyDelivery, deliveryQueueName])).rows[0];
+    const savedHistory = await history(), savedRecords = await retained();
+    await assert.rejects(migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, bridgeCount, true) }),
+      error => error.cause?.code === '22012');
+    assert.deepEqual(await history(), savedHistory);
+    assert.deepEqual(await retained(), savedRecords);
+    assert.deepEqual((await owner.query(`SELECT to_regclass('public.general_support_claim_request') AS claim,
+      to_regclass('public.staff_notice_delivery') AS notice`)).rows[0], { claim: null, notice: null });
+    const { rows: [{ definition }] } = await owner.query(`SELECT pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint WHERE conrelid='public.mail_delivery'::regclass AND conname='mail_delivery_kind_ck'`);
+    assert.match(definition, /case-reply/);
+    assert.doesNotMatch(definition, /support-queue/);
+    await migrate(database, { migrationsFolder: bridgeStage });
+    assert.deepEqual(await retained(), savedRecords);
+    const accepted = await history();
+    assert.equal(accepted.length, bridgeCount);
+    assert.deepEqual(accepted.slice(0, savedHistory.length), savedHistory);
+    assert.deepEqual(accepted, readMigrationFiles({ migrationsFolder: bridgeStage })
+      .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+    await migrate(database, { migrationsFolder: bridgeStage });
+    assert.deepEqual(await history(), accepted);
+    assert.deepEqual(await retained(), savedRecords);
+
+    await migration.query('SELECT application_jobs.create_queue($1,$2::jsonb)',
+      [staffNoticeQueueName, JSON.stringify({ policy: 'standard', partition: false, notify: false })]);
+    assert.equal((await owner.query('SELECT version FROM application_jobs.version')).rows[0].version, 46);
+    assert.deepEqual((await owner.query('SELECT name,policy,partition,notify,heartbeat_seconds,table_name FROM application_jobs.queue ORDER BY name')).rows,
+      [deliveryQueueName, staffNoticeQueueName].map(name => ({ name, policy: 'standard', partition: false, notify: false,
+        heartbeat_seconds: null, table_name: 'job_common' })));
+    for (const statement of [...buildGeneralSupportGrantStatements(roles.web, { staffNotices: true, staffPush: true, staffDelivery: true }),
+      ...buildGeneralSupportMailGrantStatements(roles.worker, 'worker', { staffDelivery: true }),
+      ...buildCaseNotificationGrantStatements(roles.web, 'web'),
+      ...buildCaseNotificationGrantStatements(roles.worker, 'worker')]) await migration.query(statement);
+    assert.deepEqual((await owner.query(`SELECT has_column_privilege($1,'staff_notice_delivery','recipient_email','INSERT') AS produce,
+      has_column_privilege($1,'staff_notice_delivery','state','UPDATE') AS producer_settle,
+      has_column_privilege($2,'staff_notice_delivery','state','UPDATE') AS settle,
+      has_column_privilege($2,'general_support_message','body','SELECT') AS body,
+      has_column_privilege($2,'tax_filing_case_message','id','SELECT') AS case_message_id,
+      has_column_privilege($2,'tax_filing_case_message','tax_filing_case_id','SELECT') AS case_id,
+      has_column_privilege($2,'tax_filing_case_message','body','SELECT') AS case_body,
+      has_column_privilege($2,'session','token','SELECT') AS token,
+      has_column_privilege($2,'application_jobs.version','version','UPDATE') AS migrate`, [roles.web, roles.worker])).rows[0],
+    { produce: true, producer_settle: false, settle: true, body: false, case_message_id: true, case_id: true,
+      case_body: false, token: false, migrate: false });
+    const { rows: [{ id: claimId }] } = await web.query(`INSERT INTO general_support_claim_request
+      (ticket_id,requester_user_id,staff_revision,membership_revision,requested_ticket_revision,request_id,request_session_id)
+      VALUES($1,$2,1,1,1,$3,'fixture-claim-session') RETURNING id`, [ticket, staff, randomUUID()]);
+    const claimState = async () => (await owner.query('SELECT to_jsonb(c) AS claim FROM general_support_claim_request c WHERE id=$1', [claimId])).rows[0];
+    const savedClaim = await claimState();
+    assert.equal(savedClaim.claim.state, 'pending');
+
+    async function queueStaffNotice() {
+      const ticketId = randomUUID(), eventId = randomUUID(), noticeId = randomUUID();
+      await owner.query(`INSERT INTO general_support_ticket(id,requester_user_id,requester_email,subject,creation_request_id,
+        assignee_user_id,assignee_role,assignee_staff_revision,assignee_membership_revision,revision)
+        VALUES($1,$2,$3,'Synthetic assignment',$4,$5,'staff',1,1,2)`, [ticketId, requester, requesterEmail, randomUUID(), staff]);
+      await owner.query(`INSERT INTO general_support_event(id,ticket_id,actor_kind,actor_user_id,actor_session_id,request_id,action,
+        previous_revision,revision,target_staff_user_id,target_staff_revision,target_membership_revision)
+        VALUES($1,$2,'user',$3,'fixture-assignment-session',$4,'ticket.assigned',1,2,$3,1,1)`, [eventId, ticketId, staff, randomUUID()]);
+      await web.query(`INSERT INTO general_support_staff_notice(id,ticket_id,kind,source_id,recipient_user_id,recipient_role,staff_revision,membership_revision)
+        VALUES($1,$2,'assigned',$3,$4,'staff',1,1)`, [noticeId, ticketId, eventId, staff]);
+      const enqueue = db => enqueueGeneralSupportStaffNotice(db, { noticeId, recipientEmail: staffEmail, locale: 'en', subscriptions: [] });
+      await write(enqueue);
+      await write(enqueue);
+      const { rows } = await owner.query(`SELECT d.id FROM staff_notice_delivery d JOIN application_jobs.job j ON j.id=d.id AND j.name=$2
+        WHERE d.notice_id=$1 AND d.state='pending' AND j.state='created'`, [noticeId, staffNoticeQueueName]);
+      assert.equal(rows.length, 1);
+      return rows[0].id;
+    }
+
+    const generalAlert = await write(db => enqueueSupportQueueNotice(db, {
+      deliveryId: randomUUID(), eventId: creation, ticketId: ticket, locale: 'en', origin,
+    }));
+    const caseId = randomUUID(), caseMessage = randomUUID(), retainedCaseReply = randomUUID();
+    await owner.query(`INSERT INTO tax_filing_case (id,tax_year,created_by_user_id,creation_request_id,last_message_number)
+      VALUES($1,2026,$2,$3,1)`, [caseId, requester, randomUUID()]);
+    await owner.query(`INSERT INTO tax_filing_case_message (id,tax_filing_case_id,message_number,client_request_id,body,author_user_id)
+      VALUES($1,$2,1,$3,'Synthetic Case source',$4)`, [caseMessage, caseId, randomUUID(), requester]);
+    await owner.query(`INSERT INTO mail_delivery (id,kind,source_id,tax_filing_case_id,case_message_id,membership_revision,
+      case_payload_hash,requester_user_id,recipient_email,locale,origin,state,expires_at,encrypted_payload,failed_at,last_failure_code)
+      VALUES($1,'case-reply',$2,$3,$4,1,repeat('0',64),$5,$6,'en',$7,'failed',clock_timestamp()+interval '1 hour',
+        'synthetic-retained-ciphertext',clock_timestamp(),'transport-failed')`,
+    [retainedCaseReply, randomUUID(), caseId, caseMessage, requester, requesterEmail, origin]);
+    const staffDeliveryId = await queueStaffNotice();
+    const enqueueCase = db => enqueueCaseSupportQueueNotice(db, {
+      taxFilingCaseId: caseId, messageId: caseMessage, locale: 'sw', origin,
+    });
+    await assert.rejects(() => write(enqueueCase), error => (error.cause?.code ?? error.code) === '23514');
+
+    const bridgeState = async () => ({
+      mail: (await owner.query('SELECT xmin::text,ctid::text,to_jsonb(d) AS row FROM mail_delivery d ORDER BY id')).rows,
+      staff: (await owner.query('SELECT xmin::text,ctid::text,to_jsonb(d) AS row FROM staff_notice_delivery d ORDER BY id')).rows,
+      jobs: (await owner.query('SELECT xmin::text,ctid::text,to_jsonb(j) AS row FROM application_jobs.job j ORDER BY name,id')).rows,
+      queues: (await owner.query('SELECT to_jsonb(q) AS row FROM application_jobs.queue q ORDER BY name')).rows,
+    });
+    const expectedBridge = await bridgeState();
+    assert.equal(expectedBridge.mail.length, 3);
+    assert.equal(expectedBridge.jobs.length, 3);
+    assert.equal(expectedBridge.staff.length, 1);
+    assert.equal(expectedBridge.queues.length, 2);
+    const checks = async () => (await owner.query(`SELECT conname,pg_get_constraintdef(oid) AS definition
+      FROM pg_constraint WHERE conrelid='public.mail_delivery'::regclass AND conname=ANY($1::text[]) ORDER BY conname`,
+    [caseNoticeChecks])).rows;
+    const savedChecks = await checks();
+    await assert.rejects(migrate(database, {
+      migrationsFolder: await copyStage(fixture.directory, journal, bridgeCount + 1, true),
+    }), error => error.cause?.code === '22012');
+    assert.deepEqual(await history(), accepted);
+    assert.deepEqual(await bridgeState(), expectedBridge);
+    assert.deepEqual(await checks(), savedChecks);
+
+    await migrate(database, { migrationsFolder: migrations });
+    const alertHistory = await history();
+    assert.deepEqual(alertHistory.slice(0, bridgeCount), accepted);
+    assert.deepEqual(alertHistory, readMigrationFiles({ migrationsFolder: migrations })
+      .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
+    assert.deepEqual(await bridgeState(), expectedBridge);
+    const acceptedChecks = await checks();
+    assert.equal(acceptedChecks.length, caseNoticeChecks.length);
+    for (const row of acceptedChecks) assert.match(row.definition, /case-support-queue/);
+    await migrate(database, { migrationsFolder: migrations });
+    assert.deepEqual(await history(), alertHistory);
+    assert.deepEqual(await bridgeState(), expectedBridge);
+    assert.deepEqual(await checks(), acceptedChecks);
+
+    await write(enqueueCase);
+    await write(enqueueCase);
+    const alertRows = (await owner.query(`SELECT d.id,j.data,j.state
+      FROM mail_delivery d JOIN application_jobs.job j ON j.id=d.id AND j.name=$2
+      WHERE d.kind='case-support-queue' AND d.tax_filing_case_id=$1`, [caseId, deliveryQueueName])).rows;
+    assert.equal(alertRows.length, 1);
+    const caseAlert = alertRows[0].id;
+    assert.deepEqual(alertRows[0], { id: caseAlert, data: { deliveryId: caseAlert }, state: 'created' });
+
+    const socketPath = path.join(fixture.directory, 'notice-rollback.sock'), sends = [], outgoing = new Map();
+    const databaseUrl = new URL('postgresql://localhost/postgres');
+    databaseUrl.username = roles.worker;
+    databaseUrl.searchParams.set('host', fixture.directory);
+    databaseUrl.searchParams.set('port', String(owner.options.port));
+    let ambiguousDelivery;
+    async function start(staffDelivery) {
+      worker = await startWorker({ DATABASE_URL: databaseUrl.href, PUBLIC_APP_ORIGIN: origin, MAIL_WAKE_SOCKET_PATH: socketPath,
+        MAIL_DELIVERY_KEY: Buffer.alloc(32, 5).toString('base64'), MAIL_POLL_SECONDS: '1',
+        ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic',
+        ...(staffDelivery ? { STAFF_NOTICE_DELIVERY_ENABLED: 'true' } : {}),
+      }, () => {}, { async send(message) {
+        const { clientReference } = message;
+        sends.push(clientReference);
+        outgoing.set(clientReference, message);
+        if (clientReference === ambiguousDelivery) throw new Error('Synthetic uncertain provider response');
+        return 'synthetic-acceptance';
+      } });
+    }
+    async function parked() {
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        const status = await readMailWorkerSnapshot(socketPath);
+        const { rows: [sessions] } = await owner.query('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=$1', [roles.worker]);
+        if (status.phase === 'idle' && status.observedAt && status.queuedCount === 0 && status.nextDueAt === null && sessions.count === 0) return;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.fail('The disposable worker did not finish its queues and close both pools');
+    }
+    const deliveries = async () => Object.fromEntries((await owner.query(`SELECT d.id,d.state,d.reason,d.attempts,d.attempt_token,d.lease_expires_at,
+      d.completed_at,j.state AS job_state FROM staff_notice_delivery d JOIN application_jobs.job j ON j.id=d.id AND j.name=$1`,
+    [staffNoticeQueueName])).rows.map(({ id, ...row }) => [id, row]));
+
+    ambiguousDelivery = staffDeliveryId;
+    await start(false);
+    await parked();
+    assert.deepEqual([...sends].sort(), [legacyDelivery, generalAlert, caseAlert].sort());
+    const generalNotice = outgoing.get(generalAlert), caseNotice = outgoing.get(caseAlert);
+    assert.equal(generalNotice.to, 'support@jambofinance.com');
+    assert.equal(caseNotice.to, generalNotice.to);
+    assert.notEqual(caseNotice.subject, generalNotice.subject);
+    assert.ok(caseNotice.text.includes(`${origin}/sw/staff/work/conversations/${caseId}`));
+    assert.doesNotMatch(caseNotice.text, /Synthetic Case source/);
+    assert.equal((await owner.query('SELECT state FROM mail_delivery WHERE id=$1', [caseAlert])).rows[0].state, 'accepted');
+    assert.equal((await deliveries())[ambiguousDelivery].state, 'pending');
+    await worker.stop();
+    await start(true);
+    await parked();
+    const held = (await deliveries())[ambiguousDelivery];
+    assert.equal(held.state, 'failed');
+    assert.equal(held.reason, 'provider-acceptance-uncertain');
+    assert.equal(held.job_state, 'completed');
+    await worker.stop();
+
+    const expired = await queueStaffNotice(), pending = await queueStaffNotice();
+    await owner.query(`UPDATE staff_notice_delivery SET state='sending',attempts=1,attempt_token=$2,
+      lease_expires_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, [expired, randomUUID()]);
+    // A crashed sender left both leases. Advance the synthetic queue clock
+    // markers so native pg-boss supervision exercises its real retry path.
+    await owner.query(`UPDATE application_jobs.job SET state='active',started_on=clock_timestamp()-interval '5 minutes',
+      retry_delay=0,retry_backoff=false WHERE name=$1 AND id=$2`, [staffNoticeQueueName, expired]);
+    await owner.query('UPDATE application_jobs.queue SET monitor_claim_on=NULL,monitor_on=NULL WHERE name=$1', [staffNoticeQueueName]);
+    assert.equal((await deliveries())[expired].job_state, 'active');
+    await start(true);
+    await parked();
+    const afterRollback = await deliveries();
+    assert.deepEqual(afterRollback[ambiguousDelivery], held);
+    assert.equal(afterRollback[expired].state, 'failed');
+    assert.equal(afterRollback[expired].reason, 'provider-acceptance-uncertain');
+    assert.equal(afterRollback[expired].attempts, 1);
+    assert.equal(afterRollback[expired].attempt_token, null);
+    assert.equal(afterRollback[expired].lease_expires_at, null);
+    assert.equal(afterRollback[expired].job_state, 'completed');
+    assert.equal(afterRollback[pending].state, 'accepted');
+    assert.equal(afterRollback[pending].attempts, 1);
+    assert.equal(afterRollback[pending].job_state, 'completed');
+    assert.deepEqual(sends.slice(3), [ambiguousDelivery, pending]);
+    assert.deepEqual(await claimState(), savedClaim);
+    assert.deepEqual(await history(), alertHistory);
   });
 
   test('Historical General Support draft preserves the populated 0010 baseline', { timeout: 120000 }, async (t) => {
@@ -2322,7 +2659,7 @@ describe('Case mail upgrade', () => {
       assert.ok(['drizzle-orm', 'drizzle-orm/pg-core'].includes(name), 'Only trusted schema libraries are imported');
       return requireApp(name);
     }, loaded, loaded.exports);
-    return generateDrizzleJson(loaded.exports);
+    return generateDrizzleJson({ mailDelivery: loaded.exports.mailDelivery });
   }
   async function artifacts() {
     const [before, after, sql] = await Promise.all([
@@ -2345,7 +2682,8 @@ describe('Case mail upgrade', () => {
         `Existing ${name} retains its complete definition except reviewed ticket nullability`);
     }
     assert.deepEqual(sql, (await generateMigration(before, after)).map(value => value.trim()));
-    assert.deepEqual(await generateMigration(after, await currentDeliverySnapshot()), []);
+    const queueNotice = statements(await readFile(path.join(migrationsFolder, '0015_general_support_queue_notice.sql'), 'utf8'));
+    assert.deepEqual((await generateMigration(after, await currentDeliverySnapshot())).map(value => value.trim()), queueNotice);
     assert.equal(sql.filter(value => value.includes(' ADD COLUMN ')).length, 4);
     assert.ok(sql.some(value => value.includes('ALTER COLUMN "ticket_id" DROP NOT NULL')));
     assert.ok(sql.some(value => value.startsWith('CREATE UNIQUE INDEX "mail_delivery_case_recipient_uq"')));

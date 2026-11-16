@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
+import { createECDH } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import test, { describe } from 'node:test';
 import { checkReadiness, validateRuntime } from '../../apps/web/scripts/check-runtime.mjs';
@@ -53,6 +54,7 @@ function fixture({ failAt, row = {}, tls = true, closeFails = false } = {}) {
 
 test('minimal config is valid but makes no network/readiness claim', () => {
   const result = validateRuntime(valid());
+  assert.equal(result.checks.staffClaimGate, true);
   assert.equal(result.ok, true);
   assert.equal(result.mode, 'config');
   assert.equal(result.checks.databaseConnection, undefined);
@@ -266,8 +268,9 @@ test('actual config CLI succeeds/fails with safe output and refuses arbitrary mo
 describe('Saved mail release and rollback', () => {
   const deploy = readFileSync(new URL('../../infrastructure/deploy.sh', import.meta.url), 'utf8');
   const functions = ['value', 'release_path', 'pointer', 'set_pointer', 'check_runtime_file',
-    'has_runtime', 'has_worker', 'check_mail_pair', 'release_mail_transport', 'check_saved_runtime',
-    'start_release', 'recover_pending'].map(name => {
+    'has_runtime', 'has_worker', 'check_mail_pair', 'check_staff_pair', 'staff_profile', 'release_staff_profile',
+    'release_mail_transport', 'check_saved_runtime', 'check_staff_transition', 'start_release',
+    'stop_interrupted_web', 'finish_staff_rollback', 'recover_pending'].map(name => {
     const signature = name + '() {';
     const start = deploy.indexOf(signature);
     assert.notEqual(start, -1, name);
@@ -285,15 +288,19 @@ describe('Saved mail release and rollback', () => {
     + Buffer.alloc(32, 9).toString('base64') + '\nDATABASE_URL=postgresql://jambo_web:fixture@' + pooler + '?sslmode=verify-full\n';
   const worker = shared + 'DATABASE_URL=postgresql://jambo_mail_worker:' + 'a'.repeat(43) + '@' + pooler + '?sslmode=verify-full\n';
   const digest = service => 'ghcr.io/jambo-finance/' + service + '@sha256:' + 'a'.repeat(64);
+  const staffConsumer = 'STAFF_NOTICE_DELIVERY_ENABLED=true\n';
+  const staffProducer = 'GENERAL_SUPPORT_STAFF_NOTICES_ENABLED=true\n' + staffConsumer;
 
   function snapshot(state, name, transport, {
     webMail = transport === 'ses' ? legacy : zeptomail,
     workerMail = transport === 'ses' ? legacy + 'AWS_ACCESS_KEY_ID=fixture\nAWS_SECRET_ACCESS_KEY=fixture\n' : zeptomail,
+    profile,
   } = {}) {
     const directory = join(state, 'releases', name);
     mkdirSync(directory, { mode: 0o700 });
     const metadata = ['WEB_IMAGE=' + digest('web'), 'PROXY_IMAGE=' + digest('nginx'), 'WORKER_IMAGE=' + digest('worker')];
     if (transport !== 'ses') metadata.push('MAIL_TRANSPORT=' + transport);
+    if (profile) metadata.push('STAFF_NOTICE_PROFILE=' + profile);
     writeFileSync(join(directory, 'release.env'), metadata.join('\n') + '\n', { mode: 0o600 });
     writeFileSync(join(directory, 'web.env'), web + webMail, { mode: 0o600 });
     writeFileSync(join(directory, 'worker.env'), worker + workerMail, { mode: 0o600 });
@@ -312,16 +319,33 @@ describe('Saved mail release and rollback', () => {
 state=$1
 shift
 export LC_ALL=C
+STAFF_READY=true
 # These disposable fixtures exercise provider decisions without host root access.
+mv() { [ "$1" = '-Tf' ] || return 1; node --input-type=module -e 'import { renameSync } from "node:fs"; renameSync(process.argv[1], process.argv[2]);' "$2" "$3"; }
 stat() {
   if [[ $2 == %a ]]; then printf '700\n';
   elif [[ $4 == *.env ]]; then printf '0 600\n'; else printf '0 700\n'; fi
 }
 ensure_image() { return 0; }
-compose() { printf 'compose %s %s %s\n' "$(basename "$1")" "$2" "$3"; }
+compose() {
+  if [[ $3 == config && $4 == --hash ]]; then printf 'web %064d\n' 0; return; fi
+  printf 'compose %s %s %s\n' "$(basename "$1")" "$2" "$3";
+}
+service_container() { printf '%s\n' "fixture-$1"; }
+docker() {
+  case "$1" in
+    inspect)
+      if [[ $3 == *config-hash* ]]; then
+        if [[ $SAME_SAFE_CONFIG == true ]]; then printf '%064d\n' 0; else printf '%064d\n' 1; fi
+      else printf 'true|ghcr.io/jambo-finance/web@sha256:%064d\n' 0 | tr '0' 'a'; fi ;;
+    stop) printf 'stopped %s\n' "$2" >&2 ;;
+    exec) printf 'probe %s %s\n' "$2" "$5"; [[ $STAFF_READY != false ]] ;;
+    *) return 1 ;;
+  esac
+}
 check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
 ` + operation;
-    return spawnSync('bash', ['-euc', program, 'fixture', state, ...arguments_], { encoding: 'utf8' });
+    return spawnSync('bash', ['-euc', program, 'fixture', state, ...arguments_], { encoding: 'utf8', env: { ...process.env, SAME_SAFE_CONFIG: 'false' } });
   }
 
   test('saved SES and ZeptoMail snapshots validate under their own provider contracts', t => {
@@ -373,4 +397,101 @@ check_release() { printf 'accept %s pause=%s\n' "$(basename "$1")" "$2"; }
       assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
     });
   }
+
+  test('Staff and optional Push settings are scoped and require a compatible consumer', t => {
+    const state = fixture(t), vapid = createECDH('prime256v1');
+    // P-256 scalar 1 yields the canonical generator public key with a
+    // final base64url character outside the 64-byte tail alphabet.
+    const privateBytes = Buffer.alloc(32);
+    privateBytes[31] = 1;
+    vapid.setPrivateKey(privateBytes);
+    const publicKey = vapid.getPublicKey('base64url'), privateKey = privateBytes.toString('base64url');
+    assert.doesNotMatch(publicKey, /[AQgw]$/);
+    const pushPublic = 'STAFF_WEB_PUSH_ENABLED=true\nSTAFF_WEB_PUSH_PUBLIC_KEY=' + publicKey + '\n';
+    const pushWorker = pushPublic + 'STAFF_WEB_PUSH_PRIVATE_KEY=' + privateKey + '\nSTAFF_WEB_PUSH_SUBJECT=mailto:worker@example.com\n';
+    const cases = [
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + pushWorker, expected: true },
+      { profile: 'live', webMail: zeptomail + staffProducer + pushPublic, workerMail: zeptomail + staffConsumer + pushWorker, expected: true },
+      { profile: 'live', webMail: zeptomail + staffProducer },
+      { profile: 'live', webMail: zeptomail + staffConsumer, workerMail: zeptomail + staffConsumer },
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + 'GENERAL_SUPPORT_STAFF_NOTICES_ENABLED=false\n' },
+      { profile: 'bridge', workerMail: zeptomail + 'STAFF_NOTICE_DELIVERY_ENABLED=1\n' },
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + 'STAFF_NOTICE_DELIVERY_ENABLED=false\n' },
+      { profile: 'bridge', webMail: zeptomail + 'STAFF_WEB_PUSH_PRIVATE_KEY=' + privateKey + '\n', workerMail: zeptomail + staffConsumer },
+      { profile: 'live', webMail: zeptomail + staffProducer + pushPublic.replace(publicKey, 'wrong'), workerMail: zeptomail + staffConsumer + pushWorker },
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + pushWorker.replace('mailto:', 'https:') },
+      { profile: 'bridge', workerMail: zeptomail + staffConsumer + pushWorker.replace(privateKey, 'bad') },
+      { workerMail: zeptomail + staffConsumer },
+    ];
+    for (const [index, { expected = false, ...settings }] of cases.entries()) {
+      const directory = snapshot(state, 'staff-' + index, 'zeptomail', settings);
+      const result = run(state, 'check_saved_runtime "$1"', directory);
+      assert.equal(result.status, expected ? 0 : 1, `case ${index}: ${result.stderr}`);
+      assert.ok(!(result.stdout + result.stderr).includes(privateKey));
+    }
+  });
+
+  test('a failed Staff producer restores its exact two-queue bridge before serving Web', t => {
+    const state = fixture(t);
+    const bridge = snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+    const live = snapshot(state, 'live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
+    symlinkSync('releases/bridge', join(state, 'current'));
+    writeFileSync(join(state, 'pending'), 'bridge live none\n');
+    assert.equal(run(state, 'check_staff_transition "$1" "$2"', bridge, live).status, 0);
+    const result = run(state, 'recover_pending');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /compose bridge worker up\nprobe fixture-worker staff-ready\ncompose bridge web up\ncompose bridge nginx up/);
+    assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
+  });
+
+  test('Staff recovery refuses unsafe or unhealthy baselines and stops the interrupted Web', t => {
+    for (const failure of ['legacy', 'worker']) {
+      const state = fixture(t);
+      snapshot(state, 'baseline', 'zeptomail', failure === 'legacy' ? {} : { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+      snapshot(state, 'candidate', 'zeptomail', failure === 'legacy'
+        ? { profile: 'gated' } : { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
+      symlinkSync('releases/baseline', join(state, 'current'));
+      writeFileSync(join(state, 'pending'), 'baseline candidate none\n');
+      const result = run(state, 'STAFF_READY=false recover_pending');
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /stopped fixture-web/);
+      assert.doesNotMatch(result.stdout, /compose baseline web up/);
+      assert.equal(readFileSync(join(state, 'pending'), 'utf8'), 'baseline candidate none\n');
+      if (failure === 'worker') {
+        const retained = run(state, 'SAME_SAFE_CONFIG=true STAFF_READY=false recover_pending');
+        assert.equal(retained.status, 1, retained.stderr);
+        assert.doesNotMatch(retained.stderr, /stopped fixture-web/);
+        assert.equal(readFileSync(join(state, 'pending'), 'utf8'), 'baseline candidate none\n');
+      }
+    }
+  });
+
+  test('owner rollback recovery keeps both accepted snapshots and activates the exact bridge', t => {
+    const state = fixture(t);
+    snapshot(state, 'bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+    snapshot(state, 'live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
+    symlinkSync('releases/live', join(state, 'current'));
+    symlinkSync('releases/bridge', join(state, 'previous'));
+    writeFileSync(join(state, 'pending'), 'live bridge none staff-rollback\n');
+    const result = run(state, 'recover_pending && pointer current && pointer previous');
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /compose bridge worker up\nprobe fixture-worker staff-ready\ncompose bridge web up\ncompose bridge nginx up/);
+    assert.match(result.stdout, /\nbridge\nlive\n$/);
+    assert.throws(() => readFileSync(join(state, 'pending')), { code: 'ENOENT' });
+  });
+
+  test('Push is staged on a bridge before enabling its producer and the bridge settings survive rollback', t => {
+    const state = fixture(t), vapid = createECDH('prime256v1');
+    const publicKey = vapid.generateKeys('base64url');
+    const pushPublic = 'STAFF_WEB_PUSH_ENABLED=true\nSTAFF_WEB_PUSH_PUBLIC_KEY=' + publicKey + '\n';
+    const pushWorker = pushPublic + 'STAFF_WEB_PUSH_PRIVATE_KEY=' + vapid.getPrivateKey('base64url') + '\nSTAFF_WEB_PUSH_SUBJECT=mailto:worker@example.com\n';
+    const mailBridge = snapshot(state, 'mail-bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer });
+    const mailLive = snapshot(state, 'mail-live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer, workerMail: zeptomail + staffConsumer });
+    const pushBridge = snapshot(state, 'push-bridge', 'zeptomail', { profile: 'bridge', workerMail: zeptomail + staffConsumer + pushWorker });
+    const pushLive = snapshot(state, 'push-live', 'zeptomail', { profile: 'live', webMail: zeptomail + staffProducer + pushPublic, workerMail: zeptomail + staffConsumer + pushWorker });
+    for (const [from, to, accepted] of [[mailLive, pushLive, false], [mailBridge, pushLive, false], [mailBridge, pushBridge, true], [pushBridge, pushLive, true]]) {
+      const result = run(state, 'check_saved_runtime "$1" && check_saved_runtime "$2" && check_staff_transition "$1" "$2"', from, to);
+      assert.equal(result.status, accepted ? 0 : 1, result.stderr);
+    }
+  });
 });

@@ -29,3 +29,23 @@ export function requireLocale(value: string): 'en' | 'sw' {
   if (value !== 'en' && value !== 'sw') throw new Error('Unsupported mail locale.');
   return value;
 }
+
+/** Accept only known browser-issued HTTPS push endpoints. */
+export function staffPushEndpoint(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 2048) return null;
+  let url: URL;
+  try { url = new URL(value); } catch { return null; }
+  if (url.href !== value || url.protocol !== 'https:' || url.port || url.username || url.password || url.search || url.hash) return null;
+  const token = '[A-Za-z0-9_.~:+-]+';
+  if (url.hostname === 'fcm.googleapis.com' && new RegExp(`^/fcm/send/${token}$`).test(url.pathname)) return value;
+  if (url.hostname === 'updates.push.services.mozilla.com' && new RegExp(`^/wpush/v2/${token}$`).test(url.pathname)) return value;
+  if (/^(?:[a-z0-9-]+\.)+push\.apple\.com$/.test(url.hostname) && new RegExp(`^/${token}$`).test(url.pathname)) return value;
+  return null;
+}
+
+export function staffPushKey(value: unknown, size: 16 | 32 | 65): string | null {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{22,87}$/.test(value)) return null;
+  const bytes = Buffer.from(value, 'base64url');
+  return bytes.length === size && (size !== 65 || bytes[0] === 4)
+    && bytes.toString('base64url') === value ? value : null;
+}

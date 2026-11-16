@@ -65,6 +65,8 @@ export async function createGeneralSupportMailFixture() {
     await migrate(drizzle({ client: fixture.pool }), { migrationsFolder: prefix });
     const draft = await readFile(path.join(appDirectory, 'migrations/drafts/general-support.sql'), 'utf8');
     for (const statement of draft.split('--> statement-breakpoint').filter(part => part.trim())) await fixture.pool.query(statement);
+    const claims = await readFile(path.join(appDirectory, 'migrations/0016_general_support_claim_requests.sql'), 'utf8');
+    for (const statement of claims.split('--> statement-breakpoint').filter(part => part.trim())) await fixture.pool.query(statement);
     const { baseline, snapshot } = await currentGeneralSupportMailSnapshot();
     const statements = await generateMigration(baseline, snapshot);
     for (const statement of statements) {

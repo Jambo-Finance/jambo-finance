@@ -1,14 +1,17 @@
 import 'server-only';
 
-import { and, asc, eq, getTableColumns, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { user } from '../../database/authentication';
+import { generalSupportClaimRequest } from '../../database/general-support-claims';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { generalSupportEvent, generalSupportMessage, generalSupportStaffAccess, generalSupportTicket } from '../../database/general-support';
 import type { GeneralSupportAction } from '../../database/general-support';
 import type { Actor, GuestTicketProofProvider, OperationContext, SupportTransaction, Ticket, TicketContext } from './contracts';
 import { generalSupportAuthority } from './capabilities';
 import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportNotificationWriter } from './notifications';
+import { enqueueNewTicketMailboxNotice, listGeneralSupportStaffNotices, recordAssignedRequesterReply,
+  recordClaimOutcome, recordClaimRequested, recordStaffAssignment, staffNoticesEnabled } from './staff-notices';
 import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withStaffTicketRead } from './transactions';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
 
@@ -98,6 +101,7 @@ async function insertTicket(context: OperationContext, fields: { id?: string; re
     ...(context.actor.kind === 'user' ? { authorUserId: context.actor.userId } : { authorGuestId: context.actor.guestId }) }).returning();
   const event = await saveEvent({ ...context, ticket }, requestId, 'ticket.created', { revision: 1, messageId: message.id });
   await notify(context, { kind: 'received', eventId: event.id, ticket, locale });
+  await enqueueNewTicketMailboxNotice(context, ticket.id, event.id, locale);
   return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
 }
 async function appendReply(context: TicketContext, body: string, requestId: string, authorRole: ContributionRole, notify?: GeneralSupportNotificationWriter) {
@@ -118,6 +122,7 @@ async function appendReply(context: TicketContext, body: string, requestId: stri
     ...(context.actor.kind === 'user' ? { authorUserId: context.actor.userId } : { authorGuestId: context.actor.guestId }) }).returning();
   const event = await saveEvent(context, requestId, 'message.created', { revision: ticket.revision, messageId: message.id });
   if (notify) await notify(context, { kind: 'staff-reply', eventId: event.id, ticket });
+  if (authorRole === 'requester' || authorRole === 'guest') await recordAssignedRequesterReply(context, event.id);
   return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
 }
 type ConversationContext = Pick<TicketContext, 'transaction' | 'ticket'>;
@@ -185,9 +190,55 @@ async function transition(context: TicketContext, requestId: string, expectedRev
     resolvedAt: action === 'ticket.resolved' ? sql`clock_timestamp()` : null, revision: expectedRevision + 1,
     updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, context.ticket.id));
   const event = await saveEvent(context, requestId, action, { revision: expectedRevision + 1 });
-  if (notify && action === 'ticket.resolved') await notify(context, { kind: 'resolved', eventId: event.id, ticket: context.ticket });
+  if (action === 'ticket.resolved') {
+    await closePendingClaims(context);
+    await notify?.(context, { kind: 'resolved', eventId: event.id, ticket: context.ticket });
+  }
   return actionReceipt(event);
 }
+type Claim = typeof generalSupportClaimRequest.$inferSelect;
+const claim = generalSupportClaimRequest;
+
+function claimReceipt(row: Claim) {
+  return { claimId: row.id, ticketId: row.ticketId, state: row.state };
+}
+
+function claimRequestReceipt(claimId: string, ticketId: string) {
+  return { claimId, ticketId, initialState: 'pending' as const };
+}
+
+async function findClaimDecision(context: TicketContext, actorUserId: string, requestId: string) {
+  const [row] = await context.transaction.select({ id: claim.id }).from(claim).where(and(
+    eq(claim.ticketId, context.ticket.id), eq(claim.decidedByUserId, actorUserId), eq(claim.decisionRequestId, requestId),
+  ));
+  return row;
+}
+
+async function closePendingClaims(context: TicketContext, assignedUserId?: string) {
+  const close = context.transaction.update(claim).set({ state: 'superseded', decidedAt: sql`clock_timestamp()` })
+    .where(and(eq(claim.ticketId, context.ticket.id), eq(claim.state, 'pending')));
+  if (!staffNoticesEnabled()) { await close; return; }
+  const superseded = await close.returning();
+  for (const row of superseded) {
+    if (row.requesterUserId !== assignedUserId) await recordClaimOutcome(context, { ...row, state: 'superseded' });
+  }
+}
+
+async function assignCurrentTicket(context: TicketContext, targetUserId: string,
+  target: { role: 'admin' | 'staff'; revision: number; membershipRevision: number }, requestId: string,
+) {
+  const next = context.ticket.revision + 1;
+  await context.assertAccess();
+  await context.transaction.update(generalSupportTicket).set({
+    assigneeUserId: targetUserId, assigneeRole: target.role, assigneeStaffRevision: target.revision,
+    assigneeMembershipRevision: target.membershipRevision, revision: next, updatedAt: sql`clock_timestamp()`,
+  }).where(eq(generalSupportTicket.id, context.ticket.id));
+  return saveEvent(context, requestId, 'ticket.assigned', {
+    revision: next, targetStaffUserId: targetUserId, targetStaffRevision: target.revision,
+    targetMembershipRevision: target.membershipRevision,
+  });
+}
+
 function staffPage(value: unknown) {
   const input = inputObject(value, ['afterUserId', 'limit']), limit = input.limit ?? 25;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) invalidInput();
@@ -200,6 +251,7 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
   const guestProof = options.guestProof;
   const notify = options.notifications ?? enqueueGeneralSupportNotice;
   return {
+    listStaffNotices: listGeneralSupportStaffNotices,
     async createTicket(headers: Headers, value: unknown) {
       const input = inputObject(value, ['subject', 'body', 'requestId', 'expectedViewerUserId']);
       const subject = boundedText(input.subject, 512), body = boundedText(input.body, 32768), requestId = uuid(input.requestId);
@@ -232,14 +284,40 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
       });
     },
     async listStaffTickets(headers: Headers, value: unknown) {
-      const input = pageInput(value);
+      const filters = inputObject(value, ['afterId', 'limit', 'queue']);
+      const input = pageInput({ afterId: filters.afterId, limit: filters.limit });
+      const queue = filters.queue ?? 'all';
+      if (queue !== 'all' && queue !== 'active' && queue !== 'available' && queue !== 'myWork' && queue !== 'myRequests' && queue !== 'needsApproval') invalidInput();
       return withAccount(headers, { mode: 'staff' }, async context => {
         const staff = requireStaff(context);
+        if ((queue === 'needsApproval' && staff.role !== 'admin') || (queue === 'myRequests' && staff.role !== 'staff')) accessDenied();
+        // A ticket can leave a queue between pages. Its ID remains a valid
+        // cursor in the admitted General Support collection.
         if (input.afterId && !(await context.transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
           .where(eq(generalSupportTicket.id, input.afterId)))[0]) accessDenied();
-        const rows = await context.transaction.select().from(generalSupportTicket).where(input.afterId
+        const available = and(eq(generalSupportTicket.status, 'open'), isNull(generalSupportTicket.assigneeUserId));
+        const pending = and(eq(claim.ticketId, generalSupportTicket.id), eq(claim.state, 'pending'));
+        const scope = {
+          all: undefined,
+          active: eq(generalSupportTicket.status, 'open'),
+          available,
+          myWork: and(eq(generalSupportTicket.status, 'open'), eq(generalSupportTicket.assigneeUserId, context.actor.userId),
+            eq(generalSupportTicket.assigneeStaffRevision, staff.revision), eq(generalSupportTicket.assigneeMembershipRevision, staff.membershipRevision)),
+          myRequests: and(available, sql`EXISTS (SELECT 1 FROM ${claim} WHERE ${pending}
+            AND ${claim.requesterUserId} = ${context.actor.userId} AND ${claim.staffRevision} = ${staff.revision}
+            AND ${claim.membershipRevision} = ${staff.membershipRevision})`),
+          needsApproval: and(available, sql`EXISTS (SELECT 1 FROM ${claim}
+            JOIN ${generalSupportStaffAccess} ON ${generalSupportStaffAccess.userId} = ${claim.requesterUserId}
+            JOIN ${workspaceMembership} ON ${workspaceMembership.userId} = ${claim.requesterUserId}
+            WHERE ${pending} AND ${generalSupportStaffAccess.status} = 'active'
+              AND ${generalSupportStaffAccess.revision} = ${claim.staffRevision}
+              AND ${generalSupportStaffAccess.membershipRevision} = ${claim.membershipRevision}
+              AND ${workspaceMembership.revision} = ${claim.membershipRevision}
+              AND ${workspaceMembership.state} = 'active' AND ${workspaceMembership.role} = 'staff')`),
+        }[queue];
+        const rows = await context.transaction.select().from(generalSupportTicket).where(and(scope, input.afterId
           ? sql`(${generalSupportTicket.createdAt},${generalSupportTicket.id}) >
-            (SELECT created_at,id FROM general_support_ticket WHERE id=${input.afterId})` : undefined)
+            (SELECT created_at,id FROM general_support_ticket WHERE id=${input.afterId})` : undefined))
           .orderBy(asc(generalSupportTicket.createdAt), asc(generalSupportTicket.id)).limit(input.limit + 1);
         const tickets = await ticketDtos(context.transaction, rows.slice(0, input.limit));
         return { staff, tickets, nextAfterId: rows.length > input.limit ? tickets.at(-1)!.id : null };
@@ -247,7 +325,7 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
     },
     async listAssignableStaff(headers: Headers, value: unknown) {
       const input = staffPage(value);
-      return withAccount(headers, { mode: 'staff' }, async context => {
+      return withAccount(headers, { mode: 'admin' }, async context => {
         const candidates = await context.transaction.select({ membership: workspaceMembership, approval: generalSupportStaffAccess, fullName: user.name })
           .from(workspaceMembership).innerJoin(user, eq(user.id, workspaceMembership.userId))
           .leftJoin(generalSupportStaffAccess, eq(generalSupportStaffAccess.userId, workspaceMembership.userId))
@@ -276,7 +354,7 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
       return withStaffTicketRead(headers, async context => {
         const staff = context.authority;
         const permissions = (ticket: Ticket) => ({ requester: false, staffRevision: staff.revision,
-          membershipRevision: staff.membershipRevision, assign: true, resolve: staff.role === 'admin'
+          membershipRevision: staff.membershipRevision, assign: staff.role === 'admin', resolve: staff.role === 'admin'
             || (ticket.assigneeUserId === context.binding.userId && ticket.assigneeStaffRevision === staff.revision
               && ticket.assigneeMembershipRevision === staff.membershipRevision) });
         if (input.after !== undefined) {
@@ -315,27 +393,154 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
         return appendReply(context, body, requestId, staff.role, notify);
       });
     },
+    async listTicketClaims(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'afterId', 'limit', 'pendingOnly']);
+      const ticketId = uuid(input.ticketId), { afterId, limit } = pageInput({ afterId: input.afterId, limit: input.limit });
+      if (input.pendingOnly !== undefined && typeof input.pendingOnly !== 'boolean') invalidInput();
+      return withAccountTicket(headers, ticketId, { write: false, mode: 'staff' }, async context => {
+        const authority = requireStaff(context);
+        const scope = and(eq(claim.ticketId, ticketId), authority.role === 'admin' ? undefined : and(
+            eq(claim.requesterUserId, context.actor.userId), eq(claim.staffRevision, authority.revision),
+            eq(claim.membershipRevision, authority.membershipRevision),
+          ));
+        if (afterId && !(await context.transaction.select({ id: claim.id }).from(claim)
+          .where(and(scope, eq(claim.id, afterId))))[0]) accessDenied();
+        const rows = await context.transaction.select().from(claim)
+          .where(and(scope, input.pendingOnly === true ? eq(claim.state, 'pending') : undefined,
+            afterId ? sql`(${claim.createdAt},${claim.id}) <
+              (SELECT created_at,id FROM general_support_claim_request WHERE id=${afterId})` : undefined))
+          .orderBy(desc(claim.createdAt), desc(claim.id)).limit(limit + 1);
+        const page = rows.slice(0, limit);
+        const people = authority.role === 'admin' ? await names(context.transaction, page.map(row => row.requesterUserId)) : null;
+        const pendingUsers = people ? page.filter(row => row.state === 'pending').map(row => row.requesterUserId) : [];
+        const eligible = pendingUsers.length ? await context.transaction.select({ userId: generalSupportStaffAccess.userId,
+          staffRevision: generalSupportStaffAccess.revision, membershipRevision: workspaceMembership.revision })
+          .from(generalSupportStaffAccess).innerJoin(workspaceMembership, and(
+            eq(workspaceMembership.userId, generalSupportStaffAccess.userId), eq(workspaceMembership.state, 'active'),
+            eq(workspaceMembership.role, 'staff'), eq(workspaceMembership.revision, generalSupportStaffAccess.membershipRevision),
+          )).where(and(inArray(generalSupportStaffAccess.userId, pendingUsers), eq(generalSupportStaffAccess.status, 'active'))) : [];
+        const grants = new Map(eligible.map(grant => [grant.userId, grant]));
+        return { claims: page.map(row => {
+          const grant = grants.get(row.requesterUserId);
+          return { ...claimReceipt(row), requestedAt: row.createdAt.toISOString(),
+            ...(people ? { requester: { userId: row.requesterUserId, fullName: people.get(row.requesterUserId) ?? null },
+              eligibleToApprove: row.state === 'pending' && context.ticket.status === 'open' && context.ticket.assigneeUserId === null
+                && grant?.staffRevision === row.staffRevision && grant.membershipRevision === row.membershipRevision,
+            } : {}),
+          };
+        }), nextAfterId: rows.length > limit ? page.at(-1)!.id : null };
+      });
+    },
+    async requestClaim(headers: Headers, value: unknown) {
+      const { ticketId, requestId, expectedRevision, expectedViewerUserId, staffRevision, membershipRevision } = transitionInput(value, true);
+      return withAccountTicket(headers, ticketId, { write: true, mode: 'staff', expectedViewerUserId }, async context => {
+        const staff = requireStaff(context, staffRevision, membershipRevision);
+        if (staff.role !== 'staff') accessDenied();
+        const own = and(eq(claim.ticketId, ticketId), eq(claim.requesterUserId, context.actor.userId));
+        const [previous] = await context.transaction.select().from(claim).where(and(own, eq(claim.requestId, requestId)));
+        if (previous) {
+          if (previous.staffRevision !== staff.revision || previous.membershipRevision !== staff.membershipRevision) accessDenied();
+          if (previous.requestedTicketRevision !== expectedRevision) changed('REQUEST_KEY_REUSED');
+          return claimRequestReceipt(previous.id, ticketId);
+        }
+        requireExpectedRevision(context.ticket, expectedRevision);
+        if (context.ticket.status !== 'open' || context.ticket.assigneeUserId !== null) changed();
+        const [pending] = await context.transaction.select().from(claim).where(and(own, eq(claim.state, 'pending')));
+        if (pending) {
+          if (pending.staffRevision === staff.revision && pending.membershipRevision === staff.membershipRevision) changed();
+          await context.transaction.update(claim).set({ state: 'superseded', decidedAt: sql`clock_timestamp()` })
+            .where(eq(claim.id, pending.id));
+        }
+        // Drizzle's generated INSERT names every column, including decision
+        // columns. Name the request columns explicitly to keep the grant narrow.
+        const inserted = await context.transaction.execute<{ id: string }>(sql`
+          INSERT INTO general_support_claim_request(ticket_id, requester_user_id, staff_revision, membership_revision,
+            requested_ticket_revision, request_id, request_session_id)
+          VALUES(${ticketId}, ${context.actor.userId}, ${staff.revision}, ${staff.membershipRevision}, ${expectedRevision},
+            ${requestId}, ${context.actor.sessionId})
+          RETURNING id`);
+        await recordClaimRequested(context, inserted.rows[0].id);
+        return claimRequestReceipt(inserted.rows[0].id, ticketId);
+      });
+    },
+    async claimForSelf(headers: Headers, value: unknown) {
+      const { ticketId, requestId, expectedRevision, expectedViewerUserId, staffRevision, membershipRevision } = transitionInput(value, true);
+      return withAccountTicket(headers, ticketId, { write: true, mode: 'admin', expectedViewerUserId }, async context => {
+        const staff = requireStaff(context, staffRevision, membershipRevision);
+        if (await findClaimDecision(context, context.actor.userId, requestId)) changed('REQUEST_KEY_REUSED');
+        const previous = await previousEvent(context, requestId, 'ticket.assigned');
+        if (previous) {
+          if (previous.targetStaffUserId !== context.actor.userId || previous.previousRevision !== expectedRevision
+            || previous.targetStaffRevision !== staff.revision || previous.targetMembershipRevision !== staff.membershipRevision) changed('REQUEST_KEY_REUSED');
+          return actionReceipt(previous);
+        }
+        requireExpectedRevision(context.ticket, expectedRevision);
+        if (context.ticket.status !== 'open' || context.ticket.assigneeUserId !== null) changed();
+        const event = await assignCurrentTicket(context, context.actor.userId, staff, requestId);
+        await closePendingClaims(context);
+        return actionReceipt(event);
+      });
+    },
+    async decideClaim(headers: Headers, value: unknown) {
+      const input = inputObject(value, ['ticketId', 'claimId', 'requestId', 'expectedRevision', 'expectedViewerUserId',
+        'staffRevision', 'membershipRevision', 'targetUserId', 'decision']);
+      const ticketId = uuid(input.ticketId), claimId = uuid(input.claimId), requestId = uuid(input.requestId);
+      const expectedRevision = revision(input.expectedRevision), targetUserId = accountId(input.targetUserId);
+      const version = staffVersion(input), decision = input.decision;
+      if (decision !== 'approved' && decision !== 'declined') invalidInput();
+      return withAccountTicket(headers, ticketId, {
+        write: true, mode: 'admin', expectedViewerUserId: viewer(input), targetStaffUserId: targetUserId,
+      }, async context => {
+        requireStaff(context, version.staffRevision, version.membershipRevision);
+        const [row] = await context.transaction.select().from(claim)
+          .where(and(eq(claim.ticketId, ticketId), eq(claim.id, claimId), eq(claim.requesterUserId, targetUserId)));
+        if (!row) accessDenied();
+        const previous = await findClaimDecision(context, context.actor.userId, requestId);
+        if (previous) {
+          if (previous.id !== claimId || row.state !== decision || row.decisionTicketRevision !== expectedRevision) changed('REQUEST_KEY_REUSED');
+          return claimReceipt(row);
+        }
+        const [interveningEvent] = await context.transaction.select({ id: generalSupportEvent.id }).from(generalSupportEvent)
+          .where(and(eq(generalSupportEvent.ticketId, ticketId), eventActor(context.actor), eq(generalSupportEvent.requestId, requestId)));
+        if (interveningEvent) changed('REQUEST_KEY_REUSED');
+        requireExpectedRevision(context.ticket, expectedRevision);
+        if (row.state !== 'pending' || context.ticket.status !== 'open' || context.ticket.assigneeUserId !== null) changed();
+        if (decision === 'approved') {
+          const target = context.authorities.get(targetUserId);
+          if (!target || target.role !== 'staff' || target.revision !== row.staffRevision
+            || target.membershipRevision !== row.membershipRevision) changed();
+          await assignCurrentTicket(context, targetUserId, target, requestId);
+        }
+        const [decided] = await context.transaction.update(claim).set({
+          state: decision, decidedByUserId: context.actor.userId, decisionSessionId: context.actor.sessionId,
+          decisionRequestId: requestId, decisionTicketRevision: expectedRevision, decidedAt: sql`clock_timestamp()`,
+        }).where(eq(claim.id, claimId)).returning();
+        await recordClaimOutcome(context, { ...decided, state: decision });
+        if (decision === 'approved') await closePendingClaims(context);
+        return claimReceipt(decided);
+      });
+    },
     async assignTicket(headers: Headers, value: unknown) {
       const input = inputObject(value, ['ticketId', 'requestId', 'expectedRevision', 'staffRevision', 'membershipRevision',
         'targetUserId', 'targetStaffRevision', 'targetMembershipRevision', 'expectedViewerUserId']);
       const ticketId = uuid(input.ticketId), requestId = uuid(input.requestId), expectedRevision = revision(input.expectedRevision), version = staffVersion(input);
       const targetUserId = accountId(input.targetUserId), targetStaffRevision = revision(input.targetStaffRevision), targetMembershipRevision = revision(input.targetMembershipRevision);
-      return withAccountTicket(headers, ticketId, { write: true, mode: 'staff', targetStaffUserId: targetUserId, expectedViewerUserId: viewer(input) }, async context => {
+      return withAccountTicket(headers, ticketId, { write: true, mode: 'admin', targetStaffUserId: targetUserId, expectedViewerUserId: viewer(input) }, async context => {
         requireStaff(context, version.staffRevision, version.membershipRevision);
         const target = context.authorities.get(targetUserId);
         if (!target || target.revision !== targetStaffRevision || target.membershipRevision !== targetMembershipRevision) accessDenied();
+        if (await findClaimDecision(context, context.actor.userId, requestId)) changed('REQUEST_KEY_REUSED');
         const previous = await previousEvent(context, requestId, 'ticket.assigned');
         if (previous) {
           if (previous.previousRevision !== expectedRevision || previous.targetStaffUserId !== targetUserId
             || previous.targetStaffRevision !== targetStaffRevision || previous.targetMembershipRevision !== targetMembershipRevision) changed('REQUEST_KEY_REUSED');
           return actionReceipt(previous);
         }
-        requireExpectedRevision(context.ticket, expectedRevision); await context.assertAccess();
-        await context.transaction.update(generalSupportTicket).set({ assigneeUserId: targetUserId, assigneeRole: target.role,
-          assigneeStaffRevision: targetStaffRevision, assigneeMembershipRevision: targetMembershipRevision,
-          revision: expectedRevision + 1, updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, ticketId));
-        return actionReceipt(await saveEvent(context, requestId, 'ticket.assigned', { revision: expectedRevision + 1,
-          targetStaffUserId: targetUserId, targetStaffRevision, targetMembershipRevision }));
+        requireExpectedRevision(context.ticket, expectedRevision);
+        const event = await assignCurrentTicket(context, targetUserId, target, requestId);
+        await closePendingClaims(context, targetUserId);
+        await recordStaffAssignment(context, event.id, { ...target, userId: targetUserId });
+        return actionReceipt(event);
       });
     },
     async resolveTicket(headers: Headers, value: unknown) {

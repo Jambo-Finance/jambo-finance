@@ -18,6 +18,7 @@
   "saving": "Inahifadhi…",
   "loadMore": "Onyesha zaidi",
   "earlierMessages": "Ujumbe zaidi",
+  "requestDetails": "Maelezo ya ombi",
   "back": "Rudi kwenye maombi",
   "empty": "Hakuna maombi ya msaada bado.",
   "select": "Chagua ombi ili kusoma ujumbe wake.",
@@ -59,5 +60,7 @@
   "suspended": "Hana ruhusa",
   "noStaff": "Hakuna wafanyakazi wa kuonyesha.",
   "member": "Mfanyakazi",
-  "actions": "Hatua"
+  "actions": "Hatua",
+  "queue": {"active": "Maombi yaliyo wazi", "filter": "Chuja maombi ya msaada", "all": "Maombi yote", "available": "Hayajapangiwa mhudumu", "needsApproval": "Yanahitaji idhini", "myRequests": "Maombi yangu yanayosubiri idhini", "myWork": "Kazi nilizopewa", "empty": "Hakuna maombi hapa."},
+  "claim": {"title": "Maombi ya kushughulikia kazi", "self": "Lishughulikie mwenyewe", "request": "Omba kulishughulikia", "approve": "Idhinisha", "decline": "Kataa", "pending": "Linasubiri idhini", "approved": "Ombi lako limeidhinishwa", "declined": "Ombi lako limekataliwa", "superseded": "Ombi lako la kushughulikia kazi hii halisubiri idhini tena.", "noLongerEligible": "Mfanyakazi huyu hana tena ruhusa ya kushughulikia ombi hili.", "empty": "Hakuna maombi yanayosubiri idhini.", "unavailable": "Hatukuweza kupakia maombi ya kushughulikia kazi."}
 }

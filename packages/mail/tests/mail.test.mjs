@@ -3,7 +3,8 @@ import { Buffer } from 'node:buffer';
 import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
-import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, replayDelivery } from '../dist/queue.js';
+import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
+  replayDelivery, StaffPushTestRateLimitError } from '../dist/queue.js';
 import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
 
@@ -28,6 +29,42 @@ const input = {
 const action = `${input.origin}/${input.locale}/account/tax-filing-cases/${input.taxFilingCaseId}/conversation`;
 const rendered = { subject: 'Synthetic public reply', html: `<p>Private public reply &lt;script&gt;</p><a href="${action}">Open</a>`,
   text: `Private public reply <script>\n${action}` };
+
+test('one Staff notice produces ID-only channel jobs and test replay respects the device budget', async () => {
+  const rows = new Map(), jobs = [];
+  const db = { async executeSql(sql, values) {
+    if (sql.startsWith('INSERT INTO staff_notice_delivery')) {
+      const [id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale] = values;
+      if (rows.has(id)) return { rows: [] };
+      rows.set(id, { notice_id, test_request_id, channel, subscription_id, recipient_email, locale });
+      return { rows: [{ id }] };
+    }
+    if (sql.startsWith('SELECT notice_id')) return { rows: [rows.get(values[0])] };
+    if (sql.startsWith('SELECT 1 FROM staff_notice_delivery')) {
+      const [subscription, request] = values;
+      const tests = [...rows.values()].filter(row => row.subscription_id === subscription && row.test_request_id);
+      return { rows: tests.length && !tests.some(row => row.test_request_id === request) ? [{}] : [] };
+    }
+    if (sql.startsWith('INSERT INTO application_jobs.job')) {
+      const [id, queue, data, retries] = values;
+      jobs.push({ id, queue, data: JSON.parse(data), retries });
+      return { rows: [{ id }] };
+    }
+    throw new Error('Unexpected Staff notice fixture query.');
+  } };
+  const subscriptionId = input.taxFilingCaseId;
+  const notice = { noticeId: input.deliveryId, locale: 'en', recipientEmail: input.recipientEmail,
+    subscriptions: [{ id: subscriptionId, locale: 'sw' }] };
+  await enqueueGeneralSupportStaffNotice(db, notice);
+  await enqueueGeneralSupportStaffNotice(db, notice);
+  assert.equal(jobs.length, 2);
+  assert.ok(jobs.every(({ id, queue, retries, data }) => queue === 'application-staff-notice' && retries === 2
+    && JSON.stringify(data) === JSON.stringify({ deliveryId: id })));
+  const test = { subscriptionId, requestId: input.messageId, locale: 'sw' };
+  assert.equal(await enqueueStaffPushTest(db, test), await enqueueStaffPushTest(db, test));
+  await assert.rejects(enqueueStaffPushTest(db, { ...test, requestId: input.deliveryId }), StaffPushTestRateLimitError);
+  assert.equal(jobs.length, 3);
+});
 function context(changes = {}) {
   return { id: input.deliveryId, sourceId: caseReplySourceId(input.messageId, input.recipientUserId),
     taxFilingCaseId: input.taxFilingCaseId, caseMessageId: input.messageId, requesterUserId: input.recipientUserId,

@@ -44,5 +44,13 @@
     "cta": "Fungua ombi la msaada",
     "advisory": "Taarifa za wateja zibaki kwenye sehemu ya kazi ya wafanyakazi.",
     "footer": "Timu ya Jambo Finance."
+  },
+  "staffNotices": {
+    "claim-requested": "Kuna ombi la kujipangia kazi linalohitaji uamuzi",
+    "claim-approved": "Ombi lako la kujipangia kazi limeidhinishwa",
+    "claim-declined": "Ombi lako la kujipangia kazi limekataliwa",
+    "claim-superseded": "Ombi lako la kujipangia kazi halisubiri uamuzi tena",
+    "assigned": "Umepangiwa ombi la msaada",
+    "requester-reply": "Mteja amejibu kwenye ombi la msaada ulilopangiwa"
   }
 }

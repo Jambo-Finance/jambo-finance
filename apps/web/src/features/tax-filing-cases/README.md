@@ -356,11 +356,11 @@ The link requires the recipient's current Jambo Finance sign-in and Case access.
 The first author's current case email preference selects English or Tanzanian
 Swahili, with English fallback. Client copies keep their own delivery state.
 
-The schema change is a [migration draft](../../../migrations/drafts/case-support-queue-notice.sql).
-Register it after the selected mail migration chain, verify the compatible
-worker and feedback path, and expose the Web-only flag in release configuration
-before activation. Keep the flag off during rollback and account for queued or
-held notices before reverting to an older worker. The existing `pnpm test cases
+[Migration 0018](../../../migrations/0018_case_support_queue_notice.sql) adds
+the Case notice after the two-queue bridge. Verify the matching worker and
+feedback path before enabling the Web-only flag. Leave both shared alert
+producers off for the release rehearsal. Keep the Case flag off during
+rollback and account for queued or held notices before reverting to an older worker. The existing `pnpm test cases
 notifications` section uses an owned PostgreSQL fixture and fake transport.
 
 ## Verification

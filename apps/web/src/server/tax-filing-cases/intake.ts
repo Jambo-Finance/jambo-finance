@@ -2,7 +2,7 @@ import 'server-only';
 
 import { createHash, randomUUID } from 'node:crypto';
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, asc, eq, inArray, sql, type SQL } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit-events';
 import { user } from '../../database/authentication';
 import { taxFilingCaseIntake, taxFilingCaseIntakeCommand } from '../../database/tax-filing-case-intake';
@@ -248,7 +248,7 @@ export async function listOwnDashboardDrafts(transaction: TaxFilingCaseTransacti
 
 async function summarizeLockedDrafts(transaction: TaxFilingCaseTransaction, binding: CurrentSessionBinding,
   candidates: readonly { id: string }[], assertAccess: (check: SQL<boolean>) => Promise<unknown>,
-  includeProgress: boolean): Promise<IntakeListResult> {
+  includeProgress: boolean, lockedCases?: readonly FilingRow[]): Promise<IntakeListResult> {
   const ids = candidates.map(row => row.id);
   const caseIds = inArray(taxFilingCase.id, ids);
   const ownsAllDrafts = sql<boolean>`(SELECT count(*) FROM ${taxFilingCase}
@@ -256,7 +256,7 @@ async function summarizeLockedDrafts(transaction: TaxFilingCaseTransaction, bind
 
   // Acquire case locks first in ID order. Check ownership on a fresh snapshot
   // after the wait because the candidate query may have seen an older grant.
-  const cases = await transaction.select({ id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt })
+  const cases = lockedCases ?? await transaction.select({ id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt })
     .from(taxFilingCase).where(caseIds).orderBy(asc(taxFilingCase.id)).for('share');
   await assertAccess(ownsAllDrafts);
   if (cases.length !== ids.length) forbidden();
@@ -295,22 +295,30 @@ export function parseIntakeOpenInput(value: unknown): IntakeOpenInput {
   return {};
 }
 
-/** Choose from one bounded snapshot and lock only the selected case. */
-async function lockSelectedIntakeCandidate(actor: ActorContext, preferredId: string | undefined) {
+/** Take the selected lock or the retained guard's ordered chooser locks. */
+async function lockIntakeCandidates(actor: IntakeActor, preferredId: string | undefined) {
   const { transaction } = actor;
   const candidates = transaction.$with('intake_candidate_ids').as(transaction
     .select({ id: taxFilingCase.id, createdAt: taxFilingCase.createdAt }).from(taxFilingCase)
     .where(ownDraftPredicate(actor.actor.userId)).orderBy(asc(taxFilingCase.createdAt), asc(taxFilingCase.id)).limit(51));
-  const selectedId = sql<string>`(SELECT CASE
-    WHEN count(*) = 1 THEN (array_agg(${candidates.id}))[1]
-    WHEN count(*) <= 50 THEN (array_agg(${candidates.id}) FILTER (WHERE ${candidates.id} = ${preferredId ?? null}::uuid))[1]
-    END FROM ${candidates})`;
-  const selected = transaction.$with('intake_locked_candidate').as(transaction
+  const selection = transaction.$with('intake_candidate_selection').as(transaction.select({
+    selectedId: sql<string | null>`CASE
+      WHEN count(*) = 1 THEN (array_agg(${candidates.id}))[1]
+      WHEN count(*) <= 50 THEN (array_agg(${candidates.id}) FILTER (WHERE ${candidates.id} = ${preferredId ?? null}::uuid))[1]
+      END`.as('selected_id'),
+    boundedChooser: sql<boolean>`count(*) BETWEEN 2 AND 50`.as('bounded_chooser'),
+  }).from(candidates));
+  const chooserCase = actor.assertCurrentDraftAccess
+    ? and(isNull(selection.selectedId), selection.boundedChooser)
+    : undefined;
+  const locked = transaction.$with('intake_locked_candidate').as(transaction
     .select({ id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt }).from(taxFilingCase)
-    .where(eq(taxFilingCase.id, selectedId)).for('share', { of: taxFilingCase }));
-  const rows = await transaction.with(candidates, selected)
-    .select({ id: candidates.id, createdAt: candidates.createdAt, filing: { id: selected.id, updatedAt: selected.updatedAt } })
-    .from(candidates).leftJoin(selected, eq(selected.id, candidates.id))
+    .innerJoin(candidates, eq(candidates.id, taxFilingCase.id))
+    .crossJoin(selection).where(or(eq(taxFilingCase.id, selection.selectedId), chooserCase))
+    .orderBy(asc(taxFilingCase.id)).for('share', { of: taxFilingCase }));
+  const rows = await transaction.with(candidates, selection, locked)
+    .select({ id: candidates.id, createdAt: candidates.createdAt, filing: { id: locked.id, updatedAt: locked.updatedAt } })
+    .from(candidates).leftJoin(locked, eq(locked.id, candidates.id))
     .orderBy(asc(candidates.createdAt), asc(candidates.id));
   if (rows.length > 50) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
   return rows;
@@ -318,7 +326,7 @@ async function lockSelectedIntakeCandidate(actor: ActorContext, preferredId: str
 
 export async function openIntakeInTransaction(actor: IntakeActor, input: IntakeOpenInput): Promise<IntakeOpenResult> {
   if (input.exactTaxFilingCaseId) return { kind: 'selected', ...await readSelectedDraft(actor, input.exactTaxFilingCaseId) };
-  const drafts = await lockSelectedIntakeCandidate(actor, input.preferredTaxFilingCaseId);
+  const drafts = await lockIntakeCandidates(actor, input.preferredTaxFilingCaseId);
   const selected = drafts.find(draft => draft.id === input.preferredTaxFilingCaseId) ?? (drafts.length === 1 ? drafts[0] : undefined);
   if (selected) {
     // Selection does not grant access. Use a fresh snapshot after the lock
@@ -327,7 +335,8 @@ export async function openIntakeInTransaction(actor: IntakeActor, input: IntakeO
     return { kind: 'selected', viewerUserId: actor.actor.userId, intake: await readIntake(context, false) };
   }
   const summaries = drafts.length && actor.assertCurrentDraftAccess
-    ? await summarizeLockedDrafts(actor.transaction, actor.actor, drafts, actor.assertCurrentDraftAccess, false)
+    ? await summarizeLockedDrafts(actor.transaction, actor.actor, drafts, actor.assertCurrentDraftAccess, false,
+      drafts.flatMap(draft => draft.filing ? [draft.filing] : []))
     : await summarizeDrafts(actor, drafts, false);
   return { kind: 'chooser', ...summaries };
 }

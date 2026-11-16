@@ -22,6 +22,14 @@ export type SupportNoticeInput = Readonly<{
 
 export type SupportQueueNoticeInput = Pick<SupportNoticeInput, 'deliveryId' | 'eventId' | 'ticketId' | 'locale' | 'origin'>;
 
+export type StaffNoticeKind = 'claim-requested' | 'claim-approved' | 'claim-declined' | 'claim-superseded' | 'assigned' | 'requester-reply';
+export type StaffNoticeDeliveryInput = Readonly<{
+  noticeId: string;
+  recipientEmail: string | null;
+  locale: MailLocale;
+  subscriptions: readonly Readonly<{ id: string; locale: MailLocale }>[];
+}>;
+export type StaffPushTestInput = Readonly<{ subscriptionId: string; requestId: string; locale: MailLocale }>;
 export type CaseSupportQueueNoticeInput = Readonly<{
   taxFilingCaseId: string; messageId: string; locale: MailLocale; origin: string;
 }>;
@@ -53,4 +61,6 @@ export type DeliveryOutcome = Readonly<{
 
 export const deliveryQueueName = 'application-mail';
 export const deliveryMaximumAttempts = 6;
+export const staffNoticeQueueName = 'application-staff-notice';
+export const staffNoticeMaximumAttempts = 3;
 export const deliveryReviewReason = 'provider-acceptance-uncertain';

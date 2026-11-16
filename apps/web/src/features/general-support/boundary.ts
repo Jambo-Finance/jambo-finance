@@ -1,4 +1,4 @@
-import type { Binding } from './contracts';
+import type { Binding, StaffQueue } from './contracts';
 import type { GeneralSupportController } from './controller';
 
 export type SupportParent = {
@@ -13,7 +13,7 @@ type Visibility = { hidden: boolean; addEventListener(type: 'visibilitychange', 
 
 /** Synchronous parent subscription; no credentials or admission are cached here. */
 export function connectGeneralSupportBoundary(parent: SupportParent, module: GeneralSupportController,
-  ticketId?: string, visibility?: Visibility) {
+  ticketId?: string, visibility?: Visibility, queue?: StaffQueue) {
   let lastKey: string | null = null, stopped = false, awaitingParentConcealment = visibility?.hidden ?? false;
   function conceal() {
     if (lastKey === null) return;
@@ -29,7 +29,7 @@ export function connectGeneralSupportBoundary(parent: SupportParent, module: Gen
     if (key === lastKey) return;
     lastKey = key;
     module.conceal();
-    if (!stopped && lastKey === key) void module.open(binding, ticketId);
+    if (!stopped && lastKey === key) void module.open(binding, ticketId, queue);
   }
   const stop = parent.subscribe(synchronize);
   function visibilityChanged() {

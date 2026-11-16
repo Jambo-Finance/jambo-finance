@@ -235,6 +235,7 @@ const webSuites = {
     sections: {
       'registered-schema': 'registered0011–0014 preserve the frozen prefix',
       'registered-upgrade': 'maintained migrator preserves populated0010',
+      'notice-rollback': 'Claim and Staff notice rollback on the registered schema',
       'historical-support': 'Historical General Support draft',
       'historical-mail': 'Historical General mail draft',
     },

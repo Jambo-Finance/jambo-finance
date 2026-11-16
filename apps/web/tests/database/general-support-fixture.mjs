@@ -97,6 +97,8 @@ export async function createGeneralSupportFixture() {
   const fixture = await createFixture({ schema: 'empty' });
   try {
     for (const statement of statements) await fixture.pool.query(statement);
+    const claims = await readFile(path.join(appDirectory, 'migrations/0016_general_support_claim_requests.sql'), 'utf8');
+    for (const statement of claims.split('--> statement-breakpoint').filter(part => part.trim())) await fixture.pool.query(statement);
     return { ...fixture, snapshot, statements, newSchemaStatements,
       statementCount: statements.length };
   } catch (error) {

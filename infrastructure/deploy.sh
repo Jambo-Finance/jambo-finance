@@ -7,6 +7,7 @@ export LC_ALL=C
 usage() {
   printf 'Usage: sudo -H bash %s [--clear-build-cache] WEB_IMAGE PROXY_IMAGE WORKER_IMAGE SOURCE_COMMIT\n' "$0" >&2
   printf '       sudo -H bash %s --rehearse-rollback CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
+  printf '       sudo -H bash %s --rollback-staff-notices CURRENT_RELEASE PREVIOUS_RELEASE\n' "$0" >&2
   printf 'Images: full ghcr.io/jambo-finance/...@sha256: digest or downloaded sha256: image ID.\n' >&2
   exit 2
 }
@@ -15,8 +16,8 @@ usage() {
 clear_cache=false
 mode=deploy
 worker_selector=''
-if [[ ${1:-} == --rehearse-rollback ]]; then
-  mode=rehearse
+if [[ ${1:-} == --rehearse-rollback || ${1:-} == --rollback-staff-notices ]]; then
+  if [[ $1 == --rehearse-rollback ]]; then mode=rehearse; else mode=staff-rollback; fi
   shift
   (( $# == 2 )) || usage
   reviewed_current=$1
@@ -33,6 +34,7 @@ state=/etc/jambo-finance/deployment
 runtime_source=/etc/jambo-finance/runtime/web.env
 worker_runtime_source=/etc/jambo-finance/runtime/worker.env
 runtime_check_container=''
+runtime_claim_gate=false
 
 # Explicit local daemon/credential location; inherited shell variables must not
 # silently override a saved release's Compose interpolation values.
@@ -102,6 +104,11 @@ check_runtime_file() {
       *:*:PUBLIC_APP_ORIGIN|*:*:MAIL_DELIVERY_KEY|*:*:DATABASE_URL) ;;
       ses:*:AWS_REGION|ses:*:SES_FROM_ADDRESS|ses:*:SES_CONFIGURATION_SET|ses:*:SES_REPLY_TO_ADDRESS|ses:*:SES_FEEDBACK_ADDRESS|ses:*:AWS_ACCESS_KEY_ID|ses:*:AWS_SECRET_ACCESS_KEY|ses:*:AWS_SESSION_TOKEN) ;;
       zeptomail:*:ZEPTOMAIL_API_URL|zeptomail:*:ZEPTOMAIL_FROM_ADDRESS|zeptomail:*:ZEPTOMAIL_REPLY_TO_ADDRESS|zeptomail:*:ZEPTOMAIL_SEND_TOKEN) ;;
+      zeptomail:web:GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|zeptomail:web:GENERAL_SUPPORT_STAFF_NOTICES_ENABLED|zeptomail:*:STAFF_NOTICE_DELIVERY_ENABLED|zeptomail:*:STAFF_WEB_PUSH_ENABLED)
+        [[ ${line#*=} == true || ${line#*=} == false ]] || {
+          printf 'Staff notice flags must use true or false.\n' >&2; return 1;
+        } ;;
+      zeptomail:*:STAFF_WEB_PUSH_PUBLIC_KEY|zeptomail:worker:STAFF_WEB_PUSH_PRIVATE_KEY|zeptomail:worker:STAFF_WEB_PUSH_SUBJECT) ;;
       *:web:BETTER_AUTH_URL|*:web:BETTER_AUTH_SECRET|*:web:GENERAL_SUPPORT_PROOF_KEY|*:web:MAIL_WAKE_RELAY_SECRET) ;;
       *:worker:MAIL_POLL_SECONDS|*:worker:MAIL_WORKER_CONCURRENCY|*:worker:MAIL_SEND_STARTS_PER_SECOND) ;;
       *) printf 'Runtime settings contain an unsupported key.\n' >&2; return 1 ;;
@@ -109,6 +116,55 @@ check_runtime_file() {
     [[ $seen != *" $key "* ]] || { printf 'Runtime settings contain a duplicate key.\n' >&2; return 1; }
     seen+="$key "
   done <<< "$content"
+}
+check_staff_pair() {
+  local web=$1 worker=$2 public_key worker_public private_key subject
+  local web_push worker_push delivery personal queue consumer
+  personal=$(sed -n 's/^GENERAL_SUPPORT_STAFF_NOTICES_ENABLED=//p' "$web")
+  queue=$(sed -n 's/^GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=//p' "$web")
+  delivery=$(sed -n 's/^STAFF_NOTICE_DELIVERY_ENABLED=//p' "$web")
+  consumer=$(sed -n 's/^STAFF_NOTICE_DELIVERY_ENABLED=//p' "$worker")
+  web_push=$(sed -n 's/^STAFF_WEB_PUSH_ENABLED=//p' "$web")
+  worker_push=$(sed -n 's/^STAFF_WEB_PUSH_ENABLED=//p' "$worker")
+  public_key=$(sed -n 's/^STAFF_WEB_PUSH_PUBLIC_KEY=//p' "$web")
+  worker_public=$(sed -n 's/^STAFF_WEB_PUSH_PUBLIC_KEY=//p' "$worker")
+  private_key=$(sed -n 's/^STAFF_WEB_PUSH_PRIVATE_KEY=//p' "$worker")
+  subject=$(sed -n 's/^STAFF_WEB_PUSH_SUBJECT=//p' "$worker")
+  if [[ $delivery == true && $personal != true ]] ||
+     [[ ( $queue == true || $personal == true || $worker_push == true ) && $consumer != true ]]; then
+    printf 'Staff notice producers require the compatible Staff consumer and matching notice flags.\n' >&2; return 1
+  fi
+  if [[ $web_push == true && ( $delivery != true || $worker_push != true ) ]]; then
+    printf 'Web Push requires enabled Staff delivery and the configured worker.\n' >&2; return 1
+  fi
+  if [[ $worker_push == true ]]; then
+    local public_pattern='^B[A-Za-z0-9_-]{85}[AEIMQUYcgkosw048]$'
+    local private_pattern='^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
+    local subject_pattern='^mailto:[^@[:space:],;<>]+@[^@[:space:],;<>]+\.[^@[:space:],;<>]+$'
+    [[ $worker_public =~ $public_pattern && $private_key =~ $private_pattern && $subject =~ $subject_pattern ]] || {
+      printf 'Worker Push requires canonical VAPID keys and a mailto contact.\n' >&2; return 1;
+    }
+  elif [[ -n $worker_public || -n $private_key || -n $subject ]]; then
+    printf 'Worker Push settings require an enabled Push consumer.\n' >&2; return 1
+  fi
+  if [[ ( -n $public_key && $public_key != "$worker_public" ) || ( $web_push == true && -z $public_key ) ]]; then
+    printf 'Web Push must use the configured worker public key.\n' >&2; return 1
+  fi
+}
+staff_profile() {
+  if grep -Eq '^(GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED|GENERAL_SUPPORT_STAFF_NOTICES_ENABLED)=true$' "$1/web.env"; then
+    printf '%s\n' live
+  elif grep -qx 'STAFF_NOTICE_DELIVERY_ENABLED=true' "$1/worker.env"; then
+    printf '%s\n' bridge
+  else
+    printf '%s\n' gated
+  fi
+}
+release_staff_profile() {
+  local directory=$1 profile
+  if ! grep -q '^STAFF_NOTICE_PROFILE=' "$directory/release.env"; then printf '%s\n' legacy; return 0; fi
+  profile=$(value "$directory" STAFF_NOTICE_PROFILE)
+  case $profile in gated|bridge|live) printf '%s\n' "$profile" ;; *) return 1 ;; esac
 }
 same_runtime() {
   local filename=${3:-web.env}
@@ -192,8 +248,9 @@ release_mail_transport() {
   fi
 }
 check_saved_runtime() {
-  local directory=$1 transport
+  local directory=$1 transport profile
   transport=$(release_mail_transport "$directory") || return 1
+  profile=$(release_staff_profile "$directory") || return 1
   if has_runtime "$directory"; then
     check_runtime_file "$directory/web.env" web "$transport" || return 1
   elif [[ $transport == zeptomail ]]; then
@@ -206,6 +263,16 @@ check_saved_runtime() {
   elif [[ $transport == zeptomail ]]; then
     printf 'ZeptoMail releases require a worker snapshot.\n' >&2
     return 1
+  fi
+  if [[ $transport == zeptomail ]]; then
+    check_staff_pair "$directory/web.env" "$directory/worker.env" || return 1
+    if [[ $profile == legacy ]]; then
+      [[ $(staff_profile "$directory") == gated ]] || return 1
+    else
+      [[ $profile == "$(staff_profile "$directory")" ]] || return 1
+    fi
+  else
+    [[ $profile == legacy ]] || return 1
   fi
 }
 runtime_check() {
@@ -229,6 +296,25 @@ runtime_check() {
   (( status == 0 )) || {
     printf 'Candidate runtime check failed; services have not been replaced by this check.\n' >&2; return 1;
   }
+  runtime_claim_gate=false
+  if printf '%s\n' "$output" | grep -Eq '^\{"ok":true,.*"staffClaimGate":true'; then runtime_claim_gate=true; fi
+}
+staff_worker_config() {
+  local directory=$1 profile status=0
+  profile=$(release_staff_profile "$directory") || return 1
+  [[ $profile == bridge || $profile == live ]] || return 0
+  runtime_check_container=jambo-finance-worker-check-$$
+  # Settings validation runs without starting the worker or calling a provider.
+  timeout 15s docker --config /root/.docker --host unix:///var/run/docker.sock \
+    compose --project-name jambo-finance-worker --env-file "$directory/release.env" \
+    --file "$directory/compose.worker.yaml" run --rm --no-deps --pull never \
+    --name "$runtime_check_container" -T worker node /app/check-mail-worker.mjs staff-config >/dev/null 2>&1 || status=$?
+  docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
+  if docker inspect "$runtime_check_container" >/dev/null 2>&1; then
+    printf 'Staff worker preflight container cleanup failed.\n' >&2; return 1
+  fi
+  runtime_check_container=''
+  (( status == 0 )) || { printf 'Staff worker configuration or image capability check failed.\n' >&2; return 1; }
 }
 # Project/service labels survive a container rename and remain compatible with
 # older saved Compose files. Exclude temporary `compose run` containers.
@@ -262,6 +348,11 @@ write_release() {
   printf 'WORKER_IMAGE=%s\nMAIL_TRANSPORT=zeptomail\n' "$worker_image" >> "$directory/release.env"
   cp -- "$5/compose.worker.yaml" "$5/compose.web-mail.yaml" "$directory/"
   install -o root -g root -m 0600 -- "$worker_runtime_source" "$directory/worker.env"
+  local profile
+  profile=$(staff_profile "$directory") || return 1
+  if [[ $profile != gated ]]; then
+    printf 'STAFF_NOTICE_PROFILE=%s\n' "$profile" >> "$directory/release.env"
+  fi
   check_saved_runtime "$directory"
 }
 ensure_image() {
@@ -351,37 +442,131 @@ check_release() {
     done
   fi
 }
+check_staff_transition() {
+  local baseline=$1 target=$2 current next name
+  current=$(release_staff_profile "$baseline") || return 1
+  next=$(release_staff_profile "$target") || return 1
+  case $current:$next in
+    legacy:legacy|legacy:gated|legacy:bridge|gated:gated|gated:bridge|bridge:bridge) return 0 ;;
+    bridge:live|live:live) ;;
+    *) printf 'The Staff release requires an accepted, compatible Claim and worker checkpoint.\n' >&2; return 1 ;;
+  esac
+  for name in STAFF_WEB_PUSH_ENABLED STAFF_WEB_PUSH_PUBLIC_KEY STAFF_WEB_PUSH_PRIVATE_KEY STAFF_WEB_PUSH_SUBJECT; do
+    [[ $(sed -n "s/^$name=//p" "$baseline/worker.env") == "$(sed -n "s/^$name=//p" "$target/worker.env")" ]] || {
+      printf 'The saved Staff worker must retain matching Push settings for rollback.\n' >&2; return 1;
+    }
+  done
+}
+
 start_release() {
-  local directory=$1 pause_worker=${2:-false}
+  local directory=$1 pause_worker=${2:-false} profile selected
   check_saved_runtime "$directory" || return 1
+  profile=$(release_staff_profile "$directory") || return 1
   ensure_image "$(value "$directory" WEB_IMAGE)" || return 1
   ensure_image "$(value "$directory" PROXY_IMAGE)" || return 1
   if [[ $pause_worker == false ]] && has_worker "$directory"; then
     ensure_image "$(value "$directory" WORKER_IMAGE)" || return 1
     compose "$directory" worker up --detach --no-deps --no-build --pull never --wait --wait-timeout 120 worker || return 1
+    if [[ $profile == bridge || $profile == live ]]; then
+      selected=$(service_container worker) || return 1
+      docker exec "$selected" node /app/check-mail-worker.mjs staff-ready || {
+        printf 'Staff worker did not verify its configured queues before the Web switch.\n' >&2; return 1;
+      }
+    fi
   fi
   compose "$directory" web up --detach --no-deps --no-build --pull never --wait --wait-timeout 120 web || return 1
   compose "$directory" nginx up --detach --no-deps --no-build --pull never --wait --wait-timeout 30 nginx || return 1
   check_release "$directory" "$pause_worker"
 }
 
+stop_interrupted_web() {
+  local directory=$1 selected expected actual protected_image=''
+  selected=$(service_container web true) || return 1
+  [[ -n $selected ]] || return 0
+  expected=$(value "$directory" WEB_IMAGE) || return 1
+  [[ $expected =~ ^ghcr\.io/jambo-finance/web@sha256:[0-9a-f]{64}$ ]] || return 1
+  if [[ -n ${2:-} ]]; then protected_image=$(value "$2" WEB_IMAGE) || return 1; fi
+  if [[ $expected == "$protected_image" ]]; then
+    # Reuse the saved Compose configuration hash to distinguish different
+    # private Web snapshots on the same image. This output has no env values.
+    local config_hash
+    if config_hash=$(compose "$2" web config --hash web 2>/dev/null); then
+      config_hash=${config_hash#web }
+      actual=$(docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$selected") || return 1
+      if [[ $config_hash =~ ^[0-9a-f]{64}$ && $actual == "$config_hash" ]]; then return 0; fi
+    fi
+  fi
+  actual=$(docker inspect --format '{{.State.Running}}|{{.Config.Image}}' "$selected") || return 1
+  if [[ $actual == "true|$expected" ]]; then
+    docker stop "$selected" >/dev/null || return 1
+    printf 'Stopped the interrupted Web release. The recovery journal was retained.\n' >&2
+  fi
+}
+finish_staff_rollback() {
+  local live=$1 bridge=$2 current=$3
+  if ! check_saved_runtime "$live" || ! check_saved_runtime "$bridge" ||
+     [[ $(release_staff_profile "$live") != live || $(release_staff_profile "$bridge") != bridge ]] ||
+     ! check_staff_transition "$bridge" "$live"; then
+    stop_interrupted_web "$live" || return 1
+    return 1
+  fi
+  if [[ $current == "${live##*/}" ]]; then
+    if ! start_release "$bridge"; then
+      stop_interrupted_web "$live" "$bridge" || return 1
+      return 1
+    fi
+    set_pointer current "${bridge##*/}" || return 1
+  elif [[ $current != "${bridge##*/}" ]]; then
+    return 1
+  fi
+  set_pointer previous "${live##*/}" || return 1
+  rm -- "$state/pending"
+}
+
 # A journal is written before replacing either service. A crash before the
 # current pointer advances restores the baseline; after it advances, acceptance
 # already passed and the next invocation only finishes the bookkeeping.
 recover_pending() {
-  local baseline candidate prior current directory interrupted baseline_transport interrupted_transport pause_worker=false
+  local baseline candidate prior action current directory interrupted baseline_transport interrupted_transport baseline_profile interrupted_profile pause_worker=false
   [[ -f $state/pending ]] || return 0
-  read -r baseline candidate prior < "$state/pending" || return 1
+  [[ ! -L $state/pending ]] || return 1
+  read -r baseline candidate prior action < "$state/pending" || return 1
   [[ $candidate != "$baseline" && $candidate != "$prior" ]] || return 1
   directory=$(release_path "$baseline") || return 1
   interrupted=$(release_path "$candidate") || return 1
   current=$(pointer current) || return 1
+  if [[ $action == staff-rollback && $prior == none ]]; then
+    finish_staff_rollback "$directory" "$interrupted" "$current"
+    return $?
+  fi
+  [[ -z $action ]] || return 1
   if [[ $current == "$candidate" ]]; then
+    if ! check_saved_runtime "$interrupted"; then
+      stop_interrupted_web "$interrupted" || return 1
+      return 1
+    fi
     set_pointer previous "$baseline" || return 1
   else
     [[ $current == "$baseline" ]] || return 1
     printf 'Restoring the last accepted release %s.\n' "$baseline"
-    check_saved_runtime "$directory" || return 1
+    if ! check_saved_runtime "$directory" || ! check_saved_runtime "$interrupted"; then
+      stop_interrupted_web "$interrupted" || return 1
+      return 1
+    fi
+    baseline_profile=$(release_staff_profile "$directory") || return 1
+    interrupted_profile=$(release_staff_profile "$interrupted") || return 1
+    if ! check_staff_transition "$directory" "$interrupted" &&
+       [[ $baseline_profile != legacy || $interrupted_profile != legacy ]]; then
+      stop_interrupted_web "$interrupted" || return 1
+      return 1
+    fi
+    if [[ $baseline_profile == legacy && $interrupted_profile != legacy ]]; then
+      # The first gated Web may have served requests. Keep the journal and
+      # avoid restoring an image that permits ordinary Staff assignment.
+      stop_interrupted_web "$interrupted" || return 1
+      printf 'Automatic recovery cannot restore a Web image before the Staff Claim gate.\n' >&2
+      return 1
+    fi
     baseline_transport=$(release_mail_transport "$directory") || return 1
     interrupted_transport=$(release_mail_transport "$interrupted") || return 1
     if has_worker "$interrupted"; then
@@ -393,7 +578,10 @@ recover_pending() {
         pause_worker=true
       fi
     fi
-    start_release "$directory" "$pause_worker" || return 1
+    if ! start_release "$directory" "$pause_worker"; then
+      if [[ $interrupted_profile != legacy ]]; then stop_interrupted_web "$interrupted" "$directory" || return 1; fi
+      return 1
+    fi
     if [[ $pause_worker == true ]]; then
       printf 'Previous web and proxy restored. Legacy SES worker remains paused.\n' >&2
     fi
@@ -525,6 +713,35 @@ if [[ $mode == rehearse ]]; then
   printf 'Rollback rehearsal complete; current/previous history is unchanged.\n'
   exit 0
 fi
+if [[ $mode == staff-rollback ]]; then
+  prior=$(pointer previous)
+  [[ $baseline == "$reviewed_current" && $prior == "$reviewed_previous" && $baseline != "$prior" ]] || {
+    printf 'Saved releases changed since review. Review current and previous again.\n' >&2; exit 1;
+  }
+  previous_directory=$(release_path "$prior")
+  check_saved_runtime "$previous_directory"
+  [[ $(release_staff_profile "$baseline_directory") == live && $(release_staff_profile "$previous_directory") == bridge ]] || {
+    printf 'Staff rollback requires the accepted notice release and its exact saved bridge.\n' >&2; exit 1;
+  }
+  check_staff_transition "$previous_directory" "$baseline_directory"
+  revision=$(value "$previous_directory" REVISION)
+  [[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+  for service in web worker; do
+    case $service in web) field=WEB_IMAGE ;; worker) field=WORKER_IMAGE ;; esac
+    reference=$(value "$previous_directory" "$field")
+    [[ $reference =~ ^ghcr\.io/jambo-finance/$service@sha256:[0-9a-f]{64}$ ]] || exit 1
+    ensure_image "$reference"
+    check_image "$reference" node
+  done
+  runtime_check "$previous_directory" readiness
+  [[ $runtime_claim_gate == true ]] || { printf 'The saved Web image does not report the Staff Claim gate.\n' >&2; exit 1; }
+  staff_worker_config "$previous_directory"
+  printf '%s %s none staff-rollback\n' "$baseline" "$prior" > "$state/.pending-$$"
+  mv -T "$state/.pending-$$" "$state/pending"
+  recover_pending
+  printf 'Restored saved Staff notice bridge %s.\n' "$prior"
+  exit 0
+fi
 check_runtime_file "$runtime_source" web zeptomail
 check_runtime_file "$worker_runtime_source" worker zeptomail
 check_mail_pair "$runtime_source" "$worker_runtime_source" zeptomail
@@ -565,6 +782,14 @@ compose "$candidate_directory" web config --quiet
 compose "$candidate_directory" nginx config --quiet
 if has_worker "$candidate_directory"; then compose "$candidate_directory" worker config --quiet; fi
 runtime_check "$candidate_directory" readiness
+profile=$(release_staff_profile "$candidate_directory")
+if [[ $runtime_claim_gate == true && $profile == legacy ]]; then
+  printf 'STAFF_NOTICE_PROFILE=gated\n' >> "$candidate_directory/release.env"
+elif [[ $profile != legacy && $runtime_claim_gate != true ]]; then
+  printf 'Staff notice rollout requires the Web image with the Admin-only Claim gate.\n' >&2; exit 1
+fi
+check_staff_transition "$baseline_directory" "$candidate_directory"
+staff_worker_config "$candidate_directory"
 compose "$candidate_directory" nginx run --rm --no-deps --pull never -T nginx nginx -t
 
 same_worker_settings() {

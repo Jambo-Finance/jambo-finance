@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { createECDH, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import test, { describe } from 'node:test';
@@ -11,6 +12,8 @@ import { readWorkerSettings } from '../dist/settings.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
 import { createSendPacer } from '../dist/rate-limit.js';
 import { caseReplySourceId } from '@jambo-finance/mail/queue';
+import { createStaffNoticeProcessor } from '../dist/staff-notice-delivery.js';
+import { createStaffPushSender } from '../dist/staff-push.js';
 
 const key = Buffer.alloc(32, 17);
 const now = new Date('2030-01-01T00:00:00Z');
@@ -125,6 +128,103 @@ test('the internal queue notice uses the exact staff ticket link and fixed mailb
       assert.ok(!JSON.stringify(request).includes('Synthetic private ticket'));
     }
   }
+});
+
+describe('Staff notices', () => {
+  const staff = { id: base.id, noticeId: base.sourceId, subscriptionId: null, channel: 'email',
+    recipientEmail: base.recipientEmail, locale: 'sw', attempts: 1, attemptToken: base.attemptToken };
+  const emailTarget = { channel: 'email', ticketId: base.ticketId, kind: 'assigned', email: base.recipientEmail };
+  const subscription = { id: base.sourceId, sessionId: 'synthetic-session', endpoint: 'https://fcm.googleapis.com/fcm/send/synthetic',
+    p256dh: 'fixture-public-key', auth: 'fixture-auth-secret' };
+
+  function staffFixture({ channel = 'email', read = async () => emailTarget, push, invalidPushConfiguration = false,
+    send = async () => 'accepted-provider-fixture' } = {}) {
+    const attempt = channel === 'email' ? staff : { ...staff, noticeId: null, subscriptionId: subscription.id, channel, recipientEmail: null };
+    const seen = { finish: [], send: [], push: [], discarded: [] };
+    let claimed = false;
+    const process = createStaffNoticeProcessor({ origin: base.origin, emailPace: work => work(() => {}), pushPace: work => work(() => {}),
+      invalidPushConfiguration,
+      log(event) { assert.ok(!JSON.stringify(event).includes(staff.recipientEmail)); },
+      repository: {
+        async claim() { if (claimed) return null; claimed = true; return attempt; }, target: read,
+        async finish(_attempt, state, reason) { seen.finish.push([state, reason]); },
+        async discardSubscription(value) { seen.discarded.push(value.id); },
+      },
+      async send(message, signal) { seen.send.push(message); return send(message, signal); },
+      push: push && (async (device, data) => { assert.deepEqual(device, subscription); seen.push.push(data); return push(device, data); }),
+    });
+    return { seen, run: (final = false) => process(staff.id, new AbortController().signal, final) };
+  }
+
+  test('email needs a current second eligibility read and ambiguity sends only once', async () => {
+    let reads = 0;
+    const revoked = staffFixture({ read: async () => ++reads === 1 ? emailTarget : null });
+    await revoked.run();
+    assert.equal(reads, 2);
+    assert.deepEqual(revoked.seen.finish, [['skipped', 'recipient-unavailable']]);
+    assert.deepEqual(revoked.seen.send, []);
+
+    const uncertain = staffFixture({ send: async () => { throw new Error('Provider outcome unknown.'); } });
+    await uncertain.run();
+    await uncertain.run();
+    assert.deepEqual(uncertain.seen.finish, [['failed', 'provider-acceptance-uncertain']]);
+    assert.equal(uncertain.seen.send.length, 1);
+    const [message] = uncertain.seen.send;
+    assert.equal(message.omitReplyTo, true);
+    assert.equal(message.clientReference, staff.id);
+    assert.ok(message.text.includes(`${base.origin}/sw/staff/work/general-support/${base.ticketId}`));
+  });
+
+  test('a test push carries only generic metadata and removes its exact expired destination', async () => {
+    const f = staffFixture({ channel: 'push', read: async () => ({ channel: 'push', subscription }), push: async () => 'endpoint-expired' });
+    await f.run();
+    assert.deepEqual(f.seen.push, [{ id: staff.id, locale: 'sw', test: true }]);
+    assert.deepEqual(f.seen.discarded, [subscription.id]);
+    assert.deepEqual(f.seen.finish, [['skipped', 'endpoint-expired']]);
+  });
+
+  test('only known temporary push failures retry within the attempt bound', async () => {
+    const push = async () => 'retry';
+    const read = async () => ({ channel: 'push', subscription });
+    const active = staffFixture({ channel: 'push', read, push });
+    await assert.rejects(active.run(), /another attempt/);
+    assert.deepEqual(active.seen.finish, [['pending', undefined]]);
+    const final = staffFixture({ channel: 'push', read, push });
+    await final.run(true);
+    assert.deepEqual(final.seen.finish, [['failed', 'provider-temporary']]);
+  });
+
+  test('malformed enabled Web Push is recorded as unavailable without blocking email or attempting Push', async () => {
+    const malformed = staffFixture({ channel: 'push', invalidPushConfiguration: true, read: () => assert.fail('Push is paused') });
+    await malformed.run();
+    assert.deepEqual(malformed.seen.finish, [['failed', 'push-configuration-unavailable']]);
+    const disabled = staffFixture({ channel: 'push', read: () => assert.fail('Push is disabled') });
+    await disabled.run();
+    assert.deepEqual(disabled.seen.finish, [['skipped', 'push-disabled']]);
+    const email = staffFixture({ invalidPushConfiguration: true });
+    await email.run();
+    assert.deepEqual(email.seen.finish, [['accepted', undefined]]);
+    assert.equal(email.seen.send.length, 1);
+  });
+
+  test('Web Push transport encrypts with VAPID and prohibits unrecognized destinations and redirects', async () => {
+    const vapid = createECDH('prime256v1'), browser = createECDH('prime256v1');
+    const publicKey = vapid.generateKeys('base64url'), privateKey = vapid.getPrivateKey('base64url');
+    const p256dh = browser.generateKeys('base64url'), auth = randomBytes(16).toString('base64url');
+    const signal = new AbortController().signal, requests = [];
+    const send = createStaffPushSender({ publicKey, privateKey, subject: 'mailto:synthetic@example.invalid' }, async (url, init) => {
+      requests.push({ url, init });
+      return new Response(null, { status: 410 });
+    });
+    const payload = { id: staff.id, locale: 'en' };
+    assert.equal(await send({ ...subscription, endpoint: 'https://private.example.invalid/synthetic', p256dh, auth }, payload, signal), 'rejected');
+    assert.equal(await send({ ...subscription, p256dh, auth }, payload, signal), 'endpoint-expired');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].init.redirect, 'error');
+    assert.equal(requests[0].init.signal, signal);
+    assert.equal(new Headers(requests[0].init.headers).get('content-encoding'), 'aes128gcm');
+    assert.equal(Buffer.from(requests[0].init.body).includes(Buffer.from(payload.id)), false);
+  });
 });
 
 test('current recipient is rechecked after rendering and loss prevents external send', async () => {
@@ -315,6 +415,18 @@ test('worker validates its private socket, polling policy, pacing and isolated d
   assert.throws(() => readWorkerSettings({ ...env, MAIL_WORKER_CONCURRENCY: '33' }));
   assert.throws(() => readWorkerSettings({ ...env, MAIL_SEND_STARTS_PER_SECOND: '0' }));
   assert.throws(() => readWorkerSettings({ ...env, MAIL_SEND_STARTS_PER_SECOND: '101' }));
+  const vapid = createECDH('prime256v1');
+  const publicKey = vapid.generateKeys('base64url'), privateKey = vapid.getPrivateKey('base64url');
+  const requested = { ...env, STAFF_NOTICE_DELIVERY_ENABLED: 'true', STAFF_WEB_PUSH_ENABLED: 'true',
+    STAFF_WEB_PUSH_PUBLIC_KEY: publicKey, STAFF_WEB_PUSH_PRIVATE_KEY: privateKey,
+    STAFF_WEB_PUSH_SUBJECT: 'mailto:synthetic@example.invalid' };
+  assert.deepEqual(readWorkerSettings(requested).push, { publicKey, privateKey, subject: requested.STAFF_WEB_PUSH_SUBJECT });
+  const bad = readWorkerSettings({ ...requested, STAFF_WEB_PUSH_PRIVATE_KEY: Buffer.alloc(32, 9).toString('base64url') });
+  assert.equal(bad.push, null);
+  assert.equal(bad.invalidPushConfiguration, true);
+  assert.equal(bad.staffNotices, true);
+  assert.equal(bad.zeptoMail.apiUrl, env.ZEPTOMAIL_API_URL);
+  assert.equal(readWorkerSettings({ ...env, STAFF_WEB_PUSH_ENABLED: 'true' }).invalidPushConfiguration, false);
 });
 
 test('parallel jobs space actual send starts while allowing provider requests to overlap', async () => {

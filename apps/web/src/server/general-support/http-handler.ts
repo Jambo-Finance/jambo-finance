@@ -7,6 +7,8 @@ export const generalSupportOperations = {
   create: 'createTicket', listOwn: 'listOwnTickets', listStaff: 'listStaffTickets',
   read: 'readTicket', readStaff: 'readStaffTicket', replyRequester: 'replyAsRequester',
   replyStaff: 'replyAsStaff', assign: 'assignTicket', resolve: 'resolveTicket',
+  listClaims: 'listTicketClaims', requestClaim: 'requestClaim', claimForSelf: 'claimForSelf', decideClaim: 'decideClaim',
+  listStaffNotices: 'listStaffNotices',
   reopen: 'reopenTicket', staff: 'listAssignableStaff', listAccess: 'listAccess', setAccess: 'setAccess',
 } as const;
 type Operation = keyof typeof generalSupportOperations;

@@ -304,7 +304,7 @@ async function runStaffPageChecks() {
               queueEntries++;
               if (variant === 'failure') throw new Error('Synthetic queue failure');
               if (variant === 'denial') return { sessionPolicy: current.sessionPolicy, admission: null };
-              const companion = structuredClone(current);
+              const companion = globalThis.structuredClone(current);
               if (variant === 'session') companion.viewer.sessionId = 'different-native-session';
               if (variant === 'retained sign-in') companion.sessionPolicy.signInId = 'different-sign-in';
               if (variant === 'membership') companion.membership.revision++;
@@ -367,7 +367,7 @@ async function runStaffPageChecks() {
 
       test('a late Case queue cannot replace rows or a cursor after the same user signs in again', async () => {
         const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
-        const sessionA = admission(), sessionB = structuredClone(sessionA);
+        const sessionA = admission(), sessionB = globalThis.structuredClone(sessionA);
         sessionB.viewer.sessionId = 'replacement-native-session';
         sessionB.sessionPolicy.signInId = 'c28d79db-9eae-4d1c-8487-17b6d46c1cc4';
         const late = deferred(), calls = [], visibleRows = [];

@@ -4984,7 +4984,7 @@ describe('Case notifications', () => {
       taxFilingCaseId: filing.id, membershipRevision: 1, clientRequestId: randomUUID(), body,
     });
     await t.test('only the first portal client message queues a private Case alert, even with competing clients and retries', async () => {
-      await owner.query(await readFile(new URL('../../migrations/drafts/case-support-queue-notice.sql', import.meta.url), 'utf8'));
+      await owner.query(await readFile(new URL('../../migrations/0018_case_support_queue_notice.sql', import.meta.url), 'utf8'));
       for (const locale of ['en', 'sw']) {
         const filing = await newCase();
         assert.deepEqual(await caseQueueNotices(filing), [], 'A draft and support grant do not alert the mailbox');

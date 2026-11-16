@@ -1,13 +1,15 @@
-import type { AccessMember, AccessPage, AccessReceipt, Binding, Operation, Receipt,
-  Message, StaffIdentity, StaffPage, SupportClient, Ticket, TicketList, TicketView, Viewer } from './contracts';
+import type { AccessMember, AccessPage, AccessReceipt, Binding, Claim, ClaimDecisionReceipt, ClaimPage, ClaimRequestReceipt, Operation, Receipt,
+  Message, StaffIdentity, StaffPage, StaffQueue, SupportClient, Ticket, TicketList, TicketView, Viewer } from './contracts';
 
 export type SupportNotice = 'unavailable' | 'accessLost' | 'sessionEnded' | 'changed' | 'invalid' | 'saved';
-type Channel = 'list' | 'read' | 'staff' | 'access' | 'write';
+type Channel = 'list' | 'read' | 'staff' | 'claims' | 'access' | 'write';
 type Request = { epoch: number; abort: AbortController };
 type Command = Readonly<{ operation: Operation; input: Readonly<Record<string, unknown>> }>;
 export type SupportSnapshot = Readonly<{
   phase: 'idle' | 'loading' | 'ready' | 'concealed' | 'unavailable' | 'error';
   binding: Binding | null; ticketId: string | null; tickets: Ticket[]; nextAfterId: string | null;
+  queue: StaffQueue; queueStatus: 'loading' | 'ready' | 'unavailable' | null;
+  claims: ClaimPage | null; claimStatus: 'loading' | 'ready' | 'unavailable' | null;
   history: 'loading' | 'ready' | 'unavailable' | null;
   view: TicketView | null; staff: StaffIdentity[]; nextStaff: string | null; staffOpen: boolean;
   access: AccessPage | null; accessOpen: boolean;
@@ -15,6 +17,7 @@ export type SupportSnapshot = Readonly<{
   busy: boolean; loadingMore: boolean; uncertain: boolean; refreshRequired: boolean; notice: SupportNotice | null;
 }>;
 const initial = (): SupportSnapshot => ({ phase: 'idle', binding: null, ticketId: null, tickets: [], nextAfterId: null, history: null,
+  queue: 'all', queueStatus: null, claims: null, claimStatus: null,
   view: null, staff: [], nextStaff: null, staffOpen: false, access: null, accessOpen: false,
   subject: '', body: '', selectedStaff: '', busy: false, loadingMore: false, uncertain: false, refreshRequired: false, notice: null });
 const canonical = (value: string, maximum: number): string | null => {
@@ -35,10 +38,15 @@ function contiguousEnd(messages: Message[]): string {
 }
 const uuid = (value: unknown): value is string => typeof value === 'string'
   && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+const statusOf = (error: unknown) => error && typeof error === 'object'
+  ? Number('statusCode' in error ? error.statusCode : 'status' in error ? error.status : 0) : 0;
+const requesterAccessDenied = (error: unknown) => statusOf(error) === 403
+  && error !== null && typeof error === 'object' && 'code' in error && error.code === 'GENERAL_SUPPORT_ACCESS_DENIED';
 
 /** Memory-only presentation state. Server services authorize every operation. */
 export function createGeneralSupportController(port: SupportClient, options: {
   newRequestId?: () => string; onViewerChanged?: () => void; onSessionEnded?: () => void; onConceal?: () => void;
+  onRequesterRead?: (binding: Binding, ticketId: string | null, result: 'available' | 'denied') => void;
 } = {}) {
   let state = initial(), epoch = 0;
   let pending: Command | null = null;
@@ -74,8 +82,7 @@ export function createGeneralSupportController(port: SupportClient, options: {
     return true;
   }
   function failure(error: unknown, operation: 'read' | 'history' | 'write' = 'read') {
-    const status = error && typeof error === 'object'
-      ? Number('statusCode' in error ? error.statusCode : 'status' in error ? error.status : 0) : 0;
+    const status = statusOf(error);
     const write = operation === 'write';
     if (status === 401 || status === 403) {
       invalidate(status === 401 ? 'sessionEnded' : 'accessLost');
@@ -98,16 +105,47 @@ export function createGeneralSupportController(port: SupportClient, options: {
     return permissions?.staffRevision && permissions.membershipRevision
       ? { staffRevision: permissions.staffRevision, membershipRevision: permissions.membershipRevision } : null;
   }
+  function isAdmin() {
+    return state.binding?.mode === 'staff' && state.binding.manageAccess && state.view?.permissions.assign === true;
+  }
+  function available() { return state.view?.ticket.status === 'open' && state.view.ticket.assignee === null; }
+  async function loadClaims(more = false) {
+    const { binding, view, claims } = state;
+    if (state.phase !== 'ready' || binding?.mode !== 'staff' || !view || state.busy || pending
+      || (more && !claims?.nextAfterId)) return;
+    const admin = isAdmin(), request = start('claims');
+    update({ claimStatus: 'loading', claims: more ? claims : null });
+    if (!active('claims', request)) return;
+    try {
+      const result = await port.request<ClaimPage>('listClaims', {
+        ticketId: view.ticket.id, pendingOnly: admin, ...(more ? { afterId: claims!.nextAfterId } : {}),
+      }, request.abort.signal);
+      if (!active('claims', request) || !sameViewer(result) || !active('claims', request)) return;
+      if (result.claims.some(row => row.ticketId !== view.ticket.id || (row.requester !== undefined) !== admin)) {
+        invalidate('unavailable'); return;
+      }
+      update({ claimStatus: 'ready', claims: { ...result,
+        claims: more ? unique([...claims!.claims, ...result.claims], row => row.claimId) : result.claims } });
+    } catch (error) {
+      if (!active('claims', request)) return;
+      if ([401, 403].includes(statusOf(error))) failure(error);
+      else update({ claimStatus: 'unavailable', claims: null });
+    }
+  }
   async function read(more = false) {
-    const id = state.ticketId;
-    if (!id || !state.binding || (more && !state.view?.nextAfter)) return;
+    const { ticketId: id, binding } = state;
+    if (!id || !binding || (more && !state.view?.nextAfter)) return;
+    const report = !more && binding.mode === 'requester' ? options.onRequesterRead : undefined;
     const request = start('read');
     const previous = state.view;
     if (more) update({ loadingMore: true });
-    else update({ phase: 'loading', view: null, staff: [], staffOpen: false, selectedStaff: '' });
+    else {
+      requests.get('claims')?.abort.abort();
+      update({ phase: 'loading', view: null, staff: [], staffOpen: false, selectedStaff: '', claims: null, claimStatus: null });
+    }
     if (!active('read', request)) return;
     try {
-      const result = await port.request<TicketView>(state.binding.mode === 'staff' ? 'readStaff' : 'read', {
+      const result = await port.request<TicketView>(binding.mode === 'staff' ? 'readStaff' : 'read', {
         ticketId: id, ...(more ? { after: previous!.nextAfter } : {}),
       }, request.abort.signal);
       if (!active('read', request) || !sameViewer(result) || !active('read', request)) return;
@@ -116,26 +154,42 @@ export function createGeneralSupportController(port: SupportClient, options: {
       const messages = more ? unique([...(previous?.messages ?? []), ...result.messages], row => row.id)
         .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0) : result.messages;
       update({ phase: 'ready', view: { ...result, messages }, loadingMore: false });
-    } catch (error) { if (active('read', request)) failure(error); }
+      if (!more && binding.mode === 'staff' && active('read', request)) await loadClaims();
+    } catch (error) {
+      if (!active('read', request)) return;
+      failure(error);
+      if (requesterAccessDenied(error)) report?.(binding, id, 'denied');
+      return;
+    }
+    if (active('read', request)) report?.(binding, id, 'available');
   }
   async function list(more = false) {
-    const binding = state.binding;
+    const { binding, ticketId, queue } = state;
     if (!binding || (more && !state.nextAfterId)) return;
     const ownHistory = binding.mode === 'requester';
+    const report = ownHistory && !more ? options.onRequesterRead : undefined;
     const request = start('list');
     const previous = state.tickets;
     const after = state.nextAfterId;
-    if (more) update({ loadingMore: true });
-    else update({ phase: ownHistory ? 'ready' : 'loading', history: ownHistory ? 'loading' : null,
-      tickets: [], nextAfterId: null, loadingMore: false });
+    if (!ownHistory) update({ queueStatus: 'loading', ...(more ? {} : { tickets: [], nextAfterId: null }) });
+    else if (more) update({ loadingMore: true });
+    else update({ phase: 'ready', history: 'loading', tickets: [], nextAfterId: null, loadingMore: false });
     if (!active('list', request)) return;
     try {
       const result = await port.request<TicketList>(ownHistory ? 'listOwn' : 'listStaff',
-        more ? { afterId: after } : {}, request.abort.signal);
+        { ...(more ? { afterId: after } : {}), ...(!ownHistory && queue !== 'all' ? { queue } : {}) }, request.abort.signal);
       if (!active('list', request) || !sameViewer(result) || !active('list', request)) return;
-      update({ phase: 'ready', tickets: more ? unique([...previous, ...result.tickets], row => row.id) : result.tickets,
-        nextAfterId: result.nextAfterId, loadingMore: false, history: ownHistory ? 'ready' : null });
-    } catch (error) { if (active('list', request)) failure(error, ownHistory && !more ? 'history' : 'read'); }
+      update({ ...(!ticketId && { phase: 'ready' as const }), tickets: more ? unique([...previous, ...result.tickets], row => row.id) : result.tickets,
+        nextAfterId: result.nextAfterId, ...(ownHistory ? { loadingMore: false, history: 'ready' as const } : { queueStatus: 'ready' as const }) });
+    } catch (error) {
+      if (!active('list', request)) return;
+      if (!ownHistory && ![401, 403].includes(statusOf(error))) {
+        update({ queueStatus: 'unavailable', ...(!ticketId && { phase: 'ready' as const }) });
+      } else failure(error, ownHistory && !more ? 'history' : 'read');
+      if (requesterAccessDenied(error)) report?.(binding, null, 'denied');
+      return;
+    }
+    if (active('list', request)) report?.(binding, null, 'available');
   }
   async function refreshAfterReply(previous: TicketView, acknowledged: Message) {
     if (!state.binding) return;
@@ -155,18 +209,30 @@ export function createGeneralSupportController(port: SupportClient, options: {
         || (state.binding?.mode === 'requester' && !result.permissions.requester)) { invalidate(); return; }
       update({ view: { ...result, messages: orderedMessages([...previous.messages, ...result.messages, acknowledged]) },
         loadingMore: false, refreshRequired: false, notice: 'saved' });
+      if (state.binding?.mode === 'staff' && state.claimStatus === null && active('read', request)) await loadClaims();
     } catch (error) {
       if (!active('read', request)) return;
       failure(error); // The write is confirmed; a failed refresh is not an uncertain write.
     }
   }
-  async function open(binding: Binding, ticketId?: string) {
+  async function open(binding: Binding, ticketId?: string, queue: StaffQueue = 'all') {
     cancel(); pending = null;
     const started = epoch;
+    if ((queue === 'needsApproval' && !binding.manageAccess) || (queue === 'myRequests' && binding.manageAccess)) queue = 'all';
     const phase = binding.mode === 'requester' && !ticketId ? 'ready' : 'loading';
-    update({ ...initial(), phase, binding: Object.freeze({ ...binding }), ticketId: ticketId ?? null });
+    update({ ...initial(), phase, queue, binding: Object.freeze({ ...binding }), ticketId: ticketId ?? null });
     if (state.phase !== phase || epoch !== started || pending) return;
     if (ticketId) await read(); else await list();
+  }
+  async function showQueue() {
+    if (state.phase === 'ready' && state.binding?.mode === 'staff' && !state.busy && !pending && !state.queueStatus) await list();
+  }
+  async function changeQueue(queue: StaffQueue) {
+    const { binding } = state;
+    if (state.phase !== 'ready' || binding?.mode !== 'staff' || state.busy || pending
+      || (queue === 'needsApproval' && !binding.manageAccess) || (queue === 'myRequests' && binding.manageAccess)) return;
+    update({ queue });
+    await list();
   }
   async function refresh() {
     if (!state.binding || state.busy) return;
@@ -174,10 +240,10 @@ export function createGeneralSupportController(port: SupportClient, options: {
     if (binding.mode === 'requester' && !ticketId && state.phase === 'ready' && !pending && state.notice !== 'changed') {
       await list(); return;
     }
-    await open(binding, ticketId ?? undefined);
+    await open(binding, ticketId ?? undefined, state.queue);
   }
   async function loadStaff(more = false) {
-    if (state.phase !== 'ready' || state.binding?.mode !== 'staff' || !state.view?.permissions.assign
+    if (state.phase !== 'ready' || !isAdmin()
       || state.busy || pending || (more && !state.nextStaff)) return;
     const request = start('staff'), previous = state.staff, after = state.nextStaff;
     update({ loadingMore: true, staffOpen: true, notice: null });
@@ -209,10 +275,12 @@ export function createGeneralSupportController(port: SupportClient, options: {
     pending = command;
     const request = start('write');
     update({ busy: true, uncertain: false, notice: null, loadingMore: false,
+      ...(state.queueStatus === 'loading' && { queueStatus: null }),
+      ...(state.claimStatus === 'loading' && { claimStatus: null }),
       ...(state.history === 'loading' && { history: 'unavailable' }) });
     if (!active('write', request)) return null;
     try {
-      const result = await port.request<Receipt | AccessReceipt>(command.operation, command.input, request.abort.signal);
+      const result = await port.request<Receipt | AccessReceipt | ClaimRequestReceipt | ClaimDecisionReceipt>(command.operation, command.input, request.abort.signal);
       if (!active('write', request) || !sameViewer(result) || !active('write', request)) return null;
       if (command.operation === 'setAccess') {
         if (!('targetUserId' in result) || result.targetUserId !== command.input.targetUserId
@@ -220,25 +288,34 @@ export function createGeneralSupportController(port: SupportClient, options: {
           || result.action !== (command.input.approved ? 'staff.approved' : 'staff.revoked')) {
           invalidate('unavailable'); return null;
         }
+      } else if (command.operation === 'requestClaim' || command.operation === 'decideClaim') {
+        if (!('claimId' in result) || !uuid(result.claimId) || result.ticketId !== command.input.ticketId
+          || (command.operation === 'requestClaim' ? !('initialState' in result) || result.initialState !== 'pending'
+            : !('state' in result) || result.claimId !== command.input.claimId || result.state !== command.input.decision)) {
+          invalidate('unavailable'); return null;
+        }
       } else {
         const expectedAction = command.operation === 'create' ? 'ticket.created'
-          : command.operation === 'assign' ? 'ticket.assigned' : command.operation === 'resolve' ? 'ticket.resolved'
+          : ['assign', 'claimForSelf'].includes(command.operation) ? 'ticket.assigned' : command.operation === 'resolve' ? 'ticket.resolved'
             : command.operation === 'reopen' ? 'ticket.reopened' : 'message.created';
-        if (!('ticketId' in result) || !uuid(result.ticketId) || result.action !== expectedAction
+        if (!('ticketId' in result) || !uuid(result.ticketId) || !('action' in result) || result.action !== expectedAction
           || (command.operation !== 'create' && result.ticketId !== command.input.ticketId)
           || (['create', 'replyRequester', 'replyStaff'].includes(command.operation)
-            && (!result.message || result.message.body !== command.input.body))) { invalidate('unavailable'); return null; }
+            && (!('message' in result) || !result.message || result.message.body !== command.input.body))) { invalidate('unavailable'); return null; }
       }
       const created = command.operation === 'create' && 'ticketId' in result ? result.ticketId : null;
       pending = null;
-      update({ busy: false, uncertain: false, body: '', subject: '', selectedStaff: '', notice: 'saved' });
+      const wroteText = ['create', 'replyRequester', 'replyStaff'].includes(command.operation);
+      update({ busy: false, uncertain: false, ...(wroteText && { body: '', subject: '' }), selectedStaff: '', notice: 'saved' });
       if (!active('write', request) || state.phase !== 'ready' || state.binding !== originalBinding) return null;
       if (created) return created;
       if (['replyRequester', 'replyStaff'].includes(command.operation) && state.view && 'message' in result && result.message) {
         await refreshAfterReply(state.view, result.message);
       } else if (command.operation === 'setAccess') await loadAccess();
-      else if (state.ticketId) await read();
-      else await list();
+      else if (state.ticketId) {
+        const refreshQueue = state.queueStatus !== null;
+        await Promise.all([read(), ...(refreshQueue ? [list()] : [])]);
+      } else await list();
       return null;
     } catch (error) { if (active('write', request)) failure(error, 'write'); return null; }
   }
@@ -247,8 +324,8 @@ export function createGeneralSupportController(port: SupportClient, options: {
   return {
     getSnapshot: () => state, getServerSnapshot: () => serverSnapshot,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    open, conceal, invalidate, refresh, loadStaff, loadAccess,
-    moreTickets: () => state.phase === 'ready' && !state.busy && !pending && !state.loadingMore ? list(true) : Promise.resolve(),
+    open, conceal, invalidate, refresh, loadStaff, loadAccess, showQueue, changeQueue, loadClaims,
+    moreTickets: () => state.phase === 'ready' && !state.busy && !pending && !state.loadingMore && state.queueStatus !== 'loading' ? list(true) : Promise.resolve(),
     moreMessages: () => state.phase === 'ready' && !state.busy && !pending && !state.loadingMore && !state.refreshRequired ? read(true) : Promise.resolve(),
     edit(fields: Partial<Pick<SupportSnapshot, 'subject' | 'body' | 'selectedStaff'>>) {
       if (readyToWrite()) update({ ...fields, notice: null });
@@ -270,8 +347,26 @@ export function createGeneralSupportController(port: SupportClient, options: {
         ...actorInput(), ...identity, ticketId: state.view.ticket.id, body,
       });
     },
+    async requestClaim() {
+      if (!readyToWrite() || state.binding?.mode !== 'staff' || state.binding.manageAccess
+        || !available() || state.claimStatus !== 'ready' || state.claims?.claims.some(claim => claim.state === 'pending')) return;
+      const identity = staffInput(); if (!identity || !state.view) return;
+      await command('requestClaim', { ...actorInput(), ...identity, ticketId: state.view.ticket.id, expectedRevision: state.view.ticket.revision });
+    },
+    async claimForSelf() {
+      if (!readyToWrite() || !isAdmin() || !available()) return;
+      const identity = staffInput(); if (!identity || !state.view) return;
+      await command('claimForSelf', { ...actorInput(), ...identity, ticketId: state.view.ticket.id, expectedRevision: state.view.ticket.revision });
+    },
+    async decideClaim(claim: Claim, decision: 'approved' | 'declined') {
+      if (!readyToWrite() || !isAdmin() || !available() || state.claimStatus !== 'ready' || !state.claims?.claims.includes(claim)
+        || !claim.requester || claim.state !== 'pending' || (decision === 'approved' && !claim.eligibleToApprove)) return;
+      const identity = staffInput(); if (!identity || !state.view) return;
+      await command('decideClaim', { ...actorInput(), ...identity, ticketId: state.view.ticket.id,
+        expectedRevision: state.view.ticket.revision, claimId: claim.claimId, targetUserId: claim.requester.userId, decision });
+    },
     async assign() {
-      if (!readyToWrite() || state.binding!.mode !== 'staff' || !state.view?.permissions.assign) return;
+      if (!readyToWrite() || !isAdmin() || !state.view) return;
       const identity = staffInput(), target = state.staff.find(row => row.userId === state.selectedStaff);
       if (!identity || !target) { update({ notice: 'invalid' }); return; }
       await command('assign', { ...actorInput(), ...identity, ticketId: state.view.ticket.id,

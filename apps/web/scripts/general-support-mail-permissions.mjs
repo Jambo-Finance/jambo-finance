@@ -10,7 +10,7 @@ function columnGrant(action, table, names, role) {
   return `GRANT ${action} (${columns(names)}) ON TABLE "public".${quote(table)} TO ${role}`;
 }
 
-export function buildGeneralSupportMailGrantStatements(role, profile = 'web') {
+export function buildGeneralSupportMailGrantStatements(role, profile = 'web', { staffDelivery = false } = {}) {
   const target = roleName(role);
   if (!['web', 'worker', 'operator'].includes(profile)) throw new Error('INVALID_MAIL_RUNTIME_PROFILE');
   const statements = [`GRANT USAGE ON SCHEMA "public", "application_jobs" TO ${target}`];
@@ -43,6 +43,28 @@ export function buildGeneralSupportMailGrantStatements(role, profile = 'web') {
       ['general_support_guest_challenge', ['id', 'access_id', 'generation', 'recipient_email', 'expires_at', 'consumed_at', 'superseded_at', 'eligible']],
     ];
     for (const [table, names] of reads) statements.push(columnGrant('SELECT', table, names, target));
+    if (staffDelivery) {
+      const staffReads = [
+        ['staff_notice_delivery', ['id', 'state', 'attempts', 'notice_id', 'subscription_id', 'channel', 'recipient_email',
+          'locale', 'attempt_token', 'lease_expires_at', 'created_at']],
+        ['general_support_staff_notice', ['id', 'ticket_id', 'source_id', 'claim_id', 'kind', 'recipient_user_id',
+          'recipient_role', 'membership_revision', 'staff_revision']],
+        ['general_support_ticket', ['status', 'assignee_user_id', 'assignee_role', 'assignee_membership_revision', 'assignee_staff_revision']],
+        ['general_support_event', ['revision', 'target_staff_user_id', 'target_staff_revision', 'target_membership_revision']],
+        ['general_support_claim_request', ['id', 'ticket_id', 'state', 'requester_user_id', 'membership_revision', 'staff_revision']],
+        ['staff_workspace_membership', ['user_id', 'role', 'state', 'revision']],
+        ['general_support_staff_access', ['user_id', 'status', 'membership_revision', 'revision']],
+        ['audit_event', ['subject_user_id', 'action', 'actor_kind', 'actor_user_id', 'actor_session_id', 'tax_filing_case_id',
+          'resource_id', 'previous_revision', 'revision', 'staff_status', 'can_handle_support', 'can_manage_support', 'grant_kind', 'message_number']],
+        ['staff_push_subscription', ['id', 'user_id', 'session_id', 'membership_revision', 'endpoint', 'p256dh', 'auth']],
+        ['session', ['id', 'user_id', 'expires_at']],
+        ['session_reference', ['native_session_id', 'user_id', 'sign_in_id']],
+        ['sign_in_policy', ['sign_in_id', 'user_id', 'locked_at', 'absolute_expires_at']],
+      ];
+      for (const [table, names] of staffReads) statements.push(columnGrant('SELECT', table, names, target));
+      statements.push(columnGrant('UPDATE', 'staff_notice_delivery', ['state', 'attempts', 'attempt_token', 'lease_expires_at', 'completed_at', 'reason'], target));
+      statements.push(`GRANT DELETE ON TABLE "public"."staff_push_subscription" TO ${target}`);
+    }
     // Maintained queue lifecycle only. No application-history DELETE, Auth UPDATE,
     // schema creation or version migration is granted to the supervised worker.
     statements.push(`GRANT SELECT ON ALL TABLES IN SCHEMA "application_jobs" TO ${target}`);

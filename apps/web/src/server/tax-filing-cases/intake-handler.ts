@@ -36,7 +36,10 @@ export function createIntakeRequestHandler(options: { origin: string }) {
       || typeof payload.operation !== 'string' || !Object.hasOwn(operations, payload.operation)) return failure('INVALID_REQUEST', 400);
     try {
       request.signal.throwIfAborted();
-      const result = await operations[payload.operation as IntakeOperation](new Headers(request.headers), payload.input);
+      const headers = new Headers(request.headers);
+      const result = payload.operation === 'admit'
+        ? await admitOwnIntake(headers, payload.input, request.signal)
+        : await operations[payload.operation as IntakeOperation](headers, payload.input);
       request.signal.throwIfAborted();
       return privateJson({ data: result });
     } catch (error) {

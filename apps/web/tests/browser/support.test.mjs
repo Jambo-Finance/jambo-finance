@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createECDH, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -534,6 +534,7 @@ async function runSupportPageChecks() {
         if (operation === 'read' || operation === 'readStaff') return { ...viewer, ticket: clone(server.ticket), messages: [], nextAfter: null,
           permissions: { requester: operation === 'read', staffRevision: operation === 'readStaff' ? 1 : null,
             membershipRevision: operation === 'readStaff' ? 1 : null, assign: operation === 'readStaff', resolve: operation === 'readStaff' } };
+        if (operation === 'listClaims') return { ...viewer, claims: [], nextAfterId: null };
         if (operation === 'staff') return { ...viewer, staff: [{ userId: 'synthetic-staff', fullName: 'Synthetic staff', role: 'staff', staffRevision: 2, membershipRevision: 3 }], nextAfterUserId: null };
         if (operation === 'listAccess') return { ...viewer, staff: { role: 'admin', revision: 1, membershipRevision: 1 }, members: [member()], nextAfterUserId: null };
         if (operation === 'setAccess') return { ...viewer, targetUserId: input.targetUserId, approved: input.approved, revision: 1,
@@ -577,6 +578,40 @@ async function runSupportPageChecks() {
       assert.deepEqual(lost.calls.map(call => call.operation), ['readStaff']);
     });
 
+    test('ordinary Staff requests a claim with exact retry, keeps a draft and reads the confirmed state', async () => {
+      let writeCount = 0;
+      const current = { ...binding('staff'), manageAccess: false };
+      const f = fixture({
+        readStaff: (_input, _signal, _server, result) => {
+          const view = result('readStaff', {}); view.permissions.assign = false; return view;
+        },
+        listClaims: (_input, _signal, _server, result) => ({
+          ...result('listClaims', {}), claims: writeCount
+            ? [{ claimId: otherId, ticketId: id, state: 'pending', requestedAt: row().createdAt }] : [],
+        }),
+        requestClaim: (_input, _signal, server) => {
+          if (++writeCount === 1) throw fail(503);
+          return { claimId: otherId, ticketId: id, initialState: 'pending',
+            viewerUserId: server.viewerUserId, viewerSessionId: server.viewerSessionId };
+        },
+      });
+      await f.controller.open(current, id);
+      await f.controller.loadStaff(); await f.controller.assign(); await f.controller.claimForSelf();
+      assert.deepEqual(f.calls.map(call => call.operation), ['readStaff', 'listClaims']);
+      f.controller.edit({ body: 'Keep my unsent reply.' });
+      await f.controller.requestClaim();
+      assert.equal(f.controller.getSnapshot().uncertain, true);
+      await f.controller.retry();
+      assert.equal(f.controller.getSnapshot().claims.claims[0].state, 'pending');
+      assert.equal(f.controller.getSnapshot().view.ticket.assignee, null);
+      assert.equal(f.controller.getSnapshot().body, 'Keep my unsent reply.');
+      const attempts = f.calls.filter(call => call.operation === 'requestClaim');
+      assert.deepEqual(attempts.map(call => call.input), [attempts[0].input, attempts[0].input]);
+      await f.controller.requestClaim(); assert.equal(writeCount, 2);
+      f.controller.conceal();
+      assert.equal(f.controller.getSnapshot().claims, null);
+    });
+
     test('late success and late denial from an old account cannot replace a current binding', async () => {
       for (const rejected of [false, true]) {
         const gate = deferred(); let reads = 0;
@@ -589,6 +624,30 @@ async function runSupportPageChecks() {
         assert.equal(f.controller.getSnapshot().binding.userId, 'synthetic-b');
         assert.equal(f.calls[0].signal.aborted, true); assert.equal(f.controller.getSnapshot().phase, 'ready');
       }
+    });
+
+    test('requester recovery gets only a current initial ticket read or history result', async () => {
+      const outcomes = [];
+      const options = { onRequesterRead: (...outcome) => outcomes.push(outcome) };
+      const current = binding();
+      const available = fixture({}, options);
+      await available.controller.open(current, id);
+      await available.controller.open(current);
+      assert.deepEqual(outcomes.splice(0), [[current, id, 'available'], [current, null, 'available']]);
+      for (const [status, code, denied] of [[403, 'GENERAL_SUPPORT_ACCESS_DENIED', true], [403, 'SESSION_LOCKED', false],
+        [404, 'NOT_FOUND', false], [401, 'SESSION_REQUIRED', false], [503, 'GENERAL_SUPPORT_UNAVAILABLE', false]]) {
+        const rejected = fixture({ read: async () => { throw Object.assign(fail(status), { code }); } }, options);
+        await rejected.controller.open(current, id);
+        assert.deepEqual(outcomes.splice(0), denied ? [[current, id, 'denied']] : []);
+        assert.equal(rejected.controller.getSnapshot().view, null);
+      }
+      const gate = deferred();
+      const delayed = fixture({ read: () => gate.promise }, options);
+      const pending = delayed.controller.open(current, id);
+      delayed.controller.conceal();
+      gate.reject(Object.assign(fail(403), { code: 'GENERAL_SUPPORT_ACCESS_DENIED' }));
+      await pending;
+      assert.deepEqual(outcomes, []);
     });
 
     test('viewer and native-session changes clear content before reentrant parent callbacks', async () => {
@@ -828,14 +887,14 @@ async function runSupportPageChecks() {
         show(false); empty(f.controller);
         show(true); await flush(); empty(f.controller);
         admission.resolve(null); await flush(); empty(f.controller);
-        assert.deepEqual(f.calls.map(call => call.operation), ['readStaff']);
+        assert.deepEqual(f.calls.map(call => call.operation), ['readStaff', 'listClaims']);
 
         admission = deferred();
         show(false); show(true);
         admission.resolve(initial); await flush();
         assert.equal(f.controller.getSnapshot().phase, 'ready');
         assert.equal(returns, 2);
-        assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['readStaff', id], ['readStaff', id]]);
+        assert.deepEqual(f.calls.map(call => [call.operation, call.input.ticketId]), [['readStaff', id], ['listClaims', id], ['readStaff', id], ['listClaims', id]]);
         publish(null); empty(f.controller);
         stop(); empty(f.controller); assert.equal(listeners.size, 0); assert.equal(visibilityListeners.size, 1);
       }
@@ -876,7 +935,11 @@ async function runSupportPageChecks() {
 
     const output = await compileSource('http-client');
     const loaded = { exports: {} };
-    new Function('module', 'exports', output)(loaded, loaded.exports);
+    const contracts = { exports: {} };
+    new Function('module', 'exports', await compileSource('contracts'))(contracts, contracts.exports);
+    new Function('require', 'module', 'exports', output)(specifier => {
+      assert.equal(specifier, './contracts'); return contracts.exports;
+    }, loaded, loaded.exports);
     const { createGeneralSupportClient, GeneralSupportRequestError } = loaded.exports;
     const viewer = { viewerUserId: 'synthetic-requester', viewerSessionId: 'synthetic-session' };
     const list = () => ({ ...viewer, tickets: [], nextAfterId: null });
@@ -906,6 +969,23 @@ async function runSupportPageChecks() {
         { ...list(), tickets: [{ id: 'malformed' }] }, { ...list(), nativeToken: 'must-not-enter-the-store' }]) {
         await withFetch(async () => json({ data: result }), async () => {
           await assert.rejects(createGeneralSupportClient().request('listOwn', {}), error => error.statusCode === 502);
+        });
+      }
+    });
+
+    test('staff notice paging stays viewer-bound and rejects ticket content in the notice DTO', async () => {
+      const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const notice = { id, ticketId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', claimId: null, kind: 'assigned', createdAt: '2026-11-13T12:00:00.000Z' };
+      const data = { ...viewer, notices: [notice], nextAfterId: null };
+      await withFetch(async (_url, request) => {
+        assert.deepEqual(JSON.parse(request.body), { operation: 'listStaffNotices', input: { limit: 10, afterId: id } });
+        return json({ data });
+      }, async () => {
+        assert.deepEqual(await createGeneralSupportClient().request('listStaffNotices', { limit: 10, afterId: id, recipientUserId: 'forged' }), data);
+      });
+      for (const invalid of [{ ...notice, body: 'private' }, { ...notice, kind: 'case-reply' }]) {
+        await withFetch(async () => json({ data: { ...data, notices: [invalid] } }), async () => {
+          await assert.rejects(createGeneralSupportClient().request('listStaffNotices', {}), error => error.statusCode === 502);
         });
       }
     });
@@ -1065,7 +1145,7 @@ async function runSupportHttpChecks() {
         ['AWS_SECRET_ACCESS_KEY']);
       const state = { privateImports: 0, calls: [], canceled: 0 };
       const methods = ['createTicket', 'listOwnTickets', 'listStaffTickets', 'readTicket', 'readStaffTicket', 'replyAsRequester',
-        'replyAsStaff', 'assignTicket', 'resolveTicket', 'reopenTicket', 'listAssignableStaff', 'listAccess', 'setAccess'];
+        'replyAsStaff', 'listStaffNotices', 'listTicketClaims', 'requestClaim', 'claimForSelf', 'decideClaim', 'assignTicket', 'resolveTicket', 'reopenTicket', 'listAssignableStaff', 'listAccess', 'setAccess'];
       const services = Object.fromEntries(methods.map(method => [method, async (headers, input) => {
         state.calls.push({ method, input, cookie: headers.get('cookie') });
         return service ? service(method, input) : { viewerUserId: 'native-viewer', viewerSessionId: 'native-session', method };
@@ -1541,8 +1621,8 @@ async function runSupportHttpChecks() {
 }
 
 async function runSupportDatabaseChecks() {
-  const { buildGeneralSupportGrantStatements, generalSupportRuntimeTables } = await import('../../scripts/general-support-permissions.mjs');
   const { buildGeneralSupportMailGrantStatements } = await import('../../scripts/general-support-mail-permissions.mjs');
+  const { buildGeneralSupportGrantStatements, generalSupportRuntimeTables } = await import('../../scripts/general-support-permissions.mjs');
   const { buildNeonRuntimeGrantStatements } = await import('../../scripts/neon-runtime-profile.mjs');
   const { createFixture } = await import('../database/fixture.mjs');
   const { createGeneralSupportFixture } = await import('../database/general-support-fixture.mjs');
@@ -1585,8 +1665,8 @@ async function runSupportDatabaseChecks() {
         const method = target[key];
         if (typeof method !== 'function') return method;
         return (headers, input) => {
-          const writes = ['createTicket', 'replyAsRequester', 'replyAsStaff', 'assignTicket', 'resolveTicket', 'reopenTicket', 'setAccess'];
-          const staffWrites = ['replyAsStaff', 'assignTicket', 'resolveTicket', 'setAccess'];
+          const writes = ['createTicket', 'replyAsRequester', 'replyAsStaff', 'requestClaim', 'claimForSelf', 'decideClaim', 'assignTicket', 'resolveTicket', 'reopenTicket', 'setAccess'];
+          const staffWrites = ['replyAsStaff', 'requestClaim', 'claimForSelf', 'decideClaim', 'assignTicket', 'resolveTicket', 'setAccess'];
           return method(headers, { ...(writes.includes(key) ? { expectedViewerUserId: identities.get(headers) } : {}),
             ...(staffWrites.includes(key) ? { membershipRevision: 1 } : {}),
             ...(key === 'assignTicket' ? { targetMembershipRevision: 1 } : {}), ...input });
@@ -1668,7 +1748,7 @@ async function runSupportDatabaseChecks() {
     (SELECT count(*)::int FROM general_support_message WHERE ticket_id=$1) AS messages,
     (SELECT count(*)::int FROM general_support_event WHERE ticket_id=$1) AS events
     FROM general_support_ticket WHERE id=$1`, [id])).rows[0];
-      async function assign(ticketId, actor = staff, target = actor, fields = {}) {
+      async function assign(ticketId, actor = founder, target = staff, fields = {}) {
         return services.assignTicket(actor.headers, { ticketId, requestId: randomUUID(), expectedRevision: (await state(ticketId)).revision,
           staffRevision: 1, targetUserId: target.userId, targetStaffRevision: 1, ...fields });
       }
@@ -1681,6 +1761,169 @@ async function runSupportDatabaseChecks() {
         await owner.query('INSERT INTO fixture_guest_proof(id,ticket_id,guest_id,email) VALUES($1,$2,$3,$4)', [id, ticketId, guestId, email]);
         return { id, ticketId, guestId, headers: new Headers({ 'x-fixture-proof': id }) };
       }
+      async function createNoticeQueue(name) {
+        const { renderQueueConstruction } = await import('@jambo-finance/mail/migrations');
+        const { rows: [namespace] } = await owner.query("SELECT to_regnamespace('application_jobs') AS installed");
+        if (!namespace.installed) await owner.query(renderQueueConstruction());
+        await owner.query(`SELECT application_jobs.create_queue($1, '{"policy":"standard","notify":false}'::jsonb)`, [name]);
+      }
+      await t.test('Staff activity is private and queues one durable delivery per eligible recipient and channel', async t => {
+        const migration = await readFile(new URL('../../migrations/0017_general_support_staff_notices.sql', import.meta.url), 'utf8');
+        for (const statement of migration.split('--> statement-breakpoint').filter(value => value.trim())) await owner.query(statement);
+        for (const statement of buildGeneralSupportGrantStatements(role, { staffNotices: true, staffPush: true, staffDelivery: true })) {
+          await owner.query(statement);
+        }
+        const { staffNoticeQueueName } = await import('@jambo-finance/mail/contracts');
+        await createNoticeQueue(staffNoticeQueueName);
+        await owner.query(`GRANT USAGE ON SCHEMA application_jobs TO ${role}`);
+        await owner.query(`GRANT SELECT ON TABLE application_jobs.job TO ${role}`);
+        await owner.query(`GRANT INSERT (id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,
+          expire_seconds,deletion_seconds,keep_until,start_after) ON TABLE application_jobs.job TO ${role}`);
+
+        const config = { GENERAL_SUPPORT_STAFF_NOTICES_ENABLED: 'true', STAFF_NOTICE_DELIVERY_ENABLED: 'true',
+          STAFF_WEB_PUSH_ENABLED: 'true', STAFF_WEB_PUSH_PUBLIC_KEY: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 1)]).toString('base64url'),
+          MAIL_WAKE_SOCKET_PATH: undefined, MAIL_WAKE_RELAY_SECRET: undefined };
+        const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+        t.after(() => {
+          for (const [key, value] of Object.entries(previous)) {
+            if (value === undefined) delete process.env[key]; else process.env[key] = value;
+          }
+        });
+        for (const [key, value] of Object.entries(config)) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+
+        const otherAdmin = await person({ kind: 'founder' }), reviewer = await person({ kind: 'staff' });
+        {
+          const recipient = await person({ kind: 'staff' });
+          const endpoint = `https://fcm.googleapis.com/fcm/send/${randomUUID()}`;
+          const keys = { p256dh: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 9)]).toString('base64url'),
+            auth: Buffer.alloc(16, 7).toString('base64url') };
+          async function pushSettings(operation, input = {}, actor = recipient) {
+            const url = new URL('https://fixture.example.invalid/api/staff-workspace/desktop-notifications');
+            const headers = new Headers(actor.headers);
+            for (const [name, value] of Object.entries({ host: url.host, origin: url.origin, 'content-type': 'application/json',
+              'x-jambo-finance-locale': 'sw' })) headers.set(name, value);
+            const response = await runtime.handleStaffDesktopNotification(new Request(url, { method: 'POST', headers,
+              body: JSON.stringify({ operation, input: { expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId, ...input } }),
+            }));
+            return { status: response.status, json: await response.json() };
+          }
+          const { status, json } = await pushSettings('enable', { subscription: { endpoint, keys } });
+          assert.equal(status, 200, JSON.stringify(json));
+          assert.equal(json.data.enabled, true);
+          assert.equal((await pushSettings('status', { endpoint }, reviewer)).json.data.enabled, false);
+          assert.equal((await pushSettings('enable', { subscription: { endpoint, keys: { ...keys,
+            auth: Buffer.alloc(16, 1).toString('base64url') } } }, reviewer)).status, 409);
+          const requestId = randomUUID();
+          const queued = await pushSettings('test', { endpoint, requestId });
+          assert.equal(queued.status, 200, JSON.stringify(queued.json));
+          assert.equal(queued.json.data.queued, true);
+          assert.deepEqual(await pushSettings('test', { endpoint, requestId }), queued);
+          assert.equal((await pushSettings('test', { endpoint, requestId: randomUUID() })).status, 429);
+          assert.equal((await pushSettings('disable', { endpoint })).json.data.enabled, false);
+          assert.equal((await pushSettings('test', { endpoint, requestId })).json.code, 'STAFF_PUSH_SUBSCRIPTION_CHANGED');
+          assert.equal((await owner.query('SELECT count(*)::int AS count FROM staff_notice_delivery WHERE test_request_id=$1', [requestId])).rows[0].count, 1);
+        }
+        const addDevice = async (person, sessionId) => (await owner.query(`INSERT INTO staff_push_subscription
+          (user_id,session_id,membership_revision,endpoint,p256dh,auth,locale) VALUES ($1,$2,1,$3,$4,$5,'sw') RETURNING id`,
+        [person.userId, sessionId, `https://fcm.googleapis.com/fcm/send/${randomUUID()}`,
+          Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 2)]).toString('base64url'), Buffer.alloc(16, 3).toString('base64url')])).rows[0].id;
+        const device = await addDevice(staff, staff.sessionId);
+        const expiredDevice = await addDevice(staff, randomUUID());
+        const ticketId = (await create()).ticketId;
+        const input = { ticketId, expectedRevision: 1, staffRevision: 1, requestId: randomUUID() };
+        const request = await services.requestClaim(staff.headers, input);
+        assert.deepEqual(await services.requestClaim(staff.headers, input), request);
+        const competition = await services.requestClaim(reviewer.headers, { ...input, requestId: randomUUID() });
+
+        const list = (person, input = {}) => services.listStaffNotices(person.headers, input);
+        const first = await list(founder, { limit: 1 });
+        assert.equal(first.viewerUserId, founder.userId);
+        assert.equal(first.viewerSessionId, founder.sessionId);
+        assert.deepEqual(Object.keys(first.notices[0]).sort(), ['claimId', 'createdAt', 'id', 'kind', 'ticketId']);
+        assert.equal(first.notices[0].kind, 'claim-requested');
+        const second = await list(founder, { limit: 1, afterId: first.nextAfterId });
+        assert.notEqual(first.notices[0].claimId, second.notices[0].claimId);
+        assert.deepEqual((await list(otherAdmin)).notices.map(row => row.kind), ['claim-requested', 'claim-requested']);
+        assert.deepEqual((await list(staff)).notices, []);
+        await denied(() => list(otherAdmin, { afterId: first.notices[0].id }), 403);
+        await denied(() => list(customer), 403);
+
+        const decision = { ...input, requestId: randomUUID(), claimId: request.claimId, targetUserId: staff.userId, decision: 'approved' };
+        const approved = await services.decideClaim(founder.headers, decision);
+        assert.deepEqual(await services.decideClaim(founder.headers, decision), approved);
+        assert.deepEqual((await list(founder)).notices, []);
+        assert.deepEqual((await list(founder, { afterId: first.notices[0].id })).notices, [], 'A stale cursor remains owned');
+        assert.deepEqual((await list(staff)).notices.map(row => [row.claimId, row.kind]), [[request.claimId, 'claim-approved']]);
+        assert.deepEqual((await list(reviewer)).notices.map(row => [row.claimId, row.kind]), [[competition.claimId, 'claim-superseded']]);
+
+        const reply = { ticketId, body: 'Synthetic text never included in notices.', requestId: randomUUID() };
+        const posted = await services.replyAsRequester(customer.headers, reply);
+        assert.deepEqual(await services.replyAsRequester(customer.headers, reply), posted);
+        assert.deepEqual((await list(staff)).notices.map(row => row.kind), ['requester-reply', 'claim-approved']);
+        await assign(ticketId, founder, reviewer);
+        await assign(ticketId, founder, staff);
+        assert.deepEqual((await list(staff)).notices.map(row => row.kind), ['assigned', 'claim-approved']);
+        assert.deepEqual((await list(reviewer)).notices.map(row => row.kind), ['claim-superseded']);
+        await resolve(ticketId, staff);
+        await services.reopenTicket(customer.headers, { ticketId, requestId: randomUUID(), expectedRevision: (await state(ticketId)).revision });
+        assert.deepEqual((await list(staff)).notices.map(row => row.kind), ['claim-approved']);
+
+        const deliveries = (await owner.query(`SELECT n.kind,n.recipient_user_id AS "userId",d.channel,
+          d.subscription_id AS "subscriptionId",d.locale,j.data
+          FROM general_support_staff_notice n JOIN staff_notice_delivery d ON d.notice_id=n.id
+          JOIN application_jobs.job j ON j.id=d.id AND j.name=$2 WHERE n.ticket_id=$1`, [ticketId, staffNoticeQueueName])).rows;
+        assert.equal(deliveries.filter(row => row.kind === 'claim-requested' && row.channel === 'email').length, 4);
+        assert.equal(deliveries.filter(row => row.kind === 'claim-approved' && row.channel === 'email').length, 1);
+        assert.equal(deliveries.filter(row => row.kind === 'claim-superseded' && row.userId === reviewer.userId).length, 1);
+        assert.equal(deliveries.filter(row => row.kind === 'requester-reply' && row.channel === 'email').length, 1);
+        assert.deepEqual(new Set(deliveries.filter(row => row.channel === 'push').map(row => `${row.subscriptionId}:${row.locale}`)), new Set([`${device}:sw`]));
+        assert.ok(!deliveries.some(row => row.subscriptionId === expiredDevice));
+        assert.ok(deliveries.every(row => Object.keys(row.data).join() === 'deliveryId'));
+
+        await owner.query("UPDATE general_support_staff_access SET status='suspended',revision=2 WHERE user_id=$1", [reviewer.userId]);
+        await denied(() => list(reviewer), 403);
+        await owner.query("UPDATE general_support_staff_access SET status='active',revision=3 WHERE user_id=$1", [reviewer.userId]);
+        assert.deepEqual((await list(reviewer)).notices, [], 'A new grant cannot recover earlier personal notices');
+        await assert.rejects(() => pool.query('DELETE FROM general_support_staff_notice'), error => error.code === '42501');
+      });
+      await t.test('Signed-in and one-ticket guest creation queue exactly one internal Lark mailbox copy', async t => {
+        for (const filename of ['0012_general_support_mail.sql', '0014_case_mail_delivery.sql', '0015_general_support_queue_notice.sql']) {
+          const sql = await readFile(new URL(`../../migrations/${filename}`, import.meta.url), 'utf8');
+          for (const statement of sql.split('--> statement-breakpoint').filter(value => value.trim())) await owner.query(statement);
+        }
+        const { deliveryQueueName } = await import('@jambo-finance/mail/contracts');
+        await createNoticeQueue(deliveryQueueName);
+        for (const statement of buildGeneralSupportMailGrantStatements(role, 'web')) await owner.query(statement);
+        const config = ['GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED', 'MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET'];
+        const previous = config.map(key => process.env[key]);
+        t.after(() => config.forEach((key, index) => {
+          if (previous[index] === undefined) delete process.env[key]; else process.env[key] = previous[index];
+        }));
+        process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED = 'true';
+        delete process.env.MAIL_WAKE_SOCKET_PATH;
+        delete process.env.MAIL_WAKE_RELAY_SECRET;
+        const fields = { subject: 'Synthetic mailbox test', body: 'Synthetic request body', requestId: randomUUID() };
+        const [first, retry] = await Promise.all([create(customer, fields), create(customer, fields)]);
+        assert.deepEqual(first, retry);
+        const guest = await proof(), guestFields = { ...fields, requestId: randomUUID() };
+        const guestFirst = await guests.createGuestTicket(guest.headers, guestFields);
+        assert.equal(guestFirst.ticketId, guest.ticketId);
+        assert.deepEqual(await guests.createGuestTicket(guest.headers, guestFields), guestFirst);
+        const rows = (await owner.query(`SELECT d.ticket_id,d.recipient_email,d.requester_user_id,d.requester_guest_id,e.action,j.data
+          FROM mail_delivery d JOIN general_support_event e ON e.id=d.source_id AND e.ticket_id=d.ticket_id
+          JOIN application_jobs.job j ON j.id=d.id AND j.name=$1 WHERE d.kind='support-queue'`, [deliveryQueueName])).rows;
+        assert.equal(rows.length, 2);
+        assert.deepEqual(new Set(rows.map(row => row.ticket_id)), new Set([first.ticketId, guestFirst.ticketId]));
+        for (const row of rows) {
+          assert.equal(row.recipient_email, 'support@jambofinance.com');
+          assert.equal(row.requester_user_id, null);
+          assert.equal(row.requester_guest_id, null);
+          assert.equal(row.action, 'ticket.created');
+          assert.deepEqual(Object.keys(row.data), ['deliveryId']);
+        }
+      });
       async function waitBlocked(operation, blockerPid) {
         const deadline = Date.now() + 4500;
         while (Date.now() < deadline) {
@@ -1736,6 +1979,9 @@ async function runSupportDatabaseChecks() {
           'UPDATE general_support_ticket SET requester_user_id=requester_user_id WHERE false',
           'UPDATE general_support_message SET body=body WHERE false',
           'UPDATE general_support_event SET revision=revision WHERE false',
+          'UPDATE general_support_claim_request SET requester_user_id=requester_user_id WHERE false',
+          "INSERT INTO general_support_claim_request(state) VALUES('approved')",
+          'DELETE FROM general_support_claim_request WHERE false',
           'DELETE FROM general_support_ticket WHERE false', 'DELETE FROM general_support_event WHERE false',
           'CREATE TABLE forbidden_general_support_table(id integer)',
         ]) await assert.rejects(() => pool.query(statement), error => error.code === '42501');
@@ -1805,20 +2051,22 @@ async function runSupportDatabaseChecks() {
         for (const person of [founder, staff, colleague]) {
           assert.ok((await services.listStaffTickets(person.headers, {})).tickets.some(row => row.id === ticket.ticketId));
           const view = await read(ticket.ticketId, person);
-          assert.equal(view.permissions.assign, true); assert.equal(view.permissions.staffRevision, 1);
+          assert.equal(view.permissions.assign, person === founder); assert.equal(view.permissions.staffRevision, 1);
           await staffReply(ticket.ticketId, person);
         }
-        const candidates = await services.listAssignableStaff(staff.headers, { limit: 1 });
+        await denied(() => services.listAssignableStaff(staff.headers, {}), 403);
+        const candidates = await services.listAssignableStaff(founder.headers, { limit: 1 });
         assert.equal(candidates.staff.length, 1); assert.equal(typeof candidates.staff[0].fullName, 'string');
         assert.ok(candidates.nextAfterUserId);
         assert.equal((await state(ticket.ticketId)).status, 'open');
       });
-      await t.test('staff assign themselves and reassign; only assignee or founder resolves', async () => {
+      await t.test('Admins assign and reassign; only assignee or founder resolves', async () => {
         const ticket = await create();
         await denied(() => resolve(ticket.ticketId, staff), 403);
-        await assign(ticket.ticketId, staff);
+        await denied(() => assign(ticket.ticketId, staff), 403);
+        await assign(ticket.ticketId, founder, staff);
         await denied(() => resolve(ticket.ticketId, colleague), 403);
-        await assign(ticket.ticketId, colleague, colleague);
+        await assign(ticket.ticketId, founder, colleague);
         await denied(() => resolve(ticket.ticketId, staff), 403);
         const resolved = await resolve(ticket.ticketId, colleague);
         assert.equal(resolved.action, 'ticket.resolved');
@@ -1827,8 +2075,91 @@ async function runSupportDatabaseChecks() {
         await resolve(another.ticketId, founder);
         assert.equal((await state(another.ticketId)).status, 'resolved');
       });
+      await t.test('claim requests stay unassigned and visible only to their requester or Admin until one decision wins', async () => {
+        const ticket = await create(), ticketId = ticket.ticketId;
+        for (const page of [{ ticketId }, { ticketId, after: '1' }]) {
+          assert.equal((await services.readStaffTicket(staff.headers, page)).permissions.assign, false);
+          assert.equal((await services.readStaffTicket(founder.headers, page)).permissions.assign, true);
+        }
+        const input = { ticketId, requestId: randomUUID(), expectedRevision: 1, staffRevision: 1 };
+        const first = await services.requestClaim(staff.headers, input);
+        assert.deepEqual(await services.requestClaim(staff.headers, input), first);
+        const otherInput = { ...input, requestId: randomUUID() };
+        const second = await services.requestClaim(colleague.headers, otherInput);
+        assert.equal(first.initialState, 'pending');
+        assert.equal((await state(ticketId)).assignee_user_id, null);
+        await denied(() => services.requestClaim(staff.headers, { ...input, requestId: randomUUID() }), 409);
+        await denied(() => services.claimForSelf(staff.headers, input), 403);
+        await denied(() => services.listTicketClaims(customer.headers, { ticketId }), 403);
+        const own = await services.listTicketClaims(staff.headers, { ticketId });
+        assert.deepEqual(own.claims.map(item => item.claimId), [first.claimId]);
+        assert.equal(Object.hasOwn(own.claims[0], 'requester'), false);
+        await denied(() => services.listTicketClaims(staff.headers, { ticketId, afterId: second.claimId }), 403);
+        const review = await services.listTicketClaims(founder.headers, { ticketId, pendingOnly: true });
+        assert.equal(review.claims.length, 2);
+        assert.ok(review.claims.every(item => item.eligibleToApprove));
+        const queue = async (person, name, input = {}) => (await services.listStaffTickets(person.headers, { queue: name, limit: 50, ...input }))
+          .tickets.map(row => row.id);
+        assert.ok((await queue(founder, 'available')).includes(ticketId));
+        const finishedTicket = await create();
+        await resolve(finishedTicket.ticketId, founder);
+        const active = await queue(founder, 'active');
+        assert.ok(active.includes(ticketId) && !active.includes(finishedTicket.ticketId));
+        assert.ok((await queue(founder, 'needsApproval')).includes(ticketId));
+        assert.ok((await queue(staff, 'myRequests')).includes(ticketId));
+        assert.ok(!(await queue(staff, 'myWork')).includes(ticketId));
+        await denied(() => queue(staff, 'needsApproval'), 403);
+        await denied(() => queue(founder, 'myRequests'), 403);
+        const decision = { ...input, claimId: first.claimId, targetUserId: staff.userId, requestId: randomUUID(), decision: 'approved' };
+        await denied(() => services.decideClaim(staff.headers, decision), 403);
+        const decisions = [decision, { ...decision, claimId: second.claimId, targetUserId: colleague.userId, requestId: randomUUID() }];
+        const outcomes = await Promise.allSettled(decisions.map(command => services.decideClaim(founder.headers, command)));
+        assert.equal(outcomes.filter(result => result.status === 'fulfilled').length, 1);
+        assert.equal(outcomes.find(result => result.status === 'rejected').reason.statusCode, 409);
+        assert.deepEqual((await services.listTicketClaims(founder.headers, { ticketId, pendingOnly: true })).claims, []);
+        const finished = await services.listTicketClaims(founder.headers, { ticketId });
+        const approved = finished.claims.find(item => item.state === 'approved');
+        assert.equal((await state(ticketId)).assignee_user_id, approved.requester.userId);
+        assert.equal((await state(ticketId)).events, 2);
+        assert.equal(finished.claims.find(item => item.claimId !== approved.claimId).state, 'superseded');
+        const winner = outcomes.findIndex(result => result.status === 'fulfilled');
+        assert.ok((await queue(winner === 0 ? staff : colleague, 'myWork')).includes(ticketId));
+        assert.ok(!(await queue(founder, 'needsApproval')).includes(ticketId));
+        assert.ok(!(await queue(staff, 'myRequests')).includes(ticketId));
+        await queue(founder, 'needsApproval', { afterId: ticketId });
+        assert.deepEqual(await services.decideClaim(founder.headers, decisions[winner]), outcomes[winner].value);
+        await denied(() => services.decideClaim(founder.headers, { ...decisions[winner], decision: 'declined' }), 409, 'REQUEST_KEY_REUSED');
+        await denied(() => services.assignTicket(founder.headers, {
+          ...input, requestId: decisions[winner].requestId, targetUserId: approved.requester.userId, targetStaffRevision: 1,
+        }), 409, 'REQUEST_KEY_REUSED');
+        assert.deepEqual(await services.requestClaim(staff.headers, input), first);
+        assert.deepEqual(await services.requestClaim(colleague.headers, otherInput), second);
+      });
+      await t.test('decline and self-claim are exact, and a stale Staff grant cannot be approved', async () => {
+        const ticket = await create(), ticketId = ticket.ticketId;
+        const actor = await person({ kind: 'staff' });
+        const input = { ticketId, requestId: randomUUID(), expectedRevision: 1, staffRevision: 1 };
+        const pending = await services.requestClaim(actor.headers, input);
+        const decision = { ...input, claimId: pending.claimId, targetUserId: actor.userId, requestId: randomUUID() };
+        await owner.query("UPDATE general_support_staff_access SET status='suspended',revision=2 WHERE user_id=$1", [actor.userId]);
+        const review = await services.listTicketClaims(founder.headers, { ticketId, pendingOnly: true });
+        assert.equal(review.claims.find(item => item.claimId === pending.claimId).eligibleToApprove, false);
+        assert.ok(!(await services.listStaffTickets(founder.headers, { queue: 'needsApproval' })).tickets.some(row => row.id === ticketId));
+        await denied(() => services.decideClaim(founder.headers, { ...decision, decision: 'approved' }), 409);
+        const decline = { ...decision, decision: 'declined' };
+        assert.deepEqual(await services.decideClaim(founder.headers, decline), await services.decideClaim(founder.headers, decline));
+        const competing = await services.requestClaim(staff.headers, { ...input, requestId: randomUUID() });
+        const self = { ...input, requestId: randomUUID() };
+        assert.deepEqual(await services.claimForSelf(founder.headers, self), await services.claimForSelf(founder.headers, self));
+        assert.equal((await state(ticketId)).assignee_user_id, founder.userId);
+        assert.equal((await services.listTicketClaims(staff.headers, { ticketId })).claims.find(row => row.claimId === competing.claimId).state, 'superseded');
+      });
       await t.test('requester explicitly reopens; a reply never changes resolved status', async () => {
-        const ticket = await create(); await resolve(ticket.ticketId, founder);
+        const ticket = await create();
+        const pending = await services.requestClaim(staff.headers,
+          { ticketId: ticket.ticketId, requestId: randomUUID(), expectedRevision: 1, staffRevision: 1 });
+        await resolve(ticket.ticketId, founder);
+        assert.equal((await services.listTicketClaims(staff.headers, { ticketId: ticket.ticketId })).claims[0].state, 'superseded');
         await staffReply(ticket.ticketId);
         await services.replyAsRequester(customer.headers, { ticketId: ticket.ticketId, body: 'A response', requestId: randomUUID() });
         assert.equal((await state(ticket.ticketId)).status, 'resolved');
@@ -1837,16 +2168,19 @@ async function runSupportDatabaseChecks() {
         const reopened = await services.reopenTicket(customer.headers, input);
         assert.deepEqual(await services.reopenTicket(customer.headers, input), reopened);
         assert.equal((await state(ticket.ticketId)).status, 'open');
+        const after = await services.requestClaim(staff.headers,
+          { ticketId: ticket.ticketId, requestId: randomUUID(), expectedRevision: reopened.revision, staffRevision: 1 });
+        assert.notEqual(after.claimId, pending.claimId);
         const events = (await owner.query('SELECT action FROM general_support_event WHERE ticket_id=$1 ORDER BY revision', [ticket.ticketId])).rows.map(row => row.action);
         assert.ok(events.includes('ticket.resolved')); assert.equal(events.at(-1), 'ticket.reopened');
       });
       await t.test('reply retry authorization precedes receipt lookup and altered payload/action conflicts', async () => {
         const ticket = await create();
         const input = { ticketId: ticket.ticketId, body: ' Stable\r\nreply ', requestId: randomUUID(), staffRevision: 1 };
-        const result = await services.replyAsStaff(staff.headers, input);
-        assert.deepEqual(await services.replyAsStaff(staff.headers, { ...input, body: 'Stable\nreply' }), result);
-        await denied(() => services.replyAsStaff(staff.headers, { ...input, body: 'Other' }), 409, 'REQUEST_KEY_REUSED');
-        await denied(() => services.assignTicket(staff.headers, { ticketId: ticket.ticketId, requestId: input.requestId,
+        const result = await services.replyAsStaff(founder.headers, input);
+        assert.deepEqual(await services.replyAsStaff(founder.headers, { ...input, body: 'Stable\nreply' }), result);
+        await denied(() => services.replyAsStaff(founder.headers, { ...input, body: 'Other' }), 409, 'REQUEST_KEY_REUSED');
+        await denied(() => services.assignTicket(founder.headers, { ticketId: ticket.ticketId, requestId: input.requestId,
           expectedRevision: result.revision, staffRevision: 1, targetUserId: staff.userId, targetStaffRevision: 1 }), 409, 'REQUEST_KEY_REUSED');
         const temporary = await person({ kind: 'staff' });
         const command = { ...input, requestId: randomUUID() };
@@ -1866,16 +2200,16 @@ async function runSupportDatabaseChecks() {
         const ticket = await create();
         const input = { ticketId: ticket.ticketId, requestId: randomUUID(), expectedRevision: 1,
           staffRevision: 1, targetUserId: staff.userId, targetStaffRevision: 1 };
-        const result = await services.assignTicket(staff.headers, input);
-        assert.deepEqual(await services.assignTicket(staff.headers, input), result);
-        await denied(() => services.assignTicket(staff.headers, { ...input, targetUserId: colleague.userId }), 409);
-        await denied(() => services.assignTicket(staff.headers, { ...input, requestId: randomUUID() }), 409);
-        await denied(() => assign(ticket.ticketId, staff, legacy), 403);
+        const result = await services.assignTicket(founder.headers, input);
+        assert.deepEqual(await services.assignTicket(founder.headers, input), result);
+        await denied(() => services.assignTicket(founder.headers, { ...input, targetUserId: colleague.userId }), 409);
+        await denied(() => services.assignTicket(founder.headers, { ...input, requestId: randomUUID() }), 409);
+        await denied(() => assign(ticket.ticketId, founder, legacy), 403);
         const retired = await person({ kind: 'staff' });
-        await assign(ticket.ticketId, staff, retired);
+        await assign(ticket.ticketId, founder, retired);
         await owner.query('UPDATE general_support_staff_access SET revision=2 WHERE user_id=$1', [retired.userId]);
         await denied(() => resolve(ticket.ticketId, retired, { staffRevision: 2 }), 403);
-        await assign(ticket.ticketId, staff, retired, { targetStaffRevision: 2 });
+        await assign(ticket.ticketId, founder, retired, { targetStaffRevision: 2 });
         await resolve(ticket.ticketId, retired, { staffRevision: 2 });
       });
       await t.test('bounded pagination never uses another requester cursor and message cursors stay exact', async () => {
@@ -1987,7 +2321,7 @@ async function runSupportDatabaseChecks() {
       });
       await t.test('membership revocation and reinvitation cannot revive old approval or assignment generations', async () => {
         const target = await person({ kind: 'staff' }), ticket = await create();
-        await assign(ticket.ticketId, staff, target);
+        await assign(ticket.ticketId, founder, target);
         const own = await create(target);
         await workspaceServices.revokeStaff(founder.headers, { targetUserId: target.userId, expectedRevision: 1,
           requestId: randomUUID(), reason: 'Synthetic general-support removal acceptance' });
@@ -2002,7 +2336,7 @@ async function runSupportDatabaseChecks() {
           expectedRevision: 1, approved: true, requestId: randomUUID(), staffRevision: 1 });
         assert.equal((await runtime.readWorkspaceAdmission(target.headers)).capabilities.generalSupport, true);
         await denied(() => resolve(ticket.ticketId, target, { staffRevision: 2, membershipRevision: 3 }), 403);
-        await assign(ticket.ticketId, staff, target, { targetStaffRevision: 2, targetMembershipRevision: 3 });
+        await assign(ticket.ticketId, founder, target, { targetStaffRevision: 2, targetMembershipRevision: 3 });
         await resolve(ticket.ticketId, target, { staffRevision: 2, membershipRevision: 3 });
       });
       await t.test('raw mutation viewer bindings fail before any write and every operation returns its actual viewer', async () => {
@@ -2017,7 +2351,7 @@ async function runSupportDatabaseChecks() {
           assert.equal(result.viewerUserId, customer.userId); assert.equal(result.viewerSessionId, customer.sessionId);
         }
         for (const result of [await services.listStaffTickets(staff.headers, {}), await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId }),
-          await services.listAssignableStaff(staff.headers, {}), await services.listAccess(founder.headers, {})]) {
+          await services.listAssignableStaff(founder.headers, {}), await services.listAccess(founder.headers, {})]) {
           assert.ok(result.viewerUserId === staff.userId || result.viewerUserId === founder.userId);
           assert.ok(result.viewerSessionId === staff.sessionId || result.viewerSessionId === founder.sessionId);
         }
@@ -2031,7 +2365,7 @@ async function runSupportDatabaseChecks() {
         await services.replyAsRequester(founder.headers, { ticketId: ticket.ticketId, body: 'Requester contribution', requestId: randomUUID() });
         const view = await services.readTicket(founder.headers, { ticketId: ticket.ticketId });
         assert.deepEqual(view.messages.map(message => message.author.role), ['requester', 'admin', 'requester']);
-        await assign(ticket.ticketId, staff, founder);
+        await assign(ticket.ticketId, founder, founder);
         const assigned = await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId });
         assert.equal(assigned.ticket.assignee.role, 'admin'); assert.equal(typeof assigned.ticket.assignee.fullName, 'string');
         assert.equal(assigned.ticket.requester.role, 'requester'); assert.equal(typeof assigned.ticket.requester.fullName, 'string');
@@ -2039,14 +2373,14 @@ async function runSupportDatabaseChecks() {
       await t.test('oversized retained account names remain null across ticket, author and staff projections', async () => {
         const named = await person({ kind: 'staff' }), ticket = await create(named);
         await owner.query('UPDATE "user" SET name=$2 WHERE id=$1', [named.userId, 'x'.repeat(4097)]);
-        await assign(ticket.ticketId, staff, named);
+        await assign(ticket.ticketId, founder, named);
         const view = await services.readStaffTicket(staff.headers, { ticketId: ticket.ticketId });
         assert.equal(view.ticket.requester.fullName, null);
         assert.equal(view.ticket.assignee.fullName, null);
         assert.equal(view.messages[0].author.fullName, null);
         assert.equal((await services.listStaffTickets(staff.headers, { limit: 50 })).tickets
           .find(row => row.id === ticket.ticketId)?.requester.fullName, null);
-        const after = (await services.listAssignableStaff(staff.headers, { limit: 50 })).staff.find(row => row.userId === named.userId);
+        const after = (await services.listAssignableStaff(founder.headers, { limit: 50 })).staff.find(row => row.userId === named.userId);
         assert.ok(after); assert.equal(after.fullName, null);
         const access = (await services.listAccess(founder.headers, { limit: 50 })).members.find(row => row.userId === named.userId);
         assert.ok(access); assert.equal(access.fullName, null);
@@ -2093,7 +2427,7 @@ async function runSupportDatabaseChecks() {
         const current = (await state(ticket.ticketId)).revision;
         const gate = await gateTicket(ticket.ticketId);
         try {
-          const assignment = runtime.observe(() => assign(ticket.ticketId, colleague, colleague, { expectedRevision: current }));
+          const assignment = runtime.observe(() => assign(ticket.ticketId, founder, colleague, { expectedRevision: current }));
           const assignPid = await waitBlocked(assignment, gate.pid);
           const resolution = runtime.observe(() => services.resolveTicket(staff.headers, { ticketId: ticket.ticketId,
             expectedRevision: current, staffRevision: 1, requestId: randomUUID() }));
@@ -2494,6 +2828,7 @@ async function runSupportDatabaseChecks() {
     const { generateDrizzleJson, generateMigration } = requireApp('drizzle-kit/api');
     const { Headers } = globalThis;
     const names = ['database/authentication', 'database/staff-workspace', 'database/general-support', 'database/general-support-access',
+      'database/general-support-claims',
       'server/general-support/contracts', 'server/general-support/validation', 'server/general-support/capabilities',
       'server/general-support/transactions', 'server/general-support/tickets', 'server/general-support/guest-proof', 'server/general-support/guest-requests'];
 
@@ -4184,6 +4519,123 @@ async function runSupportDatabaseChecks() {
       assert.equal((await owner.query('SELECT encrypted_payload FROM mail_delivery WHERE id=$1', [deliveryId])).rows[0].encrypted_payload, null);
       await assert.rejects(pool.query('SELECT secret FROM two_factor WHERE false'), error => error.code === '42501');
       await assert.rejects(pool.query('UPDATE "user" SET email_verified=true WHERE false'), error => error.code === '42501');
+    });
+
+    test('the supervised worker delivers Staff email and opted-in push through restricted roles and parks both queues', { timeout: 30000 }, async t => {
+      const [{ createGeneralSupportMailFixture }, { startWorker }, { staffNoticeQueueName },
+        { enqueueGeneralSupportStaffNotice, enqueueStaffPushTest, fromDrizzle }, { requestMailWake, readMailWorkerSnapshot }] = await Promise.all([
+        import('../database/general-support-mail-fixture.mjs'), import('../../../worker/dist/main.js'),
+        import('@jambo-finance/mail/contracts'), import('@jambo-finance/mail/queue'), import('@jambo-finance/mail/wake'),
+      ]);
+      const fixture = await createGeneralSupportMailFixture(), owner = fixture.pool;
+      const role = 'fixture_staff_notice_worker', webRole = 'fixture_staff_notice_web';
+      const socketPath = join(fixture.directory, 'staff-mail.sock'), origin = 'https://staff-work-fixture.example.test';
+      let worker, web;
+      t.after(async () => {
+        try { await worker?.stop(); }
+        finally { try { await web?.end(); } finally { await fixture.close(); } }
+      });
+      const migration = await readFile(new URL('../../migrations/0017_general_support_staff_notices.sql', import.meta.url), 'utf8');
+      for (const statement of migration.split('--> statement-breakpoint').filter(value => value.trim())) await owner.query(statement);
+      await owner.query(`SELECT application_jobs.create_queue($1,'{"policy":"standard","partition":false,"notify":false}'::jsonb)`, [staffNoticeQueueName]);
+      await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+      for (const account of [role, webRole]) await owner.query(`CREATE ROLE ${account} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+      for (const statement of [...buildGeneralSupportMailGrantStatements(role, 'worker', { staffDelivery: true }),
+        ...buildGeneralSupportMailGrantStatements(webRole, 'web'), ...buildGeneralSupportGrantStatements(webRole, { staffDelivery: true })]) {
+        await owner.query(statement);
+      }
+      const { rows: [access] } = await owner.query(`SELECT
+        has_column_privilege($1,'session','token','SELECT') AS tokens,
+        has_column_privilege($1,'general_support_message','body','SELECT') AS message,
+        has_column_privilege($1,'staff_push_subscription','endpoint','SELECT') AS endpoint,
+        has_table_privilege($1,'staff_push_subscription','DELETE') AS remove,
+        has_column_privilege($2,'staff_notice_delivery','state','UPDATE') AS maker_update`, [role, webRole]);
+      assert.deepEqual(access, { tokens: false, message: false, endpoint: true, remove: true, maker_update: false });
+      web = new Pool({ ...owner.options, user: webRole, max: 1 });
+      const ticketId = randomUUID(), eventId = randomUUID(), noticeId = randomUUID(), subscriptionId = randomUUID(), signInId = randomUUID();
+      const staff = 'synthetic-staff', requester = 'synthetic-requester', sessionId = 'synthetic-native-session';
+      const recipientEmail = 'staff@example.invalid';
+      await owner.query(`INSERT INTO "user"(id,name,email,email_verified) VALUES ($1,'Synthetic Staff',$2,true),($3,'Synthetic Requester','requester@example.invalid',true)`, [staff, recipientEmail, requester]);
+      await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES ($1,'staff','active')`, [staff]);
+      await owner.query(`INSERT INTO general_support_staff_access(user_id,status,membership_revision) VALUES ($1,'active',1)`, [staff]);
+      await owner.query(`INSERT INTO "session"(id,token,user_id,updated_at,expires_at)
+        VALUES ($1,'synthetic-unused-token',$2,clock_timestamp(),clock_timestamp()+interval '1 hour')`, [sessionId, staff]);
+      await owner.query(`INSERT INTO session_reference(token_fingerprint,native_session_id,user_id,sign_in_id,retain_until)
+        VALUES (repeat('a',64),$1,$2,$3,clock_timestamp()+interval '2 hours')`, [sessionId, staff, signInId]);
+      await owner.query(`INSERT INTO sign_in_policy(sign_in_id,user_id,signed_in_at,absolute_expires_at,last_activity_at,revision)
+        SELECT $1,$2,now,now+interval '1 hour',now,$3 FROM (SELECT clock_timestamp() AS now) clock`, [signInId, staff, randomUUID()]);
+      await owner.query(`INSERT INTO staff_push_subscription(id,user_id,session_id,membership_revision,endpoint,p256dh,auth,locale)
+        VALUES ($1,$2,$3,1,'https://fcm.googleapis.com/fcm/send/synthetic',repeat('A',87),repeat('A',22),'sw')`, [subscriptionId, staff, sessionId]);
+      await owner.query(`INSERT INTO general_support_ticket(id,requester_user_id,requester_email,subject,creation_request_id,
+        assignee_user_id,assignee_role,assignee_staff_revision,assignee_membership_revision,revision)
+        VALUES ($1,$2,'requester@example.invalid','Synthetic protected ticket subject',$3,$4,'staff',1,1,2)`, [ticketId, requester, randomUUID(), staff]);
+      await owner.query(`INSERT INTO general_support_event(id,ticket_id,actor_kind,actor_user_id,actor_session_id,request_id,action,
+        previous_revision,revision,target_staff_user_id,target_staff_revision,target_membership_revision)
+        VALUES ($1,$2,'user',$3,$4,$5,'ticket.assigned',1,2,$3,1,1)`, [eventId, ticketId, staff, sessionId, randomUUID()]);
+      await owner.query(`INSERT INTO general_support_staff_notice(id,ticket_id,kind,source_id,recipient_user_id,recipient_role,staff_revision,membership_revision)
+        VALUES ($1,$2,'assigned',$3,$4,'staff',1,1)`, [noticeId, ticketId, eventId, staff]);
+
+      const databaseUrl = new URL('postgresql://localhost/postgres');
+      databaseUrl.username = role;
+      databaseUrl.searchParams.set('host', fixture.directory);
+      databaseUrl.searchParams.set('port', String(owner.options.port));
+      const messages = [], pushes = [], logs = [];
+      const vapid = createECDH('prime256v1'), publicKey = vapid.generateKeys('base64url');
+      worker = await startWorker({ DATABASE_URL: databaseUrl.href, PUBLIC_APP_ORIGIN: origin, MAIL_WAKE_SOCKET_PATH: socketPath,
+        MAIL_DELIVERY_KEY: Buffer.alloc(32, 5).toString('base64'), MAIL_POLL_SECONDS: '1',
+        ZEPTOMAIL_API_URL: 'https://cpaas.zoho.com/v1.1/email', ZEPTOMAIL_FROM_ADDRESS: 'worker@example.invalid', ZEPTOMAIL_SEND_TOKEN: 'synthetic',
+        STAFF_NOTICE_DELIVERY_ENABLED: 'true', STAFF_WEB_PUSH_ENABLED: 'true', STAFF_WEB_PUSH_SUBJECT: 'mailto:worker@example.invalid',
+        STAFF_WEB_PUSH_PUBLIC_KEY: publicKey, STAFF_WEB_PUSH_PRIVATE_KEY: vapid.getPrivateKey('base64url'),
+      }, event => logs.push(event), {
+        async send(message) { messages.push(message); return 'synthetic-acceptance'; },
+        async push(device, payload) { pushes.push({ id: device.id, payload }); return 'accepted'; },
+      });
+      const workerEvents = () => logs.map(({ event, state, reason }) => ({ event, state, reason }));
+      const safeDeliveries = async () => (await owner.query('SELECT channel,state,reason,attempts FROM staff_notice_delivery ORDER BY channel,state')).rows;
+      async function parked(deliveries) {
+        const deadline = performance.now() + 8000;
+        while (performance.now() < deadline) {
+          const snapshot = await readMailWorkerSnapshot(socketPath);
+          const { rows: [row] } = await owner.query(`SELECT
+            (SELECT count(*)::int FROM pg_stat_activity WHERE usename=$1) AS connections,
+            (SELECT count(*)::int FROM application_jobs.job WHERE name=$2 AND state='completed') AS completed`, [role, staffNoticeQueueName]);
+          if (snapshot.phase === 'idle' && row.connections === 0 && row.completed === deliveries) {
+            assert.equal(snapshot.queuedCount, 0);
+            assert.equal(snapshot.nextDueAt, null);
+            return;
+          }
+          await delay(20);
+        }
+        assert.fail(`Staff worker failed to park after ${deliveries} jobs. Outcomes: ${JSON.stringify(await safeDeliveries())}. Events: ${JSON.stringify(workerEvents())}`);
+      }
+      await parked(0);
+      await drizzle({ client: web }).transaction(async transaction => {
+        const db = fromDrizzle(transaction, sql);
+        await enqueueGeneralSupportStaffNotice(db, { noticeId, recipientEmail, locale: 'en', subscriptions: [] });
+        await enqueueStaffPushTest(db, { subscriptionId, requestId: randomUUID(), locale: 'sw' });
+      });
+      await requestMailWake({ socketPath });
+      await parked(2);
+      const expectedDeliveryDiagnostics = `Outcomes: ${JSON.stringify(await safeDeliveries())}. Events: ${JSON.stringify(workerEvents())}`;
+      assert.equal(messages.length, 1, expectedDeliveryDiagnostics);
+      assert.equal(messages[0].to, recipientEmail);
+      assert.ok(messages[0].text.includes(`${origin}/en/staff/work/general-support/${ticketId}`));
+      assert.ok(!messages[0].text.includes('Synthetic protected ticket subject'));
+      assert.equal(pushes.length, 1, expectedDeliveryDiagnostics);
+      const { rows: delivered } = await owner.query('SELECT id,channel,state FROM staff_notice_delivery ORDER BY channel');
+      assert.deepEqual(delivered.map(({ channel, state }) => ({ channel, state })), [
+        { channel: 'email', state: 'accepted' }, { channel: 'push', state: 'accepted' },
+      ]);
+      assert.deepEqual(pushes, [{ id: subscriptionId, payload: { id: delivered[1].id, locale: 'sw', test: true } }]);
+
+      await owner.query('UPDATE sign_in_policy SET locked_at=clock_timestamp() WHERE sign_in_id=$1', [signInId]);
+      await drizzle({ client: web }).transaction(transaction => enqueueGeneralSupportStaffNotice(fromDrizzle(transaction, sql), {
+        noticeId, recipientEmail: null, locale: 'en', subscriptions: [{ id: subscriptionId, locale: 'sw' }],
+      }));
+      await requestMailWake({ socketPath });
+      await parked(3);
+      assert.equal(pushes.length, 1, `Explicit lock must suppress the new push. Outcomes: ${JSON.stringify(await safeDeliveries())}.`);
+      assert.equal((await owner.query('SELECT state FROM staff_notice_delivery WHERE notice_id=$1 AND channel=\'push\'', [noticeId])).rows[0].state, 'skipped');
     });
 
     test('the supervised worker wakes from idle and delivers the committed original code after a producer crash', { timeout: 90000 }, async t => {

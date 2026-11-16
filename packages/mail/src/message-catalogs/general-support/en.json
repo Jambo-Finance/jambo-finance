@@ -44,5 +44,13 @@
     "cta": "Open support request",
     "advisory": "Keep customer details in Staff Workspace.",
     "footer": "The Jambo Finance team."
+  },
+  "staffNotices": {
+    "claim-requested": "A claim request is ready for review",
+    "claim-approved": "Your support claim was approved",
+    "claim-declined": "Your support claim was declined",
+    "claim-superseded": "Your support claim is no longer pending",
+    "assigned": "A support ticket was assigned to you",
+    "requester-reply": "A requester replied to your assigned ticket"
   }
 }

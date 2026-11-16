@@ -7,16 +7,19 @@ import { createSendPacer } from './rate-limit.js';
 import { drainMail } from './drain.js';
 import { listenForMailWake } from './wake-server.js';
 import type { MailSender, SafeLog } from './contracts.js';
+import { createStaffPushSender, type StaffPushSender } from './staff-push.js';
 
 const safeLog: SafeLog = event => { process.stdout.write(`${JSON.stringify(event)}\n`); };
 
-type WorkerDependencies = Readonly<{ send?: MailSender }>;
+type WorkerDependencies = Readonly<{ send?: MailSender; push?: StaffPushSender }>;
 
 export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog = safeLog, dependencies: WorkerDependencies = {}) {
   const settings = readWorkerSettings(environment);
   const lifetime = new AbortController();
   const pace = createSendPacer(settings.sendStartsPerSecond);
   const send = dependencies.send ?? createZeptoMailSender(settings.zeptoMail);
+  const pushPace = createSendPacer(2);
+  const push = settings.push ? dependencies.push ?? createStaffPushSender(settings.push) : null;
   let current: MailWorkerSnapshot = { phase: 'starting', concurrency: settings.concurrency,
     sendStartsPerSecond: settings.sendStartsPerSecond, observedAt: null, queuedCount: null,
     oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
@@ -40,7 +43,7 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   const run = async () => {
     current = { ...current, phase: 'draining' };
     try {
-      const drained = await drainMail({ settings, log: report, send, pace, signal: lifetime.signal,
+      const drained = await drainMail({ settings, log: report, send, pace, push, pushPace, signal: lifetime.signal,
         generation: () => generation,
         startupCleanup: async repository => {
           if (startupCleanupDone) return;
@@ -108,6 +111,7 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   accepting = true;
   schedule(0); // Startup reconciliation recovers acknowledged arms from the previous worker.
   log({ event: 'mail.worker-started' });
+  if (settings.invalidPushConfiguration) log({ event: 'staff-notice.push-configuration-unavailable' });
 
   const stop = () => {
     stopped ??= (async () => {
