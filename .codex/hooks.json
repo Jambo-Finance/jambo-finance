@@ -1,5 +1,5 @@
 {
-  "description": "Jambo Finance local workstream file cap",
+  "description": "Jambo Finance local workstream and writing checks",
   "hooks": {
     "SessionStart": [
       {
@@ -31,6 +31,28 @@
             "type": "command",
             "command": "/usr/bin/python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/project-file-cap.py\"",
             "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/.agents/skills/jambo-language-review/scripts/reply-hook.mjs\"",
+            "timeout": 6
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$(git rev-parse --show-toplevel)/.agents/skills/jambo-language-review/scripts/reply-hook.mjs\"",
+            "timeout": 6
           }
         ]
       }

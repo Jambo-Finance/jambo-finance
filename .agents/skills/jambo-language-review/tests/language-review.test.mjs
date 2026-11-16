@@ -496,6 +496,63 @@ test('actual Vale checks raw email text with braces, tags, CRLF and multiline ph
   assert(result.findings.every(item=>item.file==='email.txt'&&!Object.hasOwn(item,'key')));
 });
 
+const replyHook = fileURLToPath(new URL('../scripts/reply-hook.mjs', import.meta.url));
+function runReplyHook(event, valeBinary = binary) {
+  const result = spawnSync(process.execPath, [replyHook], {
+    input: JSON.stringify(event), encoding: 'utf8', timeout: 6_000,
+    env: {...process.env, JAMBO_VALE_BIN: valeBinary},
+  });
+  assert.equal(result.status, 0);
+  assert.equal(result.stderr, '');
+  return JSON.parse(result.stdout);
+}
+
+test('Codex and subagent reply hooks give bounded advice without disclosing the reply', actualVale, () => {
+  const reply = [
+    'We will will review the draft.',
+    "The partnership changed it's policy.",
+    'Check the the first result.',
+    'Keep the the second result.',
+  ].join('\n');
+  for (const [event, author] of [['Stop', 'Codex'], ['SubagentStop', 'subagent']]) {
+    const output = runReplyHook({hook_event_name: event, last_assistant_message: reply});
+    assert.deepEqual(Object.keys(output), ['systemMessage']);
+    assert.match(output.systemMessage, new RegExp('for the ' + author + ' reply'));
+    assert.match(output.systemMessage, /On line 1, check for a repeated word/);
+    assert.match(output.systemMessage, /check grammar and usage/);
+    assert.equal(output.systemMessage.match(/On line /g).length, 3);
+    assert.doesNotMatch(output.systemMessage, /will will|partnership|second result/);
+  }
+});
+
+test('reply hook skips Markdown code, quotations, marked Swahili and linked paths', actualVale, () => {
+  const reply = [
+    'The draft passed the check.',
+    'See /apps/synthetic/the-the.md and [the guide](/the-the/the-the).',
+    '~~~sh',
+    'the the',
+    '~~~',
+    '> the the',
+    'The label reads “the the”.',
+    'The draft says "the the".',
+    '**Swahili:** Pole pole.',
+    '- Kiswahili: Pole pole.',
+  ].join('\n');
+  assert.deepEqual(runReplyHook({hook_event_name: 'Stop', last_assistant_message: reply}), {});
+});
+
+test('reply hook completes quietly when the message or checker is unavailable', () => {
+  for (const event of [
+    null,
+    {hook_event_name: 'Stop', last_assistant_message: null},
+    {hook_event_name: 'SubagentStop', last_assistant_message: ' '},
+    {hook_event_name: 'SessionStart', last_assistant_message: 'The check check passed.'},
+    {hook_event_name: 'Stop', last_assistant_message: 'a'.repeat(24_001)},
+  ]) assert.deepEqual(runReplyHook(event), {});
+  assert.deepEqual(runReplyHook({hook_event_name: 'Stop', last_assistant_message: 'The check check passed.'},
+    path.join(root, 'not-installed-vale')), {});
+});
+
 test('text-file CLI needs no catalogs, checks Markdown as text and leaves its input unchanged',actualVale,t=>{
   const selectedRoot=fixture(t),file=path.join(selectedRoot,'draft.md');
   const text='Subject: {Document question\r\n\r\n[Unlock the power of](/support)\r\nThank you, [Your name]\r\n';

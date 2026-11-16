@@ -118,6 +118,12 @@ owns standing technical policy. Dated receipts record only what was checked.
 <a id="current-design-context"></a>
 ## Language, design and assets
 
+- Write progress updates, final replies and handoffs in clear, conversational
+  English unless the user asks for another language. Answer the question first.
+  Name the action, result and remaining uncertainty in terms the reader knows.
+  Check singular and plural, preserve established project terms and exact
+  technical details where they matter, and distinguish what you verified from
+  what you inferred. Give subagents the same writing guidance.
 - Before UI wording or a language audit, use [jambo-language-review](.agents/skills/jambo-language-review/SKILL.md)
   and its selected Vale workflow. Review actual EN/SW behavior, metadata, accessible
   descriptions and visible artwork text. Keep qualified review for secure/legal copy.

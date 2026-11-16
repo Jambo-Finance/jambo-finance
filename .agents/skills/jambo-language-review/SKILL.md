@@ -13,6 +13,7 @@ Briefly name this skill when using it. Read the relevant project authority in th
 - For review, use [Assess and propose](#assess-and-propose). Record concrete issues and proposed corrections for the selected scope.
 - To apply a saved review, use [Apply selected corrections](#apply-selected-corrections) with the actual authorization.
 - For emails or inquiries, use [Business correspondence](#business-correspondence). For metadata and artwork, use [Metadata, image text and generated content](#metadata-image-text-and-generated-content).
+- For Codex project replies and agent handoffs, follow [Project chat writing](#project-chat-writing).
 - Run [Vale](#english-style-suggestions-with-vale) explicitly for the selected English text. Use [AfriCOMET](#africomet) when requested or when a full review includes the selected tools.
 
 ## Draft in context
@@ -24,6 +25,29 @@ Use familiar words, concrete verbs, useful recovery instructions and a calm tone
 Read Tanzanian Swahili (`sw-TZ`, catalog and route code `sw`) on its own first. Check information order, rhythm, noun-class agreement, pronouns, tense, register and English calques. Preserve intentionally retained English terms, distinct CTAs and natural differences in length and sentence form. Where cultural or linguistic judgment is still needed, mark the draft for native or owner review at the applicable delivery stage.
 
 Compare related strings in context, including question and choices, label and helper, error and recovery, status families, role names, and subject and body. Check conditions, certainty, negation, actor, ownership, sequence, state and action. Keep tax filing case, prepared return, taxpayer, account user, uploader and signer distinct. Preserve separate permissions for account access, case support, preparation, custody, original export and signing. Flag an ambiguous or false source sentence and propose a paired correction when in scope. Preserve amounts, units, currencies, dates and conditions across both locales.
+
+### Project chat writing
+
+Follow the project's clear English rule in `AGENTS.md`. Before sending a reply,
+read it against the user's question and the evidence. Check names, numbers,
+singular and plural, and whether a claimed result was actually verified. Use
+the glossary for project terms. Mark Swahili examples with `Swahili:` or quote
+them. Use Markdown code formatting for commands and file paths.
+
+The project's Codex `Stop` and `SubagentStop` hooks use local Vale and Harper
+on the latest available reply. They surface up to three suggestions with line
+numbers, without copying reply text, writing a report, or requesting another
+turn. They skip missing or oversized replies and continue quietly if Vale is
+unavailable. The chat profile omits spelling suggestions because replies can
+mix technical terms and Swahili. Read suggestions in context. The hook runs at
+completion, so the writing rule also covers progress updates. Existing catalog
+and correspondence review commands use their usual profiles.
+
+For a desktop smoke test, open **Settings → Hooks**, review the two project
+entries and trust their definitions. In a project chat, request a test-only main
+reply and a subagent reply containing `The check check passed.` as plain prose.
+Expect an advisory for each and normal turn completion. A clear prose reply
+should finish quietly. This is local tooling excluded from production images.
 
 ### Business correspondence
 
@@ -184,13 +208,23 @@ From the repository root, use the existing local Node, app ICU parser, standalon
 
 ```sh
 node --test .agents/skills/jambo-language-review/tests/language-review.test.mjs
+node --test --test-name-pattern='Vale' .agents/skills/jambo-language-review/tests/language-review.test.mjs
 node --test --test-name-pattern='AfriCOMET adapter' .agents/skills/jambo-language-review/tests/language-review.test.mjs
 ```
 
-The sections are Catalog mechanics, Review workflow, Vale and AfriCOMET adapter. The default run covers the 57 Node cases and the 22 offline Python contract cases. The AfriCOMET section runs Python in a separate process with mocked model inference. Set `JAMBO_VALE_BIN` or `JAMBO_AFRICOMET_TEST_PYTHON` to select an existing binary or interpreter. Record any unavailable tool and the checks it affected.
+The sections are Catalog mechanics, Review workflow, Vale and AfriCOMET adapter. Vale covers the reply hook as well as catalog and text checks. The AfriCOMET section runs 22 offline Python contract cases with mocked model inference. Set `JAMBO_VALE_BIN` or `JAMBO_AFRICOMET_TEST_PYTHON` to select an existing binary or interpreter. Record any unavailable tool and the checks it affected.
 
 ### Maintenance record
 
 English & Swahili Copy Review owns this skill. The chat ID is `01a1b872-7e40-7592-94f0-518d291e40ef`. Keep ongoing decisions, run instructions and verification summaries in this guide. Preserve the dated source and approval records they cite.
 
 The November 13 local checkpoint `4349cdd` added the pinned Harper package and separate Vale catalog and whole-text profiles. Commit `a54eb5b` consolidated repeated calls in the catalog regression. The dated receipt preserves the exact committed scope, checks and evidence cleanup. [November 13 verification](../../../docs/output/language-review/main-skill-2026-11-13/result.json)
+
+On November 16, the full local suite passed, including the 26 Vale checks. A
+separate read-only session in the bundled Codex desktop runtime
+(`0.169.0-alpha.11.1`) confirmed both project hooks were trusted. The main and
+subagent replies each produced one advisory for a repeated word. A clear reply
+finished quietly. All four hook calls completed normally in 706–743 ms. The
+direct check confirmed that Harper missed `1 seconds`. The writing guidance
+covers number agreement. The build contexts exclude the developer instructions,
+hooks and skill.

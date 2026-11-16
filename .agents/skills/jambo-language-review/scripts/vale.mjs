@@ -110,7 +110,7 @@ export function lintEnglishCatalogs(units, {root,binary='vale'} = {}) {
   }finally{fs.rmSync(directory,{recursive:true,force:true});}
 }
 
-export function lintEnglishText(text, {file='<text>',binary='vale'} = {}) {
+export function lintEnglishText(text, {file='<text>',binary='vale',markdown=false} = {}) {
   // Do not interpret email placeholders, braces or tags as ICU/markup syntax.
   const input=text.replace(/\r\n?/g,'\n');
   const lines=input.split('\n').length;
@@ -123,19 +123,19 @@ export function lintEnglishText(text, {file='<text>',binary='vale'} = {}) {
   return runVale(input,base,binary,alert=>{
     if (alert.Line>lines) throw new Error('Unexpected Vale finding.');
     return {file,line:alert.Line,span:alert.Span,...findingDetails(alert)};
-  },'text');
+  },'text',markdown);
 }
 
-function runVale(input,base,binary,mapFinding,profile) {
+function runVale(input,base,binary,mapFinding,profile,markdown=false) {
   let state;
   try{state=ruleState(profile);}
   catch(error){return {...base,status:'unavailable',executed:false,reason:'RULE_RESOURCES_UNAVAILABLE',detail:error.code??error.message};}
   base={...base,configuration:state.receipt};
-  const config=state.config;
+  const config=markdown?fileURLToPath(new URL('./reply-vale.ini',import.meta.url)):state.config;
   // Ignore user/global Vale settings and environment overrides. No styles are
   // downloaded and no application config, network service or shell is involved.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key])=>!key.startsWith('VALE_')));
-  const version = spawnSync(binary,['--version'],{encoding:'utf8',env,timeout:5_000,maxBuffer:16_384});
+  const version = spawnSync(binary,['--version'],{encoding:'utf8',env,timeout:markdown?1_500:5_000,maxBuffer:16_384});
   if (version.error || version.status !== 0) return {...base,status:'unavailable',executed:false,
     reason:version.error?.code ?? 'VALE_VERSION_FAILED'};
   const match=/^vale version (\d+)\.(\d+)\.(\d+)$/.exec(version.stdout.trim());
@@ -143,9 +143,9 @@ function runVale(input,base,binary,mapFinding,profile) {
   const [major,minor]=match.slice(1).map(Number);
   if(major<3||major===3&&minor<16)return {...base,status:'unavailable',executed:false,version:version.stdout.trim(),reason:'VALE_VERSION_UNSUPPORTED'};
   const result = spawnSync(binary,['--no-global',`--config=${config}`,'--output=JSON','--no-exit',
-    ...(typeof input==='string'?['--ext=.txt']:[input.directory])],{
+    ...(typeof input==='string'?[markdown?'--ext=.md':'--ext=.txt']:[input.directory])],{
     ...(typeof input==='string'?{input}:{}),encoding:'utf8',env,cwd:path.dirname(config),
-    timeout:30_000,maxBuffer:4*1024*1024,
+    timeout:markdown?3_000:30_000,maxBuffer:4*1024*1024,
   });
   if (result.error || result.status !== 0) return {...base,status:'unavailable',executed:false,
     version:version.stdout.trim(),reason:result.error?.code ?? 'VALE_CHECK_FAILED'};
