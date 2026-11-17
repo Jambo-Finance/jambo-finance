@@ -4341,7 +4341,7 @@ async function registerClientChecks() {
         recoveryCodesVersion: null, recoveryCodesAcknowledgedVersion: null, hasPasskey: false, setupComplete: false, ...overrides };
     }
     function fixture(initial = account(), initialScreen, initialStatus, preferSignInStatusReceipt = false) {
-      const state = { status: initial, calls: [], statusReads: 0, lostAck: false, logoutFails: false, lostGeneration: false, readFailure: false };
+      const state = { status: initial, calls: [], statusReads: 0, logoutFails: false, lostGeneration: false, readFailure: false };
       const call = name => { state.calls.push(name); };
       const client = {
         async signUp() { call('signUp'); return { data: { token: 'NEVER-RETAIN-TOKEN', emailVerification: 'requested' } }; },
@@ -4379,7 +4379,10 @@ async function registerClientChecks() {
         async acknowledge(version) {
           call('acknowledge'); assert.equal(version, state.status.recoveryCodesVersion);
           state.status = { ...state.status, recoveryCodesAcknowledgedVersion: version, setupComplete: state.status.authenticator === 'verified' };
-          return state.lostAck ? { error: { code: 'REQUEST_UNCONFIRMED' } } : { data: { ok: true } };
+          if (state.acknowledgementResponse) return state.acknowledgementResponse({
+            accountId: state.status.account.id, sessionId: state.status.session.id, recoveryCodesVersion: version,
+          });
+          return { data: { ok: true } };
         }, callbackURL: 'http://localhost:3009/?onboarding=sign-in', initialScreen, initialStatus, preferSignInStatusReceipt });
       return { state, client, store };
     }
@@ -4688,11 +4691,92 @@ async function registerClientChecks() {
       assert(!state.calls.includes('acknowledge'));
     });
 
-    test('lost acknowledgement receipt is confirmed by rereading the exact saved batch', async () => {
-      const { store, state } = await enrolled(); state.lostAck = true;
+    test('a committed acknowledgement for the exact account, session, and batch needs no status read', async () => {
+      const { store, state } = await enrolled();
+      const before = state.statusReads;
+      state.acknowledgementResponse = acknowledgement => ({ data: { ok: true, acknowledgement } });
+      state.readFailure = true;
       assert.deepEqual(await store.acknowledgeRecoveryCodes(firstVersion), { ok: true });
+      assert.equal(state.statusReads, before);
+      assert.equal(store.getSnapshot().status.recoveryCodesAcknowledgedVersion, firstVersion);
       assert.equal(store.getSnapshot().status.setupComplete, true);
       assert.equal(store.getSnapshot().batch, null);
+      store.navigate('passkey-setup');
+      assert.equal(store.getSnapshot().screen, 'passkey-setup');
+    });
+
+    test('missing, mismatched and lost acknowledgements reread the exact saved batch once', async () => {
+      for (const response of [
+        () => ({ data: { ok: true } }),
+        () => ({ data: { ok: true, acknowledgement: [] } }),
+        acknowledgement => ({ data: { ok: true, acknowledgement: { ...acknowledgement, accountId: 'wrong-account' } } }),
+        acknowledgement => ({ data: { ok: true, acknowledgement: { ...acknowledgement, sessionId: 'wrong-session' } } }),
+        acknowledgement => ({ data: { ok: true, acknowledgement: { ...acknowledgement, recoveryCodesVersion: nextVersion } } }),
+        () => ({ error: { code: 'REQUEST_UNCONFIRMED', status: 503 } }),
+      ]) {
+        const { store, state } = await enrolled();
+        const before = state.statusReads;
+        state.acknowledgementResponse = response;
+        assert.deepEqual(await store.acknowledgeRecoveryCodes(firstVersion), { ok: true });
+        assert.equal(state.statusReads, before + 1);
+        assert.equal(store.getSnapshot().status.setupComplete, true);
+        assert.equal(store.getSnapshot().batch, null);
+      }
+    });
+
+    test('acknowledgement fallback cannot complete for a revoked session, rotated session or replaced batch', async () => {
+      for (const replacement of [
+        () => ({ state: 'signed-out' }),
+        status => ({ ...status, session: { ...status.session, id: 'new-session' } }),
+        status => ({ ...status, recoveryCodesVersion: nextVersion, recoveryCodesAcknowledgedVersion: nextVersion }),
+      ]) {
+        const { store, state } = await enrolled();
+        state.acknowledgementResponse = () => {
+          state.status = replacement(state.status);
+          return { error: { code: 'REQUEST_UNCONFIRMED', status: 503 } };
+        };
+        const before = state.statusReads;
+        assert.deepEqual(await store.acknowledgeRecoveryCodes(firstVersion), { ok: false, message: 'native.requestUnconfirmed' });
+        assert.equal(state.statusReads, before + 1);
+        assert.equal(store.getSnapshot().batch, null);
+      }
+    });
+
+    test('a late acknowledgement cannot complete a discarded flow after an account switch', async () => {
+      const { store, state } = await enrolled();
+      const entered = Promise.withResolvers(), release = Promise.withResolvers();
+      state.acknowledgementResponse = async acknowledgement => {
+        entered.resolve();
+        await release.promise;
+        return { data: { ok: true, acknowledgement } };
+      };
+      const saving = store.acknowledgeRecoveryCodes(firstVersion);
+      await entered.promise;
+      store.invalidate();
+      state.status = account({ account: { id: 'new-account', email: 'another@example.invalid', emailVerified: true } });
+      await store.refresh();
+      const fresh = store.getSnapshot();
+      const reads = state.statusReads;
+      release.resolve();
+      assert.deepEqual(await saving, { ok: false, message: 'native.requestUnconfirmed' });
+      assert.equal(store.getSnapshot(), fresh);
+      assert.equal(state.statusReads, reads);
+    });
+
+    test('a refresh started before acknowledgement cannot overwrite a committed receipt', async () => {
+      const { store, state } = await enrolled();
+      const staleStatus = state.status;
+      const staleRead = Promise.withResolvers();
+      state.nextRead = staleRead.promise;
+      const refreshing = store.refresh();
+      state.acknowledgementResponse = acknowledgement => ({ data: { ok: true, acknowledgement } });
+      assert.deepEqual(await store.acknowledgeRecoveryCodes(firstVersion), { ok: true });
+      const acknowledged = store.getSnapshot();
+      staleRead.resolve(staleStatus);
+      assert.equal((await refreshing).ok, false);
+      assert.equal(store.getSnapshot(), acknowledged);
+      assert.equal(acknowledged.status.recoveryCodesAcknowledgedVersion, firstVersion);
+      assert.equal(acknowledged.batch, null);
     });
 
     test('lost regeneration receipt does not relabel old codes with the latest server UUID', async () => {
@@ -6623,16 +6707,112 @@ async function registerOnboardingServer() {
       result = await runtime.readAccountSetupStatus(person.headers);
       assert.equal(result.recoveryCodesAcknowledgedVersion, version); assert.equal(result.setupComplete, false);
     });
-    await check('verified factor needs current acknowledgement; completion remains account facts rather than session assurance', async () => {
+    await check('a complete acknowledgement returns the exact receipt only after commit, including on repeat', async () => {
       const person = await runtime.person(), version = await factor(person, true);
       assert.equal((await runtime.readAccountSetupStatus(person.headers)).setupComplete, false);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const response = await handle(request('acknowledge-recovery-codes', { person, method: 'POST', body: { recoveryCodesVersion: version } }));
+      const acknowledge = () => handle(request('acknowledge-recovery-codes', {
+        person, method: 'POST', body: { recoveryCodesVersion: version },
+      }));
+      const commitReached = Promise.withResolvers(), allowCommit = Promise.withResolvers();
+      const operation = observe(acknowledge, async ({ sql }, run) => {
+        if (/^commit\b/i.test(sql)) {
+          commitReached.resolve();
+          await allowCommit.promise;
+        }
+        return run();
+      });
+      try {
+        await Promise.race([commitReached.promise, operation.done.then(() => assert.fail('Receipt returned before commit'))]);
+        const { rows: [current] } = await owner.query(
+          'SELECT recovery_codes_acknowledged_version AS ack FROM "user" WHERE id=$1', [person.id],
+        );
+        assert.equal(current.ack, null, 'An independent connection cannot see the uncommitted marker');
+      } finally {
+        allowCommit.resolve();
+        await operation.done;
+      }
+      const settled = await operation.done;
+      assert.equal(settled.ok, true);
+      const expectedReceipt = { ok: true, acknowledgement: {
+        accountId: person.id, sessionId: person.session.id, recoveryCodesVersion: version,
+      } };
+      for (const response of [settled.value, await acknowledge()]) {
         assert.equal(response.status, 200);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.get('set-cookie'), null);
+        assert.deepEqual(await response.json(), expectedReceipt);
       }
       const result = await runtime.readAccountSetupStatus(person.headers);
       assert.equal(result.setupComplete, true); assert.equal(result.session.factorMethod, null);
       assert.equal(JSON.stringify(result).includes('SYNTHETIC_'), false);
+    });
+    await check('an incomplete or ambiguous setup can save its marker without receiving a completion receipt', async () => {
+      for (const condition of ['unverified email', 'multiple factors']) {
+        const person = await runtime.person(), version = await factor(person, true);
+        if (condition === 'unverified email') {
+          await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [person.id]);
+        } else {
+          await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+          VALUES($1,$2,'SYNTHETIC_TOTP_SECRET_NOT_FOR_OUTPUT','SYNTHETIC_CODES_NOT_FOR_OUTPUT',false)`, [randomUUID(), person.id]);
+        }
+        const response = await handle(request('acknowledge-recovery-codes', {
+          person, method: 'POST', body: { recoveryCodesVersion: version },
+        }));
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), { ok: true });
+        const { rows: [current] } = await owner.query(
+          'SELECT recovery_codes_acknowledged_version AS ack FROM "user" WHERE id=$1', [person.id],
+        );
+        assert.equal(current.ack, version);
+      }
+    });
+    await check('a failed commit rolls back the marker and returns no completion receipt', async () => {
+      const person = await runtime.person(), version = await factor(person, true);
+      const operation = observe(() => handle(request('acknowledge-recovery-codes', {
+        person, method: 'POST', body: { recoveryCodesVersion: version },
+      })), ({ sql }, run) => {
+        if (/^commit\b/i.test(sql)) throw new Error('Synthetic acknowledgement commit failure');
+        return run();
+      });
+      const settled = await operation.done;
+      assert.equal(settled.ok, true);
+      assert.equal(settled.value.status, 503);
+      assert.deepEqual(await settled.value.json(), { code: 'UNAVAILABLE' });
+      assert(operation.queries.some(({ sql }) => /^rollback\b/i.test(sql)));
+      const result = await runtime.readAccountSetupStatus(person.headers);
+      assert.equal(result.recoveryCodesAcknowledgedVersion, null);
+      assert.equal(result.setupComplete, false);
+    });
+    await check('a session that expires during the marker write gets no completion receipt', async () => {
+      const person = await runtime.person(), version = await factor(person, true);
+      await owner.query(`CREATE FUNCTION wait_for_acknowledgement_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          PERFORM pg_sleep(greatest(0, extract(epoch FROM (
+            (SELECT min(expires_at) FROM session WHERE user_id=NEW.id) - clock_timestamp()
+          ))));
+          RETURN NEW;
+        END
+      $$`);
+      try {
+        await owner.query(`CREATE TRIGGER wait_for_acknowledgement_expiry
+          BEFORE UPDATE OF recovery_codes_acknowledged_version ON "user"
+          FOR EACH ROW EXECUTE FUNCTION wait_for_acknowledgement_expiry()`);
+        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1", [person.session.id]);
+        const response = await handle(request('acknowledge-recovery-codes', {
+          person, method: 'POST', body: { recoveryCodesVersion: version },
+        }));
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), { ok: true });
+        const { rows: [current] } = await owner.query(
+          'SELECT recovery_codes_acknowledged_version AS ack FROM "user" WHERE id=$1', [person.id],
+        );
+        assert.equal(current.ack, version, 'The marker write began while the locked session was still current');
+        const status = await handle(request('status', { person }));
+        assert.deepEqual(await status.json(), { state: 'signed-out' });
+      } finally {
+        await owner.query('DROP TRIGGER IF EXISTS wait_for_acknowledgement_expiry ON "user"');
+        await owner.query('DROP FUNCTION wait_for_acknowledgement_expiry()');
+      }
     });
     await check('passkey presence and recorded recovery method remain separate safe facts', async () => {
       const person = await runtime.person(); await factor(person, true, true);
@@ -6764,7 +6944,7 @@ async function registerOnboardingServer() {
         assert.equal((await owner.query('SELECT recovery_codes_acknowledged_version AS ack FROM "user" WHERE id=$1', [person.id])).rows[0].ack, null);
       } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
     });
-    complete = cases.length === 18;
+    complete = cases.length === 21;
     assert.equal(complete, true);
   });
 }
@@ -10209,7 +10389,7 @@ async function runNativeChecks(arguments_) {
     };
     const deletesSession = (sql) => /^delete\s+from\s+"session"/i.test(sql);
     const locksUser = (sql) => /^select\b/i.test(sql) && /\bfrom\s+"user"/i.test(sql) && /\bfor\s+no\s+key\s+update\b/i.test(sql);
-    const locksSession = (sql) => /^select\b/i.test(sql) && /\bfrom\s+"session"/i.test(sql) && /\bfor\s+share\b/i.test(sql);
+    const locksSession = (sql) => /\bfrom\s+"session"/i.test(sql) && /\bfor\s+share\s+of\s+"session"/i.test(sql);
 
     function runAttempt(work, query) {
       const observedPids = new Set();
@@ -16395,10 +16575,11 @@ async function checkProduction(flags) {
 
 async function runAuthBrowser(arguments_) {
   if (arguments_.length === 0 || (arguments_.length === 1 && arguments_[0] === '--help')) {
-    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code|--sign-in-help]\nDisposable loopback and synthetic HTTP DTOs only.\n');
+    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code|--sign-in-help|--acknowledgement [--baseline]]\nDisposable loopback and synthetic HTTP DTOs only.\n');
     return;
   }
-  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code', '--run --sign-in-help'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
+  assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code', '--run --sign-in-help',
+    '--run --acknowledgement', '--run --acknowledgement --baseline'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
   const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
 
@@ -16412,7 +16593,12 @@ async function runAuthBrowser(arguments_) {
   const accessLayout = arguments_.includes('--access-layout');
   const recoveryCodeOnly = arguments_.includes('--recovery-code');
   const signInHelpOnly = arguments_.includes('--sign-in-help');
-  const authOnly = recoveryCodeOnly || signInHelpOnly;
+  const acknowledgementOnly = arguments_.includes('--acknowledgement');
+  const acknowledgementBaseline = arguments_.includes('--baseline');
+  const authOnly = recoveryCodeOnly || signInHelpOnly || acknowledgementOnly;
+  const acknowledgementEndpoint = '/api/onboarding/acknowledge-recovery-codes';
+  const statusEndpoint = '/api/onboarding/status';
+  const acknowledgementDelayMs = 100;
   const id = '11111111-1111-4111-8111-111111111111', freshId = '44444444-4444-4444-8444-444444444444', revision = '22222222-2222-4222-8222-222222222222';
   const batch = '33333333-3333-4333-8333-333333333333';
   const email = 'synthetic-browser@example.invalid', password = 'Synthetic-Browser-Only-Password-18!';
@@ -16510,16 +16696,18 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   }
 
   function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false } = {}) {
-    const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, capturedCode: '123456', setupGate: null };
+    const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, capturedCode: '123456', setupGate: null,
+      authenticator: acknowledgementOnly ? 'absent' : setupPending ? 'pending' : 'verified',
+      recoveryCodesSaved: !acknowledgementOnly && !setupPending, acknowledging: false, acknowledgementReply: 'receipt' };
     const recoveryCode = 'fixture-recovery-code';
     let recoveryCodeSpent = false;
     const calls = [];
     const setup = () => state.native === 'signed-out' || state.native === 'challenge' ? { state: 'signed-out' } : {
       state: 'authenticated', account: { id: 'synthetic-account', email, emailVerified: true },
       session: { id: state.native === 'fresh' ? 'synthetic-fresh-session' : 'synthetic-old-session',
-        factorMethod: state.native === 'recovery' ? 'recovery-code' : 'totp' },
-      authenticator: setupPending ? 'pending' : 'verified', recoveryCodesVersion: batch,
-      recoveryCodesAcknowledgedVersion: setupPending ? null : batch, hasPasskey: false, setupComplete: !setupPending,
+        factorMethod: state.native === 'recovery' ? 'recovery-code' : acknowledgementOnly && state.native !== 'fresh' ? null : 'totp' },
+      authenticator: state.authenticator, recoveryCodesVersion: state.authenticator === 'absent' ? null : batch,
+      recoveryCodesAcknowledgedVersion: state.recoveryCodesSaved ? batch : null, hasPasskey: false, setupComplete: state.recoveryCodesSaved,
     };
     function sessionPolicy() {
       if (state.native === 'signed-out' || state.native === 'challenge') return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
@@ -16535,9 +16723,32 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       const pathname = new URL(request.url).pathname, input = request.postData ? JSON.parse(request.postData) : null;
       calls.push({ pathname, method: request.method, operation: input?.operation ?? null });
       const reply = (value, status = 200) => ({ value, status });
-      if (pathname === '/api/onboarding/status') {
+      if (pathname === statusEndpoint) {
         if (state.setupGate) await state.setupGate;
+        if (state.acknowledging) await delay(acknowledgementDelayMs);
         return reply(setup());
+      }
+      if (acknowledgementOnly && pathname === '/api/auth/two-factor/enable') {
+        assert.equal(state.authenticator, 'absent');
+        assert.equal(input.password, password);
+        state.authenticator = 'pending';
+        return reply({ totpURI: 'otpauth://totp/Jambo-fixture?secret=JBSWY3DPEHPK3PXP',
+          recoveryCodesVersion: batch, backupCodes: ['fixture-code-1', 'fixture-code-2'] });
+      }
+      if (acknowledgementOnly && pathname === acknowledgementEndpoint) {
+        assert.equal(request.method, 'POST');
+        assert.deepEqual(input, { recoveryCodesVersion: batch });
+        assert.equal(state.authenticator, 'verified');
+        assert.equal(state.recoveryCodesSaved, false);
+        state.recoveryCodesSaved = true;
+        state.acknowledging = true;
+        await delay(acknowledgementDelayMs);
+        if (state.acknowledgementReply === 'lost') return { fail: true };
+        if (state.acknowledgementReply === 'legacy') return reply({ ok: true });
+        const { account, session } = setup();
+        return reply({ ok: true, acknowledgement: { accountId: account.id,
+          sessionId: state.acknowledgementReply === 'mismatch' ? 'another-session' : session.id,
+          recoveryCodesVersion: batch } });
       }
       if (pathname === '/api/account/session/status') return state.access === 'network' ? { fail: true } : reply(sessionPolicy());
       if (pathname === '/api/account/session/activity') return reply(sessionPolicy());
@@ -16547,6 +16758,12 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
         state.pendingChallenge = true; state.native = 'challenge'; return reply({ twoFactorRedirect: true });
       }
       if (pathname === '/api/auth/two-factor/verify-totp') {
+        if (acknowledgementOnly) {
+          assert.equal(state.authenticator, 'pending');
+          assert.equal(input.code, state.capturedCode);
+          state.authenticator = 'verified'; state.native = 'fresh';
+          return reply({ status: true });
+        }
         assert(state.pendingChallenge); assert.equal(input.code, state.capturedCode); assert.equal(input.trustDevice, false);
         state.pendingChallenge = false; state.native = 'fresh'; state.access = 'active';
         if (recoveryCodeOnly) {
@@ -16626,7 +16843,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   async function run({ publicOrigin, child }) {
     await mkdir(output, { recursive: true });
     const before = await hashes();
-    const receipt = { status: 'running', runId, mode: signInHelpOnly ? 'sign-in-help' : recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
+    const receipt = { status: 'running', runId, mode: acknowledgementOnly ? 'acknowledgement' : signInHelpOnly ? 'sign-in-help' : recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
       scope: authOnly ? 'Actual routed Auth UI/client/store with synthetic HTTP and inert destinations.'
         : 'Actual ToastProvider, routed Auth/client/store and ClientAccountFrame; only browser HTTP boundaries substituted by declared synthetic DTOs.',
       limits: ['No native Auth backend, database, owner account, mail, provider, retained configuration or physical-device ceremony.',
@@ -16722,7 +16939,76 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
         assert.equal((await fetch(publicOrigin + '/en/toast-review', { signal: AbortSignal.timeout(15_000) })).ok, true);
       }
       browser = await Browser.launch();
-      if (signInHelpOnly) {
+      if (acknowledgementOnly) {
+        for (const [locale, width, height] of [['en', 1280, 900], ['sw', 390, 844]]) {
+          const current = await scenario({ locale, width, height, reducedMotion: true });
+          const { page, model } = current;
+          const panel = '#authentication-content';
+          const passkey = JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication/passkey-setup', `${locale}.json`), 'utf8'));
+          const samples = [];
+          const expectedStatusReads = acknowledgementBaseline ? 1 : 0;
+          const check = async reply => {
+            Object.assign(model.state, { native: 'old', authenticator: 'absent', recoveryCodesSaved: false,
+              acknowledging: false, acknowledgementReply: reply });
+            await current.goto(`/${locale}/setup-authenticator`);
+            const submit = `${panel} form button[type="submit"]:not(:disabled)`;
+            const authCode = `${panel} input[name="authenticatorCode"]:not(:disabled)`;
+            await waitFor(page, selector => !!document.querySelector(selector), submit);
+            await type(page, `${panel} input[name="currentPassword"]`, password);
+            await click(page, submit);
+            await waitFor(page, selector => !!document.querySelector(selector), authCode);
+            await type(page, authCode, model.state.capturedCode);
+            await click(page, submit);
+            const checkbox = `${panel} form input[type="checkbox"]:not(:disabled)`;
+            await waitFor(page, ({ locale, checkbox, panel }) => location.pathname === `/${locale}/recovery-codes`
+              && !!document.querySelector(checkbox) && document.querySelectorAll(`${panel} .authentication-code-list li`).length === 2,
+            { locale, checkbox, panel });
+            await click(page, checkbox);
+            const submitForm = `${panel} form:has(input[type="checkbox"]:checked)`;
+            const offset = model.calls.length;
+            await page.eval(({ submitForm, locale, label, panel }) => {
+              const form = document.querySelector(submitForm);
+              window.recoveryAcknowledgementElapsed = undefined;
+              form.addEventListener('submit', () => {
+                const started = window.performance.now();
+                function checkReady() {
+                  if (location.pathname === `/${locale}/setup-passkey`
+                    && [...document.querySelectorAll(`${panel} button:not(:disabled)`)].some(button => button.textContent?.startsWith(label))) {
+                    window.recoveryAcknowledgementElapsed = window.performance.now() - started;
+                    return;
+                  }
+                  window.requestAnimationFrame(checkReady);
+                }
+                window.requestAnimationFrame(checkReady);
+              }, { once: true, capture: true });
+            }, { submitForm, locale, label: passkey.skip, panel });
+            await click(page, `${submitForm} button[type="submit"]:not(:disabled)`);
+            await waitFor(page, () => Number.isFinite(window.recoveryAcknowledgementElapsed));
+            const calls = model.calls.slice(offset);
+            assert.deepEqual(calls.map(({ pathname, method }) => [pathname, method]), [
+              [acknowledgementEndpoint, 'POST'],
+              ...(reply !== 'receipt' || expectedStatusReads ? [[statusEndpoint, 'GET']] : []),
+            ]);
+            assert.equal(await page.eval(selector => !!document.querySelector(selector), `${panel} .authentication-code-list`), false);
+            return await page.eval(() => window.recoveryAcknowledgementElapsed);
+          };
+          try {
+            // Warm both locale routes and the click-to-next-step browser path.
+            await check('receipt');
+            await check('receipt');
+            for (let attempt = 0; attempt < 20; attempt++) samples.push(await check('receipt'));
+            const sorted = [...samples].sort((left, right) => left - right);
+            const fallbacks = [];
+            if (!acknowledgementBaseline) for (const reply of ['legacy', 'mismatch', 'lost']) {
+              fallbacks.push({ reply, statusReads: 1, elapsedMs: Math.round(await check(reply)) });
+            }
+            receipt.flows.push({ name: 'Acknowledge recovery codes to usable optional passkey step', locale, width, height,
+              arm: acknowledgementBaseline ? 'baseline' : 'candidate', controlledDelayPerAcknowledgementOrStatusResponseMs: acknowledgementDelayMs,
+              samples: samples.map(Math.round), failures: 0, medianMs: Math.round((sorted[9] + sorted[10]) / 2),
+              p95Ms: Math.round(sorted[18]), maximumMs: Math.round(sorted[19]), acknowledgementPosts: 1, statusReads: expectedStatusReads, fallbacks });
+          } finally { await current.close(); }
+        }
+      } else if (signInHelpOnly) {
         const help = 'get-help-signing-in';
         const panel = '#authentication-content';
         const signInLinks = `${panel} .authentication-sign-in-links`;

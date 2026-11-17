@@ -89,8 +89,8 @@ export async function handleAccountSetupRequest(request: Request, options: {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return failure('INVALID_REQUEST', 400);
     const fields = payload as Record<string, unknown>;
     if (Object.keys(fields).length !== 1 || !Object.hasOwn(fields, 'recoveryCodesVersion')) return failure('INVALID_REQUEST', 400);
-    await acknowledgeRecoveryCodes(new Headers(request.headers), fields.recoveryCodesVersion);
-    return response({ ok: true });
+    const acknowledgement = await acknowledgeRecoveryCodes(new Headers(request.headers), fields.recoveryCodesVersion);
+    return response(acknowledgement ? { ok: true, acknowledgement } : { ok: true });
   } catch (error) {
     if (isAPIError(error)) {
       if (error.statusCode === 401) return failure('UNAUTHORIZED', 401);

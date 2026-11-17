@@ -13,6 +13,39 @@ function unavailable(): APIError {
   return new APIError('INTERNAL_SERVER_ERROR', { code: 'ONBOARDING_STATUS_UNAVAILABLE' });
 }
 
+export const accountAuthenticatorSelection = {
+  twoFactorEnabled: user.twoFactorEnabled,
+  authenticatorVersion: user.authenticatorVersion,
+  recoveryCodesVersion: user.recoveryCodesVersion,
+  recoveryCodesAcknowledgedVersion: user.recoveryCodesAcknowledgedVersion,
+  // Keep the outer user reference qualified for the single-table UPDATE RETURNING too.
+  authenticatorCount: sql<number>`(${sql`SELECT count(*)::int FROM ${twoFactor}
+    WHERE ${twoFactor.userId} = ${user.id}`})`,
+  verifiedAuthenticatorCount: sql<number>`(${sql`SELECT count(*)::int FROM ${twoFactor}
+    WHERE ${twoFactor.userId} = ${user.id} AND ${twoFactor.verified} = true`})`,
+  pendingAuthenticatorCount: sql<number>`(${sql`SELECT count(*)::int FROM ${twoFactor}
+    WHERE ${twoFactor.userId} = ${user.id} AND ${twoFactor.verified} = false`})`,
+};
+
+export function resolveAccountAuthenticator(current: {
+  twoFactorEnabled: boolean | null;
+  authenticatorVersion: string | null;
+  recoveryCodesVersion: string | null;
+  recoveryCodesAcknowledgedVersion: string | null;
+  authenticatorCount: number;
+  verifiedAuthenticatorCount: number;
+  pendingAuthenticatorCount: number;
+}): 'absent' | 'pending' | 'verified' | undefined {
+  if (current.authenticatorCount === 0 && current.twoFactorEnabled !== true
+    && current.authenticatorVersion === null && current.recoveryCodesVersion === null
+    && current.recoveryCodesAcknowledgedVersion === null) return 'absent';
+  if (current.authenticatorCount !== 1 || !current.authenticatorVersion?.trim()
+    || !current.recoveryCodesVersion?.trim()) return undefined;
+  if (current.verifiedAuthenticatorCount === 1 && current.twoFactorEnabled === true) return 'verified';
+  if (current.pendingAuthenticatorCount === 1 && current.twoFactorEnabled === false) return 'pending';
+  return undefined;
+}
+
 /** Called with the account and exact session already locked by the caller. */
 async function readLockedAccountSetupStatus(
   transaction: AuthenticationTransaction,
@@ -24,18 +57,9 @@ async function readLockedAccountSetupStatus(
     accountId: user.id,
     email: user.email,
     emailVerified: user.emailVerified,
-    twoFactorEnabled: user.twoFactorEnabled,
-    authenticatorVersion: user.authenticatorVersion,
-    recoveryCodesVersion: user.recoveryCodesVersion,
-    recoveryCodesAcknowledgedVersion: user.recoveryCodesAcknowledgedVersion,
+    ...accountAuthenticatorSelection,
     sessionId: session.id,
     factorMethod: session.factorMethod,
-    authenticatorCount: sql<number>`(SELECT count(*)::int FROM ${twoFactor}
-      WHERE ${twoFactor.userId} = ${user.id})`,
-    verifiedAuthenticatorCount: sql<number>`(SELECT count(*)::int FROM ${twoFactor}
-      WHERE ${twoFactor.userId} = ${user.id} AND ${twoFactor.verified} = true)`,
-    pendingAuthenticatorCount: sql<number>`(SELECT count(*)::int FROM ${twoFactor}
-      WHERE ${twoFactor.userId} = ${user.id} AND ${twoFactor.verified} = false)`,
     hasPasskey: sql<boolean>`EXISTS (SELECT 1 FROM ${passkey}
       WHERE ${passkey.userId} = ${user.id})`,
   }).from(user).innerJoin(session, eq(session.userId, user.id)).where(and(
@@ -44,19 +68,8 @@ async function readLockedAccountSetupStatus(
   ));
   if (!current) return { state: 'signed-out' } as const;
 
-  let authenticator: 'absent' | 'pending' | 'verified';
-  if (current.authenticatorCount === 0 && current.twoFactorEnabled !== true
-    && current.authenticatorVersion === null && current.recoveryCodesVersion === null
-    && current.recoveryCodesAcknowledgedVersion === null) {
-    authenticator = 'absent';
-  } else if (current.authenticatorCount === 1 && current.authenticatorVersion?.trim()
-    && current.recoveryCodesVersion?.trim()) {
-    if (current.verifiedAuthenticatorCount === 1 && current.twoFactorEnabled === true) {
-      authenticator = 'verified';
-    } else if (current.pendingAuthenticatorCount === 1 && current.twoFactorEnabled === false) {
-      authenticator = 'pending';
-    } else return undefined;
-  } else return undefined;
+  const authenticator = resolveAccountAuthenticator(current);
+  if (!authenticator) return undefined;
   return {
     state: 'authenticated',
     account: { id: current.accountId, email: current.email, emailVerified: current.emailVerified },

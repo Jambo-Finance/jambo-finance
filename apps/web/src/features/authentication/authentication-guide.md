@@ -311,6 +311,67 @@ session calling either TOTP or recovery verification receives
 sign-in is the selected reauthentication path; a browser flag or valid old session
 does not clear its group's lock.
 
+#### Recovery-code acknowledgement
+
+The existing acknowledgement POST writes or confirms the current batch with the
+account and native session locked. It projects setup eligibility in the same
+write or idempotent read, then returns the account ID, session ID and batch ID
+after commit. The browser accepts that receipt only for the same live flow and
+clears the displayed codes before moving to optional passkey setup. Missing,
+uncertain and mismatched responses use one status read and require the same
+account, session and acknowledged batch. Protected routes still check admission
+on the server.
+
+From the repository root, run `pnpm test authentication-client
+browser-acknowledgement` with Chromium installed. Use `--baseline` only against
+the pinned pre-change source. The November 16 comparison used `6982dcb` and
+the five-file Auth candidate. Both arms used the same browser fixture, 100 ms
+of synthetic delay per acknowledgement or status response and 20 measured
+attempts per profile after two warmups. The clock starts at Save and ends at a
+usable optional passkey step. Both profiles had zero failures.
+
+| Profile | Baseline p50 / p95 / max | Candidate p50 / p95 / max |
+| --- | ---: | ---: |
+| EN desktop, 1280 × 900 | 258 / 275 / 281 ms | 158 / 184 / 184 ms |
+| SW phone, 390 × 844 | 258 / 271 / 273 ms | 156 / 175 / 176 ms |
+
+The confirmed path went from one POST plus one status GET to one POST. Legacy,
+wrong-session and lost responses each used exactly one status GET in both
+languages. The separate native comparison ran 20 warm samples per arm after
+three warmups with the restricted runtime login on disposable PostgreSQL 17.11.
+Counting driver statements, POST plus GET used 7 + 8 and the receipt POST
+used 7. Handler p50 / p95 / max through the response JSON went from
+4.537 / 6.665 / 9.388 ms to 2.903 / 4.087 / 8.396 ms. These results cover isolated
+Chromium and Unix-socket PostgreSQL.
+
+On November 16 the existing ngrok app and Ohio Neon development branch passed
+the warm 2.0 s p95 target for both paths in both browser profiles. Each row has
+20 timed saves after two warmups and zero timed failures. The browser timed
+form submit through the enabled optional passkey control.
+
+| Hosted Chromium profile | Path | p50 / p95 / max |
+| --- | --- | ---: |
+| EN desktop, 1280 × 900 | Receipt POST | 0.737 / 0.768 / 0.807 s |
+| EN desktop, 1280 × 900 | POST and fallback GET | 1.431 / 1.542 / 1.802 s |
+| SW phone viewport, 390 × 844 | Receipt POST | 0.751 / 1.115 / 1.214 s |
+| SW phone viewport, 390 × 844 | POST and fallback GET | 1.410 / 1.609 / 2.471 s |
+
+The test reset only the disposable account's acknowledgement outside the timer
+and replayed that account's native batch in Chrome after a regeneration quota
+paused the initial warmup. Measured POST and GET requests used the live tunnel
+and branch. The fallback withheld the receipt in Chrome after the real save.
+An earlier form preparation timeout was excluded. The final run had zero
+preparation retries or browser exceptions. All benchmark accounts were removed
+and the temporary Chrome driver was cleaned up after retaining the
+[hosted timing receipt](../../../../../docs/output/.tmp/authentication/recovery-code-acknowledgement-ngrok-2026-11-16.json).
+
+The `onboarding-server`, `recovery-codes` and `session` selections passed
+21, 38 and 22 native cases. They verify commit visibility and rollback,
+withhold a completion receipt when setup is incomplete or the session expires,
+and preserve exact-batch, revocation and lock-wait checks. The `flow-store`
+selection also tests a stale refresh and an acknowledgement returned after an
+account switch.
+
 #### Restricted recovery-code sign-in
 
 Routed Auth uses the factor method from the server's existing onboarding status

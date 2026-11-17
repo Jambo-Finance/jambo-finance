@@ -13,6 +13,12 @@ export type AccountSetupStatus =
     setupComplete: boolean;
   };
 
+export type RecoveryCodeAcknowledgement = Readonly<{
+  accountId: string;
+  sessionId: string;
+  recoveryCodesVersion: string;
+}>;
+
 export type AuthenticationScreen =
   | 'registration' | 'email-verification' | 'sign-in' | 'challenge'
   | 'authenticator-setup' | 'recovery-codes' | 'passkey-setup' | 'setup-complete';

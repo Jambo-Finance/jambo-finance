@@ -871,9 +871,22 @@ export function createAuthenticationFlowStore(options: {
           epoch,
           options.acknowledge(batchVersion),
         );
+        const current = getAuthenticatedSetupStatus();
+        if (!result.error && record(result.data) && result.data.ok === true &&
+          record(result.data.acknowledgement) &&
+          result.data.acknowledgement.accountId === before.account.id &&
+          result.data.acknowledgement.sessionId === before.session.id &&
+          result.data.acknowledgement.recoveryCodesVersion === batchVersion &&
+          sameUser(current, before.account.id) && current.session.id === before.session.id &&
+          current.account.emailVerified && current.authenticator === 'verified' &&
+          current.recoveryCodesVersion === batchVersion && getSnapshot().batch === batch) {
+          reconcile({ ...current, setupComplete: true, recoveryCodesAcknowledgedVersion: batchVersion }, undefined, 'operation');
+          return success;
+        }
         const after = await awaitCurrent(epoch, readCurrent(epoch));
         if (
           sameUser(after, before.account.id) &&
+          after.session.id === before.session.id &&
           after.setupComplete &&
           after.recoveryCodesAcknowledgedVersion === batchVersion
         )
