@@ -434,7 +434,65 @@
  }
 }
 @media(min-width:68rem){
- .workspace-work:has(>.workspace-work-domain>.workspace-work-section):has(>.workspace-work-section){
+ .workspace-work:not(.workspace-preparation):has(>.workspace-work-domain>.workspace-work-section):has(>.workspace-work-section){
   grid-template-columns:minmax(0,2fr) minmax(0,1fr);
  }
+}
+
+.workspace-work.workspace-preparation{
+ grid-template-columns:minmax(0,1fr);
+ inline-size:100%;
+ max-inline-size:72rem;
+ margin-inline:auto;
+ padding:clamp(.75rem,2.4vw,1.5rem);
+ background:var(--background);
+ border:1px solid var(--workspace-divider);
+ border-radius:.75rem;
+ @media(prefers-reduced-transparency:no-preference){
+  background:color-mix(in srgb,var(--background) 96%,transparent);
+ }
+}
+.workspace-work.workspace-preparation :is(.workspace-work-heading,.workspace-work-section){
+ background:none;
+ backdrop-filter:none;
+ border:0;
+ border-radius:0;
+ padding:0;
+}
+.workspace-work.workspace-preparation .workspace-work-heading{
+ padding-block-end:.75rem;
+ border-block-end:1px solid var(--border);
+}
+.workspace-preparation .workspace-work-domain:has(>.workspace-work-section){
+ gap:1.25rem;
+ padding-block-start:.25rem;
+}
+.workspace-preparation [data-preparation-section=approvals]{grid-column:1 / -1}
+.workspace-preparation .workspace-work-section-heading{margin-block-end:.5rem}
+.workspace-work.workspace-preparation .workspace-work-rows>.workspace-task{
+ gap:.5rem;
+ padding:.75rem;
+ background:var(--background);
+ border-color:var(--border);
+}
+.workspace-preparation [data-preparation-section=approvals] .workspace-work-rows{grid-template-columns:minmax(0,1fr)}
+.workspace-preparation .workspace-task[tabindex='-1']:focus{
+ outline:2px solid var(--ring);
+ outline-offset:2px;
+}
+.workspace-preparation-actions,.workspace-preparation-actions>div{
+ display:flex;
+ flex-wrap:wrap;
+ align-items:center;
+ gap:.5rem;
+ min-inline-size:0;
+}
+.workspace-preparation-actions :is(div,button){max-inline-size:100%}
+.workspace-preparation-follow-up{
+ display:inline-block;
+ margin-block-start:.25rem;
+ padding:.125rem .5rem;
+ border-radius:.25rem;
+ color:var(--foreground);
+ background:var(--muted);
 }

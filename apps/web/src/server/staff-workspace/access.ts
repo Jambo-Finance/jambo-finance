@@ -88,9 +88,14 @@ export async function recheckWorkspaceMembership(transaction: WorkspaceTransacti
 export async function withWorkspaceActor<Result>(headers: Headers, options: {
   write?: boolean; admin?: boolean; allowUnenrolled?: boolean;
   allowSelfRemovalCompletion?: boolean;
+  expectedViewer?: Pick<CurrentSessionBinding, 'userId' | 'sessionId'>;
   discoverUsers?: (transaction: WorkspaceTransaction) => Promise<string[]>;
 }, work: (context: WorkspaceContext) => Promise<Result>): Promise<Result> {
   const binding = await resolveCurrentSession(new Headers(headers));
+  const expected = options.expectedViewer;
+  if (expected && (binding.userId !== expected.userId || binding.sessionId !== expected.sessionId)) {
+    fail('WORKSPACE_CHANGED', 'CONFLICT');
+  }
   try {
     return await getDatabase().transaction(async transaction => {
       await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);

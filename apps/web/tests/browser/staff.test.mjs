@@ -792,6 +792,262 @@ async function runStaffPageChecks() {
       });
     });
 
+    describe('Preparation', async () => {
+      const compile = async path => ts.transpileModule(await readFile(new URL(`../../src/${path}`, import.meta.url), 'utf8'),
+        { fileName: path, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+      const [source, identifiersSource, pageSource, continuationSource, sessionSource, viewSource] = await Promise.all([
+        compile('features/staff-workspace/preparation-client.ts'), compile('lib/route-identifiers.ts'),
+        compile('app/[locale]/(staff)/staff/work/preparation/page.tsx'),
+        compile('features/authentication/continuation.ts'),
+        compile('features/staff-session/http-client.ts'),
+        compile('features/staff-workspace/preparation.tsx'),
+      ]);
+      const identifiers = { exports: {} }, sessionHttp = { exports: {} };
+      new Function('exports', identifiersSource)(identifiers.exports);
+      new Function('exports', sessionSource)(sessionHttp.exports);
+      const caseId = '0597cd38-1dd8-4b10-a345-a17068691da1', rowId = '18399bb4-e9b7-427c-8891-000000000001';
+      const viewer = { userId: 'synthetic-staff', sessionId: 'original-session' };
+      const queue = { viewer, available: [{ caseId, taxYear: 2026, level: 'junior' }], mine: [], approvals: [], operations: [] };
+      class WorkspaceRequestError extends Error {
+        constructor(code, status) { super(code); this.code = code; this.status = status; }
+      }
+      function fixture(respond) {
+        const document = { hidden: false }, effects = [], slots = [], calls = [];
+        let cursor = 0, cleanups = [], rechecks = 0, denials = 0;
+        const session = { phase: 'ready' };
+        const snapshot = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
+          viewer, membership: { revision: 1 }, sessionPolicy: { signInId: 'staff-sign-in' },
+        } };
+        const controller = { getSnapshot: () => snapshot, session: { getSnapshot: () => session },
+          recheckSession() { rechecks++; snapshot.phase = 'concealed'; }, denied() { denials++; snapshot.phase = 'unavailable'; } };
+        const dependencies = {
+          '@/lib/route-identifiers': identifiers.exports,
+          '../staff-session/http-client': sessionHttp.exports,
+          './context': { useWorkspace: () => ({ controller, state: snapshot, locale: 'sw' }) },
+          './http-client': { WorkspaceRequestError, createWorkspaceClient(endpoint) {
+            assert.equal(endpoint, '/api/staff-workspace/preparation');
+            return { request(operation, input, signal, locale) {
+              assert.equal(locale, 'sw');
+              calls.push({ operation, input, signal });
+              return respond(operation, input);
+            } };
+          } },
+          react: {
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) {
+              const i = cursor++;
+              slots[i] ??= { value };
+              return [slots[i].value, next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }];
+            },
+            useEffect(run, deps) {
+              const i = cursor++;
+              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              slots[i] = deps;
+              effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); });
+            },
+          },
+        };
+        const loaded = { exports: {} };
+        new Function('exports', 'require', 'document', source)(loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), name);
+          return dependencies[name];
+        }, document);
+        return { calls, snapshot, document, session, get rechecks() { return rechecks; }, get denials() { return denials; },
+          render() { cursor = 0; const value = loaded.exports.usePreparation(); effects.splice(0).forEach(run => run()); return value; },
+          unmount() { cleanups.forEach(cleanup => cleanup?.()); cleanups = []; slots.length = 0; } };
+      }
+
+      test('the preparation page requires the same local fixture gate as its navigation', () => {
+        const loaded = { exports: {} }, blocked = new Error('No route');
+        const feature = () => null;
+        let enabled = false;
+        const deps = { 'react/jsx-runtime': requireApp('react/jsx-runtime'),
+          'next/navigation': { notFound() { throw blocked; } },
+          '@/server/tax-filing-cases/preparation-pilot': { isLocalPreparationPilotEnabled: () => enabled },
+          '@/features/staff-workspace/preparation': { WorkspacePreparationPage: feature },
+        };
+        new Function('exports', 'require', pageSource)(loaded.exports, name => deps[name]);
+        assert.throws(() => loaded.exports.default(), blocked);
+        enabled = true;
+        assert.equal(loaded.exports.default().type, feature);
+      });
+
+      test('Staff sign-in accepts the exact preparation return path and rejects arbitrary descendants', () => {
+        const { exports } = { exports: {} };
+        new Function('exports', 'require', continuationSource)(exports, () => ({
+          readClientCasePath: () => null, clientIntakePath: '/dashboard/start', legacyClientIntakePath: '/intake',
+        }));
+        const pathname = '/staff/work/preparation';
+        assert.equal(exports.authenticationContinuationForPathname(pathname), pathname);
+        assert.equal(exports.authenticationContinuationForPathname(`${pathname}/${caseId}`), null);
+        assert.equal(exports.authenticationContinuationForPathname(`${pathname}?next=/staff`), null);
+      });
+
+      test('preparation renders one review row with only its permitted approval and backup actions', async () => {
+        const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+        const react = requireApp('react'), jsx = requireApp('react/jsx-runtime');
+        const { renderToStaticMarkup } = requireApp('react-dom/server');
+        const row = { id: rowId, caseId, taxYear: 2026, requesterName: 'Synthetic Junior', state: 'pending',
+          requestedAt: '2026-03-01T00:00:00Z', expiresAt: '2026-03-02T00:00:00Z',
+          flaggedForOperations: false, canActivateBackup: false };
+        const followUp = { ...row, flaggedForOperations: true, canActivateBackup: true };
+        for (const [role, approvals, operations, expected] of [
+          ['admin', [{ ...row, canActivateBackup: true }], [], ['approve', 'decline']],
+          ['admin', [], [followUp], ['activateBackup']],
+          ['admin', [row], [followUp], ['approve', 'decline', 'activateBackup']],
+          ['staff', [row], [followUp], []],
+        ]) {
+          const dependencies = {
+            react, 'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
+            '@/components/feedback/skeleton': { Skeleton: 'span' },
+            '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+            '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
+            '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year' } } },
+            './context': { useWorkspace: () => ({ labels, locale: 'en', state: { admission: { membership: { role } } } }) },
+            './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback: null,
+              data: { viewer, available: [], mine: [], approvals, operations } } }) },
+          };
+          const { exports } = { exports: {} };
+          new Function('exports', 'require', viewSource)(exports, name => {
+            assert.ok(Object.hasOwn(dependencies, name), name);
+            return dependencies[name];
+          });
+          const markup = renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {}));
+          assert.equal(markup.split(`data-preparation-case="${caseId}"`).length - 1, expected.length ? 1 : 0);
+          assert.deepEqual([...markup.matchAll(/data-preparation-action="([^"]+)"/g)].map(match => match[1]), expected);
+          assert.equal(markup.includes(labels.preparation.followUpNeeded), expected.includes('activateBackup'));
+        }
+      });
+
+      test('preparation discards old queue data on tab return even for the same account', async () => {
+        let resolve;
+        let answer = new Promise(done => { resolve = done; });
+        const f = fixture(() => answer);
+        assert.equal(f.render().state.phase, 'loading');
+        await setImmediate();
+        assert.deepEqual(f.calls[0].input, {});
+        f.document.hidden = true;
+        f.snapshot.phase = 'concealed';
+        f.snapshot.epoch++;
+        f.unmount();
+        assert.equal(f.calls[0].signal.aborted, true);
+        resolve(queue);
+        await setImmediate();
+        f.document.hidden = false;
+        f.snapshot.phase = 'active';
+        f.snapshot.epoch++;
+        const newViewer = { ...viewer, sessionId: 'new-session' };
+        f.snapshot.admission = { ...f.snapshot.admission, viewer: newViewer };
+        answer = { ...queue, viewer: newViewer, available: [] };
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.deepEqual(f.render().state.data, answer);
+        assert.equal(f.calls.length, 2);
+        f.unmount();
+      });
+
+      test('preparation validates the exact viewer and distinguishes a module denial from an expired session', async () => {
+        for (const [reply, expected, rechecks, denials] of [
+          [{ ...queue, viewer: { ...viewer, sessionId: 'different-session' } }, 'loading', 1, 0],
+          [{ ...queue, available: [{ caseId, taxYear: 2026, level: 'manager' }] }, 'error', 0, 0],
+          [new WorkspaceRequestError('TAX_FILING_CASE_ACCESS_DENIED', 403), 'denied', 0, 0],
+          [new WorkspaceRequestError('WORKSPACE_REQUIRED', 403), 'loading', 0, 1],
+          [new WorkspaceRequestError('UNAUTHORIZED', 401), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_LOCKED', 403), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_ABSOLUTE_EXPIRED', 403), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_POLICY_CHANGED', 409), 'loading', 1, 0],
+        ]) {
+          const f = fixture(async () => { if (reply instanceof Error) throw reply; return reply; });
+          f.render(); await setImmediate();
+          const { state } = f.render();
+          assert.equal(state.phase, expected);
+          assert.equal(state.data, null);
+          assert.equal(f.rechecks, rechecks);
+          assert.equal(f.denials, denials);
+          f.unmount();
+        }
+      });
+
+      test('an unconfirmed pickup keeps its request ID after remount and a conflict clears stale rows', async () => {
+        let write = 0;
+        let read = queue;
+        const f = fixture(async operation => {
+          if (operation === 'read') return read;
+          if (++write === 1) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+          if (write === 2) return { id: rowId, caseId, state: 'pending', viewer };
+          read = { ...queue, available: [] };
+          throw new WorkspaceRequestError('TAX_FILING_CASE_CHANGED', 409);
+        });
+        const pick = { operation: 'pickup', caseId };
+        f.render(); await setImmediate();
+        await f.render().perform(pick);
+        assert.equal(f.render().state.feedback, 'unavailable');
+        f.unmount(); f.snapshot.epoch++;
+        f.render(); await setImmediate();
+        await f.render().perform(pick);
+        assert.equal(f.render().state.phase, 'loading');
+        await setImmediate();
+        const confirmed = f.render().state;
+        assert.equal(confirmed.phase, 'ready');
+        assert.deepEqual(confirmed.feedback, { id: rowId, caseId });
+        await f.render().perform(pick);
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.deepEqual(f.render().state.data, read);
+        assert.equal(f.render().state.feedback, 'conflict');
+        const inputs = f.calls.filter(call => call.operation === 'pickup').map(call => call.input);
+        assert.equal(inputs.length, 3);
+        assert.deepEqual(inputs[0], { caseId, requestId: inputs[0].requestId,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId });
+        assert.deepEqual(inputs[0], inputs[1]);
+        assert.notEqual(inputs[1].requestId, inputs[2].requestId);
+        f.unmount();
+      });
+
+      test('a mutation receipt or conflict for a changed viewer conceals instead of retrying or reporting success', async () => {
+        for (const receipt of [{ id: rowId, caseId, state: 'pending', viewer: { ...viewer, sessionId: 'new-session' } },
+          new WorkspaceRequestError('WORKSPACE_CHANGED', 409)]) {
+          const f = fixture(async operation => {
+            if (operation === 'read') return queue;
+            if (receipt instanceof Error) throw receipt;
+            return receipt;
+          });
+          f.render(); await setImmediate();
+          await f.render().perform({ operation: 'pickup', caseId });
+          const { state } = f.render();
+          assert.equal(f.rechecks, 1);
+          assert.equal(state.data, null);
+          assert.equal(state.feedback, null);
+          assert.equal(f.calls.filter(call => call.operation === 'read').length, 1);
+          f.unmount();
+        }
+      });
+
+      test('a late successful write cannot clear an unconfirmed retry key from a newer mount', async () => {
+        let resolve;
+        let write = 0;
+        const f = fixture(async operation => {
+          if (operation === 'read') return queue;
+          if (++write === 1) return new Promise(done => { resolve = done; });
+          throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+        });
+        const pick = { operation: 'pickup', caseId };
+        f.render(); await setImmediate();
+        const previous = f.render().perform(pick);
+        f.unmount(); f.snapshot.epoch++;
+        f.render(); await setImmediate();
+        await f.render().perform(pick);
+        resolve({ id: rowId, caseId, state: 'pending', viewer });
+        await previous;
+        assert.equal(f.render().state.feedback, 'unavailable');
+        await f.render().perform(pick);
+        const keys = f.calls.filter(call => call.operation === 'pickup').map(call => call.input.requestId);
+        assert.equal(keys.length, 3);
+        assert.equal(new Set(keys).size, 1);
+        f.unmount();
+      });
+    });
+
     describe('Logout', async () => {
       const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
       const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));

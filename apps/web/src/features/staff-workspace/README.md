@@ -363,6 +363,29 @@ this backend with the rest of the web app and regenerates Next route types.
 These checks do not establish real MFA ceremonies/devices, accepted deployment,
 real operator bootstrap, live mail or existing-database migration/privilege readiness.
 
+### Preparation pickup pilot
+
+The Case-owned disposable PostgreSQL fixture enables `/en/staff/work/preparation`
+and its Swahili equivalent. The page, navigation and API share the same local
+fixture guard. The normal Staff build keeps the pilot closed. The current
+preparation grant or approval assignment determines what appears in each queue.
+My work moves ahead of Available cases when a hold or assignment occupies the
+preparer's slot. A successful pickup matches its receipt to the refreshed row
+before announcing the outcome and moving displaced keyboard focus. Admin review
+merges approval and backup coverage by request ID. The server still determines
+which decisions and backup actions are available to the signed-in Admin.
+Actions carry the exact signed-in viewer and session from the current queue.
+An unconfirmed action retains its request ID within the same sign-in. A lock,
+hidden tab or new sign-in conceals the page. Reload follows fresh Staff admission
+and verifies the queue response against the current native session.
+
+`pnpm test staff workspace` covers the route gate, exact sign-in return,
+concealment, session replacement, access denial and uncertain-action retry.
+Use the [Case suite](../tax-filing-cases/README.md#preparation-pickup-rehearsal)
+for assignment, hold expiry, approval and backup coverage with synthetic cases.
+See the [execution board](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#preparation-pickup-pilot)
+for browser timings and operational readiness.
+
 ## Dated evidence and recovery
 
 These records describe the exact versions and environments tested. Consult the

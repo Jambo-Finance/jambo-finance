@@ -32,9 +32,12 @@ import '@/features/authentication/screens.css';
 
 type DesktopMenu = 'work' | 'administration' | 'profile';
 
-export function WorkspaceFrame({ children, navigationLabels, authenticationMessages }: {
+const preparationPath = '/staff/work/preparation';
+
+export function WorkspaceFrame({ children, navigationLabels, authenticationMessages, preparationEnabled = false }: {
   children: ReactNode; navigationLabels: { home: string; language: string; toNight: string; toDay: string };
   authenticationMessages: AuthenticationMessages;
+  preparationEnabled?: boolean;
 }) {
   const { controller, labels, locale, state, origin } = useWorkspace();
   const pathname = usePathname(), router = useRouter();
@@ -120,6 +123,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   function sidebarNavigation() {
     return <nav aria-label={labels.title} className='workspace-nav workspace-nav-side'>
       {link('/staff', labels.nav.overview)}
+      {preparationEnabled && link(preparationPath, labels.nav.preparation)}
       {groups.map(group => <details key={group.name} open className='workspace-nav-group'>
         <summary>{group.label}<ChevronDown size={16} aria-hidden='true' /></summary>
         <div>{group.links.map(item => link(item.href, item.label))}</div>
@@ -151,6 +155,7 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
     <header className='workspace-desktop-header'><div className='workspace-desktop-masthead'>{brand()}
       {allowed && <nav aria-label={labels.title} className='workspace-nav workspace-nav-top'>
         {link('/staff', labels.nav.overview)}
+        {preparationEnabled && link(preparationPath, labels.nav.preparation)}
         {groups.map(group => <NavigationPopover key={group.name} aria-label={group.label} className='workspace-popover' align='start' sideOffset={6}
           open={openDesktopMenu === group.name} onOpenChange={open => changeDesktopMenu(group.name, open)}
           onCloseAutoFocus={event => restoreDesktopFocus(group.name, event)}

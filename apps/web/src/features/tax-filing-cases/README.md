@@ -412,6 +412,75 @@ Historical browser acceptance included 1280px desktop; an attempted narrow overr
 did not take effect, so that run supplies no 320px claim. Exact screenshots/source
 hashes/results remain in the preserved handoff and original guide baseline.
 
+### Preparation pickup rehearsal
+
+Run the local D-019 checks from the repository root with the installed
+workspace dependencies and local PostgreSQL server tools:
+
+```sh
+GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false pnpm test cases preparation-pickup
+```
+
+The original November 16 model passed five rehearsal checks. The owning
+section now mounts the actual preparation handler and service against the
+existing native Staff guard and a disposable PostgreSQL fixture. Its ten
+checks and the 29 Staff-write and 12 mounted Case-route checks passed.
+
+The local pilot runs at `/staff/work/preparation` in a fresh loopback Next
+development process with local Auth and `JAMBO_LOCAL_PREPARATION_ENABLED=true`.
+It requires the private Case fixture Unix socket and both queue notice flags
+off. Apply the [preparation SQL draft](../../../migrations/drafts/tax-filing-case-preparation.sql)
+only to that fixture. The draft adds a scoped worker approval, case policy,
+pickup history and action receipt. Preparation writes take one pilot-wide
+transaction lock so competing cases cannot share the preparer's one slot.
+The database also enforces one current hold or assignment per case and
+worker. A command uses the viewer and native session that admitted the page.
+A different viewer or replacement session is denied before the Case lookup.
+Retries keep the original request ID, and the server rechecks current access
+before commit. A failed audit insert rolls back the corresponding change.
+
+The Approvals row is the in-app alert. Four hours of age adds a flag for the
+designated Admin responsible for Operations on the next authorized read.
+Explicit handoff changes the approver on that same row and keeps the 24-hour
+deadline. A current Admin can pick up a ready case as a senior without a
+separate preparer record in this synthetic pilot. Readiness, consent and the
+one-case limit still apply. Preparation status and
+conversation grants are independent. The pilot uses already-ready synthetic
+cases and exposes no tax documents. Real preparer onboarding, case readiness,
+document access, assignment turnover and outbound alerts remain separate.
+[D-019 rules](../../../../../docs/JAMBO_FINANCE_REQUIREMENTS.md#preparation-pickup-and-approval).
+
+The final pinned source passed 160 warm desktop Chrome samples, 20 per path
+after three warmups. Queue open and tab return measured 189.2 and 75.9 ms
+p95. The six actions measured 54.4–64.7 ms p95. Native credential sign-in
+used synthetic factor evidence. The browser confirmed that a replacement
+session defeats a stale click without writes, and that revocation conceals
+the queue on tab return. Both notice switches stayed off, zero mail rows
+were created, and the local app, fixture and browser closed.
+[Timing samples](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/evidence.json) ·
+[Exact source pin](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/source-pin.json).
+
+The automatic Admin pickup follow-up passed 11 Case checks. In the connected
+fixture, the Admin had no separate preparer record or named approver duty on
+the case. The 20 warm queue opens and 20 pickups reached 224.2 and 84.1 ms
+p95 with zero failures. The browser also confirmed the junior hold and the
+named Admin's approval coverage. Both queue flags stayed off.
+[Desktop and mobile captures](../../../../../docs/output/d019-preparation-pilot-2026-11-16/) ·
+[Browser receipt](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/founder-browser-receipt.json).
+
+The Preparation layout refinement passed 11 disposable Case checks and 61
+Staff Workspace checks. The connected browser verified the approval and
+backup projections independently and together, native session replacement,
+revocation on tab return, and preservation of the original hold deadline on
+backup handoff. The English and Swahili phone, tablet and desktop renders
+use synthetic cases. Both languages also fit at 320 px after allowing long
+action labels to wrap. The final 80 warm desktop Chrome samples had no
+failures. Queue open reached 203.3 ms p95, direct pickup 54.9 ms, junior
+request 54.2 ms and Admin approval 56.0 ms. These timings apply to the local
+desktop profile. The isolated browser, app, database and temporary snapshot
+were removed. No mail was queued. [Responsive captures](../../../../../docs/output/d019-preparation-responsive-2026-11-16/) ·
+[Browser receipt](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/responsive-browser-receipt.json).
+
 ## Dated decisions and verification
 
 ### November 7–8, 2026 · Schema and Case API foundation

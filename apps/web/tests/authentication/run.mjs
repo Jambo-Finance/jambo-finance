@@ -154,6 +154,7 @@ const webSuites = {
     sections: {
       'client-writes': 'Client writes',
       'staff-writes': 'Staff writes',
+      'preparation-pickup': 'Preparation pickup rehearsal',
       inbox: 'Inbox',
       'support-team': 'Support team',
       'conversation-facade': 'Conversation facade',

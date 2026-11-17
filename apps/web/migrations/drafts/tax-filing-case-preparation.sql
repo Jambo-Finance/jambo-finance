@@ -1,0 +1,104 @@
+CREATE TABLE "tax_filing_preparation_worker" (
+	"user_id" text PRIMARY KEY NOT NULL,
+	"membership_revision" integer NOT NULL,
+	"scope_key" text NOT NULL,
+	"level" text NOT NULL,
+	"revoked_at" timestamp with time zone,
+	CONSTRAINT "preparation_worker_revision_ck" CHECK ("tax_filing_preparation_worker"."membership_revision" > 0),
+	CONSTRAINT "preparation_worker_scope_ck" CHECK (octet_length("tax_filing_preparation_worker"."scope_key") <= 128 AND "tax_filing_preparation_worker"."scope_key" ~ '[^[:space:]]'),
+	CONSTRAINT "preparation_worker_level_ck" CHECK ("tax_filing_preparation_worker"."level" IN ('junior', 'senior')),
+	CONSTRAINT "preparation_worker_revoked_at_ck" CHECK ("tax_filing_preparation_worker"."revoked_at" IS NULL OR isfinite("tax_filing_preparation_worker"."revoked_at"))
+);
+
+--> statement-breakpoint
+CREATE TABLE "tax_filing_preparation_case" (
+	"case_id" uuid PRIMARY KEY NOT NULL,
+	"scope_key" text NOT NULL,
+	"consent_current" boolean DEFAULT false NOT NULL,
+	"readiness_current" boolean DEFAULT false NOT NULL,
+	"primary_approver_id" text NOT NULL,
+	"backup_approver_id" text NOT NULL,
+	"operations_user_id" text NOT NULL,
+	CONSTRAINT "preparation_case_scope_ck" CHECK (octet_length("tax_filing_preparation_case"."scope_key") <= 128 AND "tax_filing_preparation_case"."scope_key" ~ '[^[:space:]]'),
+	CONSTRAINT "preparation_case_distinct_approvers_ck" CHECK ("tax_filing_preparation_case"."primary_approver_id" <> "tax_filing_preparation_case"."backup_approver_id")
+);
+
+--> statement-breakpoint
+CREATE TABLE "tax_filing_preparation_pickup" (
+	"id" uuid PRIMARY KEY NOT NULL,
+	"case_id" uuid NOT NULL,
+	"worker_id" text NOT NULL,
+	"worker_revision" integer NOT NULL,
+	"state" text NOT NULL,
+	"approver_id" text,
+	"requested_at" timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+	"expires_at" timestamp with time zone,
+	"decided_at" timestamp with time zone,
+	CONSTRAINT "preparation_pickup_revision_ck" CHECK ("tax_filing_preparation_pickup"."worker_revision" > 0),
+	CONSTRAINT "preparation_pickup_state_ck" CHECK (
+    "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible')
+    AND ("tax_filing_preparation_pickup"."state" = 'pending') = ("tax_filing_preparation_pickup"."decided_at" IS NULL)
+    AND (
+      "tax_filing_preparation_pickup"."approver_id" IS NOT NULL AND "tax_filing_preparation_pickup"."expires_at" IS NOT NULL
+      OR "tax_filing_preparation_pickup"."state" = 'assigned' AND "tax_filing_preparation_pickup"."approver_id" IS NULL AND "tax_filing_preparation_pickup"."expires_at" IS NULL
+    )
+  ),
+	CONSTRAINT "preparation_pickup_time_ck" CHECK (
+    isfinite("tax_filing_preparation_pickup"."requested_at")
+    AND ("tax_filing_preparation_pickup"."expires_at" IS NULL OR (isfinite("tax_filing_preparation_pickup"."expires_at") AND "tax_filing_preparation_pickup"."expires_at" > "tax_filing_preparation_pickup"."requested_at"))
+    AND ("tax_filing_preparation_pickup"."decided_at" IS NULL OR (isfinite("tax_filing_preparation_pickup"."decided_at") AND "tax_filing_preparation_pickup"."decided_at" >= "tax_filing_preparation_pickup"."requested_at"))
+  )
+);
+
+--> statement-breakpoint
+CREATE TABLE "tax_filing_preparation_action" (
+	"actor_user_id" text NOT NULL,
+	"actor_session_id" text NOT NULL,
+	"request_id" uuid NOT NULL,
+	"operation" text NOT NULL,
+	"input_id" uuid NOT NULL,
+	"pickup_id" uuid NOT NULL,
+	"occurred_at" timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+	CONSTRAINT "preparation_action_request_pk" PRIMARY KEY("actor_user_id","request_id"),
+	CONSTRAINT "preparation_action_operation_ck" CHECK (
+    "tax_filing_preparation_action"."operation" IN ('pickup', 'approve', 'decline', 'withdraw', 'activateBackup')
+    AND ("tax_filing_preparation_action"."operation" = 'pickup' OR "tax_filing_preparation_action"."input_id" = "tax_filing_preparation_action"."pickup_id")
+  ),
+	CONSTRAINT "preparation_action_session_ck" CHECK ("tax_filing_preparation_action"."actor_session_id" ~ '[^[:space:]]'),
+	CONSTRAINT "preparation_action_time_ck" CHECK (isfinite("tax_filing_preparation_action"."occurred_at"))
+);
+
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_worker" ADD CONSTRAINT "tax_filing_preparation_worker_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_case" ADD CONSTRAINT "tax_filing_preparation_case_case_id_tax_filing_case_id_fk" FOREIGN KEY ("case_id") REFERENCES "public"."tax_filing_case"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_case" ADD CONSTRAINT "tax_filing_preparation_case_primary_approver_id_user_id_fk" FOREIGN KEY ("primary_approver_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_case" ADD CONSTRAINT "tax_filing_preparation_case_backup_approver_id_user_id_fk" FOREIGN KEY ("backup_approver_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_case" ADD CONSTRAINT "tax_filing_preparation_case_operations_user_id_user_id_fk" FOREIGN KEY ("operations_user_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_pickup" ADD CONSTRAINT "tax_filing_preparation_pickup_worker_id_user_id_fk" FOREIGN KEY ("worker_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_pickup" ADD CONSTRAINT "tax_filing_preparation_pickup_approver_id_user_id_fk" FOREIGN KEY ("approver_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_pickup" ADD CONSTRAINT "preparation_pickup_case_fk" FOREIGN KEY ("case_id") REFERENCES "public"."tax_filing_preparation_case"("case_id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_action" ADD CONSTRAINT "tax_filing_preparation_action_actor_user_id_user_id_fk" FOREIGN KEY ("actor_user_id") REFERENCES "public"."user"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_action" ADD CONSTRAINT "preparation_action_pickup_fk" FOREIGN KEY ("pickup_id") REFERENCES "public"."tax_filing_preparation_pickup"("id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+CREATE INDEX "preparation_case_available_ix" ON "tax_filing_preparation_case" USING btree ("scope_key","case_id") WHERE "tax_filing_preparation_case"."consent_current" AND "tax_filing_preparation_case"."readiness_current";
+--> statement-breakpoint
+CREATE INDEX "preparation_case_operations_ix" ON "tax_filing_preparation_case" USING btree ("operations_user_id","case_id");
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_pickup_active_case_uq" ON "tax_filing_preparation_pickup" USING btree ("case_id") WHERE "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned');
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_pickup_active_worker_uq" ON "tax_filing_preparation_pickup" USING btree ("worker_id") WHERE "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned');
+--> statement-breakpoint
+CREATE INDEX "preparation_pickup_approvals_ix" ON "tax_filing_preparation_pickup" USING btree ("approver_id","requested_at","id") WHERE "tax_filing_preparation_pickup"."state" = 'pending';
+--> statement-breakpoint
+CREATE INDEX "preparation_pickup_worker_history_ix" ON "tax_filing_preparation_pickup" USING btree ("worker_id","requested_at" DESC NULLS LAST,"id" DESC NULLS LAST);
+--> statement-breakpoint
+CREATE INDEX "preparation_action_pickup_ix" ON "tax_filing_preparation_action" USING btree ("pickup_id","occurred_at","request_id");

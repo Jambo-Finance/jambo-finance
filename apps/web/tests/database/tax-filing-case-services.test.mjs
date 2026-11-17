@@ -13,6 +13,7 @@ import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-prof
 import {
   clientConversationPreferenceStatements,
   createClientCaseConversationRuntime,
+  loadSources,
 } from './client-case-conversation-runtime.mjs';
 import { createFixture } from './fixture.mjs';
 import { createRuntime } from './runtime.mjs';
@@ -1017,6 +1018,435 @@ describe('Staff writes', () => {
     });
 
     t.diagnostic(`Service fixture ${fixture.directory}; real installed Auth session APIs, no public routes or external email`);
+  });
+});
+
+describe('Preparation pickup rehearsal', () => {
+  test('D-019 preparation services enforce the approved local workflow', { timeout: 60_000 }, async (t) => {
+    assert.notEqual(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
+    assert.notEqual(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'true');
+    const { fixture, pool, runtime } = await createCaseServiceFixture(t);
+    const draft = await readFile(new URL('../../migrations/drafts/tax-filing-case-preparation.sql', import.meta.url), 'utf8');
+    await pool.query(draft);
+    const service = 'server/tax-filing-cases/preparation-pickup';
+    const handler = 'server/tax-filing-cases/preparation-handler';
+    const pilot = 'server/tax-filing-cases/preparation-pilot';
+    const sourcePath = name => fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url));
+    const dependencies = new Map([
+      ['server/database', { getDatabase: () => runtime.database }],
+      ['server/authentication/current-session', runtime],
+      ['server/authentication/session-access', runtime],
+      ['server/staff-session/policy-selection', runtime],
+      ['server/staff-session/founder-evidence', runtime],
+      ['server/tax-filing-cases/case-lists', runtime],
+    ].map(([name, value]) => [sourcePath(name), value]));
+    const load = await loadSources([
+      service, handler, pilot, 'server/tax-filing-cases/request', 'server/tax-filing-cases/transactions', 'server/staff-workspace/access',
+      'server/staff-workspace/validation', 'server/general-support/capabilities',
+      ...['authentication', 'staff-access', 'audit-events', 'staff-workspace', 'general-support',
+        'tax-filing-cases', 'tax-filing-case-preparation'].map(name => `database/${name}`),
+    ], dependencies);
+    const { readPreparationQueue, mutatePreparationPickup } = load(service);
+
+    const scope = 'synthetic-return-profile-and-location';
+    async function person({ role, level, scopeKey = scope, support = false, additionalSession = false,
+      founderEvidence = true } = {}) {
+      const value = await runtime.seed();
+      if (role) {
+        const authVersion = randomUUID(), recoveryVersion = randomUUID();
+        if (additionalSession) value.otherSession = await runtime.signIn(value);
+        const sessions = [value.sessionId, ...(value.otherSession ? [value.otherSession.sessionId] : [])];
+        await pool.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+          recovery_codes_acknowledged_version=$3 WHERE id=$1`, [value.userId, authVersion, recoveryVersion]);
+        await pool.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+          VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), value.userId]);
+        await pool.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+          factor_authenticator_version=$2 WHERE id=ANY($1::text[])`, [sessions, authVersion]);
+        await pool.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`, [value.userId, role]);
+      }
+      if (support || role === 'admin') {
+        await pool.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+          VALUES($1,'active',true,$2)`, [value.userId, role === 'admin']);
+      }
+      if (role === 'admin' && founderEvidence) {
+        await pool.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+          revision,staff_status,can_handle_support,can_manage_support)
+          VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [value.userId, randomUUID()]);
+      }
+      if (level) {
+        await pool.query(`INSERT INTO tax_filing_preparation_worker(user_id,membership_revision,scope_key,level)
+          VALUES($1,1,$2,$3)`, [value.userId, scopeKey, level]);
+      }
+      return value;
+    }
+    const [client, primary, backup, operations, otherAdmin] = await Promise.all([
+      person(), ...Array.from({ length: 4 }, () => person({ role: 'admin' })),
+    ]);
+    async function seedCase({ workflowState = 'READY_FOR_STAFF', consent = true, ready = true,
+      scopeKey = scope, primaryApprover = primary, backupApprover = backup } = {}) {
+      const { rows: [{ id }] } = await pool.query(`INSERT INTO tax_filing_case
+        (tax_year,created_by_user_id,creation_request_id,workflow_state)
+        VALUES(2026,$1,$2,$3) RETURNING id`, [client.userId, randomUUID(), workflowState]);
+      await pool.query(`INSERT INTO tax_filing_preparation_case
+        (case_id,scope_key,consent_current,readiness_current,primary_approver_id,backup_approver_id,operations_user_id)
+        VALUES($1,$2,$3,$4,$5,$6,$7)`, [id, scopeKey, consent, ready, primaryApprover.userId, backupApprover.userId, operations.userId]);
+      return id;
+    }
+    const read = actor => readPreparationQueue(actor.headers);
+    const viewer = ({ userId, sessionId }) => ({ userId, sessionId });
+    const expected = actor => ({ expectedViewerUserId: actor.userId, expectedViewerSessionId: actor.sessionId });
+    const pick = (worker, caseId, requestId = randomUUID()) =>
+      mutatePreparationPickup(worker.headers, 'pickup', { caseId, requestId, ...expected(worker) });
+    const decide = (actor, operation, id, requestId = randomUUID()) =>
+      mutatePreparationPickup(actor.headers, operation, { id, requestId, ...expected(actor) });
+    async function outcomes(caseId) {
+      const { rows } = await pool.query(`SELECT id,state,worker_id AS "workerId",approver_id AS "approverId",
+        expires_at AS "expiresAt",decided_at AS "decidedAt"
+        FROM tax_filing_preparation_pickup WHERE case_id=$1 ORDER BY requested_at,id`, [caseId]);
+      return rows;
+    }
+    async function actions(id) {
+      const { rows } = await pool.query(`SELECT actor_user_id AS "actorId", actor_session_id AS "sessionId", operation
+        FROM tax_filing_preparation_action WHERE pickup_id=$1 ORDER BY occurred_at, operation`, [id]);
+      return rows;
+    }
+    async function setHoldAge(id, minutes) {
+      await pool.query(`UPDATE tax_filing_preparation_pickup SET requested_at=times.now-$2::integer*interval '1 minute',
+        expires_at=times.now-$2::integer*interval '1 minute'+interval '24 hours'
+        FROM (SELECT clock_timestamp() AS now) times WHERE id=$1`, [id, minutes]);
+    }
+    const find = (rows, id) => rows.find(row => row.id === id);
+    const matching = (rows, id) => rows.filter(row => row.id === id);
+    async function waitForBlocked(...operations) {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const { rows } = await pool.query(`SELECT pid FROM pg_stat_activity
+          WHERE cardinality(pg_blocking_pids(pid))>0`);
+        if (operations.every(operation => rows.some(({ pid }) => operation.pids.has(pid)))) return;
+        await delay(5);
+      }
+      assert.fail('Expected PostgreSQL contention on the instrumented connections');
+    }
+    async function compete(heldCaseId, first, second) {
+      const gate = await pool.connect();
+      const contenders = [];
+      try {
+        await gate.query('BEGIN');
+        await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [heldCaseId]);
+        contenders.push(runtime.observe(first));
+        await waitForBlocked(...contenders);
+        contenders.push(runtime.observe(second));
+        await waitForBlocked(...contenders);
+      } finally {
+        try { await gate.query('ROLLBACK'); }
+        finally { gate.release(); await Promise.all(contenders.map(operation => operation.done)); }
+      }
+      const results = await Promise.all(contenders.map(operation => operation.done));
+      assert.equal(results.filter(result => result.ok).length, 1);
+      assert.equal(results.find(result => !result.ok).error.statusCode, 409);
+      return results.find(result => result.ok).value;
+    }
+
+    await t.test('current scope and readiness govern senior pickup and one slot per worker', async () => {
+      const senior = await person({ role: 'staff', level: 'senior' });
+      const caseId = await seedCase();
+      const secondCase = await seedCase();
+      const blockedCases = await Promise.all([seedCase({ workflowState: 'DRAFT' }), seedCase({ consent: false }),
+        seedCase({ ready: false }), seedCase({ scopeKey: 'other-fixture-scope' })]);
+      const projection = await read(senior);
+      assert.deepEqual(projection.viewer, viewer(senior));
+      assert.deepEqual(projection.available.find(row => row.caseId === caseId), { caseId, taxYear: 2026, level: 'senior' });
+      for (const blockedCase of blockedCases) assert.ok(!projection.available.some(row => row.caseId === blockedCase));
+      await assert.rejects(() => pick(client, caseId), { statusCode: 403 });
+      const requestId = randomUUID();
+      const saved = await pick(senior, caseId, requestId);
+      assert.deepEqual(saved, { id: saved.id, caseId, state: 'assigned', viewer: viewer(senior) });
+      assert.deepEqual(await pick(senior, caseId, requestId), saved);
+      await assert.rejects(() => pick(senior, secondCase, requestId), { statusCode: 409 });
+      await assert.rejects(() => pick(senior, secondCase), { statusCode: 409 });
+      assert.equal(find((await read(senior)).mine, saved.id)?.state, 'assigned');
+      assert.deepEqual(matching((await read(primary)).approvals, saved.id), []);
+      assert.deepEqual(await actions(saved.id), [{ actorId: senior.userId, sessionId: senior.sessionId, operation: 'pickup' }]);
+      assert.deepEqual(await outcomes(secondCase), []);
+    });
+
+    await t.test('current Admin can pick up directly without separate preparation enrollment', async () => {
+      const [admin, unproven, revoked] = await Promise.all([
+        person({ role: 'admin' }), person({ role: 'admin', founderEvidence: false }), person({ role: 'admin' }),
+      ]);
+      const caseId = await seedCase();
+      const secondCase = await seedCase();
+      const blocked = await Promise.all([seedCase({ workflowState: 'DRAFT' }),
+        seedCase({ consent: false }), seedCase({ ready: false })]);
+      await pool.query(`UPDATE staff_workspace_membership SET state='revoked',revision=revision+1 WHERE user_id=$1`,
+        [revoked.userId]);
+      for (const actor of [unproven, revoked]) {
+        await assert.rejects(() => read(actor), { statusCode: 403 });
+        await assert.rejects(() => pick(actor, caseId), { statusCode: 403 });
+      }
+      const { rowCount } = await pool.query('SELECT 1 FROM tax_filing_preparation_worker WHERE user_id=$1', [admin.userId]);
+      assert.equal(rowCount, 0);
+      const queue = await read(admin);
+      assert.deepEqual(queue.available.find(row => row.caseId === caseId), { caseId, taxYear: 2026, level: 'senior' });
+      for (const id of blocked) {
+        assert.ok(!queue.available.some(row => row.caseId === id));
+        await assert.rejects(() => pick(admin, id), { statusCode: 409 });
+        assert.deepEqual(await outcomes(id), []);
+      }
+      const requestId = randomUUID();
+      const receipt = await pick(admin, caseId, requestId);
+      assert.deepEqual(receipt, { id: receipt.id, caseId, state: 'assigned', viewer: viewer(admin) });
+      assert.deepEqual(await pick(admin, caseId, requestId), receipt);
+      const [assignment] = await outcomes(caseId);
+      assert.equal(assignment.workerId, admin.userId);
+      assert.equal(assignment.approverId, null);
+      assert.equal(assignment.expiresAt, null);
+      assert.ok(assignment.decidedAt instanceof Date);
+      assert.deepEqual(matching((await read(primary)).approvals, receipt.id), []);
+      assert.equal(find((await read(admin)).mine, receipt.id)?.state, 'assigned');
+      await assert.rejects(() => pick(admin, secondCase), { statusCode: 409 });
+      assert.deepEqual(await outcomes(secondCase), []);
+      assert.deepEqual(await actions(receipt.id), [{ actorId: admin.userId, sessionId: admin.sessionId, operation: 'pickup' }]);
+    });
+
+    await t.test('stale preparation clicks and retries cannot run for a different account or replacement session', async () => {
+      const [senior, otherSenior] = await Promise.all([
+        person({ role: 'staff', level: 'senior', additionalSession: true }),
+        person({ role: 'staff', level: 'senior' }),
+      ]);
+      const replacement = senior.otherSession;
+      const caseId = await seedCase();
+      assert.notEqual(replacement.sessionId, senior.sessionId);
+      for (const actor of [otherSenior, replacement]) {
+        const queue = await read(actor);
+        assert.deepEqual(queue.viewer, viewer(actor));
+        assert.ok(queue.available.some(row => row.caseId === caseId));
+      }
+      const command = { caseId, requestId: randomUUID(), ...expected(senior) };
+      async function denyStale(actor) {
+        const attempt = runtime.observe(() => mutatePreparationPickup(actor.headers, 'pickup', command));
+        const result = await attempt.done;
+        assert.equal(result.ok, false);
+        assert.equal(result.error.statusCode, 409);
+        assert.equal(result.error.body.code, 'WORKSPACE_CHANGED');
+        assert.ok(attempt.queries.every(({ sql }) => !/tax_filing_preparation|\b(?:begin|insert|update|delete)\b/i.test(sql)),
+          'Stale viewer must fail before the preparation transaction');
+      }
+      await denyStale(otherSenior);
+      await denyStale(replacement);
+      assert.deepEqual(await outcomes(caseId), []);
+      const saved = await mutatePreparationPickup(senior.headers, 'pickup', command);
+      await denyStale(otherSenior);
+      await denyStale(replacement);
+      assert.deepEqual(await mutatePreparationPickup(senior.headers, 'pickup', command), saved);
+      assert.equal((await outcomes(caseId)).length, 1);
+      assert.deepEqual(await actions(saved.id), [{ actorId: senior.userId, sessionId: senior.sessionId, operation: 'pickup' }]);
+    });
+
+    await t.test('competing pickups allow one current commitment per case and per preparer across cases', async () => {
+      const [senior, junior] = await Promise.all([person({ role: 'staff', level: 'senior' }), person({ role: 'staff', level: 'junior' })]);
+      const caseId = await seedCase();
+      const winner = await compete(caseId, () => pick(senior, caseId), () => pick(junior, caseId));
+      assert.deepEqual((await outcomes(caseId)).map(({ id, state }) => ({ id, state })), [{ id: winner.id, state: winner.state }]);
+      assert.equal(matching((await read(primary)).approvals, winner.id).length, winner.state === 'pending' ? 1 : 0);
+      assert.equal((await actions(winner.id)).length, 1);
+
+      const otherJunior = await person({ role: 'staff', level: 'junior' });
+      const [firstCaseId, secondCaseId] = await Promise.all([seedCase(), seedCase()]);
+      const acrossCases = await compete(firstCaseId, () => pick(otherJunior, firstCaseId), () => pick(otherJunior, secondCaseId));
+      assert.equal(acrossCases.state, 'pending');
+      assert.equal((await outcomes(firstCaseId)).length + (await outcomes(secondCaseId)).length, 1);
+      assert.equal(matching((await read(primary)).approvals, acrossCases.id).length, 1);
+    });
+
+    await t.test('pending hold keeps READY_FOR_STAFF and one alert, then Operations can explicitly activate backup', async () => {
+      const [junior, support] = await Promise.all([person({ role: 'staff', level: 'junior' }), person({ role: 'staff', support: true })]);
+      const caseId = await seedCase();
+      const requestId = randomUUID();
+      const hold = await pick(junior, caseId, requestId);
+      assert.equal(hold.state, 'pending');
+      assert.deepEqual(await pick(junior, caseId, requestId), hold);
+      const pending = find((await read(junior)).mine, hold.id);
+      assert.equal(pending?.state, 'pending');
+      assert.equal(Date.parse(pending.expiresAt) - Date.parse(pending.requestedAt), 24 * 60 * 60 * 1000);
+      assert.equal((await pool.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [caseId])).rows[0].workflow_state,
+        'READY_FOR_STAFF');
+      assert.equal(matching((await read(primary)).approvals, hold.id).length, 1);
+      assert.deepEqual(matching((await read(backup)).approvals, hold.id), []);
+      assert.deepEqual(matching((await read(otherAdmin)).approvals, hold.id), []);
+      await assert.rejects(() => decide(otherAdmin, 'approve', hold.id), { statusCode: 403 });
+      await assert.rejects(() => decide(backup, 'approve', hold.id), { statusCode: 403 });
+      await assert.rejects(() => decide(operations, 'approve', hold.id), { statusCode: 403 });
+      await assert.rejects(() => decide(junior, 'approve', hold.id), { statusCode: 403 });
+
+      await setHoldAge(hold.id, 239);
+      assert.ok(!find((await read(operations)).operations, hold.id)?.flaggedForOperations);
+      await setHoldAge(hold.id, 241);
+      const flagged = find((await read(operations)).operations, hold.id);
+      assert.equal(flagged?.flaggedForOperations, true);
+      assert.equal(flagged.canActivateBackup, true);
+      const expiresAt = (await outcomes(caseId))[0].expiresAt;
+      await assert.rejects(() => decide(otherAdmin, 'activateBackup', hold.id), { statusCode: 403 });
+      const activateId = randomUUID();
+      await decide(operations, 'activateBackup', hold.id, activateId);
+      await decide(operations, 'activateBackup', hold.id, activateId);
+      assert.deepEqual((await outcomes(caseId)).map(({ id, state, approverId, expiresAt }) => ({ id, state, approverId, expiresAt })),
+        [{ id: hold.id, state: 'pending', approverId: backup.userId, expiresAt }]);
+      assert.deepEqual(matching((await read(primary)).approvals, hold.id), []);
+      assert.equal(matching((await read(backup)).approvals, hold.id).length, 1);
+      await assert.rejects(() => decide(primary, 'approve', hold.id), { statusCode: 403 });
+
+      const decisionId = randomUUID();
+      const assigned = await decide(backup, 'approve', hold.id, decisionId);
+      assert.deepEqual(assigned, { id: hold.id, caseId, state: 'assigned', viewer: viewer(backup) });
+      assert.deepEqual(await decide(backup, 'approve', hold.id, decisionId), assigned);
+      await assert.rejects(() => decide(backup, 'decline', hold.id, decisionId), { statusCode: 409 });
+      assert.equal(find((await read(junior)).mine, hold.id)?.state, 'assigned');
+      assert.deepEqual((await actions(hold.id)).map(({ actorId, operation }) => [actorId, operation]),
+        [[junior.userId, 'pickup'], [operations.userId, 'activateBackup'], [backup.userId, 'approve']]);
+
+      await assert.rejects(() => runtime.readTaxFilingCaseConversation(junior.headers, { taxFilingCaseId: caseId }),
+        { statusCode: 403 });
+      const revision = (await pool.query('SELECT revision FROM tax_filing_case WHERE id=$1', [caseId])).rows[0].revision;
+      await runtime.assignSupport(primary.headers, { taxFilingCaseId: caseId, staffUserId: support.userId,
+        kind: 'primary', expectedTaxFilingCaseRevision: revision, reason: 'Synthetic conversation only', requestId: randomUUID() });
+      assert.equal((await runtime.readTaxFilingCaseConversation(support.headers, { taxFilingCaseId: caseId })).access.kind, 'staff');
+      const separateCase = await seedCase();
+      await assert.rejects(() => pick(support, separateCase), { statusCode: 403 });
+    });
+
+    await t.test('an Admin cannot approve a pre-existing pending request in their own name', async () => {
+      const admin = await person({ role: 'admin', level: 'junior' });
+      const caseId = await seedCase({ primaryApprover: admin });
+      const id = randomUUID();
+      // Exercise the self-approval guard on a legacy or inconsistent row.
+      // A fresh pickup by this current Admin goes directly to assignment.
+      await pool.query(`INSERT INTO tax_filing_preparation_pickup
+        (id,case_id,worker_id,worker_revision,state,approver_id,expires_at)
+        VALUES($1,$2,$3,1,'pending',$3,clock_timestamp()+interval '24 hours')`, [id, caseId, admin.userId]);
+      await assert.rejects(() => decide(admin, 'approve', id), { statusCode: 403 });
+      assert.equal(find(await outcomes(caseId), id)?.state, 'pending');
+      assert.deepEqual(await actions(id), []);
+    });
+
+    await t.test('decline, requester withdrawal and database-time expiry release a case without granting preparation', async () => {
+      const junior = await person({ role: 'staff', level: 'junior' });
+      const caseId = await seedCase();
+      const declined = await pick(junior, caseId);
+      const decisionId = randomUUID();
+      assert.equal((await decide(primary, 'decline', declined.id, decisionId)).state, 'declined');
+      assert.equal((await decide(primary, 'decline', declined.id, decisionId)).state, 'declined');
+      const withdrawn = await pick(junior, caseId);
+      await assert.rejects(() => decide(primary, 'withdraw', withdrawn.id), { statusCode: 403 });
+      assert.equal((await decide(junior, 'withdraw', withdrawn.id)).state, 'withdrawn');
+
+      const expired = await pick(junior, caseId);
+      await setHoldAge(expired.id, 1441);
+      assert.deepEqual(matching((await read(primary)).approvals, expired.id), []);
+      assert.deepEqual(matching((await read(operations)).operations, expired.id), []);
+      const fresh = await pick(junior, caseId);
+      assert.equal(fresh.state, 'pending');
+      assert.notEqual(fresh.id, expired.id);
+      assert.equal(find(await outcomes(caseId), expired.id)?.state, 'expired');
+      assert.equal(matching((await read(primary)).approvals, fresh.id).length, 1);
+      assert.equal((await actions(declined.id)).length, 2);
+    });
+
+    await t.test('approval rechecks consent after a Case lock wait and stale worker membership prevents assignment', async () => {
+      const [junior, otherJunior] = await Promise.all([person({ role: 'staff', level: 'junior' }), person({ role: 'staff', level: 'junior' })]);
+      const caseId = await seedCase();
+      const hold = await pick(junior, caseId);
+      const gate = await pool.connect();
+      let approval;
+      try {
+        await gate.query('BEGIN');
+        await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+        approval = runtime.observe(() => decide(primary, 'approve', hold.id));
+        await waitForBlocked(approval);
+        await gate.query('UPDATE tax_filing_preparation_case SET consent_current=false WHERE case_id=$1', [caseId]);
+        await gate.query('COMMIT');
+        const result = await approval.done;
+        if (result.ok) assert.equal(result.value.state, 'ineligible');
+        else assert.equal(result.error.statusCode, 409);
+      } finally {
+        try { await gate.query('ROLLBACK'); }
+        finally { gate.release(); if (approval) await approval.done; }
+      }
+      assert.notEqual(find(await outcomes(caseId), hold.id)?.state, 'assigned');
+      assert.ok(!(await read(otherJunior)).available.some(row => row.caseId === caseId));
+
+      const differentCase = await seedCase();
+      const nextHold = await pick(otherJunior, differentCase);
+      await pool.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [otherJunior.userId]);
+      const result = await runtime.observe(() => decide(primary, 'approve', nextHold.id)).done;
+      if (result.ok) assert.equal(result.value.state, 'ineligible');
+      else assert.equal(result.error.statusCode, 409);
+      assert.notEqual(find(await outcomes(differentCase), nextHold.id)?.state, 'assigned');
+      assert.deepEqual(matching((await read(primary)).approvals, nextHold.id), []);
+      assert.equal((await pick(junior, differentCase)).state, 'pending');
+      assert.equal(find(await outcomes(differentCase), nextHold.id)?.state, 'ineligible');
+    });
+
+    await t.test('an audit insert failure rolls back both the junior hold and the approval item', async () => {
+      const junior = await person({ role: 'staff', level: 'junior' });
+      const caseId = await seedCase();
+      const requestId = randomUUID();
+      // Generated test UUID, fixed SQL, disposable owner connection.
+      await pool.query(`ALTER TABLE tax_filing_preparation_action ADD CONSTRAINT d019_test_audit_failure
+        CHECK(request_id <> '${requestId}'::uuid)`);
+      try {
+        await assert.rejects(() => pick(junior, caseId, requestId), error => !!error.statusCode && error.statusCode >= 500);
+        assert.deepEqual(await outcomes(caseId), []);
+        assert.ok(!(await read(primary)).approvals.some(row => row.caseId === caseId));
+      } finally {
+        await pool.query('ALTER TABLE tax_filing_preparation_action DROP CONSTRAINT d019_test_audit_failure');
+      }
+      assert.equal((await pick(junior, caseId, requestId)).state, 'pending');
+    });
+    await t.test('loopback fixture gate and HTTP boundary require an admitted protected request', async () => {
+      const origin = 'http://localhost:3000';
+      const databaseUrl = `postgresql://fixture@localhost:${pool.options.port}/postgres?host=${encodeURIComponent(fixture.directory)}`;
+      const environment = { NODE_ENV: 'development', BETTER_AUTH_URL: origin, DATABASE_URL: databaseUrl,
+        JAMBO_LOCAL_AUTH_ENABLED: 'true', JAMBO_LOCAL_PREPARATION_ENABLED: 'true' };
+      const { isLocalPreparationPilotEnabled } = load(pilot);
+      assert.equal(isLocalPreparationPilotEnabled(environment), true);
+      for (const mismatch of [{ NODE_ENV: 'production' }, { JAMBO_LOCAL_PREPARATION_ENABLED: 'false' },
+        { BETTER_AUTH_URL: 'https://public.example.test' }, { CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' },
+        { GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, { DATABASE_URL: 'postgresql://fixture@localhost/postgres' }]) {
+        assert.equal(isLocalPreparationPilotEnabled({ ...environment, ...mismatch }), false);
+      }
+
+      const actor = await person({ role: 'staff', level: 'senior' });
+      const caseId = await seedCase();
+      const transportOrigin = runtime.caseRequestOrigin;
+      const run = load(handler).createPreparationRequestHandler({ origin: transportOrigin });
+      function post(payload, overrides = {}) {
+        const headers = new Headers(actor.headers);
+        headers.set('host', new URL(transportOrigin).host);
+        headers.set('content-type', 'application/json');
+        for (const [key, value] of Object.entries(overrides)) headers.set(key, value);
+        return run(new Request(`${transportOrigin}/api/staff-workspace/preparation`, {
+          method: 'POST', headers, body: JSON.stringify(payload),
+        }));
+      }
+      const input = { caseId, requestId: randomUUID() };
+      const body = { operation: 'pickup', input: { ...input, ...expected(actor) } };
+      assert.equal((await post(body, { 'sec-fetch-site': 'cross-site' })).status, 403);
+      assert.equal((await post(body, { 'content-length': '4097' })).status, 413);
+      assert.equal((await post({ ...body, input: { ...body.input, actorId: otherAdmin.userId } })).status, 400);
+      assert.equal((await post({ ...body, input })).status, 400);
+      assert.deepEqual(await outcomes(caseId), []);
+      const response = await post(body);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      assert.deepEqual(await response.json(),
+        { data: { id: (await outcomes(caseId))[0].id, caseId, state: 'assigned', viewer: viewer(actor) } });
+      assert.equal((await post({ operation: 'read' }, { cookie: '' })).status, 401);
+      assert.equal((await runtime.native('revoke-session', actor)).status, 200);
+      assert.equal((await post(body)).status, 401);
+      assert.equal((await outcomes(caseId)).length, 1);
+    });
+    t.diagnostic(`Owned socket-only fixture ${fixture.directory}; actual preparation services and native Staff admission, no delivery transport.`);
   });
 });
 

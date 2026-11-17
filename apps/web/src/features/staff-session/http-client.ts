@@ -11,13 +11,17 @@ const group = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const date = (value: unknown) => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value));
 
+export function isSessionPolicyReason(value: unknown): value is SessionPolicyReason {
+  return reasons.some(reason => reason === value);
+}
+
 function requestFailed(statusCode: number) {
   return Object.assign(new Error('Session policy request failed.'), { statusCode });
 }
 function safeStatus(value: unknown, acceptClient: boolean): SessionPolicyStatus {
   if (!record(value) || Object.keys(value).length !== keys.length || Object.keys(value).some((key) => !keys.includes(key))
     || !states.includes(value.state as typeof states[number]) || (!['admin', 'staff'].includes(String(value.policy)) && !(acceptClient && value.policy === 'client'))
-    || !(value.reason === null || reasons.includes(value.reason as SessionPolicyReason))
+    || !(value.reason === null || isSessionPolicyReason(value.reason))
     || !(value.signInId === null || typeof value.signInId === 'string' && group.test(value.signInId))
     || !(value.revision === null || typeof value.revision === 'string' && group.test(value.revision))
     || ['serverNow', 'warningAt', 'idleExpiresAt', 'absoluteExpiresAt'].some((key) => value[key] !== null && !date(value[key]))) {

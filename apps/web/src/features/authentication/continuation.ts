@@ -5,7 +5,7 @@ export const defaultAuthenticationContinuation = '/dashboard';
 const authenticationDestinations = [
   defaultAuthenticationContinuation, clientIntakePath, '/account', '/account/support', '/staff', '/staff/account',
   '/staff/administration/members', '/staff/administration/invitations',
-  '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
+  '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support', '/staff/work/preparation',
 ] as const;
 
 export type AuthenticationContinuation = typeof authenticationDestinations[number]
