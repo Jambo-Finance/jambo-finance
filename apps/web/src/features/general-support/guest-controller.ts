@@ -1,3 +1,4 @@
+import { contiguousMessageEnd, mergeMessages } from '../../lib/message-sequence';
 import type { GuestBinding, GuestChallenge, GuestClient, GuestInput, GuestMessage, GuestOperation, GuestReceipt,
   GuestResults, GuestStatus, GuestView } from './guest-contracts';
 import { GuestSupportRequestError, sameGuestBinding } from './guest-http-client';
@@ -21,13 +22,6 @@ const canonical = (value: string, maximum: number): string | null => {
   const text = value.replace(/\r\n?/g, '\n').trim();
   return text && !text.includes('\u0000') && text === text.toWellFormed() && new TextEncoder().encode(text).length <= maximum ? text : null;
 };
-const ordered = (messages: GuestMessage[]) => [...new Map(messages.map(message => [message.id, message])).values()]
-  .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
-function contiguousEnd(messages: GuestMessage[]) {
-  let last = BigInt(0);
-  for (const message of ordered(messages)) { if (BigInt(message.number) !== last + BigInt(1)) break; last = BigInt(message.number); }
-  return last.toString();
-}
 const monotonicNow = () => performance.now();
 
 /** Ticket-only presentation state. It neither creates nor consumes a native Auth session. */
@@ -135,9 +129,10 @@ export function createGuestSupportController(port: GuestClient, options: {
     const bound = state.binding;
     if (!bound || !currentBinding(bound) || !state.ticketCreated || (more && !state.view?.nextAfter)) return;
     const previous = state.view, request = start('read');
-    const after = more ? previous!.nextAfter! : acknowledged && previous ? previous.nextAfter ?? contiguousEnd(previous.messages) : '0';
+    const after = more ? previous!.nextAfter! : acknowledged && previous
+      ? previous.nextAfter ?? contiguousMessageEnd(mergeMessages(previous.messages)) : '0';
     if (more || acknowledged) update({ loadingMore: true, ...(acknowledged && previous
-      ? { view: { ...previous, messages: ordered([...previous.messages, acknowledged]) }, refreshRequired: true } : {}) });
+      ? { view: { ...previous, messages: mergeMessages(previous.messages, [acknowledged]) }, refreshRequired: true } : {}) });
     else update({ phase: 'checking', view: null });
     if (!active('read', request)) return;
     try {
@@ -146,7 +141,8 @@ export function createGuestSupportController(port: GuestClient, options: {
       if (!sameGuestBinding(value.binding, bound) || value.ticket.id !== bound.ticketId) { denied('bindingChanged'); return; }
       if (!installClock(value, request.started) || !active('read', request) || !currentBinding(bound)) return;
       if (value.nextAfter !== null && BigInt(value.nextAfter) <= BigInt(after)) { clear('unavailable', 'unavailable'); return; }
-      const messages = more || acknowledged ? ordered([...(previous?.messages ?? []), ...value.messages, ...(acknowledged ? [acknowledged] : [])]) : value.messages;
+      const messages = more || acknowledged
+        ? mergeMessages(previous?.messages ?? [], value.messages, acknowledged ? [acknowledged] : []) : value.messages;
       update({ phase: 'ticket', view: { ...value, messages }, loadingMore: false, refreshRequired: false });
     } catch (error) { if (active('read', request)) failure(error); }
   }

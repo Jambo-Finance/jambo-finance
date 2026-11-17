@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNod
 import { ClipboardList, FileText, LoaderCircle, Send, UserRound, UsersRound } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
+import { formatTimestamp } from '@/components/formatting/format-timestamp';
 import type { ConversationController } from './conversation-controller';
 import type { ConversationLabels, ConversationState, SupportTeamPage } from './conversation-contracts';
 import { CaseReference } from './case-reference';
@@ -96,10 +97,6 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
   const draftError = canonicalDraft.includes('\u0000') || !canonicalDraft.isWellFormed() ? labels.invalidText
     : new TextEncoder().encode(canonicalDraft).length > 32768 ? labels.replyLimit : null;
   const validDraft = Boolean(canonicalDraft) && !draftError;
-  const formatter = new Intl.DateTimeFormat(locale, {
-    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-    timeZone: 'UTC', timeZoneName: 'short',
-  });
   const positiveNotice = state.notice === 'sent' || state.notice === 'assigned' || state.notice === 'revoked';
   const moreMessages = workspace.nextAfter && (
     <Button variant='secondary' disabled={state.loadingMessages || state.sending || state.picker.submitting || Boolean(state.revocation.target)}
@@ -167,7 +164,7 @@ export function CaseConversationWorkspace({ controller, labels, locale = 'en', e
                     <article>
                       <header className='filing-workspace-message-heading'>
                         <strong>{author(message.authorUserId)}</strong>
-                        <time dateTime={message.createdAt}>{formatter.format(new Date(message.createdAt))}</time>
+                        <time dateTime={message.createdAt}>{formatTimestamp(message.createdAt, locale, 'utcWithZone')}</time>
                       </header>
                       <p className='filing-workspace-message-body'>{message.body}</p>
                       <MessageEmailDelivery value={'emailDelivery' in message ? message.emailDelivery : undefined}

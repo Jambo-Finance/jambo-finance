@@ -1,4 +1,5 @@
-import type { ClientConversationBinding, ClientConversationMessage, ClientConversationNotice, ClientConversationPort,
+import { mergeMessages } from '../../lib/message-sequence';
+import type { ClientConversationBinding, ClientConversationNotice, ClientConversationPort,
   ClientConversationReply, ClientConversationState } from './client-conversation-contracts';
 
 const initial = (): ClientConversationState => ({ phase: 'idle', taxFilingCaseId: null, binding: null,
@@ -9,8 +10,6 @@ export const sameClientConversationBinding = (a: ClientConversationBinding | nul
 const sameSignIn = (a: ClientConversationBinding | null, b: ClientConversationBinding | null) =>
   !!a && !!b && a.userId === b.userId && a.sessionId === b.sessionId;
 const statusOf = (error: unknown) => error && typeof error === 'object' && 'statusCode' in error ? error.statusCode : undefined;
-const ordered = (messages: readonly ClientConversationMessage[]) => [...new Map(messages.map(message => [message.id, message])).values()]
-  .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
 
 /** In-memory presentation state. Server transactions enforce every permission. */
 export function createClientConversationController(port: ClientConversationPort, options: {
@@ -97,7 +96,7 @@ export function createClientConversationController(port: ClientConversationPort,
       if (value.workspace.taxFilingCase.id !== caseId || value.workspace.membershipRevision !== workspace.membershipRevision) {
         invalidate('changed'); return;
       }
-      update({ workspace: { ...workspace, messages: ordered([...workspace.messages, ...value.workspace.messages]), nextAfter: value.workspace.nextAfter }, loadingMore: false });
+      update({ workspace: { ...workspace, messages: mergeMessages(workspace.messages, value.workspace.messages), nextAfter: value.workspace.nextAfter }, loadingMore: false });
     } catch (error) {
       if (!active(started, abort)) return;
       if (!failed(error, 'moreFailed')) update({ loadingMore: false });
@@ -124,7 +123,7 @@ export function createClientConversationController(port: ClientConversationPort,
       if (!active(started, abort) || !acceptViewer(value, binding) || !active(started, abort)) return;
       if (value.message.authorUserId !== binding.userId || value.message.body !== input.body) { invalidate(); return; }
       pending = null; retained = { caseId, binding, draft: '' };
-      update({ workspace: { ...workspace, messages: ordered([...workspace.messages, value.message]) }, draft: '',
+      update({ workspace: { ...workspace, messages: mergeMessages(workspace.messages, [value.message]) }, draft: '',
         sending: false, uncertain: false, notice: 'replySaved' });
     } catch (error) {
       if (!active(started, abort)) return;

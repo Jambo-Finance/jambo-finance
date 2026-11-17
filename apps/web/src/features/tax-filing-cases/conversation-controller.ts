@@ -1,3 +1,4 @@
+import { contiguousMessageEnd, mergeMessages } from '../../lib/message-sequence';
 import type { SupportAssignmentInput, Notice, SupportPickerState, StaffReplyInput, ConversationResponse,
   ConversationOperations, ConversationState, SupportRevocationInput, SupportRevocationState } from './conversation-contracts';
 
@@ -34,21 +35,6 @@ function internal(envelope: ConversationResponse, caseId: string): boolean {
 }
 function unique<T>(rows: T[], key: (row: T) => string): T[] {
   return [...new Map(rows.map((row) => [key(row), row])).values()];
-}
-
-function mergeMessages(first: ConversationResponse['workspace']['messages'], second: typeof first) {
-  return unique([...first, ...second], row => row.id)
-    .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
-}
-
-function contiguousMessageEnd(messages: ConversationResponse['workspace']['messages']) {
-  let cursor = BigInt(0);
-  for (const message of messages) {
-    const number = BigInt(message.number);
-    if (number !== cursor + BigInt(1)) break;
-    cursor = number;
-  }
-  return cursor.toString();
 }
 
 /** Presentation state only. All real permissions remain in server services. */

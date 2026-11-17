@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Button } from '@/components/controls/button';
 import type { ConversationController } from './conversation-controller';
 import type { SupportPickerState, SupportTeamPage, ConversationLabels } from './conversation-contracts';
@@ -15,9 +15,38 @@ type StaffPickerProps = {
   onClose: () => void;
 };
 
+function indexStaffReferences(staff: SupportPickerState['staff']) {
+  const names = new Map<string | null, number[]>();
+  staff.forEach(({ fullName }, index) => {
+    const group = names.get(fullName);
+    if (group) group.push(index);
+    else names.set(fullName, [index]);
+  });
+
+  const references: (string | undefined)[] = [];
+  for (const group of names.values()) {
+    if (group.length < 2) continue;
+    const suffixCounts = new Map<string, number>();
+    const members = group.map(index => {
+      const { userId } = staff[index];
+      const characters = Array.from(userId);
+      const suffix = characters.slice(-10).join('');
+      suffixCounts.set(suffix, (suffixCounts.get(suffix) ?? 0) + 1);
+      return { index, userId, suffix, canShorten: characters.length > 10 };
+    });
+    for (const { index, userId, suffix, canShorten } of members) {
+      const value = canShorten && suffixCounts.get(suffix) === 1 ? '…' + suffix : userId;
+      references[index] = ' · ' + value;
+    }
+  }
+  return references;
+}
+
 export function SupportStaffPicker({ id, controller, picker, team, labels, blocked, onClose }: StaffPickerProps) {
   const select = useRef<HTMLSelectElement>(null);
   const focused = useRef(false);
+  const { open, staff } = picker;
+  const references = useMemo(() => open ? indexStaffReferences(staff) : [], [open, staff]);
 
   useEffect(() => {
     if (!picker.open) focused.current = false;
@@ -27,16 +56,8 @@ export function SupportStaffPicker({ id, controller, picker, team, labels, block
     }
   }, [picker.open, picker.loading]);
 
-  if (!picker.open) return null;
+  if (!open) return null;
   const locked = picker.submitting || picker.uncertain;
-  function reference(userId: string, fullName: string | null) {
-    const peers = picker.staff.filter((member) => member.fullName === fullName);
-    if (peers.length < 2) return '';
-    const short = Array.from(userId).slice(-10).join('');
-    const unique = peers.filter((member) => Array.from(member.userId).slice(-10).join('') === short).length === 1;
-    const value = unique && Array.from(userId).length > 10 ? '…' + short : userId;
-    return ' · ' + value;
-  }
   const current = team.members.find((member) => member.userId === picker.selectedUserId);
   const demotesPrimary = current?.supportRole === 'primary' && picker.kind === 'escalation';
   const sameAssignment = current?.supportRole === (picker.kind === 'primary' ? 'primary' : 'additional');
@@ -66,14 +87,14 @@ export function SupportStaffPicker({ id, controller, picker, team, labels, block
             disabled={locked || picker.loading} required
             onChange={(event) => controller.selectStaff(event.target.value)} data-testid='staff-select'>
             <option value='' disabled>{labels.chooseStaff}</option>
-            {picker.staff.map((member) => (
+            {staff.map((member, index) => (
               <option key={member.userId} value={member.userId}>
-                {member.fullName ?? labels.missingName} · {member.role === 'founder' ? labels.founderRole : labels.staff}{reference(member.userId, member.fullName)}
+                {member.fullName ?? labels.missingName} · {member.role === 'founder' ? labels.founderRole : labels.staff}{references[index]}
               </option>
             ))}
           </select>
         </div>
-        {!picker.loading && !picker.staff.length && !picker.error
+        {!picker.loading && !staff.length && !picker.error
           && <p className='filing-workspace-muted'>{labels.noStaff}</p>}
         {picker.nextAfterUserId && (
           <Button variant='secondary' disabled={locked || picker.loading}
@@ -83,7 +104,7 @@ export function SupportStaffPicker({ id, controller, picker, team, labels, block
         )}
         {picker.error === 'staffFailed' && !locked && (
           <Button variant='secondary' disabled={picker.loading}
-            onClick={() => void (picker.staff.length ? controller.loadMoreStaff() : controller.openPicker())}>
+            onClick={() => void (staff.length ? controller.loadMoreStaff() : controller.openPicker())}>
             {labels.retry}
           </Button>
         )}

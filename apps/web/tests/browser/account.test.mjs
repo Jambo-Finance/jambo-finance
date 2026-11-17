@@ -2398,9 +2398,12 @@ async function runAccountPageChecks() {
     const { AbortController, Response } = globalThis;
 
     describe('Controller', async () => {
+      const messageSequence = await import(new URL('../../src/lib/message-sequence.ts', import.meta.url));
       async function load(file) {
         const loaded = { exports: {} };
-        new Function('module', 'exports', await compileSource(file))(loaded, loaded.exports);
+        new Function('require', 'module', 'exports', await compileSource(file))(name => {
+          assert.equal(name, '../../lib/message-sequence'); return messageSequence;
+        }, loaded, loaded.exports);
         return loaded.exports;
       }
       const { createClientConversationController } = await load('client-conversation-controller');
@@ -2699,8 +2702,10 @@ async function runAccountPageChecks() {
           : React.createElement('button', { type, disabled, onClick, ref }, children),
       };
       const { Dialog } = require('radix-ui');
+      const timestamps = require('../../src/components/formatting/format-timestamp.ts');
       const mapped = {
         react: React, 'react/jsx-runtime': require('react/jsx-runtime'), '@/components/controls/button': controls,
+        '@/components/formatting/format-timestamp': timestamps,
         'lucide-react': require('lucide-react'),
         '@/components/controls/dialog': { Dialog: Dialog.Root, DialogTrigger: Dialog.Trigger, DialogClose: Dialog.Close,
           DialogContent: Dialog.Content, DialogTitle: Dialog.Title },
@@ -2758,7 +2763,12 @@ async function runAccountPageChecks() {
           assert.equal((html.match(/<h1\b/g) ?? []).length, 1);
           assert.ok(html.includes(catalogs[locale].title)); assert.match(html, /Synthetic Support Full Name/);
           assert.match(html, /<label for="[^"]+">/); assert.match(html, /<textarea[^>]+aria-describedby=/);
-          assert.match(html, /datetime="2026-11-09T12:00:00.000Z"/i);
+          const createdAt = state().workspace.messages[0].createdAt;
+          const time = new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
+            dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC',
+          }).format(new Date(createdAt));
+          const renderedTime = html.match(/<time datetime="([^"]+)">([^<]*)<\/time>/i);
+          assert.deepEqual(renderedTime?.slice(1), [createdAt, `${time} UTC`]);
           assert.doesNotMatch(html, /grantId|staffUserId|Assign support|Remove access|Tax documents/);
           assert.doesNotMatch(html, /support@|Reply to this email|Email delivered/);
         }

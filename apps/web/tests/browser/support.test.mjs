@@ -40,6 +40,11 @@ async function runSupportPageChecks() {
   const require = createRequire(import.meta.url);
   const ts = require('typescript');
   const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
+  const messageSequence = await import(new URL('../../src/lib/message-sequence.ts', import.meta.url));
+  function loadMessageSequence(specifier) {
+    assert.equal(specifier, '../../lib/message-sequence');
+    return messageSequence;
+  }
   async function compileSource(name) {
     const source = await readFile(new URL(`../../src/features/general-support/${name}.ts`, import.meta.url), 'utf8');
     return ts.transpileModule(source, { compilerOptions }).outputText;
@@ -53,7 +58,8 @@ async function runSupportPageChecks() {
       function load(name) {
         if (modules.has(name)) return modules.get(name).exports;
         assert.ok(compiled.has(name)); const entry = { exports: {} }; modules.set(name, entry);
-        new Function('require', 'module', 'exports', compiled.get(name))(specifier => load(specifier.replace('./', '')), entry, entry.exports);
+        new Function('require', 'module', 'exports', compiled.get(name))(specifier => specifier.startsWith('./')
+          ? load(specifier.slice(2)) : loadMessageSequence(specifier), entry, entry.exports);
         return entry.exports;
       }
       const { createGuestSupportController } = load('guest-controller');
@@ -506,7 +512,8 @@ async function runSupportPageChecks() {
     async function source(name) {
       const loaded = { exports: {} };
       const output = await compileSource(name);
-      new Function('module', 'exports', output)(loaded, loaded.exports); return loaded.exports;
+      new Function('require', 'module', 'exports', output)(loadMessageSequence, loaded, loaded.exports);
+      return loaded.exports;
     }
     const { createGeneralSupportController } = await source('controller');
     const { connectGeneralSupportBoundary } = await source('boundary');
@@ -708,6 +715,19 @@ async function runSupportPageChecks() {
       assert.deepEqual(view.messages.map(message => message.number), Array.from({ length: 101 }, (_, i) => String(i + 1)));
       assert.equal(view.messages.filter(message => message.number === '101').length, 1);
       assert.equal(view.messages.at(-1).body, 'The acknowledged newest reply');
+    });
+
+    test('message pages replace matching IDs and preserve exact sequence order beyond safe integers', async () => {
+      const earlier = { id: 'earlier', number: '9007199254740992', body: 'Earlier message' };
+      const later = { id: 'later', number: '9007199254740993', body: 'Previous message' };
+      const replacement = { ...later, body: 'Updated message' };
+      const f = fixture({ read: (input, _signal, _server, result) => ({ ...result('read', input),
+        ...(input.after ? { messages: [earlier, replacement] } : { messages: [later], nextAfter: later.number }),
+      }) });
+      await f.controller.open(binding(), id);
+      await f.controller.moreMessages();
+      assert.equal(f.calls.at(-1).input.after, later.number);
+      assert.deepEqual(f.controller.getSnapshot().view.messages, [earlier, replacement]);
     });
 
     test('failed post-reply refresh preserves the acknowledgement without making the confirmed write uncertain', async () => {

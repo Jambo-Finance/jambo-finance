@@ -4,6 +4,7 @@ import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncEx
 import { ChevronDown, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogClose, DialogContent, DialogTitle, DialogTrigger } from '@/components/controls/dialog';
+import { formatTimestamp } from '@/components/formatting/format-timestamp';
 import { useRouter } from '@/localization/navigation';
 import type { Locale } from '@/localization/routing';
 import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
@@ -104,9 +105,7 @@ export function ClientConversationView({ state, locale, labels, controller, visi
   const workspace = state.workspace, busy = state.sending || state.loadingMore;
   const loading = state.phase === 'idle' || state.phase === 'loading' || state.phase === 'concealed';
   const frozen = busy || state.uncertain || state.notice === 'changed';
-  const date = (value: string) => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
-    dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC',
-  }).format(new Date(value));
+  const dateLocale = locale === 'sw' ? 'sw-TZ' : 'en-US';
   const caseLabels = conversationLabels[locale];
   const workflowStates: Record<string, string> = caseLabels.workflowStates;
   const workflow = workspace ? workflowStates[workspace.taxFilingCase.workflowState] ?? labels.unknownStatus : '';
@@ -160,7 +159,7 @@ export function ClientConversationView({ state, locale, labels, controller, visi
                 <article>
                   <header><div><strong>{message.authorName ?? labels.nameUnavailable}</strong>
                     {message.authorUserId === state.binding?.userId && <span>{labels.you}</span>}</div>
-                    <time dateTime={message.createdAt}>{date(message.createdAt)} UTC</time></header>
+                    <time dateTime={message.createdAt}>{formatTimestamp(message.createdAt, dateLocale, 'utc')} UTC</time></header>
                   <p>{message.body}</p>
                   <MessageEmailDelivery value={message.emailDelivery} labels={labels.emailDelivery} />
                 </article>

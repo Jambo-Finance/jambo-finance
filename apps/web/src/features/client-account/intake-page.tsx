@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useSyncExternalStore, type FormEvent } from 'react';
 import { Button } from '@/components/controls/button';
+import { formatTimestamp } from '@/components/formatting/format-timestamp';
 import { usePathname } from '@/localization/navigation';
 import type { FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
@@ -44,10 +45,7 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
   const saving = state.saveState === 'saving';
   const conflict = state.saveState === 'conflict';
   const disabled = state.busy || uncertain || conflict;
-  const updated = (value: string) => new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
-    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
-    timeZone: 'UTC', timeZoneName: 'short',
-  }).format(new Date(value));
+  const dateLocale = locale === 'sw' ? 'sw-TZ' : 'en-US';
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -69,7 +67,8 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
         {state.drafts.length > 0 ? <><h2>{labels.selectDraft}</h2><ul className='account-draft-list'>
           {state.drafts.map(draft => <li key={draft.taxFilingCaseId}><Button variant='secondary' disabled={disabled}
             onClick={() => { focusRequested.current = true; void current.select(draft.taxFilingCaseId); }}><span className='account-draft-label'>
-              <span>{labels.draftTitle} · {draft.taxYear}</span><small>{labels.updatedOn} {updated(draft.updatedAt)}</small>
+              <span>{labels.draftTitle} · {draft.taxYear}</span>
+              <small>{labels.updatedOn} {formatTimestamp(draft.updatedAt, dateLocale, 'utcWithSeconds')}</small>
             </span></Button></li>)}
         </ul></> : <>
           {!uncertain && <p>{labels.noDraft}</p>}

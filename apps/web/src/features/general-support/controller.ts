@@ -1,3 +1,4 @@
+import { contiguousMessageEnd, mergeMessages } from '../../lib/message-sequence';
 import type { AccessMember, AccessPage, AccessReceipt, Binding, Claim, ClaimDecisionReceipt, ClaimPage, ClaimRequestReceipt, Operation, Receipt,
   Message, StaffIdentity, StaffPage, StaffQueue, SupportClient, Ticket, TicketList, TicketView, Viewer } from './contracts';
 
@@ -26,16 +27,6 @@ const canonical = (value: string, maximum: number): string | null => {
     && new TextEncoder().encode(result).length <= maximum ? result : null;
 };
 const unique = <T,>(rows: T[], key: (row: T) => string) => [...new Map(rows.map(row => [key(row), row])).values()];
-const orderedMessages = (messages: Message[]) => unique(messages, row => row.id)
-  .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0);
-function contiguousEnd(messages: Message[]): string {
-  let last = BigInt(0);
-  for (const message of orderedMessages(messages)) {
-    if (BigInt(message.number) !== last + BigInt(1)) break;
-    last = BigInt(message.number);
-  }
-  return last.toString();
-}
 const uuid = (value: unknown): value is string => typeof value === 'string'
   && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 const statusOf = (error: unknown) => error && typeof error === 'object'
@@ -151,8 +142,7 @@ export function createGeneralSupportController(port: SupportClient, options: {
       if (!active('read', request) || !sameViewer(result) || !active('read', request)) return;
       if (!uuid(result.ticket.id) || result.ticket.id !== id
         || (state.binding?.mode === 'requester' && !result.permissions.requester)) { invalidate(); return; }
-      const messages = more ? unique([...(previous?.messages ?? []), ...result.messages], row => row.id)
-        .sort((a, b) => BigInt(a.number) < BigInt(b.number) ? -1 : BigInt(a.number) > BigInt(b.number) ? 1 : 0) : result.messages;
+      const messages = more ? mergeMessages(previous?.messages ?? [], result.messages) : result.messages;
       update({ phase: 'ready', view: { ...result, messages }, loadingMore: false });
       if (!more && binding.mode === 'staff' && active('read', request)) await loadClaims();
     } catch (error) {
@@ -194,10 +184,10 @@ export function createGeneralSupportController(port: SupportClient, options: {
   async function refreshAfterReply(previous: TicketView, acknowledged: Message) {
     if (!state.binding) return;
     const request = start('read');
-    const after = previous.nextAfter ?? contiguousEnd(previous.messages);
+    const after = previous.nextAfter ?? contiguousMessageEnd(mergeMessages(previous.messages));
     // The acknowledged reply stays visible even when it is beyond the next page.
     // The cursor still points to unread history; the UI marks that sequence gap.
-    update({ view: { ...previous, messages: orderedMessages([...previous.messages, acknowledged]) },
+    update({ view: { ...previous, messages: mergeMessages(previous.messages, [acknowledged]) },
       loadingMore: true, refreshRequired: true });
     if (!active('read', request)) return;
     try {
@@ -207,7 +197,7 @@ export function createGeneralSupportController(port: SupportClient, options: {
       if (!active('read', request) || !sameViewer(result) || !active('read', request)) return;
       if (result.ticket.id !== previous.ticket.id
         || (state.binding?.mode === 'requester' && !result.permissions.requester)) { invalidate(); return; }
-      update({ view: { ...result, messages: orderedMessages([...previous.messages, ...result.messages, acknowledged]) },
+      update({ view: { ...result, messages: mergeMessages(previous.messages, result.messages, [acknowledged]) },
         loadingMore: false, refreshRequired: false, notice: 'saved' });
       if (state.binding?.mode === 'staff' && state.claimStatus === null && active('read', request)) await loadClaims();
     } catch (error) {

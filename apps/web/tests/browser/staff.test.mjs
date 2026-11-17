@@ -27,6 +27,8 @@ await sections[section]();
 async function runStaffPageChecks() {
   const requireApp = createRequire(new URL('../../package.json', import.meta.url));
   const ts = requireApp('typescript');
+  const messageSequenceFile = new URL('../../src/lib/message-sequence.ts', import.meta.url);
+  const messageSequence = await import(messageSequenceFile);
 
   const compilerOptions = { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 };
   async function compileSource(name) {
@@ -135,6 +137,7 @@ async function runStaffPageChecks() {
           assert.ok(sources.has(filename), `Unexpected fixture import: ${filename}`);
           const entry = { exports: {} }; cache.set(filename, entry);
           function require(name) {
+            if (name === '../../lib/message-sequence') return messageSequence;
             if (name.endsWith('authentication/session-change')) return { notifySessionChange: () => ports.notify?.() };
             if (name.endsWith('staff-session/http-client')) return { ...read(path.resolve(path.dirname(filename), `${name}.ts`)), createStaffSessionHttpPort: endpoint => {
               assert.equal(endpoint, '/api/staff-workspace/session'); return ports.session;
@@ -1382,9 +1385,10 @@ async function runStaffPageChecks() {
     describe('Controller', async () => {
       const compiled = await compileSource('conversation-controller');
       const compiledModule = { exports: {} };
-      // Only this trusted controller is executed. Type-only server imports disappear;
-      // no Auth instance, environment, network client or database exists in this suite.
-      new Function('module', 'exports', compiled)(compiledModule, compiledModule.exports);
+      function loadMessageSequence(name) {
+        assert.equal(name, '../../lib/message-sequence'); return messageSequence;
+      }
+      new Function('require', 'module', 'exports', compiled)(loadMessageSequence, compiledModule, compiledModule.exports);
       const { createConversationController } = compiledModule.exports;
       const { structuredClone } = globalThis;
       const clone = (value) => structuredClone(value);
@@ -1491,8 +1495,8 @@ async function runStaffPageChecks() {
         const timers = new Map();
         let timerId = 0;
         const loaded = { exports: {} };
-        new Function('module', 'exports', 'document', 'window', 'setTimeout', 'clearTimeout', compiled)(
-          loaded, loaded.exports, documentTarget, windowTarget,
+        new Function('require', 'module', 'exports', 'document', 'window', 'setTimeout', 'clearTimeout', compiled)(
+          loadMessageSequence, loaded, loaded.exports, documentTarget, windowTarget,
           (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
           id => timers.delete(id),
         );
@@ -1942,7 +1946,9 @@ async function runStaffPageChecks() {
       });
 
       test('workspace controller keeps transport, Auth and database dependencies outside its runtime', async () => {
-        assert.doesNotMatch(compiled, /require\(|fetch\(|localStorage|sessionStorage|process\.env/);
+        const runtimeDependencies = /\bimport\b|require\(|fetch\(|localStorage|sessionStorage|process\.env/;
+        assert.doesNotMatch(compiled.replace('require("../../lib/message-sequence")', ''), runtimeDependencies);
+        assert.doesNotMatch(await readFile(messageSequenceFile, 'utf8'), runtimeDependencies);
         const labels = ['en', 'sw'];
         const values = await Promise.all(labels.map(async (locale) => JSON.parse(await readFile(
           new URL('../../message-catalogs/tax-filing-cases/workspace/' + locale + '.json', import.meta.url), 'utf8'))));
@@ -2452,6 +2458,7 @@ async function runStaffPageChecks() {
     describe('Visibility', async () => {
       const appRequire = createRequire(new URL('../../package.json', import.meta.url));
       const jsx = appRequire('react/jsx-runtime');
+      const timestamps = appRequire('./src/components/formatting/format-timestamp.ts');
       const source = ts.transpileModule(await readFile(new URL(
         '../../src/features/tax-filing-cases/conversation-workspace.tsx', import.meta.url), 'utf8'), {
         fileName: 'conversation-workspace.tsx', compilerOptions: {
@@ -2522,6 +2529,7 @@ async function runStaffPageChecks() {
         const dependencies = { react, 'react/jsx-runtime': jsx, 'lucide-react': appRequire('lucide-react'),
           '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
           '@/components/controls/button': { Button: component }, './case-reference': { CaseReference: component },
+          '@/components/formatting/format-timestamp': timestamps,
           './support-team': { SupportTeam: component }, './support-staff-picker': { SupportStaffPicker: component },
           './message-email-delivery': deliveryView.exports, './client-conversation-labels': { clientConversationLabels },
           './conversation-workspace.css': {},
@@ -2553,6 +2561,42 @@ async function runStaffPageChecks() {
         assert.equal(f.listeners.size, 1);
         f.visibility('visible');
         assert.deepEqual(f.calls, [], 'A concealed embedded mount must not race the parent-selected read.');
+      });
+
+      test('Staff picker options disambiguate duplicate and missing names with safe ID references', async () => {
+        const compiled = ts.transpileModule(await readFile(new URL(
+          '../../src/features/tax-filing-cases/support-staff-picker.tsx', import.meta.url), 'utf8'), {
+          compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+        }).outputText;
+        const entry = { exports: {} };
+        new Function('module', 'exports', 'require', compiled)(entry, entry.exports, name => {
+          if (name === 'react') return appRequire(name);
+          if (name === 'react/jsx-runtime') return jsx;
+          assert.equal(name, '@/components/controls/button'); return { Button: component };
+        });
+        const { renderToStaticMarkup } = appRequire('react-dom/server');
+        const staff = [
+          { userId: 'first-💼234567890', fullName: 'Shared name', role: 'supportStaff' },
+          { userId: 'second-💼234567890', fullName: 'Shared name', role: 'supportStaff' },
+          { userId: 'founder-🧪123456789', fullName: 'Shared name', role: 'founder' },
+          { userId: 'missing-🌍123456789', fullName: null, role: 'supportStaff' },
+          { userId: 'short', fullName: null, role: 'supportStaff' },
+          { userId: 'another-💼234567890', fullName: 'Unique name', role: 'supportStaff' },
+        ];
+        const markup = renderToStaticMarkup(jsx.jsx(entry.exports.SupportStaffPicker, {
+          id: 'synthetic-picker', labels, team: { members: [] },
+          picker: { open: true, loading: false, submitting: false, uncertain: false, selectedUserId: null,
+            staff, kind: 'escalation', reason: '', error: null },
+        }));
+        const options = Array.from(markup.matchAll(/<option value="([^"]+)">([^<]*)<\/option>/gu), ([, id, label]) => [id, label]);
+        assert.deepEqual(options, staff.map(({ userId }, index) => [userId, [
+          'Shared name · Support staff · first-💼234567890',
+          'Shared name · Support staff · second-💼234567890',
+          'Shared name · Founder · …🧪123456789',
+          'Staff name unavailable · Support staff · …🌍123456789',
+          'Staff name unavailable · Support staff · short',
+          'Unique name · Support staff',
+        ][index]]));
       });
 
       test('Staff message presentation uses the same truthful email acceptance label without changing access behavior', () => {
