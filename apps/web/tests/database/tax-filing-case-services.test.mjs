@@ -1046,12 +1046,14 @@ describe('Preparation pickup rehearsal', () => {
       ...['authentication', 'staff-access', 'audit-events', 'staff-workspace', 'general-support',
         'tax-filing-cases', 'tax-filing-case-preparation'].map(name => `database/${name}`),
     ], dependencies);
-    const { readPreparationQueue, mutatePreparationPickup } = load(service);
+    const { readPreparationQueue, readPreparationTransferCandidates, mutatePreparationPickup } = load(service);
 
     const scope = 'synthetic-return-profile-and-location';
-    async function person({ role, level, scopeKey = scope, support = false, additionalSession = false,
+    async function person({ role, level, fullName, scopeKey = scope, support = false, additionalSession = false,
       founderEvidence = true } = {}) {
       const value = await runtime.seed();
+      if (fullName) await pool.query('UPDATE "user" SET name=$2 WHERE id=$1', [value.userId, fullName]);
+      value.fullName = fullName;
       if (role) {
         const authVersion = randomUUID(), recoveryVersion = randomUUID();
         if (additionalSession) value.otherSession = await runtime.signIn(value);
@@ -1083,13 +1085,13 @@ describe('Preparation pickup rehearsal', () => {
       person(), ...Array.from({ length: 4 }, () => person({ role: 'admin' })),
     ]);
     async function seedCase({ workflowState = 'READY_FOR_STAFF', consent = true, ready = true,
-      scopeKey = scope, primaryApprover = primary, backupApprover = backup } = {}) {
+      scopeKey = scope, primaryApprover = primary, backupApprover = backup, operationsAdmin = operations } = {}) {
       const { rows: [{ id }] } = await pool.query(`INSERT INTO tax_filing_case
         (tax_year,created_by_user_id,creation_request_id,workflow_state)
         VALUES(2026,$1,$2,$3) RETURNING id`, [client.userId, randomUUID(), workflowState]);
       await pool.query(`INSERT INTO tax_filing_preparation_case
         (case_id,scope_key,consent_current,readiness_current,primary_approver_id,backup_approver_id,operations_user_id)
-        VALUES($1,$2,$3,$4,$5,$6,$7)`, [id, scopeKey, consent, ready, primaryApprover.userId, backupApprover.userId, operations.userId]);
+        VALUES($1,$2,$3,$4,$5,$6,$7)`, [id, scopeKey, consent, ready, primaryApprover.userId, backupApprover.userId, operationsAdmin.userId]);
       return id;
     }
     const read = actor => readPreparationQueue(actor.headers);
@@ -1099,10 +1101,22 @@ describe('Preparation pickup rehearsal', () => {
       mutatePreparationPickup(worker.headers, 'pickup', { caseId, requestId, ...expected(worker) });
     const decide = (actor, operation, id, requestId = randomUUID()) =>
       mutatePreparationPickup(actor.headers, operation, { id, requestId, ...expected(actor) });
+    const assignmentCommand = (actor, assignmentId, fields = {}) =>
+      ({ assignmentId, requestId: randomUUID(), ...expected(actor), ...fields });
+    const transferCandidates = (actor, assignmentId) =>
+      readPreparationTransferCandidates(actor.headers, { assignmentId, ...expected(actor) });
+    const named = ({ userId, fullName }) => ({ userId, fullName });
     async function outcomes(caseId) {
       const { rows } = await pool.query(`SELECT id,state,worker_id AS "workerId",approver_id AS "approverId",
-        expires_at AS "expiresAt",decided_at AS "decidedAt"
+        expires_at AS "expiresAt",decided_at AS "decidedAt",ended_at AS "endedAt"
         FROM tax_filing_preparation_pickup WHERE case_id=$1 ORDER BY requested_at,id`, [caseId]);
+      return rows;
+    }
+    async function assignmentActions(caseId, ...operations) {
+      const { rows } = await pool.query(`SELECT actor_user_id AS "actorId", actor_session_id AS "sessionId", operation,
+        input_id AS "inputId", pickup_id AS "pickupId", target_user_id AS "targetUserId"
+        FROM tax_filing_preparation_action a JOIN tax_filing_preparation_pickup p ON p.id=a.pickup_id
+        WHERE p.case_id=$1 AND a.operation=ANY($2::text[]) ORDER BY a.occurred_at, a.request_id`, [caseId, operations]);
       return rows;
     }
     async function actions(id) {
@@ -1403,6 +1417,179 @@ describe('Preparation pickup rehearsal', () => {
       }
       assert.equal((await pick(junior, caseId, requestId)).state, 'pending');
     });
+
+    await t.test('Admin guidance is an additive contribution, with one audit on exact retry and no preparation slot', async () => {
+      const [owner, guide, anotherGuide, wrongScope] = await Promise.all([
+        person({ role: 'staff', level: 'senior', fullName: 'Synthetic Responsible Preparer' }),
+        person({ role: 'admin', level: 'junior', fullName: 'Synthetic First Guide' }),
+        person({ role: 'admin', level: 'senior', fullName: 'Synthetic Second Guide' }),
+        person({ role: 'admin', level: 'senior', scopeKey: 'other-fixture-scope' }),
+      ]);
+      const caseId = await seedCase(), nextCaseId = await seedCase();
+      const { id } = await pick(owner, caseId);
+      const rowFor = async actor => (await read(actor)).assigned.find(row => row.caseId === caseId);
+      assert.deepEqual(await rowFor(guide), { caseId, taxYear: 2026, assignmentId: id,
+        responsiblePreparer: named(owner), contributors: [], canJoin: true, canTakeOver: false, canReassign: false });
+      assert.deepEqual(await rowFor(operations), { caseId, taxYear: 2026, assignmentId: id,
+        responsiblePreparer: named(owner), contributors: [], canJoin: false, canTakeOver: false, canReassign: true });
+      assert.deepEqual((await read(owner)).assigned ?? [], []);
+      assert.equal(find((await read(owner)).mine, id)?.state, 'assigned');
+      assert.equal(await rowFor(otherAdmin), undefined);
+      assert.equal(await rowFor(wrongScope), undefined);
+      for (const actor of [owner, client, otherAdmin, wrongScope, operations]) {
+        await assert.rejects(() => mutatePreparationPickup(actor.headers, 'join', assignmentCommand(actor, id)), { statusCode: 403 });
+      }
+      for (const actor of [owner, client, guide, otherAdmin]) {
+        await assert.rejects(() => transferCandidates(actor, id), { statusCode: 403 });
+      }
+      const command = assignmentCommand(guide, id);
+      const receipt = await mutatePreparationPickup(guide.headers, 'join', command);
+      assert.equal(receipt.caseId, caseId);
+      assert.deepEqual(receipt.viewer, viewer(guide));
+      assert.deepEqual(await mutatePreparationPickup(guide.headers, 'join', command), receipt);
+      const { rows: contributions } = await pool.query(`SELECT user_id AS "userId",membership_revision AS revision
+        FROM tax_filing_preparation_contributor WHERE case_id=$1`, [caseId]);
+      assert.deepEqual(contributions, [{ userId: guide.userId, revision: 1 }]);
+      await mutatePreparationPickup(anotherGuide.headers, 'join', assignmentCommand(anotherGuide, id));
+      const joined = await rowFor(guide);
+      assert.equal(joined.assignmentId, id);
+      assert.deepEqual(joined.responsiblePreparer, named(owner));
+      assert.deepEqual(new Set(joined.contributors), new Set([named(guide), named(anotherGuide)]));
+      assert.equal(joined.contributors.length, 2);
+      assert.equal(joined.canJoin, false);
+      assert.deepEqual(new Set(await assignmentActions(caseId, 'join')), new Set([guide, anotherGuide].map(actor =>
+        ({ actorId: actor.userId, sessionId: actor.sessionId, operation: 'join', inputId: id, pickupId: id, targetUserId: null }))));
+      const [assignment] = await outcomes(caseId);
+      assert.equal(assignment.id, id);
+      assert.equal(assignment.endedAt, null);
+      assert.equal((await pick(guide, nextCaseId)).state, 'assigned');
+    });
+
+    await t.test('Admin takeover and reassignment keep one owner, preserve contributors and show prior ownership as history', async () => {
+      const [former, admin, target, guide, caseOps] = await Promise.all([
+        person({ role: 'staff', level: 'senior', fullName: 'Synthetic Former Preparer' }),
+        person({ role: 'admin', level: 'senior', fullName: 'Synthetic Transfer Admin' }),
+        person({ role: 'staff', level: 'senior', fullName: 'Synthetic Incoming Preparer' }),
+        person({ role: 'admin', level: 'senior', fullName: 'Synthetic Continuing Contributor' }),
+        person({ role: 'admin', additionalSession: true }),
+      ]);
+      const caseId = await seedCase({ operationsAdmin: caseOps });
+      const initial = await pick(former, caseId);
+      await pool.query("UPDATE tax_filing_case SET workflow_state='PREP_IN_PROGRESS' WHERE id=$1", [caseId]);
+      await mutatePreparationPickup(guide.headers, 'join', assignmentCommand(guide, initial.id));
+      assert.equal((await read(admin)).assigned.find(row => row.assignmentId === initial.id)?.canTakeOver, true);
+      const takeOver = assignmentCommand(admin, initial.id);
+      const taken = await mutatePreparationPickup(admin.headers, 'takeOver', takeOver);
+      assert.equal(taken.caseId, caseId);
+      assert.equal(taken.state, 'assigned');
+      assert.notEqual(taken.id, initial.id);
+      assert.deepEqual(await mutatePreparationPickup(admin.headers, 'takeOver', takeOver), taken);
+
+      await assert.rejects(() => transferCandidates(admin, taken.id), { statusCode: 403 });
+      await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign',
+        assignmentCommand(admin, taken.id, { targetUserId: target.userId })), { statusCode: 403 });
+      const eligible = await transferCandidates(caseOps, taken.id);
+      assert.deepEqual(eligible.viewer, viewer(caseOps));
+      assert.equal(eligible.assignmentId, taken.id);
+      assert.deepEqual(eligible.candidates.find(row => row.userId === target.userId), named(target));
+      assert.deepEqual(eligible.candidates.find(row => row.userId === former.userId), named(former));
+      assert.ok(!eligible.candidates.some(row => row.userId === admin.userId));
+      const command = assignmentCommand(caseOps, taken.id, { targetUserId: target.userId });
+      const moved = await mutatePreparationPickup(caseOps.headers, 'reassign', command);
+      assert.equal(moved.caseId, caseId);
+      assert.equal(moved.state, 'assigned');
+      assert.notEqual(moved.id, taken.id);
+      assert.deepEqual(await mutatePreparationPickup(caseOps.headers, 'reassign', command), moved);
+      await assert.rejects(() => mutatePreparationPickup(caseOps.otherSession.headers, 'reassign',
+        { ...command, ...expected(caseOps.otherSession) }), { statusCode: 409 });
+      await assert.rejects(() => mutatePreparationPickup(caseOps.headers, 'reassign', { ...command, targetUserId: former.userId }),
+        { statusCode: 409 });
+      const assignments = await outcomes(caseId);
+      for (const id of [initial.id, taken.id]) assert.ok(find(assignments, id)?.endedAt instanceof Date);
+      assert.deepEqual(assignments.filter(row => row.endedAt === null).map(row => [row.id, row.workerId]),
+        [[moved.id, target.userId]]);
+      assert.equal(find((await read(former)).mine, initial.id)?.state, 'transferred');
+      assert.equal(find((await read(admin)).mine, taken.id)?.state, 'transferred');
+      assert.equal(find((await read(target)).mine, moved.id)?.state, 'assigned');
+      assert.deepEqual((await read(former)).assigned ?? [], []);
+      const row = (await read(guide)).assigned.find(item => item.assignmentId === moved.id);
+      assert.deepEqual(row?.responsiblePreparer, named(target));
+      assert.deepEqual(row?.contributors, [named(guide)]);
+      assert.equal(row?.canJoin, false);
+      assert.deepEqual(new Set(await assignmentActions(caseId, 'takeOver', 'reassign')), new Set([
+        { actorId: admin.userId, sessionId: admin.sessionId, operation: 'takeOver', inputId: initial.id,
+          pickupId: taken.id, targetUserId: admin.userId },
+        { actorId: caseOps.userId, sessionId: caseOps.sessionId, operation: 'reassign', inputId: taken.id,
+          pickupId: moved.id, targetUserId: target.userId },
+      ]));
+    });
+
+    await t.test('transfers recheck current recipient eligibility, capacity, case and native Admin session', async () => {
+      const [former, admin, busy, junior, differentScope, revoked, stale, unprovenAdmin, target] = await Promise.all([
+        person({ role: 'staff', level: 'senior' }), person({ role: 'admin', additionalSession: true }),
+        person({ role: 'staff', level: 'senior' }), person({ role: 'staff', level: 'junior' }),
+        person({ role: 'staff', level: 'senior', scopeKey: 'other-fixture-scope' }),
+        person({ role: 'staff', level: 'senior' }), person({ role: 'staff', level: 'senior' }),
+        person({ role: 'admin', level: 'senior', founderEvidence: false }),
+        person({ role: 'staff', level: 'senior' }),
+      ]);
+      const caseId = await seedCase({ operationsAdmin: admin }), busyCaseId = await seedCase();
+      const { id } = await pick(former, caseId);
+      await pick(busy, busyCaseId);
+      const initial = await transferCandidates(admin, id);
+      assert.ok(initial.candidates.some(row => row.userId === revoked.userId));
+      await pool.query(`UPDATE staff_workspace_membership SET state='revoked', revision=revision+1 WHERE user_id=$1`, [revoked.userId]);
+      await pool.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [stale.userId]);
+      const candidates = await transferCandidates(admin, id);
+      const deniedRecipients = [busy, junior, differentScope, revoked, stale, unprovenAdmin];
+      for (const person of deniedRecipients) {
+        assert.ok(!candidates.candidates.some(row => row.userId === person.userId));
+        await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign',
+          assignmentCommand(admin, id, { targetUserId: person.userId })), { statusCode: 409 });
+      }
+      const command = assignmentCommand(admin, id, { targetUserId: target.userId });
+      await assert.rejects(() => mutatePreparationPickup(admin.otherSession.headers, 'reassign', command),
+        error => error.statusCode === 409 && error.body?.code === 'WORKSPACE_CHANGED');
+      await pool.query('UPDATE tax_filing_preparation_case SET consent_current=false WHERE case_id=$1', [caseId]);
+      await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign', command), { statusCode: 409 });
+      await pool.query('UPDATE tax_filing_preparation_case SET consent_current=true WHERE case_id=$1', [caseId]);
+      await pool.query("UPDATE tax_filing_case SET workflow_state='QA_REVIEW' WHERE id=$1", [caseId]);
+      assert.ok(!(await read(admin)).assigned.some(row => row.caseId === caseId));
+      await assert.rejects(() => transferCandidates(admin, id), { statusCode: 409 });
+      await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign', command), { statusCode: 409 });
+      await pool.query("UPDATE tax_filing_case SET workflow_state='READY_FOR_STAFF' WHERE id=$1", [caseId]);
+      assert.equal((await runtime.native('revoke-session', admin)).status, 200);
+      await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign', command), { statusCode: 401 });
+      assert.deepEqual((await outcomes(caseId)).map(row => [row.id, row.endedAt]), [[id, null]]);
+      assert.deepEqual(await assignmentActions(caseId, 'reassign'), []);
+    });
+
+    await t.test('a failed transfer audit preserves the old assignment and competing transfers cannot replace the winner', async () => {
+      const [former, seniorAdmin, target] = await Promise.all([
+        person({ role: 'staff', level: 'senior' }), person({ role: 'admin', level: 'senior' }),
+        person({ role: 'staff', level: 'senior' }),
+      ]);
+      const caseId = await seedCase();
+      const { id } = await pick(former, caseId);
+      const first = assignmentCommand(operations, id, { targetUserId: target.userId });
+      const second = assignmentCommand(seniorAdmin, id);
+      await pool.query(`ALTER TABLE tax_filing_preparation_action ADD CONSTRAINT d019_test_transfer_audit_failure
+        CHECK(request_id <> '${first.requestId}'::uuid)`);
+      try {
+        await assert.rejects(() => mutatePreparationPickup(operations.headers, 'reassign', first), { statusCode: 503 });
+        assert.deepEqual((await outcomes(caseId)).map(row => [row.id, row.endedAt]), [[id, null]]);
+        assert.deepEqual(await assignmentActions(caseId, 'reassign'), []);
+      } finally {
+        await pool.query('ALTER TABLE tax_filing_preparation_action DROP CONSTRAINT d019_test_transfer_audit_failure');
+      }
+      const winner = await compete(caseId, () => mutatePreparationPickup(operations.headers, 'reassign', first),
+        () => mutatePreparationPickup(seniorAdmin.headers, 'takeOver', second));
+      assert.deepEqual((await outcomes(caseId)).filter(row => row.endedAt === null).map(row => row.id), [winner.id]);
+      assert.equal((await outcomes(caseId)).length, 2);
+      assert.equal((await assignmentActions(caseId, 'reassign', 'takeOver')).length, 1);
+      await assert.rejects(() => transferCandidates(operations, id), { statusCode: 409 });
+    });
+
     await t.test('loopback fixture gate and HTTP boundary require an admitted protected request', async () => {
       const origin = 'http://localhost:3000';
       const databaseUrl = `postgresql://fixture@localhost:${pool.options.port}/postgres?host=${encodeURIComponent(fixture.directory)}`;

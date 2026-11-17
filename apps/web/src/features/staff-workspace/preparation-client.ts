@@ -8,7 +8,7 @@ import type { WorkspaceController } from './controller';
 import { createWorkspaceClient, WorkspaceRequestError } from './http-client';
 
 const client = createWorkspaceClient('/api/staff-workspace/preparation');
-const states = ['pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible'] as const;
+const states = ['pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible', 'transferred'] as const;
 type PickupState = typeof states[number];
 type Viewer = { userId: string; sessionId: string };
 type CaseRow = { caseId: string; taxYear: number };
@@ -18,12 +18,23 @@ type RequestRow = CaseRow & {
   requestedAt: string | null; expiresAt: string | null;
   flaggedForOperations: boolean; canActivateBackup: boolean;
 };
+export type PreparationCandidate = { userId: string; fullName: string };
+export type PreparationAssignment = CaseRow & {
+  assignmentId: string; responsiblePreparer: PreparationCandidate; contributors: PreparationCandidate[];
+  canJoin: boolean; canTakeOver: boolean; canReassign: boolean;
+};
 export type PreparationData = {
   viewer: Viewer; available: AvailableRow[]; mine: RequestRow[]; approvals: RequestRow[]; operations: RequestRow[];
+  assigned: PreparationAssignment[];
 };
 export type PreparationAction = { operation: 'pickup'; caseId: string }
-  | { operation: 'approve' | 'decline' | 'withdraw' | 'activateBackup'; id: string };
-type Feedback = 'conflict' | 'unavailable' | 'updated' | Pick<RequestRow, 'id' | 'caseId'> | null;
+  | { operation: 'approve' | 'decline' | 'withdraw' | 'activateBackup'; id: string }
+  | { operation: 'join' | 'takeOver'; assignmentId: string }
+  | { operation: 'reassign'; assignmentId: string; targetUserId: string };
+type ActionOutcome = 'updated' | 'conflict' | 'unavailable' | undefined;
+const assignmentUpdates = { join: 'joined', takeOver: 'takenOver', reassign: 'reassigned' } as const;
+type Feedback = 'conflict' | 'unavailable' | 'updated' | typeof assignmentUpdates[keyof typeof assignmentUpdates]
+  | Pick<RequestRow, 'id' | 'caseId'> | null;
 type Result = { phase: 'loading' | 'error' | 'denied' | 'ready'; data: PreparationData | null; pending: PreparationAction | null; feedback: Feedback };
 const loading: Result = { phase: 'loading', data: null, pending: null, feedback: null };
 
@@ -37,17 +48,24 @@ const availableRow = (value: unknown): value is AvailableRow => caseRow(value) &
 const requestRow = (value: unknown): value is RequestRow => caseRow(value) && uuid(value.id) && pickupState(value.state)
   && (value.requesterName === null || typeof value.requesterName === 'string') && instant(value.requestedAt) && instant(value.expiresAt)
   && typeof value.flaggedForOperations === 'boolean' && typeof value.canActivateBackup === 'boolean';
+const preparer = (value: unknown): value is PreparationCandidate => record(value)
+  && typeof value.userId === 'string' && Boolean(value.userId)
+  && typeof value.fullName === 'string';
+const assignmentRow = (value: unknown): value is PreparationAssignment => caseRow(value) && uuid(value.assignmentId)
+  && preparer(value.responsiblePreparer) && Array.isArray(value.contributors) && value.contributors.every(preparer)
+  && typeof value.canJoin === 'boolean' && typeof value.canTakeOver === 'boolean' && typeof value.canReassign === 'boolean';
 
 function readData(value: unknown): PreparationData {
   if (!record(value) || !record(value.viewer) || typeof value.viewer.userId !== 'string' || typeof value.viewer.sessionId !== 'string'
     || !Array.isArray(value.available) || !value.available.every(availableRow)
     || !Array.isArray(value.mine) || !value.mine.every(requestRow)
     || !Array.isArray(value.approvals) || !value.approvals.every(requestRow)
-    || !Array.isArray(value.operations) || !value.operations.every(requestRow)) {
+    || !Array.isArray(value.operations) || !value.operations.every(requestRow)
+    || !Array.isArray(value.assigned) || !value.assigned.every(assignmentRow)) {
     throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
   }
   return { viewer: { userId: value.viewer.userId, sessionId: value.viewer.sessionId }, available: value.available,
-    mine: value.mine, approvals: value.approvals, operations: value.operations };
+    mine: value.mine, approvals: value.approvals, operations: value.operations, assigned: value.assigned };
 }
 
 // A hidden tab unmounts the page. Keep action and request identifiers for the same admitted sign-in.
@@ -103,13 +121,49 @@ export function usePreparation() {
     return () => abort.abort();
   }, [controller, epoch, generation, locale, scope, sessionId, userId]);
 
-  async function perform(action: PreparationAction) {
+  async function loadCandidates(assignmentId: string, selectionSignal: AbortSignal): Promise<PreparationCandidate[] | 'conflict' | undefined> {
+    if (!active.current || !userId || !sessionId || !scope
+      || !state.data?.assigned.some(row => row.assignmentId === assignmentId && row.canReassign)) return;
+    const signal = AbortSignal.any([active.current.signal, selectionSignal]);
+    if (!current(controller, scope, epoch, signal)) return;
+    try {
+      const data = await client.request<unknown>('transferCandidates',
+        { assignmentId, expectedViewerUserId: userId, expectedViewerSessionId: sessionId }, signal, locale);
+      if (!current(controller, scope, epoch, signal)) return;
+      if (!record(data) || data.assignmentId !== assignmentId || !record(data.viewer)
+        || !Array.isArray(data.candidates) || !data.candidates.every(preparer)) {
+        throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      }
+      if (data.viewer.userId !== userId || data.viewer.sessionId !== sessionId) {
+        void controller.recheckSession();
+        return;
+      }
+      return data.candidates;
+    } catch (error) {
+      if (!current(controller, scope, epoch, signal) || handleAdmissionFailure(controller, error)) return;
+      if (error instanceof WorkspaceRequestError && (error.status === 403 || error.status === 409)) {
+        reload('conflict');
+        return 'conflict';
+      }
+      throw error;
+    }
+  }
+
+  async function perform(action: PreparationAction): Promise<ActionOutcome> {
     const signal = active.current?.signal;
     if (writing.current || state.phase !== 'ready' || !scope || !userId || !sessionId || !signal
       || !current(controller, scope, epoch, signal)) return;
     const { operation, ...input } = action;
-    const id = 'id' in input ? input.id : input.caseId;
-    const key = `${operation}:${id}`;
+    let caseId: string | undefined, existingId: string | undefined;
+    if ('assignmentId' in action) {
+      const row = state.data?.assigned.find(row => row.assignmentId === action.assignmentId);
+      if (!row || !(action.operation === 'join' ? row.canJoin : action.operation === 'takeOver' ? row.canTakeOver : row.canReassign)) return;
+      caseId = row.caseId;
+      if (action.operation === 'join') existingId = action.assignmentId;
+    } else if ('caseId' in action) caseId = action.caseId;
+    else existingId = action.id;
+    const key = JSON.stringify([operation, 'assignmentId' in action ? action.assignmentId : existingId ?? caseId,
+      operation === 'reassign' ? action.targetUserId : null]);
     let attempt = attempts.get(controller);
     if (attempt?.scope !== scope) {
       attempt = { scope, ids: new Map() };
@@ -124,7 +178,8 @@ export function usePreparation() {
         { ...input, requestId, expectedViewerUserId: userId, expectedViewerSessionId: sessionId }, signal, locale);
       if (!current(controller, scope, epoch, signal)) return;
       if (!record(receipt) || !uuid(receipt.id) || !uuid(receipt.caseId) || !pickupState(receipt.state)
-        || !record(receipt.viewer) || (operation === 'pickup' ? receipt.caseId !== id : receipt.id !== id)) {
+        || !record(receipt.viewer) || (caseId !== undefined && receipt.caseId !== caseId)
+        || (existingId !== undefined && receipt.id !== existingId)) {
         throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
       }
       if (receipt.viewer.userId !== userId || receipt.viewer.sessionId !== sessionId) {
@@ -132,7 +187,9 @@ export function usePreparation() {
         return;
       }
       attempt.ids.delete(key);
-      reload(operation === 'pickup' ? { id: receipt.id, caseId: receipt.caseId } : 'updated');
+      reload(operation === 'pickup' ? { id: receipt.id, caseId: receipt.caseId }
+        : 'assignmentId' in action ? assignmentUpdates[action.operation] : 'updated');
+      return 'updated';
     } catch (error) {
       if (!current(controller, scope, epoch, signal)) return;
       if (handleAdmissionFailure(controller, error)) return;
@@ -140,14 +197,15 @@ export function usePreparation() {
         if (error.status === 409 || error.status === 403) {
           attempt.ids.delete(key);
           reload('conflict');
-          return;
+          return 'conflict';
         }
       }
       setResult({ scope, epoch, state: { ...state, pending: null, feedback: 'unavailable' } });
+      return 'unavailable';
     } finally { writing.current = false; }
   }
 
-  return { state, perform, retry: () => { if (!writing.current) reload(); } };
+  return { state, perform, loadCandidates, retry: () => { if (!writing.current) reload(); } };
 }
 
 function handleAdmissionFailure(controller: WorkspaceController, error: unknown) {

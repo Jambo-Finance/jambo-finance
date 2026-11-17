@@ -481,6 +481,28 @@ desktop profile. The isolated browser, app, database and temporary snapshot
 were removed. No mail was queued. [Responsive captures](../../../../../docs/output/d019-preparation-responsive-2026-11-16/) ·
 [Browser receipt](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/responsive-browser-receipt.json).
 
+#### Admin preparation handoff
+
+The existing loopback-only Preparation route shows assigned cases only to
+an in-scope Admin, the named Operations Admin or the Admin responsible for
+the case. Handoff is available during assigned Staff review and preparation
+while readiness and consent are current. The QA queue has separate controls.
+Join adds a named, in-scope Admin contributor without occupying
+a preparation slot. Take over requires the Admin's current in-scope senior
+approval and a free slot. Reassign belongs to the case's designated Operations
+Admin and lists eligible seniors with capacity. A junior still uses pickup
+and designated approval. Assignments, contributors, and conversation access
+remain independent.
+
+A transfer names the exact previous assignment and is bound to the current
+native session and recipient. The Preparation transaction ends the old
+assignment, creates its replacement, and saves the action receipt together.
+The former assignment stays in history and ceases to occupy the old preparer's
+slot. The single-case and single-worker constraints guard both active pickup
+and transfer. The named rehearsal covers access scope, role, stale targets,
+concurrent transfers, replay, and audit rollback with both mail flags off.
+[Connected synthetic browser receipt](../../../../../docs/output/.tmp/case-d019-browser.GAyY6WIx/ownership-browser-receipt.json).
+
 ## Dated decisions and verification
 
 ### November 7–8, 2026 · Schema and Case API foundation

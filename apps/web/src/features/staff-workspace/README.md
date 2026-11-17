@@ -379,8 +379,17 @@ An unconfirmed action retains its request ID within the same sign-in. A lock,
 hidden tab or new sign-in conceals the page. Reload follows fresh Staff admission
 and verifies the queue response against the current native session.
 
+Assigned cases shows the responsible preparer and current contributors by name.
+An eligible Admin can join or take over a case before QA. Joining leaves the
+current preparer responsible. Take over and Reassign use the shared Staff dialog
+to confirm who will be responsible. Reassign is available to the designated
+Operations Admin, and its picker loads eligible seniors with capacity when it
+opens. The existing approval flow still applies to junior pickup. An unconfirmed
+transfer retains the same request ID, assignment and recipient on retry.
+
 `pnpm test staff workspace` covers the route gate, exact sign-in return,
-concealment, session replacement, access denial and uncertain-action retry.
+concealment, session replacement, access denial, the scoped candidate list,
+and exact reassignment retries.
 Use the [Case suite](../tax-filing-cases/README.md#preparation-pickup-rehearsal)
 for assignment, hold expiry, approval and backup coverage with synthetic cases.
 See the [execution board](../../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#preparation-pickup-pilot)

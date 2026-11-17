@@ -1,7 +1,8 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import { mutatePreparationPickup, preparationOperations, readPreparationQueue, type PreparationOperation } from './preparation-pickup';
+import { mutatePreparationPickup, preparationOperations, readPreparationQueue, readPreparationTransferCandidates,
+  type PreparationOperation } from './preparation-pickup';
 import { readRequestBody } from './request';
 
 const maximumBytes = 4_096;
@@ -32,10 +33,13 @@ export function createPreparationRequestHandler({ origin }: { origin: string }) 
     if (Object.keys(extra).length ||
       (operation === 'read' ? input !== undefined && (!input || typeof input !== 'object'
         || Array.isArray(input) || Object.keys(input).length > 0)
-        : !preparationOperations.includes(operation as PreparationOperation))) return failure('INVALID_REQUEST', 400);
+        : operation !== 'transferCandidates' && !preparationOperations.includes(operation as PreparationOperation))) {
+      return failure('INVALID_REQUEST', 400);
+    }
     try {
       request.signal.throwIfAborted();
       const data = operation === 'read' ? await readPreparationQueue(request.headers)
+        : operation === 'transferCandidates' ? await readPreparationTransferCandidates(request.headers, input)
         : await mutatePreparationPickup(request.headers, operation as PreparationOperation, input);
       return Response.json({ data }, { headers });
     } catch (error) {

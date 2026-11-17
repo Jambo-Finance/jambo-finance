@@ -807,7 +807,12 @@ async function runStaffPageChecks() {
       new Function('exports', sessionSource)(sessionHttp.exports);
       const caseId = '0597cd38-1dd8-4b10-a345-a17068691da1', rowId = '18399bb4-e9b7-427c-8891-000000000001';
       const viewer = { userId: 'synthetic-staff', sessionId: 'original-session' };
-      const queue = { viewer, available: [{ caseId, taxYear: 2026, level: 'junior' }], mine: [], approvals: [], operations: [] };
+      const queue = { viewer, available: [{ caseId, taxYear: 2026, level: 'junior' }], mine: [], approvals: [], operations: [], assigned: [] };
+      const assignee = { userId: 'current-synthetic-preparer', fullName: 'Neema Mushi' };
+      const candidate = { userId: 'incoming-synthetic-preparer', fullName: 'Aisha Moshi' };
+      const assignment = { caseId, taxYear: 2026, assignmentId: rowId, responsiblePreparer: assignee, contributors: [],
+        canJoin: true, canTakeOver: true, canReassign: true };
+      const assignedQueue = { ...queue, available: [], assigned: [assignment] };
       class WorkspaceRequestError extends Error {
         constructor(code, status) { super(code); this.code = code; this.status = status; }
       }
@@ -883,10 +888,29 @@ async function runStaffPageChecks() {
         assert.equal(exports.authenticationContinuationForPathname(`${pathname}?next=/staff`), null);
       });
 
-      test('preparation renders one review row with only its permitted approval and backup actions', async () => {
+      async function renderPreparation(role, data) {
         const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
         const react = requireApp('react'), jsx = requireApp('react/jsx-runtime');
         const { renderToStaticMarkup } = requireApp('react-dom/server');
+        const dependencies = {
+          react, 'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
+          '@/components/feedback/skeleton': { Skeleton: 'span' },
+          '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+          '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
+          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year' } } },
+          './preparation-transfer-dialog': { PreparationTransferDialog: () => null },
+          './context': { useWorkspace: () => ({ labels, locale: 'en', state: { admission: { membership: { role } } } }) },
+          './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback: null, data } }) },
+        };
+        const { exports } = { exports: {} };
+        new Function('exports', 'require', viewSource)(exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), name);
+          return dependencies[name];
+        });
+        return { labels, markup: renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {})) };
+      }
+
+      test('preparation renders one review row with only its permitted approval and backup actions', async () => {
         const row = { id: rowId, caseId, taxYear: 2026, requesterName: 'Synthetic Junior', state: 'pending',
           requestedAt: '2026-03-01T00:00:00Z', expiresAt: '2026-03-02T00:00:00Z',
           flaggedForOperations: false, canActivateBackup: false };
@@ -897,25 +921,30 @@ async function runStaffPageChecks() {
           ['admin', [row], [followUp], ['approve', 'decline', 'activateBackup']],
           ['staff', [row], [followUp], []],
         ]) {
-          const dependencies = {
-            react, 'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
-            '@/components/feedback/skeleton': { Skeleton: 'span' },
-            '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
-            '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
-            '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: { taxYear: 'Tax year' } } },
-            './context': { useWorkspace: () => ({ labels, locale: 'en', state: { admission: { membership: { role } } } }) },
-            './preparation-client': { usePreparation: () => ({ state: { phase: 'ready', pending: null, feedback: null,
-              data: { viewer, available: [], mine: [], approvals, operations } } }) },
-          };
-          const { exports } = { exports: {} };
-          new Function('exports', 'require', viewSource)(exports, name => {
-            assert.ok(Object.hasOwn(dependencies, name), name);
-            return dependencies[name];
-          });
-          const markup = renderToStaticMarkup(jsx.jsx(exports.WorkspacePreparationPage, {}));
+          const { labels, markup } = await renderPreparation(role, { ...queue, available: [], approvals, operations });
           assert.equal(markup.split(`data-preparation-case="${caseId}"`).length - 1, expected.length ? 1 : 0);
           assert.deepEqual([...markup.matchAll(/data-preparation-action="([^"]+)"/g)].map(match => match[1]), expected);
           assert.equal(markup.includes(labels.preparation.followUpNeeded), expected.includes('activateBackup'));
+        }
+      });
+
+      test('assigned cases show named responsibility once and expose only the permitted Admin actions', async () => {
+        const contributor = { userId: 'joined-admin', fullName: 'Zawadi Msuya' };
+        const mine = [{ id: rowId, caseId, taxYear: 2026, requesterName: assignee.fullName, state: 'assigned',
+          requestedAt: '2026-03-01T00:00:00Z', expiresAt: null, flaggedForOperations: false, canActivateBackup: false }];
+        for (const [role, permissions, expected] of [
+          ['admin', {}, ['join', 'takeOver', 'reassign']],
+          ['admin', { canReassign: false }, ['join', 'takeOver']],
+          ['admin', { canJoin: false, canTakeOver: false }, ['reassign']],
+          ['staff', {}, []],
+        ]) {
+          const { labels, markup } = await renderPreparation(role, { ...assignedQueue, mine,
+            assigned: [{ ...assignment, contributors: [contributor], ...permissions }] });
+          assert.equal(markup.split(`data-preparation-case="${caseId}"`).length - 1, 1);
+          assert.deepEqual([...markup.matchAll(/data-preparation-action="([^"]+)"/g)].map(match => match[1]), expected);
+          assert.equal(markup.includes(labels.preparation.responsiblePreparer), role === 'admin');
+          assert.equal(markup.includes(assignee.fullName), role === 'admin');
+          assert.equal(markup.includes(contributor.fullName), role === 'admin');
         }
       });
 
@@ -1045,6 +1074,89 @@ async function runStaffPageChecks() {
         assert.equal(keys.length, 3);
         assert.equal(new Set(keys).size, 1);
         f.unmount();
+      });
+
+      test('the transfer picker checks assignment scope and discards a response after concealment', async () => {
+        let resolve;
+        const f = fixture(operation => operation === 'read' ? assignedQueue : new Promise(done => { resolve = done; }));
+        f.render(); await setImmediate();
+        const { loadCandidates } = f.render();
+        const selection = new AbortController();
+        assert.equal(await loadCandidates(caseId, selection.signal), undefined);
+        assert.equal(f.calls.length, 1);
+        const opening = loadCandidates(rowId, selection.signal);
+        const read = f.calls.at(-1);
+        assert.equal(read.operation, 'transferCandidates');
+        assert.deepEqual(read.input, { assignmentId: rowId, expectedViewerUserId: viewer.userId,
+          expectedViewerSessionId: viewer.sessionId });
+        f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++; f.unmount();
+        assert.equal(read.signal.aborted, true);
+        resolve({ viewer, assignmentId: rowId, candidates: [candidate] });
+        assert.equal(await opening, undefined);
+      });
+
+      test('a transfer candidate response for a different native session triggers fresh admission', async () => {
+        const f = fixture(async operation => operation === 'read' ? assignedQueue
+          : { viewer: { ...viewer, sessionId: 'changed' }, assignmentId: rowId, candidates: [candidate] });
+        f.render(); await setImmediate();
+        assert.equal(await f.render().loadCandidates(rowId, signal()), undefined);
+        assert.equal(f.rechecks, 1);
+        assert.equal(f.render().state.data, null);
+        f.unmount();
+      });
+
+      test('a stale transfer picker clears and refreshes the queue instead of retrying an ended assignment', async () => {
+        let read = assignedQueue;
+        const f = fixture(async operation => {
+          if (operation === 'read') return read;
+          read = queue;
+          throw new WorkspaceRequestError('TAX_FILING_CASE_CHANGED', 409);
+        });
+        f.render(); await setImmediate();
+        assert.equal(await f.render().loadCandidates(rowId, signal()), 'conflict');
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.deepEqual(f.render().state.data, queue);
+        assert.equal(f.render().state.feedback, 'conflict');
+        f.unmount();
+      });
+
+      test('assignment commands honor their own permissions and bind uncertain reassignment to the exact target', async () => {
+        const f = fixture(async operation => {
+          if (operation === 'read') return { ...assignedQueue, assigned: [{ ...assignment, canJoin: false, canTakeOver: false }] };
+          throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+        });
+        f.render(); await setImmediate();
+        for (const operation of ['join', 'takeOver']) assert.equal(await f.render().perform({ operation, assignmentId: rowId }), undefined);
+        assert.equal(f.calls.length, 1);
+        const reassign = { operation: 'reassign', assignmentId: rowId, targetUserId: candidate.userId };
+        assert.equal(await f.render().perform(reassign), 'unavailable');
+        assert.equal(await f.render().perform({ targetUserId: candidate.userId, operation: 'reassign', assignmentId: rowId }), 'unavailable');
+        assert.equal(await f.render().perform({ ...reassign, targetUserId: 'other-eligible-preparer' }), 'unavailable');
+        const inputs = f.calls.filter(call => call.operation === 'reassign').map(call => call.input);
+        assert.deepEqual(inputs[0], { assignmentId: rowId, targetUserId: candidate.userId, requestId: inputs[0].requestId,
+          expectedViewerUserId: viewer.userId, expectedViewerSessionId: viewer.sessionId });
+        assert.deepEqual(inputs[0], inputs[1]);
+        assert.notEqual(inputs[1].requestId, inputs[2].requestId);
+        f.unmount();
+      });
+
+      test('assignment actions report their confirmed outcome after a fresh queue read', async () => {
+        for (const [action, expected] of [
+          [{ operation: 'join', assignmentId: rowId }, 'joined'],
+          [{ operation: 'takeOver', assignmentId: rowId }, 'takenOver'],
+          [{ operation: 'reassign', assignmentId: rowId, targetUserId: candidate.userId }, 'reassigned'],
+        ]) {
+          const f = fixture(async operation => operation === 'read' ? assignedQueue
+            : { viewer, id: operation === 'join' ? rowId : '20dcd319-73be-437a-87c1-a933b3bd3c42', caseId, state: 'assigned' });
+          f.render(); await setImmediate();
+          assert.equal(await f.render().perform(action), 'updated');
+          assert.equal(f.render().state.data, null);
+          await setImmediate();
+          assert.equal(f.render().state.feedback, expected);
+          assert.deepEqual(f.calls.map(call => call.operation), ['read', action.operation, 'read']);
+          f.unmount();
+        }
       });
     });
 
