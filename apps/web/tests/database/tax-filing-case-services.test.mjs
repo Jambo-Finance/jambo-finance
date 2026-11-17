@@ -1612,7 +1612,7 @@ describe('Preparation pickup rehearsal', () => {
         headers.set('host', new URL(transportOrigin).host);
         headers.set('content-type', 'application/json');
         for (const [key, value] of Object.entries(overrides)) headers.set(key, value);
-        return run(new Request(`${transportOrigin}/api/staff-workspace/preparation`, {
+        return run(new globalThis.Request(`${transportOrigin}/api/staff-workspace/preparation`, {
           method: 'POST', headers, body: JSON.stringify(payload),
         }));
       }
