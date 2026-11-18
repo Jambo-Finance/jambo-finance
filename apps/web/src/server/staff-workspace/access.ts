@@ -12,11 +12,12 @@ import { lockResourceSessionAccess, recheckSessionAccess } from '../authenticati
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities, type GeneralSupportApproval } from '../general-support/capabilities';
+import { countStaffCasePage } from '../tax-filing-cases/case-lists';
 import type { ActorContext, StaffAccess } from '../tax-filing-cases/transactions';
 import type { AuthenticationTransaction } from '../authentication/transaction-scope';
 import { getDatabase } from '../database';
 import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
-import type { PageInput, WorkspaceAdmission, WorkspaceEntry, WorkspaceEntryCase, WorkspaceMember, WorkspaceMembersPage } from './contracts';
+import type { PageInput, WorkspaceAdmission, WorkspaceEntry, WorkspaceEntryCase, WorkspaceMember, WorkspaceMembersPage, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { fail, object, uuid } from './validation';
 
 export const membershipWriteLock = 'jambo-finance.staff-workspace-membership.v1';
@@ -263,6 +264,23 @@ export function withWorkspaceRead<Result>(
   });
 }
 
+export async function readOverviewCounts(transaction: WorkspaceTransaction): Promise<WorkspaceOverview> {
+  const result = await transaction.execute(sql`SELECT
+    (SELECT count(*)::int FROM staff_workspace_membership WHERE state='active') AS active_members,
+    (SELECT count(*)::int FROM staff_workspace_invitation WHERE state='pending' AND expires_at>clock_timestamp()) AS pending_invitations`);
+  const row = result.rows[0];
+  return { activeMembers: Number(row.active_members), pendingInvitations: Number(row.pending_invitations) };
+}
+
+export async function readWorkspaceSummary(transaction: WorkspaceTransaction, binding: CurrentSessionBinding,
+  membership: Membership, eligibility: StaffAccess | null, assertSessionAccess: () => Promise<unknown>): Promise<WorkspaceSummary> {
+  const admin = membership.role === 'admin';
+  const scope = admin && eligibility?.canManageSupport ? 'manager' : 'staff';
+  const conversationsShown = eligibility ? await countStaffCasePage(transaction, eligibility, scope, assertSessionAccess) : null;
+  const counts = admin ? await readOverviewCounts(transaction) : { activeMembers: null, pendingInvitations: null };
+  return { viewer: { userId: binding.userId, sessionId: binding.sessionId }, ...counts, conversationsShown };
+}
+
 export async function readWorkspaceMembersPage(transaction: WorkspaceTransaction, binding: CurrentSessionBinding,
   input: PageInput & { limit: number }, onQueryError?: (error: unknown) => never): Promise<WorkspaceMembersPage> {
   const query = transaction.select({ userId: workspaceMembership.userId, role: workspaceMembership.role,
@@ -286,9 +304,11 @@ class MembersPageReadError extends APIError {
 }
 
 export async function readWorkspaceEntry(headers: Headers, value: unknown = {}): Promise<WorkspaceEntry> {
-  const input = object(value, ['case', 'members']);
+  const input = object(value, ['case', 'members', 'overview']);
   const includeMembers = input.members === true;
-  if (Object.keys(input).length > 1 || (Object.hasOwn(input, 'members') && !includeMembers)) fail('INVALID_REQUEST', 'BAD_REQUEST');
+  const includeOverview = input.overview === true;
+  if (Object.keys(input).length > 1 || (Object.hasOwn(input, 'members') && !includeMembers)
+    || (Object.hasOwn(input, 'overview') && !includeOverview)) fail('INVALID_REQUEST', 'BAD_REQUEST');
   const caseInput = input.case === undefined ? undefined : object(input.case, ['taxFilingCaseId']);
   const taxFilingCaseId = caseInput?.taxFilingCaseId === undefined ? undefined : uuid(caseInput.taxFilingCaseId);
   const readCase = caseInput === undefined ? undefined : await loadEntryCaseReader(taxFilingCaseId ?? null);
@@ -307,9 +327,21 @@ export async function readWorkspaceEntry(headers: Headers, value: unknown = {}):
         throw new MembersPageReadError();
       });
     }
+    let overviewSummary: WorkspaceSummary | undefined;
+    if (includeOverview && (membership.role === 'admin' || eligibility)) {
+      const beforeSummary = await session.readStatus();
+      if (beforeSummary.reason !== null) return { sessionPolicy: beforeSummary, admission: null };
+      try {
+        overviewSummary = await transaction.transaction(savepoint =>
+          readWorkspaceSummary(savepoint, binding, membership, eligibility, session.assertCurrent));
+      } catch {
+        // Overview can retry its summary independently of Workspace admission.
+      }
+    }
     const sessionPolicy = await session.readStatus();
     if (sessionPolicy.reason !== null) return { sessionPolicy, admission: null };
-    const entry = { sessionPolicy, admission: { ...admission, sessionPolicy }, ...(caseRead ? { case: caseRead } : {}) };
+    const entry = { sessionPolicy, admission: { ...admission, sessionPolicy }, ...(caseRead ? { case: caseRead } : {}),
+      ...(overviewSummary ? { overviewSummary } : {}) };
     if (membersPage) {
       const combined = { ...entry, membersPage };
       // Preserve the Workspace client's default response budget for the bundle.

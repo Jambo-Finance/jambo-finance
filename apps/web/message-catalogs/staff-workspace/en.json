@@ -237,5 +237,19 @@
     "LAST_ADMIN": "Keep at least one active admin.",
     "REQUEST_KEY_REUSED": "The request has changed. Refresh before trying again.",
     "INVITATION_ALREADY_PENDING": "An invitation for this email address is already pending. Open the invitations list to resend or cancel it."
+  },
+  "work": {
+    "viewAll": "View full queue"
+  },
+  "supportNotices": {
+    "title": "Support updates",
+    "empty": "No support updates yet.",
+    "unavailable": "We could not load support updates.",
+    "claim-requested": "Claim awaiting your review",
+    "claim-approved": "Your claim was approved",
+    "claim-declined": "Your claim was declined",
+    "claim-superseded": "Your assignment request is no longer pending.",
+    "assigned": "Support request assigned to you",
+    "requester-reply": "New reply on your assigned request"
   }
 }

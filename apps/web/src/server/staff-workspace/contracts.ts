@@ -23,7 +23,7 @@ export type WorkspaceMembersPage = {
   nextAfter: string | null;
 };
 export type WorkspaceCaseEntryTarget = { taxFilingCaseId?: string };
-export type WorkspaceEntryTarget = WorkspaceCaseEntryTarget | { members: true };
+export type WorkspaceEntryTarget = WorkspaceCaseEntryTarget | { members: true } | { overview: true };
 export type WorkspaceEntryCase =
   | { kind: 'conversation'; data: ConversationResponse }
   | { kind: 'inbox'; data: ConversationListResponse }
@@ -33,6 +33,7 @@ export type WorkspaceEntry = {
   admission: WorkspaceAdmission | null;
   case?: WorkspaceEntryCase;
   membersPage?: WorkspaceMembersPage;
+  overviewSummary?: WorkspaceSummary;
 };
 export type WorkspaceSummary = {
   viewer: Pick<WorkspaceAdmission['viewer'], 'userId' | 'sessionId'>;

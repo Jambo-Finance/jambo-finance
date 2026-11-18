@@ -237,5 +237,19 @@
     "LAST_ADMIN": "Angalau msimamizi mmoja lazima abaki na ruhusa ya kazi.",
     "REQUEST_KEY_REUSED": "Ombi limebadilika. Onyesha taarifa upya kabla ya kujaribu tena.",
     "INVITATION_ALREADY_PENDING": "Mwaliko wa barua pepe hii tayari unasubiri. Fungua orodha ya mialiko ili kuutuma tena au kuughairi."
+  },
+  "work": {
+    "viewAll": "Angalia orodha nzima"
+  },
+  "supportNotices": {
+    "title": "Taarifa za msaada",
+    "empty": "Hakuna taarifa mpya za msaada bado.",
+    "unavailable": "Hatukuweza kupakia taarifa za msaada.",
+    "claim-requested": "Ombi la kushughulikia kazi linasubiri ukaguzi wako",
+    "claim-approved": "Ombi lako limeidhinishwa",
+    "claim-declined": "Ombi lako limekataliwa",
+    "claim-superseded": "Ombi lako la kushughulikia kazi hii halisubiri idhini tena.",
+    "assigned": "Umepewa ombi la msaada",
+    "requester-reply": "Kuna jibu jipya kwenye ombi ulilopewa"
   }
 }

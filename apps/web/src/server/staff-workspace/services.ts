@@ -7,8 +7,7 @@ import { user } from '../../database/authentication';
 import { auditEvent } from '../../database/audit-events';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership, workspaceInvitation, workspaceAdminRemoval, workspaceEvent } from '../../database/staff-workspace';
-import { countStaffCasePage } from '../tax-filing-cases/case-lists';
-import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readWorkspaceAdmission, readWorkspaceEntry, readWorkspaceMembersPage, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
+import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readOverviewCounts, readWorkspaceAdmission, readWorkspaceEntry, readWorkspaceMembersPage, readWorkspaceSummary, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
 import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { email, fail, hash, object, payloadHash, revision, text, uuid } from './validation';
 
@@ -97,14 +96,6 @@ async function revokeMembership(context: WorkspaceContext, targetUserId: string,
   return { userId: targetUserId, state: 'revoked' as const, revision: expected + 1 };
 }
 
-async function readOverviewCounts(transaction: WorkspaceTransaction): Promise<WorkspaceOverview> {
-  const result = await transaction.execute(sql`SELECT
-    (SELECT count(*)::int FROM staff_workspace_membership WHERE state='active') AS active_members,
-    (SELECT count(*)::int FROM staff_workspace_invitation WHERE state='pending' AND expires_at>clock_timestamp()) AS pending_invitations`);
-  const row = result.rows[0];
-  return { activeMembers: Number(row.active_members), pendingInvitations: Number(row.pending_invitations) };
-}
-
 export function createStaffWorkspaceServices() {
   return {
     admission: readWorkspaceAdmission,
@@ -118,12 +109,9 @@ export function createStaffWorkspaceServices() {
       return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
         await session.assertCurrent();
         const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
-        const admin = membership.role === 'admin';
-        const scope = admin && eligibility?.canManageSupport ? 'manager' : 'staff';
-        const conversationsShown = eligibility ? await countStaffCasePage(transaction, eligibility, scope, session.assertCurrent) : null;
-        const counts = admin ? await readOverviewCounts(transaction) : { activeMembers: null, pendingInvitations: null };
+        const summary = await readWorkspaceSummary(transaction, binding, membership, eligibility, session.assertCurrent);
         await session.assertCurrent();
-        return { viewer: { userId: binding.userId, sessionId: binding.sessionId }, ...counts, conversationsShown };
+        return summary;
       });
     },
 

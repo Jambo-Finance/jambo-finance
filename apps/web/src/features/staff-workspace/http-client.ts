@@ -10,6 +10,10 @@ export class WorkspaceRequestError extends Error {
   get statusCode() { return this.status; }
 }
 
+function validSummaryCount(value: number | null, allowed: boolean, maximum = Number.MAX_SAFE_INTEGER) {
+  return allowed ? value !== null && Number.isSafeInteger(value) && value >= 0 && value <= maximum : value === null;
+}
+
 export type WorkspaceClient = ReturnType<typeof createWorkspaceClient>;
 export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) {
@@ -88,14 +92,15 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
   }
   async function entry(signal: AbortSignal, target?: WorkspaceEntryTarget): Promise<WorkspaceEntry> {
     const requestMembers = target !== undefined && 'members' in target;
-    const caseTarget = target && !('members' in target) ? target : undefined;
-    const input = requestMembers ? { members: true } : caseTarget ? { case: caseTarget } : {};
+    const requestOverview = target !== undefined && 'overview' in target;
+    const caseTarget = target && !('members' in target) && !('overview' in target) ? target : undefined;
+    const input = requestMembers ? { members: true } : requestOverview ? { overview: true } : caseTarget ? { case: caseTarget } : {};
     // A first page can contain 25 bounded case messages, including JSON escapes.
     const data = await request<WorkspaceEntry>('entry', input, signal, 'en',
       caseTarget?.taxFilingCaseId ? 6 * 1024 * 1024 : undefined);
     const sessionPolicy = readStaffSessionStatus(data?.sessionPolicy);
     if (sessionPolicy.state !== 'active' && sessionPolicy.state !== 'warning') {
-      if (data.admission !== null || data.case !== undefined || data.membersPage !== undefined) {
+      if (data.admission !== null || data.case !== undefined || data.membersPage !== undefined || data.overviewSummary !== undefined) {
         throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
       }
       return { sessionPolicy, admission: null };
@@ -135,8 +140,19 @@ export function createWorkspaceClient(endpoint = '/api/staff-workspace') {
         || membersPage.nextAfter !== membersPage.members.at(-1)?.userId)))) {
       throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
     }
+    const overviewSummary = data.overviewSummary;
+    if (overviewSummary !== undefined) {
+      const admin = admitted.membership.role === 'admin';
+      const caseConversations = admitted.capabilities.caseConversations;
+      if (!requestOverview || (!admin && !caseConversations)
+        || overviewSummary?.viewer?.userId !== admitted.viewer.userId || overviewSummary.viewer.sessionId !== admitted.viewer.sessionId
+        || !validSummaryCount(overviewSummary.activeMembers, admin) || !validSummaryCount(overviewSummary.pendingInvitations, admin)
+        || !validSummaryCount(overviewSummary.conversationsShown, caseConversations, 25)) {
+        throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
+      }
+    }
     return { sessionPolicy, admission: { ...admitted, sessionPolicy }, ...(result ? { case: result } : {}),
-      ...(membersPage ? { membersPage } : {}) };
+      ...(membersPage ? { membersPage } : {}), ...(overviewSummary ? { overviewSummary } : {}) };
   }
   return { request, admission, entry };
 }

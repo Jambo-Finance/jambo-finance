@@ -37,6 +37,7 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
   let epoch = 0, disposed = false, visible = true;
   let request: AbortController | undefined;
   let anchor = { server: 0, local: 0 };
+  let deadlineCheckAt: number | null = null;
   let lastActivity = -Infinity;
   let lockIntent: SessionLockInput | null = null;
   let locking: Promise<void> | undefined;
@@ -54,27 +55,38 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
   function stopPending() { epoch++; request?.abort(); request = undefined; }
   function hide(phase: StaffSessionPhase = 'concealed') {
     stopPending();
+    deadlineCheckAt = null;
     update({ phase, busy: false, sessionRequired: false });
     options.onConceal?.(); // Invalidate pending case results before any await.
   }
   function serverTime() { return anchor.server + Math.max(0, now() - anchor.local); }
-  function apply(status: SessionPolicyStatus, requestedAt: number) {
+  function apply(status: SessionPolicyStatus, requestedAt: number, retryDeadline = !acceptClient) {
     const value = Object.freeze({ ...status });
     if (!['admin', 'staff'].includes(value.policy) && !(acceptClient && value.policy === 'client')) {
       lockIntent = null; options.onConceal?.();
       update({ status: value, phase: 'denied', busy: false, sessionRequired: false }); return;
     }
     const receivedAt = now();
+    const observedServerTime = Date.parse(value.serverNow ?? '');
     // Conservatively include the whole round trip. A delayed response must not
     // start a fresh local five-minute display interval from old server facts.
-    anchor = { server: Date.parse(value.serverNow ?? '') + Math.max(0, receivedAt - requestedAt), local: receivedAt };
+    anchor = { server: observedServerTime + Math.max(0, receivedAt - requestedAt), local: receivedAt };
     if (lockIntent && value.signInId !== null && value.signInId !== lockIntent.signInId) lockIntent = null;
     let phase: StaffSessionPhase;
     if (!visible) phase = 'concealed';
     else if (value.state === 'active' || value.state === 'warning') {
-      phase = lockIntent ? 'lock-unconfirmed'
-        : anchor.server >= Math.min(Date.parse(value.idleExpiresAt ?? ''), Date.parse(value.absoluteExpiresAt ?? '')) ? 'unavailable'
-          : value.state === 'warning' || Date.parse(value.warningAt ?? '') <= anchor.server ? 'warning' : 'ready';
+      const deadline = Math.min(Date.parse(value.idleExpiresAt ?? ''), Date.parse(value.absoluteExpiresAt ?? ''));
+      if (lockIntent) phase = 'lock-unconfirmed';
+      else if (anchor.server >= deadline) {
+        phase = 'unavailable';
+        const remaining = deadline - observedServerTime;
+        // The server may have sampled just before expiry. Keep the workspace
+        // covered and check once after the rest of that server interval.
+        if (retryDeadline && remaining > 0) {
+          deadlineCheckAt = receivedAt + remaining;
+          phase = 'checking';
+        }
+      } else phase = value.state === 'warning' || Date.parse(value.warningAt ?? '') <= anchor.server ? 'warning' : 'ready';
     } else if (value.state === 'locked') { lockIntent = null; phase = 'locked'; }
     else if (value.state === 'unavailable') phase = 'unavailable';
     else { lockIntent = null; phase = 'reauthenticate'; }
@@ -87,9 +99,9 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
       sessionRequired: code === 401 });
     options.onConceal?.();
   }
-  async function refresh() {
+  async function refresh(retryDeadline = !acceptClient) {
     if (disposed || !visible) return;
-    if (locking) { await locking; if (!disposed && visible) await refresh(); return; }
+    if (locking) { await locking; if (!disposed && visible) await refresh(retryDeadline); return; }
     hide('checking');
     const started = epoch;
     const requestedAt = now();
@@ -97,7 +109,7 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
     update({ busy: true });
     try {
       const status = await port.status(signal);
-      if (started === epoch && !disposed) apply(status, requestedAt);
+      if (started === epoch && !disposed) apply(status, requestedAt, retryDeadline);
     } catch (error) { if (started === epoch && !disposed) failed(error); }
   }
   async function resume() { if (!disposed) { visible = true; await refresh(); } }
@@ -126,9 +138,11 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
       changed();
     } catch (error) {
       if (started !== epoch || disposed) return;
-      hide('checking');
-      if ((error as { statusCode?: number })?.statusCode === 409) await refresh();
-      else failed(error);
+      const code = (error as { statusCode?: number })?.statusCode;
+      // The Staff activity endpoint returns the same 403 for expiry and for
+      // access denial. A fresh guarded read determines which state applies.
+      if (code === 409 || code === 403 && !acceptClient) await refresh();
+      else { hide('checking'); failed(error); }
     }
   }
   async function lockNow() {
@@ -151,15 +165,22 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
     return locking;
   }
   function nextCheckDelay(): number | null {
-    if (disposed || !visible || !admitted(state.phase) || !state.status) return null;
+    if (disposed || !visible) return null;
+    if (deadlineCheckAt !== null) return Math.max(1, Math.ceil(deadlineCheckAt - now()));
+    if (!admitted(state.phase) || !state.status) return null;
     const status = state.status;
     const deadlines = [Date.parse(status.idleExpiresAt ?? ''), Date.parse(status.absoluteExpiresAt ?? '')];
     if (state.phase === 'ready') deadlines.push(Date.parse(status.warningAt ?? ''));
     const next = Math.min(...deadlines);
-    return Number.isFinite(next) ? Math.max(1, Math.min(next - serverTime(), 2_147_483_647)) : 1;
+    return Number.isFinite(next) ? Math.max(1, Math.min(Math.ceil(next - serverTime()), 2_147_483_647)) : 1;
   }
   async function tick() {
-    if (disposed || !visible || !admitted(state.phase) || !state.status) return;
+    if (disposed || !visible) return;
+    if (deadlineCheckAt !== null) {
+      if (now() >= deadlineCheckAt) await refresh(false);
+      return;
+    }
+    if (!admitted(state.phase) || !state.status) return;
     const status = state.status;
     if (serverTime() >= Math.min(Date.parse(status.idleExpiresAt ?? ''), Date.parse(status.absoluteExpiresAt ?? ''))) {
       await refresh(); // Read shared state; another tab may have kept working.
@@ -172,7 +193,7 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
   return { getSnapshot: () => state, getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => listeners.delete(listener); },
     subscribeChanges(listener: () => void) { changeListeners.add(listener); return () => changeListeners.delete(listener); },
-    refresh, resume, conceal, invalidate, activity, keepWorking: () => activity(true), lockNow,
+    refresh: () => refresh(), resume, conceal, invalidate, activity, keepWorking: () => activity(true), lockNow,
     nextCheckDelay, tick, dispose };
 }
 

@@ -27,6 +27,7 @@ import { generalSupportLabels } from '@/features/general-support/labels';
 import { NextIntlClientProvider } from 'next-intl';
 import { useWorkspace } from './context';
 import { WorkspaceBackdrop } from './workspace-backdrop';
+import { WorkspaceOverviewSkeleton } from './overview-surface';
 import './workspace.css';
 import '@/features/authentication/screens.css';
 
@@ -46,7 +47,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
   const candidateId = pathname.startsWith(caseRoute + '/') ? pathname.slice(caseRoute.length + 1) : undefined;
   const caseId = candidateId && isUuidV4(candidateId) ? candidateId : undefined;
   useLayoutEffect(() => {
-    if (pathname === '/staff/administration/members') controller.setEntryTarget({ members: true });
+    if (pathname === '/staff') controller.setEntryTarget({ overview: true });
+    else if (pathname === '/staff/administration/members') controller.setEntryTarget({ members: true });
     else if (pathname === caseRoute) controller.setEntryTarget({});
     else if (caseId) controller.setEntryTarget({ taxFilingCaseId: caseId }, () => {
       const queue = content.current?.querySelector('.conversation-inbox[data-view="thread"] .conversation-inbox-queue');
@@ -203,6 +205,8 @@ export function WorkspaceFrame({ children, navigationLabels, authenticationMessa
               </NextIntlClientProvider>
             </AuthenticationFlowProvider>
           </section> : allowed ? children
+          : pathname === '/staff' && (state.phase === 'checking' || state.phase === 'concealed')
+            ? <WorkspaceOverviewSkeleton labels={labels} />
           : (pathname === caseRoute || caseId) && (state.phase === 'checking' || state.phase === 'concealed')
             ? <CaseConversationInboxSkeleton labels={conversationLabels[locale]} listLabels={conversationListLabels[locale]} thread={caseId !== undefined} />
             : <section className='workspace-access' aria-busy={state.phase === 'checking'}>

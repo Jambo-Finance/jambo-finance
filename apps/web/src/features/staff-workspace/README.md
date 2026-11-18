@@ -28,6 +28,29 @@ Their original files are `exec-c418fd0a-5a79-4b23-92a3-dc342ec63833.png` and
 24,534 bytes on narrow screens and 66,236 bytes on wider screens. Later photos
 load as requested.
 
+## Inactivity and Overview loading
+
+A current server check decides whether inactivity ended the session. Ordinary
+Staff return through localized sign-in with the validated workspace page as
+their destination. Admins use the existing concealed sign-in dialog. A response
+sampled just before expiry keeps content covered and schedules one follow-up.
+A denied Staff activity request also checks the current session before deciding
+whether to ask for sign-in or show access denial.
+
+Overview uses one placeholder while admission is pending. Its first admitted
+render includes the guarded summary. Support updates and queue previews finish
+inside that view with accessible loading status. Their results follow the current
+viewer, native session and admission epoch. An expired Support read checks the
+session, while access denial conceals the workspace.
+
+Run the existing named suites from the repository root with both queue notice
+flags off. `pnpm test staff workspace`, `pnpm test staff session-controller`,
+`pnpm test staff workspace-db` and `pnpm test staff workspace-http` cover the
+Staff changes. `pnpm test authentication-client session-redirects` and
+`pnpm test authentication-client continuation` cover the shared sign-in paths.
+Use the execution board's Staff inactivity entry for the matching browser
+receipt, measured profile and current commit status.
+
 ## How the source connects
 
 - The staff route layout supplies the configured origin, locale, owned catalogs,

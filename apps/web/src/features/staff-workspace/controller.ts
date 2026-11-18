@@ -26,6 +26,7 @@ function sameEntryTarget(target?: WorkspaceEntryTarget, current?: WorkspaceEntry
   if (target === current) return true;
   if (!target || !current) return false;
   if ('members' in target || 'members' in current) return 'members' in target && 'members' in current;
+  if ('overview' in target || 'overview' in current) return 'overview' in target && 'overview' in current;
   return target.taxFilingCaseId === current.taxFilingCaseId;
 }
 
@@ -40,6 +41,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   let pendingEntry: { entry: WorkspaceEntry; target: WorkspaceEntryTarget | undefined } | null = null;
   let caseEntry: WorkspaceEntry['case'];
   let membersPage: WorkspaceEntry['membersPage'];
+  let overviewSummary: WorkspaceEntry['overviewSummary'];
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
   let announcedSession: string | null = null;
@@ -63,6 +65,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     clearCaseQueue();
     caseEntry = undefined;
     membersPage = undefined;
+    overviewSummary = undefined;
     conversations.conceal(); conversation.conceal();
     update({ phase: 'concealed', admission: null, error: null, epoch: generation });
   }
@@ -134,6 +137,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     lastAdmission = { userId: admission.viewer.userId, sessionId: admission.viewer.sessionId, signInId };
     caseEntry = entry?.case;
     membersPage = entry?.membersPage;
+    overviewSummary = entry?.overviewSummary;
     update({ phase: 'active', admission, error: null, epoch: generation });
   }
   const stopSession = session.subscribe(() => {
@@ -201,6 +205,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       entryTarget = target;
       caseEntry = undefined;
       membersPage = undefined;
+      overviewSummary = undefined;
     },
     readEntryMembersPage() {
       const admission = snapshot.admission;
@@ -208,6 +213,14 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
         || !entryTarget || !('members' in entryTarget)
         || membersPage?.viewer.userId !== admission.viewer.userId || membersPage.viewer.sessionId !== admission.viewer.sessionId) return;
       return membersPage;
+    },
+    readEntryOverviewSummary() {
+      const admission = snapshot.admission;
+      if (snapshot.phase !== 'active' || snapshot.reauthenticationKey !== null || !admission
+        || (!admission.capabilities.caseConversations && admission.membership.role !== 'admin')
+        || !entryTarget || !('overview' in entryTarget)
+        || overviewSummary?.viewer.userId !== admission.viewer.userId || overviewSummary.viewer.sessionId !== admission.viewer.sessionId) return;
+      return overviewSummary;
     },
     conceal,
     async refresh() { if (sessionRecheck) await sessionRecheck; if (!disposed) await session.resume(); },
@@ -276,7 +289,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     async selectConversation(id: string) {
       if (snapshot.phase !== 'active') return;
       const current = conversation.getSnapshot();
-      const result = caseEntry?.kind === 'conversation' && entryTarget && !('members' in entryTarget)
+      const result = caseEntry?.kind === 'conversation' && entryTarget && !('members' in entryTarget) && !('overview' in entryTarget)
         && entryTarget.taxFilingCaseId === id ? caseEntry : undefined;
       if (result) caseEntry = undefined;
       const read = result && (async () => {

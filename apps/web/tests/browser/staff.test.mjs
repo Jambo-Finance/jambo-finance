@@ -474,6 +474,36 @@ async function runStaffPageChecks() {
         } finally { f.controller.dispose(); }
       });
 
+      test('Overview summary stays on its exact native admission, route and epoch', async () => {
+        const pending = deferred();
+        const current = admission('admin-a', true);
+        const viewer = { userId: current.viewer.userId, sessionId: current.viewer.sessionId };
+        const overviewSummary = { viewer, activeMembers: 2, pendingInvitations: 1, conversationsShown: 0 };
+        let next = pending.promise;
+        const f = fixture({ entry: async (_signal, target) => {
+          assert.deepEqual(target, { overview: true });
+          return { sessionPolicy: current.sessionPolicy, admission: current, overviewSummary: await next };
+        } });
+        try {
+          const controller = f.controller;
+          controller.setEntryTarget({ overview: true });
+          const read = controller.refresh();
+          await setImmediate();
+          controller.setEntryTarget({});
+          controller.setEntryTarget({ overview: true });
+          pending.resolve(overviewSummary);
+          await read;
+          assert.equal(controller.readEntryOverviewSummary(), undefined);
+          await ready(controller);
+          assert.deepEqual(controller.readEntryOverviewSummary(), overviewSummary);
+          controller.session.conceal(); hidden(controller);
+          assert.equal(controller.readEntryOverviewSummary(), undefined);
+          next = Promise.resolve({ ...overviewSummary, viewer: { ...viewer, sessionId: 'previous-session' } });
+          await ready(controller);
+          assert.equal(controller.readEntryOverviewSummary(), undefined);
+        } finally { f.controller.dispose(); }
+      });
+
       test('a restored account must receive fresh admission and cannot reuse the previous list', async () => {
         let viewer = 'staff-a';
         const f = fixture({ admission: async () => admission(viewer), list: async ({ scope }) => ({
@@ -762,6 +792,35 @@ async function runStaffPageChecks() {
           await assert.rejects(entry({ ...envelope, membersPage: { ...page, nextAfter: 'forged-cursor' } }, target), { statusCode: 502 });
           const locked = policy({ state: 'locked', reason: 'SESSION_LOCKED' });
           await assert.rejects(entry({ ...envelope, admission: null, sessionPolicy: locked }, target), { statusCode: 502 });
+        } finally { globalThis.fetch = original; }
+      });
+
+      test('entry validates the optional Overview summary scope and bounded counts', async () => {
+        const { createWorkspaceClient } = load()('staff-workspace/http-client'), original = globalThis.fetch;
+        const viewer = { userId: 'viewer', sessionId: 'viewer-native-session' };
+        const admin = admission(viewer.userId, true);
+        const staff = admission(viewer.userId);
+        const target = { overview: true };
+        const summary = { viewer, activeMembers: 2, pendingInvitations: 0, conversationsShown: 25 };
+        async function entry(admitted, overviewSummary, requestTarget = target) {
+          const envelope = { sessionPolicy: admitted.sessionPolicy, admission: admitted, overviewSummary };
+          globalThis.fetch = async (_endpoint, init) => {
+            assert.deepEqual(JSON.parse(init.body), { operation: 'entry', input: requestTarget ?? {} });
+            return Response.json({ data: envelope });
+          };
+          return createWorkspaceClient().entry(signal(), requestTarget ?? undefined);
+        }
+        try {
+          assert.deepEqual((await entry(admin, summary)).overviewSummary, summary);
+          assert.equal((await entry(admin, undefined)).overviewSummary, undefined);
+          assert.equal((await entry(staff, { ...summary, activeMembers: null, pendingInvitations: null })).overviewSummary.conversationsShown, 25);
+          await assert.rejects(entry(admin, summary, null), { statusCode: 502 });
+          await assert.rejects(entry(staff, summary), { statusCode: 502 });
+          await assert.rejects(entry(admission(viewer.userId, false, false), { ...summary, activeMembers: null, pendingInvitations: null, conversationsShown: null }), { statusCode: 502 });
+          for (const malformed of [
+            { ...summary, viewer: { ...viewer, sessionId: 'previous-session' } },
+            { ...summary, activeMembers: -1 }, { ...summary, pendingInvitations: '0' }, { ...summary, conversationsShown: 26 },
+          ]) await assert.rejects(entry(admin, malformed), { statusCode: 502 });
         } finally { globalThis.fetch = original; }
       });
 
@@ -1160,6 +1219,156 @@ async function runStaffPageChecks() {
       });
     });
 
+    describe('Overview loading', async () => {
+      const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+      const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
+      const jsxRuntime = requireApp('react/jsx-runtime');
+      const Button = () => null, component = () => null, Skeleton = () => null;
+      async function compileFeature(filename) {
+        const input = await readFile(new URL('../../src/features/' + filename, import.meta.url), 'utf8');
+        return ts.transpileModule(input, { fileName: filename,
+          compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+      }
+      function loadFeature(input, dependencies) {
+        const loaded = { exports: {} };
+        new Function('module', 'exports', 'require', input)(loaded, loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Overview dependency: ' + name);
+          return dependencies[name];
+        });
+        return loaded.exports;
+      }
+      const [overviewSource, surfaceSource, workSource, supportNoticesSource] = await Promise.all([
+        compileFeature('staff-workspace/overview.tsx'), compileFeature('staff-workspace/overview-surface.tsx'),
+        compileFeature('staff-workspace/work.tsx'), compileFeature('staff-workspace/support-notices.tsx'),
+      ]);
+      const skeletonDependencies = { 'react/jsx-runtime': jsxRuntime, '@/components/feedback/skeleton': { Skeleton } };
+      const overviewSurface = loadFeature(surfaceSource, skeletonDependencies);
+
+      test('Staff Overview groups permitted summary, next actions and account under one heading', () => {
+        const assertSurface = (element, summaryCount) => {
+          assert.equal(element.type, overviewSurface.WorkspaceOverviewSurface);
+          const surface = element.type(element.props);
+          assert.equal(surface.type, 'section');
+          assert.equal(surface.props.className, 'workspace-overview');
+          const heading = find(surface, child => child.props?.id === surface.props['aria-labelledby']);
+          assert.equal(heading?.props.children, labels.nav.overview);
+          const summary = find(surface, child => child.props?.className === 'workspace-summary-strip');
+          if (summaryCount) {
+            const links = [summary?.props.children].flat(Infinity).flatMap(function children(child) {
+              if (child?.props?.className === 'workspace-summary-item') return [child];
+              return [child?.props?.children].flat(Infinity).filter(Boolean).flatMap(children);
+            });
+            assert.equal(links.length, summaryCount);
+          } else assert.equal(summary, null);
+          for (const [className, label] of [['workspace-ledger', labels.overview.nextActions],
+            ['workspace-overview-account', labels.account.title]]) {
+            const section = find(surface, child => child.props?.className === className);
+            assert.ok(find(section, child => child.type === 'h2' && child.props.children === label));
+          }
+        };
+
+        for (const [role, caseConversations, count] of [['admin', true, 3], ['staff', true, 1], ['staff', false, 0]]) {
+          const admin = role === 'admin';
+          const viewer = { fullName: 'Synthetic Staff', userId: 'current-user', sessionId: 'current-session' };
+          const state = { phase: 'active', epoch: 1, admission: { membership: { role }, viewer,
+            capabilities: { caseConversations, generalSupport: true, manageGeneralSupport: admin } } };
+          const bundled = count ? { viewer, activeMembers: admin ? 2 : null, pendingInvitations: admin ? 0 : null,
+            conversationsShown: caseConversations ? 1 : null } : undefined;
+          const GeneralSupportQueuePreview = () => null;
+          const controller = {
+            readEntryOverviewSummary: () => bundled,
+            client: { request() { assert.fail('Bundled counts should not read the summary again.'); } },
+          };
+          const { WorkspaceOverviewPage } = loadFeature(overviewSource, {
+            ...skeletonDependencies,
+            react: { useState: value => [value, () => {}], useEffect(run) { run(); } },
+            '@/localization/navigation': { Link: component },
+            '@/components/controls/button': { Button },
+            '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+            './http-client': {},
+            './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
+            './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview },
+            './support-notices': { StaffSupportNotices: component },
+          });
+          const overview = WorkspaceOverviewPage();
+          assertSurface(overview, count);
+          const summary = JSON.stringify(overview.props.summary);
+          assert.equal(summary?.includes('—'), false, 'The admitted screen starts with the bundled counts.');
+          if (caseConversations) assert.ok(find(overview.props.summary, node => node.type === 'strong' && node.props.children === 1));
+          const queue = find(overview.props.actions, node => node.type === GeneralSupportQueuePreview);
+          assert.equal(queue.props.showLoadingSkeleton, false);
+          assert.equal(queue.props.queue, admin ? 'needsApproval' : 'myWork');
+        }
+      });
+
+      test('Overview support previews load without a second skeleton and recheck a 401', async () => {
+        class GeneralSupportRequestError extends Error {}
+        for (const [role, statusCode, expected] of [['admin', 401, 'recheck'], ['staff', 403, 'denied']]) {
+          const admin = role === 'admin';
+          const events = [], effects = [];
+          const state = { phase: 'active', reauthenticationKey: null, epoch: 1, admission: {
+            viewer: { userId: 'current-user', sessionId: 'current-session' },
+            capabilities: { generalSupport: true, manageGeneralSupport: admin },
+          } };
+          const controller = { getSnapshot: () => state, recheckSession() { events.push('recheck'); },
+            denied() { events.push('denied'); } };
+          const dependencies = {
+            ...skeletonDependencies, react: { useEffect(run) { effects.push(run); }, useState: value => [value, () => {}] },
+            '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+            '@/features/general-support/http-client': { GeneralSupportRequestError, createGeneralSupportClient: () => ({
+              async request() { throw Object.assign(new GeneralSupportRequestError(), { statusCode }); },
+            }) },
+            '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+            '@/features/tax-filing-cases/case-reference': {}, '@/features/tax-filing-cases/conversation-labels': {},
+            '@/features/tax-filing-cases/list-labels': {}, '@/localization/navigation': { Link: component },
+            './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
+          };
+          const work = loadFeature(workSource, dependencies);
+          const notices = loadFeature(supportNoticesSource, dependencies);
+          const queue = admin ? 'needsApproval' : 'myWork';
+          const preview = work.GeneralSupportQueuePreview({ queue, showLoadingSkeleton: false });
+          const notice = notices.StaffSupportNotices();
+          assert.ok(preview.props['aria-busy']);
+          for (const pane of [preview, notice.type(notice.props)]) {
+            assert.ok(find(pane, node => node.props?.role === 'status' && node.props.children === labels.common.loading));
+            assert.equal(find(pane, node => node.type === work.WorkRowsSkeleton), null);
+          }
+          assert.ok(find(work.GeneralSupportQueuePreview({ queue }), node => node.type === work.WorkRowsSkeleton));
+          effects[0]();
+          await setImmediate();
+          assert.deepEqual(events, [expected]);
+        }
+      });
+
+      test('Overview checks the native session after an unauthorized fallback summary response', async () => {
+        const events = [];
+        const state = { phase: 'active', epoch: 1, admission: { membership: { role: 'admin' },
+          viewer: { userId: 'current-user', sessionId: 'current-session' }, capabilities: {} } };
+        class WorkspaceRequestError extends Error { status = 401; }
+        const controller = {
+          getSnapshot: () => state,
+          readEntryOverviewSummary: () => undefined,
+          client: { async request() { throw new WorkspaceRequestError(); } },
+          recheckSession() { events.push('recheck'); },
+          denied() { events.push('denied'); },
+        };
+        const { WorkspaceOverviewPage } = loadFeature(overviewSource, {
+          ...skeletonDependencies,
+          react: { useState: value => [value, () => events.push('render-error')], useEffect(run) { run(); } },
+          '@/localization/navigation': { Link: component },
+          '@/components/controls/button': { Button },
+          '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+          './http-client': { WorkspaceRequestError },
+          './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
+          './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview: component },
+          './support-notices': { StaffSupportNotices: component },
+        });
+        WorkspaceOverviewPage();
+        await setImmediate();
+        assert.deepEqual(events, ['recheck']);
+      });
+    });
+
     describe('Logout', async () => {
       const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
       const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
@@ -1222,6 +1431,7 @@ async function runStaffPageChecks() {
           'next-intl': { NextIntlClientProvider: component },
           './context': { useWorkspace: () => ({ controller, labels, locale: 'en', state, origin: 'https://fixture.invalid' }) },
           './workspace-backdrop': { WorkspaceBackdrop },
+          './overview-surface': { WorkspaceOverviewSkeleton: component },
           './workspace.css': {}, '@/features/authentication/screens.css': {},
         };
         const loaded = { exports: {} };
@@ -1258,6 +1468,14 @@ async function runStaffPageChecks() {
         assert.equal(f.entry.queueVisible(), true);
         f.visibility.hidden = true;
         assert.equal(f.entry.queueVisible(), false);
+      });
+
+      test('Staff Overview reserves its shared surface before admission and requests the guarded summary', () => {
+        const f = fixture({ pathname: '/staff', phase: 'checking' });
+        const tree = f.render();
+        assert.deepEqual(f.entry.target, { overview: true });
+        assert.ok(find(tree, element => element.type === component && element.props?.labels === labels));
+        assert.doesNotMatch(JSON.stringify(tree), /PRIVATE_WORKSPACE/);
       });
 
       test('Workspace logout conceals while pending and never broadcasts confirmed success for failed/malformed results', async () => {
@@ -3626,6 +3844,27 @@ async function runStaffSessionControllerChecks() {
     assert.ok(f.concealed() >= 2); assert.equal(f.calls.activity.length, 0);
   });
 
+  test('Staff checks whether a denied activity belongs to an expired session or revoked access', async () => {
+    for (const role of ['admin', 'staff']) {
+      for (const revoked of [false, true]) {
+        let reads = 0;
+        const expires = role === 'admin' ? 1_800_000 : 300_000;
+        const active = { policy: role, warningAt: iso(expires - 60_000), idleExpiresAt: iso(expires) };
+        const f = fixture({ status: async () => {
+          if (++reads === 1) return status(0, active);
+          if (revoked) throw error(403);
+          return status(expires, { ...active, state: 'locked', reason: 'SESSION_IDLE_EXPIRED' });
+        }, activity: async () => { throw error(403); } });
+        await f.controller.resume(); f.clock.value = expires - 2;
+        await f.controller.keepWorking();
+        assert.equal(reads, 2);
+        assert.equal(f.controller.getSnapshot().phase, revoked ? 'denied' : 'locked');
+        if (!revoked) assert.equal(f.controller.getSnapshot().status.reason, 'SESSION_IDLE_EXPIRED');
+        f.controller.dispose();
+      }
+    }
+  });
+
   test('server setup, recovery and factor denials request native sign-in rather than admitting a workspace', async () => {
     for (const state of ['signed-out', 'setup-required', 'recovery-restricted', 'reauthentication-required']) {
       const f = fixture({ status: async () => status(0, { state }) }); await f.controller.resume();
@@ -3655,7 +3894,42 @@ async function runStaffSessionControllerChecks() {
     for (const elapsed of [240_001, 300_001]) {
       const gate = deferred(); const f = fixture({ status: async () => gate.promise });
       const pending = f.controller.resume(); f.clock.value = elapsed; gate.resolve(status()); await pending;
-      assert.equal(f.controller.getSnapshot().phase, elapsed < 300_000 ? 'warning' : 'unavailable');
+      assert.equal(f.controller.getSnapshot().phase, elapsed < 300_000 ? 'warning' : 'checking');
+      if (elapsed >= 300_000) {
+        assert.equal(f.controller.nextCheckDelay(), 300_000);
+        f.port.status = async () => { f.clock.value += 300_001; return status(0); };
+        f.clock.value += 300_000; await f.controller.tick();
+        assert.equal(f.controller.getSnapshot().phase, 'unavailable');
+      }
+    }
+  });
+
+  test('a pre-expiry server answer keeps Staff covered and schedules exactly one fresh deadline read', async () => {
+    for (const settles of [true, false]) {
+      const deadline = 300_000;
+      const responses = [status(), status(deadline - 5, { state: 'warning', warningAt: iso(deadline - 60_000), idleExpiresAt: iso(deadline) })];
+      const f = fixture({ status: async () => {
+        const response = responses.shift();
+        if (!response) {
+          f.clock.value += 8;
+          return settles ? status(deadline + 8, { state: 'locked', reason: 'SESSION_IDLE_EXPIRED' })
+            : status(deadline - 5, { state: 'warning', warningAt: iso(deadline - 60_000), idleExpiresAt: iso(deadline) });
+        }
+        if (response.state === 'warning') f.clock.value += 8;
+        return response;
+      } });
+      await f.controller.resume(); f.clock.value = deadline;
+      await f.controller.tick();
+      assert.equal(f.controller.getSnapshot().phase, 'checking');
+      assert.equal(f.controller.nextCheckDelay(), 5);
+      await f.controller.tick();
+      assert.equal(f.controller.getSnapshot().phase, 'checking');
+      f.clock.value += 5;
+      await f.controller.tick();
+      assert.equal(f.controller.getSnapshot().phase, settles ? 'locked' : 'unavailable');
+      assert.equal(f.controller.nextCheckDelay(), null);
+      assert.equal(f.calls.activity.length, 0);
+      f.controller.dispose();
     }
   });
 
@@ -3958,6 +4232,95 @@ async function runStaffWorkspaceDatabaseChecks() {
           assert.equal(result.value.case, undefined);
         });
       });
+      await t.test('summary returns only current bounded case and membership counts, with grants rechecked after waits', async () => {
+        const { rows: cases } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
+        SELECT 2025,$1,gen_random_uuid() FROM generate_series(1,26) RETURNING id`, [recipient.userId]);
+        const [current, stale, revoked] = cases.map(row => row.id);
+        await db.query(`INSERT INTO tax_filing_case_support_grant
+        (tax_filing_case_id,staff_user_id,staff_revision,kind,granted_by_user_id,grant_reason)
+        VALUES ($1,$4,1,'primary',$5,'Synthetic current grant'),($2,$4,2,'primary',$5,'Synthetic stale grant'),
+          ($3,$4,1,'primary',$5,'Synthetic revoked grant')`, [current, stale, revoked, staff.userId, adminA.userId]);
+        const revoke = (connection, caseId) => connection.query(`UPDATE tax_filing_case_support_grant
+        SET revoked_at=clock_timestamp(),revoked_by_user_id=$2,revocation_reason='Synthetic revocation'
+        WHERE tax_filing_case_id=$1`, [caseId, adminA.userId]);
+        await revoke(db, revoked);
+        const staffSummary = conversationsShown => ({ viewer: { userId: staff.userId, sessionId: staff.sessionId },
+          activeMembers: null, pendingInvitations: null, conversationsShown });
+        assert.deepEqual(await api.summary(staff.headers), staffSummary(1));
+        assert.deepEqual(await api.summary(adminA.headers), {
+          viewer: { userId: adminA.userId, sessionId: adminA.sessionId },
+          ...await api.overview(adminA.headers), conversationsShown: 25,
+        });
+        const noCaseAccess = await person({ role: 'staff' });
+        assert.deepEqual(await api.summary(noCaseAccess.headers), { viewer: { userId: noCaseAccess.userId, sessionId: noCaseAccess.sessionId },
+          activeMembers: null, pendingInvitations: null, conversationsShown: null });
+
+        const target = { overview: true };
+        assert.deepEqual((await api.entry(adminA.headers, target)).overviewSummary, await api.summary(adminA.headers));
+        assert.deepEqual((await api.entry(staff.headers, target)).overviewSummary, staffSummary(1));
+        assert.equal((await api.entry(noCaseAccess.headers, target)).overviewSummary, undefined);
+        await denied(() => api.entry(adminA.headers, { overview: false }), 'INVALID_REQUEST');
+        await denied(() => api.entry(adminA.headers, { overview: true, members: true }), 'INVALID_REQUEST');
+        await denied(() => api.entry(adminA.headers, { overview: true, case: {} }), 'INVALID_REQUEST');
+
+        const failed = runtime.observe(() => api.entry(adminA.headers, target), ({ sql }, run) => {
+          if (/AS active_members/i.test(sql)) throw new Error('Synthetic summary unavailable');
+          return run();
+        });
+        const fallback = await failed.done;
+        assert.equal(fallback.ok, true, fallback.error?.message);
+        assert.equal(fallback.value.admission.viewer.sessionId, adminA.sessionId);
+        assert.equal(fallback.value.overviewSummary, undefined);
+        assert.ok(failed.queries.some(({ sql }) => /^rollback to savepoint/i.test(sql)));
+
+        const expiring = await person({ role: 'admin', founder: true });
+        await ageAdmin(expiring);
+        await db.query(`UPDATE sign_in_policy SET last_activity_at=clock_timestamp()-interval '29 minutes 57 seconds'
+          WHERE user_id=$1`, [expiring.userId]);
+        let foundCounts = false;
+        const delayed = runtime.observe(() => api.entry(expiring.headers, target), async ({ sql }, run) => {
+          const rows = await run();
+          if (/AS active_members/i.test(sql)) {
+            foundCounts = Number.isInteger(rows.rows[0]?.active_members);
+            await db.query(`SELECT pg_sleep(GREATEST(0,extract(epoch FROM last_activity_at
+              + interval '30 minutes' - clock_timestamp())) + 0.01) FROM sign_in_policy WHERE user_id=$1`, [expiring.userId]);
+          }
+          return rows;
+        });
+        const expired = await delayed.done;
+        assert.equal(expired.ok, true, expired.error?.message);
+        assert.equal(foundCounts, true);
+        assert.equal(expired.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
+        assert.equal(expired.value.admission, null);
+        assert.equal(expired.value.overviewSummary, undefined);
+
+        const gate = await db.connect();
+        let operation;
+        try {
+          await gate.query('BEGIN');
+          await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [current]);
+          operation = runtime.observe(() => api.summary(staff.headers));
+          const deadline = Date.now() + 4000; let blocked = false;
+          while (!blocked && Date.now() < deadline) {
+            for (const pid of operation.pids) {
+              if ((await db.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [gate.processID, pid])).rows[0].blocked) {
+                blocked = true;
+              }
+            }
+            if (!blocked) await delay(10);
+          }
+          assert.equal(blocked, true);
+          await revoke(gate, current);
+          await gate.query('COMMIT');
+        } finally {
+          try { await gate.query('ROLLBACK'); } finally { gate.release(); }
+        }
+        const result = await operation.done;
+        assert.equal(result.ok, false);
+        assert.equal(result.error.body.code, 'TAX_FILING_CASE_ACCESS_CHANGED');
+        assert.deepEqual(await api.summary(staff.headers), staffSummary(0));
+      });
+
       await t.test('invitation stores only hash; exact create replay has no recoverable delivery token', async () => {
         const input = { email: recipient.email, requestId: randomUUID(), canHandleCaseConversations: true };
         const issue = await api.invite(adminA.headers, input);
