@@ -123,7 +123,8 @@ async function runStaffPageChecks() {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const { Response } = globalThis;
       const names = ['staff-workspace/controller', 'staff-workspace/http-client', 'staff-session/controller', 'staff-session/http-client',
-        'tax-filing-cases/conversation-controller', 'tax-filing-cases/list-controller', 'tax-filing-cases/list-client', 'authentication/reauthentication-state'];
+        'tax-filing-cases/conversation-controller', 'tax-filing-cases/list-controller', 'tax-filing-cases/list-client', 'authentication/reauthentication-state',
+        '../lib/route-identifiers'];
       const sources = new Map(await Promise.all(names.map(async name => {
         const filename = path.join(app, 'src/features', `${name}.ts`);
         return [filename, ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions: {
@@ -824,6 +825,29 @@ async function runStaffPageChecks() {
         } finally { globalThis.fetch = original; }
       });
 
+      test('Case Staff notice pages accept only bounded exact metadata for the admitted viewer', () => {
+        const { readWorkspaceCaseStaffNotices, WorkspaceRequestError } = load()('staff-workspace/http-client');
+        const notice = { id: '0597cd38-1dd8-4b10-a345-a17068691da1',
+          taxFilingCaseId: '18399bb4-e9b7-427c-8891-000000000001', kind: 'assigned', createdAt: '2026-11-18T12:00:00.000Z' };
+        const page = { viewerUserId: 'synthetic-staff', viewerSessionId: 'synthetic-session', notices: [notice], nextAfterId: null };
+        for (const value of [page, { ...page, notices: [] }, { ...page, notices: [{ ...notice, kind: 'client-reply' }], nextAfterId: notice.id },
+          { ...page, notices: Array.from({ length: 25 }, () => ({ ...notice, id: randomUUID() })) }]) {
+          assert.deepEqual(readWorkspaceCaseStaffNotices(value), value);
+        }
+        const malformed = [null, [], {}, { ...page, recipientEmail: 'private@example.invalid' },
+          { ...page, viewerUserId: '' }, { ...page, viewerSessionId: 2 }, { ...page, nextAfterId: 'forged' },
+          { ...page, nextAfterId: notice.taxFilingCaseId }, { ...page, notices: null },
+          { ...page, notices: [notice, notice] },
+          { ...page, notices: Array.from({ length: 26 }, () => ({ ...notice, id: randomUUID() })) },
+          ...[{ ...notice, id: 'forged' }, { ...notice, taxFilingCaseId: '../private' }, { ...notice, kind: 'claim-approved' },
+            { ...notice, createdAt: 'yesterday' }, { ...notice, createdAt: '2026-02-31T12:00:00.000Z' },
+            { ...notice, body: 'Private reply body' }, { ...notice, clientEmail: 'private@example.invalid' },
+          ].map(value => ({ ...page, notices: [value] })),
+        ];
+        for (const value of malformed) assert.throws(() => readWorkspaceCaseStaffNotices(value),
+          error => error instanceof WorkspaceRequestError && error.statusCode === 502);
+      });
+
       test('general-only Staff admission remains independent of case work and rejects malformed management capability', async () => {
         const generalOnly = { ...admission('staff-a', false, false),
           capabilities: { caseConversations: false, manageCaseConversations: false,
@@ -848,6 +872,28 @@ async function runStaffPageChecks() {
             await assert.rejects(createWorkspaceClient().admission(), error => error.code === 'WORKSPACE_UNAVAILABLE');
           }
         } finally { globalThis.fetch = saved; }
+      });
+      test('a fresh admission after Case access ends preserves current General Support access', async () => {
+        const first = { ...admission(), capabilities: { caseConversations: true, manageCaseConversations: false,
+          generalSupport: true, manageGeneralSupport: false } };
+        const second = { ...first, capabilities: { ...first.capabilities, caseConversations: false } };
+        let reads = 0;
+        const f = fixture({ admission: async () => ++reads === 1 ? first : second });
+        await ready(f.controller);
+        await f.controller.loadConversations();
+        assert.equal(f.calls.length, 1);
+        const epoch = f.controller.getSnapshot().epoch;
+        await ready(f.controller);
+        const current = f.controller.getSnapshot();
+        assert.equal(reads, 2);
+        assert.equal(current.phase, 'active'); assert.equal(current.error, null);
+        assert.ok(current.epoch > epoch);
+        assert.equal(current.admission.capabilities.caseConversations, false);
+        assert.equal(current.admission.capabilities.generalSupport, true);
+        assert.deepEqual(f.controller.conversations.getSnapshot().rows, []);
+        await f.controller.loadConversations();
+        assert.equal(f.calls.length, 1, 'A Case-only revocation cannot start another protected Case read.');
+        f.controller.dispose();
       });
     });
 
@@ -1221,6 +1267,7 @@ async function runStaffPageChecks() {
 
     describe('Overview loading', async () => {
       const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+      const labelsSw = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/sw.json', import.meta.url), 'utf8'));
       const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
       const jsxRuntime = requireApp('react/jsx-runtime');
       const Button = () => null, component = () => null, Skeleton = () => null;
@@ -1237,10 +1284,17 @@ async function runStaffPageChecks() {
         });
         return loaded.exports;
       }
-      const [overviewSource, surfaceSource, workSource, supportNoticesSource] = await Promise.all([
+      const [overviewSource, surfaceSource, workSource, supportNoticesSource, noticeHttpSource, routeIdentifierSource] = await Promise.all([
         compileFeature('staff-workspace/overview.tsx'), compileFeature('staff-workspace/overview-surface.tsx'),
         compileFeature('staff-workspace/work.tsx'), compileFeature('staff-workspace/support-notices.tsx'),
+        compileFeature('staff-workspace/http-client.ts'), compileFeature('../lib/route-identifiers.ts'),
       ]);
+      const routeIdentifiers = loadFeature(routeIdentifierSource, {});
+      const noticeHttp = loadFeature(noticeHttpSource, {
+        '../staff-session/http-client': {}, '../tax-filing-cases/list-client': {},
+        '../../lib/route-identifiers': routeIdentifiers,
+      });
+      function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
       const skeletonDependencies = { 'react/jsx-runtime': jsxRuntime, '@/components/feedback/skeleton': { Skeleton } };
       const overviewSurface = loadFeature(surfaceSource, skeletonDependencies);
 
@@ -1267,14 +1321,18 @@ async function runStaffPageChecks() {
           }
         };
 
-        for (const [role, caseConversations, count] of [['admin', true, 3], ['staff', true, 1], ['staff', false, 0]]) {
+        for (const [role, caseConversations, generalSupport, count] of [
+          ['admin', true, true, 3], ['staff', true, true, 1], ['staff', true, false, 1],
+          ['staff', false, true, 0], ['staff', false, false, 0],
+        ]) {
           const admin = role === 'admin';
           const viewer = { fullName: 'Synthetic Staff', userId: 'current-user', sessionId: 'current-session' };
           const state = { phase: 'active', epoch: 1, admission: { membership: { role }, viewer,
-            capabilities: { caseConversations, generalSupport: true, manageGeneralSupport: admin } } };
+            capabilities: { caseConversations, generalSupport, manageGeneralSupport: generalSupport && admin } } };
           const bundled = count ? { viewer, activeMembers: admin ? 2 : null, pendingInvitations: admin ? 0 : null,
             conversationsShown: caseConversations ? 1 : null } : undefined;
           const GeneralSupportQueuePreview = () => null;
+          const StaffSupportNotices = () => null, StaffCaseNotices = () => null;
           const controller = {
             readEntryOverviewSummary: () => bundled,
             client: { request() { assert.fail('Bundled counts should not read the summary again.'); } },
@@ -1288,7 +1346,7 @@ async function runStaffPageChecks() {
             './http-client': {},
             './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
             './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview },
-            './support-notices': { StaffSupportNotices: component },
+            './support-notices': { StaffSupportNotices, StaffCaseNotices },
           });
           const overview = WorkspaceOverviewPage();
           assertSurface(overview, count);
@@ -1296,8 +1354,13 @@ async function runStaffPageChecks() {
           assert.equal(summary?.includes('—'), false, 'The admitted screen starts with the bundled counts.');
           if (caseConversations) assert.ok(find(overview.props.summary, node => node.type === 'strong' && node.props.children === 1));
           const queue = find(overview.props.actions, node => node.type === GeneralSupportQueuePreview);
-          assert.equal(queue.props.showLoadingSkeleton, false);
-          assert.equal(queue.props.queue, admin ? 'needsApproval' : 'myWork');
+          assert.equal(Boolean(queue), generalSupport);
+          if (queue) {
+            assert.equal(queue.props.showLoadingSkeleton, false);
+            assert.equal(queue.props.queue, admin ? 'needsApproval' : 'myWork');
+          }
+          assert.equal(Boolean(find(overview.props.actions, node => node.type === StaffSupportNotices)), generalSupport);
+          assert.equal(Boolean(find(overview.props.actions, node => node.type === StaffCaseNotices)), caseConversations);
         }
       });
 
@@ -1321,6 +1384,7 @@ async function runStaffPageChecks() {
             '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
             '@/features/tax-filing-cases/case-reference': {}, '@/features/tax-filing-cases/conversation-labels': {},
             '@/features/tax-filing-cases/list-labels': {}, '@/localization/navigation': { Link: component },
+            './http-client': noticeHttp,
             './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
           };
           const work = loadFeature(workSource, dependencies);
@@ -1329,7 +1393,8 @@ async function runStaffPageChecks() {
           const preview = work.GeneralSupportQueuePreview({ queue, showLoadingSkeleton: false });
           const notice = notices.StaffSupportNotices();
           assert.ok(preview.props['aria-busy']);
-          for (const pane of [preview, notice.type(notice.props)]) {
+          const noticeSection = notice.type(notice.props);
+          for (const pane of [preview, noticeSection.type(noticeSection.props)]) {
             assert.ok(find(pane, node => node.props?.role === 'status' && node.props.children === labels.common.loading));
             assert.equal(find(pane, node => node.type === work.WorkRowsSkeleton), null);
           }
@@ -1337,6 +1402,194 @@ async function runStaffPageChecks() {
           effects[0]();
           await setImmediate();
           assert.deepEqual(events, [expected]);
+        }
+      });
+
+      function noticeFixture({ locale = 'en', caseConversations = true, generalSupport = true, respond } = {}) {
+        const calls = [], events = [], instances = new Map();
+        const viewer = { userId: 'synthetic-staff', sessionId: 'synthetic-session' };
+        const state = { phase: 'active', epoch: 1, reauthenticationKey: null,
+          admission: { viewer, capabilities: { caseConversations, generalSupport } } };
+        const copy = locale === 'sw' ? labelsSw : labels;
+        let active;
+        const request = async (domain, operation, input, signal) => {
+          calls.push({ domain, operation, input, signal });
+          return respond ? respond(domain, operation, input, signal) : { viewerUserId: viewer.userId,
+            viewerSessionId: viewer.sessionId, notices: [], nextAfterId: null };
+        };
+        const controller = { getSnapshot: () => state,
+          recheckSession() { events.push('recheck'); }, refresh() { events.push('refresh'); }, denied() { events.push('denied'); },
+          client: { request: (...args) => request('case', ...args) } };
+        class GeneralSupportRequestError extends Error {
+          constructor(statusCode) { super('Synthetic General Support response'); this.statusCode = statusCode; }
+        }
+        const noticeModules = loadFeature(supportNoticesSource, {
+          'react/jsx-runtime': jsxRuntime,
+          react: {
+            useState(value) {
+              const i = active.cursor++, owner = active;
+              owner.slots[i] ??= { value: typeof value === 'function' ? value() : value };
+              return [owner.slots[i].value, next => { owner.slots[i].value = typeof next === 'function' ? next(owner.slots[i].value) : next; }];
+            },
+            useEffect(run, deps) {
+              const i = active.cursor++, owner = active;
+              if (owner.slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              owner.slots[i] = deps;
+              owner.effects.push(() => { owner.cleanups[i]?.(); owner.cleanups[i] = run(); });
+            },
+          },
+          '@/components/controls/button': { Button }, '@/components/formatting/timestamp': { Timestamp: component },
+          '@/features/general-support/http-client': { GeneralSupportRequestError,
+            createGeneralSupportClient: () => ({ request: (...args) => request('general', ...args) }) },
+          '@/features/tax-filing-cases/case-reference': { CaseReference: component },
+          '@/localization/navigation': { Link: component },
+          './context': { useWorkspace: () => ({ state, controller, labels: copy, locale }) }, './http-client': noticeHttp,
+        });
+        function unmount(domain) {
+          instances.get(domain)?.cleanups.forEach(cleanup => cleanup?.()); instances.delete(domain);
+        }
+        return { calls, events, state, viewer, copy, GeneralSupportRequestError,
+          render(domain) {
+            const wrapper = domain === 'case' ? noticeModules.StaffCaseNotices() : noticeModules.StaffSupportNotices();
+            const root = wrapper.type(wrapper.props);
+            if (!root) { unmount(domain); return root; }
+            if (instances.get(domain)?.key !== root.key) unmount(domain);
+            if (!instances.has(domain)) instances.set(domain, { key: root.key, slots: [], effects: [], cleanups: [], cursor: 0 });
+            active = instances.get(domain); active.cursor = 0;
+            const tree = root.type(root.props);
+            active.effects.splice(0).forEach(run => run());
+            return tree;
+          },
+          dispose() { for (const domain of [...instances.keys()]) unmount(domain); },
+        };
+      }
+      const caseNoticeId = 'a1111111-1111-4111-8111-111111111111';
+      const generalNoticeId = 'b2222222-2222-4222-8222-222222222222';
+      const caseRecordId = 'c3333333-3333-4333-8333-333333333333';
+      const generalRecordId = 'd4444444-4444-4444-8444-444444444444';
+      const noticeRecord = (domain, extra = {}) => ({ id: domain === 'case' ? caseNoticeId : generalNoticeId,
+        ...(domain === 'case' ? { taxFilingCaseId: caseRecordId } : { ticketId: generalRecordId, claimId: null }),
+        kind: 'assigned', createdAt: '2026-11-18T12:00:00.000Z', ...extra });
+      const noticePage = (domain, extra = {}) => ({ viewerUserId: 'synthetic-staff', viewerSessionId: 'synthetic-session',
+        notices: [noticeRecord(domain)], nextAfterId: null, ...extra });
+      const noticeButton = (tree, label) => find(tree, node => node.type === Button && node.props.children === label);
+
+      test('Case-only Staff notices use their own EN/SW labels and Case conversation links', async () => {
+        assert.notEqual(labels.caseNotices.title, labels.supportNotices.title);
+        assert.notEqual(labelsSw.caseNotices.title, labelsSw.supportNotices.title);
+        for (const locale of ['en', 'sw']) {
+          const f = noticeFixture({ locale, generalSupport: false, respond: async domain => noticePage(domain, {
+            notices: [noticeRecord(domain), noticeRecord(domain, { id: generalNoticeId, kind: 'client-reply' })],
+          }) });
+          assert.equal(f.render('general'), null);
+          assert.ok(f.render('case').props['aria-busy']);
+          await setImmediate();
+          const tree = f.render('case');
+          assert.equal(tree.props['aria-busy'], false);
+          assert.ok(find(tree, node => node.type === 'h3' && node.props.children === f.copy.caseNotices.title));
+          for (const kind of ['assigned', 'client-reply']) {
+            const link = find(tree, node => node.type === component && node.props.href
+              && JSON.stringify(node.props.children).includes(f.copy.caseNotices[kind]));
+            assert.ok(link, `${locale} has the ${kind} label`);
+            assert.equal(typeof link.props.href === 'string' ? link.props.href : link.props.href.pathname,
+              `/staff/work/conversations/${caseRecordId}`);
+          }
+          assert.deepEqual(f.calls.map(({ domain, operation, input }) => ({ domain, operation, input })),
+            [{ domain: 'case', operation: 'listCaseStaffNotices', input: { limit: 10 } }]);
+          f.dispose();
+        }
+      });
+
+      test('Case and General Support notices keep independent refresh and pagination cursors', async () => {
+        const f = noticeFixture({ respond: async (domain, _operation, input) => noticePage(domain, input.afterId
+          ? { notices: [noticeRecord(domain, { id: domain === 'case' ? caseRecordId : generalRecordId })] }
+          : { nextAfterId: domain === 'case' ? caseNoticeId : generalNoticeId }) });
+        for (const domain of ['case', 'general']) f.render(domain);
+        await setImmediate();
+        const generalBefore = f.render('general');
+        noticeButton(f.render('case'), f.copy.common.loadMore).props.onClick();
+        f.render('case'); await setImmediate();
+        assert.equal(find(f.render('case'), node => node.type === 'ul').props.children.length, 2);
+        assert.equal(find(f.render('general'), node => node.type === 'ul').props.children.length, 1);
+        assert.equal(noticeButton(generalBefore, f.copy.common.loadMore).props.disabled, false);
+        noticeButton(f.render('general'), f.copy.common.loadMore).props.onClick();
+        f.render('general'); await setImmediate();
+        noticeButton(f.render('case'), f.copy.common.refresh).props.onClick();
+        assert.equal(find(f.render('case'), node => node.type === 'ul'), null, 'Refresh conceals the previous Case page.');
+        await setImmediate();
+        assert.equal(find(f.render('general'), node => node.type === 'ul').props.children.length, 2);
+        assert.deepEqual(f.calls.map(({ domain, input }) => ({ domain, input })), [
+          { domain: 'case', input: { limit: 10 } }, { domain: 'general', input: { limit: 10 } },
+          { domain: 'case', input: { limit: 10, afterId: caseNoticeId } },
+          { domain: 'general', input: { limit: 10, afterId: generalNoticeId } }, { domain: 'case', input: { limit: 10 } },
+        ]);
+        f.dispose();
+      });
+
+      test('A repeated notice cursor preserves the prior page and offers a scoped retry', async () => {
+        for (const domain of ['case', 'general']) {
+          const cursor = domain === 'case' ? caseNoticeId : generalNoticeId;
+          const f = noticeFixture({ respond: async current => noticePage(current, { nextAfterId: cursor }) });
+          f.render(domain); await setImmediate();
+          noticeButton(f.render(domain), f.copy.common.loadMore).props.onClick();
+          f.render(domain); await setImmediate();
+          const tree = f.render(domain);
+          assert.ok(find(tree, node => node.props?.role === 'alert'));
+          assert.equal(find(tree, node => node.type === 'ul').props.children.length, 1);
+          assert.equal(noticeButton(tree, f.copy.common.loadMore).props.disabled, false);
+          assert.deepEqual(f.events, []);
+          f.dispose();
+        }
+      });
+
+      test('Notice responses for another viewer or native session are denied before display', async () => {
+        for (const domain of ['case', 'general']) for (const mismatch of [
+          { viewerUserId: 'another-staff' }, { viewerSessionId: 'prior-session' },
+        ]) {
+          const f = noticeFixture({ respond: async current => noticePage(current, mismatch) });
+          f.render(domain); await setImmediate();
+          assert.deepEqual(f.events, ['denied']);
+          assert.equal(find(f.render(domain), node => node.type === 'ul'), null);
+          f.dispose();
+        }
+      });
+
+      test('Concealment, changed admission and epoch discard pending notices before a fresh read', async () => {
+        for (const domain of ['case', 'general']) for (const change of [
+          state => { state.phase = 'concealed'; }, state => { state.reauthenticationKey = 2; },
+          state => { state.epoch++; }, state => { state.admission.viewer = { ...state.admission.viewer, userId: 'another-staff' }; },
+          state => { state.admission.viewer = { ...state.admission.viewer, sessionId: 'next-session' }; },
+          state => { state.admission.capabilities[domain === 'case' ? 'caseConversations' : 'generalSupport'] = false; },
+        ]) {
+          const pending = deferred(), f = noticeFixture({ respond: () => pending.promise });
+          f.render(domain); await setImmediate();
+          assert.equal(f.calls.length, 1);
+          change(f.state);
+          pending.resolve(noticePage(domain)); await setImmediate();
+          assert.deepEqual(f.events, [], 'A superseded response cannot change current admission.');
+          assert.equal(find(f.render(domain), node => node.type === 'ul'), null);
+          f.dispose();
+          assert.equal(f.calls[0].signal.aborted, true);
+        }
+      });
+
+      test('Notice 401 rechecks native access; Case 403 refreshes admission without denying General Support', async () => {
+        for (const domain of ['case', 'general']) for (const status of [401, 403]) {
+          let f;
+          f = noticeFixture({ respond: async current => {
+            if (current !== domain) return noticePage(current);
+            throw current === 'case' ? new noticeHttp.WorkspaceRequestError('FORBIDDEN', status)
+              : new f.GeneralSupportRequestError(status);
+          } });
+          for (const current of ['case', 'general']) f.render(current);
+          await setImmediate();
+          assert.deepEqual(f.events, [status === 401 ? 'recheck' : domain === 'case' ? 'refresh' : 'denied']);
+          if (domain === 'case' && status === 403) {
+            f.state.admission.capabilities.caseConversations = false;
+            assert.equal(f.render('case'), null);
+            assert.ok(find(f.render('general'), node => node.type === 'ul'), 'General Support survives the fresh Case-only denial.');
+          }
+          f.dispose();
         }
       });
 
@@ -1361,7 +1614,7 @@ async function runStaffPageChecks() {
           './http-client': { WorkspaceRequestError },
           './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
           './overview-surface': overviewSurface, './work': { GeneralSupportQueuePreview: component },
-          './support-notices': { StaffSupportNotices: component },
+          './support-notices': { StaffSupportNotices: component, StaffCaseNotices: component },
         });
         WorkspaceOverviewPage();
         await setImmediate();
@@ -4040,6 +4293,20 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(dto.capabilities.caseConversations, true);
         assert.equal(dto.capabilities.manageCaseConversations, false);
       });
+      await t.test('Case notice input rejects foreign fields and malformed bounds before admission or the Case read', async () => {
+        for (const input of [null, [], { operation: 'listStaffNotices' }, { viewerUserId: adminA.userId },
+          { viewerSessionId: adminA.sessionId }, { ticketId: randomUUID() }, { after: randomUUID() },
+          { limit: null }, { limit: 0 }, { limit: 26 }, { limit: 1.5 }, { limit: '10' },
+          { afterId: null }, { afterId: '' }, { afterId: 'forged' }, { afterId: randomUUID(), limit: 10, role: 'admin' },
+        ]) {
+          const observed = runtime.observe(() => api.listCaseStaffNotices(adminA.headers, input));
+          const result = await observed.done;
+          assert.equal(result.ok, false);
+          assert.equal(result.error.statusCode, 400);
+          assert.equal(result.error.body.code, 'INVALID_REQUEST');
+          assert.deepEqual(observed.queries, [], 'Invalid notice input cannot open a native-session or domain read.');
+        }
+      });
       await t.test('Admin Members entry matches the first directory page and falls back on a projection failure', async () => {
         const target = { members: true };
         const standard = await api.listMembers(adminA.headers, { limit: 50 });
@@ -5061,7 +5328,7 @@ async function runStaffWorkspaceHttpChecks() {
         };
         return { saved: name };
       };
-      const service = Object.fromEntries(['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'invite', 'resendInvitation',
+      const service = Object.fromEntries(['admission', 'entry', 'overview', 'summary', 'listCaseStaffNotices', 'listMembers', 'listInvitations', 'invite', 'resendInvitation',
         'cancelInvitation', 'invitationStatus', 'acceptInvitation', 'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval',
         'respondToAdminRemoval'].map(name => [name, call(name)]));
       const workspace = evaluate('src/server/staff-workspace/http-handler.ts', configuration, name => {
@@ -5151,10 +5418,11 @@ async function runStaffWorkspaceHttpChecks() {
         assert.deepEqual(f.state.calls, [{ name: 'entry', cookie: 'synthetic-native-cookie=opaque', input }]);
       });
       test(`${profile}: actual workspace entry dispatches domain operations without a production-only closure`, async () => {
-        for (const operation of ['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'cancelInvitation', 'invitationStatus', 'acceptInvitation',
+        for (const operation of ['admission', 'entry', 'overview', 'summary', 'listCaseStaffNotices', 'listMembers', 'listInvitations', 'cancelInvitation', 'invitationStatus', 'acceptInvitation',
           'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval']) {
           const f = fixture(profile), input = ['admission', 'entry', 'overview', 'summary'].includes(operation) ? {}
-            : operation === 'invitationStatus' ? { token } : { requestId: signInId };
+            : operation === 'invitationStatus' ? { token } : operation === 'listCaseStaffNotices'
+              ? { limit: 10, afterId: signInId } : { requestId: signInId };
           const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation, input } }));
           assert.equal(response.status, 200); assert.deepEqual(await response.json(), { data: { saved: operation } });
           assert.deepEqual(f.state.calls, [{ name: operation, cookie: 'synthetic-native-cookie=opaque', input }]);
@@ -5276,6 +5544,14 @@ async function runStaffWorkspaceHttpChecks() {
       ]) {
         const f = fixture(), response = await f.entries[surface].POST(request('local', surface, options));
         assert.equal(response.status, status); assert.deepEqual(f.state.calls, []); privateResponse(response);
+      }
+      for (const body of [
+        { operation: 'listCaseStaffNotices', input: {}, actorUserId: 'forged' },
+        { operation: 'listCaseStaffNotices', input: [], viewerSessionId: 'forged' },
+        { operation: 'listCaseStaffNotices', input: null },
+      ]) {
+        const f = fixture(), response = await f.entries.workspace.POST(request('local', 'workspace', { body }));
+        assert.equal(response.status, 400); assert.deepEqual(f.state.calls, []); privateResponse(response);
       }
     });
     test('private import/factory and unhandled service failures return fixed unavailable responses', async () => {

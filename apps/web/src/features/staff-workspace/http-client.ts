@@ -1,4 +1,5 @@
-import type { WorkspaceAdmission, WorkspaceEntry, WorkspaceEntryTarget } from '@/server/staff-workspace/contracts';
+import type { WorkspaceAdmission, WorkspaceCaseStaffNoticePage, WorkspaceEntry, WorkspaceEntryTarget } from '@/server/staff-workspace/contracts';
+import { isUuid } from '../../lib/route-identifiers';
 import { readStaffSessionStatus } from '../staff-session/http-client';
 import { readConversationListResponse } from '../tax-filing-cases/list-client';
 
@@ -8,6 +9,26 @@ export class WorkspaceRequestError extends Error {
   }
 
   get statusCode() { return this.status; }
+}
+
+export function readWorkspaceCaseStaffNotices(value: unknown): WorkspaceCaseStaffNoticePage {
+  const invalid = () => { throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502); };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid();
+  const page = value as Partial<WorkspaceCaseStaffNoticePage>;
+  if (Object.keys(page).sort().join(',') !== 'nextAfterId,notices,viewerSessionId,viewerUserId'
+    || typeof page.viewerUserId !== 'string' || !page.viewerUserId || typeof page.viewerSessionId !== 'string' || !page.viewerSessionId
+    || !Array.isArray(page.notices) || page.notices.length > 25
+    || page.notices.some(notice => !notice || typeof notice !== 'object' || Array.isArray(notice)
+      || Object.keys(notice).sort().join(',') !== 'createdAt,id,kind,taxFilingCaseId'
+      || typeof notice.id !== 'string' || !isUuid(notice.id)
+      || typeof notice.taxFilingCaseId !== 'string' || !isUuid(notice.taxFilingCaseId)
+      || !['assigned', 'client-reply'].includes(notice.kind)
+      || typeof notice.createdAt !== 'string' || notice.createdAt.length > 40 || !Number.isFinite(Date.parse(notice.createdAt))
+      || new Date(notice.createdAt).toISOString() !== notice.createdAt)
+    || new Set(page.notices.map(notice => notice.id)).size !== page.notices.length
+    || !(page.nextAfterId === null || typeof page.nextAfterId === 'string' && isUuid(page.nextAfterId)
+      && page.nextAfterId === page.notices.at(-1)?.id)) return invalid();
+  return page as WorkspaceCaseStaffNoticePage;
 }
 
 function validSummaryCount(value: number | null, allowed: boolean, maximum = Number.MAX_SAFE_INTEGER) {

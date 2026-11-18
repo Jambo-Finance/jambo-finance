@@ -5,7 +5,7 @@ import type { InvitationIssue } from './contracts';
 import { createStaffWorkspaceServices, type StaffWorkspaceServices } from './services';
 
 const maximumBytes = 8192;
-const operations = ['admission', 'entry', 'overview', 'summary', 'listMembers', 'listInvitations', 'invite',
+const operations = ['admission', 'entry', 'overview', 'summary', 'listCaseStaffNotices', 'listMembers', 'listInvitations', 'invite',
   'resendInvitation', 'cancelInvitation', 'invitationStatus', 'acceptInvitation', 'revokeStaff',
   'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval'] as const;
 type Operation = typeof operations[number];

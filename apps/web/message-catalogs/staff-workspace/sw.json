@@ -22,6 +22,13 @@
     "staffInvitations": "Mialiko ya wafanyakazi",
     "permissions": "Ruhusa"
   },
+  "caseNotices": {
+    "title": "Taarifa za mazungumzo ya majalada",
+    "empty": "Bado hakuna taarifa mpya za mazungumzo ya majalada.",
+    "unavailable": "Hatukuweza kupakia taarifa za mazungumzo ya majalada.",
+    "assigned": "Umepewa jukumu la mazungumzo ya jalada",
+    "client-reply": "Jibu jipya kutoka kwa mteja"
+  },
   "preparation": {
     "title": "Kuandaa ritani za tax",
     "available": "Majalada yaliyo tayari kuchukuliwa",

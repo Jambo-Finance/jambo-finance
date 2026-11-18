@@ -8,7 +8,7 @@ import { auditEvent } from '../../database/audit-events';
 import { staffAccess } from '../../database/staff-access';
 import { workspaceMembership, workspaceInvitation, workspaceAdminRemoval, workspaceEvent } from '../../database/staff-workspace';
 import { databaseNow, hasRetainedFounderEvidence, lockWorkspaceCaseEligibility, readOverviewCounts, readWorkspaceAdmission, readWorkspaceEntry, readWorkspaceMembersPage, readWorkspaceSummary, withWorkspaceActor, withWorkspaceRead, withWorkspaceSessionRead, type WorkspaceContext, type WorkspaceTransaction } from './access';
-import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceOverview, WorkspaceSummary } from './contracts';
+import type { AdminRemoval, Invitation, InvitationIssue, InvitationStatus, WorkspaceCaseStaffNoticePage, WorkspaceOverview, WorkspaceSummary } from './contracts';
 import { email, fail, hash, object, payloadHash, revision, text, uuid } from './validation';
 
 const invitationLifetimeMs = 48 * 60 * 60 * 1000;
@@ -112,6 +112,27 @@ export function createStaffWorkspaceServices() {
         const summary = await readWorkspaceSummary(transaction, binding, membership, eligibility, session.assertCurrent);
         await session.assertCurrent();
         return summary;
+      });
+    },
+
+    async listCaseStaffNotices(headers: Headers, value: unknown = {}): Promise<WorkspaceCaseStaffNoticePage> {
+      const input = object(value, ['afterId', 'limit']);
+      const limit = input.limit === undefined ? 10 : input.limit;
+      if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 25) fail('INVALID_REQUEST', 'BAD_REQUEST');
+      const afterId = input.afterId === undefined ? undefined : uuid(input.afterId);
+      return withWorkspaceRead(headers, async ({ transaction, binding, membership, session }) => {
+        await session.assertCurrent();
+        const eligibility = await lockWorkspaceCaseEligibility(transaction, binding.userId);
+        if (!eligibility) fail('WORKSPACE_REQUIRED');
+        const { readWorkspaceCaseStaffNotices } = await import('../tax-filing-cases/staff-notices');
+        const result = await readWorkspaceCaseStaffNotices({
+          transaction, actor: binding,
+          async assertSessionAccess() { await session.assertCurrent(); },
+        }, eligibility, { role: membership.role, revision: membership.revision }, {
+          limit, ...(afterId ? { afterId } : {}),
+        });
+        await session.assertCurrent();
+        return result;
       });
     },
 

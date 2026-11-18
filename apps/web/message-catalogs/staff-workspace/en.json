@@ -22,6 +22,13 @@
     "staffInvitations": "Staff invitations",
     "permissions": "Permissions"
   },
+  "caseNotices": {
+    "title": "Case conversation updates",
+    "empty": "No case conversation updates yet.",
+    "unavailable": "We could not load case conversation updates.",
+    "assigned": "Case conversation assigned to you",
+    "client-reply": "New client reply"
+  },
   "preparation": {
     "title": "Tax preparation",
     "available": "Available cases",

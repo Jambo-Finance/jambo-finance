@@ -5,20 +5,34 @@ import { Button } from '@/components/controls/button';
 import { Timestamp } from '@/components/formatting/timestamp';
 import type { StaffNotice, StaffNoticePage } from '@/features/general-support/contracts';
 import { createGeneralSupportClient, GeneralSupportRequestError } from '@/features/general-support/http-client';
+import { CaseReference } from '@/features/tax-filing-cases/case-reference';
 import { Link } from '@/localization/navigation';
+import type { WorkspaceCaseStaffNotice } from '@/server/staff-workspace/contracts';
 import { useWorkspace } from './context';
+import { readWorkspaceCaseStaffNotices, WorkspaceRequestError } from './http-client';
 
-type NoticeList = { notices: StaffNotice[]; nextAfterId: string | null; error: boolean };
+type NoticeDomain = 'general' | 'case';
+type NoticeList = { notices: (StaffNotice | WorkspaceCaseStaffNotice)[]; nextAfterId: string | null; error: boolean };
 
 export function StaffSupportNotices() {
-  const { state } = useWorkspace();
-  const { epoch, admission } = state;
-  if (state.phase !== 'active' || state.reauthenticationKey !== null || !admission?.capabilities.generalSupport) return null;
-  const { userId, sessionId } = admission.viewer;
-  return <NoticeListSection key={JSON.stringify([epoch, userId, sessionId])} epoch={epoch} userId={userId} sessionId={sessionId} />;
+  return <StaffNotices domain='general' />;
 }
 
-function NoticeListSection({ epoch, userId, sessionId }: { epoch: number; userId: string; sessionId: string }) {
+export function StaffCaseNotices() {
+  return <StaffNotices domain='case' />;
+}
+
+function StaffNotices({ domain }: { domain: NoticeDomain }) {
+  const { state } = useWorkspace();
+  const { epoch, admission } = state;
+  const allowed = domain === 'general' ? admission?.capabilities.generalSupport : admission?.capabilities.caseConversations;
+  if (state.phase !== 'active' || state.reauthenticationKey !== null || !allowed || !admission) return null;
+  const { userId, sessionId } = admission.viewer;
+  return <NoticeListSection key={JSON.stringify([domain, epoch, userId, sessionId])} domain={domain}
+    epoch={epoch} userId={userId} sessionId={sessionId} />;
+}
+
+function NoticeListSection({ domain, epoch, userId, sessionId }: { domain: NoticeDomain; epoch: number; userId: string; sessionId: string }) {
   const { controller, labels, locale } = useWorkspace();
   const [query, setQuery] = useState<{ version: number; afterId?: string }>({ version: 0 });
   const [result, setResult] = useState<(NoticeList & { version: number }) | null>(null);
@@ -26,34 +40,42 @@ function NoticeListSection({ epoch, userId, sessionId }: { epoch: number; userId
     const abort = new AbortController();
     const current = () => {
       const snapshot = controller.getSnapshot();
+      const capabilities = snapshot.admission?.capabilities;
       return !abort.signal.aborted && snapshot.epoch === epoch && snapshot.phase === 'active'
-        && snapshot.reauthenticationKey === null && snapshot.admission?.capabilities.generalSupport
-        && snapshot.admission.viewer.userId === userId && snapshot.admission.viewer.sessionId === sessionId;
+        && snapshot.reauthenticationKey === null && (domain === 'general' ? capabilities?.generalSupport : capabilities?.caseConversations)
+        && snapshot.admission?.viewer.userId === userId && snapshot.admission.viewer.sessionId === sessionId;
     };
     const { afterId, version } = query;
     async function load() {
       try {
-        const page = await createGeneralSupportClient().request<StaffNoticePage>('listStaffNotices',
-          { limit: 10, ...(afterId ? { afterId } : {}) }, abort.signal);
+        const input = { limit: 10, ...(afterId ? { afterId } : {}) };
+        const page = domain === 'general'
+          ? await createGeneralSupportClient().request<StaffNoticePage>('listStaffNotices', input, abort.signal)
+          : readWorkspaceCaseStaffNotices(await controller.client.request<unknown>('listCaseStaffNotices', input, abort.signal, locale));
         if (!current()) return;
         if (page.viewerUserId !== userId || page.viewerSessionId !== sessionId) { controller.denied(); return; }
-        if (afterId && page.nextAfterId === afterId) throw new Error('Support update cursor did not advance.');
+        if (afterId && page.nextAfterId === afterId) throw new Error('The notice cursor did not advance.');
         setResult(previous => ({ version, notices: afterId && previous ? [...previous.notices, ...page.notices] : page.notices,
           nextAfterId: page.nextAfterId, error: false }));
       } catch (error) {
         if (!current()) return;
-        if (error instanceof GeneralSupportRequestError && error.statusCode === 401) { void controller.recheckSession(); return; }
-        if (error instanceof GeneralSupportRequestError && error.statusCode === 403) { controller.denied(); return; }
+        const status = error instanceof GeneralSupportRequestError || error instanceof WorkspaceRequestError ? error.statusCode : undefined;
+        if (status === 401) { void controller.recheckSession(); return; }
+        if (status === 403) {
+          if (domain === 'case') void controller.refresh();
+          else controller.denied();
+          return;
+        }
         setResult(previous => ({ version, notices: afterId ? previous?.notices ?? [] : [],
           nextAfterId: afterId ?? null, error: true }));
       }
     }
     queueMicrotask(() => { if (current()) void load(); });
     return () => abort.abort();
-  }, [controller, epoch, query, sessionId, userId]);
+  }, [controller, domain, epoch, locale, query, sessionId, userId]);
   const loading = result?.version !== query.version;
   const visible = loading && !query.afterId ? null : result;
-  const copy = labels.supportNotices;
+  const copy = domain === 'general' ? labels.supportNotices : labels.caseNotices;
   return <section className='workspace-work-section' aria-busy={loading}>
     <div className='workspace-work-section-heading'>
       <h3>{copy.title}</h3>
@@ -64,9 +86,10 @@ function NoticeListSection({ epoch, userId, sessionId }: { epoch: number; userId
       {visible.notices.length > 0 ? <ul className='workspace-work-rows'>
         {visible.notices.map(notice => <li key={notice.id} className='workspace-task'>
           <Link className='workspace-link' href={{
-            pathname: `/staff/work/general-support/${notice.ticketId}`,
-            ...(notice.kind === 'claim-requested' ? { query: { queue: 'needsApproval' } } : {}),
-          }}>{copy[notice.kind]}</Link>
+            pathname: 'ticketId' in notice ? `/staff/work/general-support/${notice.ticketId}` : `/staff/work/conversations/${notice.taxFilingCaseId}`,
+            ...('ticketId' in notice && notice.kind === 'claim-requested' ? { query: { queue: 'needsApproval' } } : {}),
+          }}>{'ticketId' in notice ? labels.supportNotices[notice.kind] : <span>{labels.caseNotices[notice.kind]} · <span className='whitespace-nowrap'>
+            <CaseReference value={notice.taxFilingCaseId} /></span></span>}</Link>
           <span className='workspace-muted'><Timestamp value={notice.createdAt} locale={locale} /></span>
         </li>)}
       </ul> : !visible.error && <p className='workspace-muted'>{copy.empty}</p>}

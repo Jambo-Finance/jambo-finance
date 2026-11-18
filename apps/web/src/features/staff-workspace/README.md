@@ -95,6 +95,45 @@ receipt, measured profile and current commit status.
   Backend membership/action checks authorize every operation; link visibility
   never replaces those checks.
 
+### Case conversation updates
+
+`listCaseStaffNotices` delegates to the Case-owned read on the locked Workspace
+transaction. It defaults to 10 notices, caps pages at 25 and accepts only an
+optional UUID `afterId` and a limit. The Case service checks the current
+recipient, membership revision, Staff eligibility and conversation grant. Staff
+checks the native session before and after the read. Responses expose notice
+ID, case ID, kind and time, without a message body or taxpayer details.
+
+The browser validates the exact response and its viewer/session, then checks
+the current admission epoch before showing results. Concealment aborts reads
+and removes the section. A Case 403 refreshes Workspace admission, so losing
+Case access can leave authorized General Support available. A 401 rechecks the
+session. These sections use an accessible loading status within Overview and
+add no second visible skeleton.
+
+`CASE_STAFF_NOTICES_ENABLED` stays off in the development app until its
+separate schema, permissions and activation checks are approved. The off path
+returns an authorized empty page before touching the new table. Delivery uses
+its own flag and Case-owned worker checks; UI integration does not enable mail.
+Run `pnpm test staff workspace`, `pnpm test staff workspace-http` and
+`pnpm test staff workspace-db` for parser, current-session, capability,
+pagination and facade checks. These checks use fake responses or disposable
+local PostgreSQL. They do not measure development Neon or prove mail delivery.
+
+November 18 scoped-checkpoint verification passed 62 Workspace, 24 mounted
+HTTP and 49 disposable-database checks. The database run used real PostgreSQL
+18.6 in a network-disabled local Docker container after the native fixture hit
+macOS's shared-memory limit. The existing adapter preserved UNIX-socket identity
+and transaction checks. Six rendered phone/desktop profiles passed 20 Case
+Refresh attempts each with fake 60 ms API responses and 66.0–81.9 ms p95.
+Both themes, EN/SW links and additional 320/768 px captures passed. Each profile
+also concealed content on one genuine hidden-tab return and restored it after
+fresh admission; one attempt does not establish a return p95. Native API/Neon
+timing remains unverified. The
+[scoped browser receipt](../../../../../docs/output/.tmp/staff-case-notices.ki8hsdqv/commit-checks/browser-result.json)
+and [named-suite checks](../../../../../docs/output/.tmp/staff-case-notices.ki8hsdqv/commit-checks/staff-candidate-checks.json)
+record conditions, counts and limits.
+
 Current founders/Workspace Admins warn after29 minutes and lock after30; ordinary
 Staff warns after4 and locks after5, and clients warn after14 and lock after15.
 The eight-hour absolute lifetime and separate five-minute sensitive-action

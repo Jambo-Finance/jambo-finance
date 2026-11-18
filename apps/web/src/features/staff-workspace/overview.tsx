@@ -8,7 +8,7 @@ import type { WorkspaceSummary } from '@/server/staff-workspace/contracts';
 import { WorkspaceRequestError } from './http-client';
 import { useWorkspace, workspaceError } from './context';
 import { GeneralSupportQueuePreview } from './work';
-import { StaffSupportNotices } from './support-notices';
+import { StaffCaseNotices, StaffSupportNotices } from './support-notices';
 import { WorkspaceOverviewSurface } from './overview-surface';
 
 export function WorkspaceOverviewPage() {
@@ -61,6 +61,7 @@ export function WorkspaceOverviewPage() {
     </>}
     actions={<section className='workspace-ledger'><h2>{labels.overview.nextActions}</h2>
       {hasGeneralSupport && <StaffSupportNotices />}
+      {hasCaseWork && <StaffCaseNotices />}
       {hasGeneralSupport && <GeneralSupportQueuePreview
         queue={state.admission?.capabilities.manageGeneralSupport ? 'needsApproval' : 'myWork'} showLoadingSkeleton={false} />}
       {hasCaseWork && <div className='workspace-task'><strong>{labels.nav.caseConversations}</strong><Link href='/staff/work/conversations' className='workspace-link'>{labels.overview.viewConversations}</Link></div>}

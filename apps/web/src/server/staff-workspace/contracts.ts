@@ -41,6 +41,18 @@ export type WorkspaceSummary = {
   pendingInvitations: number | null;
   conversationsShown: number | null;
 };
+export type WorkspaceCaseStaffNotice = {
+  id: string;
+  taxFilingCaseId: string;
+  kind: 'assigned' | 'client-reply';
+  createdAt: string;
+};
+export type WorkspaceCaseStaffNoticePage = {
+  viewerUserId: string;
+  viewerSessionId: string;
+  notices: WorkspaceCaseStaffNotice[];
+  nextAfterId: string | null;
+};
 export type WorkspaceOverview = { activeMembers: number; pendingInvitations: number };
 export type Invitation = {
   id: string; email: string; role: 'staff'; state: 'pending' | 'accepted' | 'cancelled' | 'expired';
