@@ -35,7 +35,7 @@ export function buildGeneralSupportGrantStatements(role, { staffNotices = false,
       ON TABLE "public"."staff_push_subscription" TO ${quoted}`);
   }
   if (staffDelivery) {
-    const intent = '"id", "notice_id", "test_request_id", "channel", "subscription_id", "recipient_email", "locale"';
+    const intent = '"id", "notice_id", "notice_scope", "test_request_id", "channel", "subscription_id", "recipient_email", "locale"';
     statements.push(`GRANT SELECT (${intent}, "created_at") ON TABLE "public"."staff_notice_delivery" TO ${quoted}`);
     statements.push(`GRANT INSERT (${intent}) ON TABLE "public"."staff_notice_delivery" TO ${quoted}`);
   }

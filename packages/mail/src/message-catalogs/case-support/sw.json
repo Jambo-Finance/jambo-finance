@@ -7,5 +7,15 @@
   "referenceLabel": "Rejea ya jalada",
   "cta": "Fungua mazungumzo ya jalada",
   "advisory": "Soma na jibu ujumbe ndani ya Jambo Finance.",
-  "footer": "Timu ya Jambo Finance."
+  "footer": "Timu ya Jambo Finance.",
+  "staffNotices": {
+    "assigned": {
+      "subject": "Jukumu jipya la kusaidia katika jalada la tax",
+      "intro": "Umepewa jukumu la kusaidia kwenye mazungumzo ya jalada la tax."
+    },
+    "client-reply": {
+      "subject": "Jibu jipya la mteja katika mazungumzo ya jalada",
+      "intro": "Mteja amejibu kwenye mazungumzo ya jalada uliyopangiwa kuyashughulikia. Fungua mazungumzo kwenye sehemu ya kazi ya wafanyakazi ili usome ujumbe na kujibu."
+    }
+  }
 }

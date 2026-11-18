@@ -1,20 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool } from 'pg';
 import { canonicalEmail, requireUuid } from '@jambo-finance/mail/config';
-import { staffNoticeMaximumAttempts, type MailLocale, type StaffNoticeKind } from '@jambo-finance/mail/contracts';
-import { renderGeneralSupportStaffNotice } from '@jambo-finance/mail/render';
+import { staffNoticeMaximumAttempts, type MailLocale, type StaffNoticeKind, type StaffNoticeScope,
+  type CaseStaffNoticeKind } from '@jambo-finance/mail/contracts';
+import { renderCaseStaffNotice, renderGeneralSupportStaffNotice } from '@jambo-finance/mail/render';
 import type { MailSender, SafeLog } from './contracts.js';
 import type { SendPacer } from './rate-limit.js';
 import type { StaffPushSender, StaffPushSubscription } from './staff-push.js';
 
 type Attempt = {
   id: string; noticeId: string | null; subscriptionId: string | null; channel: 'email' | 'push';
-  recipientEmail: string | null; locale: MailLocale; attempts: number; attemptToken: string;
+  noticeScope: StaffNoticeScope; recipientEmail: string | null; locale: MailLocale; attempts: number; attemptToken: string;
 };
 type Eligibility = { ticketId: string | null; kind: StaffNoticeKind | null; email: string | null; verified: boolean | null;
   id: string | null; sessionId: string | null; endpoint: string | null; p256dh: string | null; auth: string | null };
 type State = 'accepted' | 'skipped' | 'failed' | 'pending';
-type Target = { channel: 'email'; ticketId: string; kind: StaffNoticeKind; email: string }
+type Target = { channel: 'email'; noticeScope: 'general-support'; ticketId: string; kind: StaffNoticeKind; email: string }
+  | { channel: 'email'; noticeScope: 'tax-filing-case'; taxFilingCaseId: string; kind: CaseStaffNoticeKind; email: string }
   | { channel: 'push'; subscription: StaffPushSubscription };
 
 export interface StaffNoticeDeliveryRepository {
@@ -44,7 +46,7 @@ export class PostgresStaffNoticeDeliveryRepository implements StaffNoticeDeliver
     const { rows } = await this.pool.query<Attempt>(`UPDATE staff_notice_delivery SET state='sending',attempts=attempts+1,
       attempt_token=$2,lease_expires_at=clock_timestamp()+interval '60 seconds'
       WHERE id=$1 AND state='pending' AND attempts<$3
-      RETURNING id,notice_id AS "noticeId",subscription_id AS "subscriptionId",channel,
+      RETURNING id,notice_id AS "noticeId",notice_scope AS "noticeScope",subscription_id AS "subscriptionId",channel,
         recipient_email AS "recipientEmail",locale,attempts,attempt_token AS "attemptToken"`,
     [deliveryId, randomUUID(), staffNoticeMaximumAttempts]);
     if (rows[0]) return rows[0];
@@ -54,6 +56,8 @@ export class PostgresStaffNoticeDeliveryRepository implements StaffNoticeDeliver
   }
 
   async target(attempt: Attempt): Promise<Target | null> {
+    if (attempt.noticeScope === 'tax-filing-case') return this.caseTarget(attempt);
+    if (attempt.noticeScope !== 'general-support') return null;
     const { rows } = await this.pool.query<Eligibility>(`WITH eligible_notice AS MATERIALIZED (
         SELECT t.id AS "ticketId", n.kind, u.email, u.email_verified AS verified, n.recipient_user_id, n.membership_revision
         FROM general_support_staff_notice n
@@ -114,10 +118,40 @@ export class PostgresStaffNoticeDeliveryRepository implements StaffNoticeDeliver
       try {
         if (!email || !row.email || !row.ticketId || !row.kind || !row.verified || canonicalEmail(row.email) !== email) return null;
       } catch { return null; }
-      return { channel: 'email', ticketId: row.ticketId, kind: row.kind, email };
+      return { channel: 'email', noticeScope: 'general-support', ticketId: row.ticketId, kind: row.kind, email };
     }
     const { id, sessionId, endpoint, p256dh, auth } = row;
     return id && sessionId && endpoint && p256dh && auth ? { channel: 'push', subscription: { id, sessionId, endpoint, p256dh, auth } } : null;
+  }
+
+  private async caseTarget(attempt: Attempt): Promise<Target | null> {
+    if (attempt.channel !== 'email' || !attempt.noticeId || attempt.subscriptionId !== null) return null;
+    const { rows } = await this.pool.query<{
+      taxFilingCaseId: string; kind: CaseStaffNoticeKind; email: string; verified: boolean;
+    }>(`SELECT n.tax_filing_case_id AS "taxFilingCaseId",n.kind,u.email,u.email_verified AS verified
+      FROM tax_filing_case_staff_notice n
+      JOIN tax_filing_case_support_grant g ON g.id=n.grant_id AND g.tax_filing_case_id=n.tax_filing_case_id
+        AND g.staff_user_id=n.recipient_user_id AND g.staff_revision=n.staff_revision AND g.revoked_at IS NULL
+      JOIN staff_access a ON a.user_id=n.recipient_user_id AND a.status='active'
+        AND a.can_handle_support AND a.revision=n.staff_revision
+      JOIN staff_workspace_membership m ON m.user_id=n.recipient_user_id AND m.state='active'
+        AND m.role=n.recipient_role AND m.revision=n.membership_revision
+      JOIN "user" u ON u.id=n.recipient_user_id
+      LEFT JOIN tax_filing_case_message message ON message.id=n.message_id AND message.tax_filing_case_id=n.tax_filing_case_id
+      WHERE n.id=$1 AND (m.role<>'admin' OR ${adminEvidence})
+        AND ((n.kind='assigned' AND n.source_id=g.id AND n.message_id IS NULL AND EXISTS (
+          SELECT 1 FROM audit_event e WHERE e.tax_filing_case_id=n.tax_filing_case_id AND e.resource_id=g.id
+            AND e.action='support.granted' AND e.subject_user_id=n.recipient_user_id))
+          OR (n.kind='client-reply' AND n.source_id=message.id AND message.author_user_id<>n.recipient_user_id AND EXISTS (
+            SELECT 1 FROM audit_event e WHERE e.tax_filing_case_id=n.tax_filing_case_id AND e.resource_id=message.id
+              AND e.action='message.created' AND e.actor_user_id=message.author_user_id AND e.message_number=message.message_number)))`,
+    [attempt.noticeId]);
+    const row = rows[0], email = attempt.recipientEmail;
+    try {
+      if (!row || !email || !row.verified || canonicalEmail(row.email) !== email
+        || !['assigned', 'client-reply'].includes(row.kind)) return null;
+    } catch { return null; }
+    return { channel: 'email', noticeScope: 'tax-filing-case', taxFilingCaseId: row.taxFilingCaseId, kind: row.kind, email };
   }
 
   async finish(attempt: Attempt, state: State, reason?: string) {
@@ -172,11 +206,18 @@ export function createStaffNoticeProcessor(options: {
         if (target === null) return finish('skipped', 'recipient-unavailable');
         if (target.channel === 'email') {
           let rendered;
-          try { rendered = await renderGeneralSupportStaffNotice({ ...target, origin: options.origin, locale: attempt.locale, sentAt: new Date() }); }
+          try {
+            rendered = target.noticeScope === 'tax-filing-case'
+              ? await renderCaseStaffNotice({ ...target, origin: options.origin, locale: attempt.locale, sentAt: new Date() })
+              : await renderGeneralSupportStaffNotice({ ...target, origin: options.origin, locale: attempt.locale, sentAt: new Date() });
+          }
           catch { return finish('failed', 'payload-invalid'); }
           const current = await readTarget();
           if (current === undefined) return;
-          if (!current || current.channel !== 'email' || current.email !== target.email) return finish('skipped', 'recipient-unavailable');
+          if (!current || current.channel !== 'email' || current.email !== target.email || current.noticeScope !== target.noticeScope
+            || current.kind !== target.kind || (current.noticeScope === 'tax-filing-case'
+              ? target.noticeScope !== 'tax-filing-case' || current.taxFilingCaseId !== target.taxFilingCaseId
+              : target.noticeScope !== 'general-support' || current.ticketId !== target.ticketId)) return finish('skipped', 'recipient-unavailable');
           if (signal.aborted) return retry('interrupted');
           try {
             markStarted();

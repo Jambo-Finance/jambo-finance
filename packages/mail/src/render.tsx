@@ -1,7 +1,7 @@
 import { render, toPlainText } from 'react-email';
 import { GuidingThreadEmail } from './components/guiding-thread-email.js';
 import type { EmailContent, EmailVerificationCodeContent, RenderedEmail } from './types.js';
-import type { DeliveryRecord, MailLocale, StaffNoticeKind } from './contracts.js';
+import type { CaseStaffNoticeKind, DeliveryRecord, MailLocale, StaffNoticeKind } from './contracts.js';
 import { canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import en from './message-catalogs/general-support/en.json' with { type: 'json' };
 import sw from './message-catalogs/general-support/sw.json' with { type: 'json' };
@@ -71,7 +71,7 @@ export async function renderCaseSupportQueueNotice(input: Readonly<{
     new URL(`/${locale}/staff/work/conversations/${caseId}`, origin).href, input.sentAt);
 }
 
-async function renderQueueNotice(locale: MailLocale, notice: typeof caseSupportEn,
+async function renderQueueNotice(locale: MailLocale, notice: Omit<typeof caseSupportEn, 'staffNotices'>,
   reference: string, actionUrl: string, sentAt: Date): Promise<RenderedEmail> {
   const catalog = locale === 'sw' ? sw : en;
   const { referenceLabel, ...copy } = notice;
@@ -108,6 +108,26 @@ export async function renderGeneralSupportStaffNotice(input: Readonly<{
     fallback: catalog.common.fallback, copyright: catalog.common.copyright, details: [] };
   const actionUrl = new URL(`/${locale}/staff/work/general-support/${ticketId}`, origin).href;
   const copyrightText = content.copyright.replace('{year}', String(input.sentAt.getUTCFullYear()));
+  const html = await render(<GuidingThreadEmail locale={locale} content={content} actionUrl={actionUrl} copyrightText={copyrightText} />);
+  return { subject, html, text: toPlainText(html, { wordwrap: false }) };
+}
+
+/** A generic alert links to the protected conversation without copying its contents. */
+export async function renderCaseStaffNotice(input: Readonly<{
+  kind: CaseStaffNoticeKind; locale: MailLocale; origin: string; taxFilingCaseId: string; sentAt: Date;
+}>): Promise<RenderedEmail> {
+  const locale = requireLocale(input.locale), origin = canonicalOrigin(input.origin);
+  const caseId = requireUuid(input.taxFilingCaseId).toLowerCase();
+  if (!Number.isFinite(input.sentAt.getTime())) throw new Error('A valid mail timestamp is required.');
+  const catalog = locale === 'sw' ? caseSupportSw : caseSupportEn;
+  if (!Object.hasOwn(catalog.staffNotices, input.kind)) throw new Error('Unsupported Case Staff notification.');
+  const { subject, intro } = catalog.staffNotices[input.kind];
+  const common = locale === 'sw' ? sw.common : en.common;
+  const content: EmailContent = { subject, heading: subject, intro, preheader: intro,
+    category: catalog.category, advisory: catalog.advisory, footer: catalog.footer, cta: catalog.cta,
+    fallback: common.fallback, copyright: common.copyright, details: [] };
+  const actionUrl = new URL(`/${locale}/staff/work/conversations/${caseId}`, origin).href;
+  const copyrightText = common.copyright.replace('{year}', String(input.sentAt.getUTCFullYear()));
   const html = await render(<GuidingThreadEmail locale={locale} content={content} actionUrl={actionUrl} copyrightText={copyrightText} />);
   return { subject, html, text: toPlainText(html, { wordwrap: false }) };
 }

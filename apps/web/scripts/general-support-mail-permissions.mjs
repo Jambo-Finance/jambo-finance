@@ -45,7 +45,7 @@ export function buildGeneralSupportMailGrantStatements(role, profile = 'web', { 
     for (const [table, names] of reads) statements.push(columnGrant('SELECT', table, names, target));
     if (staffDelivery) {
       const staffReads = [
-        ['staff_notice_delivery', ['id', 'state', 'attempts', 'notice_id', 'subscription_id', 'channel', 'recipient_email',
+        ['staff_notice_delivery', ['id', 'state', 'attempts', 'notice_id', 'notice_scope', 'subscription_id', 'channel', 'recipient_email',
           'locale', 'attempt_token', 'lease_expires_at', 'created_at']],
         ['general_support_staff_notice', ['id', 'ticket_id', 'source_id', 'claim_id', 'kind', 'recipient_user_id',
           'recipient_role', 'membership_revision', 'staff_revision']],

@@ -9,6 +9,7 @@ import {
 } from './transactions';
 import type { TaxFilingCaseContext, TaxFilingCaseOperationPolicy } from './transactions';
 import { canPickSupportStaff } from './support-team';
+import { recordCaseSupportAssignment } from './staff-notices';
 
 type SupportAssignmentReceipt = { grantId: string; taxFilingCaseRevision: number };
 
@@ -87,6 +88,7 @@ export async function assignSupport(headers: Headers, value: unknown, policy: Ta
       subjectUserId: staffUserId, taxFilingCaseId, resourceId: granted.id, action: 'support.granted',
       requestId, previousRevision: expectedRevision, revision: taxFilingCaseRevision, grantKind: kind,
     });
+    await recordCaseSupportAssignment(context, granted.id);
     return { grantId: granted.id, taxFilingCaseRevision };
   });
 }

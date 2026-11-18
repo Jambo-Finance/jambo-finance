@@ -363,6 +363,72 @@ producers off for the release rehearsal. Keep the Case flag off during
 rollback and account for queued or held notices before reverting to an older worker. The existing `pnpm test cases
 notifications` section uses an owned PostgreSQL fixture and fake transport.
 
+### Staff assignment and client-reply alerts
+
+`staff-notices.ts` records two Case-owned events in the existing assignment or
+message transaction: one notice for a confirmed conversation grant, including
+founder self-assignment, and one per eligible conversation assignee for a new
+client message. Primary and escalation grants are eligible; preparation or
+General Support access alone is insufficient. Exact request retries create no
+new notice. A failed notice/job/wake write rolls the source operation back.
+
+`tax_filing_case_staff_notice` retains the exact grant, Case staff revision and
+Workspace membership revision. The source is the grant UUID or client-message
+UUID; unique kind/source/recipient prevents duplicate alerts. The existing
+`application-staff-notice` worker uses a new explicit `tax-filing-case` scope;
+General Support and device-test delivery identities stay unchanged. Jobs contain
+only a delivery UUID. Generic emails omit client names, message text and tax data,
+and open the locale-scoped protected Case conversation. EN/SW content uses the
+existing mail template; staff email currently falls back to English because no
+staff email-language preference is stored. Native Swahili acceptance is pending.
+
+Dispatch independently rechecks the exact unrevoked grant, active Case handling
+eligibility, exact active Workspace generation, retained source audit and current
+verified email, including immediately after rendering. Regrant/reactivation does
+not revive an old notice. Uncertain provider acceptance is held for review rather
+than automatically resent. Staff's following checkpoint wires Next actions to this
+Case-owned read port under current native session, membership and Case eligibility
+locks; returned grants stay locked through its final session check. Foreign or
+stale cursors are denied. Opening a notice performs ordinary Case authorization.
+
+Keep `CASE_STAFF_NOTICES_ENABLED` off until activation is approved. It controls
+the domain notice producer/read; `STAFF_NOTICE_DELIVERY_ENABLED` independently
+controls email intents. Feature-off reads return an authorized empty page before
+touching the new table. No Case browser-push integration is included. Test these
+flags only inside the disposable fixture for this batch.
+
+The [Case notice SQL draft](../../../migrations/drafts/tax-filing-case-staff-notices.sql)
+and optional `{ staffNotices: true }` supplement in
+`scripts/case-notification-permissions.mjs` prepare source and role review only.
+Before any revised shared worker/producer is released, register and rehearse the
+Case table and the additive `notice_scope` extension plus runtime column grants.
+The portable scope draft contains only its two additive ALTER statements after
+registered 0017. It does not recreate the existing delivery table. Keep registered
+history immutable and do not apply drafts directly to retained development.
+
+**November 18 prerequisite verification.** The isolated candidate based on
+`d17c308` passed 28 Case notification, 29 Staff-write and 25 client-write checks.
+Mail/worker builds and their 26/34 tests passed. General compatibility passed
+46 signed-in and four supervised-worker checks, including original-code crash
+recovery, fake email/push and the unchanged idle SQL-count assertion. Historical
+schema and additive scope rehearsal passed. The production Next build, generated
+route types, nonincremental TypeScript and scoped lint passed.
+
+The macOS shared-memory limit required the existing raw Unix-socket Docker
+adapter with an owned network-disabled PostgreSQL 18.6 container. The existing
+fixture exposes a read-only server-log port using genuine pg_ctl status before
+reading. The disposable adapter synchronizes actual log bytes at that barrier;
+no SQL or result is rewritten and no assertion is relaxed. Tests send fake mail.
+The clean prerequisite preserves the committed scalar General delivery API and
+excludes unrelated batching/wake, feedback, Intake, preparation and Staff changes.
+
+[Exact candidate pins, commands and cleanup](../../../../../docs/output/.tmp/case-notice-commit-2026-11-18/commit-receipt.json)
+own this checkpoint. Staff's interface follows in a separate commit; activation
+stays off. The earlier composed working-tree
+[receipt](../../../../../docs/output/.tmp/case-staff-notices-2026-11-18/receipt.json)
+retains its distinct source/counts. Hosted sub-two-second response time, native
+Swahili acceptance and actual inbox delivery remain unverified here.
+
 ## Verification
 
 From the repository root with existing workspace dependencies:

@@ -63,6 +63,32 @@ observed queue size and age, and the last recorded outcome. Staff Workspace
 allows both current Admins to read this snapshot. Keep the dated queue
 observation separate from current process liveness.
 
+### Case Staff notice delivery
+
+The November 18 Case extension reuses the existing Staff queue and delivery
+processor. Portable `staff_notice_delivery.notice_scope` selects either the
+existing General Support authority or independent `tax-filing-case` authority.
+Existing General Support and device-test rows default to `general-support` and
+keep their IDs. New Case deliveries use a separate deterministic namespace and
+email only; no Case Push dispatch is included.
+
+Before any revised shared queue producer or worker release, register and rehearse
+the additive scope column/check, Case notice table and restricted column grants,
+even with Case producers off. Shared claims and enqueue statements require the
+scope column. Keep registered `0017` immutable; the portable scope draft supplies
+only the reviewed ALTER extension for an existing table. Activation remains off.
+The [Case guide](../../apps/web/src/features/tax-filing-cases/README.md#staff-assignment-and-client-reply-alerts)
+owns producers, in-app reads, tests and activation steps.
+
+Case dispatch checks the exact unrevoked conversation grant, current Case staff
+eligibility, exact Workspace membership generation, retained source audit and
+verified unchanged recipient address. It rechecks after rendering immediately
+before submission. Regrant/reactivation cannot revive an old alert. Emails use
+generic wording and a protected conversation link without client identity or
+message text. English is the fallback until staff email-language preferences
+exist. Uncertain submissions and expired in-flight attempts remain held without
+automatic resend. Existing finite drain, pacing and lease behavior are unchanged.
+
 Processing commits a short delivery-row claim/token/60second lease, performs
 bounded current source/contact/proof reads, renders, rechecks and invokes
 ZeptoMail over HTTPS with a 10-second abort deadline. The adapter makes one

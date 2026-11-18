@@ -3,9 +3,9 @@ import { Buffer } from 'node:buffer';
 import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
-import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
+import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueCaseStaffNotice, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
   replayDelivery, StaffPushTestRateLimitError } from '../dist/queue.js';
-import { renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
+import { renderCaseStaffNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
 
 const proofKey = Buffer.alloc(32, 7);
@@ -30,13 +30,21 @@ const action = `${input.origin}/${input.locale}/account/tax-filing-cases/${input
 const rendered = { subject: 'Synthetic public reply', html: `<p>Private public reply &lt;script&gt;</p><a href="${action}">Open</a>`,
   text: `Private public reply <script>\n${action}` };
 
-test('one Staff notice produces ID-only channel jobs and test replay respects the device budget', async () => {
+test('Staff notice jobs retain exact domain scope and test replay respects the device budget', async t => {
+  const controls = ['MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET', 'PUBLIC_APP_ORIGIN'];
+  const previous = Object.fromEntries(controls.map(name => [name, process.env[name]]));
+  for (const name of controls) delete process.env[name];
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });
   const rows = new Map(), jobs = [];
   const db = { async executeSql(sql, values) {
     if (sql.startsWith('INSERT INTO staff_notice_delivery')) {
-      const [id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale] = values;
+      const [id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale, notice_scope] = values;
       if (rows.has(id)) return { rows: [] };
-      rows.set(id, { notice_id, test_request_id, channel, subscription_id, recipient_email, locale });
+      rows.set(id, { id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale, notice_scope });
       return { rows: [{ id }] };
     }
     if (sql.startsWith('SELECT notice_id')) return { rows: [rows.get(values[0])] };
@@ -64,6 +72,24 @@ test('one Staff notice produces ID-only channel jobs and test replay respects th
   assert.equal(await enqueueStaffPushTest(db, test), await enqueueStaffPushTest(db, test));
   await assert.rejects(enqueueStaffPushTest(db, { ...test, requestId: input.deliveryId }), StaffPushTestRateLimitError);
   assert.equal(jobs.length, 3);
+  assert.ok([...rows.values()].every(row => row.notice_scope === 'general-support'));
+  const generalDelivery = [...rows.values()].find(row => row.notice_id === notice.noticeId && row.channel === 'email');
+  const caseNotice = { noticeId: notice.noticeId, recipientEmail: notice.recipientEmail, locale: 'sw' };
+  await enqueueCaseStaffNotice(db, caseNotice);
+  await enqueueCaseStaffNotice(db, caseNotice);
+  assert.equal(jobs.length, 4);
+  const caseDelivery = [...rows.values()].find(row => row.notice_scope === 'tax-filing-case');
+  assert.ok(caseDelivery);
+  assert.equal(caseDelivery.channel, 'email');
+  assert.equal(caseDelivery.subscription_id, null);
+  assert.notEqual(caseDelivery.id, generalDelivery.id);
+  assert.deepEqual(jobs.at(-1).data, { deliveryId: caseDelivery.id });
+  await enqueueCaseStaffNotice(db, { ...caseNotice, recipientEmail: null });
+  assert.equal(jobs.length, 4);
+  await assert.rejects(enqueueCaseStaffNotice(db, { ...caseNotice, recipientEmail: 'changed@example.invalid' }), /correlation conflicts/);
+  await assert.rejects(enqueueCaseStaffNotice(db, { ...caseNotice, locale: 'en' }), /correlation conflicts/);
+  caseDelivery.notice_scope = 'general-support';
+  await assert.rejects(enqueueCaseStaffNotice(db, caseNotice), /correlation conflicts/);
 });
 function context(changes = {}) {
   return { id: input.deliveryId, sourceId: caseReplySourceId(input.messageId, input.recipientUserId),
@@ -414,6 +440,21 @@ describe('ZeptoMail transport', () => {
 });
 
 describe('General Support rendering', () => {
+  test('Case Staff alerts use both locales and protected conversation links without private contents', async () => {
+    for (const locale of ['en', 'sw']) for (const kind of ['assigned', 'client-reply']) {
+      const output = await renderCaseStaffNotice({ locale, kind, origin: record.origin, sentAt: now,
+        taxFilingCaseId: input.taxFilingCaseId });
+      assert.ok(output.subject.length > 0);
+      const url = `${record.origin}/${locale}/staff/work/conversations/${input.taxFilingCaseId}`;
+      for (const body of [output.html, output.text]) {
+        assert.ok(body.includes(url));
+        assert.doesNotMatch(body, /token=|synthetic-client|synthetic\+client|Private public reply|general-support\//);
+      }
+      if (locale === 'sw') assert.ok(output.text.includes('jalada'));
+    }
+    await assert.rejects(renderCaseStaffNotice({ locale: 'en', kind: 'claim-approved', origin: record.origin,
+      sentAt: now, taxFilingCaseId: input.taxFilingCaseId }), /Unsupported/);
+  });
   test('shared queue email directs both locales to the request without promising self-assignment', async () => {
     const intros = {
       en: 'A new request was added to General Support. Open it in Staff Workspace to see its status and what you can do next.',

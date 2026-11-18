@@ -12,6 +12,7 @@ import { currentSupportGrant, currentSupportGrantQuery, formatSupportTeamPage, s
 import { caseEmailDeliveryStates, enqueueCaseReplyNotification, readCaseEmailDelivery } from './notifications';
 import type { CaseReplyNotificationWriter } from './notifications';
 import { caseEmailDelivery, type CaseEmailDelivery } from './notification-state';
+import { recordCaseClientReply } from './staff-notices';
 
 function messageDto(message: typeof taxFilingCaseMessage.$inferSelect, emailDelivery: CaseEmailDelivery = 'not-requested') {
   return { id: message.id, number: message.messageNumber.toString(), authorUserId: message.authorUserId,
@@ -81,6 +82,7 @@ async function appendMessage(context: TaxFilingCaseContext, requestId: string, b
     taxFilingCaseId, resourceId: message.id, action: 'message.created', requestId, messageNumber: counter.number,
   });
   const emailDelivery = await notify(context, message, senderKind);
+  if (senderKind === 'client') await recordCaseClientReply(context, message);
   return messageDto(message, senderKind === 'client' ? 'not-requested' : emailDelivery);
 }
 

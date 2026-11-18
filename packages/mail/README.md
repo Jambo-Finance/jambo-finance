@@ -137,10 +137,33 @@ record](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-ru
 owns the exact scope. Live Auth and Case inbox/header evidence and ZeptoMail
 feedback and suppression remain open.
 
-## Case staff alert drafts
+<a id="case-staff-alert-drafts"></a>
+## Case staff alerts
 
-Drafts reviewed November 12, 2026 Pacific time. Language review ID
-`20261113T070159019Z-605575`. These are for later Case integration.
+The November 18 source adds confirmed Case conversation-support assignment and
+saved client-reply staff alerts, with activation off. The existing shared queue,
+scalar delivery writer, transaction wake barrier and provider hold remain in use.
+`enqueueCaseStaffNotice` accepts email only. `notice_scope='tax-filing-case'`
+selects independent Case eligibility and a separate deterministic delivery-ID
+namespace. Existing General Support and device-test IDs remain unchanged.
+The [Case guide](../../apps/web/src/features/tax-filing-cases/README.md#staff-assignment-and-client-reply-alerts)
+owns recipient, exact-grant, in-app read, tests and rollout rules.
+
+Register and rehearse the new Case notice table, additive portable scope column
+and check, and restricted column grants before releasing the revised shared
+producer or worker, even with Case producers off. General enqueue and worker
+claim statements also use the new column. Preserve registered `0017` history;
+`migrations/drafts/staff-notice-delivery.sql` contains the review-only scope ALTER
+extension for an existing table. No retained database or mail activation occurs
+in this source checkpoint. The current EN/SW catalogs use the existing email
+template and protected conversation link; `jalada la tax` follows the current
+Swahili glossary. Native Swahili acceptance remains open.
+
+### Historical November 12 drafts
+
+The original drafts below were reviewed November 12, 2026 Pacific time.
+Language review ID `20261113T070159019Z-605575` and their text/hashes remain
+historical evidence. The current catalog's Swahili taxation term is `tax`.
 
 | Alert | Locale | Subject | Body | Action |
 | --- | --- | --- | --- | --- |
@@ -162,9 +185,9 @@ https://jambo-finance.example.invalid/sw/staff/work/conversations/11111111-1111-
 Case owns recipient policy and the durable event. The assignment alert follows
 a confirmed grant, including eligible founder self-assignment. A reply alert
 follows a saved client reply. Before delivery, recheck the exact active grant,
-staff eligibility and verified recipient. Use the selected recipient email
-language with English fallback. Case communication language is a separate
-field. Keep client identity, contact, message content, tax details, documents
+staff eligibility and verified recipient. Staff email currently uses English
+fallback because no staff email-language preference is stored. Case communication
+language is a separate field. Keep client identity, contact, message content, tax details, documents
 and access tokens out of both alerts. A conversation assignment grants only
 its own support authority. [Assignment service](../../apps/web/src/server/tax-filing-cases/support-assignments.ts) ·
 [Case conversation service](../../apps/web/src/server/tax-filing-cases/conversations.ts)

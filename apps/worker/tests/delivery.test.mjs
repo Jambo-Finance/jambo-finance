@@ -12,7 +12,7 @@ import { readWorkerSettings } from '../dist/settings.js';
 import { PostgresDeliveryRepository } from '../dist/postgres-repository.js';
 import { createSendPacer } from '../dist/rate-limit.js';
 import { caseReplySourceId } from '@jambo-finance/mail/queue';
-import { createStaffNoticeProcessor } from '../dist/staff-notice-delivery.js';
+import { createStaffNoticeProcessor, PostgresStaffNoticeDeliveryRepository } from '../dist/staff-notice-delivery.js';
 import { createStaffPushSender } from '../dist/staff-push.js';
 
 const key = Buffer.alloc(32, 17);
@@ -131,15 +131,16 @@ test('the internal queue notice uses the exact staff ticket link and fixed mailb
 });
 
 describe('Staff notices', () => {
-  const staff = { id: base.id, noticeId: base.sourceId, subscriptionId: null, channel: 'email',
+  const staff = { id: base.id, noticeId: base.sourceId, noticeScope: 'general-support', subscriptionId: null, channel: 'email',
     recipientEmail: base.recipientEmail, locale: 'sw', attempts: 1, attemptToken: base.attemptToken };
-  const emailTarget = { channel: 'email', ticketId: base.ticketId, kind: 'assigned', email: base.recipientEmail };
+  const emailTarget = { channel: 'email', noticeScope: 'general-support', ticketId: base.ticketId, kind: 'assigned', email: base.recipientEmail };
   const subscription = { id: base.sourceId, sessionId: 'synthetic-session', endpoint: 'https://fcm.googleapis.com/fcm/send/synthetic',
     p256dh: 'fixture-public-key', auth: 'fixture-auth-secret' };
 
-  function staffFixture({ channel = 'email', read = async () => emailTarget, push, invalidPushConfiguration = false,
+  function staffFixture({ channel = 'email', noticeScope = 'general-support', read = async () => emailTarget, push, invalidPushConfiguration = false,
     send = async () => 'accepted-provider-fixture' } = {}) {
-    const attempt = channel === 'email' ? staff : { ...staff, noticeId: null, subscriptionId: subscription.id, channel, recipientEmail: null };
+    const attempt = channel === 'email' ? { ...staff, noticeScope }
+      : { ...staff, noticeScope, noticeId: null, subscriptionId: subscription.id, channel, recipientEmail: null };
     const seen = { finish: [], send: [], push: [], discarded: [] };
     let claimed = false;
     const process = createStaffNoticeProcessor({ origin: base.origin, emailPace: work => work(() => {}), pushPace: work => work(() => {}),
@@ -173,6 +174,49 @@ describe('Staff notices', () => {
     assert.equal(message.omitReplyTo, true);
     assert.equal(message.clientReference, staff.id);
     assert.ok(message.text.includes(`${base.origin}/sw/staff/work/general-support/${base.ticketId}`));
+  });
+
+  test('Case assignment and reply alerts recheck authority after rendering and keep source scope exact', async () => {
+    const target = { channel: 'email', noticeScope: 'tax-filing-case', taxFilingCaseId: base.ticketId,
+      kind: 'assigned', email: base.recipientEmail };
+    for (const kind of ['assigned', 'client-reply']) {
+      const f = staffFixture({ noticeScope: 'tax-filing-case', read: async () => ({ ...target, kind }) });
+      await f.run();
+      assert.deepEqual(f.seen.finish, [['accepted', undefined]]);
+      assert.equal(f.seen.send.length, 1);
+      assert.equal(f.seen.send[0].omitReplyTo, true);
+      assert.ok(f.seen.send[0].text.includes(`${base.origin}/sw/staff/work/conversations/${base.ticketId}`));
+      assert.doesNotMatch(f.seen.send[0].text, /general-support\//);
+    }
+    for (const next of [null, { ...target, taxFilingCaseId: base.sourceId }, emailTarget, { ...target, kind: 'client-reply' }]) {
+      let reads = 0;
+      const f = staffFixture({ noticeScope: 'tax-filing-case', read: async () => ++reads === 1 ? target : next });
+      await f.run();
+      assert.equal(reads, 2);
+      assert.deepEqual(f.seen.finish, [['skipped', 'recipient-unavailable']]);
+      assert.equal(f.seen.send.length, 0);
+    }
+    const unavailable = staffFixture({ noticeScope: 'tax-filing-case', read: async () => { throw new Error('Synthetic database failure'); } });
+    await assert.rejects(unavailable.run(), /another attempt/);
+    assert.deepEqual(unavailable.seen.finish, [['pending', undefined]]);
+    assert.equal(unavailable.seen.send.length, 0);
+  });
+
+  test('Case targets require a verified unchanged email and reject unsupported Push without a domain query', async () => {
+    const row = { taxFilingCaseId: base.ticketId, kind: 'assigned', email: base.recipientEmail, verified: true };
+    const attempt = { ...staff, noticeScope: 'tax-filing-case' };
+    const pool = { async query() { return { rows: [row] }; } };
+    const repository = new PostgresStaffNoticeDeliveryRepository(pool);
+    assert.deepEqual(await repository.target(attempt), { channel: 'email', noticeScope: 'tax-filing-case',
+      taxFilingCaseId: base.ticketId, kind: 'assigned', email: base.recipientEmail });
+    row.verified = false;
+    assert.equal(await repository.target(attempt), null);
+    row.verified = true;
+    row.email = 'changed@example.invalid';
+    assert.equal(await repository.target(attempt), null);
+    pool.query = () => assert.fail('Case Push must not read General Support or subscriptions.');
+    assert.equal(await repository.target({ ...attempt, channel: 'push', subscriptionId: subscription.id }), null);
+    assert.equal(await repository.target({ ...attempt, noticeScope: 'unrecognized' }), null);
   });
 
   test('a test push carries only generic metadata and removes its exact expired destination', async () => {

@@ -1805,6 +1805,12 @@ describe('Support and mail migrations', () => {
     const { mailDelivery, staffNoticeDelivery } = load('mail-delivery');
     const mailTables = staffNotices ? { mailDelivery, staffNoticeDelivery } : { mailDelivery };
     const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign(mailTables, ...selected.map(load)))));
+    // This projection verifies immutable0017 history. The additive Case scope
+    // is rehearsed separately below before exercising the current queue/worker.
+    if (staffNotices) {
+      delete additions.tables['public.staff_notice_delivery'].columns.notice_scope;
+      delete additions.tables['public.staff_notice_delivery'].checkConstraints.staff_notice_delivery_scope_ck;
+    }
     assert.equal(Object.keys(additions.tables).length, staffNotices ? 14 : 10);
     for (const name of Object.keys(additions.tables)) assert.ok(!Object.hasOwn(base.tables, name));
     return { ...base, tables: { ...base.tables, ...additions.tables } };
@@ -2109,6 +2115,15 @@ describe('Support and mail migrations', () => {
     assert.deepEqual(accepted, readMigrationFiles({ migrationsFolder: bridgeStage })
       .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     await migrate(database, { migrationsFolder: bridgeStage });
+    assert.deepEqual(await history(), accepted);
+    assert.deepEqual(await retained(), savedRecords);
+
+    // The current portable queue/worker needs its reviewed additive scope, while
+    // the assertions above retain the exact registered bridge and its hashes.
+    const scopeDraft = statements(await read('drafts/staff-notice-delivery.sql'))
+      .filter(statement => /ALTER TABLE public\.staff_notice_delivery ADD (?:COLUMN notice_scope|CONSTRAINT staff_notice_delivery_scope_ck)/.test(statement));
+    assert.equal(scopeDraft.length, 2);
+    for (const statement of scopeDraft) await migration.query(statement);
     assert.deepEqual(await history(), accepted);
     assert.deepEqual(await retained(), savedRecords);
 

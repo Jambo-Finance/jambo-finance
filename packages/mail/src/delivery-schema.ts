@@ -183,6 +183,7 @@ export const mailDelivery = pgTable(
 export const staffNoticeDelivery = pgTable('staff_notice_delivery', {
   id: uuid('id').primaryKey(),
   noticeId: uuid('notice_id'),
+  noticeScope: text('notice_scope', { enum: ['general-support', 'tax-filing-case'] }).notNull().default('general-support'),
   testRequestId: uuid('test_request_id'),
   channel: text('channel', { enum: ['email', 'push'] }).notNull(),
   subscriptionId: uuid('subscription_id'),
@@ -199,6 +200,8 @@ export const staffNoticeDelivery = pgTable('staff_notice_delivery', {
   index('staff_notice_delivery_test_recent_ix').on(t.subscriptionId, t.createdAt).where(sql`${t.testRequestId} IS NOT NULL`),
   check('staff_notice_delivery_source_ck', sql`(${t.noticeId} IS NOT NULL AND ${t.testRequestId} IS NULL)
     OR (${t.noticeId} IS NULL AND ${t.testRequestId} IS NOT NULL AND ${t.channel} = 'push')`),
+  check('staff_notice_delivery_scope_ck', sql`${t.noticeScope} IN ('general-support','tax-filing-case')
+    AND (${t.noticeScope} <> 'tax-filing-case' OR (${t.noticeId} IS NOT NULL AND ${t.channel} = 'email'))`),
   check('staff_notice_delivery_channel_ck', sql`(${t.channel} = 'email' AND ${t.subscriptionId} IS NULL
     AND ${t.recipientEmail} IS NOT NULL AND ${t.recipientEmail} ~ '[^[:space:]]'
     AND ${t.recipientEmail} !~ '[[:cntrl:]]' AND octet_length(${t.recipientEmail}) <= 320)

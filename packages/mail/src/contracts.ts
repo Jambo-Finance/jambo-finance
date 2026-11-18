@@ -23,6 +23,8 @@ export type SupportNoticeInput = Readonly<{
 export type SupportQueueNoticeInput = Pick<SupportNoticeInput, 'deliveryId' | 'eventId' | 'ticketId' | 'locale' | 'origin'>;
 
 export type StaffNoticeKind = 'claim-requested' | 'claim-approved' | 'claim-declined' | 'claim-superseded' | 'assigned' | 'requester-reply';
+export type StaffNoticeScope = 'general-support' | 'tax-filing-case';
+export type CaseStaffNoticeKind = 'assigned' | 'client-reply';
 export type StaffNoticeDeliveryInput = Readonly<{
   noticeId: string;
   recipientEmail: string | null;
@@ -30,6 +32,8 @@ export type StaffNoticeDeliveryInput = Readonly<{
   subscriptions: readonly Readonly<{ id: string; locale: MailLocale }>[];
 }>;
 export type StaffPushTestInput = Readonly<{ subscriptionId: string; requestId: string; locale: MailLocale }>;
+/** Case alerts reuse email delivery only; support assignment grants no Push authority. */
+export type CaseStaffNoticeDeliveryInput = Pick<StaffNoticeDeliveryInput, 'noticeId' | 'recipientEmail' | 'locale'>;
 export type CaseSupportQueueNoticeInput = Readonly<{
   taxFilingCaseId: string; messageId: string; locale: MailLocale; origin: string;
 }>;

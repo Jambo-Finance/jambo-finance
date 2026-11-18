@@ -1648,6 +1648,15 @@ async function runSupportDatabaseChecks() {
   const { createGeneralSupportFixture } = await import('../database/general-support-fixture.mjs');
   const { createGeneralSupportRuntime } = await import('../database/general-support-runtime.mjs');
 
+  async function applyStaffNoticeScopeCandidate(owner) {
+    const draft = await readFile(new URL('../../migrations/drafts/staff-notice-delivery.sql', import.meta.url), 'utf8');
+    const statements = draft.split('--> statement-breakpoint')
+      .map(statement => statement.replace(/^--[^\n]*(?:\n|$)/gm, '').trim())
+      .filter(statement => /^ALTER TABLE public\.staff_notice_delivery\b/.test(statement));
+    assert.equal(statements.length, 2, 'Rehearse only the reviewed additive notice scope after registered 0017');
+    for (const statement of statements) await owner.query(statement);
+  }
+
   describe('Signed-in service', () => {
     const require = createRequire(new URL('../../package.json', import.meta.url));
     const { Pool } = require('pg');
@@ -1790,6 +1799,7 @@ async function runSupportDatabaseChecks() {
       await t.test('Staff activity is private and queues one durable delivery per eligible recipient and channel', async t => {
         const migration = await readFile(new URL('../../migrations/0017_general_support_staff_notices.sql', import.meta.url), 'utf8');
         for (const statement of migration.split('--> statement-breakpoint').filter(value => value.trim())) await owner.query(statement);
+        await applyStaffNoticeScopeCandidate(owner);
         for (const statement of buildGeneralSupportGrantStatements(role, { staffNotices: true, staffPush: true, staffDelivery: true })) {
           await owner.query(statement);
         }
@@ -4557,6 +4567,7 @@ async function runSupportDatabaseChecks() {
       });
       const migration = await readFile(new URL('../../migrations/0017_general_support_staff_notices.sql', import.meta.url), 'utf8');
       for (const statement of migration.split('--> statement-breakpoint').filter(value => value.trim())) await owner.query(statement);
+      await applyStaffNoticeScopeCandidate(owner);
       await owner.query(`SELECT application_jobs.create_queue($1,'{"policy":"standard","partition":false,"notify":false}'::jsonb)`, [staffNoticeQueueName]);
       await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
       for (const account of [role, webRole]) await owner.query(`CREATE ROLE ${account} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
@@ -4567,10 +4578,11 @@ async function runSupportDatabaseChecks() {
       const { rows: [access] } = await owner.query(`SELECT
         has_column_privilege($1,'session','token','SELECT') AS tokens,
         has_column_privilege($1,'general_support_message','body','SELECT') AS message,
+        has_column_privilege($1,'staff_notice_delivery','notice_scope','SELECT') AS notice_scope,
         has_column_privilege($1,'staff_push_subscription','endpoint','SELECT') AS endpoint,
         has_table_privilege($1,'staff_push_subscription','DELETE') AS remove,
         has_column_privilege($2,'staff_notice_delivery','state','UPDATE') AS maker_update`, [role, webRole]);
-      assert.deepEqual(access, { tokens: false, message: false, endpoint: true, remove: true, maker_update: false });
+      assert.deepEqual(access, { tokens: false, message: false, notice_scope: true, endpoint: true, remove: true, maker_update: false });
       web = new Pool({ ...owner.options, user: webRole, max: 1 });
       const ticketId = randomUUID(), eventId = randomUUID(), noticeId = randomUUID(), subscriptionId = randomUUID(), signInId = randomUUID();
       const staff = 'synthetic-staff', requester = 'synthetic-requester', sessionId = 'synthetic-native-session';
@@ -4759,7 +4771,7 @@ async function runSupportDatabaseChecks() {
           if (!row.count) return snapshot;
         }, 'Worker must report idle after both PostgreSQL pools close');
       }
-      const statementCount = async () => (await readFile(join(fixture.directory, 'postgres.log'), 'utf8'))
+      const statementCount = async () => (await fixture.readServerLog())
         .split('\n').filter(line => /LOG:\s+(?:statement:|execute )/.test(line)).length;
       const startupIdle = await idle();
       assert.equal(startupIdle.concurrency, 2);

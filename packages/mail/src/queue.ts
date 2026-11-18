@@ -6,7 +6,7 @@ import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } f
 import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress,
   staffNoticeMaximumAttempts, staffNoticeQueueName, type ProofCodeInput, type SupportNoticeInput, type SupportQueueNoticeInput,
   type CaseReplyInput, type CaseSupportQueueNoticeInput, type MailLocale, type StaffNoticeDeliveryInput,
-  type StaffPushTestInput } from './contracts.js';
+  type StaffPushTestInput, type StaffNoticeScope, type CaseStaffNoticeDeliveryInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -137,18 +137,21 @@ export async function enqueueSupportQueueNotice(db: Db, input: SupportQueueNotic
 
 type StaffNoticeDestination = { channel: 'email' | 'push'; email: string | null; subscriptionId: string | null; locale: MailLocale };
 
-async function enqueueStaffNoticeDelivery(db: Db, noticeId: string | null, testRequestId: string | null, destination: StaffNoticeDestination) {
+async function enqueueStaffNoticeDelivery(db: Db, noticeId: string | null, testRequestId: string | null,
+  destination: StaffNoticeDestination, noticeScope: StaffNoticeScope = 'general-support') {
   const { channel, email, subscriptionId, locale } = destination;
-  const id = derivedJobId('staff-notice-delivery', JSON.stringify([noticeId, testRequestId, channel, subscriptionId]));
+  const namespace = noticeScope === 'tax-filing-case' ? 'case-staff-notice-delivery' : 'staff-notice-delivery';
+  const id = derivedJobId(namespace, JSON.stringify([noticeId, testRequestId, channel, subscriptionId]));
   const result = await db.executeSql(`INSERT INTO staff_notice_delivery
-    (id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale)
-    VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING RETURNING id`,
-  [id, noticeId, testRequestId, channel, subscriptionId, email, locale]);
+    (id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id`,
+  [id, noticeId, testRequestId, channel, subscriptionId, email, locale, noticeScope]);
   if (result.rows.length === 0) {
-    const [previous] = (await db.executeSql(`SELECT notice_id,test_request_id,channel,subscription_id,recipient_email,locale
+    const [previous] = (await db.executeSql(`SELECT notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope
       FROM staff_notice_delivery WHERE id=$1`, [id])).rows;
     if (!previous || previous.notice_id !== noticeId || previous.test_request_id !== testRequestId || previous.channel !== channel
-      || previous.subscription_id !== subscriptionId || previous.recipient_email !== email || previous.locale !== locale) {
+      || previous.subscription_id !== subscriptionId || previous.recipient_email !== email || previous.locale !== locale
+      || previous.notice_scope !== noticeScope) {
       throw new Error('Staff notice delivery correlation conflicts.');
     }
     return id;
@@ -172,6 +175,15 @@ export async function enqueueGeneralSupportStaffNotice(db: Db, input: StaffNotic
     { channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale });
   for (const subscription of subscriptions) await enqueueStaffNoticeDelivery(db, noticeId, null,
     { channel: 'push', email: null, subscriptionId: subscription.id, locale: subscription.locale });
+}
+
+/** The caller's Case transaction owns the notice, recipient and atomic job intent. */
+export async function enqueueCaseStaffNotice(db: Db, input: CaseStaffNoticeDeliveryInput): Promise<void> {
+  const noticeId = requireUuid(input.noticeId).toLowerCase(), locale = requireLocale(input.locale);
+  if (input.recipientEmail === null) return;
+  await enqueueStaffNoticeDelivery(db, noticeId, null, {
+    channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale,
+  }, 'tax-filing-case');
 }
 
 export class StaffPushTestRateLimitError extends Error {

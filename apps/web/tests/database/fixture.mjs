@@ -176,7 +176,14 @@ export async function createFixture({ schema = 'current', workspace = false } = 
     for (const statement of statements) await pool.query(statement);
     const { rows: [journal] } = await pool.query("SELECT to_regclass('drizzle.__drizzle_migrations') AS name");
     assert.equal(journal.name, null);
-    return { pool, close, directory, statementCount: statements.length };
+    return { pool, close, directory, statementCount: statements.length,
+      async readServerLog() {
+        // A fixture driver may forward the genuine server log from its owned
+        // container. Status establishes that read barrier without issuing SQL.
+        run('pg_ctl', ['-D', data, 'status']);
+        return readFile(path.join(directory, 'postgres.log'), 'utf8');
+      },
+    };
   } catch (error) {
     let log = '';
     try { log = await readFile(path.join(directory, 'postgres.log'), 'utf8'); } catch { /* Startup may not have produced a log. */ }

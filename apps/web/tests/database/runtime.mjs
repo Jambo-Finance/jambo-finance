@@ -24,6 +24,8 @@ const password = 'Synthetic-Tax-Filing-Case-Fixture-Password-92!';
 const sourceNames = [
   'database/authentication', 'database/sign-in-policy', 'database/staff-access', 'database/tax-filing-cases',
   'database/tax-filing-case-messages', 'database/audit-events', 'database/staff-workspace',
+  'database/tax-filing-case-notifications',
+  'database/tax-filing-case-staff-notices',
   'server/authentication/options',
   'server/authentication/session-policy',
   'server/authentication/account-session-policy',
@@ -41,6 +43,7 @@ const sourceNames = [
   'server/tax-filing-cases/creation',
   'server/tax-filing-cases/conversations',
   'server/tax-filing-cases/notification-state',
+  'server/tax-filing-cases/staff-notices',
   'server/tax-filing-cases/case-lists',
   'server/tax-filing-cases/support-team',
   'server/tax-filing-cases/conversation-operations',
@@ -53,7 +56,7 @@ const sourceNames = [
   'app/api/tax-filing-cases/inbox/route',
 ];
 
-export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotifications } = {}) {
+export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotifications, caseStaffNotices } = {}) {
   // Reject an application pool before constructing Auth or creating any records.
   assert.match(pool.options.host, /^\/tmp\/tax-filing-case-schema-[A-Za-z0-9]+$/);
   assert.equal(fixtureOwnerPool.options.user, 'tax_filing_case_schema_fixture');
@@ -178,6 +181,13 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
           caseEmailDeliveryStates: () => sql`ARRAY[]::text[]`,
         };
       }
+      if (filename === path.join(appDirectory, 'src/server/tax-filing-cases/staff-notices.ts')) {
+        if (caseStaffNotices !== true) return caseStaffNotices ?? {
+          recordCaseSupportAssignment: async () => {}, recordCaseClientReply: async () => {},
+          readWorkspaceCaseStaffNotices: async ({ actor }) => ({ viewerUserId: actor.userId,
+            viewerSessionId: actor.sessionId, notices: [], nextAfterId: null }),
+        };
+      }
       if (loaded.has(filename)) return loaded.get(filename).exports;
       assert.ok(compiled.has(filename), `Unexpected fixture source import: ${filename}`);
       const entry = { exports: {} };
@@ -226,6 +236,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
     const creation = loadNamed('server/tax-filing-cases/creation');
     const conversations = loadNamed('server/tax-filing-cases/conversations');
     const inbox = loadNamed('server/tax-filing-cases/case-lists');
+    const staffNotices = loadNamed('server/tax-filing-cases/staff-notices');
     const { readTaxFilingCaseSupportTeam, listAssignableSupportStaff } = loadNamed('server/tax-filing-cases/support-team');
     const { createCaseConversationOperations } = loadNamed('server/tax-filing-cases/conversation-operations');
     const { recheckTaxFilingCaseSessionAccess } = loadNamed('server/tax-filing-cases/session-access');
@@ -313,12 +324,14 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
         .then((value) => ({ ok: true, value }), (error) => ({ ok: false, error }));
       return { done, pids: observation.pids, queries: observation.queries };
     }
-    return { ...creation, ...support, ...conversations, ...inbox, ...currentSession, ...resourceSession, database,
+    return { ...creation, ...support, ...conversations, ...inbox, ...staffNotices, ...currentSession, ...resourceSession, database,
       ...load(path.join(appDirectory, 'src/server/staff-session/policy-selection.ts')),
       ...load(path.join(appDirectory, 'src/server/staff-session/founder-evidence.ts')),
       assertCurrentSupportStaff,
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       readWorkspaceEntry: loadNamed('server/staff-workspace/access').readWorkspaceEntry,
+      withWorkspaceActor: loadNamed('server/staff-workspace/access').withWorkspaceActor,
+      lockWorkspaceCaseEligibility: loadNamed('server/staff-workspace/access').lockWorkspaceCaseEligibility,
       createCaseConversationOperations,
       recheckTaxFilingCaseSessionAccess,
       caseRoutes, caseRequestOrigin: origin,

@@ -7,5 +7,15 @@
   "referenceLabel": "Case reference",
   "cta": "Open case conversation",
   "advisory": "Read and reply in Jambo Finance.",
-  "footer": "The Jambo Finance team."
+  "footer": "The Jambo Finance team.",
+  "staffNotices": {
+    "assigned": {
+      "subject": "New case support assignment",
+      "intro": "You’ve been assigned to help with a tax filing case conversation."
+    },
+    "client-reply": {
+      "subject": "New client reply in a case conversation",
+      "intro": "A client replied in a case conversation you’re assigned to. Open the conversation in Staff Workspace to read and reply."
+    }
+  }
 }

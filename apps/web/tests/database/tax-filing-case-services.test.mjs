@@ -5872,6 +5872,403 @@ describe('Case notifications', () => {
   });
 });
 
+describe('Case notifications — Staff alerts', () => {
+  test('actual assignment and client-reply staff alerts retain atomic, generation-bound fake delivery', { timeout: 180000 }, async t => {
+    const require = createRequire(new URL('../../package.json', import.meta.url));
+    const { Pool } = require('pg');
+    const engine = await loadCaseNotificationEngine();
+    const fixture = await createGeneralSupportFixture(), owner = fixture.pool;
+    const runtimeRole = 'fixture_case_staff_notice_web';
+    let pool, runtime, mail;
+    const environment = { CASE_STAFF_NOTICES_ENABLED: 'true', STAFF_NOTICE_DELIVERY_ENABLED: 'true',
+      CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', MAIL_WAKE_SOCKET_PATH: undefined, MAIL_WAKE_RELAY_SECRET: undefined };
+    const previous = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]));
+    for (const [key, value] of Object.entries(environment)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    t.after(async () => {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+      try { await mail?.close(); }
+      finally {
+        runtime?.close();
+        try { await pool?.end(); }
+        finally { await fixture.close(); await assert.rejects(access(fixture.directory), { code: 'ENOENT' }); }
+      }
+    });
+    await owner.query(`CREATE ROLE ${runtimeRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`);
+    for (const statement of buildNeonRuntimeGrantStatements(runtimeRole, { staffWorkspace: true, intake: true })) await owner.query(statement);
+    mail = await prepareCaseNotificationMail({ owner, runtimeRole }, { engine, staffNotices: true });
+    pool = new Pool({ ...owner.options, user: runtimeRole, max: 3, application_name: 'case_staff_notice_fixture' });
+    runtime = await createClientCaseConversationRuntime(pool, { fixtureOwnerPool: owner, ...mail.runtimeOptions });
+    const policy = { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess };
+    const queueName = engine.mail.get('@jambo-finance/mail/contracts').staffNoticeQueueName;
+    t.diagnostic('Actual Case writes, restricted staff-notice worker and ID-only durable jobs on owned socket PostgreSQL; fake sender only, no provider or Neon.');
+
+    async function person(name, role) {
+      const actor = await runtime.seed();
+      const authenticator = randomUUID(), recovery = randomUUID();
+      await owner.query(`UPDATE "user" SET name=$2,two_factor_enabled=true,authenticator_version=$3,
+        recovery_codes_version=$4,recovery_codes_acknowledged_version=$4 WHERE id=$1`, [actor.userId, name, authenticator, recovery]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC-UNUSED','SYNTHETIC-UNUSED',true)`, [randomUUID(), actor.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      if (role) {
+        await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+          VALUES($1,'active',true,$2)`, [actor.userId, role === 'admin']);
+        await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`, [actor.userId, role]);
+        if (role === 'admin') await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+          revision,staff_status,can_handle_support,can_manage_support)
+          VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [actor.userId, randomUUID()]);
+      }
+      return actor;
+    }
+    const founder = await person('Synthetic founder notice recipient', 'admin');
+    const staff = await person('Synthetic primary notice recipient', 'staff');
+    const senior = await person('Synthetic escalation notice recipient', 'staff');
+    const unrelated = await person('Synthetic unassigned preparer', 'staff');
+    const client = await person('Synthetic separate client');
+    async function create() {
+      return (await runtime.createTaxFilingCase(client.headers, {
+        taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+      }, policy)).taxFilingCase;
+    }
+    async function assignment(filing, target = staff, kind = 'primary') {
+      const revision = (await owner.query('SELECT revision FROM tax_filing_case WHERE id=$1', [filing.id])).rows[0].revision;
+      return { taxFilingCaseId: filing.id, staffUserId: target.userId, kind,
+        expectedTaxFilingCaseRevision: revision, reason: 'Synthetic Case staff notice assignment', requestId: randomUUID() };
+    }
+    const assign = async (filing, target = staff, kind = 'primary') => {
+      const command = await assignment(filing, target, kind);
+      return { command, receipt: await runtime.assignSupport(founder.headers, command, policy) };
+    };
+    const clientCommand = filing => ({ taxFilingCaseId: filing.id, membershipRevision: 1,
+      clientRequestId: randomUUID(), body: 'PRIVATE synthetic client body excluded from all staff alert messages' });
+    const notices = async filing => (await owner.query(`SELECT n.id,n.kind,n.source_id,n.grant_id,n.message_id,
+      n.recipient_user_id,n.staff_revision,n.membership_revision,d.id AS delivery_id,d.notice_scope,d.recipient_email,d.state
+      FROM tax_filing_case_staff_notice n LEFT JOIN staff_notice_delivery d ON d.notice_id=n.id AND d.notice_scope='tax-filing-case'
+      WHERE n.tax_filing_case_id=$1 ORDER BY n.created_at,n.id`, [filing.id])).rows;
+    const state = async filing => (await owner.query(`SELECT revision,last_message_number,
+      (SELECT count(*)::int FROM tax_filing_case_message WHERE tax_filing_case_id=$1) AS messages,
+      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits,
+      (SELECT count(*)::int FROM tax_filing_case_support_grant WHERE tax_filing_case_id=$1) AS grants,
+      (SELECT count(*)::int FROM tax_filing_case_staff_notice WHERE tax_filing_case_id=$1) AS notices,
+      (SELECT count(*)::int FROM staff_notice_delivery d JOIN tax_filing_case_staff_notice n ON n.id=d.notice_id
+        WHERE n.tax_filing_case_id=$1 AND d.notice_scope='tax-filing-case') AS deliveries,
+      (SELECT count(*)::int FROM application_jobs.job j JOIN staff_notice_delivery d ON j.data->>'deliveryId'=d.id::text
+        JOIN tax_filing_case_staff_notice n ON n.id=d.notice_id WHERE n.tax_filing_case_id=$1 AND j.name=$2) AS jobs
+      FROM tax_filing_case WHERE id=$1`, [filing.id, queueName])).rows[0];
+    const processNotice = id => mail.staffProcessor(id, new globalThis.AbortController().signal, false);
+    const readNotices = (person, input = {}) => runtime.withWorkspaceActor(person.headers, {}, async context => {
+      const eligibility = await runtime.lockWorkspaceCaseEligibility(context.transaction, context.binding.userId);
+      return runtime.readWorkspaceCaseStaffNotices({ transaction: context.transaction,
+        actor: { userId: context.binding.userId, sessionId: context.binding.sessionId },
+        assertSessionAccess: context.assertLive,
+      }, eligibility, context.membership, input);
+    });
+    async function blocked(operation, blockerPid) {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        for (const pid of operation.pids) {
+          if ((await owner.query('SELECT $1=ANY(pg_blocking_pids($2)) AS blocked', [blockerPid, pid])).rows[0].blocked) return pid;
+        }
+        await delay(5);
+      }
+      assert.fail('PostgreSQL must report the exact Case notice grant wait');
+    }
+    async function rejectQueue(work) {
+      await owner.query(`CREATE FUNCTION fail_case_staff_notice_queue_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN IF NEW.name='${queueName}' THEN RAISE EXCEPTION 'Synthetic staff notice queue failure'; END IF; RETURN NEW; END$$`);
+      await owner.query('CREATE TRIGGER fail_case_staff_notice_queue_fixture BEFORE INSERT ON application_jobs.job FOR EACH ROW EXECUTE FUNCTION fail_case_staff_notice_queue_fixture()');
+      try { await assert.rejects(work, error => error.statusCode === 500 || error.statusCode === 503); }
+      finally {
+        await owner.query('DROP TRIGGER fail_case_staff_notice_queue_fixture ON application_jobs.job');
+        await owner.query('DROP FUNCTION fail_case_staff_notice_queue_fixture()');
+      }
+    }
+
+    await t.test('assignment confirmation, exact and concurrent retries retain one notice and one ID-only email job', async () => {
+      const filing = await create(), command = await assignment(filing, founder);
+      const contenders = await Promise.allSettled([runtime.assignSupport(founder.headers, command, policy), runtime.assignSupport(founder.headers, command, policy)]);
+      const [winner] = contenders.filter(result => result.status === 'fulfilled'); assert.ok(winner);
+      for (const result of contenders) {
+        if (result.status === 'fulfilled') assert.deepEqual(result.value, winner.value);
+        else { assert.equal(result.reason.statusCode, 409); assert.equal(result.reason.body.code, 'TAX_FILING_CASE_ASSIGNMENTS_CHANGED'); }
+      }
+      assert.deepEqual(await runtime.assignSupport(founder.headers, command, policy), winner.value);
+      const rows = await notices(filing); assert.equal(rows.length, 1);
+      assert.equal(rows[0].kind, 'assigned'); assert.equal(rows[0].recipient_user_id, founder.userId);
+      assert.equal(rows[0].grant_id, winner.value.grantId); assert.equal(rows[0].source_id, winner.value.grantId);
+      assert.equal(rows[0].message_id, null); assert.equal(rows[0].notice_scope, 'tax-filing-case');
+      assert.deepEqual((await owner.query('SELECT data FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, rows[0].delivery_id])).rows,
+        [{ data: { deliveryId: rows[0].delivery_id } }]);
+      const committed = await state(filing);
+      await runtime.assignSupport(founder.headers, command, policy); assert.deepEqual(await state(filing), committed);
+      const calls = mail.staffCaptured.length;
+      const boss = new engine.PgBoss({ schema: engine.mail.get('@jambo-finance/mail/migrations').mailQueueSchema,
+        db: { executeSql: (sql, values) => mail.workerPool.query(sql, values) },
+        migrate: false, createSchema: false, schedule: false, supervise: false,
+        registerInstance: false, useListenNotify: false, persistWarnings: false });
+      const queueErrors = []; boss.on('error', () => { queueErrors.push('queue-error'); });
+      try {
+        await boss.start({ attempts: 1 });
+        const [job] = await boss.fetch(queueName, { batchSize: 1, includeMetadata: true });
+        assert.equal(job.id, rows[0].delivery_id); assert.deepEqual(job.data, { deliveryId: rows[0].delivery_id });
+        await processNotice(job.data.deliveryId);
+        const attempt = { id: job.id, retryCount: job.retryCount };
+        await boss.complete(queueName, attempt); await boss.complete(queueName, attempt);
+        assert.equal((await owner.query('SELECT state FROM application_jobs.job WHERE name=$1 AND id=$2', [queueName, job.id])).rows[0].state, 'completed');
+      } finally { await boss.stop({ graceful: true, timeout: 5000 }); }
+      assert.deepEqual(queueErrors, []);
+      await processNotice(rows[0].delivery_id);
+      assert.equal(mail.staffCaptured.length, calls + 1);
+      const email = mail.staffCaptured.at(-1);
+      assert.equal(email.to, rows[0].recipient_email); assert.equal(email.clientReference, rows[0].delivery_id);
+      assert.equal(email.omitReplyTo, true);
+      assert.ok(email.text.includes(`${runtime.caseRequestOrigin}/en/staff/work/conversations/${filing.id}`));
+      for (const privateValue of [client.userId, 'PRIVATE synthetic', 'Synthetic separate client']) assert.ok(!email.text.includes(privateValue));
+      assert.equal((await notices(filing))[0].state, 'accepted');
+    });
+
+    await t.test('only a saved client reply notifies current primary and escalation grantees without notifying unrelated staff', async () => {
+      const filing = await create();
+      await assign(filing); await assign(filing, senior, 'escalation');
+      const command = clientCommand(filing), before = await state(filing);
+      const saved = await runtime.replyAsClient(client.headers, command, policy);
+      const rows = (await notices(filing)).filter(row => row.kind === 'client-reply');
+      assert.deepEqual(new Set(rows.map(row => row.recipient_user_id)), new Set([staff.userId, senior.userId]));
+      assert.ok(rows.every(row => row.message_id === saved.id && row.source_id === saved.id));
+      assert.ok(!rows.some(row => [client.userId, unrelated.userId].includes(row.recipient_user_id)));
+      const committed = await state(filing);
+      assert.equal(committed.messages, before.messages + 1); assert.equal(committed.notices, before.notices + 2);
+      await runtime.replyAsClient(client.headers, command, policy); assert.deepEqual(await state(filing), committed);
+      const supportGrant = (await notices(filing)).find(row => row.kind === 'assigned' && row.recipient_user_id === staff.userId).grant_id;
+      await runtime.replyAsStaff(staff.headers, { taxFilingCaseId: filing.id, grantId: supportGrant,
+        clientRequestId: randomUUID(), body: 'Synthetic staff response does not alert assigned staff' }, policy);
+      assert.equal((await notices(filing)).length, committed.notices);
+      const calls = mail.staffCaptured.length;
+      for (const row of rows) await processNotice(row.delivery_id);
+      assert.equal(mail.staffCaptured.length, calls + 2);
+      assert.ok(mail.staffCaptured.slice(calls).every(email => !email.text.includes(command.body)));
+    });
+
+    await t.test('a client author with a support grant is excluded and an unverified grantee receives no alert', async () => {
+      const author = await person('Synthetic client and support author', 'staff');
+      const filing = await create();
+      await owner.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+        VALUES($1,$2,$3)`, [filing.id, author.userId, founder.userId]);
+      await assign(filing, author); await assign(filing, senior, 'escalation');
+      await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [senior.userId]);
+      try {
+        const saved = await runtime.replyAsClient(author.headers, clientCommand(filing), policy);
+        assert.deepEqual((await notices(filing)).filter(row => row.message_id === saved.id), []);
+      } finally { await owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [senior.userId]); }
+      const saved = await runtime.replyAsClient(author.headers, clientCommand(filing), policy);
+      assert.deepEqual((await notices(filing)).filter(row => row.message_id === saved.id).map(row => row.recipient_user_id), [senior.userId]);
+    });
+
+    await t.test('queue failure atomically rolls back assignment or client reply and their notice, audit and delivery', async () => {
+      const filing = await create(), command = await assignment(filing);
+      const before = await state(filing);
+      await rejectQueue(() => runtime.assignSupport(founder.headers, command, policy));
+      assert.deepEqual(await state(filing), before);
+      await runtime.assignSupport(founder.headers, command, policy);
+      const reply = clientCommand(filing), assigned = await state(filing);
+      await rejectQueue(() => runtime.replyAsClient(client.headers, reply, policy));
+      assert.deepEqual(await state(filing), assigned);
+      const saved = await runtime.replyAsClient(client.headers, reply, policy);
+      assert.equal((await notices(filing)).filter(row => row.kind === 'client-reply' && row.message_id === saved.id).length, 1);
+    });
+
+    await t.test('failed private worker wake rolls the assignment and reply source back before an exact retry', async () => {
+      const filing = await create(), command = await assignment(filing), before = await state(filing);
+      async function unavailableWake(work) {
+        process.env.MAIL_WAKE_SOCKET_PATH = path.join(fixture.directory, 'absent-staff-worker.sock');
+        process.env.MAIL_WAKE_RELAY_SECRET = Buffer.alloc(32, 0x38).toString('base64');
+        try { await assert.rejects(work, error => error.statusCode === 500 || error.statusCode === 503); }
+        finally { delete process.env.MAIL_WAKE_SOCKET_PATH; delete process.env.MAIL_WAKE_RELAY_SECRET; }
+      }
+      await unavailableWake(() => runtime.assignSupport(founder.headers, command, policy));
+      assert.deepEqual(await state(filing), before);
+      await runtime.assignSupport(founder.headers, command, policy);
+      const reply = clientCommand(filing), assigned = await state(filing);
+      await unavailableWake(() => runtime.replyAsClient(client.headers, reply, policy));
+      assert.deepEqual(await state(filing), assigned);
+      const saved = await runtime.replyAsClient(client.headers, reply, policy);
+      assert.equal((await notices(filing)).filter(row => row.message_id === saved.id).length, 1);
+    });
+
+    await t.test('feature gates separate private notice creation from email jobs and workers cannot read protected Case content', async () => {
+      for (const sql of ['SELECT body FROM tax_filing_case_message LIMIT 1', 'SELECT name FROM "user" LIMIT 1',
+        'SELECT grant_reason FROM tax_filing_case_support_grant LIMIT 1', 'SELECT * FROM session LIMIT 1',
+        'SELECT * FROM two_factor LIMIT 1', 'UPDATE tax_filing_case_staff_notice SET kind=kind WHERE false']) {
+        await assert.rejects(() => mail.workerPool.query(sql), error => error.code === '42501');
+      }
+      await assert.rejects(() => pool.query("UPDATE staff_notice_delivery SET state='accepted' WHERE false"), error => error.code === '42501');
+      await assert.rejects(() => pool.query(`INSERT INTO staff_notice_delivery(id,notice_id,notice_scope,channel,
+        recipient_email,locale,state,completed_at) VALUES($1,$2,'tax-filing-case','email','fixture@example.test','en','accepted',clock_timestamp())`,
+      [randomUUID(), randomUUID()]), error => error.code === '42501');
+      const disabled = await create(); process.env.CASE_STAFF_NOTICES_ENABLED = 'false';
+      try { await assign(disabled); assert.deepEqual(await notices(disabled), []); }
+      finally { process.env.CASE_STAFF_NOTICES_ENABLED = 'true'; }
+      const inAppOnly = await create(); process.env.STAFF_NOTICE_DELIVERY_ENABLED = 'false';
+      try {
+        await assign(inAppOnly);
+        const rows = await notices(inAppOnly); assert.equal(rows.length, 1); assert.equal(rows[0].delivery_id, null);
+        assert.equal((await state(inAppOnly)).jobs, 0);
+      } finally { process.env.STAFF_NOTICE_DELIVERY_ENABLED = 'true'; }
+    });
+
+    await t.test('grant replacement and revocation prevent old notices from sending, including a fresh grant to the same person', async () => {
+      const filing = await create(), first = await assign(filing);
+      const [initial] = await notices(filing);
+      await assign(filing, senior);
+      await assign(filing, staff);
+      const rows = await notices(filing); assert.equal(rows.length, 3);
+      assert.notEqual(rows.at(-1).grant_id, first.receipt.grantId);
+      const calls = mail.staffCaptured.length;
+      await processNotice(initial.delivery_id);
+      assert.equal(mail.staffCaptured.length, calls); assert.equal((await notices(filing))[0].state, 'skipped');
+      await processNotice(rows.at(-1).delivery_id); assert.equal(mail.staffCaptured.length, calls + 1);
+      const other = await create(), assigned = await assign(other);
+      const [revoked] = await notices(other);
+      await runtime.revokeSupport(founder.headers, { taxFilingCaseId: other.id, grantId: assigned.receipt.grantId,
+        expectedTaxFilingCaseRevision: assigned.receipt.taxFilingCaseRevision,
+        reason: 'Synthetic revoke before dispatch', requestId: randomUUID() }, policy);
+      await processNotice(revoked.delivery_id); assert.equal(mail.staffCaptured.length, calls + 1);
+      assert.equal((await notices(other))[0].state, 'skipped');
+    });
+
+    await t.test('notice reads are viewer-bound and old grants cannot regain their rows or cursors', async () => {
+      const filing = await create(); await assign(filing);
+      const [old] = await notices(filing), page = await readNotices(staff, { limit: 25 });
+      assert.equal(page.viewerUserId, staff.userId); assert.equal(page.viewerSessionId, staff.sessionId);
+      const row = page.notices.find(value => value.id === old.id); assert.ok(row);
+      assert.deepEqual(Object.keys(row).sort(), ['createdAt', 'id', 'kind', 'taxFilingCaseId']);
+      assert.ok(!(await readNotices(unrelated)).notices.some(value => value.id === old.id));
+      await assert.rejects(() => readNotices(unrelated, { afterId: old.id }), error => error.statusCode === 403);
+      await assign(filing, senior); await assign(filing, staff);
+      assert.ok(!(await readNotices(staff, { limit: 25 })).notices.some(value => value.id === old.id));
+      await assert.rejects(() => readNotices(staff, { afterId: old.id }), error => error.statusCode === 403);
+      await assert.rejects(() => readNotices(client), error => error.statusCode === 403);
+    });
+
+    await t.test('the exact notice grant serializes reads and revocation in both winning orders without Case locks', async () => {
+      const first = await create(); const firstAssignment = await assign(first);
+      const [firstNotice] = await notices(first);
+      const writer = await owner.connect(); let reading;
+      try {
+        await writer.query('BEGIN');
+        await writer.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Synthetic held notice revocation' WHERE id=$1`, [firstAssignment.receipt.grantId, founder.userId]);
+        reading = runtime.observe(() => readNotices(staff, { limit: 25 }));
+        await blocked(reading, writer.processID);
+        await writer.query('COMMIT');
+        const result = await reading.done; assert.equal(result.ok, true, result.error?.message);
+        assert.ok(!result.value.notices.some(row => row.id === firstNotice.id));
+      } finally { await writer.query('ROLLBACK'); await reading?.done; writer.release(); }
+
+      const second = await create(); const secondAssignment = await assign(second);
+      const [secondNotice] = await notices(second);
+      let markHeld, releaseRead;
+      const held = new Promise(resolve => { markHeld = resolve; });
+      const release = new Promise(resolve => { releaseRead = resolve; });
+      const liveRead = runtime.observe(() => readNotices(staff, { limit: 25 }), async (query, run) => {
+        const result = await run();
+        if (/FROM "tax_filing_case_staff_notice"/i.test(query.sql) && /for share/i.test(query.sql)) {
+          markHeld(); await release;
+        }
+        return result;
+      });
+      const laterWriter = await owner.connect(); let updating;
+      try {
+        await held;
+        await laterWriter.query('BEGIN');
+        updating = laterWriter.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+          revoked_by_user_id=$2,revocation_reason='Synthetic later notice revocation' WHERE id=$1`, [secondAssignment.receipt.grantId, founder.userId]);
+        const deadline = Date.now() + 4000; let waits = false;
+        while (Date.now() < deadline && !waits) {
+          const { rows: [row] } = await owner.query('SELECT pg_blocking_pids($1) AS blockers', [laterWriter.processID]);
+          waits = row.blockers.some(pid => liveRead.pids.has(pid));
+          if (!waits) await delay(5);
+        }
+        assert.equal(waits, true, 'The exact-grant read must hold revocation until its final live-session check and commit');
+        releaseRead();
+        const read = await liveRead.done; assert.equal(read.ok, true, read.error?.message);
+        assert.ok(read.value.notices.some(row => row.id === secondNotice.id));
+        await updating; await laterWriter.query('COMMIT');
+        assert.ok(!(await readNotices(staff, { limit: 25 })).notices.some(row => row.id === secondNotice.id));
+        assert.ok(!liveRead.queries.some(query => /FROM "tax_filing_case".*for (?:share|update)/is.test(query.sql)));
+      } finally { releaseRead(); await liveRead.done; if (updating) await updating; await laterWriter.query('ROLLBACK'); laterWriter.release(); }
+    });
+
+    await t.test('dispatch rejects changed staff, workspace and verified address generations', async () => {
+      const changes = [
+        { name: 'staff suspended', apply: () => owner.query("UPDATE staff_access SET status='suspended',revision=revision+1 WHERE user_id=$1", [staff.userId]),
+          restore: () => owner.query("UPDATE staff_access SET status='active' WHERE user_id=$1", [staff.userId]) },
+        { name: 'membership revision replaced', apply: () => owner.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [staff.userId]),
+          restore: async () => {} },
+        { name: 'address changed', apply: () => owner.query('UPDATE "user" SET email=$2 WHERE id=$1', [staff.userId, `changed-${randomUUID()}@example.test`]),
+          restore: async () => {} },
+        { name: 'address unverified', apply: () => owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [staff.userId]),
+          restore: () => owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [staff.userId]) },
+      ];
+      for (const change of changes) {
+        const filing = await create(); await assign(filing);
+        const [row] = await notices(filing), calls = mail.staffCaptured.length;
+        await change.apply();
+        try { await processNotice(row.delivery_id); assert.equal(mail.staffCaptured.length, calls, change.name);
+          assert.equal((await notices(filing))[0].state, 'skipped', change.name); }
+        finally { await change.restore(); }
+      }
+    });
+
+    await t.test('the worker rechecks exact eligibility after rendering and holds ambiguous provider acceptance without resending', async () => {
+      const filing = await create(); await assign(filing);
+      const [row] = await notices(filing), calls = mail.staffCaptured.length;
+      const repository = mail.staffRepository;
+      const originalTarget = repository.target.bind(repository); let reads = 0;
+      repository.target = async attempt => {
+        reads++;
+        if (reads === 2) await owner.query('UPDATE "user" SET email_verified=false WHERE id=$1', [staff.userId]);
+        return originalTarget(attempt);
+      };
+      try {
+        await processNotice(row.delivery_id); assert.equal(reads, 2); assert.equal(mail.staffCaptured.length, calls);
+        assert.equal((await notices(filing))[0].state, 'skipped');
+      } finally { repository.target = originalTarget; await owner.query('UPDATE "user" SET email_verified=true WHERE id=$1', [staff.userId]); }
+      const uncertain = await create(); await assign(uncertain);
+      const [held] = await notices(uncertain); let attempts = 0;
+      mail.setStaffTransport(async () => { attempts++; throw new Error('Synthetic accepted outcome lost'); });
+      try {
+        await processNotice(held.delivery_id); await processNotice(held.delivery_id);
+        assert.equal(attempts, 1); assert.equal((await notices(uncertain))[0].state, 'failed');
+        assert.equal((await owner.query('SELECT reason FROM staff_notice_delivery WHERE id=$1', [held.delivery_id])).rows[0].reason,
+          'provider-acceptance-uncertain');
+      } finally { mail.setStaffTransport(async email => { mail.staffCaptured.push(email); return `synthetic-staff-${mail.staffCaptured.length}`; }); }
+    });
+
+    await t.test('a revoked actor session cannot create or retry an assignment or client-reply notice', async () => {
+      const actor = await person('Synthetic revoked founder', 'admin');
+      const filing = await create(), command = await assignment(filing), reply = clientCommand(filing);
+      await runtime.assignSupport(actor.headers, command, policy);
+      await runtime.replyAsClient(client.headers, reply, policy);
+      const before = await state(filing);
+      await owner.query('DELETE FROM session WHERE id IN ($1,$2)', [actor.sessionId, client.sessionId]);
+      for (const work of [
+        () => runtime.assignSupport(actor.headers, command, policy),
+        () => runtime.assignSupport(actor.headers, { ...command, requestId: randomUUID() }, policy),
+        () => runtime.replyAsClient(client.headers, reply, policy),
+        () => runtime.replyAsClient(client.headers, { ...reply, clientRequestId: randomUUID() }, policy),
+      ]) await assert.rejects(work, error => error.statusCode === 401 || error.statusCode === 403);
+      assert.deepEqual(await state(filing), before);
+      assert.ok(mail.staffSafeLogs.every(entry => !JSON.stringify(entry).includes('PRIVATE synthetic')));
+    });
+  });
+});
+
 describe('Case notification content', () => {
   const app = fileURLToPath(new URL('../..', import.meta.url));
   const requireApp = createRequire(path.join(app, 'package.json'));
