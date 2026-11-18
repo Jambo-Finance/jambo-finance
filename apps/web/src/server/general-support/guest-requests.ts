@@ -8,7 +8,7 @@ import { generalSupportGuestAccess as accessTable, generalSupportGuestChallenge 
 import { generalSupportTicket } from '../../database/general-support';
 import type { GuestReceipt, GuestStatus, GuestView } from '../../features/general-support/guest-contracts';
 import { getDatabase } from '../database';
-import type { GuestTicketProofProvider, SupportTransaction } from './contracts';
+import type { GuestTicketProofProvider, SupportTransaction, Ticket } from './contracts';
 import { createGeneralSupportServices, readGuestTicketPage } from './tickets';
 import { messagePage, verifiedEmail } from './validation';
 import { guestCookie, browserNonce, browserDigest, readBrowserNonce, proofHmac, sameDigest, guestPolicy,
@@ -78,15 +78,21 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
       : [guestPolicy.verifyEmailBudget, guestPolicy.verifyClientBudget, guestPolicy.verifyGlobalBudget];
     const rows = [['email', recipient], ['client', address], ['global', 'global']].map(([scope, value], index) => ({
       key: proofHmac(options.proofKey, 'budget', `${kind}:${scope}:${value}`), maximum: caps[index],
-    })).sort((a, b) => a.key.localeCompare(b.key));
-    for (const row of rows) {
-      await transaction.insert(budgetTable).values({ key: row.key, windowStartedAt: now, count: 0 }).onConflictDoNothing();
-      const [current] = await transaction.select().from(budgetTable).where(eq(budgetTable.key, row.key)).for('update');
-      const reset = current.windowStartedAt.getTime() + guestPolicy.budgetWindowSeconds * 1000 <= now.getTime();
-      if (!reset && current.count >= row.maximum) guestFailure('GENERAL_GUEST_RATE_LIMITED', 'TOO_MANY_REQUESTS');
-      await transaction.update(budgetTable).set({ count: reset ? 1 : current.count + 1,
-        windowStartedAt: reset ? now : current.windowStartedAt }).where(eq(budgetTable.key, row.key));
-    }
+    }));
+    const resets = sql`date_trunc('milliseconds', ${budgetTable.windowStartedAt}) + ${guestPolicy.budgetWindowSeconds}::integer * interval '1 second' <= excluded.window_started_at`;
+    const maximum = sql`CASE ${budgetTable.key} ${sql.join(rows.map(row => sql`WHEN ${row.key} THEN ${row.maximum}::integer`), sql` `)} ELSE 0 END`;
+    const keys = sql.join(rows.map(({ key }) => sql`(${key}::text)`), sql`, `);
+    // A capped row is locked but absent from RETURNING. Throw inside the
+    // transaction so the other budget increments roll back with the request.
+    const charged = await transaction.insert(budgetTable)
+      .select(sql`SELECT budget.key, ${now.toISOString()}::timestamptz, 1
+        FROM (VALUES ${keys}) AS budget(key) ORDER BY budget.key COLLATE "C"`)
+      .onConflictDoUpdate({ target: budgetTable.key, set: {
+        count: sql`CASE WHEN ${resets} THEN 1 ELSE ${budgetTable.count} + 1 END`,
+        windowStartedAt: sql`CASE WHEN ${resets} THEN excluded.window_started_at ELSE ${budgetTable.windowStartedAt} END`,
+      }, setWhere: sql`(${resets}) OR ${budgetTable.count} < (${maximum})` })
+      .returning({ key: budgetTable.key });
+    if (charged.length !== rows.length) guestFailure('GENERAL_GUEST_RATE_LIMITED', 'TOO_MANY_REQUESTS');
   }
   async function candidate(headers: Headers, origin: string) {
     const nonce = readBrowserNonce(headers, origin);
@@ -96,18 +102,22 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
     return access ? { access, digest, nonce } : undefined;
   }
   async function locked<Result>(planned: NonNullable<Awaited<ReturnType<typeof candidate>>>, write: boolean,
-    work: (transaction: SupportTransaction, access: GuestAccess, ticketLocked: boolean) => Promise<Result>) {
+    work: (transaction: SupportTransaction, access: GuestAccess, ticket?: Ticket) => Promise<Result>, includeThread = false) {
     return database.transaction(async transaction => {
-      await transaction.execute(sql`SET LOCAL lock_timeout='5s'`);
-      await transaction.execute(sql`SET LOCAL statement_timeout='10s'`);
+      await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
       // Every proof writer and consumer takes ticket before proof. A new-ticket
       // reservation may have no ticket row yet; never invent a placeholder case.
-      const [ticket] = await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
-        .where(eq(generalSupportTicket.id, planned.access.ticketId)).for(write ? 'update' : 'share');
+      const ticketScope = eq(generalSupportTicket.id, planned.access.ticketId), strength = write ? 'update' : 'share';
+      let ticket: Ticket | undefined;
+      if (includeThread) {
+        [ticket] = await transaction.select().from(generalSupportTicket).where(ticketScope).for(strength);
+      } else {
+        await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket).where(ticketScope).for(strength);
+      }
       const [access] = await transaction.select().from(accessTable).where(and(eq(accessTable.id, planned.access.id),
-        eq(accessTable.browserDigest, planned.digest))).for(write ? 'update' : 'share');
+        eq(accessTable.browserDigest, planned.digest))).for(strength);
       if (!access || access.ticketId !== planned.access.ticketId) guestFailure('GENERAL_GUEST_CONTEXT_CHANGED', 'CONFLICT');
-      return work(transaction, access, Boolean(ticket));
+      return work(transaction, access, ticket);
     });
   }
   return {
@@ -123,16 +133,14 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
         const planned = await candidate(headers, context.origin);
         if (!planned) return { data: requiredGuestStatus(new Date()),
           ...(!challengeRequestId ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
-        return locked(planned, false, async (transaction, access, ticketLocked) => {
+        return locked(planned, false, async (transaction, access, ticket) => {
           const now = await guestNow(transaction);
           if (challengeRequestId && (access.existingTicket !== Boolean(ticketId) || (ticketId && access.ticketId !== ticketId))) {
             return { data: requiredGuestStatus(now) };
           }
-          if (includeThread && ticketLocked && access.ticketId === ticketId && access.guestId === planned.access.guestId
+          if (includeThread && ticket && access.ticketId === ticketId && access.guestId === planned.access.guestId
             && hasCurrentGuestProof(access, now)) {
-            const [ticket] = await transaction.select().from(generalSupportTicket)
-              .where(and(eq(generalSupportTicket.id, access.ticketId), eq(generalSupportTicket.requesterGuestId, access.guestId)));
-            if (!ticket) return { data: activeGuestStatus(access, now, false) };
+            if (ticket.requesterGuestId !== access.guestId) return { data: activeGuestStatus(access, now, false) };
             verifiedEmail(access.email);
             const view = await readGuestTicketPage({ transaction, ticket }, messagePage({}));
             // Both rows remain locked. Time can still expire during the page read.
@@ -145,7 +153,7 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
           const data = await guestStatus(transaction, access, now, challengeRequestId);
           // A lookup after a lost response must preserve the nonce of an in-flight challenge.
           return { data, ...(!challengeRequestId && data.state === 'required' ? { cookie: guestCookie(context.origin, browserNonce()) } : {}) };
-        });
+        }, includeThread === true && ticketId === planned.access.ticketId);
       });
     },
     async challenge(headers: Headers, value: unknown, context: GuestRequestContext): Promise<PrivateResult<GuestStatus>> {
@@ -203,7 +211,7 @@ export function createGuestRequestServices(options: GuestRequestOptions) {
         };
         if (planned) return locked(planned, true, issue);
         return database.transaction(async transaction => {
-          await transaction.execute(sql`SET LOCAL lock_timeout='5s'`); await transaction.execute(sql`SET LOCAL statement_timeout='10s'`);
+          await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
           // Lock an existing destination before inserting its first proof row.
           if (requestedTicketId) await transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
             .where(eq(generalSupportTicket.id, requestedTicketId)).for('share');

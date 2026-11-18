@@ -11,7 +11,7 @@ import { selectApplicationSessionPolicy } from '../staff-session/policy-selectio
 import { membershipWriteLock, recheckWorkspaceMembership } from '../staff-workspace/access';
 import { fail as failWorkspace } from '../staff-workspace/validation';
 import { generalSupportAuthority } from './capabilities';
-import type { AccountContext, AccountTicketContext, GuestTicketProofProvider, Membership, OperationContext, StaffAccess, StaffAuthority, TicketContext } from './contracts';
+import type { AccountContext, AccountTicketContext, GuestTicketProofProvider, Membership, OperationContext, StaffAccess, StaffAuthority, TicketContext, UserActor } from './contracts';
 import { accessDenied, operationFailed, uuid, verifiedEmail } from './validation';
 
 export function requireStaff(context: AccountContext, expectedRevision?: number, expectedMembershipRevision?: number): StaffAuthority {
@@ -103,6 +103,45 @@ export function withAccountTicket<Result extends object>(headers: Headers, ticke
   });
 }
 
+type RequesterTicketContext = TicketContext & { actor: UserActor; requesterName: string };
+
+export async function withRequesterTicket<Result extends object>(
+  headers: Headers, ticketId: string, request: { write: false } | { write: true; expectedViewerUserId: string | undefined },
+  work: (context: RequesterTicketContext) => Promise<Result>,
+) {
+  try {
+    const binding = await resolveCurrentSession(new Headers(headers));
+    if (request.write && request.expectedViewerUserId !== binding.userId) accessDenied();
+    return await getDatabase().transaction(async transaction => {
+      await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
+      const [account] = await transaction.select({ email: user.email, emailVerified: user.emailVerified, name: user.name })
+        .from(user).where(eq(user.id, binding.userId)).for('share');
+      if (!account) accessDenied();
+      const email = verifiedEmail(account.email);
+      if (!account.emailVerified) {
+        // Recheck the exact native session before returning an email denial.
+        await recheckCurrentSession(transaction, binding);
+        accessDenied();
+      }
+      const session = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
+      const assertAccess = async () => { await session.assertCurrent(); };
+      await assertAccess();
+      const [ticket] = await transaction.select().from(generalSupportTicket)
+        .where(eq(generalSupportTicket.id, ticketId)).for(request.write ? 'update' : 'share');
+      if (!ticket) accessDenied();
+      await assertAccess();
+      // This operation authorizes by ownership. Notice delivery checks the
+      // assignee's current eligibility separately on writes.
+      const context: RequesterTicketContext = { transaction, ticket, email, assertAccess,
+        actor: { kind: 'user', ...binding }, requesterName: account.name };
+      requireRequester(context);
+      const result = await work(context);
+      await assertAccess();
+      return { ...result, viewerUserId: binding.userId, viewerSessionId: binding.sessionId };
+    }, { isolationLevel: 'read committed' });
+  } catch (error) { operationFailed(error); }
+}
+
 type StaffTicketReadContext = Pick<TicketContext, 'transaction' | 'assertAccess'> & {
   binding: CurrentSessionBinding;
   authority: StaffAuthority;
@@ -150,18 +189,19 @@ export async function withGuest<Result>(headers: Headers, provider: GuestTicketP
     const binding = Object.freeze({ ticketId: uuid(resolved.ticketId), guestId: uuid(resolved.guestId), proofId: uuid(resolved.proofId) });
     if (ticketId !== undefined && binding.ticketId !== ticketId) accessDenied();
     return await getDatabase().transaction(async transaction => {
-      await transaction.execute(sql`SET LOCAL lock_timeout = '5s'`);
-      await transaction.execute(sql`SET LOCAL statement_timeout = '10s'`);
+      await transaction.execute(sql`SELECT set_config('lock_timeout', '5s', true), set_config('statement_timeout', '10s', true)`);
       const [ticket] = await transaction.select().from(generalSupportTicket)
         .where(eq(generalSupportTicket.id, binding.ticketId)).for(options.write ? 'update' : 'share');
       if ((!ticket && !options.creation) || (ticket && ticket.requesterGuestId !== binding.guestId)) accessDenied();
+      const lockedProof = ticket && await provider.lockExistingTicket?.(transaction, binding, ticket);
       let email = '';
-      const assertAccess = async () => {
+      const assertAccess = lockedProof ? lockedProof.assertCurrent : async () => {
         const current = await provider.recheck(transaction, binding), checkedEmail = verifiedEmail(current.email);
         if (email && checkedEmail !== email) accessDenied();
         email = checkedEmail;
       };
       await assertAccess();
+      if (lockedProof) email = verifiedEmail(lockedProof.email);
       const result = await work({ transaction, actor: { kind: 'guest', guestId: binding.guestId, proofId: binding.proofId },
         email, assertAccess, ticketId: binding.ticketId, guestId: binding.guestId, ticket });
       await assertAccess();

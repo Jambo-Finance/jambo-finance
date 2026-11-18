@@ -3,10 +3,9 @@ import type { Db } from 'pg-boss';
 export { fromDrizzle } from 'pg-boss';
 import { canonicalEmail, canonicalOrigin, requireLocale, requireUuid } from './config.js';
 import { decryptProofCode, encryptProofCode, encryptCaseReply, hashCaseReply } from './crypto.js';
-import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress,
-  staffNoticeMaximumAttempts, staffNoticeQueueName, type ProofCodeInput, type SupportNoticeInput, type SupportQueueNoticeInput,
-  type CaseReplyInput, type CaseSupportQueueNoticeInput, type MailLocale, type StaffNoticeDeliveryInput,
-  type StaffPushTestInput, type StaffNoticeScope, type CaseStaffNoticeDeliveryInput } from './contracts.js';
+import { deliveryMaximumAttempts, deliveryQueueName, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress, staffNoticeMaximumAttempts,
+  staffNoticeQueueName, type ProofCodeInput, type SupportNoticeInput, type SupportQueueNoticeInput, type CaseReplyInput, type CaseSupportQueueNoticeInput,
+  type MailLocale, type StaffNoticeDeliveryInput, type StaffPushTestInput, type StaffNoticeScope, type CaseStaffNoticeDeliveryInput } from './contracts.js';
 import { mailWakeLock, readMailWakeTarget, requestMailWake } from './wake.js';
 
 export type QueueDependencies = Readonly<{ deliveryKey: Buffer; now?: () => Date }>;
@@ -49,9 +48,12 @@ export async function armMailWorker(db: Db, environment = process.env) {
   // The worker acknowledges in memory and waits for this transaction to
   // settle before scanning. The shared lock survives until commit/rollback.
   // A transaction-local marker coalesces a Case reply's recipient copies.
-  const result = await db.executeSql("SELECT current_setting('jambo_finance.mail_worker_armed', true) AS armed");
-  if (result.rows[0]?.armed === 'true') return;
-  await db.executeSql('SELECT pg_advisory_xact_lock_shared($1::bigint)', [mailWakeLock]);
+  const { rows: [barrier] } = await db.executeSql(`SELECT CASE
+    WHEN current_setting('jambo_finance.mail_worker_armed', true) = 'true' THEN false
+    ELSE (SELECT true FROM pg_advisory_xact_lock_shared($1::bigint))
+  END AS needed`, [mailWakeLock]);
+  if (barrier?.needed === false) return;
+  if (barrier?.needed !== true) throw new Error('Mail worker commit barrier unavailable.');
   await requestMailWake(target);
   await db.executeSql("SELECT set_config('jambo_finance.mail_worker_armed', 'true', true)");
 }
@@ -137,32 +139,48 @@ export async function enqueueSupportQueueNotice(db: Db, input: SupportQueueNotic
 
 type StaffNoticeDestination = { channel: 'email' | 'push'; email: string | null; subscriptionId: string | null; locale: MailLocale };
 
-async function enqueueStaffNoticeDelivery(db: Db, noticeId: string | null, testRequestId: string | null,
-  destination: StaffNoticeDestination, noticeScope: StaffNoticeScope = 'general-support') {
-  const { channel, email, subscriptionId, locale } = destination;
-  const namespace = noticeScope === 'tax-filing-case' ? 'case-staff-notice-delivery' : 'staff-notice-delivery';
-  const id = derivedJobId(namespace, JSON.stringify([noticeId, testRequestId, channel, subscriptionId]));
-  const result = await db.executeSql(`INSERT INTO staff_notice_delivery
-    (id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING RETURNING id`,
-  [id, noticeId, testRequestId, channel, subscriptionId, email, locale, noticeScope]);
-  if (result.rows.length === 0) {
-    const [previous] = (await db.executeSql(`SELECT notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope
-      FROM staff_notice_delivery WHERE id=$1`, [id])).rows;
-    if (!previous || previous.notice_id !== noticeId || previous.test_request_id !== testRequestId || previous.channel !== channel
-      || previous.subscription_id !== subscriptionId || previous.recipient_email !== email || previous.locale !== locale
-      || previous.notice_scope !== noticeScope) {
-      throw new Error('Staff notice delivery correlation conflicts.');
-    }
-    return id;
+async function enqueueStaffNoticeDeliveries(db: Db, noticeId: string | null, testRequestId: string | null,
+  destinations: readonly StaffNoticeDestination[], noticeScope: StaffNoticeScope = 'general-support') {
+  const requested = new Map<string, StaffNoticeDestination>();
+  for (const destination of destinations) {
+    const namespace = noticeScope === 'tax-filing-case' ? 'case-staff-notice-delivery' : 'staff-notice-delivery';
+    const id = derivedJobId(namespace, JSON.stringify([noticeId, testRequestId, destination.channel, destination.subscriptionId]));
+    const previous = requested.get(id);
+    if (previous && previous.locale !== destination.locale) throw new Error('Staff notice delivery correlation conflicts.');
+    requested.set(id, destination);
   }
-  const job = await db.executeSql(`INSERT INTO application_jobs.job
+  if (requested.size === 0) return [];
+  const rows = Array.from(requested, ([id, destination]) => ({ id, channel: destination.channel,
+    subscription_id: destination.subscriptionId, recipient_email: destination.email, locale: destination.locale }));
+
+  // The pinned direct-insert contract lets the same statement carry only
+  // newly inserted delivery IDs into the queue. Conflicts are exact replays
+  // only after a fresh statement can see the retained row.
+  const inserted = await db.executeSql(`WITH inserted_staff_deliveries AS (
+    INSERT INTO staff_notice_delivery (id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope)
+    SELECT id,$1::uuid,$2::uuid,channel,subscription_id,recipient_email,locale,$6
+    FROM jsonb_to_recordset($3::jsonb) AS destination(id uuid,channel text,subscription_id uuid,recipient_email text,locale text)
+    ORDER BY id ON CONFLICT (id) DO NOTHING RETURNING id
+  )
+  INSERT INTO application_jobs.job
     (id,name,data,policy,retry_limit,retry_delay,retry_backoff,retry_delay_max,expire_seconds,deletion_seconds,keep_until,start_after)
-    VALUES ($1,$2,$3::jsonb,'standard',$4,30,true,120,120,604800,clock_timestamp()+interval '1 day',clock_timestamp())
-    RETURNING id`, [id, staffNoticeQueueName, JSON.stringify({ deliveryId: id }), staffNoticeMaximumAttempts - 1]);
-  if (job.rows.length !== 1) throw new Error('Staff notice job was not queued.');
-  await armMailWorker(db);
-  return id;
+    SELECT id,$4,jsonb_build_object('deliveryId',id),'standard',$5,30,true,120,120,604800,
+      clock_timestamp()+interval '1 day',clock_timestamp()
+    FROM inserted_staff_deliveries RETURNING id`,
+  [noticeId, testRequestId, JSON.stringify(rows), staffNoticeQueueName, staffNoticeMaximumAttempts - 1, noticeScope]);
+  const insertedIds = new Set(inserted.rows.map(row => row.id));
+  const conflicts = Array.from(requested.keys()).filter(id => !insertedIds.has(id));
+  if (conflicts.length) {
+    const saved = await db.executeSql(`SELECT id,notice_id,test_request_id,channel,subscription_id,recipient_email,locale,notice_scope
+      FROM staff_notice_delivery WHERE id=ANY($1::uuid[])`, [conflicts]);
+    if (saved.rows.length !== conflicts.length || saved.rows.some(row => {
+      const destination = requested.get(row.id);
+      return !destination || row.notice_id !== noticeId || row.notice_scope !== noticeScope || row.test_request_id !== testRequestId || row.channel !== destination.channel
+        || row.subscription_id !== destination.subscriptionId || row.recipient_email !== destination.email || row.locale !== destination.locale;
+    })) throw new Error('Staff notice delivery correlation conflicts.');
+  }
+  if (insertedIds.size) await armMailWorker(db);
+  return Array.from(requested.keys());
 }
 
 /** A new authorized notice and its delivery jobs use the same caller transaction. */
@@ -170,20 +188,21 @@ export async function enqueueGeneralSupportStaffNotice(db: Db, input: StaffNotic
   const noticeId = requireUuid(input.noticeId).toLowerCase();
   const locale = requireLocale(input.locale);
   if (input.subscriptions.length > 10) throw new Error('Staff notice subscription limit exceeded.');
-  const subscriptions = input.subscriptions.map(subscription => ({ id: requireUuid(subscription.id).toLowerCase(), locale: requireLocale(subscription.locale) }));
-  if (input.recipientEmail !== null) await enqueueStaffNoticeDelivery(db, noticeId, null,
-    { channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale });
-  for (const subscription of subscriptions) await enqueueStaffNoticeDelivery(db, noticeId, null,
-    { channel: 'push', email: null, subscriptionId: subscription.id, locale: subscription.locale });
+  const destinations: StaffNoticeDestination[] = input.subscriptions.map(subscription => ({
+    channel: 'push', email: null, subscriptionId: requireUuid(subscription.id).toLowerCase(), locale: requireLocale(subscription.locale),
+  }));
+  if (input.recipientEmail !== null) destinations.unshift({
+    channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale,
+  });
+  await enqueueStaffNoticeDeliveries(db, noticeId, null, destinations);
 }
 
 /** The caller's Case transaction owns the notice, recipient and atomic job intent. */
 export async function enqueueCaseStaffNotice(db: Db, input: CaseStaffNoticeDeliveryInput): Promise<void> {
   const noticeId = requireUuid(input.noticeId).toLowerCase(), locale = requireLocale(input.locale);
   if (input.recipientEmail === null) return;
-  await enqueueStaffNoticeDelivery(db, noticeId, null, {
-    channel: 'email', email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale,
-  }, 'tax-filing-case');
+  await enqueueStaffNoticeDeliveries(db, noticeId, null, [{ channel: 'email',
+    email: canonicalEmail(input.recipientEmail), subscriptionId: null, locale }], 'tax-filing-case');
 }
 
 export class StaffPushTestRateLimitError extends Error {
@@ -200,7 +219,8 @@ export async function enqueueStaffPushTest(db: Db, input: StaffPushTestInput): P
       AND NOT EXISTS (SELECT 1 FROM staff_notice_delivery previous WHERE previous.subscription_id=$1 AND previous.test_request_id=$2)
     LIMIT 1`, [subscriptionId, requestId]);
   if (recent.rows.length) throw new StaffPushTestRateLimitError();
-  return enqueueStaffNoticeDelivery(db, null, requestId, { channel: 'push', email: null, subscriptionId, locale });
+  const [id] = await enqueueStaffNoticeDeliveries(db, null, requestId, [{ channel: 'push', email: null, subscriptionId, locale }]);
+  return id;
 }
 
 /** Case correlation is message plus recipient, never a reusable access secret.
@@ -213,6 +233,7 @@ function strictCaseUuid(value: string): string {
   if (match?.[0] !== value) throw new Error('Invalid case mail correlation.');
   return value.toLowerCase();
 }
+
 /** Source is the case, so the first eligible message keeps its correlation even
  * when another client submits concurrently or the same request is retried. */
 export async function enqueueCaseSupportQueueNotice(db: Db, input: CaseSupportQueueNoticeInput): Promise<void> {

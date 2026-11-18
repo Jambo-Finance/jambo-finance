@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer';
 import test, { describe } from 'node:test';
 import { canonicalOrigin } from '../dist/config.js';
 import { decryptCaseReply, decryptProofCode, encryptCaseReply, encryptProofCode, hashCaseReply, readDeliveryKey } from '../dist/crypto.js';
-import { caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueCaseStaffNotice, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
+import { armMailWorker, caseReplySourceId, createDeliveryQueue, enqueueCaseReply, enqueueCaseStaffNotice, enqueueGeneralSupportStaffNotice, enqueueStaffPushTest,
   replayDelivery, StaffPushTestRateLimitError } from '../dist/queue.js';
 import { renderCaseStaffNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '../dist/render.js';
 import { createZeptoMailSender, readZeptoMailSettings, ZeptoMailAcknowledgmentError } from '../dist/transport.js';
@@ -30,67 +30,131 @@ const action = `${input.origin}/${input.locale}/account/tax-filing-cases/${input
 const rendered = { subject: 'Synthetic public reply', html: `<p>Private public reply &lt;script&gt;</p><a href="${action}">Open</a>`,
   text: `Private public reply <script>\n${action}` };
 
-test('Staff notice jobs retain exact domain scope and test replay respects the device budget', async t => {
-  const controls = ['MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET', 'PUBLIC_APP_ORIGIN'];
-  const previous = Object.fromEntries(controls.map(name => [name, process.env[name]]));
-  for (const name of controls) delete process.env[name];
+test('one Staff notice batches ID-only channel jobs, verifies all retained intents, and arms once', async t => {
+  const rows = new Map(), jobs = [], sequences = [];
+  const controls = { MAIL_WAKE_SOCKET_PATH: undefined, MAIL_WAKE_RELAY_SECRET: Buffer.alloc(32, 9).toString('base64'), PUBLIC_APP_ORIGIN: input.origin };
+  const previous = Object.fromEntries(Object.keys(controls).map(name => [name, process.env[name]]));
+  for (const [name, value] of Object.entries(controls)) {
+    if (value === undefined) delete process.env[name]; else process.env[name] = value;
+  }
   t.after(() => {
     for (const [name, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
   });
-  const rows = new Map(), jobs = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url.href, input.origin + '/api/mail-worker/wake');
+    assert.equal(options.method, 'POST');
+    assert.equal(sequences.at(-1), 'commit-barrier');
+    sequences.push('wake');
+    return new Response(null, { status: 204 });
+  });
+  let armed = false;
+  const batches = [];
   const db = { async executeSql(sql, values) {
-    if (sql.startsWith('INSERT INTO staff_notice_delivery')) {
-      const [id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale, notice_scope] = values;
-      if (rows.has(id)) return { rows: [] };
-      rows.set(id, { id, notice_id, test_request_id, channel, subscription_id, recipient_email, locale, notice_scope });
-      return { rows: [{ id }] };
+    if (sql.startsWith('WITH inserted_staff_deliveries AS')) {
+      const [notice_id, test_request_id, records, queue, retries, notice_scope] = values;
+      assert.match(sql, /SELECT id,\$4,jsonb_build_object\('deliveryId',id\)/);
+      const destinations = JSON.parse(records);
+      batches.push(destinations.length);
+      const inserted = destinations.filter(({ id }) => !rows.has(id));
+      for (const row of inserted) {
+        rows.set(row.id, { ...row, notice_id, test_request_id, notice_scope });
+        jobs.push({ id: row.id, queue, retries, data: { deliveryId: row.id } });
+      }
+      sequences.push('batch');
+      return { rows: inserted.map(({ id }) => ({ id })) };
     }
-    if (sql.startsWith('SELECT notice_id')) return { rows: [rows.get(values[0])] };
+    if (sql.startsWith('SELECT id,notice_id')) {
+      sequences.push('verify-retained');
+      return { rows: values[0].map(id => rows.get(id)).filter(Boolean) };
+    }
     if (sql.startsWith('SELECT 1 FROM staff_notice_delivery')) {
       const [subscription, request] = values;
       const tests = [...rows.values()].filter(row => row.subscription_id === subscription && row.test_request_id);
       return { rows: tests.length && !tests.some(row => row.test_request_id === request) ? [{}] : [] };
     }
-    if (sql.startsWith('INSERT INTO application_jobs.job')) {
-      const [id, queue, data, retries] = values;
-      jobs.push({ id, queue, data: JSON.parse(data), retries });
-      return { rows: [{ id }] };
+    if (sql.startsWith('SELECT CASE')) {
+      assert.match(sql, /WHEN current_setting[\s\S]*THEN false[\s\S]*pg_advisory_xact_lock_shared/);
+      assert.equal(values.length, 1);
+      if (!armed) sequences.push('commit-barrier');
+      return { rows: [{ needed: !armed }] };
+    }
+    if (sql.startsWith('SELECT set_config')) {
+      assert.equal(sequences.at(-1), 'wake');
+      sequences.push('mark-armed');
+      armed = true;
+      return { rows: [{}] };
     }
     throw new Error('Unexpected Staff notice fixture query.');
   } };
   const subscriptionId = input.taxFilingCaseId;
   const notice = { noticeId: input.deliveryId, locale: 'en', recipientEmail: input.recipientEmail,
-    subscriptions: [{ id: subscriptionId, locale: 'sw' }] };
+    subscriptions: [{ id: subscriptionId, locale: 'sw' }, ...Array.from({ length: 7 }, (_, index) => ({
+      id: `55555555-5555-4555-8555-55555555555${index}`, locale: 'en',
+    }))] };
   await enqueueGeneralSupportStaffNotice(db, notice);
   await enqueueGeneralSupportStaffNotice(db, notice);
-  assert.equal(jobs.length, 2);
+  assert.equal(jobs.length, 9);
+  assert.deepEqual(batches, [9, 9]);
+  assert.deepEqual(sequences, ['batch', 'commit-barrier', 'wake', 'mark-armed', 'batch', 'verify-retained']);
   assert.ok(jobs.every(({ id, queue, retries, data }) => queue === 'application-staff-notice' && retries === 2
     && JSON.stringify(data) === JSON.stringify({ deliveryId: id })));
+  await assert.rejects(enqueueGeneralSupportStaffNotice(db, { ...notice, recipientEmail: 'changed@example.invalid' }), /correlation conflicts/);
+  await assert.rejects(enqueueGeneralSupportStaffNotice(db, { ...notice, subscriptions: [{ id: subscriptionId, locale: 'en' }] }), /correlation conflicts/);
+  await enqueueGeneralSupportStaffNotice(db, { ...notice, subscriptions: [...notice.subscriptions, { id: input.messageId, locale: 'sw' }] });
+  assert.equal(jobs.length, 10);
+  assert.equal(sequences.filter(value => value === 'wake').length, 1);
   const test = { subscriptionId, requestId: input.messageId, locale: 'sw' };
   assert.equal(await enqueueStaffPushTest(db, test), await enqueueStaffPushTest(db, test));
   await assert.rejects(enqueueStaffPushTest(db, { ...test, requestId: input.deliveryId }), StaffPushTestRateLimitError);
-  assert.equal(jobs.length, 3);
-  assert.ok([...rows.values()].every(row => row.notice_scope === 'general-support'));
-  const generalDelivery = [...rows.values()].find(row => row.notice_id === notice.noticeId && row.channel === 'email');
+  assert.equal(jobs.length, 11);
   const caseNotice = { noticeId: notice.noticeId, recipientEmail: notice.recipientEmail, locale: 'sw' };
   await enqueueCaseStaffNotice(db, caseNotice);
   await enqueueCaseStaffNotice(db, caseNotice);
-  assert.equal(jobs.length, 4);
+  assert.equal(jobs.length, 12);
   const caseDelivery = [...rows.values()].find(row => row.notice_scope === 'tax-filing-case');
   assert.ok(caseDelivery);
   assert.equal(caseDelivery.channel, 'email');
   assert.equal(caseDelivery.subscription_id, null);
-  assert.notEqual(caseDelivery.id, generalDelivery.id);
+  assert.notEqual(caseDelivery.id, [...rows.values()].find(row => row.notice_id === notice.noticeId && row.channel === 'email').id);
   assert.deepEqual(jobs.at(-1).data, { deliveryId: caseDelivery.id });
   await enqueueCaseStaffNotice(db, { ...caseNotice, recipientEmail: null });
-  assert.equal(jobs.length, 4);
+  assert.equal(jobs.length, 12);
   await assert.rejects(enqueueCaseStaffNotice(db, { ...caseNotice, recipientEmail: 'changed@example.invalid' }), /correlation conflicts/);
   await assert.rejects(enqueueCaseStaffNotice(db, { ...caseNotice, locale: 'en' }), /correlation conflicts/);
   caseDelivery.notice_scope = 'general-support';
   await assert.rejects(enqueueCaseStaffNotice(db, caseNotice), /correlation conflicts/);
+  assert.equal(sequences.filter(value => value === 'wake').length, 1);
 });
+test('the transaction marker waits for successful wake acknowledgement and retry reacquires the barrier', async t => {
+  const environment = { MAIL_WAKE_RELAY_SECRET: Buffer.alloc(32, 9).toString('base64'), PUBLIC_APP_ORIGIN: input.origin };
+  const observed = [];
+  let acknowledged = false, armed = false;
+  t.mock.method(globalThis, 'fetch', async () => {
+    assert.equal(observed.at(-1), 'barrier');
+    observed.push('signal');
+    return new Response(null, { status: acknowledged ? 204 : 503 });
+  });
+  const db = { async executeSql(sql) {
+    if (sql.startsWith('SELECT CASE')) {
+      if (!armed) observed.push('barrier');
+      return { rows: [{ needed: !armed }] };
+    }
+    assert.ok(sql.startsWith('SELECT set_config'));
+    assert.ok(acknowledged);
+    observed.push('mark');
+    armed = true;
+    return { rows: [{}] };
+  } };
+  await assert.rejects(armMailWorker(db, environment), /worker unavailable/);
+  assert.equal(armed, false);
+  acknowledged = true;
+  await armMailWorker(db, environment);
+  await armMailWorker(db, environment);
+  assert.deepEqual(observed, ['barrier', 'signal', 'barrier', 'signal', 'mark']);
+});
+
 function context(changes = {}) {
   return { id: input.deliveryId, sourceId: caseReplySourceId(input.messageId, input.recipientUserId),
     taxFilingCaseId: input.taxFilingCaseId, caseMessageId: input.messageId, requesterUserId: input.recipientUserId,

@@ -14,7 +14,7 @@ const sourceNames = [
   'database/staff-push-subscriptions', 'server/staff-session/policy-selection',
   'server/general-support/contracts', 'server/general-support/validation',
   'server/general-support/transactions', 'server/general-support/tickets',
-  'server/general-support/capabilities', 'server/general-support/http-handler',
+  'server/general-support/capabilities', 'server/general-support/http-handler', 'server/tax-filing-cases/request',
   'server/general-support/staff-notices', 'server/general-support/staff-push-config', 'server/general-support/staff-push-handler',
   'server/general-support/mail-origin',
   'server/staff-workspace/access', 'server/staff-workspace/contracts', 'server/staff-workspace/validation',

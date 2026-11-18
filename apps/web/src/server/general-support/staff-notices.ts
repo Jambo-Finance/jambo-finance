@@ -1,8 +1,9 @@
 import 'server-only';
 
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, gt, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, or, sql } from 'drizzle-orm';
 import { canonicalEmail } from '@jambo-finance/mail/config';
+import type { MailLocale, StaffNoticeDeliveryInput } from '@jambo-finance/mail/contracts';
 import { enqueueGeneralSupportStaffNotice, enqueueSupportQueueNotice, fromDrizzle } from '@jambo-finance/mail/queue';
 import { session, user } from '../../database/authentication';
 import { generalSupportClaimRequest as claim } from '../../database/general-support-claims';
@@ -15,7 +16,7 @@ import { hasRetainedFounderEvidence } from '../staff-session/founder-evidence';
 import type { OperationContext, StaffAuthority, SupportTransaction, TicketContext } from './contracts';
 import { generalSupportMailOrigin } from './mail-origin';
 import { readStaffPushPublicKey } from './staff-push-config';
-import { requireStaff, withAccount } from './transactions';
+import { withStaffTicketRead } from './transactions';
 import { accessDenied, pageInput } from './validation';
 
 type Recipient = StaffAuthority & { userId: string };
@@ -43,41 +44,48 @@ function verifiedAddress(value: string | null): string | null {
  * rechecks each recipient, including tickets that change while delivery waits. */
 async function recordNotices(transaction: SupportTransaction, input: NoticeInput, recipients: Recipient[]) {
   if (recipients.length === 0) return;
-  const inserted = await transaction.insert(notice).values(recipients.map(recipient => ({
+  const insert = transaction.insert(notice).values(recipients.map(recipient => ({
     ...input, recipientUserId: recipient.userId, recipientRole: recipient.role,
     staffRevision: recipient.revision, membershipRevision: recipient.membershipRevision,
-  }))).onConflictDoNothing({ target: [notice.kind, notice.sourceId, notice.recipientUserId] }).returning({
-    id: notice.id, userId: notice.recipientUserId, membershipRevision: notice.membershipRevision,
-  });
-  if (!inserted.length || process.env.STAFF_NOTICE_DELIVERY_ENABLED !== 'true') return;
+  }))).onConflictDoNothing({ target: [notice.kind, notice.sourceId, notice.recipientUserId] });
+  if (process.env.STAFF_NOTICE_DELIVERY_ENABLED !== 'true') {
+    await insert;
+    return;
+  }
 
-  const ids = inserted.map(row => row.userId);
-  const contacts = await transaction.select({ id: user.id, email: user.email, role: membership.role,
-    membershipRevision: membership.revision, approvalRevision: approval.revision,
-  }).from(user).innerJoin(membership, eq(membership.userId, user.id)).leftJoin(approval, and(eq(approval.userId, user.id),
-    eq(approval.status, 'active'), eq(approval.membershipRevision, membership.revision)))
-    .where(and(inArray(user.id, ids), eq(user.emailVerified, true), eq(membership.state, 'active')));
-  const byId = new Map(contacts.map(contact => [contact.id, contact]));
-  const authorityById = new Map(recipients.map(recipient => [recipient.userId, recipient]));
-  const subscriptions = readStaffPushPublicKey() ? await transaction.select({ id: staffPushSubscription.id,
-    userId: staffPushSubscription.userId, membershipRevision: staffPushSubscription.membershipRevision,
-    locale: staffPushSubscription.locale,
-  }).from(staffPushSubscription).innerJoin(session, and(eq(session.id, staffPushSubscription.sessionId),
+  // Only newly inserted notice IDs can produce delivery intents. Contact and
+  // subscription eligibility use the same statement snapshot.
+  const inserted = transaction.$with('inserted_staff_notice').as(insert.returning({ id: notice.id,
+    userId: notice.recipientUserId, role: notice.recipientRole, revision: notice.staffRevision,
+    membershipRevision: notice.membershipRevision }));
+  const push = readStaffPushPublicKey();
+  const subscriptions = transaction.select({ id: staffPushSubscription.id, locale: staffPushSubscription.locale })
+    .from(staffPushSubscription).innerJoin(session, and(eq(session.id, staffPushSubscription.sessionId),
     eq(session.userId, staffPushSubscription.userId), gt(session.expiresAt, sql`clock_timestamp()`)))
-    .where(or(...inserted.map(row => and(eq(staffPushSubscription.userId, row.userId),
-      eq(staffPushSubscription.membershipRevision, row.membershipRevision)))))
-    .orderBy(desc(staffPushSubscription.createdAt), desc(staffPushSubscription.id)) : [];
+    .where(and(eq(staffPushSubscription.userId, inserted.userId),
+      eq(staffPushSubscription.membershipRevision, inserted.membershipRevision)))
+    .orderBy(desc(staffPushSubscription.createdAt), desc(staffPushSubscription.id)).limit(8).as('eligible_subscription');
+  const query = transaction.with(inserted).select({ noticeId: inserted.id, email: user.email,
+    subscriptionId: push ? subscriptions.id : sql<string | null>`null`,
+    subscriptionLocale: push ? subscriptions.locale : sql<MailLocale | null>`null`,
+  }).from(inserted).innerJoin(user, and(eq(user.id, inserted.userId), eq(user.emailVerified, true)))
+    .innerJoin(membership, and(eq(membership.userId, inserted.userId), eq(membership.state, 'active'),
+      eq(membership.role, inserted.role), eq(membership.revision, inserted.membershipRevision)))
+    .leftJoin(approval, and(eq(approval.userId, inserted.userId), eq(approval.status, 'active'),
+      eq(approval.membershipRevision, inserted.membershipRevision), eq(approval.revision, inserted.revision)))
+    .where(or(eq(inserted.role, 'admin'), eq(approval.userId, inserted.userId)));
+  const rows = await (push ? query.leftJoinLateral(subscriptions, sql`true`) : query);
+  const deliveries = new Map<string, StaffNoticeDeliveryInput['subscriptions'][number][]>();
+  const addresses = new Map<string, string | null>();
+  for (const row of rows) {
+    addresses.set(row.noticeId, verifiedAddress(row.email));
+    const devices = deliveries.get(row.noticeId) ?? [];
+    if (row.subscriptionId && row.subscriptionLocale) devices.push({ id: row.subscriptionId, locale: row.subscriptionLocale });
+    deliveries.set(row.noticeId, devices);
+  }
   const db = fromDrizzle(transaction, sql);
-  for (const row of inserted) {
-    const contact = byId.get(row.userId), recipient = authorityById.get(row.userId)!;
-    if (!contact || contact.role !== recipient.role || contact.membershipRevision !== recipient.membershipRevision
-      || (contact.role === 'staff' && contact.approvalRevision !== recipient.revision)) continue;
-    const recipientEmail = verifiedAddress(contact.email);
-    const devices = subscriptions.filter(device => device.userId === row.userId && device.membershipRevision === row.membershipRevision)
-      .slice(0, 8).map(({ id, locale }) => ({ id, locale }));
-    if (recipientEmail || devices.length) await enqueueGeneralSupportStaffNotice(db, {
-      noticeId: row.id, recipientEmail, locale: 'en', subscriptions: devices,
-    });
+  for (const [noticeId, subscriptions] of deliveries) {
+    await enqueueGeneralSupportStaffNotice(db, { noticeId, recipientEmail: addresses.get(noticeId) ?? null, locale: 'en', subscriptions });
   }
 }
 
@@ -119,10 +127,11 @@ export function recordAssignedRequesterReply(context: TicketContext, sourceId: s
 
 export function listGeneralSupportStaffNotices(headers: Headers, value: unknown) {
   const { afterId, limit } = pageInput(value);
-  return withAccount(headers, { mode: 'staff' }, async context => {
+  return withStaffTicketRead(headers, async context => {
     if (!staffNoticesEnabled()) return { notices: [], nextAfterId: null };
-    const staff = requireStaff(context);
-    const viewerScope = and(eq(notice.recipientUserId, context.actor.userId), eq(notice.recipientRole, staff.role),
+    await context.assertAccess();
+    const staff = context.authority;
+    const viewerScope = and(eq(notice.recipientUserId, context.binding.userId), eq(notice.recipientRole, staff.role),
       eq(notice.staffRevision, staff.revision), eq(notice.membershipRevision, staff.membershipRevision));
     if (afterId && !(await context.transaction.select({ id: notice.id }).from(notice)
       .where(and(viewerScope, eq(notice.id, afterId))))[0]) accessDenied();

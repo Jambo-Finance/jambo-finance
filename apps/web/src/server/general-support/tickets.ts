@@ -12,7 +12,7 @@ import { generalSupportAuthority } from './capabilities';
 import { enqueueGeneralSupportNotice, supportRequestLocale, type GeneralSupportNotificationWriter } from './notifications';
 import { enqueueNewTicketMailboxNotice, listGeneralSupportStaffNotices, recordAssignedRequesterReply,
   recordClaimOutcome, recordClaimRequested, recordStaffAssignment, staffNoticesEnabled } from './staff-notices';
-import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withStaffTicketRead } from './transactions';
+import { requireRequester, requireStaff, withAccount, withAccountTicket, withGuest, withRequesterTicket, withStaffTicketRead } from './transactions';
 import { accessDenied, accountId, boundedText, changed, inputObject, invalidInput, messagePage, pageInput, revision, uuid } from './validation';
 
 type Message = typeof generalSupportMessage.$inferSelect;
@@ -71,7 +71,7 @@ async function previousEvent(context: TicketContext, requestId: string, action: 
 function requireExpectedRevision(ticket: Ticket, expected: number) {
   if (ticket.revision !== expected || ticket.revision === 2147483647) changed();
 }
-function actionReceipt(event: Event) {
+function actionReceipt(event: Pick<Event, 'id' | 'ticketId' | 'revision' | 'action' | 'createdAt'>) {
   if (!event.ticketId) changed();
   return { ticketId: event.ticketId, eventId: event.id, revision: event.revision, action: event.action, occurredAt: event.createdAt.toISOString() };
 }
@@ -104,26 +104,64 @@ async function insertTicket(context: OperationContext, fields: { id?: string; re
   await enqueueNewTicketMailboxNotice(context, ticket.id, event.id, locale);
   return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
 }
-async function appendReply(context: TicketContext, body: string, requestId: string, authorRole: ContributionRole, notify?: GeneralSupportNotificationWriter) {
+type ReplyMessage = Pick<Message, 'id' | 'messageNumber' | 'body' | 'authorUserId' | 'authorRole' | 'createdAt'>;
+async function replyMessageDto(context: TicketContext & { requesterName?: string }, message: ReplyMessage) {
+  if (context.requesterName !== undefined && context.actor.kind === 'user' && message.authorUserId === context.actor.userId) {
+    return messageDto(message, displayName(context.requesterName));
+  }
+  const people = await names(context.transaction, [message.authorUserId]);
+  return messageDto(message, people.get(message.authorUserId ?? '') ?? null);
+}
+async function appendReply(context: TicketContext & { requesterName?: string }, body: string, requestId: string,
+  authorRole: ContributionRole, notify?: GeneralSupportNotificationWriter) {
   const previous = await previousEvent(context, requestId, 'message.created');
   if (previous) {
     const [message] = await context.transaction.select().from(generalSupportMessage)
       .where(and(eq(generalSupportMessage.ticketId, context.ticket.id), eq(generalSupportMessage.id, previous.messageId!)));
     if (!message || message.body !== body || message.authorRole !== authorRole) changed('REQUEST_KEY_REUSED');
-    return { ...actionReceipt(previous), message: (await messageDtos(context.transaction, [message]))[0] };
+    return { ...actionReceipt(previous), message: await replyMessageDto(context, message) };
   }
   requireExpectedRevision(context.ticket, context.ticket.revision);
   if (context.ticket.lastMessageNumber === BigInt('9223372036854775807')) changed();
   await context.assertAccess();
-  const [ticket] = await context.transaction.update(generalSupportTicket).set({ lastMessageNumber: context.ticket.lastMessageNumber + BigInt(1),
-    revision: context.ticket.revision + 1, updatedAt: sql`clock_timestamp()` }).where(eq(generalSupportTicket.id, context.ticket.id)).returning();
-  const [message] = await context.transaction.insert(generalSupportMessage).values({ ticketId: ticket.id,
-    messageNumber: ticket.lastMessageNumber, requestId, body, authorRole,
-    ...(context.actor.kind === 'user' ? { authorUserId: context.actor.userId } : { authorGuestId: context.actor.guestId }) }).returning();
-  const event = await saveEvent(context, requestId, 'message.created', { revision: ticket.revision, messageId: message.id });
+  const actor = actorFields(context.actor), { transaction } = context;
+  // The caller holds the ticket row. Each write consumes the previous write's
+  // RETURNING rows so message numbering and audit provenance stay atomic.
+  const { rows: [saved] } = await transaction.execute<{
+    event_id: string; message_id: string; event_at: string; message_at: string; updated_at: string;
+    revision: number; message_number: string;
+  }>(sql`
+    WITH updated AS (
+      UPDATE ${generalSupportTicket} SET last_message_number = last_message_number + 1,
+        revision = revision + 1, updated_at = clock_timestamp()
+      WHERE id = ${context.ticket.id} AND revision = ${context.ticket.revision}
+      RETURNING id, last_message_number, revision, updated_at
+    ), inserted AS (
+      INSERT INTO ${generalSupportMessage} (ticket_id, message_number, author_user_id, author_guest_id, author_role, request_id, body)
+      SELECT id, last_message_number, ${actor.actorUserId ?? null}, ${actor.actorGuestId ?? null}, ${authorRole}, ${requestId}, ${body}
+      FROM updated RETURNING id, created_at
+    ), audited AS (
+      INSERT INTO ${generalSupportEvent} (ticket_id, actor_kind, actor_user_id, actor_session_id, actor_guest_id,
+        actor_proof_id, request_id, action, previous_revision, revision, message_id)
+      SELECT updated.id, ${actor.actorKind}, ${actor.actorUserId ?? null}, ${actor.actorSessionId ?? null}, ${actor.actorGuestId ?? null},
+        ${actor.actorProofId ?? null}, ${requestId}, 'message.created', updated.revision - 1, updated.revision, inserted.id
+      FROM updated CROSS JOIN inserted RETURNING id, created_at
+    )
+    SELECT audited.id AS event_id, audited.created_at::text AS event_at,
+      inserted.id AS message_id, inserted.created_at::text AS message_at,
+      updated.updated_at::text, updated.revision, updated.last_message_number::text AS message_number
+    FROM updated CROSS JOIN inserted CROSS JOIN audited
+  `);
+  if (!saved) changed();
+  const messageNumber = BigInt(saved.message_number);
+  const ticket: Ticket = { ...context.ticket, lastMessageNumber: messageNumber, revision: saved.revision, updatedAt: new Date(saved.updated_at) };
+  const message: ReplyMessage = { id: saved.message_id, messageNumber, body, authorUserId: actor.actorUserId ?? null,
+    authorRole, createdAt: new Date(saved.message_at) };
+  const event = { id: saved.event_id, ticketId: ticket.id, revision: ticket.revision,
+    action: 'message.created' as const, createdAt: new Date(saved.event_at) };
   if (notify) await notify(context, { kind: 'staff-reply', eventId: event.id, ticket });
   if (authorRole === 'requester' || authorRole === 'guest') await recordAssignedRequesterReply(context, event.id);
-  return { ...actionReceipt(event), message: (await messageDtos(context.transaction, [message]))[0] };
+  return { ...actionReceipt(event), message: await replyMessageDto(context, message) };
 }
 type ConversationContext = Pick<TicketContext, 'transaction' | 'ticket'>;
 async function conversation(context: ConversationContext, after: bigint, limit: number, permissions: {
@@ -135,7 +173,8 @@ async function conversation(context: ConversationContext, after: bigint, limit: 
   return { ticket: (await ticketDtos(context.transaction, [context.ticket]))[0], permissions, messages,
     nextAfter: rows.length > limit ? messages.at(-1)!.number : null };
 }
-async function staffCursorPage(transaction: SupportTransaction, ticketId: string, after: bigint, limit: number) {
+
+async function ticketMessagePage(transaction: SupportTransaction, ticketId: string, after: bigint, limit: number) {
   const requester = alias(user, 'ticket_requester');
   const assignee = alias(user, 'ticket_assignee');
   const author = alias(user, 'message_author');
@@ -288,9 +327,10 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
       const input = pageInput({ afterId: filters.afterId, limit: filters.limit });
       const queue = filters.queue ?? 'all';
       if (queue !== 'all' && queue !== 'active' && queue !== 'available' && queue !== 'myWork' && queue !== 'myRequests' && queue !== 'needsApproval') invalidInput();
-      return withAccount(headers, { mode: 'staff' }, async context => {
-        const staff = requireStaff(context);
+      return withStaffTicketRead(headers, async context => {
+        const staff = context.authority;
         if ((queue === 'needsApproval' && staff.role !== 'admin') || (queue === 'myRequests' && staff.role !== 'staff')) accessDenied();
+        await context.assertAccess();
         // A ticket can leave a queue between pages. Its ID remains a valid
         // cursor in the admitted General Support collection.
         if (input.afterId && !(await context.transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
@@ -301,10 +341,10 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
           all: undefined,
           active: eq(generalSupportTicket.status, 'open'),
           available,
-          myWork: and(eq(generalSupportTicket.status, 'open'), eq(generalSupportTicket.assigneeUserId, context.actor.userId),
+          myWork: and(eq(generalSupportTicket.status, 'open'), eq(generalSupportTicket.assigneeUserId, context.binding.userId),
             eq(generalSupportTicket.assigneeStaffRevision, staff.revision), eq(generalSupportTicket.assigneeMembershipRevision, staff.membershipRevision)),
           myRequests: and(available, sql`EXISTS (SELECT 1 FROM ${claim} WHERE ${pending}
-            AND ${claim.requesterUserId} = ${context.actor.userId} AND ${claim.staffRevision} = ${staff.revision}
+            AND ${claim.requesterUserId} = ${context.binding.userId} AND ${claim.staffRevision} = ${staff.revision}
             AND ${claim.membershipRevision} = ${staff.membershipRevision})`),
           needsApproval: and(available, sql`EXISTS (SELECT 1 FROM ${claim}
             JOIN ${generalSupportStaffAccess} ON ${generalSupportStaffAccess.userId} = ${claim.requesterUserId}
@@ -344,9 +384,10 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
     },
     async readTicket(headers: Headers, value: unknown) {
       const input = inputObject(value, ['ticketId', 'after', 'limit']), ticketId = uuid(input.ticketId), page = messagePage(input);
-      return withAccountTicket(headers, ticketId, { write: false }, async context => {
-        requireRequester(context);
-        return conversation(context, page.after, page.limit, { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false });
+      return withRequesterTicket(headers, ticketId, { write: false }, async context => {
+        const { ticket, messages, nextAfter } = await ticketMessagePage(context.transaction, ticketId, page.after, page.limit);
+        return { ticket, messages, nextAfter,
+          permissions: { requester: true, staffRevision: null, membershipRevision: null, assign: false, resolve: false } };
       });
     },
     async readStaffTicket(headers: Headers, value: unknown) {
@@ -357,16 +398,14 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
           membershipRevision: staff.membershipRevision, assign: staff.role === 'admin', resolve: staff.role === 'admin'
             || (ticket.assigneeUserId === context.binding.userId && ticket.assigneeStaffRevision === staff.revision
               && ticket.assigneeMembershipRevision === staff.membershipRevision) });
-        if (input.after !== undefined) {
-          await context.assertAccess();
-          const { ticketSnapshot, ...result } = await staffCursorPage(context.transaction, ticketId, page.after, page.limit);
-          return { ...result, permissions: permissions(ticketSnapshot) };
+        if (input.after === undefined) {
+          const [ticket] = await context.transaction.select({ id: generalSupportTicket.id }).from(generalSupportTicket)
+            .where(eq(generalSupportTicket.id, ticketId)).for('share');
+          if (!ticket) accessDenied();
         }
-        const [ticket] = await context.transaction.select().from(generalSupportTicket)
-          .where(eq(generalSupportTicket.id, ticketId)).for('share');
-        if (!ticket) accessDenied();
         await context.assertAccess();
-        return conversation({ transaction: context.transaction, ticket }, page.after, page.limit, permissions(ticket));
+        const { ticketSnapshot, ...result } = await ticketMessagePage(context.transaction, ticketId, page.after, page.limit);
+        return { ...result, permissions: permissions(ticketSnapshot) };
       });
     },
     async readGuestTicket(headers: Headers, value: unknown) {
@@ -376,9 +415,8 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
     },
     async replyAsRequester(headers: Headers, value: unknown) {
       const input = requesterInput(value);
-      return withAccountTicket(headers, input.ticketId, { write: true, expectedViewerUserId: input.expectedViewerUserId }, async context => {
-        requireRequester(context); return appendReply(context, input.body, input.requestId, 'requester');
-      });
+      return withRequesterTicket(headers, input.ticketId, { write: true, expectedViewerUserId: input.expectedViewerUserId }, context =>
+        appendReply(context, input.body, input.requestId, 'requester'));
     },
     async replyAsGuest(headers: Headers, value: unknown) {
       const input = requesterInput(value, true);
@@ -397,23 +435,27 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
       const input = inputObject(value, ['ticketId', 'afterId', 'limit', 'pendingOnly']);
       const ticketId = uuid(input.ticketId), { afterId, limit } = pageInput({ afterId: input.afterId, limit: input.limit });
       if (input.pendingOnly !== undefined && typeof input.pendingOnly !== 'boolean') invalidInput();
-      return withAccountTicket(headers, ticketId, { write: false, mode: 'staff' }, async context => {
-        const authority = requireStaff(context);
+      return withStaffTicketRead(headers, async context => {
+        const { authority, binding, transaction } = context;
+        const [ticket] = await transaction.select({ status: generalSupportTicket.status, assigneeUserId: generalSupportTicket.assigneeUserId })
+          .from(generalSupportTicket).where(eq(generalSupportTicket.id, ticketId)).for('share');
+        if (!ticket) accessDenied();
+        await context.assertAccess();
         const scope = and(eq(claim.ticketId, ticketId), authority.role === 'admin' ? undefined : and(
-            eq(claim.requesterUserId, context.actor.userId), eq(claim.staffRevision, authority.revision),
+            eq(claim.requesterUserId, binding.userId), eq(claim.staffRevision, authority.revision),
             eq(claim.membershipRevision, authority.membershipRevision),
           ));
-        if (afterId && !(await context.transaction.select({ id: claim.id }).from(claim)
+        if (afterId && !(await transaction.select({ id: claim.id }).from(claim)
           .where(and(scope, eq(claim.id, afterId))))[0]) accessDenied();
-        const rows = await context.transaction.select().from(claim)
+        const rows = await transaction.select().from(claim)
           .where(and(scope, input.pendingOnly === true ? eq(claim.state, 'pending') : undefined,
             afterId ? sql`(${claim.createdAt},${claim.id}) <
               (SELECT created_at,id FROM general_support_claim_request WHERE id=${afterId})` : undefined))
           .orderBy(desc(claim.createdAt), desc(claim.id)).limit(limit + 1);
         const page = rows.slice(0, limit);
-        const people = authority.role === 'admin' ? await names(context.transaction, page.map(row => row.requesterUserId)) : null;
+        const people = authority.role === 'admin' ? await names(transaction, page.map(row => row.requesterUserId)) : null;
         const pendingUsers = people ? page.filter(row => row.state === 'pending').map(row => row.requesterUserId) : [];
-        const eligible = pendingUsers.length ? await context.transaction.select({ userId: generalSupportStaffAccess.userId,
+        const eligible = pendingUsers.length ? await transaction.select({ userId: generalSupportStaffAccess.userId,
           staffRevision: generalSupportStaffAccess.revision, membershipRevision: workspaceMembership.revision })
           .from(generalSupportStaffAccess).innerJoin(workspaceMembership, and(
             eq(workspaceMembership.userId, generalSupportStaffAccess.userId), eq(workspaceMembership.state, 'active'),
@@ -424,7 +466,7 @@ export function createGeneralSupportServices(options: { guestProof?: GuestTicket
           const grant = grants.get(row.requesterUserId);
           return { ...claimReceipt(row), requestedAt: row.createdAt.toISOString(),
             ...(people ? { requester: { userId: row.requesterUserId, fullName: people.get(row.requesterUserId) ?? null },
-              eligibleToApprove: row.state === 'pending' && context.ticket.status === 'open' && context.ticket.assigneeUserId === null
+              eligibleToApprove: row.state === 'pending' && ticket.status === 'open' && ticket.assigneeUserId === null
                 && grant?.staffRevision === row.staffRevision && grant.membershipRevision === row.membershipRevision,
             } : {}),
           };

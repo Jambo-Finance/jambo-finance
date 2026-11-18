@@ -191,13 +191,18 @@ function SupportPage({ parent, locale, mode, ticketId, queue }: {
   const ready = state.phase === 'ready' && sameBinding(parent.binding(), state.binding);
   const busy = state.busy || state.loadingMore || state.uncertain || state.refreshRequired || state.notice === 'changed';
   useEffect(() => {
-    if (mode !== 'staff' || !ticketId || state.phase !== 'ready' || busy) return;
+    if (mode !== 'staff' || !ticketId || state.ticketId !== ticketId || busy
+      || (state.phase !== 'loading' && state.phase !== 'ready') || !sameBinding(parent.binding(), state.binding)) return;
     const wide = window.matchMedia('(min-width: 68rem)');
-    const load = () => { if (wide.matches) void controller.showQueue(); };
+    const load = () => {
+      const current = controller.getSnapshot();
+      if (wide.matches && !document.hidden && current.ticketId === ticketId
+        && sameBinding(parent.binding(), current.binding)) void controller.showQueue();
+    };
     wide.addEventListener('change', load);
     load();
     return () => wide.removeEventListener('change', load);
-  }, [controller, mode, ticketId, state.phase, busy, state.binding]);
+  }, [controller, parent, mode, ticketId, state.ticketId, state.phase, busy, state.binding]);
   return <section className='general-support' data-general-support-mode={mode}
     data-client-resource-pending={requester && (loadingPage || loadingHistory) || undefined}
     data-staff-resource-pending={!requester && loadingPage || undefined}

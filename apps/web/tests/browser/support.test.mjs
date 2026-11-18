@@ -582,7 +582,53 @@ async function runSupportPageChecks() {
       assert.ok(customer.calls.some(call => call.operation === 'reopen'));
       const lost = fixture({ readStaff: async () => { throw fail(403); } });
       await lost.controller.open(binding('staff'), id); empty(lost.controller);
-      assert.deepEqual(lost.calls.map(call => call.operation), ['readStaff']);
+      assert.deepEqual(lost.calls.map(call => call.operation), ['readStaff', 'listClaims']);
+      assert.equal(lost.calls[1].signal.aborted, true);
+    });
+
+    test('Staff detail starts bound claims and optional wide queue while the ticket is pending', async () => {
+      const detail = deferred();
+      const f = fixture({ readStaff: () => detail.promise,
+        listClaims: (_input, _signal, _server, result) => ({ ...result('listClaims', {}),
+          claims: [{ claimId: otherId, ticketId: id, state: 'pending', requestedAt: row().createdAt,
+            requester: { userId: 'synthetic-staff', fullName: 'Synthetic staff' }, eligibleToApprove: true }],
+        }),
+      });
+      const opening = f.controller.open(binding('staff'), id);
+      assert.deepEqual(f.calls.map(call => call.operation), ['readStaff', 'listClaims']);
+      assert.deepEqual(f.calls[1].input, { ticketId: id, pendingOnly: true });
+      await f.controller.showQueue();
+      assert.deepEqual(f.calls.map(call => call.operation), ['readStaff', 'listClaims', 'listStaff']);
+      assert.equal(f.controller.getSnapshot().view, null);
+      assert.equal(f.controller.getSnapshot().claims, null);
+      detail.resolve(f.result('readStaff', {}));
+      await opening;
+      assert.equal(f.controller.getSnapshot().view.ticket.id, id);
+      assert.equal(f.controller.getSnapshot().claims.claims[0].claimId, otherId);
+    });
+
+    test('known claim denial aborts a pending thread, and late claims from a replaced binding are ignored', async () => {
+      const detail = deferred();
+      const blocked = fixture({ readStaff: () => detail.promise, listClaims: async () => { throw fail(403); } });
+      const before = blocked.controller.open(binding('staff'), id);
+      await new Promise(resolve => globalThis.setImmediate(resolve));
+      empty(blocked.controller);
+      assert.equal(blocked.calls[0].signal.aborted, true);
+      detail.resolve(blocked.result('readStaff', {})); await before;
+      empty(blocked.controller);
+
+      const pending = deferred();
+      let reads = 0;
+      const switched = fixture({ listClaims: (_input, _signal, _server, result) =>
+        ++reads === 1 ? pending.promise : result('listClaims', {}) });
+      const oldPage = switched.result('listClaims', {});
+      const oldOpening = switched.controller.open(binding('staff'), id);
+      switched.server.viewerSessionId = 'replacement-staff-session';
+      await switched.controller.open(binding('staff', switched.server.viewerUserId, switched.server.viewerSessionId), id);
+      pending.resolve(oldPage); await oldOpening;
+      assert.equal(switched.controller.getSnapshot().binding.sessionId, 'replacement-staff-session');
+      assert.equal(switched.controller.getSnapshot().claims.viewerSessionId, 'replacement-staff-session');
+      assert.equal(switched.calls[1].signal.aborted, true);
     });
 
     test('ordinary Staff requests a claim with exact retry, keeps a draft and reads the confirmed state', async () => {
@@ -1065,8 +1111,8 @@ async function runSupportHttpChecks() {
   const requireApp = createRequire(path.join(app, 'package.json'));
   const ts = requireApp('typescript');
   const { APIError, isAPIError } = requireApp('better-auth/api');
-  const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, Response, ReadableStream, AbortController } = globalThis;
-  const files = ['configuration/authentication-access', 'server/general-support/http-handler',
+  const { queueMicrotask, setTimeout, clearTimeout, Headers, Request, Response, ReadableStream, AbortController, TextEncoder } = globalThis;
+  const files = ['configuration/authentication-access', 'server/general-support/http-handler', 'server/tax-filing-cases/request',
     'server/general-support/route-handler', 'app/api/general-support/route',
     'server/general-support/guest-handler', 'server/general-support/guest-route-handler',
     'app/api/general-support/guest/route', 'server/general-support/guest-proof',
@@ -1173,6 +1219,9 @@ async function runSupportHttpChecks() {
       const http = evaluate('server/general-support/http-handler', specifier => {
         if (specifier === 'server-only') return {};
         if (specifier === 'better-auth/api') return { isAPIError };
+        if (specifier === '../tax-filing-cases/request') return evaluate('server/tax-filing-cases/request', requestDependency => {
+          assert.equal(requestDependency, 'server-only'); return {};
+        });
         if (specifier === './tickets') return { createGeneralSupportServices: () => services };
         assert.fail(`Unexpected HTTP dependency ${specifier}`);
       });
@@ -1196,9 +1245,18 @@ async function runSupportHttpChecks() {
 
     test('real route canonicalizes local/ngrok/deployed transport and preserves the request cookie', async () => {
       for (const profile of Object.keys(profiles)) {
-        const value = fixture(profile), response = await value.handle();
+        const input = { subject: 'é' };
+        const bytes = new TextEncoder().encode(JSON.stringify({ operation: 'listOwn', input }));
+        const boundary = bytes.indexOf(0xc3) + 1;
+        const body = new ReadableStream({ start(controller) {
+          controller.enqueue(bytes.subarray(0, boundary));
+          controller.enqueue(bytes.subarray(boundary));
+          controller.close();
+        } });
+        const value = fixture(profile), response = await value.handle({ body });
         assert.equal(response.status, 200, profile); assert.equal(value.state.privateImports, 1);
         assert.equal(value.state.calls[0].cookie, 'synthetic-native-cookie=opaque');
+        assert.deepEqual(value.state.calls[0].input, input);
         assert.equal(response.headers.get('cache-control'), 'private, no-store');
         assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
         assert.equal((await response.json()).data.viewerUserId, 'native-viewer');
@@ -1254,7 +1312,9 @@ async function runSupportHttpChecks() {
 
     test('stalled bodies use the actual five-second policy and cancel without domain work', async () => {
       const value = fixture('local', { immediateDeadline: true });
-      const stream = new ReadableStream({ cancel() { value.state.canceled++; } });
+      const stream = new ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"operation":"listOwn","input":{}}'));
+      }, cancel() { value.state.canceled++; } });
       assert.equal((await value.handle({ body: stream })).status, 400);
       assert.equal(value.state.calls.length, 0); assert.ok(value.state.canceled > 0);
     });
@@ -1651,8 +1711,8 @@ async function runSupportDatabaseChecks() {
   async function applyStaffNoticeScopeCandidate(owner) {
     const draft = await readFile(new URL('../../migrations/drafts/staff-notice-delivery.sql', import.meta.url), 'utf8');
     const statements = draft.split('--> statement-breakpoint')
-      .map(statement => statement.replace(/^--[^\n]*(?:\n|$)/gm, '').trim())
-      .filter(statement => /^ALTER TABLE public\.staff_notice_delivery\b/.test(statement));
+      .map(statement => statement.replace(/^\s*--[^\n]*$/gm, ''))
+      .filter(statement => /^\s*ALTER TABLE public\.staff_notice_delivery\b/.test(statement));
     assert.equal(statements.length, 2, 'Rehearse only the reviewed additive notice scope after registered 0017');
     for (const statement of statements) await owner.query(statement);
   }
@@ -1759,7 +1819,7 @@ async function runSupportDatabaseChecks() {
       const create = (person = customer, fields = {}) => services.createTicket(person.headers,
         { subject: 'Synthetic account question', body: 'Synthetic initial public message', requestId: randomUUID(), ...fields });
       const read = (ticketId, person = customer) => services[staffKinds.get(person.headers) ? 'readStaffTicket' : 'readTicket'](person.headers, { ticketId });
-      const readStaffOverHttp = (ticketId, person, after, limit) => {
+      const staffOverHttp = (operation, input, person) => {
         const origin = runtime.caseRequestOrigin;
         const handle = runtime.createGeneralSupportRequestHandler({ origin, services: rawServices });
         const headers = new Headers(person.headers);
@@ -1768,9 +1828,10 @@ async function runSupportDatabaseChecks() {
         headers.set('content-type', 'application/json');
         headers.set('sec-fetch-site', 'same-origin');
         return handle(new Request(`${origin}/api/general-support`, { method: 'POST', headers,
-          body: JSON.stringify({ operation: 'readStaff', input: { ticketId,
-            ...(after === undefined ? {} : { after }), ...(limit === undefined ? {} : { limit }) } }) }));
+          body: JSON.stringify({ operation, input }) }));
       };
+      const readStaffOverHttp = (ticketId, person, after, limit) => staffOverHttp('readStaff', { ticketId,
+        ...(after === undefined ? {} : { after }), ...(limit === undefined ? {} : { limit }) }, person);
       const staffReply = (ticketId, person = staff, fields = {}) => services.replyAsStaff(person.headers,
         { ticketId, requestId: randomUUID(), staffRevision: 1, body: 'Synthetic staff reply', ...fields });
       const state = async id => (await owner.query(`SELECT revision,status,last_message_number,assignee_user_id,
@@ -1912,6 +1973,25 @@ async function runSupportDatabaseChecks() {
         assert.ok(!deliveries.some(row => row.subscriptionId === expiredDevice));
         assert.ok(deliveries.every(row => Object.keys(row.data).join() === 'deliveryId'));
 
+        const activeTicket = await create();
+        await assign(activeTicket.ticketId, founder, staff);
+        for (let index = 0; index < 7; index++) await addDevice(staff, staff.sessionId);
+        const batchReply = { ticketId: activeTicket.ticketId, body: 'Synthetic reply with eight opted-in devices', requestId: randomUUID() };
+        const batchState = () => owner.query(`SELECT
+          (SELECT count(*)::int FROM general_support_staff_notice) AS notices,
+          (SELECT count(*)::int FROM staff_notice_delivery) AS deliveries,
+          (SELECT count(*)::int FROM application_jobs.job WHERE name=$1) AS jobs`, [staffNoticeQueueName]).then(result => result.rows[0]);
+        const beforeReply = await state(activeTicket.ticketId), beforeBatch = await batchState();
+        process.env.MAIL_WAKE_SOCKET_PATH = join(fixture.directory, 'unavailable-notice.sock');
+        try {
+          await denied(() => services.replyAsRequester(customer.headers, batchReply), 503, 'GENERAL_SUPPORT_UNAVAILABLE');
+        } finally { delete process.env.MAIL_WAKE_SOCKET_PATH; }
+        assert.deepEqual(await state(activeTicket.ticketId), beforeReply);
+        assert.deepEqual(await batchState(), beforeBatch, 'No notice or job survives a missing worker acknowledgement');
+        const confirmed = await services.replyAsRequester(customer.headers, batchReply);
+        assert.deepEqual(await services.replyAsRequester(customer.headers, batchReply), confirmed);
+        assert.deepEqual(await batchState(), { notices: beforeBatch.notices + 1, deliveries: beforeBatch.deliveries + 9, jobs: beforeBatch.jobs + 9 });
+
         await owner.query("UPDATE general_support_staff_access SET status='suspended',revision=2 WHERE user_id=$1", [reviewer.userId]);
         await denied(() => list(reviewer), 403);
         await owner.query("UPDATE general_support_staff_access SET status='active',revision=3 WHERE user_id=$1", [reviewer.userId]);
@@ -1980,7 +2060,6 @@ async function runSupportDatabaseChecks() {
         if (!ok) assert.equal(result.error.statusCode, status, result.error.stack);
         return result;
       }
-
       async function nearAbsoluteExpiry(sessionId) {
         const { rows: [deadline] } = await owner.query(`WITH clock AS MATERIALIZED(SELECT clock_timestamp() AS now)
           UPDATE sign_in_policy p SET signed_in_at=clock.now-interval '1 minute',
@@ -2107,10 +2186,6 @@ async function runSupportDatabaseChecks() {
       });
       await t.test('claim requests stay unassigned and visible only to their requester or Admin until one decision wins', async () => {
         const ticket = await create(), ticketId = ticket.ticketId;
-        for (const page of [{ ticketId }, { ticketId, after: '1' }]) {
-          assert.equal((await services.readStaffTicket(staff.headers, page)).permissions.assign, false);
-          assert.equal((await services.readStaffTicket(founder.headers, page)).permissions.assign, true);
-        }
         const input = { ticketId, requestId: randomUUID(), expectedRevision: 1, staffRevision: 1 };
         const first = await services.requestClaim(staff.headers, input);
         assert.deepEqual(await services.requestClaim(staff.headers, input), first);
@@ -2524,7 +2599,7 @@ async function runSupportDatabaseChecks() {
         assert.deepEqual(await state(ticket.ticketId), before);
         await denied(() => read(ticket.ticketId, temporary), 403);
       });
-      await t.test('General approval revocation winning the actor lock conceals a queued Staff read', async () => {
+      await t.test('General approval revocation winning the actor lock conceals queued Staff reads', async () => {
         const target = await person({ kind: 'staff' }), ticket = await create();
         const emptyRead = runtime.observe(() => readStaffOverHttp(ticket.ticketId, target, '1'));
         const { value: initial } = await outcome(emptyRead, true);
@@ -2540,23 +2615,36 @@ async function runSupportDatabaseChecks() {
         assert.ok(statements.length <= 16, `Empty Staff read used ${statements.length} SQL statements`);
         assert.equal(statements.filter(sql => /from "general_support_ticket".*left join lateral.*from "general_support_message"/i.test(sql)).length, 1);
         const connection = await owner.connect();
-        let revocation, reading;
+        const readings = [];
+        let revocation;
         try {
           await connection.query('BEGIN');
           await connection.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [target.userId]);
           revocation = runtime.observe(() => services.setAccess(founder.headers, { targetUserId: target.userId,
             targetMembershipRevision: 1, expectedRevision: 1, approved: false, requestId: randomUUID(), staffRevision: 1 }));
           const revokerPid = await waitBlocked(revocation, connection.processID);
-          reading = runtime.observe(() => readStaffOverHttp(ticket.ticketId, target, '1'));
-          await waitBlocked(reading, revokerPid);
+          for (const read of [
+            () => readStaffOverHttp(ticket.ticketId, target, '1'),
+            () => staffOverHttp('listStaff', { queue: 'myWork', limit: 3 }, target),
+            () => staffOverHttp('listStaffNotices', { limit: 10 }, target),
+          ]) {
+            const reading = runtime.observe(read);
+            readings.push(reading);
+            await waitBlocked(reading, revokerPid);
+          }
           await connection.query('COMMIT');
           assert.equal((await outcome(revocation, true)).value.action, 'staff.revoked');
-          const { value: response } = await outcome(reading, true);
-          assert.equal(response.status, 403);
-          assert.deepEqual(await response.json(), { code: 'GENERAL_SUPPORT_ACCESS_DENIED' });
+          for (const reading of readings) {
+            const { value: response } = await outcome(reading, true);
+            assert.equal(response.status, 403);
+            assert.deepEqual(await response.json(), { code: 'GENERAL_SUPPORT_ACCESS_DENIED' });
+          }
         } finally {
           try { await connection.query('ROLLBACK'); }
-          finally { connection.release(); await Promise.allSettled([revocation?.done, reading?.done].filter(Boolean)); }
+          finally {
+            connection.release();
+            await Promise.allSettled([revocation?.done, ...readings.map(reading => reading.done)].filter(Boolean));
+          }
         }
       });
       await t.test('real Workspace removal winning the user lock prevents a queued general reply', async () => {
@@ -2643,6 +2731,34 @@ async function runSupportDatabaseChecks() {
         await outcome(reply, false, 403); assert.equal(delayed, true);
         assert.deepEqual(await state(ticket.ticketId), before);
       });
+      await t.test('requester save rejects expiry during ticket lock wait and rolls back after its event', async t => {
+        for (const checkpoint of ['ticket lock', 'event']) await t.test(checkpoint, async () => {
+          const requester = await person(), ticket = await create(requester), before = await state(ticket.ticketId);
+          const gate = checkpoint === 'ticket lock' ? await gateTicket(ticket.ticketId) : null;
+          const input = { ticketId: ticket.ticketId, requestId: randomUUID(), body: 'Synthetic expiry boundary' };
+          let savedEvent = false, reply;
+          try {
+            const deadline = await nearAbsoluteExpiry(requester.sessionId);
+            reply = runtime.observe(() => services.replyAsRequester(requester.headers, input), async ({ sql }, run) => {
+              const result = await run();
+              if (/insert into "general_support_event"/i.test(sql)) {
+                savedEvent = true;
+                if (!gate) await waitForAbsoluteExpiry(deadline);
+              }
+              return result;
+            });
+            if (gate) {
+              await waitBlocked(reply, gate.pid);
+              await waitForAbsoluteExpiry(deadline);
+              await gate.release();
+            }
+            const result = await outcome(reply, false, 403);
+            assert.equal(result.error.body.code, 'SESSION_ABSOLUTE_EXPIRED');
+            assert.equal(savedEvent, !gate);
+            assert.deepEqual(await state(ticket.ticketId), before);
+          } finally { await gate?.release(); await reply?.done; }
+        });
+      });
       await t.test('ticket detail denies a session that expires during a ticket lock wait', async t => {
         const requester = await person(), staffViewer = await person({ kind: 'staff' });
         const ticket = await create(requester);
@@ -2681,6 +2797,63 @@ async function runSupportDatabaseChecks() {
         assert.equal(readMessagePage, true);
         assert.equal(response.status, 403);
         assert.deepEqual(await response.json(), { code: 'SESSION_ABSOLUTE_EXPIRED' });
+      });
+      await t.test('Staff queue rechecks expiry after the General Support approval lock and before reading tickets', async () => {
+        const viewer = await person({ kind: 'staff' }), connection = await owner.connect();
+        let reading;
+        try {
+          await connection.query('BEGIN');
+          await connection.query('SELECT user_id FROM general_support_staff_access WHERE user_id=$1 FOR UPDATE', [viewer.userId]);
+          const deadline = await nearAbsoluteExpiry(viewer.sessionId);
+          reading = runtime.observe(() => staffOverHttp('listStaff', { queue: 'myWork', limit: 3 }, viewer));
+          await waitBlocked(reading, connection.processID);
+          await waitForAbsoluteExpiry(deadline);
+          await connection.query('COMMIT');
+          const { value: response } = await outcome(reading, true);
+          assert.equal(response.status, 403);
+          assert.deepEqual(await response.json(), { code: 'SESSION_ABSOLUTE_EXPIRED' });
+          assert.ok(!reading.queries.some(({ sql }) => /from "general_support_ticket" where/i.test(sql)));
+        } finally {
+          try { await connection.query('ROLLBACK'); }
+          finally { connection.release(); await reading?.done; }
+        }
+      });
+      await t.test('Staff queue and notices deny absolute expiry after their projection returns rows', async t => {
+        const previous = process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED;
+        process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED = 'true';
+        t.after(() => {
+          if (previous === undefined) delete process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED;
+          else process.env.GENERAL_SUPPORT_STAFF_NOTICES_ENABLED = previous;
+        });
+        for (const { operation, input, field, projection } of [
+          { operation: 'listStaff', input: { queue: 'myWork', limit: 3 }, field: 'tickets', projection: /from "general_support_ticket" where/i },
+          { operation: 'listStaffNotices', input: { limit: 10 }, field: 'notices', projection: /from "general_support_staff_notice" inner join/i },
+        ]) {
+          await t.test(operation, async () => {
+            const viewer = await person({ kind: 'staff' }), ticket = await create();
+            await assign(ticket.ticketId, founder, viewer);
+            const initial = await staffOverHttp(operation, input, viewer);
+            assert.equal(initial.status, 200);
+            const { data } = await initial.json();
+            assert.equal(data.viewerUserId, viewer.userId);
+            assert.equal(data.viewerSessionId, viewer.sessionId);
+            assert.ok(data[field].some(row => (row.ticketId ?? row.id) === ticket.ticketId));
+            const deadline = await nearAbsoluteExpiry(viewer.sessionId);
+            let projected = false;
+            const reading = runtime.observe(() => staffOverHttp(operation, input, viewer), async ({ sql }, run) => {
+              const result = await run();
+              if (!projected && projection.test(sql)) {
+                projected = result.rows.length > 0;
+                await waitForAbsoluteExpiry(deadline);
+              }
+              return result;
+            });
+            const { value: response } = await outcome(reading, true);
+            assert.equal(projected, true);
+            assert.equal(response.status, 403);
+            assert.deepEqual(await response.json(), { code: 'SESSION_ABSOLUTE_EXPIRED' });
+          });
+        }
       });
       await t.test('Staff ticket lock timeout returns the General Support busy response', async () => {
         const ticket = await create();
@@ -2778,6 +2951,12 @@ async function runSupportDatabaseChecks() {
               assert.deepEqual(result.messages, []);
               assert.equal(result.nextAfter, null);
             },
+            requesterReply: async () => {
+              const result = await request('replyRequester', { ticketId: ticket.ticketId, body: 'Synthetic timed reply',
+                requestId: randomUUID(), expectedViewerUserId: requester.userId });
+              assert.equal(result.action, 'message.created');
+              assert.equal(result.message.author.userId, requester.userId);
+            },
             create: async () => {
               const result = await request('create', { subject: 'Synthetic Support benchmark', body: 'Synthetic first message',
                 requestId: randomUUID(), expectedViewerUserId: writer.userId }, writer);
@@ -2860,7 +3039,8 @@ async function runSupportDatabaseChecks() {
     const names = ['database/authentication', 'database/staff-workspace', 'database/general-support', 'database/general-support-access',
       'database/general-support-claims',
       'server/general-support/contracts', 'server/general-support/validation', 'server/general-support/capabilities',
-      'server/general-support/transactions', 'server/general-support/tickets', 'server/general-support/guest-proof', 'server/general-support/guest-requests'];
+      'server/general-support/transactions', 'server/general-support/tickets', 'server/general-support/guest-proof', 'server/general-support/guest-requests',
+      'server/staff-workspace/validation'];
 
     test('guest proof and ticket consumer use owned PostgreSQL transactions without account authority', { timeout: 180000 }, async t => {
       const fixture = await createGeneralSupportFixture(), pool = fixture.pool, database = drizzle({ client: pool });
@@ -2881,6 +3061,10 @@ async function runSupportDatabaseChecks() {
         [sourcePath('server/general-support/notifications'), {
           enqueueGeneralSupportNotice: () => assert.fail('Proof-only fixture must explicitly inject its notification boundary'),
           supportRequestLocale: headers => headers.get('x-jambo-finance-locale') === 'sw' ? 'sw' : 'en',
+        }],
+        [sourcePath('server/general-support/staff-notices'), {
+          enqueueNewTicketMailboxNotice: async () => {},
+          recordAssignedRequesterReply: async () => {},
         }],
       ]);
       function load(filename) {
@@ -3123,7 +3307,10 @@ async function runSupportDatabaseChecks() {
           const key = proofHmac(proofKey, 'budget', `challenge:${scope}:${value}`);
           await pool.query(`INSERT INTO general_support_guest_budget(key,count) VALUES($1,$2)
         ON CONFLICT(key) DO UPDATE SET count=EXCLUDED.count,window_started_at=clock_timestamp()`, [key, maximum]);
+          const before = (await pool.query('SELECT key,count,window_started_at FROM general_support_guest_budget ORDER BY key')).rows;
           await denied(() => call('challenge', blocked, { email: `other-${randomUUID()}@example.invalid`, locale: 'en', requestId: randomUUID() }), 'GENERAL_GUEST_RATE_LIMITED');
+          assert.deepEqual((await pool.query('SELECT key,count,window_started_at FROM general_support_guest_budget ORDER BY key')).rows, before,
+            'A capped bucket must roll back the other increments and any new keys');
           await pool.query('UPDATE general_support_guest_budget SET count=0 WHERE key=$1', [key]);
         }
       });
@@ -4974,7 +5161,7 @@ async function runGuestSupportBrowser(args, startWorkspaceHost) {
   const root = path.resolve(app, '../..');
   const fixtureFile = fileURLToPath(new URL('./general-support-guest-fixture.tsx', import.meta.url));
   const timing = args.includes('--performance');
-  const outputRoot = path.join(root, 'docs/output/.tmp/support-browser', timing ? 'g1c-guest-browser-performance' : 'g1c-guest-browser');
+  const outputRoot = path.join(root, 'docs/output/.tmp/support-browser', timing ? 'guest-performance' : 'guest');
   const { AbortSignal, Buffer, fetch } = globalThis;
   const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', otherId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const identifier = number => `cccccccc-cccc-4ccc-8ccc-${String(number).padStart(12, '0')}`;

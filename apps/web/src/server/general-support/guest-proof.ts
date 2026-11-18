@@ -8,7 +8,7 @@ import { generalSupportGuestAccess, generalSupportGuestChallenge } from '../../d
 import { generalSupportTicket } from '../../database/general-support';
 import type { GuestBinding, GuestErrorCode, GuestStatus } from '../../features/general-support/guest-contracts';
 import type { getDatabase } from '../database';
-import type { GuestTicketProofProvider, SupportTransaction } from './contracts';
+import type { GuestTicketBinding, GuestTicketProofProvider, SupportTransaction } from './contracts';
 
 export const guestPolicy = Object.freeze({ codeSeconds: 600, wrongAttempts: 5, resendSeconds: 60, accessSeconds: 1800,
   budgetWindowSeconds: 600, challengeEmailBudget: 3, challengeClientBudget: 20, challengeGlobalBudget: 200,
@@ -105,6 +105,20 @@ export async function guestStatus(transaction: SupportTransaction, access: Guest
  * that caller connection and captures the public binding there. */
 export function createGuestProofProvider(database: GuestDatabase, origin: string, expected?: GuestBinding) {
   let digest: string | undefined, capture: GuestStatus | undefined;
+  async function lockProof(transaction: SupportTransaction, binding: GuestTicketBinding) {
+    if (!digest) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
+    const [access] = await transaction.select().from(generalSupportGuestAccess).where(and(
+      eq(generalSupportGuestAccess.id, binding.proofId), eq(generalSupportGuestAccess.browserDigest, digest),
+      eq(generalSupportGuestAccess.ticketId, binding.ticketId), eq(generalSupportGuestAccess.guestId, binding.guestId))).for('share');
+    if (!access) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
+    return access;
+  }
+  async function requireCurrentProof(transaction: SupportTransaction, access: GuestAccess) {
+    const now = await guestNow(transaction);
+    if (!hasCurrentGuestProof(access, now)) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
+    assertGuestBinding(access, expected);
+    return now;
+  }
   const provider: GuestTicketProofProvider = {
     async resolve(headers) {
       const nonce = readBrowserNonce(headers, origin);
@@ -117,15 +131,20 @@ export function createGuestProofProvider(database: GuestDatabase, origin: string
       return Object.freeze({ ticketId: access.ticketId, guestId: access.guestId, proofId: access.id });
     },
     async recheck(transaction, binding) {
-      if (!digest) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
-      const [access] = await transaction.select().from(generalSupportGuestAccess).where(and(
-        eq(generalSupportGuestAccess.id, binding.proofId), eq(generalSupportGuestAccess.browserDigest, digest),
-        eq(generalSupportGuestAccess.ticketId, binding.ticketId), eq(generalSupportGuestAccess.guestId, binding.guestId))).for('share');
-      const now = await guestNow(transaction);
-      if (!access || !hasCurrentGuestProof(access, now)) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
-      assertGuestBinding(access, expected);
+      const access = await lockProof(transaction, binding);
+      const now = await requireCurrentProof(transaction, access);
       capture = await guestStatus(transaction, access, now);
       return { email: access.email };
+    },
+    async lockExistingTicket(transaction, binding, ticket) {
+      if (ticket.id !== binding.ticketId || ticket.requesterGuestId !== binding.guestId) guestFailure('GENERAL_GUEST_ACCESS_REQUIRED');
+      const access = await lockProof(transaction, binding);
+      // The ticket and exact proof stay locked, so only time can change during
+      // this operation. Read it after waits and again at the response boundary.
+      return { email: access.email, async assertCurrent() {
+        const now = await requireCurrentProof(transaction, access);
+        capture = activeGuestStatus(access, now, true);
+      } };
     },
   };
   return { provider, status() { if (!capture) guestFailure('GENERAL_GUEST_UNAVAILABLE', 'SERVICE_UNAVAILABLE'); return capture; } };

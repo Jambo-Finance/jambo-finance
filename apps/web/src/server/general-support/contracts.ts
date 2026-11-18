@@ -21,6 +21,10 @@ export type GuestTicketBinding = Readonly<{ ticketId: string; guestId: string; p
 export interface GuestTicketProofProvider {
   resolve(headers: Headers): Promise<GuestTicketBinding>;
   recheck(transaction: SupportTransaction, binding: GuestTicketBinding): Promise<Readonly<{ email: string }>>;
+  /** Optional fast path. The caller holds the exact existing ticket, and must
+   * assert against a fresh database clock before work and before returning. */
+  lockExistingTicket?(transaction: SupportTransaction, binding: GuestTicketBinding,
+    ticket: Pick<Ticket, 'id' | 'requesterGuestId'>): Promise<Readonly<{ email: string; assertCurrent(): Promise<void> }>>;
 }
 
 export type UserActor = Readonly<{ kind: 'user'; userId: string; sessionId: string }>;

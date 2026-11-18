@@ -1,6 +1,7 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
+import { readRequestBody } from '../tax-filing-cases/request';
 import { createGeneralSupportServices, type GeneralSupportServices } from './tickets';
 
 export const generalSupportOperations = {
@@ -20,32 +21,6 @@ function response(value: unknown, status = 200) {
 }
 const failure = (status: number, code = 'GENERAL_SUPPORT_INVALID_INPUT') => response({ code }, status);
 
-async function body(request: Request) {
-  if (!request.body) throw new Error('INVALID_BODY');
-  const reader = request.body.getReader();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const deadline = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => { void reader.cancel().catch(() => {}); reject(new Error('INVALID_BODY')); }, 5000);
-    });
-    const consume = async () => {
-      const chunks: Uint8Array[] = []; let size = 0;
-      while (true) {
-        request.signal.throwIfAborted();
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        size += chunk.value.byteLength;
-        if (size > maximumBodyBytes) throw new Error('INVALID_BODY');
-        chunks.push(chunk.value);
-      }
-      const joined = new Uint8Array(size); let offset = 0;
-      for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
-      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joined)) as unknown;
-    };
-    return await Promise.race([consume(), deadline]);
-  } finally { clearTimeout(timer); void reader.cancel().catch(() => {}); reader.releaseLock(); }
-}
-
 /** HTTP selects only implemented account/staff operations. Domain services own
  * current native identity, Workspace membership, approvals and transactional writes. */
 export function createGeneralSupportRequestHandler(options: { origin: string; services?: GeneralSupportServices }) {
@@ -64,7 +39,7 @@ export function createGeneralSupportRequestHandler(options: { origin: string; se
     const length = request.headers.get('content-length');
     if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumBodyBytes)) return failure(413);
     let payload: unknown;
-    try { payload = await body(request); } catch { return failure(400); }
+    try { payload = await readRequestBody(request, maximumBodyBytes); } catch { return failure(400); }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return failure(400);
     const envelope = payload as Record<string, unknown>;
     if (Object.keys(envelope).some(key => key !== 'operation' && key !== 'input')
