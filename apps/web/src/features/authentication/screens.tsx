@@ -480,19 +480,52 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
   recoveryHelp?: ReactNode;
 }) {
   const t = useTranslations('Page');
+  const common = useTranslations('Common');
   const controller = useAuthenticationFlow();
   const native = controller.native;
   const action = useOnboardingAction('native.requestError');
   const [method, setMethod] = useState<'totp' | 'recovery-code'>('totp');
   const recoveryGuidanceId = useId();
+  const retryGuidanceId = useId();
+  const restartButton = useRef<HTMLButtonElement>(null);
+  const codeInput = useRef<HTMLInputElement>(null);
+  const [now, setNow] = useState(Date.now);
   const showRecoveryGuidance = method === 'recovery-code';
+  const challengeEnded = native?.challengePending === false;
+  const retryAvailableAt = native?.challengeRetryAvailableAt ?? 0;
+  const retrySeconds = Math.max(0, Math.ceil((retryAvailableAt - now) / 1000));
+  const coolingDown = !challengeEnded && retrySeconds > 0;
+  useEffect(() => {
+    if (challengeEnded || retryAvailableAt <= Date.now()) return;
+    const firstTick = window.setTimeout(() => setNow(Date.now()), 0);
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= retryAvailableAt) window.clearInterval(timer);
+    }, 1000);
+    return () => { window.clearTimeout(firstTick); window.clearInterval(timer); };
+  }, [retryAvailableAt, challengeEnded]);
+  useEffect(() => {
+    if (action.pending || native?.busy) return;
+    if (challengeEnded) restartButton.current?.focus({ preventScroll: true });
+    else if (action.error === 'native.codeInvalid') codeInput.current?.focus({ preventScroll: true });
+  }, [challengeEnded, action.error, action.pending, native?.busy]);
   if (!native) return null;
+  if (challengeEnded) return <div className='authentication-form'>
+    <Messages error={action.error || 'native.signInAttemptUnavailable'} notice='' />
+    <Actions><Button ref={restartButton} type='button' disabled={action.pending || native.busy} onClick={() => native.navigate('sign-in')}>
+      {t('restartSignIn')}
+    </Button></Actions>
+  </div>;
   const authenticatorAccountEmail = controller.progress.email.trim();
   const authenticatorCodeHint = authenticatorAccountEmail
     ? t('codeHintWithEmail', { email: authenticatorAccountEmail })
     : t('codeHint');
+  const codeError = action.error === 'native.codeInvalid' ? common(action.error) : undefined;
+  const formError = codeError || (retryAvailableAt > 0 && action.error === 'native.rateLimited') ? '' : action.error;
   return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();
+    if (coolingDown || action.pending || native.busy) return;
     const form = event.currentTarget;
     const code = readFormText(form,'signInCode').trim();
     if (!code || (method === 'totp' && !/^\d{6}$/.test(code))) { action.setError('native.codeInvalid'); return; }
@@ -502,17 +535,21 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
       {t('restrictedRecoveryHint')}
     </p>}
     {method === 'totp'
-      ? <VerificationCodeField key='totp' name='signInCode' label={t('codeLabel')} hint={authenticatorCodeHint}
-          required disabled={action.pending || native.busy} />
-      : <TextField key='recovery-code' name='signInCode' label={t('recoveryLabel')} hint={t('recoveryHint')}
+      ? <VerificationCodeField ref={codeInput} key='totp' name='signInCode' label={t('codeLabel')} hint={authenticatorCodeHint}
+          aria-describedby={coolingDown ? retryGuidanceId : undefined} error={codeError}
+          required disabled={action.pending || native.busy || coolingDown} />
+      : <TextField ref={codeInput} key='recovery-code' name='signInCode' label={t('recoveryLabel')} hint={t('recoveryHint')}
           autoComplete='off' autoCapitalize='none' spellCheck={false} maxLength={128}
-          aria-describedby={showRecoveryGuidance ? recoveryGuidanceId : undefined}
-          required disabled={action.pending || native.busy} />}
-    <Messages error={action.error} notice={action.notice} />
-    <Actions><Button type='submit' disabled={action.pending || native.busy}>
-      {t(action.pending ? 'pending' : showRecoveryGuidance ? 'verifyRecoveryCode' : 'submit')}
+          aria-describedby={[showRecoveryGuidance ? recoveryGuidanceId : undefined, coolingDown ? retryGuidanceId : undefined].filter(Boolean).join(' ') || undefined}
+          error={codeError} required disabled={action.pending || native.busy || coolingDown} />}
+    <>
+      {coolingDown && <p id={retryGuidanceId} className='authentication-status' data-tone='info' role='status'>{t('retryHint')}</p>}
+      <Messages error={formError} notice={action.notice} />
+    </>
+    <Actions><Button type='submit' disabled={action.pending || native.busy || coolingDown}>
+      {coolingDown ? t('retryCountdown', { seconds: retrySeconds }) : t(action.pending ? 'pending' : showRecoveryGuidance ? 'verifyRecoveryCode' : 'submit')}
     </Button></Actions>
-    {allowRecoveryCode && <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy}
+    {allowRecoveryCode && <button type='button' className='authentication-secondary-link' disabled={action.pending || native.busy || coolingDown}
       onClick={()=>{setMethod(method === 'totp' ? 'recovery-code' : 'totp');action.setError('');}}>
       {t(method === 'totp' ? 'useRecovery' : 'useAuthenticator')}
     </button>}

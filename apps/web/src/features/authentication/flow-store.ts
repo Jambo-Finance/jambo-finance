@@ -37,6 +37,7 @@ export type AuthenticationFlowSnapshot = Readonly<{
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
   challengePending: boolean;
+  challengeRetryAvailableAt: number;
   emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
   emailHint: string;
   totpURI: string;
@@ -53,6 +54,7 @@ export const authenticationServerSnapshot: AuthenticationFlowSnapshot = Object.f
   logoutUnconfirmed: false,
   reauthenticating: false,
   challengePending: false,
+  challengeRetryAvailableAt: 0,
   emailVerification: 'not-requested',
   emailHint: '',
   totpURI: '',
@@ -326,6 +328,7 @@ export function createAuthenticationFlowStore(options: {
       screen,
       emailHint,
       challengePending,
+      challengeRetryAvailableAt: challengePending ? snapshot.challengeRetryAvailableAt : 0,
       ...(purpose === 'sign-in' ? { reauthenticating: false } : {}),
       batch,
       loading: false,
@@ -371,11 +374,23 @@ export function createAuthenticationFlowStore(options: {
     result: AuthenticationRequestResult,
     operation?: Parameters<typeof mapNativeAuthenticationError>[1],
   ) {
-    if (result.retryAfterSeconds !== undefined)
+    const message = mapNativeAuthenticationError(result, operation);
+    const retryAfterSeconds = result.retryAfterSeconds;
+    if (operation === 'challenge') {
+      // A challenge wait belongs to both code methods, not the email resend
+      // timer. A terminal native error takes precedence over an HTTP429 wait.
       update({
-        resendAvailableAt: Date.now() + result.retryAfterSeconds * 1000,
+        challengeRetryAvailableAt: message === 'native.rateLimited'
+          && retryAfterSeconds !== undefined && Number.isSafeInteger(retryAfterSeconds)
+          && retryAfterSeconds > 0
+          ? Date.now() + retryAfterSeconds * 1000
+          : 0,
       });
-    return failed(mapNativeAuthenticationError(result, operation));
+    } else if (retryAfterSeconds !== undefined)
+      update({
+        resendAvailableAt: Date.now() + retryAfterSeconds * 1000,
+      });
+    return failed(message);
   }
   async function awaitCurrent<Result>(
     epoch: number,
@@ -463,7 +478,7 @@ export function createAuthenticationFlowStore(options: {
     )
       return failed('native.requestUnconfirmed');
     reauthenticationSessionId = null;
-    update({ reauthenticating: false, challengePending: false });
+    update({ reauthenticating: false, challengePending: false, challengeRetryAvailableAt: 0 });
     routeToCurrent();
     if (usedAuthenticatorOrPasskey) options.onVerifiedSignIn?.();
     return success;
@@ -506,6 +521,7 @@ export function createAuthenticationFlowStore(options: {
         unavailable: false,
         reauthenticating: true,
         challengePending: false,
+        challengeRetryAvailableAt: 0,
         screen: 'sign-in',
       });
     },
@@ -523,12 +539,15 @@ export function createAuthenticationFlowStore(options: {
       if (getSnapshot().busy || getSnapshot().logoutUnconfirmed || getSnapshot().unavailable)
         return;
       const status = getSnapshot().status;
+      const challengeReset = screen === 'challenge' ? {} : {
+        challengePending: false, challengeRetryAvailableAt: 0,
+      };
       if (getSnapshot().reauthenticating) {
         if (
           screen === 'sign-in' ||
           (screen === 'challenge' && getSnapshot().challengePending)
         )
-          update({ screen });
+          update({ screen, ...challengeReset });
         return;
       }
       if (status.state === 'signed-out') {
@@ -538,7 +557,7 @@ export function createAuthenticationFlowStore(options: {
           (screen === 'email-verification' && getSnapshot().emailHint) ||
           (screen === 'challenge' && getSnapshot().challengePending)
         )
-          update({ screen, ...(screen === 'registration' ? { emailVerification: 'not-requested' as const } : {}) });
+          update({ screen, ...challengeReset, ...(screen === 'registration' ? { emailVerification: 'not-requested' as const } : {}) });
       } else if (
         (screen === 'passkey-setup' || screen === 'setup-complete') &&
         status.setupComplete
@@ -566,6 +585,7 @@ export function createAuthenticationFlowStore(options: {
         update({
           status: { state: 'signed-out' },
           challengePending: false,
+          challengeRetryAvailableAt: 0,
           emailHint: values.email.trim(),
           // The server distinguishes a known delivery failure from an accepted
           // request. Missing receipts stay unconfirmed; none proves inbox delivery.
@@ -631,7 +651,7 @@ export function createAuthenticationFlowStore(options: {
         const status = await awaitCurrent(epoch, readCurrent(epoch));
         if (status?.state !== 'signed-out') return failed('native.requestUnconfirmed');
         clearSecrets();
-        update({ emailHint: email, emailVerification: 'verified', challengePending: false, screen: 'sign-in' });
+        update({ emailHint: email, emailVerification: 'verified', challengePending: false, challengeRetryAvailableAt: 0, screen: 'sign-in' });
         return success;
       });
     },
@@ -639,7 +659,7 @@ export function createAuthenticationFlowStore(options: {
       return exclusively(
         async (epoch) => {
           clearSecrets();
-          update({ emailHint: email.trim(), challengePending: false,
+          update({ emailHint: email.trim(), challengePending: false, challengeRetryAvailableAt: 0,
             ...(getSnapshot().emailHint.toLowerCase() !== email.trim().toLowerCase()
               ? { emailVerification: 'not-requested' as const, resendAvailableAt: 0 } : {}) });
           const result = await awaitCurrent(
@@ -678,6 +698,8 @@ export function createAuthenticationFlowStore(options: {
         async (epoch) => {
           if (getSnapshot().screen === 'challenge' && !getSnapshot().challengePending)
             return failed('native.signInAttemptUnavailable');
+          if (Date.now() < getSnapshot().challengeRetryAvailableAt)
+            return failed('native.rateLimited');
           const result = await awaitCurrent(
             epoch,
             method === 'totp'
@@ -694,14 +716,15 @@ export function createAuthenticationFlowStore(options: {
                 'native.codeExpired',
               ].includes(rejection.message)
             ) {
-              // Keep this panel mounted so its local error displays the restart
-              // guidance. Its existing Back to sign-in action performs navigation.
-              update({ challengePending: false });
+              // The UI may replace code entry with restart guidance. Keeping
+              // the ended state prevents either method from resending it.
+              update({ challengePending: false, challengeRetryAvailableAt: 0 });
             } else if (result.error.code === 'UNAUTHORIZED') {
-              update({ challengePending: false, screen: 'sign-in' });
+              update({ challengePending: false, challengeRetryAvailableAt: 0, screen: 'sign-in' });
             }
             return rejection;
           }
+          update({ challengeRetryAvailableAt: 0 });
           return confirmedSignIn(epoch, result, method);
         },
         { reauthentication: true },

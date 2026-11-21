@@ -271,6 +271,41 @@ acceptance. Existing live accounts and the public browser were untouched.
 retain the final evidence. The browser fixture stopped and removed its app;
 superseded reports and duplicate screenshots from this hint check were removed.
 
+### Retrying or restarting sign-in verification
+
+`flow-store.ts` owns `challengeRetryAvailableAt`, separate from email resend
+timing. A temporary native rate limit with a valid retry header sets that absolute
+deadline. Both code methods refuse another native verification before it ends.
+No timer submits a code. An expired or exhausted challenge clears its deadline
+and remains ended; a terminal native error takes precedence over HTTP 429.
+Fresh sign-in, navigation away, logout and invalidation clear the scoped wait.
+Existing revision checks prevent late responses from restoring discarded state.
+
+`flow-provider.tsx` exposes those current facts to `SignInChallengePanel`.
+The existing field wrapper describes invalid-code errors and focus returns to
+that field. A known wait shows one stable status message and an ordinary button
+countdown. An ended attempt removes code entry and focuses the primary restart
+button after the request settles. Restart uses the existing Auth navigation,
+preserving the validated destination and email while requiring the password
+again. It also stays within an embedded sign-in host. Unknown network outcomes
+remain uncertain instead of claiming expiry or success.
+
+The existing `flow-store`, `route-provider`, `reauthentication-dialog` and
+`browser-recovery-code` selections under `pnpm test authentication-client` own
+these checks. The browser run uses synthetic HTTP in EN/SW desktop and phone
+views. Its 20 local invalid-code feedback samples per profile do not certify
+native PostgreSQL, Neon, public-host or physical-device sign-in performance.
+November 20, 2026 — All 73 store, 42 route/provider and eight dialog checks
+passed. Four EN/SW desktop/phone browser profiles passed both code methods,
+forced submissions during the wait, manual retry, terminal-error precedence,
+keyboard restart, uncertain outcomes and the existing restricted-recovery flow.
+All 80 local feedback samples succeeded; per-profile p95 was 57.2–69.6 ms.
+Lint, TypeScript and selected English language checks passed. Native Swahili and
+assistive-technology acceptance remain unverified. Both isolated browser hosts
+and profiles closed. Redundant preimage copies and empty success logs were
+removed after exact comparison; the scoped patch and unique failure evidence remain.
+[Current code, checks, timings and cleanup](../../../../../docs/output/.tmp/challenge-retry-2026-11-20/review.json).
+
 ### Follow a sign-in through the code
 
 `server.ts` composes the maintained library with the transaction/guard modules.

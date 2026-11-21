@@ -14,6 +14,9 @@
   "submit": "Thibitisha na uendelee",
   "verifyRecoveryCode": "Thibitisha msimbo wa kurejesha",
   "pending": "Tunaangalia msimbo wako…",
+  "retryCountdown": "Jaribu tena baada ya sekunde {seconds}",
+  "retryHint": "Subiri kabla ya kujaribu tena.",
+  "restartSignIn": "Anza kuingia tena",
   "useRecovery": "Tumia msimbo wa kurejesha",
   "useAuthenticator": "Tumia msimbo wa programu ya uthibitishaji",
   "backToSignIn": "Rudi kuingia kwenye akaunti"

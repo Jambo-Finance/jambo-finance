@@ -3894,7 +3894,8 @@ async function registerClientChecks() {
           const translate = createTranslator({ locale, messages: catalog });
           let method = 'totp';
           const react = { ...f.dependencies.react, useId: () => 'recovery-guidance', useRef: value => ({ current: value }),
-            useState: value => value === 'totp' ? [method, next => { method = next; }] : [value, () => {}] };
+            useState: value => value === 'totp' ? [method, next => { method = next; }]
+              : [typeof value === 'function' ? value() : value, () => {}] };
           const screens = evaluate(screensSource, {
             ...f.dependencies, react, 'next-intl': { ...f.dependencies['next-intl'], useTranslations: () => translate },
             './flow-context': { useAuthenticationFlow: () => ({ native: f.state.native, progress: { email } }) },
@@ -3936,6 +3937,15 @@ async function registerClientChecks() {
           assert.equal(fields[3].props.children.props.children, catalog.verifyRecoveryCode);
           assert.equal(fields[6], undefined);
           assert.deepEqual(f.calls, []);
+          let restarted;
+          f.state.native = { ...f.state.native, challengePending: false,
+            navigate(screen) { restarted = screen; } };
+          fields = render();
+          assert.equal(fields.length, 2, 'An ended attempt exposes feedback and restart, not code entry.');
+          assert.equal(fields[0].props.error, 'native.signInAttemptUnavailable');
+          assert.equal(fields[1].props.children.props.children, catalog.restartSignIn);
+          fields[1].props.children.props.onClick();
+          assert.equal(restarted, 'sign-in', 'The same native navigation keeps embedded recovery in its host.');
         }
       });
 
@@ -4971,13 +4981,21 @@ async function registerClientChecks() {
     });
 
     test('a discarded challenge response cannot restore a pending challenge or retry deadline', async () => {
-      const { store, client } = fixture({ state: 'signed-out' }); let release;
-      client.signIn = () => new Promise(resolve => { release = resolve; });
-      const pending = store.signIn('old@example.invalid', 'synthetic');
-      store.invalidate(); const current = store.getSnapshot();
-      release({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 120 });
-      assert.equal((await pending).ok, false); assert.equal(store.getSnapshot(), current);
-      assert.equal(current.challengePending, false);
+      for (const operation of ['credentials', 'totp', 'recovery-code']) {
+        const { store, client } = fixture({ state: 'signed-out' }); let release;
+        const delayed = () => new Promise(resolve => { release = resolve; });
+        client.signIn = operation === 'credentials' ? delayed : async () => ({ data: { twoFactorRedirect: true } });
+        if (operation !== 'credentials') {
+          await store.signIn('old@example.invalid', 'synthetic');
+          client[operation === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = delayed;
+        }
+        const pending = operation === 'credentials' ? store.signIn('old@example.invalid', 'synthetic')
+          : store.verifyChallenge('synthetic-code', operation);
+        store.invalidate(); const current = store.getSnapshot();
+        release({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 120 });
+        assert.equal((await pending).ok, false); assert.equal(store.getSnapshot(), current);
+        assert.equal(current.challengePending, false); assert.equal(current.challengeRetryAvailableAt, 0);
+      }
     });
 
     test('a discarded resend response cannot change a fresh flow countdown', async testContext => {
@@ -5171,7 +5189,8 @@ async function registerClientChecks() {
       }
     });
 
-    test('ended or unavailable sign-in challenges display restart guidance until the existing Back action', async () => {
+    test('ended or unavailable sign-in challenges display restart guidance until the existing Back action', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
       const failures = [
         ['TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 400, 'native.challengeEnded'],
         ['TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', 429, 'native.challengeEnded'],
@@ -5187,34 +5206,108 @@ async function registerClientChecks() {
           await store.signIn('fixture@example.invalid', 'synthetic');
           let verifications = 0;
           client[method === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = async () => {
-            verifications++; return { error: { code, status } };
+            verifications++; return { error: { code, status }, retryAfterSeconds: 3 };
           };
           assert.deepEqual(await store.verifyChallenge('123456', method), { ok: false, message });
-          assert.equal(store.getSnapshot().screen, 'challenge'); // Local form alert remains mounted.
+          assert.equal(store.getSnapshot().screen, 'challenge');
           assert.equal(store.getSnapshot().challengePending, false);
+          assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
+          assert.equal(store.getSnapshot().resendAvailableAt, 0, 'A challenge error cannot change the email resend timer.');
           assert.equal(store.getSnapshot().status.state, 'signed-out');
+          testContext.mock.timers.tick(5000);
           assert.equal((await store.verifyChallenge('123456', method)).message, 'native.signInAttemptUnavailable');
-          assert.equal(verifications, 1); // Never resubmit the known dead challenge.
+          assert.equal(verifications, 1, 'Waiting cannot revive a consumed native challenge.');
           store.navigate('sign-in'); assert.equal(store.getSnapshot().screen, 'sign-in');
           await store.signIn('fixture@example.invalid', 'synthetic');
           assert.equal(store.getSnapshot().challengePending, true);
+          assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
           assert.equal((await store.verifyChallenge('123456', method)).message, message);
-          assert.equal(verifications, 2); // A fresh sign-in may create a new native attempt.
+          assert.equal(verifications, 2, 'Only a fresh sign-in may create another native attempt.');
         }
       }
     });
 
-    test('temporary challenge limits retain the current attempt and allow retry after waiting', async () => {
-      for (const code of ['TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED', 'UNKNOWN_HTTP_LIMIT']) {
+    test('temporary challenge limits share the server wait across code methods and permit manual retry afterward', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      for (const method of ['totp', 'recovery-code']) for (const code of [
+        'TOO_MANY_REQUESTS', 'ACCOUNT_TEMPORARILY_LOCKED', 'UNKNOWN_HTTP_LIMIT',
+      ]) {
+        const { store, client, state } = fixture({ state: 'signed-out' });
+        client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+        await store.signIn('fixture@example.invalid', 'synthetic');
+        let verifications = 0;
+        const verification = async () => {
+          verifications++;
+          return verifications === 1 ? { error: { code, status: 429 }, retryAfterSeconds: 3 }
+            : { error: { code: 'INVALID_CODE', status: 400 } };
+        };
+        client.verifyTotp = verification; client.verifyRecoveryCode = verification;
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.rateLimited');
+        const deadline = Date.now() + 3000;
+        assert.equal(store.getSnapshot().screen, 'challenge'); assert.equal(store.getSnapshot().challengePending, true);
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, deadline);
+        assert.equal(store.getSnapshot().resendAvailableAt, 0);
+        for (const retryMethod of ['totp', 'recovery-code']) {
+          assert.equal((await store.verifyChallenge('123456', retryMethod)).message, 'native.rateLimited');
+        }
+        testContext.mock.timers.tick(2999);
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.rateLimited');
+        assert.equal(verifications, 1, 'Neither clicking nor switching code methods sends during the wait.');
+        assert.equal(state.statusReads, 0);
+        await store.refresh();
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, deadline, 'A foreground read preserves the current wait.');
+        testContext.mock.timers.tick(1);
+        assert.equal(verifications, 1, 'Time passing never submits a code automatically.');
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.codeInvalid');
+        assert.equal(verifications, 2);
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
+        assert.equal(store.getSnapshot().challengePending, true);
+      }
+    });
+
+    test('challenge cooldown is cleared by fresh sign-in, navigation, invalidation, reauthentication and logout', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      for (const reset of ['sign-in', 'navigation', 'invalidation', 'reauthentication', 'logout', 'admission']) {
+        const { store, client, state } = fixture({ state: 'signed-out' });
+        client.signIn = async () => ({ data: { twoFactorRedirect: true } });
+        await store.signIn('fixture@example.invalid', 'synthetic');
+        client.verifyTotp = async () => ({ error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 30 });
+        await store.verifyChallenge('123456', 'totp');
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, Date.now() + 30_000);
+        if (reset === 'sign-in') await store.signIn('fixture@example.invalid', 'synthetic');
+        else if (reset === 'navigation') store.navigate('sign-in');
+        else if (reset === 'invalidation') store.invalidate();
+        else if (reset === 'reauthentication') store.startReauthentication();
+        else if (reset === 'logout') await store.logout();
+        else { state.status = account(); await store.refresh(); }
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0, reset);
+        assert.equal(store.getSnapshot().challengePending, reset === 'sign-in', reset);
+        if (reset === 'navigation') {
+          assert.equal(store.getSnapshot().emailHint, 'fixture@example.invalid');
+          store.navigate('challenge'); assert.equal(store.getSnapshot().screen, 'sign-in');
+        }
+      }
+    });
+
+    test('a challenge wait requires a usable server deadline and unknown transport failures remain retryable', async () => {
+      for (const method of ['totp', 'recovery-code']) for (const retryAfterSeconds of [undefined, 0, -1, NaN, Infinity]) {
         const { store, client } = fixture({ state: 'signed-out' });
         client.signIn = async () => ({ data: { twoFactorRedirect: true } });
         await store.signIn('fixture@example.invalid', 'synthetic');
         let verifications = 0;
-        client.verifyTotp = async () => { verifications++; return { error: { code, status: 429 }, retryAfterSeconds: 3 }; };
-        assert.equal((await store.verifyChallenge('123456', 'totp')).message, 'native.rateLimited');
-        assert.equal(store.getSnapshot().screen, 'challenge'); assert.equal(store.getSnapshot().challengePending, true);
-        assert(store.getSnapshot().resendAvailableAt > Date.now());
-        await store.verifyChallenge('123456', 'totp'); assert.equal(verifications, 2);
+        client[method === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = async () => {
+          verifications++; return { error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds };
+        };
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.rateLimited');
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.rateLimited');
+        assert.equal(verifications, 2, 'A missing server deadline does not invent a local wait.');
+        client[method === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = async () => ({
+          error: { code: 'REQUEST_UNCONFIRMED', status: 503 }, retryAfterSeconds: 30,
+        });
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.requestUnconfirmed');
+        assert.equal(store.getSnapshot().challengePending, true);
+        assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
       }
     });
 
@@ -16725,7 +16818,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   }
 
   function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false } = {}) {
-    const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, capturedCode: '123456', setupGate: null,
+    const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, challengeResponses: [], capturedCode: '123456', setupGate: null,
       authenticator: acknowledgementOnly ? 'absent' : setupPending ? 'pending' : 'verified',
       recoveryCodesSaved: !acknowledgementOnly && !setupPending, acknowledging: false, acknowledgementReply: 'receipt' };
     const recoveryCode = 'fixture-recovery-code';
@@ -16751,7 +16844,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
     async function handle(request) {
       const pathname = new URL(request.url).pathname, input = request.postData ? JSON.parse(request.postData) : null;
       calls.push({ pathname, method: request.method, operation: input?.operation ?? null });
-      const reply = (value, status = 200) => ({ value, status });
+      const reply = (value, status = 200, headers = []) => ({ value, status, headers });
       if (pathname === statusEndpoint) {
         if (state.setupGate) await state.setupGate;
         if (state.acknowledging) await delay(acknowledgementDelayMs);
@@ -16785,6 +16878,13 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === '/api/auth/sign-in/email') {
         assert.equal(input.email, state.expectedSignInEmail ?? email); assert.equal(input.password, password);
         state.pendingChallenge = true; state.native = 'challenge'; return reply({ twoFactorRedirect: true });
+      }
+      if (recoveryCodeOnly && ['/api/auth/two-factor/verify-totp', '/api/auth/two-factor/verify-backup-code'].includes(pathname)
+        && state.challengeResponses.length > 0) {
+        assert(state.pendingChallenge); assert.equal(input.trustDevice, false);
+        const response = state.challengeResponses.shift();
+        if (response.endsChallenge) state.pendingChallenge = false;
+        return reply(response.value, response.status, response.headers);
       }
       if (pathname === '/api/auth/two-factor/verify-totp') {
         if (acknowledgementOnly) {
@@ -16899,7 +16999,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
         const result = await model.handle(event.request);
         if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
         await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
-          responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }],
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }, ...(result.headers ?? [])],
           body: Buffer.from(JSON.stringify(result.value)).toString('base64') });
       })().catch(error => receipt.errors.push({ kind: 'fixture', message: error.message })); });
       return { page, model, locale, theme, width, height, reducedMotion, navigations,
@@ -17242,9 +17342,124 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           }
           async function submitCode(value, error) {
             await replaceInput(code, value);
-            await click(page, `${form} button[type="submit"]`);
-            if (error) await waitFor(page, message => document.querySelector('#authentication-content [role="alert"]')?.textContent?.trim() === message
-              && !!document.querySelector('#authentication-content button[type="submit"]:not(:disabled)'), error);
+            await click(page, form + ' button[type="submit"]');
+            if (error) await waitFor(page, ({ message, code }) => {
+              const input = document.querySelector(code);
+              const described = (input?.getAttribute('aria-describedby') ?? '').split(/\s+/)
+                .map(id => document.getElementById(id)?.textContent?.trim());
+              return (document.querySelector('#authentication-content [role="alert"]')?.textContent?.trim() === message
+                || (input?.getAttribute('aria-invalid') === 'true' && described.includes(message)))
+                && !!document.querySelector('#authentication-content button[type="submit"]:not(:disabled)');
+            }, { message: error, code });
+          }
+          function challengeResponse(errorCode, status, retrySeconds, endsChallenge = false) {
+            model.state.challengeResponses.push({ value: { code: errorCode }, status, endsChallenge,
+              headers: retrySeconds === undefined ? [] : [{ name: 'X-Retry-After', value: String(retrySeconds) }] });
+          }
+          async function freshChallenge(method = 'totp') {
+            model.state.native = 'signed-out';
+            model.state.pendingChallenge = false;
+            assert.equal(model.state.challengeResponses.length, 0);
+            await current.goto('/' + locale + '/sign-in?next=%2Fdashboard');
+            await passwordChallenge();
+            if (method === 'recovery-code') await clickText(page, form + ' button', challenge.useRecovery);
+          }
+          async function checkChallengeRetryAndExpiry() {
+            const outcomes = [];
+            for (const method of ['totp', 'recovery-code']) {
+              const value = method === 'totp' ? model.state.capturedCode : model.recoveryCode;
+              await freshChallenge(method);
+              const before = verificationPosts();
+              challengeResponse('TOO_MANY_REQUESTS', 429, 2);
+              await submitCode(value);
+              await waitFor(page, message => document.querySelector('#authentication-content [role="status"]')?.textContent === message
+                && !!document.querySelector('#authentication-content button[type="submit"]:disabled'), challenge.retryHint);
+              assert.equal(verificationPosts(), before + 1);
+              const waitState = await page.eval(({ code, panel }) => {
+                const input = document.querySelector(code);
+                return { disabled: input.disabled, invalid: input.getAttribute('aria-invalid'),
+                  fits: document.documentElement.scrollWidth <= innerWidth,
+                  announced: [...document.querySelectorAll(panel + ' [role="status"]')].map(node => node.textContent),
+                  submitLive: input.form.querySelector('button[type="submit"]').closest('[aria-live]') !== null };
+              }, { code, panel });
+              assert.deepEqual(waitState, { disabled: true, invalid: null, fits: true,
+                announced: [challenge.retryHint], submitLive: false });
+              await page.eval(form => { document.querySelector(form).requestSubmit(); document.querySelector(form).requestSubmit(); }, form);
+              await delay(50);
+              assert.equal(verificationPosts(), before + 1, 'Enter or repeated submit cannot send during the known wait.');
+              await recordScreenshot(current, 'challenge-' + method + '-cooldown');
+              await waitFor(page, selector => !!document.querySelector(selector), form + ' button[type="submit"]:not(:disabled)');
+              assert.equal(verificationPosts(), before + 1, 'A deadline never automatically retries a code.');
+              challengeResponse(method === 'totp' ? 'INVALID_CODE' : 'INVALID_BACKUP_CODE', 401);
+              await submitCode(value, common.codeInvalid);
+              assert.equal(verificationPosts(), before + 2);
+              assert.equal(await page.eval(selector => document.activeElement === document.querySelector(selector), code), true);
+
+              const terminal = method === 'totp'
+                ? { code: 'OTP_HAS_EXPIRED', status: 400, message: common.codeExpired }
+                : { code: 'TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE', status: 429, message: common.challengeEnded };
+              challengeResponse(terminal.code, terminal.status, 60, true);
+              await submitCode(value);
+              await waitFor(page, ({ panel, label }) => [...document.querySelectorAll(panel + ' button')]
+                .some(button => button.textContent.trim() === label), { panel, label: challenge.restartSignIn });
+              const ended = await page.eval(({ panel }) => ({
+                codePresent: !!document.querySelector(panel + ' input[name="signInCode"]'),
+                submitPresent: !!document.querySelector(panel + ' button[type="submit"]'),
+                alert: document.querySelector(panel + ' [role="alert"]')?.textContent,
+                focused: document.activeElement?.textContent?.trim(),
+                buttonCount: document.querySelectorAll(panel + ' button').length,
+                fits: document.documentElement.scrollWidth <= innerWidth,
+              }), { panel });
+              assert.deepEqual(ended, { codePresent: false, submitPresent: false, alert: terminal.message,
+                focused: challenge.restartSignIn, buttonCount: 1, fits: true });
+              await recordScreenshot(current, 'challenge-' + method + '-ended');
+              assert.equal(model.state.pendingChallenge, false);
+              const terminalPosts = verificationPosts();
+              await key(page, 'Enter', 'Enter', 13);
+              await waitFor(page, ({ selector, locale }) => location.pathname === '/' + locale + '/sign-in'
+                && new URLSearchParams(location.search).get('next') === '/dashboard'
+                && !!document.querySelector(selector), { selector: form + ' input[name="email"]', locale });
+              assert.equal(verificationPosts(), terminalPosts, 'Restart never resubmits an ended code.');
+              assert.equal(await inAuth('sign-in', '/dashboard'), true);
+              assert.equal(await page.eval(selector => document.querySelector(selector).value, form + ' input[name="email"]'), email);
+              assert.equal(await page.eval(selector => document.querySelector(selector).value, form + ' input[name="currentPassword"]'), '');
+              await passwordChallenge();
+              if (method === 'recovery-code') await clickText(page, form + ' button', challenge.useRecovery);
+              challengeResponse('REQUEST_UNCONFIRMED', 503);
+              const uncertainBefore = verificationPosts();
+              await submitCode(value, common.requestUnconfirmed);
+              assert.equal(verificationPosts(), uncertainBefore + 1);
+              assert.equal(model.state.pendingChallenge, true);
+              assert.equal(await page.eval(selector => document.querySelector(selector).getAttribute('aria-invalid'), code), null);
+              outcomes.push({ method, cooldownPosts: 1, forcedSubmissionsBlocked: 2, automaticRetries: 0,
+                manualRetryPosts: 1, terminal: terminal.code, restartKeepsDestination: true,
+                uncertainResultKeepsChallenge: true });
+            }
+            // Measure only local UI feedback with the declared synthetic transport.
+            // This is not a native PostgreSQL/Neon or public sign-in timing claim.
+            await freshChallenge();
+            const samples = [];
+            for (let attempt = 0; attempt < 20; attempt++) {
+              challengeResponse('INVALID_CODE', 401);
+              await replaceInput(code, model.state.capturedCode);
+              const before = verificationPosts();
+              await page.eval(form => document.querySelector(form).addEventListener('submit', () => {
+                window.__challengeFeedbackStartedAt = window.performance.now();
+              }, { once: true }), form);
+              await click(page, form + ' button[type="submit"]');
+              await waitFor(page, ({ code }) => {
+                const input = document.querySelector(code);
+                return input?.getAttribute('aria-invalid') === 'true' && document.activeElement === input
+                  && !!document.querySelector('#authentication-content button[type="submit"]:not(:disabled)');
+              }, { code });
+              assert.equal(verificationPosts(), before + 1);
+              samples.push(await page.eval(() => window.performance.now() - window.__challengeFeedbackStartedAt));
+            }
+            const ordered = [...samples].sort((a, b) => a - b);
+            const p95Ms = Math.round(ordered[Math.ceil(ordered.length * 0.95) - 1] * 100) / 100;
+            assert(p95Ms < 2000, 'Synthetic local invalid-code feedback should remain under two seconds.');
+            return { outcomes, feedback: { samples: samples.length, failures: 0, p95Ms,
+              timingScope: 'Synthetic local HTTP, trusted submit to focused described error; not native/public sign-in.' } };
           }
           try {
             await current.goto('/' + locale + '/challenge?next=%2Fdashboard');
@@ -17333,8 +17548,9 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
               && !!document.querySelector('[data-fixture-destination="dashboard"]'), locale);
             assert.equal(callsTo('/api/auth/two-factor/verify-totp'), 1);
             assert.equal(callsTo('/api/onboarding/status'), statusReads, 'The TOTP receipt must avoid an extra status read.');
+            const challengeRetry = await checkChallengeRetryAndExpiry();
             receipt.flows.push({ name: 'Recovery-code guidance, no-write exits, invalid/one-use/restricted result and normal TOTP continuation',
-              locale, width, recoveryLayout, recoveryVerificationPosts: 3, totpVerificationPosts: 1, extraTotpStatusReads: 0 });
+              locale, width, recoveryLayout, recoveryVerificationPosts: 3, totpVerificationPosts: 1, extraTotpStatusReads: 0, challengeRetry });
           } finally { await current.close(); }
         }
       } else if (accessLayout) {

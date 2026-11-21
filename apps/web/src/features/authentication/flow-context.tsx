@@ -14,6 +14,9 @@ export type AuthenticationFlowActions = {
   busy: boolean;
   logoutUnconfirmed: boolean;
   reauthenticating: boolean;
+  /** Only false confirms an ended challenge; non-challenge hosts may omit it. */
+  challengePending?: boolean;
+  challengeRetryAvailableAt?: number;
   emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
   hasEnrollment: boolean;
   navigate(screen: AuthenticationScreen): void;

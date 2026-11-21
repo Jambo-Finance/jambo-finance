@@ -233,6 +233,8 @@ export function AuthenticationFlowProvider({ origin, locale, children, initialSc
       unavailable: snapshot.unavailable, busy: snapshot.busy,
       logoutUnconfirmed: snapshot.logoutUnconfirmed, hasEnrollment: Boolean(snapshot.totpURI),
       reauthenticating: snapshot.reauthenticating,
+      challengePending: snapshot.challengePending,
+      challengeRetryAvailableAt: snapshot.challengeRetryAvailableAt,
       emailVerification: snapshot.emailVerification,
       navigate: store.navigate,
       initializeAuthenticator: password => invalidating(() => store.initializeAuthenticator(password)),
