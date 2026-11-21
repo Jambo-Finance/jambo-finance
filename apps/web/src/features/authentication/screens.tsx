@@ -487,6 +487,10 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
   const recoveryGuidanceId = useId();
   const showRecoveryGuidance = method === 'recovery-code';
   if (!native) return null;
+  const authenticatorAccountEmail = controller.progress.email.trim();
+  const authenticatorCodeHint = authenticatorAccountEmail
+    ? t('codeHintWithEmail', { email: authenticatorAccountEmail })
+    : t('codeHint');
   return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();
     const form = event.currentTarget;
@@ -498,7 +502,7 @@ function SignInChallengePanel({ allowRecoveryCode = true, recoveryHelp }: {
       {t('restrictedRecoveryHint')}
     </p>}
     {method === 'totp'
-      ? <VerificationCodeField key='totp' name='signInCode' label={t('codeLabel')} hint={t('codeHint')}
+      ? <VerificationCodeField key='totp' name='signInCode' label={t('codeLabel')} hint={authenticatorCodeHint}
           required disabled={action.pending || native.busy} />
       : <TextField key='recovery-code' name='signInCode' label={t('recoveryLabel')} hint={t('recoveryHint')}
           autoComplete='off' autoCapitalize='none' spellCheck={false} maxLength={128}

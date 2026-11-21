@@ -242,6 +242,35 @@ allow three wrong guesses, are hashed at rest and use database-backed native
 endpoint limits. Verification explicitly does not sign in automatically; the
 normal password/authenticator or verified-passkey requirements remain.
 
+### Finding the saved authenticator entry
+
+The sign-in challenge uses the email already retained by the Auth flow to
+identify the JamboFinance entry in the authenticator app. A fresh tab without
+that hint shows generic entry guidance. The help covers names changed inside
+the authenticator app and the most recently confirmed entry after replacement.
+It uses the existing field description, numeric input and one-time-code
+autocomplete. It neither retrieves a TOTP URI nor adds a request.
+
+Run the existing named checks from the repository root after installing the
+locked dependencies:
+
+- `pnpm test authentication-client route-provider` checks both languages, missing
+  and long email hints, accessible field descriptions and separate recovery help.
+- `pnpm test authentication-client browser-recovery-code` checks the rendered
+  challenge and recovery path in isolated desktop and phone views.
+
+November 20, 2026 — The shorter EN/SW hint passed all 42 route-provider
+checks and four isolated browser profiles, both languages at 1280 and 360 pixels.
+Missing and long email hints, field descriptions and recovery help passed.
+Long text wraps without horizontal overflow; Swahili uses normal page scrolling
+on the phone. Showing the hint adds no status request. Scoped lint, TypeScript
+and the selected English Vale checks passed with installed Node 24.22.1.
+These synthetic checks do not establish native Swahili or physical-device
+acceptance. Existing live accounts and the public browser were untouched.
+[Source hashes, scoped patch and checks](../../../../../docs/output/.tmp/authenticator-entry-hint.sleqfn52/review.json)
+retain the final evidence. The browser fixture stopped and removed its app;
+superseded reports and duplicate screenshots from this hint check were removed.
+
 ### Follow a sign-in through the code
 
 `server.ts` composes the maintained library with the transaction/guard modules.

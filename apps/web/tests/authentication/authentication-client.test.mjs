@@ -3149,6 +3149,7 @@ async function registerClientChecks() {
     });
     const continuation = evaluate(await compile('src/features/authentication/continuation.ts'), {
       '../tax-filing-cases/client-routes': clientRoutes,
+      '../../lib/route-identifiers': identifiers,
     });
 
     describe('Continuation', () => {
@@ -3425,6 +3426,7 @@ async function registerClientChecks() {
       });
       const continuation = evaluate(await compiled('src/features/authentication/continuation.ts'), {
         '../tax-filing-cases/client-routes': clientRoutes,
+        '../../lib/route-identifiers': identifiers,
       });
       const recoverySource = await compiled('src/features/authentication/client-session-recovery.ts');
       const reauthenticationState = evaluate(await compiled('src/features/authentication/reauthentication-state.ts'), {});
@@ -3873,21 +3875,32 @@ async function registerClientChecks() {
         assert.equal(render(false).props.children[0].props.children, 'native.logoutPendingHeading');
       });
 
-      test('embedded recovery challenge explains restricted access without a Support link in both locales', async () => {
+      test('challenge identifies the saved authenticator and keeps recovery guidance separate in both locales', async () => {
         const Token = () => null;
-        const TextField = () => null;
-        for (const locale of ['en', 'sw']) {
+        const { createTranslator } = require('next-intl');
+        const textFields = evaluate(await compiled('src/components/controls/text-field.tsx'), {
+          'react/jsx-runtime': jsxRuntime, react: { useId: () => 'challenge-code' }, './form-fields.css': {},
+        });
+        const codeFields = evaluate(await compiled('src/components/controls/verification-code-field.tsx'), {
+          'react/jsx-runtime': jsxRuntime, './text-field': textFields,
+        });
+        for (const locale of ['en', 'sw']) for (const email of [
+          'synthetic-browser@example.invalid', '', '  ',
+          'long-authenticator-account-name+second-device@example.invalid',
+        ]) {
           const f = fixture({ locale });
           f.state.native = { ...f.state.native, screen: 'challenge', status: { state: 'signed-out' } };
           const catalog = JSON.parse(await readFile(path.join(app, `message-catalogs/authentication/challenge/${locale}.json`), 'utf8'));
+          const translate = createTranslator({ locale, messages: catalog });
           let method = 'totp';
           const react = { ...f.dependencies.react, useId: () => 'recovery-guidance', useRef: value => ({ current: value }),
             useState: value => value === 'totp' ? [method, next => { method = next; }] : [value, () => {}] };
           const screens = evaluate(screensSource, {
-            ...f.dependencies, react, 'next-intl': { ...f.dependencies['next-intl'], useTranslations: () => key => catalog[key] },
+            ...f.dependencies, react, 'next-intl': { ...f.dependencies['next-intl'], useTranslations: () => translate },
+            './flow-context': { useAuthenticationFlow: () => ({ native: f.state.native, progress: { email } }) },
             '@/components/controls/button': { Button: Token }, '@/components/controls/dialog': {},
-            '@/components/controls/password-field': { PasswordField: Token }, '@/components/controls/text-field': { TextField },
-            '@/components/controls/verification-code-field': { VerificationCodeField: Token }, './setup-state': setup,
+            '@/components/controls/password-field': { PasswordField: Token }, '@/components/controls/text-field': textFields,
+            '@/components/controls/verification-code-field': codeFields, './setup-state': setup,
             './use-passkey-availability': {},
           });
           const { AuthenticationContent } = evaluate(experienceSource, {
@@ -3899,14 +3912,30 @@ async function registerClientChecks() {
           assert.equal(challenge.props.recoveryHelp, undefined);
           const render = () => challenge.type(challenge.props).props.children;
           let fields = render();
+          const expectedHint = translate(email.trim() ? 'codeHintWithEmail' : 'codeHint', { email: email.trim() });
+          assert.equal(fields[1].type, codeFields.VerificationCodeField);
+          assert.equal(fields[1].props.hint, expectedHint);
+          assert.ok(expectedHint.includes('JamboFinance'));
+          assert.equal(expectedHint.includes('@'), Boolean(email.trim()));
+          const field = fields[1].type(fields[1].props);
+          const control = field.type(field.props);
+          const input = control.props.children[1].props.children[0];
+          const hint = control.props.children[2];
+          assert.equal(input.props['aria-describedby'], hint.props.id);
+          assert.equal(hint.props.children, expectedHint);
+          assert.equal(input.props.inputMode, 'numeric');
+          assert.equal(input.props.autoComplete, 'one-time-code');
+          assert.equal(input.props.maxLength, 6);
           assert.equal(fields[3].props.children.props.children, catalog.submit);
           fields[4].props.onClick();
           fields = render();
           assert.equal(fields[0].props.children, catalog.restrictedRecoveryHint);
-          assert.equal(fields[1].type, TextField);
+          assert.equal(fields[1].type, textFields.TextField);
+          assert.equal(fields[1].props.hint, catalog.recoveryHint);
           assert.equal(fields[1].props['aria-describedby'], fields[0].props.id);
           assert.equal(fields[3].props.children.props.children, catalog.verifyRecoveryCode);
           assert.equal(fields[6], undefined);
+          assert.deepEqual(f.calls, []);
         }
       });
 
@@ -16754,7 +16783,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === '/api/account/session/activity') return reply(sessionPolicy());
       if (pathname === '/api/account/session/lock') { state.access = 'manual'; return reply(sessionPolicy()); }
       if (pathname === '/api/auth/sign-in/email') {
-        assert.equal(input.email, email); assert.equal(input.password, password);
+        assert.equal(input.email, state.expectedSignInEmail ?? email); assert.equal(input.password, password);
         state.pendingChallenge = true; state.native = 'challenge'; return reply({ twoFactorRedirect: true });
       }
       if (pathname === '/api/auth/two-factor/verify-totp') {
@@ -17169,7 +17198,9 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
           } finally { await current.close(); }
         }
       } else if (recoveryCodeOnly) {
-        for (const [locale, width, height] of [['en', 1280, 900], ['sw', 360, 760]]) {
+        for (const [locale, width, height] of [
+          ['en', 1280, 900], ['en', 360, 760], ['sw', 1280, 900], ['sw', 360, 760],
+        ]) {
           const current = await scenario({ locale, width, height, native: 'signed-out' });
           const { page, model } = current;
           const messages = async (family) => JSON.parse(await readFile(path.join(app, 'message-catalogs', family, `${locale}.json`), 'utf8'));
@@ -17189,13 +17220,25 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             await page.eval(selector => document.querySelector(selector).select(), selector);
             await page.send('Input.insertText', { text: value });
           }
-          async function passwordChallenge() {
+          async function passwordChallenge(signInEmail = email) {
+            model.state.expectedSignInEmail = signInEmail;
             await waitFor(page, selector => !!document.querySelector(selector), `${form} button[type="submit"]:not(:disabled)`);
-            await replaceInput(`${form} input[name="email"]`, email);
+            await replaceInput(`${form} input[name="email"]`, signInEmail);
             await type(page, `${form} input[name="currentPassword"]`, password);
             await click(page, `${form} button[type="submit"]`);
             await waitFor(page, locale => location.pathname === `/${locale}/challenge`
               && !!document.querySelector('input[name="signInCode"]'), locale);
+            const expectedHint = challenge.codeHintWithEmail.replace('{email}', signInEmail);
+            const field = await page.eval(({ code }) => {
+              const input = document.querySelector(code);
+              const descriptions = (input?.getAttribute('aria-describedby') ?? '').split(/\s+/)
+                .map(id => document.getElementById(id)).filter(Boolean);
+              return { hint: descriptions.map(node => node.textContent).join(' '),
+                inputMode: input?.inputMode, autocomplete: input?.autocomplete,
+                maxLength: input?.maxLength, fits: document.documentElement.scrollWidth <= innerWidth };
+            }, { code });
+            assert.deepEqual(field, { hint: expectedHint, inputMode: 'numeric',
+              autocomplete: 'one-time-code', maxLength: 6, fits: true });
           }
           async function submitCode(value, error) {
             await replaceInput(code, value);
@@ -17204,8 +17247,24 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
               && !!document.querySelector('#authentication-content button[type="submit"]:not(:disabled)'), error);
           }
           try {
+            await current.goto('/' + locale + '/challenge?next=%2Fdashboard');
+            await waitFor(page, code => !!document.querySelector(code), code);
+            const genericHint = await page.eval(code => {
+              const input = document.querySelector(code);
+              return (input?.getAttribute('aria-describedby') ?? '').split(/\s+/)
+                .map(id => document.getElementById(id)?.textContent ?? '').join(' ');
+            }, code);
+            assert.equal(genericHint, challenge.codeHint);
+            assert.equal(verificationPosts(), 0);
+            const readsBeforeHint = callsTo('/api/onboarding/status');
+            await current.goto('/' + locale + '/sign-in?next=%2Fdashboard');
+            await passwordChallenge('long-authenticator-account-name+second-device@example.invalid');
+            assert.equal(callsTo('/api/onboarding/status'), readsBeforeHint + 1,
+              'Only normal page admission reads status; showing the entry hint adds no request.');
+            await recordScreenshot(current, 'authenticator-entry-long-email');
             await current.goto(`/${locale}/sign-in?next=%2Fdashboard`);
             await passwordChallenge();
+            await recordScreenshot(current, 'authenticator-entry-hint');
             assert.equal(await page.eval(selector => !!document.querySelector(selector), guidance), false);
             await clickText(page, `${form} button`, challenge.useRecovery);
             await waitFor(page, selector => !!document.querySelector(selector), guidance);
