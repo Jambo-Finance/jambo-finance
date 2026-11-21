@@ -137,6 +137,7 @@ function EmailVerificationPanel() {
   const navigate = useOnboardingNavigation();
   const action = useOnboardingAction('sendError');
   const { native, progress: { email: knownEmail } } = controller;
+  const verificationStatusId = useId();
   const [sendingCode, setSendingCode] = useState(false);
   const [now, setNow] = useState(()=>Date.now());
   const remaining = Math.max(0, Math.ceil((controller.resendAvailableAt-now)/1000));
@@ -155,6 +156,19 @@ function EmailVerificationPanel() {
     const field = form.elements.namedItem('email');
     if (field instanceof HTMLInputElement) field.focus();
     return undefined;
+  }
+  if (native?.emailVerification === 'verified-pending-status') {
+    const pending = native.busy || action.pending;
+    return <div className='authentication-form' data-email-verification-recovery='' aria-busy={pending}>
+      <p className='authentication-hint'>{common('native.verificationAddress', { email: knownEmail })}</p>
+      <p id={verificationStatusId} className='authentication-status' role='status'>
+        {t(pending ? 'checkingSignInStatus' : 'verificationRecoveryHint')}
+      </p>
+      <Actions><Button disabled={pending} aria-describedby={verificationStatusId}
+        onClick={() => void action.run(() => native.refresh())}>
+        {t(pending ? 'checkingSignInAction' : 'continueToSignIn')}
+      </Button></Actions>
+    </div>;
   }
   if (native) return <form method='post' className='authentication-form' noValidate aria-busy={action.pending} onSubmit={(event)=>{
     event.preventDefault();
@@ -579,6 +593,7 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
   const Panel = panels[screen];
   const native = controller.native;
   const compactSignIn = presentation === 'dialog' && screen === 'sign-in';
+  const verificationPending = screen === 'email-verification' && native?.emailVerification === 'verified-pending-status';
   const nativeAccount = native?.status.state === 'authenticated' ? native.status : undefined;
   const nativeScreenAllowed = ['registration','email-verification','sign-in','challenge'].includes(screen)
     || (nativeAccount?.account.emailVerified === true && (
@@ -595,8 +610,8 @@ export function OnboardingScreenContent({ screen, presentation = 'page', allowRe
     ? onboardingScreens.filter(value => value !== 'setup-complete') : onboardingScreens;
   return <>
     {setupScreens.includes(screen as AccountSetupScreen) && <p className='authentication-step'>{common('step',{current:setupScreens.indexOf(screen as AccountSetupScreen)+1,total:setupScreens.length})}</p>}
-    <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t('heading')}</h1>
-    {!compactSignIn && <p className='authentication-description'>{t('description')}</p>}
+    <h1 tabIndex={-1} className={compactSignIn ? 'sr-only' : 'authentication-heading'}>{t(verificationPending ? 'verifiedHeading' : 'heading')}</h1>
+    {!compactSignIn && !verificationPending && <p className='authentication-description'>{t('description')}</p>}
     {screenAllowed ? screen === 'sign-in' ? <SignInPanel preferPasskey={compactSignIn} routedSignIn={!compactSignIn && routedSignIn} /> : screen === 'challenge'
       ? <SignInChallengePanel allowRecoveryCode={allowRecoveryCode} recoveryHelp={recoveryHelp} /> : <Panel /> : <div className='authentication-form'>
       <p role='status' className='authentication-status'>{common(native ? 'native.signInRequired' : 'resetNotice')}</p>

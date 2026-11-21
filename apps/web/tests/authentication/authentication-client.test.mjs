@@ -2843,20 +2843,21 @@ async function registerClientChecks() {
           expected: { ok: false, message: 'native.emailVerificationUnconfirmed' }, reads: 0 },
         { name: 'a failed authoritative status read remains unavailable after a successful native receipt',
           response: { status: true, token: null, user: { id: 'existing-user' } }, statusFails: true,
-          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1, unavailable: true },
+          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1, unavailable: true,
+          verification: 'verified-pending-status' },
         { name: 'a different live session after verification cannot be treated as signed-out completion',
           response: { status: true, token: null, user: { id: 'existing-user' } },
           status: { state: 'authenticated', account: { id: 'other-user', email: 'other@example.invalid', emailVerified: true },
             session: { id: 'other-session', factorMethod: 'totp' }, authenticator: 'verified',
             recoveryCodesVersion: version, recoveryCodesAcknowledgedVersion: version,
             hasPasskey: false, setupComplete: true },
-          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1 },
+          expected: { ok: false, message: 'native.requestUnconfirmed' }, reads: 1, verification: 'not-requested' },
       ];
       for (const scenario of scenarios) await t.test(scenario.name, async testContext => {
         testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
         const savedFetch = globalThis.fetch;
         const requests = [];
-        let reads = 0;
+        let reads = 0, statusFails = scenario.statusFails;
         try {
           // Only HTTP is substituted: the installed Better Auth client, its plugins
           // and the saved application store remain real. No cookie jar or DB exists.
@@ -2885,7 +2886,7 @@ async function registerClientChecks() {
             async acknowledge() { assert.fail('Recovery acknowledgement is outside this test'); },
             async readStatus() {
               reads++;
-              if (scenario.statusFails) throw new Error('Synthetic authoritative status failure');
+              if (statusFails) throw new Error('Synthetic authoritative status failure');
               return scenario.status ?? { state: 'signed-out' };
             },
           });
@@ -2898,7 +2899,22 @@ async function registerClientChecks() {
           assert.equal(reads, scenario.reads);
           assert.equal(store.getSnapshot().screen, scenario.screen ?? 'email-verification');
           assert.equal(store.getSnapshot().unavailable, scenario.unavailable ?? false);
-          assert.equal(store.getSnapshot().emailVerification, scenario.expected.ok ? 'verified' : 'sent');
+          assert.equal(store.getSnapshot().emailVerification, scenario.verification ?? (scenario.expected.ok ? 'verified' : 'sent'));
+          if (scenario.statusFails) {
+            const pending = store.getSnapshot(), requestCount = requests.length;
+            testContext.mock.timers.tick(31_000);
+            assert.deepEqual(await store.verifyEmailCode('123456', 'sw'), { ok: false, message: 'native.requestUnconfirmed' });
+            assert.deepEqual(await store.resendEmail('sw'), { ok: false, message: 'native.requestUnconfirmed' });
+            assert.equal(store.getSnapshot(), pending, 'blocked writes cannot invalidate the retained receipt or revise state');
+            assert.equal(requests.length, requestCount); assert.equal(reads, 1);
+            statusFails = false;
+            assert.deepEqual(await store.refresh(), { ok: true });
+            assert.equal(reads, 2); assert.equal(requests.length, requestCount);
+            assert.equal(store.getSnapshot().screen, 'sign-in');
+            assert.equal(store.getSnapshot().emailVerification, 'verified');
+            assert.equal(store.getSnapshot().status.state, 'signed-out');
+            assert.equal(store.progress().emailVerified, false);
+          }
           assert.deepEqual(requests.map(item => item.path), ['/api/auth/sign-up/email',
             '/api/auth/email-otp/send-verification-otp', verificationPath]);
           assert(requests.every(item => item.credentials === 'include' && item.locale === 'sw'));
@@ -4431,6 +4447,14 @@ async function registerClientChecks() {
       assert.deepEqual(await value.store.verifyAuthenticator('123456'), { ok: true });
       return value;
     }
+    async function pendingEmailVerification() {
+      const value = fixture({ state: 'signed-out' });
+      await value.store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+      value.state.readFailure = true;
+      assert.deepEqual(await value.store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+      assert.equal(value.store.getSnapshot().emailVerification, 'verified-pending-status');
+      return value;
+    }
 
     test('native status parsing discards credentials and rejects contradictory completion', () => {
       const value = account(); value.token = 'SECRET'; value.session.token = 'SECRET';
@@ -4515,10 +4539,19 @@ async function registerClientChecks() {
         assert.equal(store.getSnapshot().screen, 'email-verification');
         assert.equal(store.getSnapshot().status.state, 'signed-out');
       }
-      for (const data of [null, {}, { status: true }, { status: true, token: 'unexpected-token' }, { status: false, token: null }]) {
+      for (const data of [undefined, null, [], {}, { status: true }, { status: 'true', token: null },
+        { status: true, token: undefined }, { status: true, token: 'unexpected-token' }, { status: false, token: null }]) {
         client.verifyEmail = async () => ({ data });
         assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.emailVerificationUnconfirmed' });
+        assert.deepEqual(await store.refresh(), { ok: true });
+        assert.equal(store.getSnapshot().screen, 'email-verification');
+        assert.notEqual(store.getSnapshot().emailVerification, 'verified-pending-status');
+        assert.notEqual(store.getSnapshot().emailVerification, 'verified');
       }
+      client.verifyEmail = async () => ({ error: { code: 'INVALID_OTP', status: 400 }, data: { status: true, token: null } });
+      assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.emailCodeInvalid' });
+      assert.deepEqual(await store.refresh(), { ok: true });
+      assert.equal(store.getSnapshot().emailVerification, 'requested');
     });
 
     test('email code requests require native acknowledgement and retain cooldown without claiming inbox delivery', async testContext => {
@@ -4600,13 +4633,98 @@ async function registerClientChecks() {
       assert.equal(store.getSnapshot().status.state, 'signed-out');
     });
 
-    test('unavailable authoritative status after email verification cannot claim completion', async () => {
+    test('unavailable authoritative status after email verification recovers by status only without claiming a session', async testContext => {
+      testContext.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const { store, state, client } = await pendingEmailVerification();
+      assert.equal(store.getSnapshot().unavailable, true);
+      const deadline = store.getSnapshot().resendAvailableAt;
+      const calls = [...state.calls];
+      let repeatedWrites = 0;
+      client.verifyEmail = client.resendVerification = async () => {
+        repeatedWrites++;
+        assert.fail('A consumed code cannot be verified or resent during status recovery');
+      };
+      testContext.mock.timers.tick(31_000);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const before = store.getSnapshot();
+        assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+        assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.requestUnconfirmed' });
+        assert.equal(store.getSnapshot(), before);
+        if (attempt === 1) { state.readFailure = false; state.status = { state: 'authenticated', account: {} }; }
+        assert.deepEqual(await store.refresh(), { ok: false, message: 'native.unavailable' });
+        assert.equal(store.getSnapshot().emailVerification, 'verified-pending-status');
+        assert.equal(store.getSnapshot().resendAvailableAt, deadline);
+      }
+      state.readFailure = false; state.status = { state: 'signed-out' };
+      const read = Promise.withResolvers(); state.nextRead = read.promise;
+      const recovery = store.refresh(), pending = store.getSnapshot(), reads = state.statusReads;
+      assert.equal(pending.busy, true);
+      assert.deepEqual(await store.refresh(), { ok: false, message: 'native.requestError' });
+      assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
+      assert.deepEqual(await store.resendEmail(), { ok: false, message: 'native.requestUnconfirmed' });
+      assert.equal(state.statusReads, reads); assert.equal(store.getSnapshot(), pending);
+      read.resolve({ state: 'signed-out' }); assert.deepEqual(await recovery, { ok: true });
+      assert.equal(store.getSnapshot().screen, 'sign-in'); assert.equal(store.getSnapshot().emailVerification, 'verified');
+      assert.equal(store.getSnapshot().emailHint, 'fixture@example.invalid'); assert.equal(store.getSnapshot().status.state, 'signed-out');
+      assert.equal(store.progress().emailVerified, false); assert.equal(store.getSnapshot().batch, null); assert.equal(store.getSnapshot().totpURI, '');
+      assert.deepEqual(state.calls, calls); assert.equal(repeatedWrites, 0); assert.equal(state.verifiedSignIns ?? 0, 0);
+      assert.doesNotMatch(JSON.stringify(store.getSnapshot()), /123456|synthetic|NEVER-RETAIN/);
+    });
+    test('an authenticated status discards pending email ownership for either account and cannot resurrect it later', async () => {
+      for (const email of ['fixture@example.invalid', 'different@example.invalid']) {
+        const { store, state } = await pendingEmailVerification();
+        state.readFailure = false; state.status = account({ account: { id: email, email, emailVerified: true } });
+        assert.deepEqual(await store.refresh(), { ok: true });
+        assert.equal(store.getSnapshot().emailVerification, 'not-requested');
+        assert.equal(store.getSnapshot().status.state, 'authenticated');
+        state.status = { state: 'signed-out' }; assert.deepEqual(await store.refresh(), { ok: true });
+        assert.equal(store.getSnapshot().emailVerification, 'not-requested'); assert.equal(store.getSnapshot().screen, 'sign-in');
+      }
+    });
+    test('late email-verification reads cannot revive a discarded flow or leak to another store', async () => {
+      for (const reset of ['invalidate', 'reauthenticate', 'navigate']) {
+        const { store, state } = await pendingEmailVerification();
+        state.readFailure = false;
+        const read = Promise.withResolvers(); state.nextRead = read.promise;
+        const recovery = store.refresh();
+        if (reset === 'reauthenticate') store.startReauthentication();
+        else {
+          store.invalidate();
+          if (reset === 'navigate') store.navigate('registration');
+        }
+        const current = store.getSnapshot();
+        assert.equal(current.emailVerification, 'not-requested');
+        read.resolve({ state: 'signed-out' }); assert.equal((await recovery).ok, false);
+        assert.equal(store.getSnapshot(), current);
+        const other = fixture({ state: 'signed-out' }, 'email-verification');
+        assert.deepEqual(await other.store.refresh(), { ok: true });
+        assert.equal(other.store.getSnapshot().emailVerification, 'not-requested');
+        assert.equal(other.store.getSnapshot().emailHint, ''); assert.equal(other.store.getSnapshot().screen, 'email-verification');
+      }
+    });
+    test('an older foreground read cannot finish verification and a newer refresh wins after invalidation', async () => {
       const { store, state } = fixture({ state: 'signed-out' });
       await store.register({ name: 'Fixture', email: 'fixture@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
-      state.readFailure = true;
-      assert.deepEqual(await store.verifyEmailCode('123456'), { ok: false, message: 'native.requestUnconfirmed' });
-      assert.equal(store.getSnapshot().unavailable, true);
-      assert.notEqual(store.getSnapshot().emailVerification, 'verified');
+      const old = Promise.withResolvers(); state.nextRead = old.promise;
+      const foreground = store.refresh(); state.readFailure = true;
+      assert.equal((await store.verifyEmailCode('123456')).ok, false);
+      old.resolve({ state: 'signed-out' }); assert.equal((await foreground).ok, false);
+      assert.equal(store.getSnapshot().emailVerification, 'verified-pending-status');
+      state.readFailure = false;
+      const delayed = Promise.withResolvers(); state.nextRead = delayed.promise;
+      const recovery = store.refresh(); store.invalidate();
+      assert.deepEqual(await store.refresh(), { ok: true });
+      const current = store.getSnapshot(); delayed.resolve(account()); await recovery;
+      assert.equal(store.getSnapshot(), current); assert.equal(current.emailVerification, 'not-requested');
+    });
+    test('new explicit sign-in or signup clears a retained verification acknowledgement', async () => {
+      for (const action of ['sign-in', 'registration']) {
+        const { store, state } = await pendingEmailVerification(); state.readFailure = false;
+        if (action === 'sign-in') await store.signIn('different@example.invalid', 'synthetic-password');
+        else await store.register({ name: 'Next', email: 'different@example.invalid', password: 'synthetic', confirmPassword: 'synthetic' });
+        assert.notEqual(store.getSnapshot().emailVerification, 'verified-pending-status');
+        assert.notEqual(store.getSnapshot().emailVerification, 'verified');
+      }
     });
 
     test('registration and resend pass the current action language without storing it in account state', async testContext => {
@@ -16697,11 +16815,11 @@ async function checkProduction(flags) {
 
 async function runAuthBrowser(arguments_) {
   if (arguments_.length === 0 || (arguments_.length === 1 && arguments_[0] === '--help')) {
-    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code|--sign-in-help|--acknowledgement [--baseline]]\nDisposable loopback and synthetic HTTP DTOs only.\n');
+    process.stdout.write('Usage: node tests/authentication/authentication-client.test.mjs --browser --run [--toast-only|--modal-only|--access-layout|--recovery-code|--sign-in-help|--email-verification|--acknowledgement [--baseline]]\nDisposable loopback and synthetic HTTP DTOs only.\n');
     return;
   }
   assert(['--run', '--run --toast-only', '--run --modal-only', '--run --access-layout', '--run --recovery-code', '--run --sign-in-help',
-    '--run --acknowledgement', '--run --acknowledgement --baseline'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
+    '--run --email-verification', '--run --acknowledgement', '--run --acknowledgement --baseline'].includes(arguments_.join(' ')), 'Only the explicit synthetic browser run is supported.');
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
   const { startWorkspaceHost } = await import('../browser/workspace-host.mjs');
 
@@ -16716,8 +16834,9 @@ async function runAuthBrowser(arguments_) {
   const recoveryCodeOnly = arguments_.includes('--recovery-code');
   const signInHelpOnly = arguments_.includes('--sign-in-help');
   const acknowledgementOnly = arguments_.includes('--acknowledgement');
+  const emailVerificationOnly = arguments_.includes('--email-verification');
   const acknowledgementBaseline = arguments_.includes('--baseline');
-  const authOnly = recoveryCodeOnly || signInHelpOnly || acknowledgementOnly;
+  const authOnly = recoveryCodeOnly || signInHelpOnly || acknowledgementOnly || emailVerificationOnly;
   const acknowledgementEndpoint = '/api/onboarding/acknowledge-recovery-codes';
   const statusEndpoint = '/api/onboarding/status';
   const acknowledgementDelayMs = 100;
@@ -16819,6 +16938,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
 
   function backend({ native = 'old', access = 'active', policy = 'client', setupPending = false } = {}) {
     const state = { native, access, policy, lastActivity: Date.now(), pendingChallenge: false, challengeResponses: [], capturedCode: '123456', setupGate: null,
+      statusResponses: [], emailCodeConsumed: false,
       authenticator: acknowledgementOnly ? 'absent' : setupPending ? 'pending' : 'verified',
       recoveryCodesSaved: !acknowledgementOnly && !setupPending, acknowledging: false, acknowledgementReply: 'receipt' };
     const recoveryCode = 'fixture-recovery-code';
@@ -16848,7 +16968,19 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (pathname === statusEndpoint) {
         if (state.setupGate) await state.setupGate;
         if (state.acknowledging) await delay(acknowledgementDelayMs);
+        if (emailVerificationOnly && state.statusResponses.length) {
+          const response = state.statusResponses.shift();
+          return reply(response.value, response.status);
+        }
         return reply(setup());
+      }
+      if (emailVerificationOnly && pathname === '/api/auth/email-otp/verify-email') {
+        assert.equal(request.method, 'POST');
+        assert.equal(input.email, email); assert.equal(input.otp, state.capturedCode);
+        assert.equal(state.native, 'signed-out');
+        if (state.emailCodeConsumed) return reply({ code: 'OTP_EXPIRED' }, 400);
+        state.emailCodeConsumed = true;
+        return reply({ status: true, token: null });
       }
       if (acknowledgementOnly && pathname === '/api/auth/two-factor/enable') {
         assert.equal(state.authenticator, 'absent');
@@ -16972,7 +17104,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
   async function run({ publicOrigin, child }) {
     await mkdir(output, { recursive: true });
     const before = await hashes();
-    const receipt = { status: 'running', runId, mode: acknowledgementOnly ? 'acknowledgement' : signInHelpOnly ? 'sign-in-help' : recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
+    const receipt = { status: 'running', runId, mode: emailVerificationOnly ? 'email-verification' : acknowledgementOnly ? 'acknowledgement' : signInHelpOnly ? 'sign-in-help' : recoveryCodeOnly ? 'recovery-code' : toastOnly ? 'toast-only' : modalOnly ? 'modal-only' : 'complete', startedAt: new Date().toISOString(), node: process.version,
       scope: authOnly ? 'Actual routed Auth UI/client/store with synthetic HTTP and inert destinations.'
         : 'Actual ToastProvider, routed Auth/client/store and ClientAccountFrame; only browser HTTP boundaries substituted by declared synthetic DTOs.',
       limits: ['No native Auth backend, database, owner account, mail, provider, retained configuration or physical-device ceremony.',
@@ -17068,7 +17200,116 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
         assert.equal((await fetch(publicOrigin + '/en/toast-review', { signal: AbortSignal.timeout(15_000) })).ok, true);
       }
       browser = await Browser.launch();
-      if (acknowledgementOnly) {
+      if (emailVerificationOnly) {
+        for (const [locale, width, height] of [
+          ['en', 1280, 900], ['en', 360, 760], ['sw', 1280, 900], ['sw', 360, 760],
+        ]) {
+          const current = await scenario({ locale, width, height, native: 'signed-out', reducedMotion: true });
+          const { page, model } = current;
+          const copy = JSON.parse(await readFile(path.join(app, 'message-catalogs/authentication/email-verification', `${locale}.json`), 'utf8'));
+          const panel = '#authentication-content', recovery = panel + ' [data-email-verification-recovery]';
+          const retry = recovery + ' button:not(:disabled)', code = panel + ' input[name="emailVerificationCode"]';
+          const verificationEndpoint = '/api/auth/email-otp/verify-email';
+          const read = { pathname: statusEndpoint, method: 'GET', operation: null };
+          const post = { pathname: verificationEndpoint, method: 'POST', operation: null };
+          const unavailable = () => ({ value: { code: 'ONBOARDING_STATUS_UNAVAILABLE' }, status: 503 });
+          async function freshVerification() {
+            model.state.native = 'signed-out'; model.state.emailCodeConsumed = false;
+            model.state.statusResponses.length = 0;
+            const before = model.calls.length;
+            await current.goto(`/${locale}/verify-email?next=%2Fdashboard`);
+            await waitFor(page, ({ panel, code }) => !!document.querySelector(code + ':not(:disabled)')
+              && !!document.querySelector(panel + ' input[name="email"]:not(:disabled)'), { panel, code });
+            assert.deepEqual(model.calls.slice(before), [read], 'Entry retains its one ordinary status read.');
+            await type(page, panel + ' input[name="email"]', email);
+            await type(page, code, model.state.capturedCode);
+          }
+          async function signInReady() {
+            await waitFor(page, ({ locale, email, panel }) => location.pathname === `/${locale}/sign-in`
+              && new URLSearchParams(location.search).get('next') === '/dashboard'
+              && document.querySelector(panel + ' input[name="email"]')?.value === email
+              && !!document.querySelector(panel + ' input[name="currentPassword"]:not(:disabled)'), { locale, email, panel });
+          }
+          async function pendingRecovery() {
+            await waitFor(page, ({ recovery, label }) => !!document.querySelector(recovery + ' button:not(:disabled)')
+              && document.querySelector(recovery + ' [role="status"]')?.textContent.trim() === label,
+            { recovery, label: copy.verificationRecoveryHint });
+            const result = await page.eval(({ panel, recovery, code }) => {
+              const button = document.querySelector(recovery + ' button');
+              const status = document.getElementById(button.getAttribute('aria-describedby'));
+              return { heading: document.querySelector(panel + ' h1').textContent.trim(),
+                codePresent: !!document.querySelector(code), formPresent: !!document.querySelector(panel + ' form'),
+                button: button.textContent.trim(), description: status?.textContent.trim(), role: status?.getAttribute('role') };
+            }, { panel, recovery, code });
+            assert.deepEqual(result, { heading: copy.verifiedHeading, codePresent: false, formPresent: false,
+              button: copy.continueToSignIn, description: copy.verificationRecoveryHint, role: 'status' });
+          }
+          async function waitForCallCount(count) {
+            const until = Date.now() + 5_000;
+            while (model.calls.length < count && Date.now() < until) await delay(10);
+            assert.equal(model.calls.length, count);
+          }
+          async function normalVerification() {
+            await freshVerification();
+            const before = model.calls.length;
+            await page.eval(selector => document.querySelector(selector).addEventListener('mousedown', () => {
+              window.__emailVerificationStartedAt = window.performance.now();
+            }, { once: true }), panel + ' button[type="submit"]');
+            await click(page, panel + ' button[type="submit"]');
+            await signInReady();
+            const ms = await page.eval(() => new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(() =>
+              resolve(window.performance.now() - window.__emailVerificationStartedAt)))));
+            assert(Number.isFinite(ms) && ms >= 0);
+            assert.deepEqual(model.calls.slice(before), [post, read], 'Normal verification retains one POST and one status GET.');
+            return Math.round(ms * 100) / 100;
+          }
+          try {
+            await freshVerification();
+            const before = model.calls.length;
+            model.state.statusResponses.push(unavailable(), unavailable());
+            await click(page, panel + ' button[type="submit"]');
+            await pendingRecovery();
+            await recordScreenshot(current, 'email-verification-recovery');
+            await delay(150);
+            assert.deepEqual(model.calls.slice(before), [post, read], 'An idle pending screen never repeats verification or resends.');
+            await page.eval(selector => document.querySelector(selector).focus(), retry);
+            await key(page, 'Enter', 'Enter', 13);
+            await waitForCallCount(before + 3);
+            await pendingRecovery();
+            assert.deepEqual(model.calls.slice(before), [post, read, read]);
+            await click(page, retry);
+            await signInReady();
+            assert.deepEqual(model.calls.slice(before), [post, read, read, read], 'Repeated recovery retries only current status.');
+
+            await freshVerification();
+            const foregroundBefore = model.calls.length;
+            model.state.statusResponses.push(unavailable());
+            await click(page, panel + ' button[type="submit"]');
+            await pendingRecovery();
+            await refocus(page);
+            await signInReady();
+            assert.deepEqual(model.calls.slice(foregroundBefore), [post, read, read],
+              'The existing tab-return refresh may reconcile the receipt with one GET and no new write.');
+
+            await normalVerification(); // Untimed warm-up of both localized routes.
+            const samples = [];
+            for (let attempt = 0; attempt < 20; attempt++) {
+              try { samples.push({ attempt: attempt + 1, ok: true, ms: await normalVerification() }); }
+              catch (error) { samples.push({ attempt: attempt + 1, ok: false, message: error.message }); }
+            }
+            const failures = samples.filter(sample => !sample.ok);
+            const ordered = samples.filter(sample => sample.ok).map(sample => sample.ms).sort((a, b) => a - b);
+            const p95Ms = ordered.length ? ordered[Math.ceil(ordered.length * 0.95) - 1] : null;
+            receipt.flows.push({ name: 'Confirmed email verification survives failed status reads', locale, width, height,
+              manualRecovery: { verificationPosts: 1, statusReads: 3, resends: 0 },
+              foregroundRecovery: { verificationPosts: 1, statusReads: 2, resends: 0 },
+              feedback: { samples, failures: failures.length, p95Ms,
+                scope: 'Synthetic local HTTP; trusted Verify submit to prefilled sign-in ready after paint. Entry read and one warm-up excluded; not public or native Auth timing.' } });
+            assert.deepEqual(failures, [], 'All normal verification attempts remain in the receipt.');
+            assert(p95Ms < 2000, 'Synthetic local email-verification feedback should stay below two seconds at p95.');
+          } finally { await current.close(); }
+        }
+      } else if (acknowledgementOnly) {
         for (const [locale, width, height] of [['en', 1280, 900], ['sw', 390, 844]]) {
           const current = await scenario({ locale, width, height, reducedMotion: true });
           const { page, model } = current;

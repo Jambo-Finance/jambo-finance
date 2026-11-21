@@ -89,13 +89,15 @@ export function AuthenticationContent({
   const loading = native?.loading;
   const logoutUnconfirmed = native?.logoutUnconfirmed;
   const unavailable = native?.unavailable;
+  const verificationPending = native?.screen === 'email-verification'
+    && native.emailVerification === 'verified-pending-status' && native.status.state === 'signed-out';
   const concealed = native?.foregroundPending && native.status.state === 'authenticated' && !native.reauthenticating;
   const restrictedRecovery = !native?.reauthenticating && hasRecoveryCodeSession(native?.status);
   useEffect(() => {
     if (!loading && !concealed && (document.activeElement === document.body || content.current?.contains(document.activeElement))) {
       content.current?.querySelector('h1')?.focus({ preventScroll: true });
     }
-  }, [screen, loading, concealed, logoutUnconfirmed, unavailable, restrictedRecovery]);
+  }, [screen, loading, concealed, logoutUnconfirmed, unavailable, restrictedRecovery, verificationPending]);
   useLayoutEffect(() => {
     const surface = content.current;
     if (!surface || loading || concealed || unavailable || logoutUnconfirmed) return;
@@ -144,7 +146,7 @@ export function AuthenticationContent({
         showHeading={presentation === 'page' || native.screen !== 'sign-in'} />
     </div>);
   }
-  if (native.unavailable)
+  if (native.unavailable && !verificationPending)
     return withSignInSupport(
       <div ref={content} className='authentication-form'>
         <h1 tabIndex={-1} className='authentication-heading'>
@@ -188,9 +190,9 @@ export function AuthenticationContent({
       <div ref={content} aria-busy={native.busy}>
         <OnboardingScreenContent key={screenKey} screen={native.screen} presentation={presentation}
           recoveryHelp={recoveryHelp} routedSignIn={routedSignIn} />
-        <div className='authentication-footer'>
+        {!verificationPending && <div className='authentication-footer'>
           <NativeSessionControls key={screenKey} />
-        </div>
+        </div>}
         {native.screen !== 'sign-in' && signInSupport}
       </div>
     </NextIntlClientProvider>

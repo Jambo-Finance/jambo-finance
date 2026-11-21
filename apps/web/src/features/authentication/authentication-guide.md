@@ -131,9 +131,43 @@ the form; it is not persisted in Zustand or browser storage.
 receipts. A created account whose code request failed can continue with explicit
 resend. Neither receipt proves inbox delivery. `resendEmail()` requires the native
 `success:true`; `verifyEmailCode()` requires `status:true`, `token:null` and an
-authoritative signed-out reread before normal sign-in. Email ownership is not MFA.
+authoritative signed-out reread before normal sign-in. After that strict native
+acknowledgement, `verified-pending-status` retains the email-verification receipt
+only in the current in-memory flow. If the read fails, the verified-email panel
+replaces code entry and resend with Continue to sign in. That action retries only
+current status, serializes duplicate clicks and preserves the validated next
+route and email hint. Existing foreground reads can also finish recovery; neither
+path repeats verification or sends another code. A successful authenticated read
+clears the receipt and follows ordinary server-owned setup rules instead.
+
+A new registration/sign-in intent, accepted navigation away, invalidation or a
+new store clears the pending receipt. It never sets session/factor proof, persists
+a code or survives reload. The normal path remains one verification POST and one
+status GET; the 30-second resend limit is unchanged. Email ownership is not MFA.
 Legacy verification-link returns remain compatible; new resend uses a code.
 OTP sign-in/reset/change-email and auxiliary code APIs remain closed.
+
+Run the existing `pnpm test authentication-client email-transport`, `flow-store`
+and `route-provider` selections for native acknowledgement, stale-response,
+new-intent and duplicate-request coverage. The `browser-email-verification`
+selection uses the same isolated browser fixture for EN/SW at 1280 and 360 pixels;
+it checks status failures, keyboard retry, foreground recovery, preserved
+continuation and normal-path request counts. It records 20 warm submit-to-painted
+sign-in samples per profile with synthetic local HTTP, not public/Neon timings.
+
+November 21, 2026 — All 127 focused checks passed: eight email-transport,
+77 store and 42 route/provider. Four isolated EN/SW desktop/phone profiles passed
+with no console errors, external requests or drift across 176 consumed inputs.
+All 80 feedback samples succeeded; p95 was 145.4/144.2 ms for EN desktop/phone and
+140.8/142.1 ms for SW. This verifies synthetic UI feedback only; public/Neon p95,
+physical-device and independent native Swahili acceptance remain unverified.
+The initial local-port denial and an earlier run disqualified by unrelated
+Intake source drift are retained alongside the final passing result. Scoped
+types, lint, diff and selected English Vale checks passed. Owned temporary apps,
+browser and profiles were removed. No live account, mail, database, provider,
+normal runtime, commit, push or deployment was changed.
+[Scoped patch, checks, hashes and cleanup](../../../../../docs/output/.tmp/auth-email-verification-recovery-2026-11-21/review.json)
+retain this batch's evidence.
 
 `passkey-capability.ts` supplies presentation guidance, never authentication.
 Missing WebAuthn or an insecure context suppresses the ceremony; an unavailable

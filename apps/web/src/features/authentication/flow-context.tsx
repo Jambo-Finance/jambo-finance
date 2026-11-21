@@ -17,7 +17,7 @@ export type AuthenticationFlowActions = {
   /** Only false confirms an ended challenge; non-challenge hosts may omit it. */
   challengePending?: boolean;
   challengeRetryAvailableAt?: number;
-  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified-pending-status' | 'verified';
   hasEnrollment: boolean;
   navigate(screen: AuthenticationScreen): void;
   initializeAuthenticator(password: string): Promise<OnboardingResult>;

@@ -39,5 +39,9 @@
   "codeUnconfirmed": "Hatukuweza kuthibitisha ombi la msimbo. Angalia barua pepe yako kabla ya kuomba msimbo mwingine.",
   "sendCode": "Omba msimbo wa uthibitishaji",
   "continueToSignIn": "Endelea kuingia kwenye akaunti",
-  "requestingCode": "Tunaomba msimbo…"
+  "requestingCode": "Tunaomba msimbo…",
+  "verifiedHeading": "Barua pepe imethibitishwa",
+  "verificationRecoveryHint": "Jaribu tena ili uendelee kuingia kwenye akaunti. Huhitaji msimbo mwingine wa barua pepe.",
+  "checkingSignInStatus": "Tunakagua hali ya kuingia kwenye akaunti…",
+  "checkingSignInAction": "Tunakagua…"
 }

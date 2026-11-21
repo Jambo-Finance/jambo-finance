@@ -38,7 +38,7 @@ export type AuthenticationFlowSnapshot = Readonly<{
   reauthenticating: boolean;
   challengePending: boolean;
   challengeRetryAvailableAt: number;
-  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified';
+  emailVerification: 'not-requested' | 'requested' | 'sent' | 'unconfirmed' | 'delivery-unavailable' | 'verified-pending-status' | 'verified';
   emailHint: string;
   totpURI: string;
   batch: RecoveryBatch | null;
@@ -254,7 +254,7 @@ export function createAuthenticationFlowStore(options: {
     sessionId: string;
     batchVersion: string | null;
   };
-  type StatusReadPurpose = 'operation' | 'refresh' | 'sign-in';
+  type StatusReadPurpose = 'operation' | 'refresh' | 'sign-in' | 'email-verification';
   function reconcile(
     status: AccountSetupStatus,
     rotation: EnrollmentRotation | undefined,
@@ -294,6 +294,10 @@ export function createAuthenticationFlowStore(options: {
         ? snapshot.batch
         : null;
     let screen = snapshot.screen;
+    let emailVerification = snapshot.emailVerification;
+    const pendingVerification = snapshot.emailVerification === 'verified-pending-status'
+      && snapshot.screen === 'email-verification' && snapshot.status.state === 'signed-out'
+      && isValidSignupEmail(snapshot.emailHint);
     // A foreground read can still see the cookie from before this native
     // challenge. It neither completes nor cancels the pending reauthentication.
     const preserveChallenge = purpose === 'refresh' && snapshot.reauthenticating
@@ -321,12 +325,21 @@ export function createAuthenticationFlowStore(options: {
       }
     }
     if (purpose === 'sign-in' && status.state === 'authenticated') screen = nextScreen(status);
+    if (emailVerification === 'verified-pending-status') {
+      if (status.state === 'authenticated') emailVerification = 'not-requested';
+      else if (pendingVerification && (purpose === 'refresh' || purpose === 'email-verification')) {
+        screen = 'sign-in';
+        emailVerification = 'verified';
+        challengePending = false;
+      }
+    }
     // Publish current facts and their refresh-selected screen together. A
     // subscriber's newer navigation must not face a later old routing update.
     update({
       status,
       screen,
       emailHint,
+      emailVerification,
       challengePending,
       challengeRetryAvailableAt: challengePending ? snapshot.challengeRetryAvailableAt : 0,
       ...(purpose === 'sign-in' ? { reauthenticating: false } : {}),
@@ -520,6 +533,8 @@ export function createAuthenticationFlowStore(options: {
         loading: false,
         unavailable: false,
         reauthenticating: true,
+        ...(snapshot.emailVerification === 'verified-pending-status'
+          ? { emailVerification: 'not-requested' as const } : {}),
         challengePending: false,
         challengeRetryAvailableAt: 0,
         screen: 'sign-in',
@@ -531,6 +546,12 @@ export function createAuthenticationFlowStore(options: {
     async refresh(): Promise<OnboardingResult> {
       if (getSnapshot().logoutUnconfirmed) return failed('native.logoutUnconfirmed');
       if (getSnapshot().busy) return failed('native.requestError');
+      if (getSnapshot().emailVerification === 'verified-pending-status') {
+        return exclusively(async epoch => {
+          const status = await awaitCurrent(epoch, readCurrent(epoch, undefined, 'refresh'));
+          return status ? success : failed('native.unavailable');
+        });
+      }
       const status = await readCurrent(revision, undefined, 'refresh');
       if (!status) return failed('native.unavailable');
       return success;
@@ -557,7 +578,9 @@ export function createAuthenticationFlowStore(options: {
           (screen === 'email-verification' && getSnapshot().emailHint) ||
           (screen === 'challenge' && getSnapshot().challengePending)
         )
-          update({ screen, ...challengeReset, ...(screen === 'registration' ? { emailVerification: 'not-requested' as const } : {}) });
+          update({ screen, ...challengeReset, ...((screen === 'registration'
+            || (screen !== 'email-verification' && getSnapshot().emailVerification === 'verified-pending-status'))
+            ? { emailVerification: 'not-requested' as const } : {}) });
       } else if (
         (screen === 'passkey-setup' || screen === 'setup-complete') &&
         status.setupComplete
@@ -567,6 +590,7 @@ export function createAuthenticationFlowStore(options: {
     },
     register(values: RegistrationValues, pageLanguage?: string) {
       return exclusively(async (epoch) => {
+        if (getSnapshot().emailVerification === 'verified-pending-status') update({ emailVerification: 'not-requested' });
         const result = await awaitCurrent(
           epoch,
           options.client.signUp(
@@ -598,6 +622,7 @@ export function createAuthenticationFlowStore(options: {
       });
     },
     resendEmail(pageLanguage?: string, signupEmail?: string) {
+      if (getSnapshot().emailVerification === 'verified-pending-status') return Promise.resolve(failed('native.requestUnconfirmed'));
       return exclusively(async (epoch) => {
         const { emailHint, resendAvailableAt, screen, status } = getSnapshot();
         if (screen !== 'email-verification' || status.state !== 'signed-out') return failed('native.signInRequired');
@@ -635,6 +660,7 @@ export function createAuthenticationFlowStore(options: {
       });
     },
     verifyEmailCode(code: string, pageLanguage?: string, signupEmail?: string) {
+      if (getSnapshot().emailVerification === 'verified-pending-status') return Promise.resolve(failed('native.requestUnconfirmed'));
       return exclusively(async (epoch) => {
         const { emailHint, screen, status: currentStatus } = getSnapshot();
         if (screen !== 'email-verification' || currentStatus.state !== 'signed-out') return failed('native.signInRequired');
@@ -648,10 +674,12 @@ export function createAuthenticationFlowStore(options: {
         if (!record(result.data) || result.data.status !== true || result.data.token !== null) {
           return failed('native.emailVerificationUnconfirmed');
         }
-        const status = await awaitCurrent(epoch, readCurrent(epoch));
-        if (status?.state !== 'signed-out') return failed('native.requestUnconfirmed');
-        clearSecrets();
-        update({ emailHint: email, emailVerification: 'verified', challengePending: false, challengeRetryAvailableAt: 0, screen: 'sign-in' });
+        // This is email ownership, not a session or factor proof. Keep only the
+        // acknowledged email while its current-session check is recoverable.
+        update({ emailHint: email, emailVerification: 'verified-pending-status', totpURI: '', batch: null,
+          challengePending: false, challengeRetryAvailableAt: 0 });
+        const status = await awaitCurrent(epoch, readCurrent(epoch, undefined, 'email-verification'));
+        if (status?.state !== 'signed-out' || getSnapshot().emailVerification !== 'verified') return failed('native.requestUnconfirmed');
         return success;
       });
     },
@@ -660,6 +688,8 @@ export function createAuthenticationFlowStore(options: {
         async (epoch) => {
           clearSecrets();
           update({ emailHint: email.trim(), challengePending: false, challengeRetryAvailableAt: 0,
+            ...(getSnapshot().emailVerification === 'verified-pending-status'
+              ? { emailVerification: 'not-requested' as const } : {}),
             ...(getSnapshot().emailHint.toLowerCase() !== email.trim().toLowerCase()
               ? { emailVerification: 'not-requested' as const, resendAvailableAt: 0 } : {}) });
           const result = await awaitCurrent(

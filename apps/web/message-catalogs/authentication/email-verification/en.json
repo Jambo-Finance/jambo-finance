@@ -39,5 +39,9 @@
   "codeUnconfirmed": "We could not confirm the code request. Check your inbox before requesting another code.",
   "sendCode": "Request verification code",
   "continueToSignIn": "Continue to sign in",
-  "requestingCode": "Requesting a code…"
+  "requestingCode": "Requesting a code…",
+  "verifiedHeading": "Email verified",
+  "verificationRecoveryHint": "Try again to continue to sign in. You don’t need another email code.",
+  "checkingSignInStatus": "Checking sign-in status…",
+  "checkingSignInAction": "Checking…"
 }
