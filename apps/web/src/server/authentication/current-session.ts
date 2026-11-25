@@ -1,7 +1,7 @@
 import 'server-only';
 
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, eq, sql, type SQL } from 'drizzle-orm';
+import { and, eq, sql, type SQL, type SQLWrapper } from 'drizzle-orm';
 import { session, user } from '../../database/authentication';
 import { sessionReference } from '../../database/session-references';
 import type { getDatabase } from '../database';
@@ -94,18 +94,11 @@ export async function recheckCurrentSession(
   binding: CurrentSessionBinding,
 ) {
   try {
-    const lockedSession = selectCurrentSessionForShare(transaction, binding);
-    // The outer scan checks wall time only after the locking query yields
-    // the exact session. Keep the predicate outside the materialized lock.
+    // Validate the request brand before even accessing the database adapter.
+    const lockedSession = checkedCurrentSessionQuery(transaction, binding, false);
     const { rows: [current] } = await transaction.execute<{
       user_id: string; session_id: string; expires_at: string; email_verified: boolean;
-    }>(sql`
-      WITH locked_session (user_id, session_id, expires_at, email_verified) AS MATERIALIZED (
-        ${lockedSession}
-      )
-      SELECT user_id, session_id, expires_at, email_verified
-      FROM locked_session WHERE expires_at > clock_timestamp()
-    `);
+    }>(lockedSession);
     if (!current) throw sessionRequired();
     return {
       userId: current.user_id,
@@ -121,13 +114,43 @@ export async function recheckCurrentSession(
   }
 }
 
-function selectCurrentSessionForShare(transaction: Transaction, binding: CurrentSessionBinding) {
+/** The caller holds its user lock. A dependent policy lock may consume this
+ * exact native read, whose token predicate remains owned by this module. */
+export function currentSessionLockQuery(transaction: Transaction, binding: CurrentSessionBinding) {
+  return checkedCurrentSessionQuery(transaction, binding, true);
+}
+
+function checkedCurrentSessionQuery(transaction: Transaction, binding: CurrentSessionBinding,
+  includeFactorProof: boolean) {
+  const lockedSession = selectCurrentSessionForShare(transaction, binding, includeFactorProof);
+  const proofColumns = includeFactorProof ? sql`, factor_method, factor_verified_at,
+    factor_authenticator_version, factor_recovery_codes_version, factor_passkey_id` : sql``;
+  // Expiry is evaluated after the exact native row lock, before a dependent
+  // policy projection can yield or acquire its later-order row lock.
+  return sql`
+    WITH locked_session (user_id, session_id, expires_at, email_verified${proofColumns}) AS MATERIALIZED (
+      ${lockedSession}
+    )
+    SELECT user_id, session_id, expires_at, email_verified${proofColumns}
+    FROM locked_session WHERE expires_at > clock_timestamp()
+  `;
+}
+
+function selectCurrentSessionForShare(transaction: Transaction, binding: CurrentSessionBinding,
+  includeFactorProof = false) {
   const matchesRequest = matchesCurrentSession(binding);
   return transaction.select({
     userId: user.id,
     sessionId: session.id,
     expiresAt: session.expiresAt,
     emailVerified: user.emailVerified,
+    ...(includeFactorProof ? {
+      factorMethod: session.factorMethod,
+      factorVerifiedAt: session.factorVerifiedAt,
+      factorAuthenticatorVersion: session.factorAuthenticatorVersion,
+      factorRecoveryCodesVersion: session.factorRecoveryCodesVersion,
+      factorPasskeyId: session.factorPasskeyId,
+    } : {}),
   }).from(session).innerJoin(user, eq(user.id, session.userId))
     .where(matchesRequest).for('share', { of: session });
 }
@@ -178,4 +201,48 @@ export async function readLockedSessionClockAndCheck(
     if (isAPIError(error)) throw new APIError(error.status, error.body);
     throw sessionUnavailable();
   }
+}
+
+/** Execute a trusted read-only resource lock before sampling native wall time.
+ * Resource rows are exhausted first, including an empty result after a wait.
+ * Only Auth receives the native proof closure; domain consumers receive rows. */
+export async function readLockedSessionRows(
+  transaction: Transaction,
+  binding: CurrentSessionBinding,
+  expectedSignInId: string | undefined,
+  lockQuery: SQLWrapper,
+): Promise<Readonly<{ rows: readonly Record<string, unknown>[]; assertCurrent(): Date }>> {
+  // Resource SQL errors keep their owning Workspace/Case sanitizer and busy mapping.
+  const retainedSignIn = expectedSignInId === undefined ? undefined : sql`EXISTS (
+    SELECT 1 FROM ${sessionReference}
+    WHERE ${sessionReference.nativeSessionId} = ${session.id}
+      AND ${sessionReference.userId} = ${session.userId}
+      AND ${sessionReference.signInId} = ${expectedSignInId}
+  )`;
+  const { rows: [result] } = await transaction.execute<{
+    resource_rows: Record<string, unknown>[]; checked_at: string; native_current: boolean;
+  }>(sql`
+    WITH locked_resource_rows AS MATERIALIZED (${lockQuery}),
+    exhausted_resource_rows AS MATERIALIZED (
+      SELECT coalesce(jsonb_agg(to_jsonb(locked_resource_rows)), '[]'::jsonb) AS resource_rows
+      FROM locked_resource_rows
+    ), resource_session_clock AS MATERIALIZED (
+      SELECT resource_rows, clock_timestamp() AS checked_at FROM exhausted_resource_rows
+    )
+    SELECT resource_rows, checked_at, EXISTS (
+      SELECT 1 FROM ${session}
+      WHERE ${and(matchesCurrentSession(binding), retainedSignIn)}
+        AND ${session.expiresAt} > resource_session_clock.checked_at
+    ) AS native_current
+    FROM resource_session_clock
+  `);
+  if (!result || !Array.isArray(result.resource_rows)
+    || result.resource_rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw sessionUnavailable();
+  return { rows: result.resource_rows, assertCurrent() {
+    // Called only after the owning synchronous domain decoder/admitter.
+    if (result.native_current !== true) throw sessionRequired();
+    const checkedAt = session.expiresAt.mapFromDriverValue(result.checked_at);
+    if (!(checkedAt instanceof Date) || !Number.isFinite(checkedAt.getTime())) throw sessionUnavailable();
+    return checkedAt;
+  } };
 }

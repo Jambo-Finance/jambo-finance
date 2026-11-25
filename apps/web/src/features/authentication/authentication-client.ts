@@ -63,17 +63,65 @@ function object(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-function safeAuthenticationError(value: unknown, responseStatus?: number): { code: string; status?: number } {
+type AuthenticationOperation = 'http' | 'passkey';
+const authenticationHttpTimeoutMilliseconds = 15_000;
+
+function safeAuthenticationError(value: unknown, responseStatus?: number, operation: AuthenticationOperation = 'http'): { code: string; status?: number } {
   const error = object(value);
   const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,95}$/.test(error.code)
     ? error.code
-    : ['AbortError', 'NotAllowedError'].includes(String(error?.name)) ? 'AUTH_CANCELLED'
-    : error?.name === 'NotSupportedError' ? 'PASSKEY_UNAVAILABLE' : 'REQUEST_UNCONFIRMED';
+    : operation === 'passkey' && ['AbortError', 'NotAllowedError'].includes(String(error?.name)) ? 'AUTH_CANCELLED'
+    : operation === 'passkey' && error?.name === 'NotSupportedError' ? 'PASSKEY_UNAVAILABLE' : 'REQUEST_UNCONFIRMED';
   const status = typeof error?.status === 'number' ? error.status : responseStatus;
   return { code, ...(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : {}) };
 }
 
-function createMaintainedClient(origin: string, observeResponse: (response: Response) => void, headers?: Record<string, string>) {
+type AuthenticationHttpRequest = { signal?: AbortSignal | null; method?: string };
+
+/** A request finishes after its body is read, not when its headers arrive. */
+function createAuthenticationHttpLifecycle(onRequest: () => void) {
+  const pending = new Map<AuthenticationHttpRequest, {
+    controller: AbortController;
+    expiresAt: number;
+    cleanup(): void;
+  }>();
+  let interrupted = false;
+  return {
+    begin(request: AuthenticationHttpRequest) {
+      onRequest();
+      const controller = new AbortController();
+      const source = request.signal;
+      const abort = () => { interrupted = true; controller.abort(); };
+      const expiresAt = Date.now() + authenticationHttpTimeoutMilliseconds;
+      const timer = setTimeout(abort, authenticationHttpTimeoutMilliseconds);
+      pending.set(request, { controller, expiresAt, cleanup() {
+        clearTimeout(timer);
+        source?.removeEventListener('abort', abort);
+      } });
+      source?.addEventListener('abort', abort, { once: true });
+      request.signal = controller.signal;
+      if (source?.aborted) abort();
+    },
+    complete(request: AuthenticationHttpRequest) {
+      const current = pending.get(request);
+      if (!current) return;
+      if (current.controller.signal.aborted || Date.now() >= current.expiresAt) interrupted = true;
+      current.cleanup();
+      pending.delete(request);
+    },
+    unconfirmed() { return interrupted || pending.size > 0; },
+    dispose() {
+      for (const request of pending.values()) {
+        request.cleanup();
+        request.controller.abort();
+      }
+      pending.clear();
+    },
+  };
+}
+
+function createMaintainedClient(origin: string, lifecycle: ReturnType<typeof createAuthenticationHttpLifecycle>,
+  observeResponse: (response: Response) => void, headers?: Record<string, string>) {
   return createAuthClient({
     baseURL: origin,
     plugins: [twoFactorClient(), passkeyClient(), emailOTPClient()],
@@ -81,8 +129,15 @@ function createMaintainedClient(origin: string, observeResponse: (response: Resp
       credentials: 'include',
       cache: 'no-store',
       throw: false,
+      retry: 0,
       ...(headers === undefined ? {} : { headers }),
-      onResponse: ({ response }) => { observeResponse(response); },
+      onRequest: request => { lifecycle.begin(request); },
+      onResponse: ({ response, request }) => {
+        observeResponse(response);
+        if (request?.method === 'HEAD' && response.ok) lifecycle.complete(request);
+      },
+      onSuccess: ({ request }) => { lifecycle.complete(request); },
+      onError: ({ request }) => { lifecycle.complete(request); },
     },
   });
 }
@@ -94,13 +149,18 @@ function languageOptions(pageLanguage?: string) {
 function createAuthenticationRequestExecutor(origin: string) {
   const trustedOrigin = requireAuthenticationOrigin(origin);
 
-  return async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>, headers?: Record<string, string>): Promise<AuthenticationRequestResult> {
+  return async function execute(action: (client: ReturnType<typeof createMaintainedClient>) => Promise<unknown>,
+    headers?: Record<string, string>, operation: AuthenticationOperation = 'http'): Promise<AuthenticationRequestResult> {
     let retryAfterSeconds: number | undefined;
     let responseStatus: number | undefined;
+    const lifecycle = createAuthenticationHttpLifecycle(() => {
+      retryAfterSeconds = undefined;
+      responseStatus = undefined;
+    });
     // The maintained passkey plugin makes an options GET and a verification POST.
     // Its options GET omits call-level hooks, so each operation gets its own
     // client-level observer. Concurrent operations cannot share a retry counter.
-    const client = createMaintainedClient(trustedOrigin, (response) => {
+    const client = createMaintainedClient(trustedOrigin, lifecycle, (response) => {
       responseStatus = response.status;
       const retryAfter = parseAuthenticationRetryAfter(response.headers.get('retry-after'))
         ?? parseAuthenticationRetryAfter(response.headers.get('x-retry-after'));
@@ -108,17 +168,23 @@ function createAuthenticationRequestExecutor(origin: string) {
     }, headers);
     try {
       const result = object(await action(client));
+      // The passkey plugin can turn a thrown verification-HTTP failure into
+      // AUTH_CANCELLED. An unsettled request establishes uncertainty instead.
+      if (lifecycle.unconfirmed()) return { error: { code: 'REQUEST_UNCONFIRMED' } };
       const retry = retryAfterSeconds === undefined ? {} : { retryAfterSeconds };
       if (!result) return { error: { code: 'REQUEST_UNCONFIRMED' }, ...retry };
       if (result.error !== undefined && result.error !== null) {
-        return { error: safeAuthenticationError(result.error, responseStatus), ...retry };
+        return { error: safeAuthenticationError(result.error, responseStatus, operation), ...retry };
       }
       // Native data is transient. The controller selects setup facts and clears
       // passwords, TOTP material and recovery codes rather than persisting it.
       return { data: result.data, ...retry };
     } catch (error: unknown) {
-      return { error: safeAuthenticationError(error, responseStatus),
+      if (lifecycle.unconfirmed()) return { error: { code: 'REQUEST_UNCONFIRMED' } };
+      return { error: safeAuthenticationError(error, responseStatus, operation),
         ...(retryAfterSeconds === undefined ? {} : { retryAfterSeconds }) };
+    } finally {
+      lifecycle.dispose();
     }
   };
 }
@@ -144,11 +210,11 @@ export function createAuthenticationClient(origin: string): AuthenticationClient
       expectedViewer === undefined ? undefined : {
         [passkeyEnrollmentHeaders.userId]: expectedViewer.userId,
         [passkeyEnrollmentHeaders.sessionId]: expectedViewer.sessionId,
-      }),
+      }, 'passkey'),
     signInWithPasskey: (options, status) => {
       const headers = status?.preferSignInStatusReceipt ? signInStatusHeaders : undefined;
       return execute((client) => client.signIn.passkey(),
-        options?.preferNearbyDevice ? { ...headers, 'x-jambo-finance-passkey-device': 'nearby' } : headers);
+        options?.preferNearbyDevice ? { ...headers, 'x-jambo-finance-passkey-device': 'nearby' } : headers, 'passkey');
     },
     signOut: () => execute((client) => client.signOut()),
   };
@@ -219,7 +285,9 @@ export function mapNativeAuthenticationError(
   }
   if (['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED', 'AUTHENTICATOR_SESSION_CHANGED'].includes(code ?? '')) return 'native.signInRequired';
   if (['AUTHENTICATOR_STATE_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'].includes(code ?? '')) return 'native.setupChanged';
-  if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) return 'native.passkeyCancelled';
+  if (['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'].includes(code ?? '')) {
+    return isPasskeyOperation && !serverError ? 'native.passkeyCancelled' : 'native.requestUnconfirmed';
+  }
   // The browser deliberately does not distinguish every cancellation, timeout
   // or refusal. This local ceremony code is not a server/network failure, nor
   // does it prove that a device lacks an authenticator.
@@ -228,7 +296,11 @@ export function mapNativeAuthenticationError(
   if (['PASSKEY_UNAVAILABLE', 'PASSKEY_NOT_FOUND', 'ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT', 'ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT', 'ERROR_AUTHENTICATOR_NO_SUPPORTED_PUBKEYCREDPARAMS_ALG'].includes(code ?? '')) return 'native.passkeyUnavailable';
   if (['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'].includes(code ?? '')) return 'native.passkeyDuplicate';
   if (code === 'UNAVAILABLE') return 'native.unavailable';
-  if (['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'].includes(code ?? '')) return 'native.requestUnconfirmed';
+  if (['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'].includes(code ?? '')) {
+    if (code === 'REQUEST_UNCONFIRMED' && (operation === 'credentials' || operation === 'challenge')) return 'native.signInUnconfirmed';
+    if (code === 'REQUEST_UNCONFIRMED' && isPasskeyOperation) return 'native.passkeyRequestUnconfirmed';
+    return 'native.requestUnconfirmed';
+  }
   // An unrecognized server failure cannot establish whether the write completed.
   if (serverError) return 'native.requestUnconfirmed';
   return 'native.requestError';

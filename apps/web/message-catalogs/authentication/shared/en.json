@@ -58,6 +58,7 @@
       "rateLimited": "Too many attempts. Wait a moment before trying again.",
       "setupChanged": "Your account setup changed. Check its current status before continuing.",
       "requestUnconfirmed": "We could not confirm whether the request completed. Check your account setup before trying again.",
+      "signInUnconfirmed": "We could not confirm whether you signed in. Try signing in again.",
       "unavailable": "We could not check your account setup. Try again.",
       "passkeyCancelled": "The passkey request did not finish. Try again or choose another available option.",
       "passkeyUnavailable": "Passkeys are not available for this request. Try another device or use another available option.",

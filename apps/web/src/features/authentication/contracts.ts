@@ -34,7 +34,7 @@ export type AuthenticationMessage =
   | 'native.signInRequired' | 'native.emailUnverified' | 'native.codeInvalid'
   | 'native.codeExpired' | 'native.rateLimited' | 'native.setupChanged'
   | 'native.challengeEnded' | 'native.signInAttemptUnavailable' | 'native.passkeyRequestUnconfirmed'
-  | 'native.requestUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
+  | 'native.requestUnconfirmed' | 'native.signInUnconfirmed' | 'native.unavailable' | 'native.passkeyCancelled'
   | 'native.passkeyUnavailable' | 'native.passkeyNotRecognized' | 'native.passkeyDuplicate' | 'native.logoutUnconfirmed'
   | 'native.emailCodeInvalid' | 'native.emailCodeExpired' | 'native.emailVerificationUnconfirmed'
   | 'native.emailCodeUnconfirmed' | 'native.emailCodeDeliveryUnavailable';
