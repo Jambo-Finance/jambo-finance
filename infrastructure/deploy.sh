@@ -109,8 +109,18 @@ check_runtime_file() {
           printf 'Mail notice flags must use true or false.\n' >&2; return 1;
         } ;;
       zeptomail:*:STAFF_WEB_PUSH_PUBLIC_KEY|zeptomail:worker:STAFF_WEB_PUSH_PRIVATE_KEY|zeptomail:worker:STAFF_WEB_PUSH_SUBJECT) ;;
+      *:web:JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED)
+        [[ ${line#*=} == true || ${line#*=} == false ]] || {
+          printf 'The Intake questions flag must use true or false.\n' >&2; return 1;
+        } ;;
       *:web:BETTER_AUTH_URL|*:web:BETTER_AUTH_SECRET|*:web:GENERAL_SUPPORT_PROOF_KEY|*:web:MAIL_WAKE_RELAY_SECRET) ;;
       *:worker:MAIL_POLL_SECONDS|*:worker:MAIL_WORKER_CONCURRENCY|*:worker:MAIL_SEND_STARTS_PER_SECOND) ;;
+      *:worker:CASE_LARK_IMAP_PASSWORD_BASE64) ;;
+      zeptomail:worker:ZEPTOMAIL_REFERENCE_CLIENT_ID|zeptomail:worker:ZEPTOMAIL_REFERENCE_CLIENT_SECRET|zeptomail:worker:ZEPTOMAIL_REFERENCE_REFRESH_TOKEN|zeptomail:worker:ZEPTOMAIL_REFERENCE_MAIL_AGENT_KEY|zeptomail:worker:CASE_EMAIL_REFERENCE_DATABASE_URL|zeptomail:worker:CASE_EMAIL_REFERENCE_CAPTURE_SINCE) ;;
+      zeptomail:worker:CASE_EMAIL_REFERENCE_CAPTURE_ENABLED)
+        [[ ${line#*=} == true || ${line#*=} == false ]] || {
+          printf 'Reference capture must use true or false.\n' >&2; return 1;
+        } ;;
       *) printf 'Runtime settings contain an unsupported key.\n' >&2; return 1 ;;
     esac
     [[ $seen != *" $key "* ]] || { printf 'Runtime settings contain a duplicate key.\n' >&2; return 1; }
@@ -304,24 +314,58 @@ runtime_check() {
     printf 'The Case alert requires a Web image that verifies migration 0018 before switching services.\n' >&2
     return 1
   fi
+  if [[ $mode == readiness ]] && grep -qx 'JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED=true' "$directory/web.env"; then
+    if ! printf '%s\n' "$output" | grep -Eq '^\{"ok":true,.*"guidedIntakeSchema":true' ||
+       ! printf '%s\n' "$output" | grep -Eq '^\{"ok":true,.*"guidedIntakePrivileges":true'; then
+      printf 'Intake questions require a Web image that verifies migration 0019 and its restricted permissions before switching services.\n' >&2
+      return 1
+    fi
+  fi
+}
+has_case_reference_settings() {
+  grep -Eq '^(ZEPTOMAIL_REFERENCE_(CLIENT_ID|CLIENT_SECRET|REFRESH_TOKEN|MAIL_AGENT_KEY)|CASE_EMAIL_REFERENCE_(CAPTURE_ENABLED|DATABASE_URL|CAPTURE_SINCE))=' "$1/worker.env"
 }
 staff_worker_config() {
-  local directory=$1 profile status=0 mode=staff-config
+  local directory=$1 profile status mode reference_status=0
+  local -a command
+  local -a modes=()
   profile=$(release_staff_profile "$directory") || return 1
-  [[ $profile == bridge || $profile == live ]] || return 0
-  if grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$directory/web.env"; then mode=case-alert-config; fi
-  runtime_check_container=jambo-finance-worker-check-$$
-  # Settings validation runs without starting the worker or calling a provider.
-  timeout 15s docker --config /root/.docker --host unix:///var/run/docker.sock \
-    compose --project-name jambo-finance-worker --env-file "$directory/release.env" \
-    --file "$directory/compose.worker.yaml" run --rm --no-deps --pull never \
-    --name "$runtime_check_container" -T worker node /app/check-mail-worker.mjs "$mode" >/dev/null 2>&1 || status=$?
-  docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
-  if docker inspect "$runtime_check_container" >/dev/null 2>&1; then
-    printf 'Staff worker preflight container cleanup failed.\n' >&2; return 1
+  if [[ $profile == bridge || $profile == live ]]; then
+    mode=staff-config
+    if grep -qx 'CASE_SUPPORT_QUEUE_NOTICE_ENABLED=true' "$directory/web.env"; then mode=case-alert-config; fi
+    modes+=("$mode")
   fi
-  runtime_check_container=''
-  (( status == 0 )) || { printf 'Staff worker configuration or image capability check failed.\n' >&2; return 1; }
+  if grep -q '^CASE_LARK_IMAP_PASSWORD_BASE64=' "$directory/worker.env"; then
+    modes+=(case-mailbox-config)
+  fi
+  has_case_reference_settings "$directory" || reference_status=$?
+  (( reference_status <= 1 )) || return 1
+  if (( reference_status == 0 )); then
+    modes+=(case-reference-config)
+    if grep -qx 'CASE_EMAIL_REFERENCE_CAPTURE_ENABLED=true' "$directory/worker.env"; then
+      modes+=(case-reference-readiness)
+    fi
+  fi
+  (( ${#modes[@]} > 0 )) || return 0
+  for mode in "${modes[@]}"; do
+    status=0
+    runtime_check_container=jambo-finance-worker-check-$$
+    # Pure configuration checks have no network; readiness may query only the
+    # separately scoped database. Neither path starts the worker or sends mail.
+    command=(timeout 15s docker --config /root/.docker --host unix:///var/run/docker.sock
+      compose --project-name jambo-finance-worker --env-file "$directory/release.env"
+      --file "$directory/compose.worker.yaml")
+    if [[ $mode != case-reference-readiness ]]; then command+=(--file -); fi
+    command+=(run --rm --no-deps --pull never --name "$runtime_check_container" -T worker
+      node /app/check-mail-worker.mjs "$mode")
+    "${command[@]}" <<<'{"services":{"worker":{"network_mode":"none"}}}' >/dev/null 2>&1 || status=$?
+    docker rm --force "$runtime_check_container" >/dev/null 2>&1 || true
+    if docker inspect "$runtime_check_container" >/dev/null 2>&1; then
+      printf 'Worker preflight container cleanup failed.\n' >&2; return 1
+    fi
+    runtime_check_container=''
+    (( status == 0 )) || { printf 'Worker configuration or image capability check failed.\n' >&2; return 1; }
+  done
 }
 # Project/service labels survive a container rename and remain compatible with
 # older saved Compose files. Exclude temporary `compose run` containers.
@@ -479,13 +523,18 @@ check_staff_transition() {
 }
 
 start_release() {
-  local directory=$1 pause_worker=${2:-false} profile selected
+  local directory=$1 pause_worker=${2:-false} profile selected reference_status=0
   check_saved_runtime "$directory" || return 1
   profile=$(release_staff_profile "$directory") || return 1
   ensure_image "$(value "$directory" WEB_IMAGE)" || return 1
   ensure_image "$(value "$directory" PROXY_IMAGE)" || return 1
   if [[ $pause_worker == false ]] && has_worker "$directory"; then
     ensure_image "$(value "$directory" WORKER_IMAGE)" || return 1
+    has_case_reference_settings "$directory" || reference_status=$?
+    (( reference_status <= 1 )) || return 1
+    if (( reference_status == 0 )) || grep -q '^CASE_LARK_IMAP_PASSWORD_BASE64=' "$directory/worker.env"; then
+      staff_worker_config "$directory" || return 1
+    fi
     compose "$directory" worker up --detach --no-deps --no-build --pull never --wait --wait-timeout 120 worker || return 1
     if [[ $profile == bridge || $profile == live ]]; then
       selected=$(service_container worker) || return 1

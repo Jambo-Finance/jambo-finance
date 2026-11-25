@@ -1,6 +1,6 @@
 import { canonicalOrigin, requireUuid } from '@jambo-finance/mail/config';
 import { decryptProofCode, decryptCaseReply } from '@jambo-finance/mail/crypto';
-import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
+import { deliveryMaximumAttempts, deliveryReviewReason, generalSupportQueueAddress, supportQueueAddress, taxFilingCaseReplyAddress, type DeliveryOutcome } from '@jambo-finance/mail/contracts';
 import { renderCaseSupportQueueNotice, renderDeliveryEmail, renderGeneralSupportQueueNotice } from '@jambo-finance/mail/render';
 import { ZeptoMailAcknowledgmentError, type EmailMessage } from '@jambo-finance/mail/transport';
 import type { DeliveryRepository, MailSender, SafeLog } from './contracts.js';
@@ -90,6 +90,7 @@ export function createDeliveryProcessor(options: DeliveryProcessorOptions) {
         omitReplyTo: record.kind === 'proof-code' || isQueueNotice,
         ...(isQueueNotice ? { fromAddress: supportQueueAddress } : {}),
         ...(isGeneralSupportNotice ? { replyToAddress: generalSupportQueueAddress } : {}),
+        ...(record.kind === 'case-reply' ? { replyToAddress: taxFilingCaseReplyAddress, caseDeliveryId: record.id } : {}),
       };
     } catch {
       if (!await options.repository.failed(record, 'payload-invalid', true)) throw new DeliveryAttemptError();

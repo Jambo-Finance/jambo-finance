@@ -1,3 +1,5 @@
+/// <reference lib="es2024.string" />
+
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import type { DeliveryRecord } from './contracts.js';
 
@@ -61,9 +63,10 @@ function caseAssociatedData(context: CaseContext): Buffer {
 function validateCasePayload(value: unknown, context: CaseContext): CaseReplyPayload {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid case delivery payload.');
   const payload = value as Record<string, unknown>;
-  if (Object.keys(payload).length !== 3 || ['subject','html','text'].some(key => typeof payload[key] !== 'string'
-    || !(payload[key] as string).trim() || (payload[key] as string).includes('\u0000')
-    || Buffer.from(payload[key] as string, 'utf8').toString('utf8') !== payload[key])) throw new Error('Invalid case delivery payload.');
+  if (Object.keys(payload).length !== 3 || [payload.subject, payload.html, payload.text].some(field =>
+    typeof field !== 'string' || !field.trim() || field.includes('\u0000') || !field.isWellFormed())) {
+    throw new Error('Invalid case delivery payload.');
+  }
   const result = payload as unknown as CaseReplyPayload;
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(result.subject) || Buffer.byteLength(result.subject, 'utf8') > 998
     || Buffer.byteLength(JSON.stringify(result), 'utf8') > casePayloadMaximumBytes) throw new Error('Invalid case delivery payload.');

@@ -21,10 +21,12 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/web/package.json ./apps/web/
 COPY apps/worker/package.json ./apps/worker/
 COPY packages/mail/package.json ./packages/mail/
+COPY packages/case-mailbox/package.json ./packages/case-mailbox/
 RUN pnpm --filter @jambo-finance/worker... install --frozen-lockfile --no-runtime
 
 COPY apps/worker/ ./apps/worker/
 COPY packages/mail/ ./packages/mail/
+COPY packages/case-mailbox/ ./packages/case-mailbox/
 RUN pnpm --filter @jambo-finance/worker... build \
     && pnpm --filter @jambo-finance/worker deploy --prod --legacy --offline --no-runtime /deploy
 

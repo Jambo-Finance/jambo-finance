@@ -1,0 +1,61 @@
+{
+  "name": "@jambo-finance/case-mailbox",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    "./importer": {
+      "types": "./dist/importer.d.ts",
+      "node": "./dist/importer.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./capture": {
+      "types": "./dist/capture.d.ts",
+      "node": "./dist/capture.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./state": {
+      "types": "./dist/state.d.ts",
+      "node": "./dist/state.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./lark": {
+      "types": "./dist/lark.d.ts",
+      "node": "./dist/lark.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./inspection": {
+      "types": "./dist/inspection.d.ts",
+      "node": "./dist/inspection.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./raw-custody": {
+      "types": "./dist/raw-custody.d.ts",
+      "node": "./dist/raw-custody.js",
+      "default": "./dist/browser-denied.js"
+    },
+    "./records": {
+      "types": "./dist/records.d.ts",
+      "node": "./dist/records.js",
+      "default": "./dist/browser-denied.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@aws-sdk/client-kms": "3.1173.0",
+    "@aws-sdk/client-s3": "3.1173.0",
+    "drizzle-orm": "0.45.4",
+    "imapflow": "2.12.1",
+    "mailparser": "3.14.5"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.5",
+    "typescript": "6.0.3"
+  }
+}

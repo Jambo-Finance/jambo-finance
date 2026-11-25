@@ -11,8 +11,11 @@ and Staff invitation mail. The worker sends queued Case and General Support mail
 
 Release `7bed92c` keeps the configured From. General Support receipts, staff
 reply notices and resolutions route human replies to `support@jambofinance.com`
-in Lark. Case notices and Staff invitations use the configured Lark Reply-To
-when set. Auth messages and signed-out support proof codes omit Reply-To.
+in Lark. Staff invitations use the configured Lark Reply-To when set. The
+November 20 local Case candidate selects `taxfilings@jambofinance.com` and adds a
+validated delivery marker, preserving the configured From. Its
+[trusted-reference capture](../../apps/worker/README.md#case-reply-routing-and-trusted-references)
+is separate from sending and remains unwired. Auth messages and signed-out support proof codes omit Reply-To.
 [Worker settings](../../apps/worker/README.md) ·
 [Release and owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance).
 
@@ -60,6 +63,28 @@ captured contact; a change skips delivery rather than redirecting it. Guest
 notices require retained proof for that exact ticket/contact, never email-based
 account matching.
 
+The shared mailbox creation notice and individual Staff delivery have distinct
+producers. The General Support ticket alert and the Case Support first-message
+alert use distinct templates and protected links. For both shared alerts,
+`support@jambofinance.com` is the From and To address. Each omits Reply-To.
+`enqueueSupportQueueNotice` records one General Support notice per creation
+event. `enqueueGeneralSupportStaffNotice` accepts an authorized
+notice ID, a verified email if available, a locale and the eligible subscription
+IDs with their locales. `enqueueStaffPushTest` reuses the same Staff queue and
+limits new test requests to one per subscription per minute. Browser tests can
+retry the same request ID without adding a delivery. Job data contains only the
+delivery ID. Recipient verification and current work policy remain server checks.
+
+Staff email renders an EN/SW action and protected link without customer names,
+subjects, message bodies or credentials. The notification and its delivery intent
+share the domain transaction. With a configured wake target, unavailable wake
+acknowledgement rolls that transaction back so the caller can retry exactly.
+The separate Staff queue preserves the finite drain and current verification
+priority. Follow the worker guide for migrator setup, activation and rollback.
+Both addressed Staff email and the shared mailbox notice require the approved
+ZeptoMail suppression and feedback acceptance before live sending.
+[Staff worker settings](../../apps/worker/README.md#staff-workspace-notice-delivery).
+
 The deployed worker records ZeptoMail submission acceptance as
 `zeptomail:<request_id>`. The Agent log can correlate an uncertain attempt using
 the opaque delivery UUID in `client_reference`. The worker holds uncertain sends
@@ -68,6 +93,28 @@ A saved acceptance prevents another send after pg-boss acknowledgement loss.
 Record provider acceptance, inbox receipt, Lark reply and feedback separately.
 [Uncertain delivery review](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#uncertain-delivery-review).
 
+### ZeptoMail feedback rehearsal
+
+The local `createZeptoMailFeedbackHandler` verifies the Agent and HMAC over
+Zoho's decoded form value. It hands the recorder only event types, opaque IDs,
+an authenticated payload fingerprint and the affected mailbox for a bounce.
+Complaint objects enter review without inferring a recipient. The suite uses
+Zoho's published bounce shape and a synthetic complaint envelope.
+
+The handler is unmounted and deferred from MVP release scope. Before wiring
+a route, give the recorder durable
+deduplication on Agent and webhook ID, with fingerprint mismatch sent to review.
+Zoho's signature does not cover the timestamp. Correlate a bounce by Agent,
+delivery reference and exact recipient. Preserve both the submission and
+webhook IDs as issued. Auth mail without a durable delivery row and unmatched
+events need review. A bounce receipt establishes neither a suppression entry
+nor permission to replay. Verify the live complaint envelope and receiver
+acknowledgment before enabling the automatic intake. The live mail gate can
+use a tested, founder-owned interim process under
+[D-064](../../docs/architecture/ARCHITECTURE.md#mail-setup-now-and-feedback-ui-later).
+[Zoho signature contract](https://www.zoho.com/cpaas/help/webhooks.html#validating-webhook-requests) ·
+[Published bounce payloads](https://www.zoho.com/cpaas/webhooks-instant-notification.html).
+
 ## Authoring and checks
 
 Use the shared Guiding thread layout and the EN/SW catalogs. Review copy in its
@@ -75,6 +122,10 @@ actual recipient and access context with the Jambo Finance language-review skill
 Use whole-text Vale for English Mail copy when the catalog tool cannot read the
 package scope. Preserve the ticket-only proof boundary and direct the recipient
 to the protected portal.
+
+The November 13 individual Staff notice draft passed whole-text Vale 3.26.0
+with no findings across 12 selected English lines. The Swahili draft still
+needs recipient-context review before live activation.
 
 From the workspace root with the pinned dependencies installed, build Mail
 before running its Node test suite. The tests read compiled output and use
@@ -85,7 +136,8 @@ pnpm --filter @jambo-finance/mail build
 pnpm --filter @jambo-finance/mail test
 ```
 
-To run one section, choose its name from the table.
+Use `pnpm test mail transport` in the existing root menu for the named transport
+section. Other named sections remain available from the table below.
 
 ```sh
 pnpm --filter @jambo-finance/mail exec node --test --test-name-pattern='Queue and reviewed replay' tests/mail.test.mjs
@@ -96,6 +148,7 @@ pnpm --filter @jambo-finance/mail exec node --test --test-name-pattern='Queue an
 | Payload and configuration | Proof and Case envelope isolation, bound metadata, size and origin validation |
 | Queue and reviewed replay | ID-only jobs, exact retries, expiry and held-send predicates |
 | ZeptoMail transport | Settings, request fields, acceptance, sanitized failures and cancellation |
+| ZeptoMail feedback | Signed form, Agent isolation, bounce scope, complaint review and recorder acknowledgment |
 | General Support rendering | EN/SW code and ticket notice destinations and content |
 
 The November 8 General Support rehearsal used fake SES. Its
@@ -137,33 +190,74 @@ record](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-ru
 owns the exact scope. Live Auth and Case inbox/header evidence and ZeptoMail
 feedback and suppression remain open.
 
+## Case reply delivery trace
+
+The November 13 offline check on `5f17bf3` passed the Mail and worker builds,
+47 Mail and fake-worker checks, 10 Case content checks and 18 Auth
+continuation checks. The EN/SW HTML and text direct replies to the protected
+portal. The existing `/account/` link redirects to the same localized Dashboard
+conversation. Case uses the recipient's last authorized conversation page
+locale for the current membership revision, with English fallback. The
+worker retains the configured From; the November 20 local candidate selects the
+fixed Case Reply-To described above, rechecking the
+exact message, active client membership and verified address before submitting.
+
+The previous development trace found six same-account founder/client messages
+with no delivery for that account. The author is excluded. For a distinct
+verified client, match the saved message and recipient with the existing
+[read-only trace](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#read-only-trace-for-an-existing-case-reply).
+The [November 13 Case receipt](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-notice-and-reply-to-lark)
+matches the held `CASE-0513699-K7M4` attempt to receiving-server acceptance
+by exact Client Reference. The worker has no saved acceptance receipt. The
+original HTTP acknowledgment and any database exception are unavailable.
+Keep the attempt held. The shared receipt tracks the inbox, link and Lark
+readback.
+
+The worker now records the failure stage in `mail.attempt-failed` with the
+delivery UUID and, when observed, the numeric HTTP status. Request errors,
+non-success status, unreadable bodies and invalid acknowledgments are distinct
+from a receipt write error or a write that matches zero rows. The hold and
+queue outcome are unchanged. The diagnostic applies to future attempts and
+cannot explain the original held send. Mail and worker builds, 48 Mail and
+fake-worker checks, and eight Web sender checks passed in an isolated
+`cad54e8` checkout with Node 24.22.1 and the pinned dependencies.
+
 <a id="case-staff-alert-drafts"></a>
 ## Case staff alerts
 
-The November 18 source adds confirmed Case conversation-support assignment and
-saved client-reply staff alerts, with activation off. The existing shared queue,
-scalar delivery writer, transaction wake barrier and provider hold remain in use.
-`enqueueCaseStaffNotice` accepts email only. `notice_scope='tax-filing-case'`
-selects independent Case eligibility and a separate deterministic delivery-ID
-namespace. Existing General Support and device-test IDs remain unchanged.
-The [Case guide](../../apps/web/src/features/tax-filing-cases/README.md#staff-assignment-and-client-reply-alerts)
-owns recipient, exact-grant, in-app read, tests and rollout rules.
+**November 18 implementation, awaiting activation.** Case assignment and
+client-reply alerts now reuse the shared Staff email queue and email template.
+`enqueueCaseStaffNotice` accepts only an email destination; this batch adds no
+Case browser Push. New deliveries carry `notice_scope='tax-filing-case'`;
+existing General Support and device-test rows default to `general-support`,
+and retain their delivery identities. The
+[Case implementation guide](../../apps/web/src/features/tax-filing-cases/README.md#staff-assignment-and-client-reply-alerts)
+owns recipient, assignment, in-app read and permission rules.
 
-Register and rehearse the new Case notice table, additive portable scope column
-and check, and restricted column grants before releasing the revised shared
-producer or worker, even with Case producers off. General enqueue and worker
-claim statements also use the new column. Preserve registered `0017` history;
-`migrations/drafts/staff-notice-delivery.sql` contains the review-only scope ALTER
-extension for an existing table. No retained database or mail activation occurs
-in this source checkpoint. The current EN/SW catalogs use the existing email
-template and protected conversation link; `jalada la tax` follows the current
-Swahili glossary. Native Swahili acceptance remains open.
+Before releasing this revised shared worker or producer, the migration owner
+must register and rehearse the Case notice table, additive `notice_scope` column
+and check, and restricted runtime column grants. This applies even while the
+Case flag is off: shared General Support enqueue and worker claim statements
+also read or write the new column. Preserve registered `0017` history. Existing
+`0017` databases need only the reviewed ALTER extension from the portable draft,
+not its historical CREATE statements. No retained database or live mail was
+changed for this implementation.
 
-### Historical November 12 drafts
+The current EN/SW catalog preserves the draft's subjects and meaning, with
+Swahili `jalada la tax` following the November 15 glossary. Staff email uses
+English fallback because there is no stored staff email-language preference;
+client conversation language does not select a staff recipient's language.
+Native Swahili acceptance remains open. November 18 checks passed: Mail build
+and 33 checks, worker build and 34 checks, and English whole-text Vale 3.26.0
+with Harper and zero findings. The selected English text hash was
+`1615bdf2b4ae96c8222e352cb509cb55631994018330c3e90abe027b22b9d53a`.
+These fake-mail checks establish neither activation nor inbox delivery.
 
-The original drafts below were reviewed November 12, 2026 Pacific time.
-Language review ID `20261113T070159019Z-605575` and their text/hashes remain
-historical evidence. The current catalog's Swahili taxation term is `tax`.
+### Historical November 12 drafts and language evidence
+
+The original drafts below were reviewed November 12, 2026 Pacific time,
+language review ID `20261113T070159019Z-605575`. Their text and hashes remain
+historical evidence; the current catalog's Swahili taxation term is `tax`.
 
 | Alert | Locale | Subject | Body | Action |
 | --- | --- | --- | --- | --- |
@@ -174,28 +268,24 @@ historical evidence. The current catalog's Swahili taxation term is `tax`.
 
 Both alerts use the recipient's localized Staff Workspace conversation link.
 The offline fixtures used these exact URLs. To reconstruct an original draft,
-write `Subject` for EN or `Mada` for SW, the subject, a blank line, the body,
-a blank line, the action and the URL. End every line with LF.
+put `Subject` for EN or `Mada` for SW on its own first line, followed by the
+subject, a blank line, the body, a blank line, the action and the URL. End every
+line with LF.
 
 ```text
 https://jambo-finance.example.invalid/en/staff/work/conversations/11111111-1111-4111-8111-111111111111
 https://jambo-finance.example.invalid/sw/staff/work/conversations/11111111-1111-4111-8111-111111111111
 ```
 
-Case owns recipient policy and the durable event. The assignment alert follows
-a confirmed grant, including eligible founder self-assignment. A reply alert
-follows a saved client reply. Before delivery, recheck the exact active grant,
-staff eligibility and verified recipient. Staff email currently uses English
-fallback because no staff email-language preference is stored. Case communication
-language is a separate field. Keep client identity, contact, message content, tax details, documents
-and access tokens out of both alerts. A conversation assignment grants only
-its own support authority. [Assignment service](../../apps/web/src/server/tax-filing-cases/support-assignments.ts) ·
-[Case conversation service](../../apps/web/src/server/tax-filing-cases/conversations.ts)
-
 All four draft links passed the `b78898b` localized sign-in continuation check.
 Vale 3.26.0 with the whole-text Harper profile found zero English findings.
 Codex reviewed Tanzanian Swahili and narrowed the wording to conversation
 support. Native Swahili review remains open. No live sign-in or email was tested.
+The November 13 recheck reproduced all four draft hashes and Vale 3.26.0
+reported zero findings on both English drafts. At that checkpoint, new Staff
+events, recipient rules, the email locale source and worker eligibility reads
+were pending. The November 18 source implementation above supersedes that
+pending-source status; activation and restricted grants remain separate.
 The generated prethink packet recorded context and zero catalog units. The
 [Staff conversation page](../../apps/web/src/app/%5Blocale%5D/%28staff%29/staff/work/conversations/%5BcaseId%5D/page.tsx)
 was the destination in scope. The packet recorded no automated translation

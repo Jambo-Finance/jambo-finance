@@ -30,15 +30,15 @@ The web sender and worker use the same ZeptoMail configuration contract.
 The accepted `7bed92c` release uses protected ZeptoMail settings for web and
 worker. General Support receipt, staff reply and resolution notices route
 human replies to the Lark `support@jambofinance.com` mailbox and retain the
-configured From. Case notices use the configured Lark Reply-To when set.
+configured From. The local Case routing candidate overrides Reply-To with
+`taxfilings@jambofinance.com`; releasing it remains a separate step.
 Signed-out proof codes omit Reply-To. The deployment helper uses the transport
 and settings saved with each release during recovery.
 [Release settings and recovery](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
 
-The owner reported one General Support receipt and its reply reaching Lark.
-Its raw headers and matching Agent event remain open. Live Auth and Case inbox
-evidence, the Case reply to Lark, and founder-owned feedback and suppression
-remain separate checks. [Owner acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance).
+The [owner acceptance record](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#owner-acceptance)
+separates inbox/reply evidence from saved worker acceptance. Keep the original
+`CASE-0513699-K7M4` send held. Shared notices and live Case import stay off.
 
 All configured local, ngrok and deployed producers use the same outbound
 `PUBLIC_APP_ORIGIN`. The deployed producer and operator replay use the private
@@ -63,31 +63,79 @@ observed queue size and age, and the last recorded outcome. Staff Workspace
 allows both current Admins to read this snapshot. Keep the dated queue
 observation separate from current process liveness.
 
-### Case Staff notice delivery
+### Staff Workspace notice delivery
 
-The November 18 Case extension reuses the existing Staff queue and delivery
-processor. Portable `staff_notice_delivery.notice_scope` selects either the
-existing General Support authority or independent `tax-filing-case` authority.
-Existing General Support and device-test rows default to `general-support` and
-keep their IDs. New Case deliveries use a separate deterministic namespace and
-email only; no Case Push dispatch is included.
+Keep live activation owner-controlled. The General Support shared-mailbox
+creation notice uses `application-mail` after its additive schema is installed.
+Individual Staff email and opt-in Web Push use `application-staff-notice`.
+The existing finite drain prefers `application-mail`, uses the same wake and
+commit barrier for both, and closes the databases when neither queue is due.
+Email shares the configured ZeptoMail pace. Push permits two starts per second.
+Each Staff job allows three attempts, starting with a 30-second retry delay
+and capped at 120 seconds. An ambiguous provider outcome is recorded as failed
+without an automatic resend. The existing Mail replay command applies only to
+`application-mail`.
 
-Before any revised shared queue producer or worker release, register and rehearse
-the additive scope column/check, Case notice table and restricted column grants,
-even with Case producers off. Shared claims and enqueue statements require the
-scope column. Keep registered `0017` immutable; the portable scope draft supplies
-only the reviewed ALTER extension for an existing table. Activation remains off.
+Apply the matching Staff notice and subscription schema and restricted grants
+before the migrator installs the separate queue. In a disposable rehearsal,
+run as the existing queue-schema owner and verify both standard queues use
+`job_common` with partition, notifications and heartbeat disabled.
+
+The November 18 Case extension dispatches `staff_notice_delivery.notice_scope`
+to its owning domain. Existing General Support and device-test deliveries use
+the `general-support` default and keep their IDs; new Case deliveries use
+`tax-filing-case` and email only. Before releasing this revised shared worker
+or producer, register and rehearse the additive scope column/check, Case notice
+table and restricted runtime column grants, even with Case notices disabled.
+Shared worker claims and both domains' enqueue statements require `notice_scope`.
+Preserve applied `0017` history; an existing database needs the reviewed ALTER
+extension, not a replay of the portable draft's historical CREATE statements.
 The [Case guide](../../apps/web/src/features/tax-filing-cases/README.md#staff-assignment-and-client-reply-alerts)
-owns producers, in-app reads, tests and activation steps.
+owns the domain producer, in-app read, flags and activation plan.
 
-Case dispatch checks the exact unrevoked conversation grant, current Case staff
+```sql
+SELECT application_jobs.create_queue('application-staff-notice',
+  '{"policy":"standard","partition":false,"notify":false}'::jsonb);
+```
+
+pg-boss 12.38.1 reuses `job_common` for a queue with `partition:false`, so the
+current queue job and supervision privileges cover it. The new Staff delivery,
+domain, and subscription grants are additive. The older one-queue activation
+preflight requires a reviewed update before using it for this release.
+
+| Setting | Use |
+| --- | --- |
+| `STAFF_NOTICE_DELIVERY_ENABLED=true` | Adds the distinct Staff queue to the drain when schema and grants are ready. Set on the compatible worker before enabling the Web producer. |
+| `STAFF_WEB_PUSH_ENABLED=true` | Enables the separately opted-in browser delivery when set on the producer and worker. |
+| `STAFF_WEB_PUSH_PUBLIC_KEY` / `STAFF_WEB_PUSH_PRIVATE_KEY` / `STAFF_WEB_PUSH_SUBJECT` | Canonical uncompressed public P-256 key, 32-byte private key, and a `mailto:` operational contact. Keep the private key only in worker runtime settings. |
+
+Staff email rechecks the current recipient and allowed action before submitting.
+Case dispatch checks the exact unrevoked support grant, current Case staff
 eligibility, exact Workspace membership generation, retained source audit and
-verified unchanged recipient address. It rechecks after rendering immediately
-before submission. Regrant/reactivation cannot revive an old alert. Emails use
-generic wording and a protected conversation link without client identity or
-message text. English is the fallback until staff email-language preferences
-exist. Uncertain submissions and expired in-flight attempts remain held without
-automatic resend. Existing finite drain, pacing and lease behavior are unchanged.
+verified unchanged recipient address. It rechecks after rendering; a revoked
+grant or changed generation is skipped, and regrant does not revive the old
+alert. The email contains only generic wording and a protected conversation
+link. English fallback is used until staff email-language preferences exist;
+Case conversation language does not select the staff email language. An
+ambiguous provider result or expired in-flight lease remains held without an
+automatic resend. No Case Push dispatch is included.
+Web Push also rechecks browser ownership, membership, the native session and
+its unlocked absolute sign-in policy. The alert carries only generic notification
+metadata. A recipient still needs current permission when opening Work. Closed or
+superseded work and deleted or expired subscriptions are skipped. Browser
+provider acceptance cannot confirm that a device displayed the alert.
+
+Invalid enabled VAPID settings pause Push and emit a configuration event without
+key material. The worker records queued Push attempts as configuration failures
+while continuing Mail and verification delivery. Intentionally disabled Push is
+recorded as skipped. Correct worker settings and restart before sending a fresh
+test. Current work remains visible in Staff Workspace.
+
+D-064 gates live ZeptoMail for both the fixed support mailbox and individual
+Staff addresses. Before activation the owner must verify and approve a tested
+founder-owned process covering bounce and complaint receipt, suppression and
+bounded retry or review. Record matched Agent and inbox evidence separately.
+[Feedback milestone](../../docs/architecture/ARCHITECTURE.md#6-workers-and-realtime-growth).
 
 Processing commits a short delivery-row claim/token/60second lease, performs
 bounded current source/contact/proof reads, renders, rechecks and invokes
@@ -103,8 +151,8 @@ starting at 30 seconds and capped at 900 seconds, and bounded row leases provide
 recovery. SIGTERM/SIGINT stops wake admission and fetching, aborts current attempts
 and closes the socket and pools. A killed worker recovers through queue and row
 expiry. A saved acceptance makes a lost queue acknowledgement harmless.
-An uncertain provider response or failed receipt write holds the attempt for
-review. Recovery also holds expired sending leases and
+On the accepted release, an uncertain provider response or failed receipt write
+holds the attempt for review. Recovery also holds expired sending leases and
 older pending transport failures. Automatic retries continue for failures known
 to occur before submission.
 New receipts use `zeptomail:<request_id>`. The opaque delivery UUID is the
@@ -114,14 +162,151 @@ No claim of inbox delivery or exactly-once email is made.
 
 Logs contain event/category/deliveryID only, without addresses, ticket IDs/text,
 codes/ciphertext, credentials, provider errors or SQL parameters. `review inspect`
-lists up to 100 failed or ambiguous records and their queue correlations. It is
+lists at most100 failed or ambiguous records and failed-job correlations. It is
 an operator command, not a web dashboard or background replay. `review replay
 <delivery-uuid> <expected-revision> <review-uuid> --acknowledge-duplicate-risk`
 atomically requeues failed or expired ambiguous notices after explicit review.
-The queue must retain a failed job or a completed job with the review marker.
-Replay requires no live or queued attempt. Codes use resend.
+On the accepted release the queue must retain a failed job or a completed job
+with the review marker, with no live or queued attempt. Codes use resend.
 Use the reviewed operator role and confirm target independently before execution.
 No runtime worker grant implies replay permission.
+
+## Case reply routing and trusted references
+
+The November 20 local candidate sets Case customer notices' Reply-To to
+`taxfilings@jambofinance.com`, retaining the configured From. General Support,
+Staff/shared alerts and Auth keep their existing routing. Each Case submission
+also carries its delivery UUID as `X-Jambo-Finance-Delivery-ID`. The sender
+requires that UUID to equal `client_reference` before making a request. This
+marker supports matching; it does not authenticate an email or replace its real
+RFC Message-ID.
+
+`case-outbound-reference.ts` provides a separate, unwired capture capability.
+It reads an already accepted Case delivery, checks the original message's
+sender, recipient, Reply-To, delivery marker and real RFC Message-ID, preserves
+its exact bytes through the existing private raw-custody interface, and restores
+the pinned version before recording an index entry. Capture failures retry
+capture only: they cannot send email, change the accepted delivery or extend its
+original expiry. Lookup restores and checks the pinned original again, supplies
+Case's existing `CaseDeliveredReference` contract and retains ambiguity rather
+than choosing a parent.
+
+The concrete source is `createCaseProviderExportSource`: an operator-controlled
+absolute directory owned by the process user, with no group/other permissions.
+Files are regular, privately owned, mode 0600 and not symlinks. For each accepted
+delivery, the operator independently obtains the **original .eml from Zoho** and
+pairs it with the exact provider receipt and SHA-256 in:
+
+- `<delivery-uuid>.eml`: the original bytes, at most 1 MiB.
+- `<delivery-uuid>.json`: exactly `deliveryId`, `providerMessageId` and `sha256`.
+
+The trusted composition supplies the directory, fixed source profile, separate
+restricted database connection and private custody capability. It is not an
+upload endpoint. Header matching and a self-authored manifest do not establish
+provider provenance; that depends on the operator acquiring and pairing the
+actual Zoho export. The source reads only the requested files and never deletes
+them. This original-MIME path stays separate from the automatic metadata capture
+below; it never fabricates an original from API metadata.
+
+Zoho documents custom MIME headers and dashboard original-message downloads.
+Its documented log APIs do not expose a raw-MIME acquisition route. Do not turn
+API request IDs into RFC IDs or add an undocumented fetch endpoint.
+[Send API](https://www.zoho.com/cpaas/help/api/email-sending.html) ·
+[Original-message download](https://www.zoho.com/cpaas/help/processed-emails.html) ·
+[Log API](https://www.zoho.com/cpaas/help/api/get-specific-email-log.html).
+
+**Automatic provider references — local source, off by default.** Live read-only
+API comparison against the controlled original passed all14 bindings, and saved
+OAuth refresh reuse passed. The worker can now query the exact accepted Case
+request and delivery ID, verify the real RFC Message-ID, Agent, sender, sole
+recipient, timestamps and receiving-server event, then append typed
+`zeptomail-api-rfc` evidence. It does not download or invent outgoing MIME.
+Original-MIME evidence retains its separate real custody pins. Provider acceptance
+and receiving-server delivery do not prove inbox placement.
+
+The existing ignored development credential file is
+`apps/worker/.env.development.local`. Production uses only the owner-operated
+`/etc/jambo-finance/runtime/web.env` and `worker.env`; these seven new settings
+belong only in worker settings:
+
+| Setting | Contract |
+| --- | --- |
+| `ZEPTOMAIL_REFERENCE_CLIENT_ID` | Read-only OAuth client ID; part of the complete three-key bundle. |
+| `ZEPTOMAIL_REFERENCE_CLIENT_SECRET` | Private matching secret; never log it. |
+| `ZEPTOMAIL_REFERENCE_REFRESH_TOKEN` | Private token for exactly `Zeptomail.email.READ`. |
+| `ZEPTOMAIL_REFERENCE_MAIL_AGENT_KEY` | Full three-part Agent marker, rather than the short dashboard ID. |
+| `CASE_EMAIL_REFERENCE_CAPTURE_ENABLED` | Optional `true` or `false`; defaults off. |
+| `CASE_EMAIL_REFERENCE_DATABASE_URL` | Separate restricted role on the same endpoint/database; explicit `sslmode=verify-full` required. |
+| `CASE_EMAIL_REFERENCE_CAPTURE_SINCE` | Explicit valid UTC timestamp bounding eligible accepted deliveries; no automatic historical backfill. |
+
+Every supplied value validates while off. The three credentials must be complete
+if any is present; they can be staged without Agent/database/since while capture
+is off. Enabling requires every setting above. The configured sender is reused;
+there is no additional From setting. Access tokens stay in memory. The selected
+client description is Jambo Finance Case Email Reference Reader; Zoho's visible
+Self Client label has no supported rename control in the inspected UI.
+
+Native pg-boss owns the separate `case-reference-capture` ID-only queue. Discovery
+pages through unexpired accepted Case notices in the explicit activation window,
+then reconciles at startup and after outbound work. Pending, held, failed,
+skipped and expired sends do not become capture intent. Capture cannot send or
+change a delivery's accepted receipt/expiry. The new queue retains native attempt
+history longer than the seven-day eligibility window, preventing rediscovery
+from resetting failed jobs. Ordinary sending continues if capture is unavailable;
+mailbox counts continue to count outbound mail and Staff notices only.
+
+Temporary failures use bounded native retries. Provider rate limits settle and
+postpone the exact attempt atomically, preserving the later of native backoff and
+Zoho's deadline, up to24hours. A committed cooldown survives a lost acknowledgement.
+A fully rolled-back transaction cannot preserve a provider deadline that was not
+written. Nonretryable evidence/authentication failures retain a capture review
+outcome and generic log; they never replay an email. Incoming early replies use
+Case Support's separately scoped waiting policy and same-transaction final lookup;
+no live waiting defaults or Lark import are enabled here.
+
+Before a future enabled release, the helper requires the actual config capability
+and a bounded read-only readiness check for schema/constraints, narrow capture
+rights and the installed schema46 queue. These checks create no resource and
+make no provider request. The current table/queue/grants remain unregistered;
+stored credentials are not an activated collector. Review installation and
+capture-since/policy choices with Monorepo and Case before enabling.
+[Provider proof and local acceptance](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-outbound-reference-capture-november-20) ·
+[Deployment settings](../../scripts/ci/README.md).
+
+`case-outbound-reference-repository.ts` appends to the independent
+`tax_filing_case_email_reference` index. Its canonical Web schema and matching SQL
+under `migrations/drafts` are **unregistered**. A future reviewed activation must
+provide narrowly scoped SELECT/INSERT grants, and real custody storage/lookup
+when the original-MIME evidence path is selected;
+never expand the outbound worker role or use migration/Web credentials for this
+capture. Existing delivery rows are read-only. The repository rechecks acceptance
+after competing inserts and refuses conflicting original/receipt/profile data.
+Each operation uses a bounded dedicated connection and closes it on cancellation.
+
+Build Mail, Case mailbox and worker in that order in a private check tree. Use
+synthetic fixtures; the normal suite makes no provider request. Named runs use
+the existing root test menu:
+
+```sh
+pnpm test mail transport
+pnpm test worker case-delivery
+pnpm test worker case-references
+pnpm test worker case-provider-references
+pnpm test worker case-reference-capture
+pnpm test worker case-reference-jobs
+pnpm test worker case-reference-readiness
+```
+
+The native cases normally skip without a fixture. To include them, supply
+`JAMBO_CASE_REFERENCE_TEST_SOCKET` only for an owned disposable, socket-only
+PostgreSQL fixture named `/private/tmp/jambo-case-reference-fixture-<suffix>`,
+port 55435 and owner `case_reference_fixture_owner`. The case refuses network
+listeners, creates/drops its own synthetic database/role, compares canonical and
+draft definitions, and tests constraints, restricted rights, concurrent exact
+capture, ambiguity, lost write acknowledgement and lock-wait cancellation.
+Never point it at a retained database. Expected: no email sent, accepted delivery
+unchanged, one index entry per exact capture and zero capture connections left.
+[November 20 evidence and cleanup](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-outbound-reference-capture-november-20).
 
 ## Recorded local verification
 

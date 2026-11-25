@@ -73,6 +73,9 @@ jobs:
       - name: Build shared mail package
         run: pnpm --filter @jambo-finance/mail build
 
+      - name: Build Case mailbox package
+        run: pnpm --filter @jambo-finance/case-mailbox build
+
       - name: Lint web
         run: pnpm --filter @jambo-finance/web lint
 

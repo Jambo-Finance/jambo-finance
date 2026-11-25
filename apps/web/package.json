@@ -13,6 +13,8 @@
   "dependencies": {
     "@better-auth/passkey": "1.7.19",
     "@better-auth/utils": "0.5.1",
+    "@jambo-finance/case-mailbox": "workspace:*",
+    "@jambo-finance/mail": "workspace:*",
     "better-auth": "1.7.19",
     "class-variance-authority": "0.7.1",
     "cn": "0.4.0",
@@ -28,8 +30,7 @@
     "react-dom": "19.3.0",
     "react-email": "6.11.8",
     "sonner": "2.0.8",
-    "zustand": "5.1.0",
-    "@jambo-finance/mail": "workspace:*"
+    "zustand": "5.1.0"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
@@ -46,6 +47,7 @@
     "postcss": "8.5.30",
     "tailwindcss": "4.3.3",
     "typescript": "~6.0.3",
-    "typescript-eslint": "8.71.2"
+    "typescript-eslint": "8.71.2",
+    "zod": "4.6.7"
   }
 }

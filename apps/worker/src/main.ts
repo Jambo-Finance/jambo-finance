@@ -8,10 +8,12 @@ import { drainMail } from './drain.js';
 import { listenForMailWake } from './wake-server.js';
 import type { MailSender, SafeLog } from './contracts.js';
 import { createStaffPushSender, type StaffPushSender } from './staff-push.js';
+import { createCaseProviderReferenceRuntime } from './case-outbound-reference.js';
+import type { CaseReferencePorts } from './case-reference-jobs.js';
 
 const safeLog: SafeLog = event => { process.stdout.write(`${JSON.stringify(event)}\n`); };
 
-type WorkerDependencies = Readonly<{ send?: MailSender; push?: StaffPushSender }>;
+type WorkerDependencies = Readonly<{ send?: MailSender; push?: StaffPushSender; referenceCapture?: CaseReferencePorts }>;
 
 export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog = safeLog, dependencies: WorkerDependencies = {}) {
   const settings = readWorkerSettings(environment);
@@ -20,6 +22,10 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   const send = dependencies.send ?? createZeptoMailSender(settings.zeptoMail);
   const pushPace = createSendPacer(2);
   const push = settings.push ? dependencies.push ?? createStaffPushSender(settings.push) : null;
+  // Construction is pure. Restricted reference connections are opened only
+  // inside a drain operation and closed before this worker reports idle.
+  const references = settings.referenceCapture
+    ? dependencies.referenceCapture ?? createCaseProviderReferenceRuntime(settings.referenceCapture) : null;
   let current: MailWorkerSnapshot = { phase: 'starting', concurrency: settings.concurrency,
     sendStartsPerSecond: settings.sendStartsPerSecond, observedAt: null, queuedCount: null,
     oldestQueuedAt: null, nextDueAt: null, lastOutcome: null };
@@ -43,7 +49,7 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
   const run = async () => {
     current = { ...current, phase: 'draining' };
     try {
-      const drained = await drainMail({ settings, log: report, send, pace, push, pushPace, signal: lifetime.signal,
+      const drained = await drainMail({ settings, log: report, send, pace, push, pushPace, references, signal: lifetime.signal,
         generation: () => generation,
         startupCleanup: async repository => {
           if (startupCleanupDone) return;
@@ -62,7 +68,8 @@ export async function startWorker(environment: NodeJS.ProcessEnv, log: SafeLog =
       // before declaring a parked worker or relying on the previously seen due time.
       if (drained.generation !== generation) { schedule(0); return; }
       current = { ...current, phase: 'idle' };
-      const { nextDueAt, observedAt, observedMonotonic } = drained.observation;
+      const { observedAt, observedMonotonic } = drained.observation;
+      const nextDueAt = drained.nextDueAt;
       if (nextDueAt) {
         const untilDue = nextDueAt.getTime() - observedAt.getTime();
         const elapsed = performance.now() - observedMonotonic;

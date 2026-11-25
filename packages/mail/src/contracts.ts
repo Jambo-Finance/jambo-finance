@@ -1,10 +1,15 @@
-export type MailLocale = 'en' | 'sw';
+import type { mailDelivery } from './delivery-schema.js';
+
+type MailDeliveryRow = typeof mailDelivery.$inferSelect;
+
+export type MailLocale = MailDeliveryRow['locale'];
 export type SupportNoticeKind = 'received' | 'staff-reply' | 'resolved';
-export type DeliveryKind = 'proof-code' | SupportNoticeKind | 'support-queue' | 'case-reply' | 'case-support-queue';
+export type DeliveryKind = MailDeliveryRow['kind'];
 
 export const supportQueueAddress = 'support@jambofinance.com';
 export const generalSupportQueueAddress = supportQueueAddress;
-export type DeliveryState = 'pending' | 'sending' | 'accepted' | 'skipped' | 'failed';
+export const taxFilingCaseReplyAddress = 'taxfilings@jambofinance.com';
+export type DeliveryState = MailDeliveryRow['state'];
 
 export type DeliveryRecipient =
   | Readonly<{ userId: string; guestId: null }>
@@ -21,6 +26,9 @@ export type SupportNoticeInput = Readonly<{
 }>;
 
 export type SupportQueueNoticeInput = Pick<SupportNoticeInput, 'deliveryId' | 'eventId' | 'ticketId' | 'locale' | 'origin'>;
+export type CaseSupportQueueNoticeInput = Readonly<{
+  taxFilingCaseId: string; messageId: string; locale: MailLocale; origin: string;
+}>;
 
 export type StaffNoticeKind = 'claim-requested' | 'claim-approved' | 'claim-declined' | 'claim-superseded' | 'assigned' | 'requester-reply';
 export type StaffNoticeScope = 'general-support' | 'tax-filing-case';
@@ -34,9 +42,6 @@ export type StaffNoticeDeliveryInput = Readonly<{
 export type StaffPushTestInput = Readonly<{ subscriptionId: string; requestId: string; locale: MailLocale }>;
 /** Case alerts reuse email delivery only; support assignment grants no Push authority. */
 export type CaseStaffNoticeDeliveryInput = Pick<StaffNoticeDeliveryInput, 'noticeId' | 'recipientEmail' | 'locale'>;
-export type CaseSupportQueueNoticeInput = Readonly<{
-  taxFilingCaseId: string; messageId: string; locale: MailLocale; origin: string;
-}>;
 
 export type CaseReplyInput = Readonly<{
   deliveryId: string; taxFilingCaseId: string; messageId: string; recipientUserId: string;
@@ -44,15 +49,12 @@ export type CaseReplyInput = Readonly<{
   expiresAt: Date; rendered: Readonly<{ subject: string; html: string; text: string }>;
 }>;
 
-export type DeliveryRecord = Readonly<{
-  id: string; kind: DeliveryKind; sourceId: string; ticketId: string | null;
-  taxFilingCaseId?: string | null; caseMessageId?: string | null; membershipRevision?: number | null; casePayloadHash?: string | null;
-  requesterUserId: string | null; requesterGuestId: string | null;
-  recipientEmail: string; locale: MailLocale; origin: string;
-  challengeGeneration: number | null; encryptedPayload: string | null;
-  expiresAt: Date | null; state: DeliveryState; attempts: number; revision: number;
-  attemptToken: string | null; leaseExpiresAt: Date | null; replayCount: number;
-}>;
+export type DeliveryRecord = Readonly<
+  Pick<MailDeliveryRow, 'id' | 'kind' | 'sourceId' | 'ticketId' | 'requesterUserId' | 'requesterGuestId'
+    | 'recipientEmail' | 'locale' | 'origin' | 'challengeGeneration' | 'encryptedPayload' | 'expiresAt'
+    | 'state' | 'attempts' | 'revision' | 'attemptToken' | 'leaseExpiresAt' | 'replayCount'>
+  & Partial<Pick<MailDeliveryRow, 'taxFilingCaseId' | 'caseMessageId' | 'membershipRevision' | 'casePayloadHash'>>
+>;
 /** Operational categories only; never provider messages or recipient data. */
 export type DeliverySkipReason =
   | 'expired' | 'superseded' | 'consumed' | 'revoked' | 'recipient-unavailable'

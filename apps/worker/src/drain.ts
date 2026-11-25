@@ -12,6 +12,8 @@ import type { SendPacer } from './rate-limit.js';
 import { createStaffNoticeProcessor, PostgresStaffNoticeDeliveryRepository } from './staff-notice-delivery.js';
 import type { StaffPushSender } from './staff-push.js';
 import type { readWorkerSettings } from './settings.js';
+import { caseReferenceQueueName, createCaseReferenceJobs, createCaseReferenceRateLimitSettlement,
+  type CaseReferencePorts } from './case-reference-jobs.js';
 
 const monitorSeconds = 5;
 const maxAttemptMs = 45_000;
@@ -42,8 +44,8 @@ async function observeQueue(pool: Pool, queues: readonly string[]): Promise<Obse
     ) jobs WHERE q.name=ANY($1::text[])`, [queues, monitorSeconds]);
   const row = result.rows[0];
   if (!row || row.queueCount !== queues.length) throw new Error('A delivery queue is unavailable.');
-  const { queueCount: _queueCount, ...observation } = row;
-  return { ...observation, observedMonotonic: performance.now() };
+  return { observedAt: row.observedAt, queuedCount: row.queuedCount,
+    oldestQueuedAt: row.oldestQueuedAt, nextDueAt: row.nextDueAt, observedMonotonic: performance.now() };
 }
 
 type DrainOptions = {
@@ -53,6 +55,7 @@ type DrainOptions = {
   pace: SendPacer;
   push: StaffPushSender | null;
   pushPace: SendPacer;
+  references?: CaseReferencePorts | null;
   signal: AbortSignal;
   generation: () => number;
   startupCleanup: (repository: PostgresDeliveryRepository) => Promise<void>;
@@ -82,6 +85,29 @@ export async function drainMail(options: DrainOptions) {
     invalidPushConfiguration: settings.invalidPushConfiguration, log,
   }) : null;
   const queues = staffNotice ? [deliveryQueueName, staffNoticeQueueName] : [deliveryQueueName];
+  const referenceJobs = settings.referenceCapture && options.references
+    ? createCaseReferenceJobs({ boss, ports: options.references, since: settings.referenceCapture.since, log,
+      settleRateLimited: createCaseReferenceRateLimitSettlement({ boss, queuePool }) }) : null;
+  let referenceReady = false;
+  let referenceQueueInstalled = false;
+  let referenceUnavailable = false;
+  let referenceRetryAt = 0;
+  let processedInRound = 0;
+  let queueTurn = 0;
+  const roundLimit = 64;
+  const unavailableReference = () => {
+    referenceReady = false; referenceUnavailable = true;
+    referenceRetryAt = performance.now() + settings.pollSeconds * 1000;
+    log({ event: 'case-reference.unavailable' });
+  };
+  const reconcileReferences = async () => {
+    if (!referenceReady || !referenceJobs || signal.aborted) return false;
+    try { return await referenceJobs.reconcile(signal); }
+    catch {
+      if (signal.aborted) return false;
+      unavailableReference(); return false;
+    }
+  };
   boss.on('error', () => log({ event: 'mail.queue-error' }));
   boss.on('warning', () => log({ event: 'mail.queue-warning' }));
   for (const connectionPool of [pool, queuePool]) {
@@ -120,20 +146,35 @@ export async function drainMail(options: DrainOptions) {
   };
 
   const drainLane = async () => {
+    const laneQueues = referenceJobs ? [...queues, caseReferenceQueueName] : queues;
     while (!signal.aborted) {
-      const fetchStarted = performance.now();
-      const options = { batchSize: 1, includeMetadata: true } as const;
-      const [mailJob] = await boss.fetch<{ deliveryId: string }>(deliveryQueueName, options);
-      if (mailJob) { await processJob(mailJob, fetchStarted, deliveryQueueName); continue; }
-      if (!staffNotice || signal.aborted) return;
-      const staffFetchStarted = performance.now();
-      const [staffJob] = await boss.fetch<{ deliveryId: string }>(staffNoticeQueueName, options);
-      if (!staffJob) return;
-      await processJob(staffJob, staffFetchStarted, staffNoticeQueueName);
+      if (referenceJobs && processedInRound >= roundLimit) return;
+      const first = queueTurn++ % laneQueues.length;
+      let found = false;
+      for (let offset = 0; offset < laneQueues.length && !signal.aborted; offset++) {
+        const queue = laneQueues[(first + offset) % laneQueues.length];
+        if (queue === caseReferenceQueueName && !referenceReady) continue;
+        const fetchStarted = performance.now();
+        const [job] = await boss.fetch<{ deliveryId: string }>(queue, { batchSize: 1, includeMetadata: true });
+        if (!job) continue;
+        processedInRound++;
+        found = true;
+        if (queue === caseReferenceQueueName && referenceJobs) {
+          try { await referenceJobs.process(job, fetchStarted, signal); }
+          catch {
+            if (signal.aborted) return;
+            // Native lease expiry owns an uncertain acknowledgement. Disable
+            // this lane for the round without changing ordinary mail outcomes.
+            unavailableReference();
+          }
+        } else await processJob(job, fetchStarted, queue);
+        break;
+      }
+      if (!found) return;
     }
   };
 
-  try {
+  const drainUntilIdle = async () => {
     let queueStarted = false;
     while (!signal.aborted) {
       const generation = options.generation();
@@ -150,23 +191,64 @@ export async function drainMail(options: DrainOptions) {
             throw new Error('A reviewed delivery queue is not installed.');
           }
         }
+        if (referenceJobs) {
+          try {
+            await referenceJobs.validate();
+            referenceReady = true; referenceQueueInstalled = true;
+          } catch { unavailableReference(); }
+        }
         await options.startupCleanup(repository);
         queueStarted = true;
       }
       if (signal.aborted) return;
+      if (referenceJobs && !referenceReady && performance.now() >= referenceRetryAt) {
+        try {
+          await referenceJobs.validate();
+          referenceReady = true; referenceQueueInstalled = true; referenceUnavailable = false;
+        } catch { unavailableReference(); }
+      }
       for (const queue of queues) await boss.supervise(queue, { reindex: false });
+      if (referenceReady) {
+        try { await boss.supervise(caseReferenceQueueName, { reindex: false }); }
+        catch { unavailableReference(); }
+      }
+      await reconcileReferences();
+      processedInRound = 0;
       const lanes = await Promise.allSettled(Array.from({ length: settings.concurrency }, drainLane));
       if (lanes.some(lane => lane.status === 'rejected')) throw new Error('A mail drain lane failed.');
       if (signal.aborted) return;
+      // Newly accepted sends become durable capture intent in this same drain.
+      // A full page keeps the keyset cursor moving past retained terminal jobs.
+      const moreReferences = await reconcileReferences();
       const observation = await observeQueue(pool, queues);
+      let nextDueAt = observation.nextDueAt;
+      if (referenceQueueInstalled) {
+        const referenceObservation = await observeQueue(pool, [caseReferenceQueueName]);
+        if (referenceObservation.nextDueAt && (!nextDueAt || referenceObservation.nextDueAt < nextDueAt)) {
+          nextDueAt = referenceObservation.nextDueAt;
+        }
+      }
+      if (referenceUnavailable) {
+        const retryAt = new Date(observation.observedAt.getTime() + Math.max(0, referenceRetryAt - performance.now()));
+        if (!nextDueAt || nextDueAt > retryAt) nextDueAt = retryAt;
+      }
       options.observe(observation);
-      if (generation === options.generation()) return { generation, observation };
+      if (moreReferences || referenceJobs && processedInRound >= roundLimit) continue;
+      if (generation === options.generation()) return { generation, observation, nextDueAt };
     }
-  } finally {
-    try { await boss.stop({ graceful: false }); }
-    finally {
-      const closed = await Promise.allSettled([pool.end(), queuePool.end()]);
-      if (closed.some(result => result.status === 'rejected')) throw new Error('Mail database resources could not close.');
-    }
-  }
+  };
+  let result: Awaited<ReturnType<typeof drainUntilIdle>>;
+  let drainFailure: { error: unknown } | undefined;
+  try { result = await drainUntilIdle(); }
+  catch (error) { drainFailure = { error }; }
+  let stopFailure: { error: unknown } | undefined;
+  try { await boss.stop({ graceful: false }); }
+  catch (error) { stopFailure = { error }; }
+  const closed = await Promise.allSettled([pool, queuePool].map(async connectionPool => connectionPool.end()));
+  // Preserve the former nested cleanup's error precedence after every owned
+  // closer has run: pool closure, native supervisor stop, then drain failure.
+  if (closed.some(outcome => outcome.status === 'rejected')) throw new Error('Mail database resources could not close.');
+  if (stopFailure) throw stopFailure.error;
+  if (drainFailure) throw drainFailure.error;
+  return result;
 }

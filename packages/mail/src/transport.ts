@@ -1,4 +1,5 @@
 import { Buffer } from 'node:buffer';
+import { requireUuid } from './config.js';
 
 export type EmailMessage = Readonly<{
   to: string;
@@ -9,6 +10,7 @@ export type EmailMessage = Readonly<{
   fromAddress?: string;
   omitReplyTo?: boolean;
   replyToAddress?: string;
+  caseDeliveryId?: string;
 }>;
 
 export type ZeptoMailSettings = Readonly<{
@@ -91,8 +93,12 @@ async function readReceipt(response: Response, signal: AbortSignal): Promise<unk
 
 export function createZeptoMailSender(settings: ZeptoMailSettings, request = globalThis.fetch) {
   return async ({
-    to, subject, text, html, clientReference, fromAddress, omitReplyTo, replyToAddress,
+    to, subject, text, html, clientReference, fromAddress, omitReplyTo, replyToAddress, caseDeliveryId,
   }: EmailMessage, signal?: AbortSignal): Promise<string> => {
+    if (caseDeliveryId !== undefined) {
+      requireUuid(caseDeliveryId);
+      if (clientReference !== caseDeliveryId) throw new Error('Case delivery reference must match the mail correlation identifier.');
+    }
     if (fromAddress !== undefined && (typeof fromAddress !== 'string' || !singleAddress.test(fromAddress))) {
       throw new Error('Email From must contain one sender address.');
     }
@@ -119,6 +125,7 @@ export function createZeptoMailSender(settings: ZeptoMailSettings, request = glo
           subject, textbody: text, htmlbody: html || undefined,
           reply_to: replyTo ? [{ address: replyTo }] : undefined,
           client_reference: clientReference,
+          mime_headers: caseDeliveryId ? { 'X-Jambo-Finance-Delivery-ID': caseDeliveryId } : undefined,
           track_opens: false,
           track_clicks: false,
         }),
