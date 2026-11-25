@@ -1777,11 +1777,12 @@ describe('Support and mail migrations', () => {
   // Inspect only selected additive schemas and their explicit FK dependencies.
   // Frozen0010 supplies the historical base; unrelated live Staff/Auth schema WIP
   // is neither loaded nor adopted by this activation test.
-  async function selectedSchemaSnapshot({ staffNotices = false } = {}) {
+  async function selectedSchemaSnapshot({ staffNotices = false, caseStaffNotices = false } = {}) {
     const dependencies = ['authentication', 'staff-access', 'tax-filing-cases'];
     const selected = ['general-support', 'general-support-access', 'general-support-notifications',
       'tax-filing-case-notifications'];
     if (staffNotices) selected.push('general-support-claims', 'general-support-staff-notices', 'staff-push-subscriptions');
+    if (caseStaffNotices) { dependencies.push('tax-filing-case-messages'); selected.push('tax-filing-case-staff-notices'); }
     const files = new Map([...dependencies, ...selected].map(name =>
       [name, path.join(app, 'src/database', `${name}.ts`)]));
     files.set('mail-delivery', path.resolve(app, '../../packages/mail/src/delivery-schema.ts'));
@@ -1807,11 +1808,11 @@ describe('Support and mail migrations', () => {
     const additions = JSON.parse(JSON.stringify(generateDrizzleJson(Object.assign(mailTables, ...selected.map(load)))));
     // This projection verifies immutable0017 history. The additive Case scope
     // is rehearsed separately below before exercising the current queue/worker.
-    if (staffNotices) {
+    if (staffNotices && !caseStaffNotices) {
       delete additions.tables['public.staff_notice_delivery'].columns.notice_scope;
       delete additions.tables['public.staff_notice_delivery'].checkConstraints.staff_notice_delivery_scope_ck;
     }
-    assert.equal(Object.keys(additions.tables).length, staffNotices ? 14 : 10);
+    assert.equal(Object.keys(additions.tables).length, caseStaffNotices ? 15 : staffNotices ? 14 : 10);
     for (const name of Object.keys(additions.tables)) assert.ok(!Object.hasOwn(base.tables, name));
     return { ...base, tables: { ...base.tables, ...additions.tables } };
   }
@@ -1989,7 +1990,8 @@ describe('Support and mail migrations', () => {
 
   test('Claim and Staff notice rollback on the registered schema', { timeout: 120000 }, async t => {
     const journal = JSON.parse(await read('meta/_journal.json'));
-    assert.deepEqual(journal.entries.map(entry => entry.tag), [...intakeMigrationTags, ...addedTags, ...noticeTags, caseNoticeTag]);
+    const registeredPrefix = [...intakeMigrationTags, ...addedTags, ...noticeTags, caseNoticeTag];
+    assert.deepEqual(journal.entries.slice(0, registeredPrefix.length).map(entry => entry.tag), registeredPrefix);
     const expanded = await selectedSchemaSnapshot({ staffNotices: true });
     const reviewedTables = [[], ['public.general_support_claim_request'],
       ['public.general_support_staff_notice', 'public.staff_notice_delivery', 'public.staff_push_subscription']];
@@ -2069,6 +2071,7 @@ describe('Support and mail migrations', () => {
     const write = callback => drizzle({ client: web }).transaction(tx => callback(fromDrizzle(tx, sql)));
     const history = async () => (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
     const bridgeCount = 18;
+    const historicalStage = await copyStage(fixture.directory, journal, 19);
     const bridgeStage = await copyStage(fixture.directory, journal, bridgeCount);
     await migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 15) });
     await migration.query(await read('drafts/application-jobs.sql'));
@@ -2215,16 +2218,16 @@ describe('Support and mail migrations', () => {
     assert.deepEqual(await bridgeState(), expectedBridge);
     assert.deepEqual(await checks(), savedChecks);
 
-    await migrate(database, { migrationsFolder: migrations });
+    await migrate(database, { migrationsFolder: historicalStage });
     const alertHistory = await history();
     assert.deepEqual(alertHistory.slice(0, bridgeCount), accepted);
-    assert.deepEqual(alertHistory, readMigrationFiles({ migrationsFolder: migrations })
+    assert.deepEqual(alertHistory, readMigrationFiles({ migrationsFolder: historicalStage })
       .map(entry => ({ hash: entry.hash, createdAt: String(entry.folderMillis) })));
     assert.deepEqual(await bridgeState(), expectedBridge);
     const acceptedChecks = await checks();
     assert.equal(acceptedChecks.length, caseNoticeChecks.length);
     for (const row of acceptedChecks) assert.match(row.definition, /case-support-queue/);
-    await migrate(database, { migrationsFolder: migrations });
+    await migrate(database, { migrationsFolder: historicalStage });
     assert.deepEqual(await history(), alertHistory);
     assert.deepEqual(await bridgeState(), expectedBridge);
     assert.deepEqual(await checks(), acceptedChecks);
@@ -2317,6 +2320,197 @@ describe('Support and mail migrations', () => {
     assert.deepEqual(sends.slice(3), [ambiguousDelivery, pending]);
     assert.deepEqual(await claimState(), savedClaim);
     assert.deepEqual(await history(), alertHistory);
+  });
+
+
+  test('registered0020 Case notices extend only the frozen0019 schema', async () => {
+    const previous = await snapshot(19), current = await snapshot(20);
+    const journal = JSON.parse(await read('meta/_journal.json'));
+    const entry = journal.entries[20], tag = '0020_tax_filing_case_staff_notices';
+    assert.equal(entry.tag, tag); assert.equal(entry.idx, 20); assert.equal(entry.version, '7');
+    assert.equal(entry.breakpoints, true); assert.ok(Number.isSafeInteger(entry.when) && entry.when > journal.entries[19].when);
+    assert.equal(current.prevId, previous.id); assert.notEqual(current.id, previous.id);
+    assert.equal(Object.keys(previous.tables).length, 37); assert.equal(Object.keys(current.tables).length, 38);
+    assert.deepEqual(Object.keys(current.tables).filter(name => !Object.hasOwn(previous.tables, name)), ['public.tax_filing_case_staff_notice']);
+    const projected = globalThis.structuredClone(current);
+    delete projected.tables['public.tax_filing_case_staff_notice'];
+    delete projected.tables['public.staff_notice_delivery'].columns.notice_scope;
+    delete projected.tables['public.staff_notice_delivery'].checkConstraints.staff_notice_delivery_scope_ck;
+    assert.deepEqual({ ...projected, id: previous.id, prevId: previous.prevId }, previous);
+    const selected = await selectedSchemaSnapshot({ staffNotices: true, caseStaffNotices: true });
+    for (const name of ['public.tax_filing_case_staff_notice', 'public.staff_notice_delivery']) assert.deepEqual(current.tables[name], selected.tables[name]);
+    const sql = statements(await read(`${tag}.sql`));
+    assert.equal(sql.length, 9); assert.deepEqual(sql, (await generateMigration(previous, current)).map(value => value.trim()));
+    for (const value of sql) assert.match(value, /^(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/);
+    assert.match(await readFile(path.join(app, 'drizzle.config.ts'), 'utf8'), /src\/database\/tax-filing-case-staff-notices\.ts/);
+  });
+
+  test('Case notice upgrade preserves0019 records, held jobs and restricted grants', { timeout: 120000 }, async t => {
+    const journal = JSON.parse(await read('meta/_journal.json'));
+    const fixture = await createFixture({ schema: 'empty' }), owner = fixture.pool, pools = [];
+    t.after(async () => { try { await Promise.all(pools.map(pool => pool.end())); } finally { await fixture.close(); } });
+    const roles = { migration: 'fixture_case_notice_migrator', web: 'fixture_case_notice_web', worker: 'fixture_case_notice_worker', operator: 'fixture_case_notice_operator' };
+    await owner.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
+    for (const role of Object.values(roles)) await owner.query(`CREATE ROLE ${role} LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`);
+    await owner.query(`GRANT CREATE ON DATABASE postgres TO ${roles.migration}`);
+    await owner.query(`GRANT CREATE ON SCHEMA public TO ${roles.migration}`);
+    const migration = new Pool({ ...owner.options, user: roles.migration, max: 1 }); pools.push(migration);
+    const database = drizzle({ client: migration });
+    await migrate(database, { migrationsFolder: await copyStage(fixture.directory, journal, 20) });
+    await migration.query(await read('drafts/application-jobs.sql'));
+    const { deliveryQueueName, staffNoticeQueueName } = await import('@jambo-finance/mail/contracts');
+    for (const name of [deliveryQueueName, staffNoticeQueueName]) await migration.query('SELECT application_jobs.create_queue($1,$2::jsonb)', [name, JSON.stringify({ policy: 'standard', partition: false, notify: false })]);
+    const requester = 'fixture-notice-client', staff = 'fixture-notice-staff', caseId = randomUUID(), grantId = randomUUID();
+    await owner.query('INSERT INTO "user"(id,name,email,email_verified) VALUES($1,$1,$2,true),($3,$3,$4,true)', [requester,'client@example.invalid',staff,'staff@example.invalid']);
+    await owner.query("INSERT INTO staff_access(user_id,status,can_handle_support,revision) VALUES($1,'active',true,1)", [staff]);
+    await owner.query(`INSERT INTO tax_filing_case(id,tax_year,created_by_user_id,creation_request_id) VALUES($1,2026,$2,$3)`, [caseId,requester,randomUUID()]);
+    await owner.query(`INSERT INTO tax_filing_case_support_grant(id,tax_filing_case_id,staff_user_id,staff_revision,kind,granted_by_user_id,grant_reason) VALUES($1,$2,$3,1,'primary',$3,'Synthetic assignment')`, [grantId,caseId,staff]);
+    await owner.query("INSERT INTO tax_filing_case_intake(tax_filing_case_id,filing_status) VALUES($1,'single')", [caseId]);
+    await owner.query(`INSERT INTO tax_filing_case_guided_intake(tax_filing_case_id,guided_answers,document_receipts) VALUES($1,'{"synthetic":true}','[{"receipt":"synthetic-only"}]')`, [caseId]);
+    const pending = randomUUID(), held = randomUUID(), push = randomUUID();
+    await owner.query(`INSERT INTO staff_notice_delivery(id,notice_id,channel,recipient_email,locale) VALUES($1,$2,'email','staff@example.invalid','en')`, [pending,randomUUID()]);
+    await owner.query(`INSERT INTO staff_notice_delivery(id,notice_id,channel,recipient_email,locale,state,attempts,completed_at,reason) VALUES($1,$2,'email','staff@example.invalid','sw','failed',1,clock_timestamp(),'provider-acceptance-uncertain')`, [held,randomUUID()]);
+    await owner.query(`INSERT INTO staff_notice_delivery(id,test_request_id,subscription_id,channel,locale) VALUES($1,$2,$3,'push','en')`, [push,randomUUID(),randomUUID()]);
+    for (const id of [pending,held,push]) await owner.query(`INSERT INTO application_jobs.job(id,name,data,state) VALUES($1,$2,$3,$4)`, [id,staffNoticeQueueName,{ deliveryId:id },id===held?'completed':'created']);
+    const history = async () => (await owner.query('SELECT hash,created_at::text AS "createdAt" FROM drizzle.__drizzle_migrations ORDER BY id')).rows;
+    const retained = async () => ({
+      guided: (await owner.query('SELECT to_jsonb(t) AS value FROM tax_filing_case_guided_intake t')).rows,
+      delivery: (await owner.query("SELECT to_jsonb(t)-'notice_scope' AS value FROM staff_notice_delivery t ORDER BY id")).rows,
+      jobs: (await owner.query('SELECT to_jsonb(t) AS value FROM application_jobs.job t ORDER BY id')).rows,
+      relations: (await owner.query(`SELECT c.oid::text,c.relname,c.relowner::text FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.oid`)).rows,
+    });
+    const before = await retained(), oldHistory = await history();
+    await assert.rejects(migrate(database, { migrationsFolder: await copyStage(fixture.directory,journal,21,true) }), error => error.cause?.code==='22012');
+    assert.deepEqual(await history(),oldHistory); assert.deepEqual(await retained(),before);
+    assert.equal((await owner.query("SELECT to_regclass('public.tax_filing_case_staff_notice') AS name")).rows[0].name,null);
+    assert.equal((await owner.query("SELECT count(*)::int AS count FROM information_schema.columns WHERE table_schema='public' AND table_name='staff_notice_delivery' AND column_name='notice_scope'")).rows[0].count,0);
+    const candidate = await copyStage(fixture.directory,journal,21);
+    await migrate(database,{migrationsFolder:candidate});
+    const upgraded = await retained(), accepted = await history();
+    assert.deepEqual({...upgraded,relations:upgraded.relations.filter(row=>row.relname!=='tax_filing_case_staff_notice')},before);
+    assert.equal(accepted.length,21); assert.deepEqual(accepted.slice(0,20),oldHistory);
+    assert.deepEqual(accepted,readMigrationFiles({migrationsFolder:candidate}).map(entry=>({hash:entry.hash,createdAt:String(entry.folderMillis)})));
+    assert.deepEqual((await owner.query('SELECT DISTINCT notice_scope FROM staff_notice_delivery')).rows,[{notice_scope:'general-support'}]);
+    await migrate(database,{migrationsFolder:candidate}); assert.deepEqual(await history(),accepted); assert.deepEqual(await retained(),upgraded);
+    const [{buildGeneralSupportGrantStatements},{buildGeneralSupportMailGrantStatements},{buildCaseNotificationGrantStatements}] = await Promise.all([
+      import('../../scripts/general-support-permissions.mjs'),import('../../scripts/general-support-mail-permissions.mjs'),import('../../scripts/case-notification-permissions.mjs')]);
+    const plans = {
+      web:[...buildGeneralSupportGrantStatements(roles.web,{staffNotices:true,staffPush:true,staffDelivery:true}),...buildGeneralSupportMailGrantStatements(roles.web,'web'),...buildCaseNotificationGrantStatements(roles.web,'web',{staffNotices:true})],
+      worker:[...buildGeneralSupportMailGrantStatements(roles.worker,'worker',{staffDelivery:true}),...buildCaseNotificationGrantStatements(roles.worker,'worker',{staffNotices:true})],
+      operator:[...buildGeneralSupportMailGrantStatements(roles.operator,'operator'),...buildCaseNotificationGrantStatements(roles.operator,'operator',{staffNotices:true})],
+    };
+    for (const statements of Object.values(plans)) for (const statement of statements) await migration.query(statement);
+    const connections={};for (const profile of ['web','worker','operator']) { connections[profile]=new Pool({...owner.options,user:roles[profile],max:1});pools.push(connections[profile]); }
+    const noticeId=randomUUID();
+    await connections.web.query(`INSERT INTO tax_filing_case_staff_notice(id,tax_filing_case_id,grant_id,kind,source_id,recipient_user_id,recipient_role,staff_revision,membership_revision,created_at) VALUES($1,$2,$3,'assigned',$3,$4,'staff',1,1,DEFAULT)`,[noticeId,caseId,grantId,staff]);
+    assert.equal((await connections.worker.query('SELECT id,grant_id FROM tax_filing_case_staff_notice WHERE id=$1',[noticeId])).rows[0].grant_id,grantId);
+    const denied=async(profile,sql)=>assert.rejects(connections[profile].query(sql),error=>error.code==='42501');
+    await denied('web',"UPDATE staff_notice_delivery SET state='accepted'");
+    for (const sql of ['SELECT body FROM tax_filing_case_message','SELECT name FROM "user"','SELECT grant_reason FROM tax_filing_case_support_grant','SELECT token FROM session','SELECT secret FROM two_factor','SELECT password FROM account','SELECT created_at FROM tax_filing_case_staff_notice','DELETE FROM tax_filing_case_staff_notice','UPDATE tax_filing_case_staff_notice SET staff_revision=2','UPDATE application_jobs.version SET version=47','CREATE TABLE public.unapproved(id int)']) await denied('worker',sql);
+    for (const sql of ['SELECT * FROM tax_filing_case_staff_notice','SELECT encrypted_payload FROM mail_delivery','SELECT recipient_email FROM mail_delivery','UPDATE tax_filing_case_staff_notice SET staff_revision=2']) await denied('operator',sql);
+    const insertNotice=(kind,source,role='staff',revision=1)=>owner.query(`INSERT INTO tax_filing_case_staff_notice(tax_filing_case_id,grant_id,kind,source_id,recipient_user_id,recipient_role,staff_revision,membership_revision) VALUES($1,$2,$3,$4,$5,$6,$7,1)`,[caseId,grantId,kind,source,staff,role,revision]);
+    await assert.rejects(insertNotice('assigned',grantId),error=>error.code==='23505');
+    for (const args of [['other',randomUUID()],['assigned',randomUUID()],['assigned',grantId,'client'],['assigned',grantId,'staff',0]]) await assert.rejects(insertNotice(...args),error=>error.code==='23514');
+    await assert.rejects(owner.query('DELETE FROM tax_filing_case_support_grant WHERE id=$1',[grantId]),error=>['23001','23503'].includes(error.code) && error.constraint.startsWith('tax_filing_case_staff_notice_grant_id_'));
+    for (const scope of ['unapproved','tax-filing-case']) await assert.rejects(owner.query(`INSERT INTO staff_notice_delivery(id,test_request_id,subscription_id,channel,locale,notice_scope) VALUES($1,$2,$3,'push','en',$4)`,[randomUUID(),randomUUID(),randomUUID(),scope]),error=>error.code==='23514');
+    // Older0019 application rollback leaves additive schema, held jobs and grants in place.
+    await migrate(database,{migrationsFolder:await copyStage(fixture.directory,journal,20)});
+    assert.deepEqual(await history(),accepted);
+    assert.deepEqual((await owner.query('SELECT to_jsonb(t) AS value FROM application_jobs.job t ORDER BY id')).rows,before.jobs);
+    assert.equal((await owner.query('SELECT state,reason FROM staff_notice_delivery WHERE id=$1',[held])).rows[0].reason,'provider-acceptance-uncertain');
+    assert.equal((await owner.query("SELECT count(*)::int AS count FROM tax_filing_case_staff_notice")).rows[0].count,1);
+
+
+    // Exercise actual enqueue and restricted dispatch after the real0020
+    // migrator, without fixture DDL or touching the saved General/Push jobs.
+    const wakeNames = ['MAIL_WAKE_SOCKET_PATH', 'MAIL_WAKE_RELAY_SECRET'];
+    const previousWake = wakeNames.map(name => process.env[name]);
+    wakeNames.forEach(name => { delete process.env[name]; });
+    t.after(() => wakeNames.forEach((name, index) => {
+      if (previousWake[index] === undefined) delete process.env[name];
+      else process.env[name] = previousWake[index];
+    }));
+    const [{ enqueueCaseStaffNotice, fromDrizzle }, { PostgresStaffNoticeDeliveryRepository, createStaffNoticeProcessor }] = await Promise.all([
+      import('@jambo-finance/mail/queue'), import('../../../worker/dist/staff-notice-delivery.js'),
+    ]);
+    const { sql } = require('drizzle-orm');
+    const webDatabase = drizzle({ client: connections.web });
+    const queueNotice = (id, locale = 'en') => webDatabase.transaction(transaction =>
+      enqueueCaseStaffNotice(fromDrizzle(transaction, sql), { noticeId: id, recipientEmail: 'staff@example.invalid', locale }));
+    await owner.query("INSERT INTO staff_workspace_membership(user_id,role,state,revision) VALUES($1,'staff','active',1)", [staff]);
+    await owner.query(`INSERT INTO audit_event(actor_kind,actor_user_id,actor_session_id,subject_user_id,
+      tax_filing_case_id,resource_id,action,request_id,previous_revision,revision,grant_kind)
+      VALUES('user',$1,'synthetic-assignment-session',$1,$2,$3,'support.granted',$4,1,2,'primary')`,
+    [staff, caseId, grantId, randomUUID()]);
+    await queueNotice(noticeId);
+    await queueNotice(noticeId);
+    const noticeJob = async id => {
+      const rows = (await owner.query(`SELECT d.id,d.notice_scope,d.channel,d.subscription_id,d.test_request_id,j.id AS job_id,j.data
+        FROM staff_notice_delivery d JOIN application_jobs.job j ON j.id=d.id AND j.name=$2
+        WHERE d.notice_id=$1 AND d.notice_scope='tax-filing-case'`, [id, staffNoticeQueueName])).rows;
+      assert.equal(rows.length, 1);
+      const row = rows[0];
+      assert.deepEqual(row, { id: row.id, notice_scope: 'tax-filing-case', channel: 'email', subscription_id: null,
+        test_request_id: null, job_id: row.id, data: { deliveryId: row.id } });
+      return row.id;
+    };
+    const assignmentDelivery = await noticeJob(noticeId), sent = [], outcomes = [];
+    const origin = 'https://case-upgrade.example.invalid';
+    const processor = createStaffNoticeProcessor({
+      repository: new PostgresStaffNoticeDeliveryRepository(connections.worker), origin,
+      send: async message => { sent.push(message); return 'synthetic-acceptance'; },
+      emailPace: work => work(() => {}), pushPace: work => work(() => {}),
+      push: null, invalidPushConfiguration: false, log: entry => outcomes.push(entry),
+    });
+    const processDelivery = id => processor(id, new globalThis.AbortController().signal, false);
+    const deliveryState = async id => (await owner.query(`SELECT state,reason,attempts,attempt_token,lease_expires_at,
+      completed_at IS NOT NULL AS completed FROM staff_notice_delivery WHERE id=$1`, [id])).rows[0];
+    await processDelivery(assignmentDelivery);
+    await processDelivery(assignmentDelivery);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].clientReference, assignmentDelivery);
+    assert.equal(sent[0].to, 'staff@example.invalid');
+    assert.equal(sent[0].omitReplyTo, true);
+    assert.ok(sent[0].text.includes(`${origin}/en/staff/work/conversations/${caseId}`));
+    const acceptedState = { state: 'accepted', reason: null, attempts: 1, attempt_token: null, lease_expires_at: null, completed: true };
+    assert.deepEqual(await deliveryState(assignmentDelivery), acceptedState);
+
+    const messageId = randomUUID(), replyNotice = randomUUID();
+    const privateBody = 'PRIVATE synthetic migrated client reply excluded from email';
+    await owner.query(`INSERT INTO tax_filing_case_message(id,tax_filing_case_id,message_number,author_user_id,client_request_id,body)
+      VALUES($1,$2,1,$3,$4,$5)`, [messageId, caseId, requester, randomUUID(), privateBody]);
+    await owner.query(`INSERT INTO audit_event(actor_kind,actor_user_id,actor_session_id,tax_filing_case_id,
+      resource_id,action,request_id,previous_revision,revision,message_number)
+      VALUES('user',$1,'synthetic-client-session',$2,$3,'message.created',$4,2,3,1)`, [requester, caseId, messageId, randomUUID()]);
+    await webDatabase.transaction(async transaction => {
+      const db = fromDrizzle(transaction, sql);
+      await db.executeSql(`INSERT INTO tax_filing_case_staff_notice(id,tax_filing_case_id,grant_id,message_id,kind,
+        source_id,recipient_user_id,recipient_role,staff_revision,membership_revision)
+        VALUES($1,$2,$3,$4,'client-reply',$4,$5,'staff',1,1)`, [replyNotice, caseId, grantId, messageId, staff]);
+      await enqueueCaseStaffNotice(db, { noticeId: replyNotice, recipientEmail: 'staff@example.invalid', locale: 'sw' });
+    });
+    await queueNotice(replyNotice, 'sw');
+    const revokedDelivery = await noticeJob(replyNotice);
+    assert.deepEqual(await deliveryState(revokedDelivery), { state: 'pending', reason: null, attempts: 0,
+      attempt_token: null, lease_expires_at: null, completed: false });
+    await owner.query(`UPDATE tax_filing_case_support_grant SET revoked_at=clock_timestamp(),
+      revoked_by_user_id=$2,revocation_reason='Synthetic revocation before dispatch' WHERE id=$1`, [grantId, staff]);
+    await processDelivery(revokedDelivery);
+    await processDelivery(revokedDelivery);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(await deliveryState(revokedDelivery), { state: 'skipped', reason: 'recipient-unavailable',
+      attempts: 1, attempt_token: null, lease_expires_at: null, completed: true });
+    assert.deepEqual(await deliveryState(assignmentDelivery), acceptedState);
+    assert.ok(sent.every(message => !message.text.includes(privateBody) && !message.html.includes(privateBody)));
+    assert.deepEqual(outcomes.map(({ deliveryId, state, reason }) => ({ deliveryId, state, reason })), [
+      { deliveryId: assignmentDelivery, state: 'accepted', reason: undefined },
+      { deliveryId: revokedDelivery, state: 'skipped', reason: 'recipient-unavailable' },
+    ]);
+    const preservedIds = [pending, held, push];
+    assert.deepEqual((await owner.query("SELECT to_jsonb(t)-'notice_scope' AS value FROM staff_notice_delivery t WHERE id=ANY($1::uuid[]) ORDER BY id", [preservedIds])).rows, before.delivery);
+    assert.deepEqual((await owner.query('SELECT to_jsonb(t) AS value FROM application_jobs.job t WHERE id=ANY($1::uuid[]) ORDER BY id', [preservedIds])).rows, before.jobs);
+    assert.deepEqual(await history(), accepted);
+    t.diagnostic('Real0020 migrator + restricted Web transaction + actual queue and worker repository: one fake acceptance, revoked reply skipped, prior General/held/Push rows and jobs unchanged. Queue supervision is covered separately by historical worker rollback.');
   });
 
   test('Historical General Support draft preserves the populated 0010 baseline', { timeout: 120000 }, async (t) => {

@@ -35,6 +35,9 @@ CREATE TABLE "tax_filing_preparation_pickup" (
 	"expires_at" timestamp with time zone,
 	"decided_at" timestamp with time zone,
 	"ended_at" timestamp with time zone,
+	"source_assignment_id" uuid,
+	CONSTRAINT "preparation_pickup_source_assignment_ck" CHECK ("tax_filing_preparation_pickup"."source_assignment_id" IS NULL OR (
+    "tax_filing_preparation_pickup"."source_assignment_id" <> "tax_filing_preparation_pickup"."id" AND "tax_filing_preparation_pickup"."approver_id" IS NOT NULL AND "tax_filing_preparation_pickup"."expires_at" IS NOT NULL)),
 	CONSTRAINT "preparation_pickup_revision_ck" CHECK ("tax_filing_preparation_pickup"."worker_revision" > 0),
 	CONSTRAINT "preparation_pickup_state_ck" CHECK (
     "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible')
@@ -116,7 +119,13 @@ CREATE INDEX "preparation_case_available_ix" ON "tax_filing_preparation_case" US
 --> statement-breakpoint
 CREATE INDEX "preparation_case_operations_ix" ON "tax_filing_preparation_case" USING btree ("operations_user_id","case_id");
 --> statement-breakpoint
-CREATE UNIQUE INDEX "preparation_pickup_active_case_uq" ON "tax_filing_preparation_pickup" USING btree ("case_id") WHERE "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned') AND "tax_filing_preparation_pickup"."ended_at" IS NULL;
+CREATE UNIQUE INDEX "preparation_pickup_case_id_uq" ON "tax_filing_preparation_pickup" USING btree ("case_id","id");
+--> statement-breakpoint
+ALTER TABLE "tax_filing_preparation_pickup" ADD CONSTRAINT "preparation_pickup_source_assignment_fk" FOREIGN KEY ("case_id","source_assignment_id") REFERENCES "public"."tax_filing_preparation_pickup"("case_id","id") ON DELETE restrict ON UPDATE no action;
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_pickup_active_case_uq" ON "tax_filing_preparation_pickup" USING btree ("case_id") WHERE "tax_filing_preparation_pickup"."ended_at" IS NULL AND ("tax_filing_preparation_pickup"."state" = 'assigned' OR ("tax_filing_preparation_pickup"."state" = 'pending' AND "tax_filing_preparation_pickup"."source_assignment_id" IS NULL));
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_pickup_pending_transfer_uq" ON "tax_filing_preparation_pickup" USING btree ("case_id") WHERE "tax_filing_preparation_pickup"."state" = 'pending' AND "tax_filing_preparation_pickup"."source_assignment_id" IS NOT NULL;
 --> statement-breakpoint
 CREATE UNIQUE INDEX "preparation_pickup_active_worker_uq" ON "tax_filing_preparation_pickup" USING btree ("worker_id") WHERE "tax_filing_preparation_pickup"."state" IN ('pending', 'assigned') AND "tax_filing_preparation_pickup"."ended_at" IS NULL;
 --> statement-breakpoint
@@ -125,3 +134,34 @@ CREATE INDEX "preparation_pickup_approvals_ix" ON "tax_filing_preparation_pickup
 CREATE INDEX "preparation_pickup_worker_history_ix" ON "tax_filing_preparation_pickup" USING btree ("worker_id","requested_at" DESC NULLS LAST,"id" DESC NULLS LAST);
 --> statement-breakpoint
 CREATE INDEX "preparation_action_pickup_ix" ON "tax_filing_preparation_action" USING btree ("pickup_id","occurred_at","request_id");
+--> statement-breakpoint
+CREATE TABLE "tax_filing_preparation_access_review" (
+	"id" uuid PRIMARY KEY NOT NULL,
+	"user_id" text NOT NULL REFERENCES "public"."user"("id") ON DELETE restrict,
+	"membership_revision" integer NOT NULL,
+	"scope_key" text NOT NULL,
+	"reference" text NOT NULL,
+	"worksite" text NOT NULL,
+	"expires_at" timestamp with time zone NOT NULL,
+	"approved_at" timestamp with time zone,
+	"approved_by_user_id" text REFERENCES "public"."user"("id") ON DELETE restrict,
+	"approved_by_session_id" text,
+	"approval_request_id" uuid,
+	CONSTRAINT "preparation_access_review_revision_ck" CHECK ("membership_revision" > 0),
+	CONSTRAINT "preparation_access_review_evidence_ck" CHECK (
+		octet_length("scope_key") BETWEEN 1 AND 128 AND "scope_key" ~ '[^[:space:]]'
+		AND octet_length("reference") BETWEEN 1 AND 128 AND "reference" ~ '[^[:space:]]'
+		AND octet_length("worksite") BETWEEN 1 AND 256 AND "worksite" ~ '[^[:space:]]'
+		AND isfinite("expires_at")),
+	CONSTRAINT "preparation_access_review_approval_ck" CHECK (
+		("approved_at" IS NULL AND "approved_by_user_id" IS NULL
+			AND "approved_by_session_id" IS NULL AND "approval_request_id" IS NULL)
+		OR ("approved_at" IS NOT NULL AND isfinite("approved_at") AND "approved_at" < "expires_at"
+			AND "approved_by_user_id" IS NOT NULL AND "approved_by_user_id" <> "user_id"
+			AND "approved_by_session_id" IS NOT NULL AND "approved_by_session_id" ~ '[^[:space:]]'
+			AND "approval_request_id" IS NOT NULL))
+);
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_access_review_member_scope_uq" ON "tax_filing_preparation_access_review" USING btree ("user_id","membership_revision","scope_key");
+--> statement-breakpoint
+CREATE UNIQUE INDEX "preparation_access_review_request_uq" ON "tax_filing_preparation_access_review" USING btree ("approved_by_user_id","approval_request_id");

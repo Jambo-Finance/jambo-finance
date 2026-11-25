@@ -134,6 +134,34 @@
       "when": 1794734155932,
       "tag": "0018_case_support_queue_notice",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795024067598,
+      "tag": "0019_tax_filing_case_guided_questions",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1795034545956,
+      "tag": "0020_tax_filing_case_staff_notices",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1795227612085,
+      "tag": "0021_tax_filing_case_intake_submissions",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1795231189329,
+      "tag": "0022_tax_filing_case_intake_spouse_permission",
+      "breakpoints": true
     }
   ]
 }

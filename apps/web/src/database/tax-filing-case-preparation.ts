@@ -25,6 +25,38 @@ export const preparationWorker = pgTable('tax_filing_preparation_worker', {
   check('preparation_worker_revoked_at_ck', sql`${t.revokedAt} IS NULL OR isfinite(${t.revokedAt})`),
 ]);
 
+// Local pilot evidence is seeded by the private fixture. Workspace can record
+// approval of that evidence but cannot create or change the qualification.
+export const preparationAccessReview = pgTable('tax_filing_preparation_access_review', {
+  id: uuid('id').primaryKey(),
+  userId: userRef('user_id').notNull(),
+  membershipRevision: integer('membership_revision').notNull(),
+  scopeKey: text('scope_key').notNull(),
+  reference: text('reference').notNull(),
+  worksite: text('worksite').notNull(),
+  expiresAt: timestampWithZone('expires_at').notNull(),
+  approvedAt: timestampWithZone('approved_at'),
+  approvedByUserId: userRef('approved_by_user_id'),
+  approvedBySessionId: text('approved_by_session_id'),
+  approvalRequestId: uuid('approval_request_id'),
+}, t => [
+  uniqueIndex('preparation_access_review_member_scope_uq').on(t.userId, t.membershipRevision, t.scopeKey),
+  uniqueIndex('preparation_access_review_request_uq').on(t.approvedByUserId, t.approvalRequestId),
+  check('preparation_access_review_revision_ck', sql`${t.membershipRevision} > 0`),
+  check('preparation_access_review_evidence_ck', sql`
+    octet_length(${t.scopeKey}) BETWEEN 1 AND 128 AND ${t.scopeKey} ~ '[^[:space:]]'
+    AND octet_length(${t.reference}) BETWEEN 1 AND 128 AND ${t.reference} ~ '[^[:space:]]'
+    AND octet_length(${t.worksite}) BETWEEN 1 AND 256 AND ${t.worksite} ~ '[^[:space:]]'
+    AND isfinite(${t.expiresAt})`),
+  check('preparation_access_review_approval_ck', sql`
+    (${t.approvedAt} IS NULL AND ${t.approvedByUserId} IS NULL
+      AND ${t.approvedBySessionId} IS NULL AND ${t.approvalRequestId} IS NULL)
+    OR (${t.approvedAt} IS NOT NULL AND isfinite(${t.approvedAt}) AND ${t.approvedAt} < ${t.expiresAt}
+      AND ${t.approvedByUserId} IS NOT NULL AND ${t.approvedByUserId} <> ${t.userId}
+      AND ${t.approvedBySessionId} IS NOT NULL AND ${t.approvedBySessionId} ~ '[^[:space:]]'
+      AND ${t.approvalRequestId} IS NOT NULL)`),
+]);
+
 export const preparationCase = pgTable('tax_filing_preparation_case', {
   caseId: uuid('case_id').primaryKey().references(() => taxFilingCase.id, { onDelete: 'restrict' }),
   scopeKey: text('scope_key').notNull(),
@@ -52,9 +84,15 @@ export const preparationPickup = pgTable('tax_filing_preparation_pickup', {
   expiresAt: timestampWithZone('expires_at'),
   decidedAt: timestampWithZone('decided_at'),
   endedAt: timestampWithZone('ended_at'),
+  sourceAssignmentId: uuid('source_assignment_id'),
 }, t => [
   foreignKey({ name: 'preparation_pickup_case_fk', columns: [t.caseId],
     foreignColumns: [preparationCase.caseId] }).onDelete('restrict'),
+  foreignKey({ name: 'preparation_pickup_source_assignment_fk', columns: [t.caseId, t.sourceAssignmentId],
+    foreignColumns: [t.caseId, t.id] }).onDelete('restrict'),
+  uniqueIndex('preparation_pickup_case_id_uq').on(t.caseId, t.id),
+  check('preparation_pickup_source_assignment_ck', sql`${t.sourceAssignmentId} IS NULL OR (
+    ${t.sourceAssignmentId} <> ${t.id} AND ${t.approverId} IS NOT NULL AND ${t.expiresAt} IS NOT NULL)`),
   check('preparation_pickup_revision_ck', sql`${t.workerRevision} > 0`),
   check('preparation_pickup_state_ck', sql`
     ${t.state} IN ('pending', 'assigned', 'declined', 'withdrawn', 'expired', 'ineligible')
@@ -70,9 +108,11 @@ export const preparationPickup = pgTable('tax_filing_preparation_pickup', {
     AND (${t.decidedAt} IS NULL OR (isfinite(${t.decidedAt}) AND ${t.decidedAt} >= ${t.requestedAt}))
     AND (${t.endedAt} IS NULL OR (${t.state} = 'assigned' AND isfinite(${t.endedAt}) AND ${t.endedAt} >= ${t.decidedAt}))
   `),
-  // Close the hold or assignment before another request takes the slot.
+  // A transfer reserves a different worker while leaving the current assignment in place.
   uniqueIndex('preparation_pickup_active_case_uq').on(t.caseId)
-    .where(sql`${t.state} IN ('pending', 'assigned') AND ${t.endedAt} IS NULL`),
+    .where(sql`${t.endedAt} IS NULL AND (${t.state} = 'assigned' OR (${t.state} = 'pending' AND ${t.sourceAssignmentId} IS NULL))`),
+  uniqueIndex('preparation_pickup_pending_transfer_uq').on(t.caseId)
+    .where(sql`${t.state} = 'pending' AND ${t.sourceAssignmentId} IS NOT NULL`),
   uniqueIndex('preparation_pickup_active_worker_uq').on(t.workerId)
     .where(sql`${t.state} IN ('pending', 'assigned') AND ${t.endedAt} IS NULL`),
   index('preparation_pickup_approvals_ix').on(t.approverId, t.requestedAt, t.id)

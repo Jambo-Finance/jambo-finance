@@ -38,6 +38,45 @@ test('runtime profile cannot render injected roles or silently enable optional c
   assert.equal(normal.tables.find(row => row.table === 'two_factor').delete, false);
   assert.equal(optional.tables.find(row => row.table === 'two_factor').delete, true);
   assert.throws(() => normal.tables[0].update.push('email'), TypeError);
+  const baseOptions = { intake: true, guidedQuestions: true, staffWorkspace: true };
+  const base = getNeonRuntimeProfile(baseOptions);
+  assert.deepEqual(getNeonRuntimeProfile({ ...baseOptions, intakeSubmissions: false }), base);
+  for (const options of [{ intakeSubmissions: true }, { ...baseOptions, staffWorkspace: false, intakeSubmissions: true },
+    { ...baseOptions, guidedQuestions: false, intakeSubmissions: true }]) {
+    assert.throws(() => getNeonRuntimeProfile(options), /INVALID_RUNTIME_PROFILE_OPTIONS/);
+  }
+  const submissions = getNeonRuntimeProfile({ ...baseOptions, intakeSubmissions: true });
+  assert.equal(submissions.version, 6);
+  assert.deepEqual(submissions.tables.slice(0, base.tables.length), base.tables);
+  const added = submissions.tables.slice(base.tables.length);
+  assert.equal(added.length, 6);
+  assert.ok(added.every(row => row.select && row.update.length === 0 && row.delete === false));
+  assert.deepEqual(added.filter(row => row.insert).map(row => row.table), [
+    'tax_filing_case_guided_intake_handoff', 'tax_filing_case_intake_rule_selection', 'tax_filing_case_intake_submission_versions',
+  ]);
+  assert.deepEqual(added.filter(row => !row.insert).map(row => row.table), [
+    'tax_filing_case_intake_rule_version', 'tax_filing_case_taxslayer_mapping_version', 'tax_filing_case_intake_review_grant',
+  ]);
+  const original = new Set(buildNeonRuntimeGrantStatements('fixture_runtime', baseOptions));
+  const delta = buildNeonRuntimeGrantStatements('fixture_runtime', { ...baseOptions, intakeSubmissions: true })
+    .filter(statement => !original.has(statement));
+  assert.equal(delta.length, 6);
+  assert.ok(delta.every(statement => /^GRANT SELECT(?:, INSERT)? ON TABLE/.test(statement)));
+  const submissionOptions = { ...baseOptions, intakeSubmissions: true };
+  assert.deepEqual(getNeonRuntimeProfile({ ...submissionOptions, intakeSpousePermissions: false }), submissions);
+  for (const options of [{ intakeSpousePermissions: true }, { ...baseOptions, intakeSpousePermissions: true }]) {
+    assert.throws(() => getNeonRuntimeProfile(options), /INVALID_RUNTIME_PROFILE_OPTIONS/);
+  }
+  const permissions = getNeonRuntimeProfile({ ...submissionOptions, intakeSpousePermissions: true });
+  assert.equal(permissions.version, 7);
+  assert.deepEqual(permissions.tables.slice(0, -1), submissions.tables);
+  assert.deepEqual(permissions.tables.at(-1), { schema: 'public', table: 'tax_filing_case_intake_spouse_permission',
+    select: true, insert: true, update: [], delete: false });
+  const previousGrants = new Set(buildNeonRuntimeGrantStatements('fixture_runtime', submissionOptions));
+  assert.deepEqual(buildNeonRuntimeGrantStatements('fixture_runtime', { ...submissionOptions, intakeSpousePermissions: true })
+    .filter(statement => !previousGrants.has(statement)), [
+    'GRANT SELECT, INSERT ON TABLE "public"."tax_filing_case_intake_spouse_permission" TO "fixture_runtime"',
+  ]);
 });
 
 test('PostgreSQL18 migration baseline and effective restricted runtime privileges', { timeout: 120_000 }, async t => {

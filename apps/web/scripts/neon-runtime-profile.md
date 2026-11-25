@@ -81,7 +81,7 @@ their fifteen-table contract until an upgrade explicitly selects this extension.
 Neither option applies a migration, grants a real role or activates a person.
 
 The additional rights follow the current
-[workspace service contract](../src/features/staff-workspace/README.md#workspace-authority). Every table
+[workspace service contract](../src/server/staff-workspace/README.md). Every table
 below has SELECT and explicit column INSERT, without table-wide INSERT/UPDATE or
 DELETE. The normal runtime cannot choose an Admin role or operator provenance.
 
@@ -219,3 +219,31 @@ and [actual-code walkthrough](../../../docs/output/client-account-c1-2026-11-09/
 record the result and limits. At activation there was one retained account and
 no saved passkeys. Owner device enrollment and rename/removal acceptance remain
 separate; do not run empty-baseline synthetic Neon cleanup against this target.
+
+## Optional versioned intake and mock spouse permission
+
+`intakeSubmissions:true` selects version6 and requires intake, guided questions
+and Staff Workspace. It adds six relations: append-only handoff, rule selection
+and submission-version rows; read-only rule, mapping and case-review grants.
+The separately owner-approved0021 migration and six grants were applied to the
+existing development database on November20:22 migrations/44 public tables,
+with earlier records, definitions, ACL/defaults and queue metadata preserved.
+See the [current board](../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board)
+for activation and the [Account guide](../README.md#normal-intake-submissions-and-staff-review)
+for behavior and owning named checks. Do not rerun the initial empty-target installer.
+
+`intakeSpousePermissions:true` is a separate version7 opt-in requiring
+`intakeSubmissions:true`. It adds exactly SELECT and INSERT on
+`public.tax_filing_case_intake_spouse_permission`; UPDATE, DELETE and grant option
+remain absent. False/omitted preserves the version6 descriptor and statements.
+The owner separately approved this one-table0022 increment, applied on November20
+with its one grant:23 migrations/45 public tables, prior records/definitions/ACLs/
+defaults/queue metadata preserved. The pure source profile itself installs nothing. Runtime service checks still require a
+native current Admin, an explicit revision-bound case-review grant and the
+configured mock case. Its append-only grant/revoke history simulates upload
+permission only; it grants no real spouse consent, signing or taxpayer identity.
+
+The existing named `runtime-profile grant-shape` covers unchanged predecessors,
+option prerequisites and the exact one-statement delta. The Account
+`intake-submissions` section owns native permission/revocation, custody-lock and
+recovery behavior using an opt-in disposable draft fixture.

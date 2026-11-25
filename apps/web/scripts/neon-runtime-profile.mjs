@@ -44,6 +44,18 @@ const intakeTables = [
   // Exact retry receipts stay append-only for application connections.
   relation('tax_filing_case_intake_command'),
 ];
+const guidedQuestionsTables = [
+  relation('tax_filing_case_guided_intake', ['guided_answers', 'document_receipts']),
+  relation('tax_filing_case_guided_intake_command'),
+];
+const intakeSubmissionTables = [
+  relation('tax_filing_case_guided_intake_handoff'),
+  relation('tax_filing_case_intake_rule_version', [], false, false),
+  relation('tax_filing_case_taxslayer_mapping_version', [], false, false),
+  relation('tax_filing_case_intake_rule_selection'),
+  relation('tax_filing_case_intake_submission_versions'),
+  relation('tax_filing_case_intake_review_grant', [], false, false),
+];
 function freeze(value) {
   if (value && typeof value === 'object') {
     for (const child of Object.values(value)) freeze(child);
@@ -54,6 +66,8 @@ function freeze(value) {
 freeze(tables);
 freeze(workspaceTables);
 freeze(intakeTables);
+freeze(guidedQuestionsTables);
+freeze(intakeSubmissionTables);
 
 // These requirements are evidence to check, not rights that GRANT can deny.
 // Caller-owned fixture/release tooling must inspect effective privileges; adding
@@ -79,7 +93,7 @@ export const neonRuntimeBoundaries = freeze({
 
 export function getNeonRuntimeProfile(options = {}) {
   if (!options || Object.getPrototypeOf(options) !== Object.prototype
-    || Object.keys(options).some(key => !['pendingSetupCancellation', 'staffWorkspace', 'intake', 'passkeyManagement'].includes(key))
+    || Object.keys(options).some(key => !['pendingSetupCancellation', 'staffWorkspace', 'intake', 'passkeyManagement', 'guidedQuestions', 'intakeSubmissions', 'intakeSpousePermissions'].includes(key))
     || Object.values(options).some(value => value !== undefined && typeof value !== 'boolean')) {
     throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
   }
@@ -87,6 +101,12 @@ export function getNeonRuntimeProfile(options = {}) {
   const staffWorkspace = options.staffWorkspace === true;
   const intake = options.intake === true;
   const passkeyManagement = options.passkeyManagement === true;
+  const guidedQuestions = options.guidedQuestions === true;
+  const intakeSubmissions = options.intakeSubmissions === true;
+  const intakeSpousePermissions = options.intakeSpousePermissions === true;
+  if (guidedQuestions && !intake) throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
+  if (intakeSubmissions && (!guidedQuestions || !staffWorkspace || !intake)) throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
+  if (intakeSpousePermissions && !intakeSubmissions) throw new Error('INVALID_RUNTIME_PROFILE_OPTIONS');
   const selected = staffWorkspace ? [...tables.map(row => row.table === 'staff_access'
     ? relation('staff_access', ['status', 'can_handle_support', 'revision', 'updated_at'], false,
       ['user_id', 'status', 'can_handle_support', 'revision']) : row), ...workspaceTables] : tables;
@@ -97,13 +117,19 @@ export function getNeonRuntimeProfile(options = {}) {
     ...intakeTables] : selected;
   // Keep every previously selected profile byte-compatible. Management is an
   // explicit additional capability, never an automatic grant to existing roles.
-  const managed = passkeyManagement ? extended.map(row => row.table === 'passkey'
-    ? { ...row, update: [...row.update, 'name'], delete: true } : row) : extended;
-  return freeze({ version: passkeyManagement ? 4 : intake ? 3 : staffWorkspace ? 2 : 1, status: 'candidate_for_neon_cutover',
+  const guided = guidedQuestions ? [...extended, ...guidedQuestionsTables] : extended;
+  const submissions = intakeSubmissions ? [...guided, ...intakeSubmissionTables] : guided;
+  const permissions = intakeSpousePermissions ? [...submissions, relation('tax_filing_case_intake_spouse_permission')] : submissions;
+  const managed = passkeyManagement ? permissions.map(row => row.table === 'passkey'
+    ? { ...row, update: [...row.update, 'name'], delete: true } : row) : permissions;
+  return freeze({ version: intakeSpousePermissions ? 7 : intakeSubmissions ? 6 : guidedQuestions ? 5 : passkeyManagement ? 4 : intake ? 3 : staffWorkspace ? 2 : 1, status: 'candidate_for_neon_cutover',
     pendingSetupCancellation,
     ...(staffWorkspace ? { staffWorkspace: true } : {}),
     ...(intake ? { intake: true } : {}),
     ...(passkeyManagement ? { passkeyManagement: true } : {}),
+    ...(guidedQuestions ? { guidedQuestions: true } : {}),
+    ...(intakeSubmissions ? { intakeSubmissions: true } : {}),
+    ...(intakeSpousePermissions ? { intakeSpousePermissions: true } : {}),
     tables: managed.map(row => ({ ...row,
       insert: Array.isArray(row.insert) ? [...row.insert] : row.insert, update: [...row.update],
       delete: row.delete || row.table === 'two_factor' && pendingSetupCancellation })),

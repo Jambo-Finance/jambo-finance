@@ -1,4 +1,6 @@
-# General support migration draft
+# Migration drafts
+
+## General support migration draft
 
 `general-support.sql` and `general-support.snapshot.json` prepare the additive
 general-support schema in [`src/database/general-support.ts`](../../src/database/general-support.ts).
@@ -65,8 +67,22 @@ objects/rows/journal; a passing fixture is not activation on development Neon.
 Keys, current sender/quota/feedback acceptance, worker packaging and owner-controlled
 publication remain separately reviewed release dependencies.
 
+## General Support Claim and Staff notice release
+
+The [registered release sequence](../README.md#general-support-claim-and-staff-notices)
+supersedes the five SQL drafts. Keep Staff password reset as a separate candidate.
+
 ## Identity review
 
 The [Identity review SQL](identity-review.sql) is a draft. The Identity review
 service tests apply it to the reviewed 0010 baseline in a disposable database.
 Registration and deployment require a separate decision.
+
+## Versioned Intake and mock spouse permission
+
+The registered0021/0022 successors are applied to development. The guided Intake,
+version and submission SQL plus `0022_tax_filing_case_intake_spouse_permission.sql`
+in this folder remain reviewed source references/disposable fixture inputs, not
+additional retained-target commands. Use the immutable numbered migrations and
+[current activation record](../README.md) rather than applying these drafts again.
+Real spouse linking/consent/signing and live document custody remain separate.

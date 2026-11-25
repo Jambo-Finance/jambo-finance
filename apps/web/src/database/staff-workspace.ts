@@ -80,7 +80,7 @@ export const workspaceEvent = pgTable('staff_workspace_event', {
   check('workspace_event_revision_ck', sql`${t.revision} > 0`),
   check('workspace_event_reason_ck', sql`${t.reason} IS NULL OR (octet_length(${t.reason}) BETWEEN 1 AND 1024 AND ${t.reason} ~ '[^[:space:]]')`),
   check('workspace_event_actor_ck', sql`(${t.actorKind} = 'user' AND ${t.actorUserId} IS NOT NULL AND ${t.actorSessionId} IS NOT NULL AND ${t.operatorRole} IS NULL AND ${t.action} <> 'workspace.bootstrapped') OR (${t.actorKind} = 'operator' AND ${t.actorUserId} IS NULL AND ${t.actorSessionId} IS NULL AND ${t.operatorRole} IS NOT NULL AND octet_length(${t.operatorRole}) BETWEEN 1 AND 63 AND ${t.action} = 'workspace.bootstrapped' AND ${t.targetUserId} IS NOT NULL)`),
-  check('workspace_event_action_ck', sql`${t.action} IN ('workspace.bootstrapped','invitation.created','invitation.resent','invitation.cancelled','invitation.accepted','staff.revoked','admin.removal_requested','admin.removal_accepted','admin.removal_rejected')`),
+  check('workspace_event_action_ck', sql`${t.action} IN ('workspace.bootstrapped','invitation.created','invitation.resent','invitation.cancelled','invitation.accepted','staff.revoked','admin.removal_requested','admin.removal_accepted','admin.removal_rejected','staff.password_reset_requested')`),
   uniqueIndex('workspace_event_request_uq').on(t.actorUserId, t.requestId),
   uniqueIndex('workspace_event_bootstrap_target_uq').on(t.targetUserId).where(sql`${t.action} = 'workspace.bootstrapped'`),
   index('workspace_event_target_ix').on(t.targetUserId, t.occurredAt, t.id),
