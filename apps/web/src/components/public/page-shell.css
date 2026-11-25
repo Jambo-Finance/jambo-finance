@@ -1,0 +1,25 @@
+.public-page-shell {
+  --public-glass-shade: #b7a4c5;
+  --public-glass-strength: 10%;
+  --foreground: #28153f;
+  --muted-foreground: #493650;
+  background: var(--background);
+  color: var(--foreground);
+}
+
+:root[data-theme="dark"] .public-page-shell {
+  --public-glass-shade: #080610;
+  --public-glass-strength: 15%;
+  --foreground: #f8f3fc;
+  --muted-foreground: #e2d8ec;
+}
+
+.public-content-width {
+  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max));
+  margin-inline: auto;
+}
+
+/* The Blog main keeps its content width while its tint spans the shell. */
+.public-page-shell > main.public-glass-surface::before {
+  inset-inline: calc((100% - 100cqw) / 2);
+}

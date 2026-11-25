@@ -2,13 +2,8 @@
   color: var(--foreground);
 }
 
-.wrap {
-  width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max));
-  margin-inline: auto;
-}
-
 .opening {
-  background: var(--landing-field);
+  --public-surface: var(--landing-field);
   padding-block: clamp(1.75rem, 5vw, 3.75rem) clamp(1.25rem, 4vw, 2.625rem);
 }
 
@@ -57,14 +52,11 @@
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: .625rem;
-  border-radius: .625rem;
-  background:
-    radial-gradient(ellipse at 18% 100%, color-mix(in srgb, var(--primary) 21%, transparent), transparent 57%),
-    radial-gradient(ellipse at 90% 0%, color-mix(in srgb, var(--primary) 15%, transparent), transparent 53%);
 }
 
 .tasks .task {
-  --support-glass-opacity: 78%;
+  --public-surface: var(--landing-surface);
+  --public-surface-opacity: 78%;
   position: relative;
   display: grid;
   align-content: start;
@@ -164,18 +156,21 @@
 .guideSteps { list-style: decimal; padding-inline-start: 1.375rem; }
 .guideSteps li::marker { color: var(--primary); font-weight: 600; }
 
-.contact { padding-block: clamp(1.875rem, 4.6vw, 3.25rem); background: var(--landing-subtle); }
+.contact {
+  --public-surface: var(--landing-subtle);
+  padding-block: clamp(1.875rem, 4.6vw, 3.25rem);
+}
 .contactItems {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: start;
   gap: clamp(1rem, 2vw, 1.5rem);
   margin-block-start: 1.125rem;
-  background: radial-gradient(ellipse 24% 10rem at 20% 55%, color-mix(in srgb, var(--primary) 17%, transparent), transparent);
 }
 .contactItems article { min-width: 0; padding-block-start: .6875rem; border-block-start: 1px solid var(--border); }
 .contactItems .accountContact {
-  --support-glass-opacity: 78%;
+  --public-surface: var(--landing-surface);
+  --public-surface-opacity: 78%;
   padding: .6875rem .875rem .875rem;
   border: 1px solid var(--border);
   border-radius: .625rem;
@@ -200,7 +195,6 @@
 
 @media (max-width: 670px) {
   .openingGrid, .tasks, .reading, .contactItems { grid-template-columns: minmax(0, 1fr); }
-  .contactItems { background-position: 0 0; background-size: 100% 17rem; background-repeat: no-repeat; }
   .heroImage { grid-area: auto; aspect-ratio: 2 / 1; }
   .guideImage { aspect-ratio: 16 / 9; }
   .tasks .task { padding-block: .6875rem; }

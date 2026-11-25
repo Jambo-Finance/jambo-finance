@@ -1,8 +1,6 @@
 .page {
   --landing-gutter: 2.5rem;
   --landing-content-max: 68.75rem;
-  background: var(--background);
-  color: var(--foreground);
   font-size: 1.125rem;
   line-height: 1.55;
   overflow-wrap: anywhere;
@@ -17,7 +15,6 @@
 .main h3 { font-size: clamp(1.375rem, 2.4vw, 1.875rem); font-weight: 500; line-height: 1.18; letter-spacing: -.02em; text-wrap: pretty; }
 
 .main { min-width: 0; flex: 1; }
-.wrap { width: min(calc(100% - 2 * var(--landing-gutter)), var(--landing-content-max)); margin-inline: auto; }
 .section { padding-block: 5.25rem; }
 .sectionTitle { margin-bottom: 2rem !important; max-width: 22ch; }
 .copyStack { display: grid; gap: 1.375rem; }
@@ -36,7 +33,7 @@
 
 .story { display: grid; grid-template-columns: minmax(0, .7fr) minmax(0, 1.3fr); gap: 4.375rem; }
 .story h2 { max-width: 8ch; }
-.founderSection, .locationSection, .footer { background: var(--landing-field); }
+.founderSection, .locationSection, .footer { --public-surface: var(--landing-field); }
 .founders { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.5rem; margin-top: 2.125rem !important; padding: 0; list-style: none; }
 .founders li { padding-block: 1.5rem; }
 .founders h3 { max-width: 22ch; font-size: 1.75rem; }

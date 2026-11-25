@@ -73,12 +73,7 @@
   "Location": {
     "heading": "Mtandaoni na kwa miadi",
     "copy": "Maandalizi ya kawaida ya ritani na mawasiliano hufanyika mtandaoni.",
-    "appointmentNote": "Kwa jambo lisiloweza kutatuliwa mtandaoni, mkutano wa ana kwa ana unaweza kupangwa kwa miadi iliyothibitishwa.",
     "addressLabel": "Mahali pa mikutano",
-    "addressLines": [
-      "1730 W Cameron Avenue, Suite 200",
-      "West Covina, CA 91790"
-    ],
     "mapApproximateLabel": "Eneo kwa makadirio",
     "mapArea": "West Covina, California"
   },

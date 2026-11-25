@@ -73,12 +73,7 @@
   "Location": {
     "heading": "Online and by appointment",
     "copy": "Routine preparation and communication happen online.",
-    "appointmentNote": "For something we cannot resolve online, an in-person meeting can be arranged by confirmed appointment.",
     "addressLabel": "Meeting location",
-    "addressLines": [
-      "1730 W Cameron Avenue, Suite 200",
-      "West Covina, CA 91790"
-    ],
     "mapApproximateLabel": "Approximate location",
     "mapArea": "West Covina, California"
   },

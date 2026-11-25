@@ -381,4 +381,49 @@ describe('Shared public page shell', () => {
     }
     assert.deepEqual(localeChanges, ['sw', 'sw', 'en', 'en']);
   });
+
+  test('keeps the localized chrome, main landmark and skip link wired to each page', async () => {
+    const PublicHeader = () => null;
+    const PublicFooter = () => null;
+    const { PublicPageShell } = await loadPublicComponent('components/public/page-shell.tsx', {
+      'server-only': {},
+      './header': { PublicHeader },
+      './footer': { PublicFooter },
+      './page-shell.css': {},
+    });
+
+    for (const locale of ['en', 'sw']) {
+      const publicLabels = {
+        header: { home: 'Home label' },
+        navigation: { home: 'Home', blog: 'Blog', help: 'Help' },
+        footer: { Accessibility: { skipToContent: 'Skip to content' } },
+      };
+      for (const currentPage of ['about', 'help', 'blog']) {
+        const headingId = currentPage + '-heading';
+        const heading = jsxRuntime.jsx('h1', { id: headingId, tabIndex: -1 });
+        const shell = PublicPageShell({
+          locale, currentPage, headingId, labels: publicLabels, className: 'page',
+          mainClassName: 'content', footerClassName: 'footer-tone', children: heading,
+        });
+        const [skip, header, main, footer] = shell.props.children;
+        assert.equal(shell.props.className, 'public-page public-page-shell public-wallpaper-scope page');
+        assert.equal(skip.props.href, '#' + headingId);
+        assert.equal(skip.props.children, publicLabels.footer.Accessibility.skipToContent);
+        assert.equal(header.type, PublicHeader);
+        assert.equal(header.props.howItWorksHref, '/' + locale + '#welcome-begin');
+        assert.equal(header.props.appearance, 'surface');
+        assert.equal(main.type, 'main');
+        assert.equal(main.props['aria-labelledby'], headingId);
+        assert.equal(main.props.className, 'content');
+        assert.equal(main.props.children, heading);
+        assert.equal(footer.type, PublicFooter);
+        assert.equal(footer.props.homeHref, '/' + locale);
+        assert.equal(footer.props.className, 'footer-tone');
+        for (const component of [header, footer]) {
+          assert.equal(component.props.currentLocale, locale);
+          assert.equal(component.props.currentPage, currentPage);
+        }
+      }
+    }
+  });
 });
