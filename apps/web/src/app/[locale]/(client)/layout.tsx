@@ -12,6 +12,8 @@ export default async function ClientLayout({ children, params }: {
   const [origin, settings] = await Promise.all([requireOnboardingOrigin(), clientAccountPageSettings(params)]);
   const authenticationMessages = await getAuthenticationMessages(settings.locale);
   return <ClientAccountProvider origin={origin} {...settings} authenticationMessages={authenticationMessages}>
-    <ClientAccountFrame>{children}</ClientAccountFrame>
+    <ClientAccountFrame intakePresentation={process.env.JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED === 'true' ? 'questions-only' : undefined}>
+      {children}
+    </ClientAccountFrame>
   </ClientAccountProvider>;
 }

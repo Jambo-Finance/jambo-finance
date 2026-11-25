@@ -9,6 +9,9 @@ const developmentSignupEmails = new Set([
   'codex+founder1@placeq.com',
   'codex+founder2@placeq.com',
   'codex+user@placeq.com',
+  'codex+user1@placeq.com',
+  'codex+user2@placeq.com',
+  'codex+user3@placeq.com',
   'codex+staff@placeq.com',
 ]);
 
@@ -18,7 +21,7 @@ export function requireDevelopmentSignupEmail(path: string, body: unknown): void
   const email = body !== null && typeof body === 'object' && !Array.isArray(body)
     && 'email' in body ? body.email : undefined;
 
-  // Better Auth 1.7.11 lowercases email but neither trims it nor removes plus
+  // Better Auth lowercases email but neither trims it nor removes plus
   // aliases. Exact membership therefore has the same normalization boundary.
   if (typeof email === 'string' && developmentSignupEmails.has(email.toLowerCase())) return;
 

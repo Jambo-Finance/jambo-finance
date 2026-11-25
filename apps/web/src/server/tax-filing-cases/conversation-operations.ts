@@ -23,8 +23,9 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
       // concurrent calls and hosts that supply no additional resource policy.
       viewerUserId = binding.userId;
     };
-    const captureReadViewer: TaxFilingCaseStaffReadAccess | undefined = lockRead && (async (transaction, binding) => {
-      const assertCurrent = await lockRead(transaction, binding);
+    const captureReadViewer: TaxFilingCaseStaffReadAccess | undefined = lockRead && (async (transaction, binding, onInitialStatus) => {
+      // No wait follows acquisition, so its immediate proof can reach lockActor.
+      const assertCurrent = await lockRead(transaction, binding, onInitialStatus);
       viewerUserId = binding.userId;
       return assertCurrent;
     });
@@ -40,7 +41,7 @@ export function createCaseConversationOperations(headers: Headers, policy: TaxFi
       signal.throwIfAborted();
       return viewed(async requestPolicy => ({
         workspace: await readTaxFilingCaseConversation(requestHeaders, input, requestPolicy),
-      }));
+      }), lockStaffReadAccess);
     },
     async readNewMessages(input, signal) {
       signal.throwIfAborted();

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { access, readFile } from 'node:fs/promises';
+import { randomUUID, createHash } from 'node:crypto';
+import { access, readFile, link, mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
-import path from 'node:path';
+import path, { join } from 'node:path';
 import process from 'node:process';
 import test, { describe } from 'node:test';
-import { clearTimeout, setTimeout } from 'node:timers';
+import { clearTimeout, setImmediate, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
@@ -35,7 +35,7 @@ if (mode) {
   process.exit(process.exitCode ?? 0);
 }
 
-const { Headers } = globalThis;
+const { Headers, AbortController, AbortSignal } = globalThis;
 
 async function createCaseServiceFixture(t) {
   const fixture = await createFixture({ workspace: true });
@@ -1028,6 +1028,11 @@ describe('Preparation pickup rehearsal', () => {
     const { fixture, pool, runtime } = await createCaseServiceFixture(t);
     const draft = await readFile(new URL('../../migrations/drafts/tax-filing-case-preparation.sql', import.meta.url), 'utf8');
     await pool.query(draft);
+    const generalSupportMigration = await readFile(new URL('../../migrations/0011_general_support.sql', import.meta.url), 'utf8');
+    const generalSupportApproval = generalSupportMigration.split('--> statement-breakpoint').map(statement => statement.trim())
+      .filter(statement => /^(?:CREATE|ALTER) TABLE "general_support_staff_access"\s/.test(statement));
+    assert.equal(generalSupportApproval.length, 2);
+    for (const statement of generalSupportApproval) await pool.query(statement);
     const service = 'server/tax-filing-cases/preparation-pickup';
     const handler = 'server/tax-filing-cases/preparation-handler';
     const pilot = 'server/tax-filing-cases/preparation-pilot';
@@ -1047,6 +1052,17 @@ describe('Preparation pickup rehearsal', () => {
         'tax-filing-cases', 'tax-filing-case-preparation'].map(name => `database/${name}`),
     ], dependencies);
     const { readPreparationQueue, readPreparationTransferCandidates, mutatePreparationPickup } = load(service);
+    const transportOrigin = runtime.caseRequestOrigin;
+    const run = load(handler).createPreparationRequestHandler({ origin: transportOrigin });
+    function postPreparation(actor, payload, overrides = {}) {
+      const headers = new Headers(actor.headers);
+      headers.set('host', new URL(transportOrigin).host);
+      headers.set('content-type', 'application/json');
+      for (const [key, value] of Object.entries(overrides)) headers.set(key, value);
+      return run(new globalThis.Request(`${transportOrigin}/api/staff-workspace/preparation`, {
+        method: 'POST', headers, body: JSON.stringify(payload),
+      }));
+    }
 
     const scope = 'synthetic-return-profile-and-location';
     async function person({ role, level, fullName, scopeKey = scope, support = false, additionalSession = false,
@@ -1429,9 +1445,9 @@ describe('Preparation pickup rehearsal', () => {
       const { id } = await pick(owner, caseId);
       const rowFor = async actor => (await read(actor)).assigned.find(row => row.caseId === caseId);
       assert.deepEqual(await rowFor(guide), { caseId, taxYear: 2026, assignmentId: id,
-        responsiblePreparer: named(owner), contributors: [], canJoin: true, canTakeOver: false, canReassign: false });
+        responsiblePreparer: named(owner), contributors: [], canJoin: true, canTakeOver: false, canReassign: false, pendingTransfer: null });
       assert.deepEqual(await rowFor(operations), { caseId, taxYear: 2026, assignmentId: id,
-        responsiblePreparer: named(owner), contributors: [], canJoin: false, canTakeOver: false, canReassign: true });
+        responsiblePreparer: named(owner), contributors: [], canJoin: false, canTakeOver: false, canReassign: true, pendingTransfer: null });
       assert.deepEqual((await read(owner)).assigned ?? [], []);
       assert.equal(find((await read(owner)).mine, id)?.state, 'assigned');
       assert.equal(await rowFor(otherAdmin), undefined);
@@ -1491,8 +1507,8 @@ describe('Preparation pickup rehearsal', () => {
       const eligible = await transferCandidates(caseOps, taken.id);
       assert.deepEqual(eligible.viewer, viewer(caseOps));
       assert.equal(eligible.assignmentId, taken.id);
-      assert.deepEqual(eligible.candidates.find(row => row.userId === target.userId), named(target));
-      assert.deepEqual(eligible.candidates.find(row => row.userId === former.userId), named(former));
+      assert.deepEqual(eligible.candidates.find(row => row.userId === target.userId), { ...named(target), level: 'senior' });
+      assert.deepEqual(eligible.candidates.find(row => row.userId === former.userId), { ...named(former), level: 'senior' });
       assert.ok(!eligible.candidates.some(row => row.userId === admin.userId));
       const command = assignmentCommand(caseOps, taken.id, { targetUserId: target.userId });
       const moved = await mutatePreparationPickup(caseOps.headers, 'reassign', command);
@@ -1525,9 +1541,9 @@ describe('Preparation pickup rehearsal', () => {
     });
 
     await t.test('transfers recheck current recipient eligibility, capacity, case and native Admin session', async () => {
-      const [former, admin, busy, junior, differentScope, revoked, stale, unprovenAdmin, target] = await Promise.all([
+      const [former, admin, busy, differentScope, revoked, stale, unprovenAdmin, target] = await Promise.all([
         person({ role: 'staff', level: 'senior' }), person({ role: 'admin', additionalSession: true }),
-        person({ role: 'staff', level: 'senior' }), person({ role: 'staff', level: 'junior' }),
+        person({ role: 'staff', level: 'senior' }),
         person({ role: 'staff', level: 'senior', scopeKey: 'other-fixture-scope' }),
         person({ role: 'staff', level: 'senior' }), person({ role: 'staff', level: 'senior' }),
         person({ role: 'admin', level: 'senior', founderEvidence: false }),
@@ -1541,7 +1557,7 @@ describe('Preparation pickup rehearsal', () => {
       await pool.query(`UPDATE staff_workspace_membership SET state='revoked', revision=revision+1 WHERE user_id=$1`, [revoked.userId]);
       await pool.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [stale.userId]);
       const candidates = await transferCandidates(admin, id);
-      const deniedRecipients = [busy, junior, differentScope, revoked, stale, unprovenAdmin];
+      const deniedRecipients = [busy, differentScope, revoked, stale, unprovenAdmin];
       for (const person of deniedRecipients) {
         assert.ok(!candidates.candidates.some(row => row.userId === person.userId));
         await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign',
@@ -1562,6 +1578,165 @@ describe('Preparation pickup rehearsal', () => {
       await assert.rejects(() => mutatePreparationPickup(admin.headers, 'reassign', command), { statusCode: 401 });
       assert.deepEqual((await outcomes(caseId)).map(row => [row.id, row.endedAt]), [[id, null]]);
       assert.deepEqual(await assignmentActions(caseId, 'reassign'), []);
+    });
+
+    await t.test('a junior transfer reserves the recipient slot and keeps the current preparer until designated approval', async () => {
+      const caseScope = 'synthetic-junior-reassignment';
+      const [former, junior, competingAdmin] = await Promise.all([
+        person({ role: 'staff', level: 'senior', scopeKey: caseScope, fullName: 'Synthetic Current Preparer' }),
+        person({ role: 'staff', level: 'junior', scopeKey: caseScope, fullName: 'Synthetic Junior Nominee' }),
+        person({ role: 'admin', level: 'senior', scopeKey: caseScope }),
+      ]);
+      const caseId = await seedCase({ scopeKey: caseScope }), otherCase = await seedCase({ scopeKey: caseScope });
+      const current = await pick(former, caseId);
+      await pool.query("UPDATE tax_filing_case SET workflow_state='PREP_IN_PROGRESS' WHERE id=$1", [caseId]);
+      const options = await transferCandidates(operations, current.id);
+      assert.deepEqual(options.candidates.find(row => row.userId === junior.userId), { ...named(junior), level: 'junior' });
+      const request = assignmentCommand(operations, current.id, { targetUserId: junior.userId });
+      const pending = await mutatePreparationPickup(operations.headers, 'reassign', request);
+      assert.equal(pending.state, 'pending');
+      assert.deepEqual(await mutatePreparationPickup(operations.headers, 'reassign', request), pending);
+      assert.equal((await assignmentActions(caseId, 'reassign')).length, 1);
+      const approval = find((await read(primary)).approvals, pending.id);
+      assert.equal(approval?.sourceAssignmentId, current.id);
+      assert.equal(approval.requesterName, junior.fullName);
+      const assigned = (await read(operations)).assigned.find(row => row.assignmentId === current.id);
+      assert.deepEqual(assigned?.responsiblePreparer, named(former));
+      assert.deepEqual(assigned?.pendingTransfer, { id: pending.id, fullName: junior.fullName, expiresAt: approval.expiresAt });
+      assert.equal(assigned.canReassign, false);
+      assert.equal((await read(competingAdmin)).assigned.find(row => row.assignmentId === current.id)?.pendingTransfer, null);
+      assert.equal(find((await read(junior)).mine, pending.id)?.state, 'pending');
+      assert.equal((await read(junior)).available.length, 0);
+      assert.equal(find(await outcomes(caseId), current.id)?.endedAt, null);
+      await assert.rejects(() => pick(junior, otherCase), { statusCode: 409 });
+      await assert.rejects(() => decide(operations, 'approve', pending.id), { statusCode: 403 });
+      await assert.rejects(() => mutatePreparationPickup(competingAdmin.headers, 'takeOver',
+        assignmentCommand(competingAdmin, current.id)), { statusCode: 409 });
+
+      const approvalKey = randomUUID();
+      await pool.query(`ALTER TABLE tax_filing_preparation_action ADD CONSTRAINT d019_test_junior_transfer_audit_failure
+        CHECK(request_id <> '${approvalKey}'::uuid)`);
+      try {
+        await assert.rejects(() => decide(primary, 'approve', pending.id, approvalKey), { statusCode: 503 });
+        assert.equal(find(await outcomes(caseId), current.id)?.endedAt, null);
+        assert.equal(find(await outcomes(caseId), pending.id)?.state, 'pending');
+      } finally {
+        await pool.query('ALTER TABLE tax_filing_preparation_action DROP CONSTRAINT d019_test_junior_transfer_audit_failure');
+      }
+      const approved = await decide(primary, 'approve', pending.id, approvalKey);
+      assert.equal(approved.state, 'assigned');
+      assert.deepEqual(await decide(primary, 'approve', pending.id, approvalKey), approved);
+      const rows = await outcomes(caseId);
+      assert.ok(find(rows, current.id)?.endedAt instanceof Date);
+      assert.deepEqual(rows.filter(row => row.endedAt === null && row.state === 'assigned').map(row => row.workerId), [junior.userId]);
+      assert.deepEqual((await read(operations)).assigned.find(row => row.assignmentId === pending.id)?.responsiblePreparer, named(junior));
+      assert.ok((await read(former)).available.some(row => row.caseId === otherCase));
+      assert.deepEqual((await actions(pending.id)).map(action => action.operation), ['reassign', 'approve']);
+    });
+
+    await t.test('approving senior preparation access preserves a pending transfer until its designated Admin approves', async () => {
+      const caseScope = 'synthetic-preparation-access-review';
+      const [incumbent, junior, expired, reviewer, designated] = await Promise.all([
+        person({ role: 'staff', level: 'senior', scopeKey: caseScope, fullName: 'Synthetic Incumbent Preparer' }),
+        person({ role: 'staff', level: 'junior', scopeKey: caseScope, fullName: 'Synthetic Review Candidate' }),
+        person({ role: 'staff', level: 'junior', scopeKey: caseScope }),
+        person({ role: 'admin', additionalSession: true }),
+        person({ role: 'admin', fullName: 'Synthetic Designated Admin' }),
+      ]);
+      const caseId = await seedCase({ scopeKey: caseScope, primaryApprover: designated, operationsAdmin: reviewer });
+      const { id: assignmentId } = await pick(incumbent, caseId);
+      const transfer = await mutatePreparationPickup(reviewer.headers, 'reassign',
+        assignmentCommand(reviewer, assignmentId, { targetUserId: junior.userId }));
+      const reference = 'SYNTHETIC-TP-026', worksite = 'Synthetic office';
+      async function evidence(target, hours) {
+        const { rows: [row] } = await pool.query(`INSERT INTO tax_filing_preparation_access_review
+          (id,user_id,membership_revision,scope_key,reference,worksite,expires_at)
+          VALUES($1,$2,1,$3,$4,$5,clock_timestamp()+$6::integer*interval '1 hour')
+          RETURNING id,expires_at AS "expiresAt"`,
+        [randomUUID(), target.userId, caseScope, reference, worksite, hours]);
+        return { id: row.id, expiresAt: row.expiresAt.toISOString() };
+      }
+      const review = await evidence(junior, 12);
+      const expiredReview = await evidence(expired, -1);
+      const input = { targetUserId: junior.userId, ...expected(reviewer) };
+      const { data: adminAccess } = await (await postPreparation(reviewer, { operation: 'memberAccess',
+        input: { ...input, targetUserId: reviewer.userId } })).json();
+      assert.deepEqual(adminAccess.preparation, { level: 'senior', scopeKey: null });
+      assert.equal(adminAccess.review, null);
+      const { data: before } = await (await postPreparation(reviewer, { operation: 'memberAccess', input })).json();
+      assert.deepEqual(before.preparation, { level: 'junior', scopeKey: caseScope });
+      assert.deepEqual(before.review, { ...review, reference, worksite, approvedAt: null });
+      assert.equal(before.generalSupport, false);
+      assert.deepEqual(before.pendingTransfer, { caseId, taxYear: 2026, responsiblePreparerName: incumbent.fullName,
+        approverName: designated.fullName, expiresAt: (await read(designated)).approvals.find(row => row.id === transfer.id).expiresAt });
+      const { data: unrelated } = await (await postPreparation(otherAdmin,
+        { operation: 'memberAccess', input: { ...input, ...expected(otherAdmin) } })).json();
+      assert.equal(unrelated.pendingTransfer, null);
+
+      const approval = { operation: 'approveMemberAccess', input: { ...input, reviewId: review.id, requestId: randomUUID() } };
+      const wrongViewer = await postPreparation(reviewer.otherSession, approval);
+      assert.equal(wrongViewer.status, 409);
+      assert.equal((await postPreparation(junior, { ...approval, input: { ...approval.input, ...expected(junior) } })).status, 403);
+      assert.equal((await postPreparation(reviewer, { ...approval,
+        input: { ...approval.input, targetUserId: expired.userId, reviewId: expiredReview.id } })).status, 409);
+      assert.equal((await postPreparation(reviewer, { ...approval,
+        input: { ...approval.input, reviewId: randomUUID() } })).status, 409);
+      const { rows: unapproved } = await pool.query('SELECT DISTINCT level FROM tax_filing_preparation_worker WHERE user_id=ANY($1::text[])',
+        [[junior.userId, expired.userId]]);
+      assert.deepEqual(unapproved, [{ level: 'junior' }]);
+
+      const approvals = await Promise.all([postPreparation(reviewer, approval), postPreparation(reviewer, approval)]);
+      for (const response of approvals) {
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      }
+      const [{ data: promoted }, replay] = await Promise.all(approvals.map(response => response.json()));
+      assert.deepEqual(replay, { data: promoted });
+      assert.deepEqual(promoted, { ...before, preparation: { level: 'senior', scopeKey: caseScope },
+        review: { ...before.review, approvedAt: promoted.review.approvedAt } });
+      assert.ok(Number.isFinite(Date.parse(promoted.review.approvedAt)));
+      const rebound = await postPreparation(reviewer.otherSession, { ...approval,
+        input: { ...approval.input, ...expected(reviewer.otherSession) } });
+      assert.equal(rebound.status, 409);
+      assert.deepEqual(await rebound.json(), { code: 'REQUEST_KEY_REUSED' });
+      const { rows: recorded } = await pool.query(`SELECT approved_by_user_id,approved_by_session_id,approval_request_id
+        FROM tax_filing_preparation_access_review WHERE approved_at IS NOT NULL AND id=ANY($1::uuid[])`, [[review.id, expiredReview.id]]);
+      assert.deepEqual(recorded, [{ approved_by_user_id: reviewer.userId, approved_by_session_id: reviewer.sessionId,
+        approval_request_id: approval.input.requestId }]);
+      assert.equal(find(await outcomes(caseId), assignmentId)?.endedAt, null);
+      assert.equal(find(await outcomes(caseId), transfer.id)?.state, 'pending');
+      assert.equal(find((await read(designated)).approvals, transfer.id)?.state, 'pending');
+      await assert.rejects(() => decide(reviewer, 'approve', transfer.id), { statusCode: 403 });
+      assert.equal((await decide(designated, 'approve', transfer.id)).state, 'assigned');
+      assert.deepEqual((await outcomes(caseId)).filter(row => row.state === 'assigned' && row.endedAt === null)
+        .map(row => row.workerId), [junior.userId]);
+    });
+
+    await t.test('declined, expired and out-of-stage junior transfers preserve the existing assignment', async () => {
+      const caseScope = 'synthetic-junior-transfer-ending';
+      const [former, junior] = await Promise.all([
+        person({ role: 'staff', level: 'senior', scopeKey: caseScope }),
+        person({ role: 'staff', level: 'junior', scopeKey: caseScope }),
+      ]);
+      const caseId = await seedCase({ scopeKey: caseScope });
+      const current = await pick(former, caseId);
+      const request = () => mutatePreparationPickup(operations.headers, 'reassign',
+        assignmentCommand(operations, current.id, { targetUserId: junior.userId }));
+      const declined = await request();
+      assert.equal((await decide(primary, 'decline', declined.id)).state, 'declined');
+      const expired = await request();
+      await setHoldAge(expired.id, 24 * 60 + 1);
+      assert.ok(!find((await read(primary)).approvals, expired.id));
+      const stale = await request();
+      assert.equal(find(await outcomes(caseId), expired.id)?.state, 'expired');
+      await pool.query("UPDATE tax_filing_case SET workflow_state='QA_REVIEW' WHERE id=$1", [caseId]);
+      assert.ok(!find((await read(primary)).approvals, stale.id));
+      const result = await runtime.observe(() => decide(primary, 'approve', stale.id)).done;
+      if (result.ok) assert.equal(result.value.state, 'ineligible');
+      else assert.equal(result.error.statusCode, 409);
+      const rows = await outcomes(caseId);
+      assert.equal(find(rows, current.id)?.endedAt, null);
+      assert.deepEqual(rows.filter(row => row.state === 'assigned').map(row => row.id), [current.id]);
     });
 
     await t.test('a failed transfer audit preserves the old assignment and competing transfers cannot replace the winner', async () => {
@@ -1605,17 +1780,7 @@ describe('Preparation pickup rehearsal', () => {
 
       const actor = await person({ role: 'staff', level: 'senior' });
       const caseId = await seedCase();
-      const transportOrigin = runtime.caseRequestOrigin;
-      const run = load(handler).createPreparationRequestHandler({ origin: transportOrigin });
-      function post(payload, overrides = {}) {
-        const headers = new Headers(actor.headers);
-        headers.set('host', new URL(transportOrigin).host);
-        headers.set('content-type', 'application/json');
-        for (const [key, value] of Object.entries(overrides)) headers.set(key, value);
-        return run(new globalThis.Request(`${transportOrigin}/api/staff-workspace/preparation`, {
-          method: 'POST', headers, body: JSON.stringify(payload),
-        }));
-      }
+      const post = (payload, overrides) => postPreparation(actor, payload, overrides);
       const input = { caseId, requestId: randomUUID() };
       const body = { operation: 'pickup', input: { ...input, ...expected(actor) } };
       assert.equal((await post(body, { 'sec-fetch-site': 'cross-site' })).status, 403);
@@ -1634,6 +1799,538 @@ describe('Preparation pickup rehearsal', () => {
       assert.equal((await outcomes(caseId)).length, 1);
     });
     t.diagnostic(`Owned socket-only fixture ${fixture.directory}; actual preparation services and native Staff admission, no delivery transport.`);
+  });
+});
+
+describe('Guided intake persistence', () => {
+  test('local guided intake persists authorized answers and receipt snapshots', { timeout: 120_000 }, async t => {
+    const { createGuidedIntakeFixture, createIntakeRuntime } = await import('./tax-filing-case-intake-fixture.mjs');
+    const fixture = await createGuidedIntakeFixture();
+    const owner = fixture.pool, pool = fixture.runtimePool;
+    let runtime;
+    t.after(async () => {
+      runtime?.close();
+      await fixture.close();
+      await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+    });
+    const environment = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true',
+      JAMBO_LOCAL_GUIDED_INTAKE_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
+      DATABASE_URL: `postgresql://${pool.options.user}@localhost:${owner.options.port}/postgres?host=${encodeURIComponent(fixture.directory)}`,
+      CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'false' };
+    const documents = new Map();
+    const reviewFacts = new Map();
+    const gateIds = ['identity', 'consent', 'file-safety', 'failed-upload', 'documents'];
+    const readyFacts = (files = []) => ({ checklistVersion: 'guided-local-v1',
+      requirements: [{ id: 'synthetic-w2', kind: 'w2', sourceId: 'synthetic-employer',
+        status: files.length ? 'complete' : 'missing', versionIds: files.slice(0, 1).map(file => file.versionId) }],
+      questions: [], gates: gateIds.map(id => ({ id, status: 'ready' })) });
+    const documentKey = (id, userId) => `${id}:${userId}`;
+    runtime = await createIntakeRuntime(pool, { fixtureOwnerPool: owner, guided: { environment,
+      resolveDocuments: async ({ taxFilingCaseId, userId }) => documents.get(documentKey(taxFilingCaseId, userId)) ?? [],
+      resolveReview: async ({ intake, userId, files }) => globalThis.structuredClone(
+        reviewFacts.get(documentKey(intake.taxFilingCaseId, userId)) ?? readyFacts(files)) } });
+
+    async function person() {
+      const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
+      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [actor.userId, authenticator, recovery]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), actor.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      return actor;
+    }
+    const base = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1 };
+    function guided() {
+      const employerId = randomUUID(), businessId = randomUUID();
+      return { hasDependents: 'yes', qualifyingPerson: 'child', homeCosts: 'yes',
+        dependents: [{ id: randomUUID(), name: 'Synthetic Dependent', relationship: 'child', birthDate: '2010-06-15',
+          monthsAtHome: 12, fullTimeStudent: 'yes', disabled: 'no', selfSupport: 'no', filerSupport: 'yes',
+          jointReturn: 'no', otherClaimant: 'unsure' }],
+        wages: 'yes', employers: [{ id: employerId, name: 'Synthetic Employer' }], business: 'yes',
+        businesses: [{ id: businessId, name: 'Synthetic Business', activity: 'Synthetic services', payment: 'mixed',
+          has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'unsure' }],
+        has1099Forms: 'yes', forms1099: [{ id: randomUUID(), type: '1099-nec', payer: 'Synthetic Payer', businessId }] };
+    }
+    const saveInput = (taxFilingCaseId, expectedRevision, answers, requestId = randomUUID()) =>
+      ({ taxFilingCaseId, expectedRevision, answers, requestId });
+    function request(actor, operation, input, body) {
+      const origin = runtime.caseRequestOrigin;
+      const headers = new Headers(actor?.headers);
+      headers.set('origin', origin); headers.set('host', new URL(origin).host);
+      headers.set('content-type', 'application/json'); headers.set('sec-fetch-site', 'same-origin');
+      return new globalThis.Request(`${origin}/api/account/intake`, { method: 'POST', headers,
+        body: body ?? JSON.stringify({ operation, input }) });
+    }
+    async function api(actor, operation, input, status = 200, body) {
+      const response = await runtime.guidedIntakeHandler(request(actor, operation, input, body));
+      assert.equal(response.status, status);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      const result = await response.json();
+      if (status === 200) {
+        assert.equal(result.data.viewerUserId, actor.userId);
+        return result.data;
+      }
+      return result;
+    }
+    function ordinary(actor, operation, input) {
+      const original = request(actor, operation, input), headers = new Headers(original.headers);
+      const host = new URL(runtime.caseRequestOrigin).host;
+      headers.set('x-forwarded-host', host); headers.set('x-forwarded-proto', 'https');
+      headers.set('x-forwarded-port', '443'); headers.set('x-forwarded-for', '203.0.113.8');
+      headers.set('x-real-ip', '203.0.113.8');
+      return runtime.intakeRoute.POST(new globalThis.Request(original, { headers }));
+    }
+    const read = (actor, id) => api(actor, 'read', { taxFilingCaseId: id });
+    async function newDraft(actor) {
+      return (await api(actor, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() })).intake;
+    }
+    const review = (actor, id) => api(actor, 'review', { taxFilingCaseId: id });
+    const sendInput = (review, requestId = randomUUID()) => ({ taxFilingCaseId: review.taxFilingCaseId,
+      expectedRevision: review.revision, reviewToken: review.reviewToken, requestId, confirmed: true });
+    function documentReceipt(fields = {}) {
+      const versionId = randomUUID();
+      return { versionId, receipt: { documentId: 'a'.repeat(64), versionId, sha256: 'b'.repeat(64), sizeBytes: 1024,
+        state: 'received' }, kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
+        caption: null, contentType: 'application/pdf', ...fields };
+    }
+    async function persisted(id) {
+      return (await owner.query(`SELECT
+        (SELECT to_jsonb(i) FROM tax_filing_case_intake i WHERE tax_filing_case_id=$1) AS intake,
+        (SELECT to_jsonb(g) FROM tax_filing_case_guided_intake g WHERE tax_filing_case_id=$1) AS guided,
+        (SELECT count(*)::int FROM tax_filing_case_intake_command WHERE tax_filing_case_id=$1) AS commands,
+        (SELECT count(*)::int FROM tax_filing_case_guided_intake_command g JOIN tax_filing_case_intake_command c
+          ON c.actor_user_id=g.actor_user_id AND c.request_id=g.request_id WHERE c.tax_filing_case_id=$1) AS guided_commands,
+        (SELECT count(*)::int FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1) AS handoffs,
+        (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits`, [id])).rows[0];
+    }
+
+    await t.test('guided capability requires the private local fixture and ordinary Intake stays on its legacy contract', async () => {
+      const load = await loadSources(['database/authentication', 'database/staff-access', 'database/tax-filing-cases',
+        'database/tax-filing-case-intake', 'database/tax-filing-case-guided-intake',
+        'features/client-account/intake-contracts', 'features/client-account/intake-review-model',
+        'features/client-account/intake-flow-model', 'features/client-account/residence-states',
+        'server/tax-filing-cases/intake-guided'], new Map());
+      const { createLocalGuidedIntakeAdapter } = load('server/tax-filing-cases/intake-guided');
+      for (const patch of [{ NODE_ENV: 'production' }, { JAMBO_LOCAL_AUTH_ENABLED: 'false' },
+        { JAMBO_LOCAL_GUIDED_INTAKE_ENABLED: 'false' }, { CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' },
+        { GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'true' }, { CASE_SUPPORT_QUEUE_NOTICE_ENABLED: undefined },
+        { BETTER_AUTH_URL: 'https://external.example.test' }]) {
+        assert.throws(() => createLocalGuidedIntakeAdapter({ environment: { ...environment, ...patch },
+          resolveDocuments: async () => [] }));
+      }
+      const actor = await person();
+      const created = await ordinary(actor, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+      assert.equal(created.status, 200);
+      const { data: legacy } = await created.json(), id = legacy.intake.taxFilingCaseId;
+      const command = saveInput(id, legacy.intake.revision, { ...base, guided: guided() });
+      for (const [operation, input] of [['save', command], ['review', { taxFilingCaseId: id }],
+        ['send-review', { taxFilingCaseId: id, expectedRevision: legacy.intake.revision,
+          reviewToken: 'a'.repeat(64), requestId: randomUUID(), confirmed: true }]]) {
+        const observed = runtime.observe(() => ordinary(actor, operation, input));
+        const outcome = await observed.done;
+        assert.equal(outcome.ok, true, outcome.error?.message);
+        assert.equal(outcome.value.status, 400);
+        assert.deepEqual(await outcome.value.json(), { code: 'INVALID_REQUEST' });
+        assert.deepEqual(observed.queries, []);
+      }
+      const saved = await api(actor, 'save', command);
+      for (const operation of ['read', 'open']) {
+        const response = await ordinary(actor, operation, operation === 'read' ? { taxFilingCaseId: id } : { exactTaxFilingCaseId: id });
+        assert.equal(response.status, 200);
+        const { data } = await response.json();
+        assert.deepEqual(data.intake.answers, base);
+        assert.equal(data.intake.revision, saved.intake.revision);
+        assert.equal(Object.hasOwn(data.intake, 'documentReceipts'), false);
+      }
+      assert.deepEqual((await read(actor, id)).intake.answers.guided, command.answers.guided);
+    });
+
+    await t.test('complete and partial guided answers retain source IDs, hidden rows and authoritative document receipts', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const created = await persisted(id);
+      assert.deepEqual(initial.documentReceipts, []);
+      assert.deepEqual(created.guided, { tax_filing_case_id: id, guided_answers: null, document_receipts: [] });
+      assert.equal(created.commands, 1);
+      assert.equal(created.guided_commands, 1);
+      const complete = { ...base, guided: guided() };
+      const receipt = documentReceipt({ source: { type: 'employer', id: complete.guided.employers[0].id, record: 'w2' } });
+      documents.set(documentKey(id, actor.userId), [receipt]);
+      const saved = await api(actor, 'save', saveInput(id, initial.revision, complete));
+      assert.deepEqual(saved.intake.answers, complete);
+      assert.deepEqual(saved.intake.documentReceipts, [receipt]);
+      assert.deepEqual((await read(actor, id)).intake, saved.intake);
+      const hidden = { ...complete, guided: { ...complete.guided, hasDependents: 'no', wages: 'unsure', business: 'no', has1099Forms: 'unsure' } };
+      const next = await api(actor, 'save', saveInput(id, saved.intake.revision, hidden));
+      assert.deepEqual(next.intake.answers, hidden);
+      assert.deepEqual(next.intake.documentReceipts, [receipt]);
+      const reopened = await api(actor, 'open', { exactTaxFilingCaseId: id });
+      assert.equal(reopened.kind, 'selected');
+      assert.deepEqual(reopened.intake, next.intake);
+      const partialActor = await person(), partial = await newDraft(partialActor);
+      const incomplete = { ...base, guided: { wages: 'yes', employers: [{ id: randomUUID(), name: '' }],
+        dependents: [{ id: randomUUID(), name: '', birthDate: 'unsure', monthsAtHome: 'unsure' }],
+        has1099Forms: 'yes', forms1099: [{ id: randomUUID(), businessId: randomUUID() }] } };
+      assert.deepEqual((await api(partialActor, 'save', saveInput(partial.taxFilingCaseId, partial.revision, incomplete))).intake.answers,
+        incomplete);
+      const stored = await persisted(id);
+      assert.deepEqual(stored.guided.guided_answers, hidden.guided);
+      assert.deepEqual(stored.guided.document_receipts, [receipt]);
+    });
+
+    await t.test('explicit local adoption preserves an ordinary draft and never rebuilds missing retained state', async () => {
+      const actor = await person(), create = { taxYear: 2026, requestId: randomUUID() };
+      const createdResponse = await ordinary(actor, 'create-or-resume', create);
+      assert.equal(createdResponse.status, 200);
+      const { data: created } = await createdResponse.json(), id = created.intake.taxFilingCaseId;
+      const savedResponse = await ordinary(actor, 'save', saveInput(id, created.intake.revision, base));
+      assert.equal(savedResponse.status, 200);
+      const { data: saved } = await savedResponse.json();
+      const before = await persisted(id);
+      assert.equal(before.guided, null);
+      assert.equal(before.guided_commands, 0);
+      const adopt = { taxYear: 2026, requestId: randomUUID() };
+      const adopted = await api(actor, 'create-or-resume', adopt);
+      assert.deepEqual(adopted.intake.answers, base);
+      assert.equal(adopted.intake.revision, saved.intake.revision);
+      assert.deepEqual(adopted.intake.documentReceipts, []);
+      const current = await persisted(id);
+      assert.deepEqual(current.intake, before.intake);
+      assert.deepEqual(current.guided, { tax_filing_case_id: id, guided_answers: null, document_receipts: [] });
+      assert.equal(current.commands, before.commands + 1);
+      assert.equal(current.guided_commands, 1);
+      assert.deepEqual(await api(actor, 'create-or-resume', adopt), adopted);
+      assert.deepEqual(await persisted(id), current);
+      const command = saveInput(id, adopted.intake.revision, { ...base, guided: guided() });
+      const reviewed = await api(actor, 'save', command);
+      assert.deepEqual(await api(actor, 'save', command), reviewed);
+      const afterSave = await persisted(id);
+      assert.deepEqual(await api(actor, 'create-or-resume', adopt), adopted);
+      assert.deepEqual(await persisted(id), afterSave);
+      await owner.query('DELETE FROM tax_filing_case_guided_intake WHERE tax_filing_case_id=$1', [id]);
+      const damaged = await persisted(id);
+      await api(actor, 'read', { taxFilingCaseId: id }, 503);
+      await api(actor, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() }, 503);
+      await api(actor, 'save', saveInput(id, reviewed.intake.revision, base), 503);
+      assert.deepEqual(await persisted(id), damaged);
+    });
+
+    await t.test('canonical guided retries preserve frozen answers and documents after later saves and legacy omitted-guided edits', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const value = { ...base, guided: guided() }, firstDocument = documentReceipt();
+      documents.set(documentKey(id, actor.userId), [firstDocument]);
+      const command = saveInput(id, initial.revision, value);
+      const first = await api(actor, 'save', command);
+      const secondDocument = documentReceipt();
+      secondDocument.receipt.documentId = 'c'.repeat(64);
+      secondDocument.receipt.sha256 = 'd'.repeat(64);
+      documents.set(documentKey(id, actor.userId), [firstDocument, secondDocument]);
+      const later = await api(actor, 'save', saveInput(id, first.intake.revision, { ...value,
+        guided: { ...value.guided, homeCosts: 'unsure' } }));
+      assert.deepEqual(later.intake.documentReceipts, [firstDocument, secondDocument]);
+      function reverseKeys(value) {
+        if (Array.isArray(value)) return value.map(reverseKeys);
+        return value && typeof value === 'object'
+          ? Object.fromEntries(Object.entries(value).reverse().map(([key, entry]) => [key, reverseKeys(entry)])) : value;
+      }
+      const beforeReplay = await persisted(id);
+      assert.deepEqual(await api(actor, 'save', reverseKeys(command)), first);
+      assert.deepEqual(await api(actor, 'save', { ...command, answers: { ...value,
+        guided: { ...value.guided, homeCosts: 'no' } } }, 409), { code: 'REQUEST_KEY_REUSED' });
+      assert.deepEqual(await persisted(id), beforeReplay);
+      const legacy = await api(actor, 'save', saveInput(id, later.intake.revision, { ...base, residenceState: 'DC' }));
+      assert.deepEqual(legacy.intake.answers.guided, later.intake.answers.guided);
+      assert.deepEqual(legacy.intake.documentReceipts, [firstDocument, secondDocument]);
+      assert.deepEqual((await read(actor, id)).intake, legacy.intake);
+    });
+
+    await t.test('concurrent guided edits at one revision produce one durable winner', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const before = await persisted(id);
+      const commands = ['yes', 'unsure'].map(wages => saveInput(id, initial.revision, { ...base, guided: { wages } }));
+      const attempts = await Promise.all(commands.map(input => runtime.guidedIntakeHandler(request(actor, 'save', input))));
+      assert.deepEqual(attempts.map(response => response.status).sort(), [200, 409]);
+      const winner = await attempts.find(response => response.status === 200).json();
+      assert.deepEqual((await read(actor, id)).intake, winner.data.intake);
+      const stored = await persisted(id);
+      assert.equal(stored.intake.revision, initial.revision + 1);
+      assert.equal(stored.commands, before.commands + 1);
+      assert.equal(stored.guided_commands, before.guided_commands + 1);
+    });
+
+    await t.test('invalid guided facts, oversized bytes and forged client receipts cannot write', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const valid = guided(), original = await persisted(id);
+      const invalid = [
+        { ...valid, wages: 'maybe' }, { ...valid, unknownAnswer: 'forged' },
+        { ...valid, dependents: [{ ...valid.dependents[0], birthDate: '2026-02-30' }] },
+        { ...valid, dependents: [{ ...valid.dependents[0], monthsAtHome: 13 }] },
+        { ...valid, employers: [valid.employers[0], valid.employers[0]] },
+        { ...valid, employers: Array.from({ length: 21 }, () => ({ id: randomUUID(), name: '' })) },
+      ];
+      for (const value of invalid) await api(actor, 'save', saveInput(id, initial.revision, { ...base, guided: value }), 400);
+      const command = saveInput(id, initial.revision, { ...base, guided: valid });
+      await api(actor, 'save', { ...command, documentReceipts: [documentReceipt()] }, 400);
+      await api(actor, 'save', { ...command, answers: { ...command.answers, documentReceipts: [documentReceipt()] } }, 400);
+      const oversized = JSON.stringify({ operation: 'save', input: command, padding: 'é'.repeat(131_073) });
+      assert.ok(Buffer.byteLength(oversized) > 262_144);
+      await api(actor, 'save', {}, 400, oversized);
+      assert.deepEqual(await persisted(id), original);
+      const bounded = { ...base, dependentCount: 99, guided: {
+        hasDependents: 'yes', dependents: Array.from({ length: 99 }, () => ({ id: randomUUID(), name: 'é'.repeat(120) })),
+        wages: 'yes', employers: Array.from({ length: 20 }, () => ({ id: randomUUID(), name: 'Synthetic Employer' })),
+      } };
+      assert.ok(Buffer.byteLength(JSON.stringify(saveInput(id, initial.revision, bounded))) > 2048);
+      assert.deepEqual((await api(actor, 'save', saveInput(id, initial.revision, bounded))).intake.answers, bounded);
+    });
+
+    await t.test('guided read, save and saved retries require current client authority and native session', async () => {
+      const [actor, unrelated] = await Promise.all([person(), person()]);
+      const initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const command = saveInput(id, initial.revision, { ...base, guided: guided() });
+      await api(actor, 'save', command);
+      const before = await persisted(id);
+      await api(unrelated, 'read', { taxFilingCaseId: id }, 403);
+      await api(unrelated, 'save', command, 403);
+      assert.equal((await runtime.native('revoke-session', actor)).status, 200);
+      await api(actor, 'read', { taxFilingCaseId: id }, 401);
+      await api(actor, 'save', command, 401);
+      assert.deepEqual(await persisted(id), before);
+    });
+
+    await t.test('a failed audit or guided command write rolls back answers, documents and core receipts atomically', async () => {
+      const creating = await person(), create = { taxYear: 2026, requestId: randomUUID() };
+      for (const table of ['audit_event', 'tax_filing_case_guided_intake_command']) {
+        await owner.query(`ALTER TABLE ${table} ADD CONSTRAINT guided_test_create_failure
+          CHECK(request_id <> '${create.requestId}'::uuid)`);
+        try {
+          await api(creating, 'create-or-resume', create, 503);
+          const counts = (await owner.query(`SELECT
+            (SELECT count(*)::int FROM tax_filing_case WHERE created_by_user_id=$1) AS cases,
+            (SELECT count(*)::int FROM tax_filing_case_intake_command WHERE actor_user_id=$1) AS commands,
+            (SELECT count(*)::int FROM tax_filing_case_guided_intake_command WHERE actor_user_id=$1) AS guided_commands,
+            (SELECT count(*)::int FROM audit_event WHERE actor_user_id=$1) AS audits`, [creating.userId])).rows[0];
+          assert.deepEqual(counts, { cases: 0, commands: 0, guided_commands: 0, audits: 0 });
+        } finally {
+          await owner.query(`ALTER TABLE ${table} DROP CONSTRAINT guided_test_create_failure`);
+        }
+      }
+      const created = await api(creating, 'create-or-resume', create);
+      const createdState = await persisted(created.intake.taxFilingCaseId);
+      assert.deepEqual(await api(creating, 'create-or-resume', create), created);
+      assert.deepEqual(await persisted(created.intake.taxFilingCaseId), createdState);
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const command = saveInput(id, initial.revision, { ...base, guided: guided() });
+      documents.set(documentKey(id, actor.userId), [documentReceipt()]);
+      const before = await persisted(id);
+      for (const table of ['audit_event', 'tax_filing_case_guided_intake_command']) {
+        await owner.query(`ALTER TABLE ${table} ADD CONSTRAINT guided_test_receipt_failure
+          CHECK(request_id <> '${command.requestId}'::uuid)`);
+        try {
+          await api(actor, 'save', command, 503);
+          assert.deepEqual(await persisted(id), before);
+        } finally {
+          await owner.query(`ALTER TABLE ${table} DROP CONSTRAINT guided_test_receipt_failure`);
+        }
+      }
+      const saved = await api(actor, 'save', command);
+      assert.equal(saved.intake.revision, initial.revision + 1);
+      assert.equal((await persisted(id)).commands, before.commands + 1);
+      assert.equal((await persisted(id)).guided_commands, before.guided_commands + 1);
+      assert.equal((await persisted(id)).audits, before.audits + 1);
+    });
+
+    await t.test('review uses current trusted files and gates, and a confirmed local handoff leaves the case in DRAFT', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const answers = { ...base, guided: guided() }, file = documentReceipt();
+      documents.set(documentKey(id, actor.userId), [file]);
+      const saved = await api(actor, 'save', saveInput(id, initial.revision, answers));
+      const before = await persisted(id);
+      const snapshot = await review(actor, id);
+      assert.deepEqual(snapshot.answers, answers);
+      assert.deepEqual(snapshot.files, [file]);
+      assert.deepEqual(snapshot.gates, gateIds.map(id => ({ id, status: 'ready' })));
+      assert.equal(snapshot.revision, saved.intake.revision);
+      assert.equal(snapshot.confirmation, null);
+      assert.deepEqual(await persisted(id), before);
+      const command = sendInput(snapshot);
+      assert.deepEqual(await api(actor, 'send-review', { ...command, confirmed: false }, 400), { code: 'INVALID_REQUEST' });
+      const sent = await api(actor, 'send-review', command);
+      assert.deepEqual(sent.confirmation, { id: sent.confirmation.id, requestId: command.requestId,
+        taxFilingCaseId: id, revision: snapshot.revision, reviewToken: snapshot.reviewToken,
+        sentAt: sent.confirmation.sentAt, mode: 'local-rehearsal', caseStatus: 'DRAFT' });
+      assert.ok(Number.isFinite(Date.parse(sent.confirmation.sentAt)));
+      assert.deepEqual(await api(actor, 'send-review', command), sent);
+      const { rows: handoffs } = await owner.query(`SELECT actor_user_id AS "actorId",actor_session_id AS "sessionId",
+        snapshot FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1`, [id]);
+      const expectedSnapshot = { ...snapshot };
+      delete expectedSnapshot.viewerUserId;
+      delete expectedSnapshot.confirmation;
+      assert.deepEqual(handoffs, [{ actorId: actor.userId, sessionId: actor.sessionId, snapshot: expectedSnapshot }]);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [id])).rows[0].workflow_state, 'DRAFT');
+      assert.deepEqual((await review(actor, id)).confirmation, sent.confirmation);
+      assert.equal((await persisted(id)).handoffs, 1);
+      assert.equal((await persisted(id)).audits, before.audits);
+    });
+
+    await t.test('explicit dependent uncertainty can be handed off for review while Yes still requires a count', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const answers = { ...base, dependentCount: null, guided: { hasDependents: 'unsure' } };
+      const file = documentReceipt(), questions = [{ id: 'dependents', code: 'dependents' }];
+      documents.set(documentKey(id, actor.userId), [file]);
+      reviewFacts.set(documentKey(id, actor.userId), { ...readyFacts([file]), questions });
+      const saved = await api(actor, 'save', saveInput(id, initial.revision, answers));
+      assert.deepEqual(saved.intake.answers, answers);
+      const snapshot = await review(actor, id);
+      assert.deepEqual(snapshot.questions, questions);
+      assert.deepEqual(snapshot.gates, gateIds.map(id => ({ id, status: 'ready' })));
+      assert.deepEqual(snapshot.files, [file]);
+      const command = sendInput(snapshot), sent = await api(actor, 'send-review', command);
+      assert.deepEqual(await api(actor, 'send-review', command), sent);
+      const stored = (await owner.query(`SELECT snapshot FROM tax_filing_case_guided_intake_handoff WHERE id=$1`,
+        [sent.confirmation.id])).rows[0].snapshot;
+      assert.equal(stored.answers.dependentCount, null);
+      assert.equal(stored.answers.guided.hasDependents, 'unsure');
+      assert.deepEqual(stored.questions, questions);
+      assert.equal((await persisted(id)).handoffs, 1);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [id])).rows[0].workflow_state, 'DRAFT');
+
+      const incompleteYes = { ...answers, guided: { hasDependents: 'yes' } };
+      await api(actor, 'save', saveInput(id, saved.intake.revision, incompleteYes));
+      const yesReview = await review(actor, id), before = await persisted(id);
+      assert.equal(yesReview.answers.dependentCount, null);
+      assert.ok(yesReview.gates.every(gate => gate.status === 'ready'));
+      assert.deepEqual(await api(actor, 'send-review', sendInput(yesReview), 409), { code: 'INTAKE_CHANGED' });
+      assert.deepEqual(await persisted(id), before);
+      assert.deepEqual(await api(actor, 'send-review', command), sent);
+    });
+
+    await t.test('each unresolved gate and a missing required file deny send without a handoff', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const file = documentReceipt();
+      documents.set(documentKey(id, actor.userId), [file]);
+      await api(actor, 'save', saveInput(id, initial.revision, { ...base, guided: guided() }));
+      const before = await persisted(id);
+      for (const gateId of gateIds) {
+        const facts = readyFacts([file]);
+        facts.gates.find(gate => gate.id === gateId).status = gateId === 'consent' ? 'pending' : 'blocked';
+        reviewFacts.set(documentKey(id, actor.userId), facts);
+        const blocked = await review(actor, id);
+        assert.equal(blocked.gates.find(gate => gate.id === gateId).status, gateId === 'consent' ? 'pending' : 'blocked');
+        assert.deepEqual(await api(actor, 'send-review', sendInput(blocked), 409), { code: 'INTAKE_CHANGED' });
+      }
+      reviewFacts.delete(documentKey(id, actor.userId));
+      documents.set(documentKey(id, actor.userId), []);
+      const missing = await review(actor, id);
+      assert.equal(missing.requirements[0].status, 'missing');
+      assert.deepEqual(missing.files, []);
+      assert.deepEqual(await api(actor, 'send-review', sendInput(missing), 409), { code: 'INTAKE_CHANGED' });
+      assert.deepEqual(await persisted(id), before);
+    });
+
+    await t.test('review tokens become stale after answers, files or gates change and old confirmations retain their exact snapshot', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const firstFile = documentReceipt(), answers = { ...base, guided: guided() };
+      documents.set(documentKey(id, actor.userId), [firstFile]);
+      await api(actor, 'save', saveInput(id, initial.revision, answers));
+      const original = await review(actor, id), originalCommand = sendInput(original);
+      const originalSent = await api(actor, 'send-review', originalCommand);
+      await api(actor, 'save', saveInput(id, original.revision, { ...answers, residenceState: 'DC' }));
+      assert.deepEqual(await api(actor, 'send-review', { ...originalCommand, requestId: randomUUID() }, 409), { code: 'INTAKE_CHANGED' });
+      assert.deepEqual(await api(actor, 'send-review', originalCommand), originalSent);
+      const changedAnswers = await review(actor, id);
+      assert.notEqual(changedAnswers.reviewToken, original.reviewToken);
+      documents.set(documentKey(id, actor.userId), [firstFile, documentReceipt()]);
+      assert.deepEqual(await api(actor, 'send-review', sendInput(changedAnswers), 409), { code: 'INTAKE_CHANGED' });
+      const changedFiles = await review(actor, id);
+      assert.notEqual(changedFiles.reviewToken, changedAnswers.reviewToken);
+      const pendingFacts = readyFacts(changedFiles.files);
+      pendingFacts.gates[0].status = 'pending';
+      reviewFacts.set(documentKey(id, actor.userId), pendingFacts);
+      assert.deepEqual(await api(actor, 'send-review', sendInput(changedFiles), 409), { code: 'INTAKE_CHANGED' });
+      const changedGates = await review(actor, id);
+      assert.notEqual(changedGates.reviewToken, changedFiles.reviewToken);
+      reviewFacts.delete(documentKey(id, actor.userId));
+      const fresh = await review(actor, id), freshSent = await api(actor, 'send-review', sendInput(fresh));
+      assert.notEqual(freshSent.confirmation.id, originalSent.confirmation.id);
+      assert.deepEqual(await api(actor, 'send-review', originalCommand), originalSent);
+      assert.deepEqual((await review(actor, id)).confirmation, freshSent.confirmation);
+      const { rows } = await owner.query(`SELECT snapshot FROM tax_filing_case_guided_intake_handoff
+        WHERE tax_filing_case_id=$1 ORDER BY created_at,id`, [id]);
+      assert.equal(rows.length, 2);
+      assert.deepEqual(rows[0].snapshot.answers, original.answers);
+      assert.deepEqual(rows[0].snapshot.files, original.files);
+      assert.deepEqual(rows[1].snapshot.answers, fresh.answers);
+      assert.deepEqual(rows[1].snapshot.files, fresh.files);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [id])).rows[0].workflow_state, 'DRAFT');
+    });
+
+    await t.test('review and send require current own-case access before returning saved confirmation', async () => {
+      const [actor, unrelated] = await Promise.all([person(), person()]);
+      const initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      documents.set(documentKey(id, actor.userId), [documentReceipt()]);
+      await api(actor, 'save', saveInput(id, initial.revision, { ...base, guided: guided() }));
+      const command = sendInput(await review(actor, id));
+      await api(actor, 'send-review', command);
+      const before = await persisted(id);
+      await api(unrelated, 'review', { taxFilingCaseId: id }, 403);
+      await api(unrelated, 'send-review', command, 403);
+      assert.equal((await runtime.native('revoke-session', actor)).status, 200);
+      await api(actor, 'review', { taxFilingCaseId: id }, 401);
+      await api(actor, 'send-review', command, 401);
+      assert.deepEqual(await persisted(id), before);
+    });
+
+    await t.test('failed handoff persistence leaves the case and confirmation unchanged and an exact retry succeeds', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      documents.set(documentKey(id, actor.userId), [documentReceipt()]);
+      await api(actor, 'save', saveInput(id, initial.revision, { ...base, guided: guided() }));
+      const snapshot = await review(actor, id), command = sendInput(snapshot), before = await persisted(id);
+      await owner.query(`ALTER TABLE tax_filing_case_guided_intake_handoff ADD CONSTRAINT guided_test_handoff_failure
+        CHECK(request_id <> '${command.requestId}'::uuid)`);
+      try {
+        await api(actor, 'send-review', command, 503);
+        assert.deepEqual(await persisted(id), before);
+        assert.equal((await review(actor, id)).confirmation, null);
+      } finally {
+        await owner.query('ALTER TABLE tax_filing_case_guided_intake_handoff DROP CONSTRAINT guided_test_handoff_failure');
+      }
+      const sent = await api(actor, 'send-review', command);
+      assert.equal(sent.confirmation.reviewToken, snapshot.reviewToken);
+      assert.deepEqual(await api(actor, 'send-review', command), sent);
+      assert.equal((await persisted(id)).handoffs, before.handoffs + 1);
+      assert.equal((await persisted(id)).commands, before.commands);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [id])).rows[0].workflow_state, 'DRAFT');
+    });
+    await t.test('a bounded large review persists when PostgreSQL JSONB formatting exceeds the transport byte count', async () => {
+      const actor = await person(), initial = await newDraft(actor), id = initial.taxFilingCaseId;
+      const file = documentReceipt(), answers = { ...base, guided: guided() };
+      documents.set(documentKey(id, actor.userId), [file]);
+      const saved = await api(actor, 'save', saveInput(id, initial.revision, answers));
+      const facts = readyFacts([file]);
+      facts.questions = Array.from({ length: 2000 }, (_, index) => ({ id: `question-${index}`, code: '' }));
+      const snapshot = { taxFilingCaseId: id, taxYear: 2026, revision: saved.intake.revision,
+        answers, files: [file], ...facts };
+      const codeBytes = 255_500 - Buffer.byteLength(JSON.stringify(snapshot));
+      const codeLength = Math.floor(codeBytes / facts.questions.length), remainder = codeBytes % facts.questions.length;
+      assert.ok(codeLength > 0 && codeLength + 1 <= 256);
+      facts.questions.forEach((question, index) => { question.code = 'x'.repeat(codeLength + (index < remainder ? 1 : 0)); });
+      assert.equal(Buffer.byteLength(JSON.stringify(snapshot)), 255_500);
+      reviewFacts.set(documentKey(id, actor.userId), facts);
+      const reviewed = await review(actor, id);
+      const transportBytes = Buffer.byteLength(JSON.stringify({ data: reviewed }));
+      assert.ok(transportBytes + 2048 < 262_144);
+      const command = sendInput(reviewed), sent = await api(actor, 'send-review', command);
+      const stored = (await owner.query(`SELECT snapshot,octet_length(snapshot::text) AS bytes
+        FROM tax_filing_case_guided_intake_handoff WHERE id=$1`, [sent.confirmation.id])).rows[0];
+      assert.ok(stored.bytes > 262_144 && stored.bytes <= 524_288, `Stored JSONB uses ${stored.bytes} bytes`);
+      assert.deepEqual(stored.snapshot.questions, facts.questions);
+      assert.deepEqual(stored.snapshot.files, [file]);
+      assert.deepEqual(await api(actor, 'send-review', command), sent);
+      assert.equal((await persisted(id)).handoffs, 1);
+      assert.equal((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [id])).rows[0].workflow_state, 'DRAFT');
+    });
+    t.diagnostic(`Owned socket-only guided fixture ${fixture.directory}; synthetic receipt metadata and no provider or mail transport.`);
   });
 });
 
@@ -2458,18 +3155,48 @@ describe('Support team', () => {
     await t.test('client workspace stays private; internal manager and staff views get independent team/picker hints', async () => {
       const filing = await newCase();
       const worker = await person();
-      await assign(filing, worker);
-      const own = await runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.id });
+      const grant = await assign(filing, worker);
+      const ownRead = runtime.observe(() => runtime.readTaxFilingCaseConversation(client.headers, { taxFilingCaseId: filing.id }));
+      const ownResult = await ownRead.done;
+      assert.equal(ownResult.ok, true, ownResult.error?.message);
+      const own = ownResult.value;
+      assert.ok(ownRead.queries.every(({ sql }) => !sql.includes('bounded_support_team')));
       assert.equal(Object.hasOwn(own, 'supportTeam'), false);
       assert.deepEqual(own.permissions, { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
-      const managed = await runtime.readTaxFilingCaseConversation(genericManager.headers, { taxFilingCaseId: filing.id });
+      const managedRead = runtime.observe(() => runtime.readTaxFilingCaseConversation(genericManager.headers, { taxFilingCaseId: filing.id }));
+      const managedResult = await managedRead.done;
+      assert.equal(managedResult.ok, true, managedResult.error?.message);
+      const managed = managedResult.value;
       assert.equal(managed.access.kind, 'manager');
       assert.equal(managed.permissions.pickSupportStaff, false);
       assert.deepEqual(managed.supportTeam, await roster(worker, filing));
-      const assigned = await runtime.readTaxFilingCaseConversation(worker.headers, { taxFilingCaseId: filing.id });
+      const assignedRead = runtime.observe(() => runtime.readTaxFilingCaseConversation(worker.headers, { taxFilingCaseId: filing.id }));
+      const assignedResult = await assignedRead.done;
+      assert.equal(assignedResult.ok, true, assignedResult.error?.message);
+      const assigned = assignedResult.value;
       assert.equal(assigned.permissions.pickSupportStaff, false);
+      assert.deepEqual(assigned.supportTeam, managed.supportTeam);
+      for (const observed of [managedRead, assignedRead]) {
+        const rosterReads = observed.queries.filter(({ sql }) => sql.includes('bounded_support_team'));
+        assert.equal(rosterReads.length, 1);
+        assert.equal(observed.queries.filter(({ sql }) => /from "tax_filing_case_support_grant"/i.test(sql)).length, 1);
+      }
       assert.equal((await runtime.readTaxFilingCaseConversation(founder.headers,
         { taxFilingCaseId: filing.id })).permissions.pickSupportStaff, true);
+      await pool.query(`INSERT INTO tax_filing_case_client_access(tax_filing_case_id,user_id,granted_by_user_id)
+        VALUES($1,$2,$3)`, [filing.id, worker.userId, founder.userId]);
+      const dual = await runtime.readTaxFilingCaseConversation(worker.headers, { taxFilingCaseId: filing.id });
+      assert.equal(dual.access.kind, 'staff');
+      assert.deepEqual(dual.permissions.staffReply, { grantId: grant.grantId });
+      assert.deepEqual(dual.permissions.clientReply, { membershipRevision: 1 });
+      await revoke(filing, grant);
+      for (const status of ['active', 'suspended']) {
+        await pool.query('UPDATE staff_access SET status=$2 WHERE user_id=$1', [worker.userId, status]);
+        const fallback = await runtime.readTaxFilingCaseConversation(worker.headers, { taxFilingCaseId: filing.id });
+        assert.equal(fallback.access.kind, 'client');
+        assert.equal(Object.hasOwn(fallback, 'supportTeam'), false);
+        assert.deepEqual(fallback.permissions, { manageSupport: false, staffReply: null, clientReply: { membershipRevision: 1 } });
+      }
     });
 
     await t.test('generic support management can read a team but cannot use the founder directory', async () => {
@@ -2638,8 +3365,13 @@ describe('Support team', () => {
       assert.equal(largest.members.length, 50);
       assert.deepEqual(largest.members.map((row) => row.userId), expected.slice(0, 50));
       assert.ok(largest.nextCursor);
-      const workspace = await runtime.readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: filing.id });
+      const projected = runtime.observe(() => runtime.readTaxFilingCaseConversation(founder.headers, { taxFilingCaseId: filing.id }));
+      const outcome = await projected.done;
+      assert.equal(outcome.ok, true, outcome.error?.message);
+      const workspace = outcome.value;
       assert.deepEqual(workspace.supportTeam, first);
+      assert.equal(projected.queries.filter(({ sql }) => sql.includes('bounded_support_team')).length, 1);
+      assert.equal(projected.queries.filter(({ sql }) => /from "tax_filing_case_support_grant"/i.test(sql)).length, 1);
       const actual = [];
       let cursor;
       do {
@@ -3773,6 +4505,29 @@ describe('Staff route', () => {
       assert.equal(runtime.caseRoutes.inbox.dynamic, 'force-dynamic');
     });
 
+    await t.test('founder list, picker, assignment and roster use real current names/roles and immutable receipts', async () => {
+      const filing = await newCase();
+      const candidates = await conversation(founder, 'staff', { taxFilingCaseId: filing.id });
+      assert.ok(candidates.staff.some(row => row.userId === worker.userId && row.fullName === 'Synthetic Assigned Support'));
+      const { receipt, command } = await assign(filing);
+      assert.deepEqual(await conversation(founder, 'assign', command), receipt);
+      const management = await api(founder, 'inbox', { scope: 'manager' });
+      assert.equal(management.viewerUserId, founder.userId);
+      const row = management.taxFilingCases.find(row => row.id === filing.id);
+      assert.deepEqual(row.primarySupport, { userId: worker.userId, fullName: 'Synthetic Assigned Support',
+        role: 'supportStaff', supportRole: 'primary' });
+      const assigned = await api(worker, 'inbox', { scope: 'staff' });
+      assert.ok(assigned.taxFilingCases.some(row => row.id === filing.id));
+      const read = await conversation(worker, 'read', { taxFilingCaseId: filing.id });
+      assert.equal(read.viewerUserId, worker.userId);
+      assert.equal(read.workspace.permissions.staffReply.grantId, receipt.grantId);
+      assert.ok(read.workspace.supportTeam.members.some(member => member.grantId === receipt.grantId));
+      const team = await conversation(founder, 'team', { taxFilingCaseId: filing.id });
+      assert.ok(team.members.some(member => member.userId === worker.userId && member.fullName === 'Synthetic Assigned Support'));
+      const unauthorizedReply = await conversation(founder, 'reply', reply(filing, receipt.grantId), 403);
+      assert.deepEqual(unauthorizedReply, { code: 'FORBIDDEN' });
+    });
+
     await t.test('quiet message reads bind Staff membership, session and grant before returning an incremental page', async t => {
       const filing = await newCase();
       const target = await person({ staff: true });
@@ -3878,7 +4633,7 @@ describe('Staff route', () => {
       const lastPage = await conversation(target, 'readNewMessages', { ...replacementInput, after: firstPage.nextAfter });
       assert.deepEqual(lastPage.messages.map(row => row.number), ['26']);
       assert.equal(lastPage.nextAfter, null);
-      for (const checkpoint of ['case lock', 'message page']) {
+      for (const checkpoint of ['membership read', 'case lock', 'message page']) {
         await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
           [target.sessionId]);
         let crossedDeadline = false;
@@ -3886,7 +4641,9 @@ describe('Staff route', () => {
           operation: 'readNewMessages', input: replacementInput,
         })), async ({ sql }, run) => {
           const result = await run();
-          const atCheckpoint = checkpoint === 'case lock' ? /from "tax_filing_case".*for share/i.test(sql) : isGrantPage(sql);
+          const atCheckpoint = checkpoint === 'membership read'
+            ? /^select\b[\s\S]*from "staff_workspace_membership"[\s\S]*for share/i.test(sql.trim())
+            : checkpoint === 'case lock' ? /from "tax_filing_case".*for share/i.test(sql) : isGrantPage(sql);
           if (atCheckpoint) {
             await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
               [target.sessionId]);
@@ -3898,6 +4655,10 @@ describe('Staff route', () => {
         assert.equal(expired.ok, true, expired.error?.message);
         assert.equal(crossedDeadline, true, checkpoint);
         assert.equal(expired.value.status, 401);
+        if (checkpoint === 'membership read') {
+          assert.ok(delayed.queries.every(({ sql }) => !/^select\b.*from "tax_filing_case".*for share/i.test(sql.trim())),
+            'Membership wait expiry must deny before the later Case lock');
+        }
         privateResponse(expired.value);
         assert.deepEqual(await expired.value.json(), { code: 'UNAUTHORIZED' });
       }
@@ -3905,27 +4666,58 @@ describe('Staff route', () => {
       assert.deepEqual(await conversation(target, 'readNewMessages', replacementInput, 401), { code: 'UNAUTHORIZED' });
     });
 
-    await t.test('founder list, picker, assignment and roster use real current names/roles and immutable receipts', async () => {
-      const filing = await newCase();
-      const candidates = await conversation(founder, 'staff', { taxFilingCaseId: filing.id });
-      assert.ok(candidates.staff.some(row => row.userId === worker.userId && row.fullName === 'Synthetic Assigned Support'));
-      const { receipt, command } = await assign(filing);
-      assert.deepEqual(await conversation(founder, 'assign', command), receipt);
-      const management = await api(founder, 'inbox', { scope: 'manager' });
-      assert.equal(management.viewerUserId, founder.userId);
-      const row = management.taxFilingCases.find(row => row.id === filing.id);
-      assert.deepEqual(row.primarySupport, { userId: worker.userId, fullName: 'Synthetic Assigned Support',
-        role: 'supportStaff', supportRole: 'primary' });
-      const assigned = await api(worker, 'inbox', { scope: 'staff' });
-      assert.ok(assigned.taxFilingCases.some(row => row.id === filing.id));
-      const read = await conversation(worker, 'read', { taxFilingCaseId: filing.id });
-      assert.equal(read.viewerUserId, worker.userId);
-      assert.equal(read.workspace.permissions.staffReply.grantId, receipt.grantId);
-      assert.ok(read.workspace.supportTeam.members.some(member => member.grantId === receipt.grantId));
-      const team = await conversation(founder, 'team', { taxFilingCaseId: filing.id });
-      assert.ok(team.members.some(member => member.userId === worker.userId && member.fullName === 'Synthetic Assigned Support'));
-      const unauthorizedReply = await conversation(founder, 'reply', reply(filing, receipt.grantId), 403);
-      assert.deepEqual(unauthorizedReply, { code: 'FORBIDDEN' });
+    await t.test('Staff reads use one resource transaction and deny expiry at both read checkpoints', async () => {
+      for (const resource of ['inbox', 'workspace']) {
+        for (const checkpoint of ['case lock', 'result read']) {
+          const filing = await newCase();
+          const payload = resource === 'inbox' ? { scope: 'staff' }
+            : { operation: 'read', input: { taxFilingCaseId: filing.id } };
+          const target = await person({ staff: true });
+          await assign(filing, target);
+          const read = () => runtime.caseRoutes[resource].POST(request(target, resource, payload));
+          const observed = runtime.observe(read);
+          const success = await observed.done;
+          assert.equal(success.ok, true, success.error?.message);
+          assert.equal(success.value.status, 200);
+          assert.equal((await success.value.json()).viewerUserId, target.userId);
+          const statements = observed.queries.map(query => query.sql.trim());
+          assert.equal(statements.filter(sql => /^begin\b/i.test(sql)).length, 1);
+          assert.equal(statements.filter(sql => /^select\b.*\bfrom "session".*\bwhere "session"\."token"/i.test(sql)).length, 1);
+          const clockRead = /^with session_clock as materialized/i;
+          assert.equal(statements.filter(sql => /^with resource_native_session as materialized/i.test(sql)).length, 1);
+          assert.equal(statements.filter(sql => clockRead.test(sql)).length, 2);
+
+          // Set the deadline before starting the transaction. Delay the exact
+          // Case statement under observation so elapsed time crosses it.
+          await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
+            [target.sessionId]);
+          let held = false, clockReads = 0;
+          const delayed = runtime.observe(read, async ({ sql }, run) => {
+            if (clockRead.test(sql.trim())) clockReads++;
+            const checkpointReached = checkpoint === 'case lock'
+              ? /from "tax_filing_case".*for share/i.test(sql)
+              : clockReads === 2 && clockRead.test(sql.trim());
+            if (!held && checkpointReached && checkpoint === 'result read') {
+              held = true;
+              await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
+                [target.sessionId]);
+            }
+            const result = await run();
+            if (!held && checkpointReached) {
+              held = true;
+              await owner.query('SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at-clock_timestamp())) + 0.01) FROM session WHERE id=$1',
+                [target.sessionId]);
+            }
+            return result;
+          });
+          const expired = await delayed.done;
+          assert.equal(expired.ok, true, expired.error?.message);
+          assert.equal(held, true, `${resource} reached the ${checkpoint} (HTTP ${expired.value.status})`);
+          assert.equal(expired.value.status, 401);
+          privateResponse(expired.value);
+          assert.deepEqual(await expired.value.json(), { code: 'UNAUTHORIZED' });
+        }
+      }
     });
 
     await t.test('Staff inbox rechecks the assignment after waiting for its ordered case locks', async () => {
@@ -4387,12 +5179,19 @@ describe('HTTP transport', async () => {
     const origin = 'http://127.0.0.1:59000';
     const defaultInput = { taxFilingCaseId: 'synthetic-case' };
 
-    function fixture({ result = { saved: true }, policy, operation, lockStaffReadAccess } = {}) {
-      const calls = [];
+    function fixture({ result = { saved: true }, policy, operation, lockStaffReadAccess, environment = 'production' } = {}) {
+      const calls = [], traces = [];
       const dependencies = {
         'server-only': {},
         'better-auth/api': { isAPIError },
         './request': requestModule.exports,
+        '../authentication/database-trace': { async traceAuthRequest(operation, work, timing) {
+          const trace = { operation, timing, workCalls: 0, response: null };
+          traces.push(trace);
+          trace.workCalls += 1;
+          trace.response = await work();
+          return trace.response;
+        } },
         './conversation-operations': { createCaseConversationOperations(headers, requestPolicy) {
           calls.push({ type: 'port', cookie: headers.get('cookie'), policy: requestPolicy });
           return Object.fromEntries(['read', 'readNewMessages', 'team', 'staff', 'reply', 'assign', 'revoke'].map((name) => [name, async (input, signal) => {
@@ -4408,14 +5207,15 @@ describe('HTTP transport', async () => {
         return dependencies[name];
       };
       new Function('module', 'exports', 'require', 'Response', 'Headers', 'TextDecoder', 'Uint8Array',
-        'setTimeout', 'clearTimeout', compiled)(compiledModule, compiledModule.exports, load,
-        Response, Headers, TextDecoder, Uint8Array, setTimeout, clearTimeout);
+        'setTimeout', 'clearTimeout', 'process', 'performance', compiled)(compiledModule, compiledModule.exports, load,
+        Response, Headers, TextDecoder, Uint8Array, setTimeout, clearTimeout,
+        Object.freeze({ env: Object.freeze({ NODE_ENV: environment }) }), globalThis.performance);
       const create = compiledModule.exports.createCaseConversationRequestHandler;
       const handle = create({ origin, async assertResourceAccess(headers) {
         calls.push({ type: 'policy', cookie: headers.get('cookie') });
         if (policy) await policy(headers);
       }, lockStaffReadAccess });
-      return { calls, handle, create };
+      return { calls, traces, handle, create };
     }
 
     function request({ method = 'POST', body = { operation: 'read', input: defaultInput },
@@ -4438,17 +5238,32 @@ describe('HTTP transport', async () => {
 
     test('the quiet operation requires the mounted Staff read guard and never enters the write policy', async () => {
       const body = { operation: 'readNewMessages', input: { ...defaultInput, after: '0' } };
-      const withoutGuard = fixture();
+      const withoutGuard = fixture({ environment: 'development' });
       assert.equal((await withoutGuard.handle(request({ body }))).status, 403);
       assert.deepEqual(withoutGuard.calls, []);
+      assert.deepEqual(withoutGuard.traces, []);
       const lockStaffReadAccess = async () => async () => {};
-      const guarded = fixture({ lockStaffReadAccess });
+      const guarded = fixture({ lockStaffReadAccess, environment: 'development' });
       const response = await guarded.handle(request({ body }));
       assertPrivate(response);
       assert.equal(response.status, 200);
       assert.deepEqual(guarded.calls.map(call => call.type), ['port', 'operation']);
       assert.equal(guarded.calls[0].policy.lockStaffReadAccess, lockStaffReadAccess);
       assert.equal(guarded.calls[1].name, 'readNewMessages');
+      assert.deepEqual(guarded.traces, []);
+      const full = fixture({ lockStaffReadAccess, environment: 'development' });
+      const req = request(), result = await full.handle(req);
+      assertPrivate(result);
+      assert.equal(result.status, 200);
+      assert.deepEqual(full.calls.map(call => call.type), ['port', 'operation']);
+      assert.equal(full.calls[0].policy.lockStaffReadAccess, lockStaffReadAccess);
+      assert.deepEqual(full.calls[1].input, defaultInput);
+      assert.equal(full.calls[1].signal, req.signal);
+      assert.equal(req.bodyUsed, true);
+      assert.equal(full.traces.length, 1);
+      assert.equal(full.traces[0].operation, 'staff_conversation');
+      assert.equal(full.traces[0].workCalls, 1);
+      assert.equal(full.traces[0].response, result);
     });
 
     test('workspace dispatcher requires an explicit exact origin and resource policy', () => {
@@ -4460,8 +5275,9 @@ describe('HTTP transport', async () => {
     });
 
     test('all six methods use guarded headers and policy before constructing or calling services', async () => {
-      for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
-        const f = fixture({ result: { operation } });
+      for (const environment of ['production', 'development']) for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
+        const f = fixture({ result: { operation }, environment });
+        const entered = globalThis.performance.now();
         const req = request({ body: { operation, input: defaultInput } });
         const result = await f.handle(req);
         assert.equal(result.status, 200);
@@ -4472,6 +5288,18 @@ describe('HTTP transport', async () => {
         assert.equal(f.calls[2].name, operation);
         assert.deepEqual(f.calls[2].input, defaultInput);
         assert.equal(f.calls[2].signal, req.signal);
+        assert.equal(req.bodyUsed, true);
+        const traced = environment === 'development' && operation === 'read';
+        assert.equal(f.traces.length, traced ? 1 : 0);
+        if (traced) {
+          const trace = f.traces[0];
+          assert.equal(trace.operation, 'staff_conversation');
+          assert.deepEqual(Object.keys(trace.timing), ['enteredAt']);
+          assert.ok(Number.isFinite(trace.timing.enteredAt));
+          assert.ok(trace.timing.enteredAt >= entered && trace.timing.enteredAt <= globalThis.performance.now());
+          assert.equal(trace.workCalls, 1);
+          assert.equal(trace.response, result);
+        }
         assertPrivate(result);
       }
     });
@@ -4502,9 +5330,9 @@ describe('HTTP transport', async () => {
         { url: 'http://attacker.example/local/workspace' },
       ];
       for (const attempt of attempts) {
-        const f = fixture(); const result = await f.handle(request(attempt));
+        const f = fixture({ environment: 'development' }); const result = await f.handle(request(attempt));
         assert.equal(result.status, 403);
-        assert.deepEqual(f.calls, []);
+        assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []);
         assertPrivate(result);
       }
     });
@@ -4517,8 +5345,8 @@ describe('HTTP transport', async () => {
         [{ headers: { 'content-encoding': 'gzip' } }, 415],
       ];
       for (const [attempt, status] of attempts) {
-        const f = fixture(); const result = await f.handle(request(attempt));
-        assert.equal(result.status, status); assert.deepEqual(f.calls, []); assertPrivate(result);
+        const f = fixture({ environment: 'development' }); const result = await f.handle(request(attempt));
+        assert.equal(result.status, status); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
       }
     });
 
@@ -4528,20 +5356,20 @@ describe('HTTP transport', async () => {
         { operation: 'read', input: defaultInput, actorUserId: 'forged-founder' },
         '{invalid private text', new Uint8Array([0xc3, 0x28])];
       for (const body of bodies) {
-        const f = fixture(); const result = await f.handle(request({ body }));
-        assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assertPrivate(result);
+        const f = fixture({ environment: 'development' }); const result = await f.handle(request({ body }));
+        assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
       }
     });
 
     test('declared and actual excessive bodies are bounded before service dispatch', async () => {
       for (const length of ['-1', 'invalid', '999999999999999999999999999']) {
-        const f = fixture(); const result = await f.handle(request({ headers: { 'content-length': length } }));
-        assert.equal(result.status, 413); assert.deepEqual(f.calls, []);
+        const f = fixture({ environment: 'development' }); const result = await f.handle(request({ headers: { 'content-length': length } }));
+        assert.equal(result.status, 413); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []);
       }
       // No Content-Length: the streamed byte count must independently enforce limits.
-      const f = fixture();
+      const f = fixture({ environment: 'development' });
       const result = await f.handle(request({ body: { operation: 'reply', input: { body: 'é'.repeat(250_000) } } }));
-      assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assertPrivate(result);
+      assert.equal(result.status, 400); assert.deepEqual(f.calls, []); assert.deepEqual(f.traces, []); assertPrivate(result);
     });
 
     test('the envelope cap admits valid maximum-size replies after worst-case JSON escaping', async () => {
@@ -4559,12 +5387,13 @@ describe('HTTP transport', async () => {
       for (const status of [400, 401, 403, 409, 429, 500]) {
         const nativeStatus = { 400: 'BAD_REQUEST', 401: 'UNAUTHORIZED', 403: 'FORBIDDEN',
           409: 'CONFLICT', 429: 'TOO_MANY_REQUESTS', 500: 'INTERNAL_SERVER_ERROR' }[status];
-        const f = fixture({ policy: async () => { throw new APIError(nativeStatus, {
+        const f = fixture({ environment: 'development', policy: async () => { throw new APIError(nativeStatus, {
           code: 'PRIVATE_NATIVE_DETAIL', message: 'private credentials SQL',
         }); } });
         const result = await f.handle(request());
         assert.equal(result.status, status);
         assert.deepEqual(f.calls.map((call) => call.type), ['policy']);
+        assert.deepEqual(f.traces, []);
         const text = await result.text();
         assert.ok(!text.includes('PRIVATE') && !text.includes('credentials') && !text.includes('SQL'));
         assertPrivate(result);
@@ -4575,9 +5404,12 @@ describe('HTTP transport', async () => {
       for (const thrown of [new Error('private stack and SQL'), new APIError('FORBIDDEN', {
         code: 'PRIVATE_NATIVE_DETAIL', message: 'private credentials SQL',
       })]) {
-        const f = fixture({ operation: async () => { throw thrown; } });
+        const f = fixture({ environment: 'development', operation: async () => { throw thrown; } });
         const result = await f.handle(request());
         assert.equal(result.status, isAPIError(thrown) ? 403 : 500);
+        assert.equal(f.traces.length, 1);
+        assert.equal(f.traces[0].operation, 'staff_conversation');
+        assert.equal(f.traces[0].workCalls, 1);
         const text = await result.text();
         assert.ok(!text.includes('PRIVATE') && !text.includes('private') && !text.includes('SQL'));
         assertPrivate(result);
@@ -4614,10 +5446,10 @@ describe('HTTP transport', async () => {
         loadedModule, loadedModule.exports, require, timers.setTimeout, timers.clearTimeout);
       return loadedModule.exports;
     }
-    function fixture({ authorize, identify, service, expireBody = false } = {}) {
+    function fixture({ service, expireBody = false } = {}) {
       const calls = [];
       const timers = [];
-      const recheck = async () => {};
+      const lockStaffReadAccess = async () => async () => {};
       const body = evaluate(sources.request, name => {
         assert.equal(name, 'server-only'); return {};
       }, { setTimeout(work, delay) {
@@ -4628,24 +5460,16 @@ describe('HTTP transport', async () => {
         if (name === 'server-only') return {};
         if (name === 'better-auth/api') return { isAPIError };
         if (name === './request') return body;
-        if (name === '../authentication/current-session') return { async resolveCurrentSession(headers) {
-          calls.push({ edge: 'identity', cookie: headers.get('cookie') });
-          await identify?.();
-          return { userId: 'server-viewer', sessionId: 'private-session' };
-        } };
-        if (name === './case-lists') return { async listTaxFilingCases(headers, input, policy) {
-          calls.push({ edge: 'service', cookie: headers.get('cookie'), input, policy });
-          if (service) return service(input, policy);
-          return { taxFilingCases: [{ id: 'synthetic-case', taxYear: 2026, revision: 2,
+        if (name === './case-lists') return { async listStaffTaxFilingCases(headers, input, lockAccess) {
+          calls.push({ edge: 'service', cookie: headers.get('cookie'), input, lockAccess });
+          if (service) return service(input, lockAccess);
+          return { viewerUserId: 'server-viewer', taxFilingCases: [{ id: 'synthetic-case', taxYear: 2026, revision: 2,
             workflowState: 'DRAFT', createdAt: '2026-11-08T01:00:00.000001Z' }], nextCursor: null };
         } };
         assert.fail(`Unexpected list handler dependency ${name}`);
       });
-      const options = { origin, recheckResourceAccess: recheck, async assertResourceAccess(headers) {
-        calls.push({ edge: 'staff', cookie: headers.get('cookie') });
-        await authorize?.(headers);
-      } };
-      return { calls, timers, recheck, options, create: facade.createCaseListRequestHandler,
+      const options = { origin, lockStaffReadAccess };
+      return { calls, timers, lockStaffReadAccess, options, create: facade.createCaseListRequestHandler,
         handle: facade.createCaseListRequestHandler(options) };
     }
     function request({ method = 'POST', body = { scope: 'staff' }, headers: extra = {}, omit = [],
@@ -4666,18 +5490,17 @@ describe('HTTP transport', async () => {
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
 
-    test('list factory requires exact origin, a staff guard and a transaction access guard', () => {
+    test('list factory requires exact origin and a locked Staff read guard', () => {
       const { create, options } = fixture();
       for (const input of [undefined, null, 'not-a-function']) {
-        assert.throws(() => create({ ...options, recheckResourceAccess: input }));
-        assert.throws(() => create({ ...options, assertResourceAccess: input }));
+        assert.throws(() => create({ ...options, lockStaffReadAccess: input }));
       }
       for (const invalid of [origin + '/', origin + '/path', 'file:///tmp', origin + '?role=founder']) {
         assert.throws(() => create({ ...options, origin: invalid }));
       }
     });
 
-    test('both internal list scopes use server identity and immutable policy with bounded cursor inputs', async () => {
+    test('both internal list scopes use the authorized transaction viewer and bounded cursor inputs', async () => {
       for (const scope of ['staff', 'manager']) {
         const f = fixture();
         const cursor = { createdAt: '2026-11-08T01:00:00.123456Z', id: 'b2222222-2222-4222-8222-222222222222' };
@@ -4688,23 +5511,20 @@ describe('HTTP transport', async () => {
         assert.equal(value.scope, scope);
         assert.equal(value.taxFilingCases.length, 1);
         assert.equal(value.nextCursor, null);
-        assert.deepEqual(f.calls.map(call => call.edge), ['staff', 'identity', 'service']);
+        assert.deepEqual(f.calls.map(call => call.edge), ['service']);
         assert.ok(f.calls.every(call => call.cookie === 'native-session=opaque'));
         assert.deepEqual(f.calls.at(-1).input, { scope, cursor, limit: 25 });
-        assert.equal(f.calls.at(-1).policy.recheckResourceAccess, f.recheck);
-        assert.equal(Object.isFrozen(f.calls.at(-1).policy), true);
+        assert.equal(f.calls.at(-1).lockAccess, f.lockStaffReadAccess);
         assert.doesNotMatch(JSON.stringify(value), /opaque|private-session/);
         privateResponse(response);
       }
     });
 
-    test('later factory option mutation cannot switch staff or transaction guards', async () => {
+    test('later factory option mutation cannot switch the Staff read guard', async () => {
       const f = fixture();
-      f.options.recheckResourceAccess = async () => assert.fail('guard replaced');
-      f.options.assertResourceAccess = async () => assert.fail('staff guard replaced');
+      f.options.lockStaffReadAccess = async () => assert.fail('guard replaced');
       assert.equal((await f.handle(request())).status, 200);
-      assert.equal(f.calls.at(-1).policy.recheckResourceAccess, f.recheck);
-      assert.equal(f.calls[0].edge, 'staff');
+      assert.equal(f.calls.at(-1).lockAccess, f.lockStaffReadAccess);
     });
 
     test('client/default scopes, actor claims and unknown envelope fields never reach identity or lists', async () => {
@@ -4795,7 +5615,7 @@ describe('HTTP transport', async () => {
       privateResponse(response);
     });
 
-    test('staff, identity and list-service failures expose only fixed safe errors', async () => {
+    test('list-service authorization and request failures expose only fixed safe errors', async () => {
       for (const [error, status, code] of [
         [new APIError('BAD_REQUEST', { code: 'PRIVATE_INPUT' }), 400, 'INVALID_REQUEST'],
         [new APIError('UNAUTHORIZED', { code: 'PRIVATE_NATIVE' }), 401, 'UNAUTHORIZED'],
@@ -4803,12 +5623,12 @@ describe('HTTP transport', async () => {
         [new APIError('CONFLICT', { code: 'PRIVATE_CURSOR' }), 409, 'CONFLICT'],
         [new APIError('TOO_MANY_REQUESTS', { code: 'PRIVATE_LIMITER' }), 429, 'INVALID_REQUEST'],
         [new Error('private SQL and credentials'), 500, 'UNAVAILABLE'],
-      ]) for (const edge of ['authorize', 'identify', 'service']) {
-        const f = fixture({ [edge]: async () => { throw error; } });
+      ]) {
+        const f = fixture({ service: async () => { throw error; } });
         const response = await f.handle(request());
         assert.equal(response.status, status);
         assert.deepEqual(await response.json(), { code });
-        assert.equal(f.calls.length, edge === 'authorize' ? 1 : edge === 'identify' ? 2 : 3);
+        assert.equal(f.calls.length, 1);
         privateResponse(response);
       }
     });
@@ -4865,26 +5685,34 @@ describe('HTTP transport', async () => {
       for (const name of ['DATABASE_URL', 'BETTER_AUTH_SECRET', 'AWS_PROFILE', 'AWS_REGION']) {
         Object.defineProperty(configuration, name, { get() { return assert.fail(`${name} is not an admission input`); } });
       }
-      const state = { imports: [], delivered: [], calls: [], policies: [] };
+      const state = { imports: [], delivered: [], calls: [], policies: [], traces: [] };
       const transaction = {};
       const binding = { userId: 'server-viewer', sessionId: 'private-session' };
       const check = async (tx, actor) => { state.policies.push({ tx, actor }); };
-      const lockStaffReadAccess = async (tx, actor) => async () => check(tx, actor);
-      const identity = { async resolveCurrentSession(headers) {
-        state.calls.push({ name: 'resolveCurrentSession', cookie: headers.get('cookie') });
-        return binding;
-      } };
+      const initialReadStatus = Object.freeze({ state: 'active', reason: null });
+      const lockStaffReadAccess = async (tx, actor, onInitialStatus) => {
+        await authorize?.();
+        onInitialStatus?.(initialReadStatus);
+        return () => check(tx, actor);
+      };
       const staff = { async assertCurrentSupportStaff(headers) {
         state.calls.push({ name: 'assertCurrentSupportStaff', cookie: headers.get('cookie') });
         await authorize?.(headers);
       } };
       const call = name => async (headers, input, policy) => {
         state.calls.push({ name, cookie: headers.get('cookie'), input });
-        if (name === 'list') assert.equal(policy.recheckResourceAccess, check);
-        else assert.equal(typeof policy.recheckResourceAccess, 'function');
         assert.equal(Object.isFrozen(policy), true);
         const checksBefore = state.policies.length;
-        await policy.recheckResourceAccess(transaction, binding);
+        if (name === 'read') {
+          assert.equal(policy.recheckResourceAccess, undefined);
+          let observedInitialStatus;
+          const assertCurrent = await policy.lockStaffReadAccess(transaction, binding, status => { observedInitialStatus = status; });
+          assert.equal(observedInitialStatus, initialReadStatus, 'Transparent viewer capture forwards the server proof synchronously');
+          await assertCurrent();
+        } else {
+          assert.equal(policy.lockStaffReadAccess, undefined);
+          await policy.recheckResourceAccess(transaction, binding);
+        }
         // The conversation facade wraps the guard to capture its exact native
         // transaction actor. Delegation, connection and binding must still be exact.
         assert.deepEqual(state.policies.slice(checksBefore), [{ tx: transaction, actor: binding }]);
@@ -4895,14 +5723,7 @@ describe('HTTP transport', async () => {
       });
       const operations = evaluate('src/server/tax-filing-cases/conversation-operations.ts', configuration, name => {
         if (name === 'server-only') return {};
-        if (name === '../authentication/current-session') return identity;
-        if (name === './conversations') return { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply'),
-          async readStaffCaseMessages(headers, input, policy) {
-            state.calls.push({ name: 'readNewMessages', cookie: headers.get('cookie'), input });
-            const assertCurrent = await policy.lockStaffReadAccess(transaction, binding);
-            await assertCurrent();
-            return service ? service('readNewMessages', input) : { saved: 'readNewMessages' };
-          } };
+        if (name === './conversations') return { readTaxFilingCaseConversation: call('read'), replyAsStaff: call('reply') };
         if (name === './support-team') return { readTaxFilingCaseSupportTeam: call('team'), listAssignableSupportStaff: call('staff') };
         if (name === './support-assignments') return { assignSupport: call('assign'), revokeSupport: call('revoke') };
         assert.fail(`Unexpected facade dependency ${name}`);
@@ -4912,8 +5733,21 @@ describe('HTTP transport', async () => {
         if (name === 'better-auth/api') return { isAPIError };
         if (name === './request') return reader;
         if (name === './conversation-operations') return operations;
-        if (name === '../authentication/current-session') return identity;
-        if (name === './case-lists') return { listTaxFilingCases: call('list') };
+        if (name === '../authentication/database-trace') return { async traceAuthRequest(operation, work, timing) {
+          const trace = { operation, timing, workCalls: 0, response: null };
+          state.traces.push(trace);
+          trace.workCalls += 1;
+          trace.response = await work();
+          return trace.response;
+        } };
+        if (name === './case-lists') return { async listStaffTaxFilingCases(headers, input, lockAccess) {
+          state.calls.push({ name: 'list', cookie: headers.get('cookie'), input });
+          assert.equal(lockAccess, lockStaffReadAccess);
+          const assertCurrent = await lockAccess(transaction, binding);
+          await assertCurrent();
+          const result = service ? await service('list', input) : { saved: 'list' };
+          return { ...result, viewerUserId: binding.userId };
+        } };
         assert.fail(`Unexpected handler dependency ${name}`);
       };
       const conversation = evaluate('src/server/tax-filing-cases/conversation-handler.ts', configuration, common);
@@ -4927,15 +5761,16 @@ describe('HTTP transport', async () => {
         state.imports.push(name);
         if (importError) throw importError;
         if (name === '../staff-session/support-eligibility') return staff;
-        if (name === './session-access') return { recheckTaxFilingCaseSessionAccess: check, lockTaxFilingCaseStaffReadAccess: lockStaffReadAccess };
+        if (name === './session-access') return { recheckTaxFilingCaseSessionAccess: check,
+          lockTaxFilingCaseStaffReadAccess: lockStaffReadAccess };
         const actual = name === './conversation-handler' ? conversation
           : name === './list-handler' ? listing : assert.fail(`Unexpected dispatcher dependency ${name}`);
         const factory = name === './conversation-handler' ? 'createCaseConversationRequestHandler' : 'createCaseListRequestHandler';
         return { [factory](options) {
           assert.equal(options.origin, profiles[profile].origin);
-          assert.equal(options.assertResourceAccess, staff.assertCurrentSupportStaff);
-          assert.equal(options.recheckResourceAccess, check);
-          assert.equal(options.lockStaffReadAccess, name === './conversation-handler' ? lockStaffReadAccess : undefined);
+          assert.equal(options.lockStaffReadAccess, lockStaffReadAccess);
+          assert.equal(options.assertResourceAccess, name === './conversation-handler' ? staff.assertCurrentSupportStaff : undefined);
+          assert.equal(options.recheckResourceAccess, name === './conversation-handler' ? check : undefined);
           if (factoryError) throw factoryError;
           const handle = actual[factory](options);
           return request => { state.delivered.push(request); return handle(request); };
@@ -4966,17 +5801,6 @@ describe('HTTP transport', async () => {
       assert.equal(response.headers.get('cache-control'), 'private, no-store');
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
-    test('mounted quiet Case read uses only the transaction-bound Staff guard', async () => {
-      const f = fixture();
-      const input = { taxFilingCaseId: caseId, after: '0', grantId: caseId,
-        expectedViewerUserId: f.binding.userId, expectedViewerSessionId: f.binding.sessionId };
-      const response = await f.entries.workspace.POST(request('local', 'workspace', { body: { operation: 'readNewMessages', input } }));
-      assert.equal(response.status, 200);
-      privateResponse(response);
-      assert.deepEqual(await response.json(), { saved: 'readNewMessages', viewerUserId: f.binding.userId });
-      assert.deepEqual(f.state.calls.map(call => call.name), ['readNewMessages']);
-      assert.deepEqual(f.state.policies, [{ tx: f.transaction, actor: f.binding }]);
-    });
     for (const profile of Object.keys(profiles)) {
       test(`${profile}: mounted conversation entry delegates all six operations with the transaction guard`, async () => {
         for (const operation of ['read', 'team', 'staff', 'reply', 'assign', 'revoke']) {
@@ -4989,8 +5813,18 @@ describe('HTTP transport', async () => {
             : { saved: operation, viewerUserId: 'server-viewer' });
           assert.deepEqual(f.state.policies, [{ tx: f.transaction, actor: f.binding }]);
           const calls = f.state.calls;
-          assert.equal(calls[0].name, 'assertCurrentSupportStaff');
+          assert.deepEqual(calls.map(row => row.name), operation === 'read'
+            ? ['read'] : ['assertCurrentSupportStaff', operation]);
           assert.equal(calls.at(-1).name, operation);
+          const traced = profiles[profile].environment.NODE_ENV === 'development' && operation === 'read';
+          assert.equal(f.state.traces.length, traced ? 1 : 0);
+          if (traced) {
+            const trace = f.state.traces[0];
+            assert.equal(trace.operation, 'staff_conversation');
+            assert.ok(Number.isFinite(trace.timing.enteredAt));
+            assert.equal(trace.workCalls, 1);
+            assert.equal(trace.response, response);
+          }
           assert.deepEqual(calls.at(-1).input, input);
           assert.ok(calls.every(row => row.cookie === 'synthetic-native-session=opaque'));
           assert.equal(f.state.delivered[0].url, `${profiles[profile].origin}/api/tax-filing-cases/workspace`);
@@ -5005,7 +5839,7 @@ describe('HTTP transport', async () => {
           const response = await f.entries.inbox.POST(request(profile, 'inbox', { body: { scope, limit: 25 } }));
           assert.equal(response.status, 200);
           assert.deepEqual(await response.json(), { viewerUserId: 'server-viewer', scope, saved: 'list' });
-          assert.deepEqual(f.state.calls.map(row => row.name), ['assertCurrentSupportStaff', 'resolveCurrentSession', 'list']);
+          assert.deepEqual(f.state.calls.map(row => row.name), ['list']);
           assert.deepEqual(f.state.policies, [{ tx: f.transaction, actor: f.binding }]);
           assert.equal(f.entries.inbox.runtime, 'nodejs');
           assert.equal(f.entries.inbox.dynamic, 'force-dynamic');
@@ -5333,7 +6167,7 @@ describe('HTTP transport', async () => {
 describe('Case notifications', () => {
   const require = createRequire(new URL('../../package.json', import.meta.url));
   const { Pool } = require('pg');
-  const { Headers } = globalThis;
+  const { Headers, Response } = globalThis;
   const runtimeRole = 'fixture_case_notification_web';
 
   test('actual case message/audit/queue and restricted fake-SES worker compose securely', { timeout: 150000 }, async t => {
@@ -5751,6 +6585,7 @@ describe('Case notifications', () => {
       assert.equal(workspace.messages.length, 25);
       assert.equal(workspace.nextAfter, '25');
       assert.equal(workspace.messages[0].id, saved.id);
+      assert.equal(workspace.messages[0].body, saved.body);
       assert.equal(workspace.messages[0].emailDelivery, 'queued', 'The second recipient still has a pending copy');
       assert.ok(workspace.messages.slice(1).every(message => !Object.hasOwn(message, 'emailDelivery')));
       const pageReads = initial.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
@@ -5761,8 +6596,27 @@ describe('Case notifications', () => {
         .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'accepted');
       assert.equal((await runtime.readClientCaseConversation(spouse.headers, { taxFilingCaseId: filing.id, ...binding(spouse) }))
         .workspace.messages.find(row => row.id === saved.id).emailDelivery, 'queued');
-      assert.equal((await runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.id, after: '25' }, policy))
-        .messages[0].number, '26');
+      const fallbackRead = runtime.observe(() => runtime.readTaxFilingCaseConversation(staff.headers, { taxFilingCaseId: filing.id }, policy));
+      const fallbackResult = await fallbackRead.done;
+      assert.equal(fallbackResult.ok, true, fallbackResult.error?.message);
+      assert.deepEqual(fallbackResult.value, workspace);
+      const fallbackPageReads = fallbackRead.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql));
+      assert.equal(fallbackPageReads.length, 1);
+      assert.match(fallbackPageReads[0].sql, /visible_case_messages/);
+      for (const [person, expected] of [[client, 'accepted'], [spouse, 'queued']]) {
+        const clientFallback = await runtime.readTaxFilingCaseConversation(person.headers, { taxFilingCaseId: filing.id }, policy);
+        assert.equal(clientFallback.access.kind, 'client');
+        assert.equal(clientFallback.messages.find(row => row.id === saved.id).emailDelivery, expected);
+        assert.equal(Object.hasOwn(clientFallback, 'supportTeam'), false);
+      }
+      const continuation = runtime.observe(() => runtime.readTaxFilingCaseConversation(staff.headers,
+        { taxFilingCaseId: filing.id, after: '25' }, policy));
+      const continued = await continuation.done;
+      assert.equal(continued.ok, true, continued.error?.message);
+      assert.equal(continued.value.messages.length, 1);
+      assert.equal(continued.value.messages[0].number, '26');
+      assert.equal(continued.value.nextAfter, null);
+      assert.equal(continuation.queries.filter(({ sql }) => /FROM "tax_filing_case_message"|FROM "mail_delivery"/i.test(sql)).length, 1);
       assert.equal((await mail.processor(secondCopy.id)).state, 'accepted');
       assert.equal(mail.captured.length, calls + 2);
       for (const row of rows) assert.equal((await mail.processor(row.id)).state, 'already-terminal');
@@ -5869,10 +6723,2068 @@ describe('Case notifications', () => {
       await assert.rejects(() => runtime.replyAsStaff(revoked.headers, { ...command, grantId: revokedGrant.grantId }, policy), error => error.statusCode === 401);
       assert.deepEqual(await state(filing), afterGrant);
     });
+
+    await t.test('Lark TLS adapter uses real read-only IMAP, bounded UID fences and exact raw literals', { timeout: 30000 }, async (imapTest) => {
+      const { createServer } = await import('node:tls');
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const { rm, chmod } = await import('node:fs/promises');
+      const adapter = await import(pathToFileURL(join(engine.root, 'packages/case-mailbox/dist/lark.js')).href);
+      const { ImapFlow } = createRequire(join(engine.root, 'packages/case-mailbox/package.json'))('imapflow');
+      const certificateDirectory = join(fixture.directory, 'case-mailbox-test-tls');
+      await mkdir(certificateDirectory, { mode: 0o700 });
+      imapTest.after(() => rm(certificateDirectory, { recursive: true, force: true }));
+      const certificatePath = join(certificateDirectory, 'ca.pem');
+      const keyPath = join(certificateDirectory, 'key.pem');
+      const configPath = join(certificateDirectory, 'openssl.cnf');
+      await writeFile(configPath, '[req]\ndistinguished_name=dn\nx509_extensions=extensions\nprompt=no\n[dn]\nCN=imap.larksuite.com\n[extensions]\nsubjectAltName=DNS:imap.larksuite.com\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,digitalSignature,keyEncipherment\n', { mode: 0o600 });
+      await promisify(execFile)('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+        '-config', configPath, '-keyout', keyPath, '-out', certificatePath], { timeout: 10000, maxBuffer: 65536 });
+      await chmod(keyPath, 0o600);
+      const certificate = await readFile(certificatePath), key = await readFile(keyPath);
+      const scope = { mailbox: 'synthetic-tax-filings', folder: 'INBOX' };
+      const cursor = { ...scope, uidValidity: 771, lastUid: 0, fencingGeneration: 1 };
+      const probe = (afterUid = 0, extra = {}) => ({ cursor: { ...cursor, ...extra }, afterUid, limit: 25 });
+      const raw = Buffer.concat([Buffer.from('From: synthetic@example.test\r\nSubject: Exact synthetic bytes\r\n\r\n'), Buffer.from([0, 255, 13, 10, 46, 13, 10])]);
+      const commands = [], searches = [], connections = new Set();
+      let factoryCalls = 0, tlsFailures = 0;
+      let behavior;
+      const reset = (overrides = {}) => {
+        behavior = { epoch: 771, nextUid: 81, uids: [41], search: 'ok', fetch: 'ok', status: 'ok',
+          readOnly: true, raw, reportedSize: 1, statusCalls: 0, fetchCalls: 0, ...overrides };
+        commands.length = 0; searches.length = 0;
+        return behavior;
+      };
+      reset();
+      // This protocol peer is a disposable fixture. Production parsing belongs
+      // to the real maintained ImapFlow package, which this test never replaces.
+      const server = createServer({ key, cert: certificate, minVersion: 'TLSv1.2' }, socket => {
+        connections.add(socket);
+        socket.on('error', () => {});
+        socket.once('close', () => connections.delete(socket));
+        socket.write('* OK synthetic read-only Case mailbox\r\n');
+        let pending = '', authenticationTag;
+        socket.on('data', chunk => {
+          pending += chunk.toString('utf8');
+          let boundary;
+          while ((boundary = pending.indexOf('\r\n')) !== -1) {
+            const line = pending.slice(0, boundary); pending = pending.slice(boundary + 2);
+            // Authentication material is neither retained in the command log
+            // nor asserted in diagnostics, even though this password is fake.
+            if (authenticationTag) {
+              socket.write(`${authenticationTag} OK authenticated\r\n`); authenticationTag = undefined; continue;
+            }
+            const parsed = /^([^ ]+) (.+)$/.exec(line);
+            if (!parsed) { socket.destroy(); break; }
+            const [, tag, request] = parsed;
+            const command = request.split(' ', 1)[0].toUpperCase();
+            commands.push(command === 'AUTHENTICATE' || command === 'LOGIN' ? command : request);
+            if (command === 'CAPABILITY') {
+              socket.write(`* CAPABILITY IMAP4rev1 NAMESPACE AUTH=PLAIN\r\n${tag} OK capability\r\n`);
+            } else if (command === 'AUTHENTICATE') {
+              authenticationTag = tag; socket.write('+ \r\n');
+            } else if (command === 'NAMESPACE') {
+              socket.write(`* NAMESPACE (("" "/")) NIL NIL\r\n${tag} OK namespace\r\n`);
+            } else if (command === 'LIST' || command === 'LSUB') {
+              socket.write(`* ${command} (\\HasNoChildren) "/" "INBOX"\r\n${tag} OK list\r\n`);
+            } else if (command === 'EXAMINE') {
+              socket.write(`* FLAGS (\\Seen \\Answered)\r\n* ${behavior.uids.length} EXISTS\r\n* OK [UIDVALIDITY ${behavior.epoch}] epoch\r\n* OK [UIDNEXT ${behavior.nextUid}] next\r\n${tag} OK [${behavior.readOnly ? 'READ-ONLY' : 'READ-WRITE'}] examined\r\n`);
+            } else if (command === 'STATUS') {
+              behavior.statusCalls++;
+              if (behavior.status === 'hold') continue;
+              socket.write(`* STATUS INBOX (UIDVALIDITY ${behavior.epoch} UIDNEXT ${behavior.nextUid})\r\n${tag} OK status\r\n`);
+            } else if (/^UID SEARCH\b/.test(request)) {
+              const range = /\bUID (\d+):(\d+)\b/.exec(request);
+              if (!range) { socket.write(`${tag} BAD bounded UID range required\r\n`); continue; }
+              const first = Number(range[1]), last = Number(range[2]); searches.push([first, last]);
+              if (behavior.search === 'refuse') { socket.write(`${tag} NO synthetic search refused\r\n`); continue; }
+              if (behavior.search === 'incomplete') { socket.end('* SEARCH 41'); continue; }
+              if (behavior.search === 'malformed') { socket.write(`* SEARCH 41 invalid\r\n${tag} OK search\r\n`); continue; }
+              const found = behavior.uids.filter(uid => uid >= first && uid <= last);
+              socket.write(`* SEARCH${found.length ? ` ${found.join(' ')}` : ''}\r\n${tag} OK search\r\n`);
+              if (behavior.search === 'change-epoch') behavior.epoch++;
+            } else if (/^UID FETCH\b/.test(request)) {
+              behavior.fetchCalls++;
+              const uid = Number(/^UID FETCH (\d+)\b/.exec(request)?.[1]);
+              if (!uid || !/BODY\.PEEK\[\]/.test(request)) { socket.write(`${tag} BAD non-PEEK fetch forbidden\r\n`); continue; }
+              if (behavior.fetch === 'hold') continue;
+              if (behavior.fetch === 'missing') { socket.write(`${tag} OK vanished\r\n`); continue; }
+              const literalSize = behavior.fetch === 'oversize' ? adapter.maximumLarkCaseEmailBytes + 1 : behavior.raw.length;
+              const prefix = Buffer.from(`* 1 FETCH (UID ${uid} INTERNALDATE "20-Nov-2026 12:34:56 +0000" RFC822.SIZE ${behavior.reportedSize} BODY[] {${literalSize}}\r\n`);
+              if (behavior.fetch === 'oversize') { socket.write(prefix); continue; }
+              if (behavior.fetch === 'partial') { socket.end(Buffer.concat([prefix, behavior.raw.subarray(0, 5)])); continue; }
+              socket.write(Buffer.concat([prefix, behavior.raw, Buffer.from(`)\r\n${tag} OK fetched\r\n`)]));
+              if (behavior.fetch === 'change-epoch') behavior.epoch++;
+            } else if (command === 'LOGOUT') {
+              socket.end(`* BYE synthetic peer closed\r\n${tag} OK logout\r\n`);
+            } else if (command === 'NOOP') {
+              socket.write(`${tag} OK noop\r\n`);
+            } else {
+              socket.write(`${tag} BAD unsupported synthetic command\r\n`);
+            }
+          }
+        });
+      });
+      server.on('tlsClientError', () => { tlsFailures++; });
+      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+      const port = server.address().port;
+      imapTest.after(async () => {
+        for (const socket of connections) socket.destroy();
+        await new Promise(resolve => server.close(resolve));
+      });
+      const readers = new Set();
+      imapTest.after(async () => { await Promise.all([...readers].map(reader => reader.close())); });
+      function reader({ trust = true, servername = 'imap.larksuite.com' } = {}) {
+        const value = adapter.createLarkCaseMailbox({ scope, address: 'taxfilings@jambofinance.com', password: 'synthetic-private-password' }, options => {
+          factoryCalls++;
+          assert.equal(options.host, 'imap.larksuite.com'); assert.equal(options.port, 993); assert.equal(options.secure, true);
+          assert.equal(options.servername, 'imap.larksuite.com'); assert.equal(options.tls.rejectUnauthorized, true);
+          assert.equal(options.tls.minVersion, 'TLSv1.2');
+          assert.equal(options.logger, false); assert.equal(options.logRaw, false); assert.equal(options.emitLogs, false);
+          for (const setting of ['disableAutoIdle', 'disableCompression', 'disableAutoEnable', 'disableBinary', 'disableIMAP4rev2']) assert.equal(options[setting], true);
+          assert.equal(options.maxLiteralSize, 1024 * 1024); assert.equal(options.maxLineLength, 65536);
+          assert.equal(options.maxResponseSize, 1024 * 1024 + 65536); assert.equal(options.maxResponseTokens, 8192);
+          return new ImapFlow({ ...options, host: '127.0.0.1', port, servername,
+            tls: { ...options.tls, servername, ...(trust ? { ca: certificate } : {}) } });
+        });
+        readers.add(value); return value;
+      }
+      async function waitFor(check) {
+        const deadline = Date.now() + 3000;
+        while (!check() && Date.now() < deadline) await delay(5);
+        assert.equal(Boolean(check()), true, 'The loopback protocol operation must reach its bounded checkpoint');
+      }
+      async function use(overrides, work, factoryOptions) {
+        reset(overrides);
+        const value = reader(factoryOptions);
+        try { return await work(value); } finally {
+          await value.close(); readers.delete(value);
+          await waitFor(() => connections.size === 0);
+          assert.equal(commands.some(command => /^(SELECT|STORE|APPEND|COPY|MOVE|EXPUNGE|CLOSE|ENABLE|IDLE|COMPRESS|UID (?:STORE|COPY|MOVE|EXPUNGE))\b/.test(command)), false,
+            'The Case adapter must never send mailbox mutations or enter an idle subscription');
+        }
+      }
+      const lazy = reader();
+      assert.equal(factoryCalls, 0, 'Creating the adapter cannot log in or open a socket');
+      await lazy.close(); await lazy.close(); readers.delete(lazy);
+      assert.equal(factoryCalls, 0);
+      await imapTest.test('TLS validates both the trust chain and the Lark hostname', async () => {
+        await use({}, async value => {
+          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+          assert.equal(commands.length, 0, 'Untrusted TLS must fail before authentication');
+        }, { trust: false });
+        await use({}, async value => {
+          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+          assert.equal(commands.length, 0, 'A hostname mismatch must fail before authentication');
+        }, { servername: 'wrong-mailbox.example.test' });
+        await waitFor(() => tlsFailures >= 2);
+      });
+      await imapTest.test('EXAMINE and BODY.PEEK preserve exact raw bytes despite an incorrect advertised size', async () => {
+        await use({}, async value => {
+          const snapshot = await value.probe(probe());
+          assert.deepEqual(snapshot, { ...scope, uidValidity: 771, upperUid: 80, uids: [41] });
+          const captured = await value.fetchRaw(41, { ...snapshot, uids: [...snapshot.uids] });
+          const chunks = []; for await (const chunk of captured.chunks) chunks.push(chunk);
+          assert.deepEqual(Buffer.concat(chunks), raw);
+          assert.equal(captured.literalBytes, raw.length); assert.equal(captured.reportedSize, 1);
+          assert.equal(captured.receivedAt.toISOString(), '2026-11-20T12:34:56.000Z');
+          assert.ok(commands.some(command => /^EXAMINE INBOX\b/.test(command)));
+          assert.equal(commands.filter(command => /^UID FETCH\b/.test(command)).length, 1);
+          assert.ok(commands.some(command => /^UID FETCH 41 .*BODY\.PEEK\[\]/.test(command)));
+          const fetched = behavior.fetchCalls;
+          await assert.rejects(value.fetchRaw(40, snapshot), /Case mailbox operation could not complete/);
+          assert.equal(behavior.fetchCalls, fetched, 'A UID outside the selected snapshot is never fetched');
+        });
+      });
+      await imapTest.test('UID holes advance only through searched windows and a full batch stops at its 25th UID', async () => {
+        await use({ nextUid: 9001, uids: Array.from({ length: 30 }, (_, i) => i * 2 + 2) }, async value => {
+          const snapshot = await value.probe(probe());
+          assert.deepEqual(searches, [[1, 4096]]); assert.equal(snapshot.upperUid, 50);
+          assert.deepEqual(snapshot.uids, Array.from({ length: 25 }, (_, i) => i * 2 + 2));
+        });
+        await use({ nextUid: 9001, uids: [5000] }, async value => {
+          const empty = await value.probe(probe());
+          assert.deepEqual(empty.uids, []); assert.equal(empty.upperUid, 4096);
+          const next = await value.probe(probe(4096));
+          assert.deepEqual(searches, [[1, 4096], [4097, 8192]]);
+          assert.deepEqual(next.uids, [5000]); assert.equal(next.upperUid, 8192);
+        });
+        await use({ nextUid: 42 }, async value => {
+          const snapshot = await value.probe(probe(41));
+          assert.equal(snapshot.upperUid, 41); assert.deepEqual(snapshot.uids, []); assert.deepEqual(searches, []);
+        });
+      });
+      await imapTest.test('failed or partial searches and a read-write mailbox never become empty success', async () => {
+        for (const search of ['refuse', 'malformed', 'incomplete']) await use({ search }, async value => {
+          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+          assert.equal(behavior.fetchCalls, 0);
+        });
+        await use({ readOnly: false }, async value => {
+          await assert.rejects(value.probe(probe()), /Case mailbox operation could not complete/);
+          assert.deepEqual(searches, []); assert.equal(behavior.fetchCalls, 0);
+        });
+      });
+      await imapTest.test('UIDVALIDITY is rechecked after search and before and after the literal', async () => {
+        await use({ search: 'change-epoch' }, async value => {
+          const snapshot = await value.probe(probe());
+          assert.equal(snapshot.uidValidity, 772); assert.deepEqual(snapshot.uids, []);
+        });
+        for (const when of ['before', 'during']) await use({}, async value => {
+          const snapshot = await value.probe(probe());
+          if (when === 'before') behavior.epoch = 772; else behavior.fetch = 'change-epoch';
+          await assert.rejects(value.fetchRaw(41, snapshot), error => error instanceof adapter.CaseMailboxEpochChangedError && error.observedUidValidity === 772);
+          assert.equal(behavior.fetchCalls, when === 'before' ? 0 : 1);
+        });
+      });
+      await imapTest.test('oversize literals fail before a body is sent and incomplete or vanished messages fail closed', async () => {
+        await use({ fetch: 'oversize' }, async value => {
+          const snapshot = await value.probe(probe());
+          await assert.rejects(value.fetchRaw(41, snapshot), error => error instanceof adapter.CaseMailboxOversizeError
+            && error.uid === 41 && error.literalSize === adapter.maximumLarkCaseEmailBytes + 1);
+        });
+        for (const fetch of ['partial', 'missing']) await use({ fetch }, async value => {
+          const snapshot = await value.probe(probe());
+          await assert.rejects(value.fetchRaw(41, snapshot), /Case mailbox operation could not complete/);
+        });
+      });
+      await imapTest.test('the composed pipeline parks typed literal and epoch failures without importing fabricated bytes', async () => {
+        const { createCaseMailboxImportPipeline } = await import(pathToFileURL(join(engine.root, 'apps/worker/dist/case-mailbox.js')).href);
+        for (const [fetch, reason] of [['oversize', 'oversize'], ['change-epoch', 'epoch-changed']]) {
+          reset({ fetch });
+          const leaseOwner = randomUUID();
+          const row = { mailbox: scope.mailbox, folder: scope.folder, uid_validity: 771, last_uid: 0,
+            fencing_generation: 0, enabled: true, parked_reason: null, lease_owner: null };
+          let opened = 0, closed = 0, forbiddenIo = 0, observedEpoch = null;
+          const forbidden = () => { forbiddenIo++; assert.fail('A typed fetch failure must not reach records, custody, MIME inspection or Case writes'); };
+          const pipeline = createCaseMailboxImportPipeline({ enabled: true, scope, owner: leaseOwner, leaseSeconds: 30,
+            database: { transaction: forbidden }, openRecordConnection: forbidden,
+            async openStateConnection() {
+              opened++; let connectionClosed = false;
+              return { async query(text, values = []) {
+                if (/^(BEGIN|COMMIT|ROLLBACK)$/.test(text) || /SELECT (set_config|pg_advisory_xact_lock)/.test(text)) return { rows: [], rowCount: 0 };
+                assert.equal(values[0], scope.mailbox); assert.equal(values[1], 'INBOX');
+                if (/SELECT lease_expires_at>clock_timestamp\(\) AS live/.test(text)) return { rows: [{ live: false }], rowCount: 1 };
+                if (/^SELECT mailbox,folder,uid_validity/.test(text)) return { rows: [{ ...row }], rowCount: 1 };
+                if (/SET fencing_generation=fencing_generation\+1/.test(text)) {
+                  assert.equal(values[2], leaseOwner); row.fencing_generation++; row.lease_owner = leaseOwner;
+                  return { rows: [{ ...row }], rowCount: 1 };
+                }
+                if (/SET parked_reason=\$7,observed_uid_validity=\$8/.test(text)) {
+                  assert.equal(values[2], 771); assert.equal(values[3], 1); assert.equal(values[4], leaseOwner); assert.equal(values[5], 0);
+                  row.parked_reason = values[6]; observedEpoch = values[7]; row.lease_owner = null;
+                  return { rows: [], rowCount: 1 };
+                }
+                assert.fail('Unexpected synthetic source-state operation');
+              }, async close() { assert.equal(connectionClosed, false); connectionClosed = true; closed++; } };
+            },
+            lark: { address: 'taxfilings@jambofinance.com', password: 'synthetic-private-password' },
+            larkClientFactory: options => new ImapFlow({ ...options, host: '127.0.0.1', port,
+              tls: { ...options.tls, ca: certificate } }),
+            receiverEvidence: { profileId: 'synthetic-receiver', lookup: forbidden },
+            references: { lookup: forbidden },
+            custody: { storeId: 'synthetic-custody', bucket: 'synthetic-case-mail', expectedBucketOwner: '123456789012',
+              region: 'us-east-2', kmsKeyArn: 'arn:aws:kms:us-east-2:123456789012:key/12345678-1234-4234-8234-123456789012', prefix: 'case-mail' },
+            storageClients: { s3: { send: forbidden }, kms: { send: forbidden } },
+          });
+          try {
+            assert.equal((await pipeline.start()).state, 'ready');
+            const outcome = await pipeline.pollOnce();
+            assert.equal(outcome.state, 'parked'); assert.equal(outcome.reason, reason);
+            assert.equal(row.parked_reason, reason); assert.equal(row.lease_owner, null);
+            assert.equal(row.last_uid, 0); assert.equal(forbiddenIo, 0);
+            assert.equal(observedEpoch, reason === 'epoch-changed' ? 772 : null);
+            assert.equal(behavior.fetchCalls, 1);
+          } finally { await pipeline.stop(); await waitFor(() => connections.size === 0); }
+          assert.equal(opened, closed);
+          assert.equal(commands.some(command => /^(SELECT|STORE|APPEND|COPY|MOVE|EXPUNGE|CLOSE|UID (?:STORE|COPY|MOVE|EXPUNGE))\b/.test(command)), false);
+        }
+      });
+      await imapTest.test('abort closes a pending read and shutdown is idempotent', async () => {
+        for (const checkpoint of ['status', 'fetch']) await use({}, async value => {
+          const abort = new AbortController();
+          let pending;
+          if (checkpoint === 'status') {
+            behavior.status = 'hold'; pending = value.probe(probe(), abort.signal);
+          } else {
+            const snapshot = await value.probe(probe()); behavior.fetch = 'hold';
+            pending = value.fetchRaw(41, snapshot, abort.signal);
+          }
+          const rejection = assert.rejects(pending, /Case mailbox operation was stopped/);
+          await waitFor(() => checkpoint === 'status' ? behavior.statusCalls > 0 : behavior.fetchCalls > 0);
+          abort.abort(); await rejection;
+          await value.close(); await value.close();
+        });
+      });
+    });
+
+    await t.test('Lark reply capture and import link a trusted synthetic reply once and keep unsafe or stale mail in review', async (importTest) => {
+      const importer = 'fixture_case_email_importer';
+      const schema = 'database/tax-filing-case-email-imports';
+      const service = 'server/tax-filing-cases/email-import';
+      const captureService = 'server/tax-filing-cases/email-mailbox-capture';
+      const stateService = 'server/tax-filing-cases/email-mailbox-state';
+      const builtMailbox = new Map();
+      for (const name of ['importer', 'capture', 'state']) builtMailbox.set(`@jambo-finance/case-mailbox/${name}`,
+        await import(pathToFileURL(join(engine.root, 'packages/case-mailbox/dist', `${name}.js`)).href));
+      const load = await loadSources(['database/authentication', 'database/staff-access', 'database/tax-filing-cases',
+        'database/tax-filing-case-messages', schema, service, captureService, stateService], new Map(), undefined,
+      { appDirectory: engine.sourceApp, bareReplacements: builtMailbox });
+      const { importTaxFilingCaseEmail } = load(service);
+      const { captureCaseMailboxBatch } = load(captureService);
+      const { createCaseMailboxStateRepository } = load(stateService);
+      const { createCaseMailboxCoordinator, createCaseMailboxImportPipeline } = await import(pathToFileURL(join(engine.root, 'apps/worker/dist/case-mailbox.js')).href);
+      const { createCaseMailboxRecords } = await import(pathToFileURL(join(engine.root, 'packages/case-mailbox/dist/records.js')).href);
+      const { generateDrizzleJson, generateMigration } = require('drizzle-kit/api');
+      const { drizzle } = require('drizzle-orm/node-postgres');
+      const { Client } = require('pg');
+      const { AsyncLocalStorage } = await import('node:async_hooks');
+      const snapshot = generateDrizzleJson(load(schema));
+      assert.deepEqual(Object.keys(snapshot.tables).sort(), ['public.tax_filing_case_email_import', 'public.tax_filing_case_email_mailbox',
+        'public.tax_filing_case_email_pending_reference']);
+      for (const ddl of await generateMigration(generateDrizzleJson({}), snapshot)) {
+        assert.match(ddl, /^(CREATE TABLE|CREATE (?:UNIQUE )?INDEX|ALTER TABLE)/);
+        await owner.query(ddl);
+      }
+      await owner.query(`CREATE ROLE ${importer} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`);
+      await owner.query(`GRANT SELECT (id,email,email_verified), UPDATE (updated_at) ON "user" TO ${importer};
+      GRANT SELECT (id,workflow_state,last_message_number), UPDATE (last_message_number,updated_at) ON tax_filing_case TO ${importer};
+      GRANT SELECT (tax_filing_case_id,user_id,revision,revoked_at) ON tax_filing_case_client_access TO ${importer};
+      GRANT SELECT (id,tax_filing_case_id), INSERT ON tax_filing_case_message TO ${importer};
+      GRANT SELECT (id,kind,state,tax_filing_case_id,case_message_id,requester_user_id,recipient_email,membership_revision,expires_at,provider_message_id)
+        ON mail_delivery TO ${importer};
+      GRANT SELECT, INSERT ON tax_filing_case_email_import TO ${importer};
+      GRANT SELECT, INSERT, UPDATE(attempts,next_attempt_at,resolved_receipt_id,resolved_at,resolution_kind)
+        ON tax_filing_case_email_pending_reference TO ${importer}`);
+      const importerPool = new Pool({ ...owner.options, user: importer, max: 2, application_name: 'case_email_import_fixture' });
+      let importerPoolClosed = false, importOpened = 0, importClosed = 0;
+      const importConnections = new Set();
+      async function closeImporterProbe() {
+        if (!importerPoolClosed) { importerPoolClosed = true; await importerPool.end(); }
+      }
+      const rawDirectory = join(fixture.directory, 'raw-mail');
+      await mkdir(rawDirectory, { mode: 0o700 });
+      const inspections = new Map(), bindings = new Map(), deliveredReferences = new Map();
+      const sha = raw => createHash('sha256').update(raw).digest('hex');
+      const mailbox = 'lark-case-fixture';
+      const scope = Object.freeze({ mailbox, folder: 'INBOX' });
+      const sourceOwner = randomUUID(), cursorRole = 'fixture_case_email_cursor';
+      const stateColumns = 'mailbox,folder,uid_validity,last_uid,fencing_generation,lease_owner,lease_expires_at,enabled,parked_reason,observed_uid_validity,updated_at';
+      await owner.query(`GRANT SELECT (${stateColumns}), UPDATE(updated_at) ON tax_filing_case_email_mailbox TO ${importer};
+        CREATE ROLE ${cursorRole} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+        GRANT SELECT (${stateColumns}), UPDATE(last_uid,fencing_generation,lease_owner,lease_expires_at,
+          parked_reason,observed_uid_validity,updated_at) ON tax_filing_case_email_mailbox TO ${cursorRole};
+        GRANT SELECT(id,mailbox,folder,uid_validity,uid,outcome) ON tax_filing_case_email_import TO ${cursorRole};
+        GRANT SELECT(mailbox,folder,uid_validity,uid,resolved_at)
+          ON tax_filing_case_email_pending_reference TO ${cursorRole}`);
+      let cursorQueries = 0, cursorOpened = 0, cursorClosed = 0;
+      const cursorConnections = new Set();
+      async function openCursorConnection() {
+        const connection = new Client({ ...owner.options, user: cursorRole, application_name: 'case_email_cursor_fixture' });
+        await connection.connect(); cursorOpened += 1; cursorConnections.add(connection);
+        let closed = false;
+        return {
+          query(text, values) { cursorQueries += 1; return connection.query(text, values); },
+          async close() {
+            assert.equal(closed, false, 'Every source-state connection closes exactly once'); closed = true;
+            try { await connection.end(); } finally { cursorClosed += 1; cursorConnections.delete(connection); }
+          },
+        };
+      }
+      const repositoryFor = (configuredScope = scope, ownerId = sourceOwner) => createCaseMailboxStateRepository({
+        scope: configuredScope, owner: ownerId, leaseSeconds: 300, openConnection: openCursorConnection,
+      });
+      const sourceRepository = repositoryFor();
+      let recordOpened = 0, recordClosed = 0;
+      const records = createCaseMailboxRecords({ scope, references: { async lookup({ parent }) {
+        return deliveredReferences.get(parent) ?? [];
+      } }, async openConnection() {
+        const connection = new Client({ ...owner.options, user: importer, application_name: 'case_email_records_fixture' });
+        await connection.connect(); recordOpened++;
+        return { query: (text, values) => connection.query(text, values), async close() {
+          await connection.end(); recordClosed++;
+        } };
+      } });
+      await owner.query(`INSERT INTO tax_filing_case_email_mailbox(mailbox,folder,uid_validity,last_uid)
+        VALUES($1,'INBOX',42,0)`, [mailbox]);
+      const initiallyDisabled = await sourceRepository.load();
+      assert.equal(initiallyDisabled.enabled, false); assert.equal(initiallyDisabled.cursor.fencingGeneration, 0);
+      assert.equal((await sourceRepository.claim(initiallyDisabled.cursor)).state, 'unavailable');
+      await owner.query('UPDATE tax_filing_case_email_mailbox SET enabled=true WHERE mailbox=$1', [mailbox]);
+      const initialClaim = await sourceRepository.claim(initiallyDisabled.cursor);
+      assert.equal(initialClaim.state, 'claimed'); assert.equal(initialClaim.cursor.fencingGeneration, 1);
+      let custodyCalls = 0, inspectionCalls = 0;
+      const admissions = [];
+      const transactionState = new AsyncLocalStorage();
+      const database = { async transaction(callback, options) {
+        const invocation = transactionState.getStore();
+        assert.ok(invocation, 'Each import has its own transaction-lifetime observation');
+        invocation.active += 1;
+        const connection = new Client({ ...owner.options, user: importer, application_name: 'case_email_import_fixture' });
+        let connected = false;
+        try {
+          await connection.connect(); connected = true; importOpened += 1; importConnections.add(connection);
+          return await drizzle({ client: connection }).transaction(transaction => callback({
+            execute: transaction.execute.bind(transaction), query: connection.query.bind(connection),
+          }), options);
+        } finally {
+          try { await connection.end(); }
+          finally {
+            if (connected) { importClosed += 1; importConnections.delete(connection); }
+            invocation.active -= 1;
+          }
+        }
+      } };
+      async function noImporterTransaction() {
+        assert.equal(transactionState.getStore()?.active, 0,
+          'This import commits its native PostgreSQL admission before raw custody or MIME inspection');
+      }
+      async function authorizeSource(transaction, source, phase) {
+        assert.ok(Object.isFrozen(source));
+        assert.deepEqual(Object.keys(source).sort(), ['fencingGeneration', 'folder', 'mailbox', 'uid', 'uidValidity']);
+        assert.ok(['before-preservation', 'before-write', 'before-commit'].includes(phase));
+        admissions.push({ source, phase });
+        return sourceRepository.authorizeSource(transaction, source, phase);
+      }
+
+      async function restoreLease(lastUid = checkpoint.lastUid, uidValidity = checkpoint.uidValidity,
+        fencingGeneration = checkpoint.fencingGeneration) {
+        await owner.query(`UPDATE tax_filing_case_email_mailbox SET enabled=true,uid_validity=$2,
+          fencing_generation=$3,lease_owner=$5::uuid,lease_expires_at=clock_timestamp()+interval '5 minutes',
+          parked_reason=NULL,observed_uid_validity=NULL,last_uid=$4 WHERE mailbox=$1`,
+        [mailbox, uidValidity, fencingGeneration, lastUid, sourceOwner]);
+      }
+      async function waitForImporterBlock(blockerPid) {
+        for (let attempt = 0; attempt < 200; attempt++) {
+          const { rows: [row] } = await owner.query(`SELECT pid FROM pg_stat_activity
+            WHERE usename=$1 AND $2=ANY(pg_blocking_pids(pid))`, [importer, blockerPid]);
+          if (row) return row.pid;
+          await delay(10);
+        }
+        assert.fail('The importer did not reach the expected PostgreSQL lock wait');
+      }
+      async function waitForLeaseExpiry() {
+        for (let attempt = 0; attempt < 300; attempt++) {
+          const { rows: [row] } = await owner.query(`SELECT clock_timestamp()>=lease_expires_at AS expired
+            FROM tax_filing_case_email_mailbox WHERE mailbox=$1`, [mailbox]);
+          if (row.expired) return;
+          await delay(10);
+        }
+        assert.fail('The synthetic lease did not expire');
+      }
+      const storeId = 'private-fixture';
+      const versionPath = (key, version) => join(rawDirectory, `${key}.${version}`);
+      async function restoreRaw({ raw_store_id, raw_object_key, raw_object_version, raw_byte_count, raw_sha256 }) {
+        assert.equal(raw_store_id, storeId);
+        const path = versionPath(raw_object_key, raw_object_version);
+        assert.equal((await stat(path)).mode & 0o777, 0o600);
+        const bytes = await readFile(path);
+        assert.equal(bytes.length, raw_byte_count);
+        assert.equal(sha(bytes), raw_sha256);
+        return bytes;
+      }
+      const ports = {
+        database,
+        scope,
+        authorizeSource,
+        async inspect(raw) {
+          inspectionCalls += 1;
+          await noImporterTransaction();
+          assert.ok(inspections.has(sha(raw)), 'Fixture supplies inspection and verified sender facts for exact MIME bytes');
+          return inspections.get(sha(raw));
+        },
+        async findNoticeBindings({ mailbox: sourceMailbox, parent }) {
+          return sourceMailbox === mailbox ? bindings.get(parent) ?? [] : [];
+        },
+        async preserveRaw({ mailbox, bytes, sha256 }) {
+          custodyCalls += 1;
+          await noImporterTransaction();
+          assert.equal(sha(bytes), sha256);
+          const objectKey = `${mailbox}-${sha256}`;
+          const objectVersion = 'fixture-v1';
+          const path = versionPath(objectKey, objectVersion);
+          const temporary = join(rawDirectory, randomUUID());
+          await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
+          try { await link(temporary, path); }
+          catch (error) { if (error.code !== 'EEXIST') throw error; }
+          finally { await unlink(temporary); }
+          const restored = await readFile(path);
+          assert.deepEqual(restored, bytes);
+          return { storeId, objectKey, objectVersion, byteCount: restored.length, sha256: sha(restored) };
+        },
+      };
+      let nextUid = 1;
+      function reply(sender, parent, options = {}) {
+        const { messageId = `<${randomUUID()}@example.invalid>`, body = 'Synthetic reply received by email.',
+          authenticatedDirectSender = sender, attachments = false, quoted = '' } = options;
+        const content = attachments
+          ? 'Content-Type: multipart/mixed; boundary="fixture"\r\n\r\n--fixture\r\nContent-Type: text/plain\r\n\r\n'
+            + body + '\r\n--fixture\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="dummy.bin"\r\n'
+            + '\r\nContent-Transfer-Encoding: base64\r\n\r\nZHVtbXk=\r\n--fixture--'
+          : `Content-Type: text/plain; charset=utf-8\r\n\r\n${body}${quoted}`;
+        const raw = Buffer.from(`From: ${sender}\r\nMessage-ID: ${messageId}\r\nIn-Reply-To: ${parent}\r\n${content}\r\n`);
+        inspections.set(sha(raw), { messageId, inReplyTo: parent, plainReply: body, attachments, authenticatedDirectSender });
+        return { mailbox, folder: 'INBOX', uidValidity: 42, uid: nextUid++, fencingGeneration: 1,
+          receivedAt: new Date(), raw };
+      }
+      async function notice(participant) {
+        const filing = await newCase([participant]);
+        await runtime.replyAsStaff(staff.headers, staffCommand(filing), policy);
+        const [delivery] = await deliveries(filing);
+        const parent = `<${randomUUID()}@example.invalid>`;
+        const requestId = 'fake-provider-case-request';
+        const { createZeptoMailSender } = await import('@jambo-finance/mail/transport');
+        let inbox;
+        const send = createZeptoMailSender({ apiUrl: 'https://cpaas.zoho.com/v1.1/email',
+          sendToken: 'fixture-token', fromAddress: 'notices@example.invalid', replyToAddress: 'lark@example.invalid' },
+        async (_url, options) => {
+          const request = JSON.parse(options.body);
+          assert.equal(request.client_reference, delivery.id);
+          assert.deepEqual(request.to, [{ email_address: { address: delivery.recipient_email } }]);
+          assert.deepEqual(request.reply_to, [{ address: engine.mail.get('@jambo-finance/mail/contracts').taxFilingCaseReplyAddress }]);
+          inbox = { deliveryId: request.client_reference, rfcMessageId: parent,
+            raw: Buffer.from(`Message-ID: ${parent}\r\nReply-To: ${request.reply_to[0].address}\r\n\r\n${request.textbody}`) };
+          return Response.json({ data: [{ code: 'EM_104' }], request_id: requestId });
+        });
+        mail.setTransport(send);
+        try { assert.equal((await mail.processor(delivery.id)).state, 'accepted'); }
+        finally { mail.setTransport(async message => { mail.captured.push(message); return `synthetic-provider-${mail.captured.length}`; }); }
+        const [stored] = (await owner.query('SELECT provider_message_id,expires_at FROM mail_delivery WHERE id=$1', [delivery.id])).rows;
+        assert.equal(stored.provider_message_id, 'zeptomail:' + requestId);
+        assert.ok(inbox.raw.includes(`Message-ID: ${parent}`));
+        assert.notEqual(inbox.rfcMessageId, stored.provider_message_id);
+        bindings.set(inbox.rfcMessageId, [{ deliveryId: inbox.deliveryId, expiresAt: new Date(stored.expires_at) }]);
+        deliveredReferences.set(inbox.rfcMessageId, [{ kind: 'delivered-rfc', mailbox, messageId: inbox.rfcMessageId,
+          rawSha256: sha(inbox.raw), deliveryId: inbox.deliveryId, recipientEmail: delivery.recipient_email,
+          expiresAt: new Date(stored.expires_at) }]);
+        return { filing, parent, delivery, requestId };
+      }
+      const importWithPorts = (capture, adapter = ports) => transactionState.run({ active: 0 },
+        () => importTaxFilingCaseEmail(capture, adapter));
+      const ingest = capture => importWithPorts(capture);
+      let checkpoint = initialClaim.cursor;
+      let checkpointAvailable = true, loseCheckpointAck = false;
+      async function advance(expected, next, receipt) {
+        assert.ok(Object.isFrozen(expected) && Object.isFrozen(next));
+        assert.deepEqual(expected, checkpoint);
+        if (!checkpointAvailable) return false;
+        const changed = await sourceRepository.advance(expected, next, receipt);
+        if (!changed || loseCheckpointAck) return false;
+        checkpoint = next;
+        return true;
+      }
+
+      function source(captures, { uidValidity = checkpoint.uidValidity, failUid, wrongEpochUid, list, literalBytes } = {}) {
+        const fetched = [];
+        const upperUid = Math.max(checkpoint.lastUid, ...captures.map(capture => capture.uid));
+        return { fetched, mailbox, uidValidity, upperUid,
+          async nextUids(after, through, limit) {
+            assert.equal(limit, 25);
+            assert.equal(through, upperUid);
+            return list ?? captures.filter(capture => capture.uid > after).map(capture => capture.uid);
+          },
+          async fetchRaw(uid) {
+            fetched.push(uid);
+            const capture = captures.find(item => item.uid === uid);
+            const raw = capture.raw;
+            async function* chunks() {
+              yield raw.subarray(0, 17);
+              if (uid !== failUid) yield raw.subarray(17);
+            }
+            return { uid, uidValidity: uid === wrongEpochUid ? uidValidity + 1 : uidValidity, receivedAt: capture.receivedAt,
+              literalBytes: literalBytes ?? raw.length, reportedSize: raw.length + 13, chunks: chunks() };
+          },
+        };
+      }
+      const poll = (adapter, importPorts = ports) => transactionState.run({ active: 0 },
+        () => captureCaseMailboxBatch(adapter, checkpoint, advance, importPorts));
+      const stagedCoordinators = [];
+      async function reviewed(capture, reason) {
+        const result = await ingest(capture);
+        assert.deepEqual([result.outcome, result.reviewReason, result.caseMessageId], ['review', reason, null]);
+      }
+      try {
+        await assert.rejects(() => pool.query('SELECT raw_object_key FROM tax_filing_case_email_import'), { code: '42501' });
+        for (const statement of ['SELECT * FROM session', 'UPDATE "user" SET email=email WHERE false',
+          'UPDATE tax_filing_case_client_access SET revision=revision WHERE false', 'DELETE FROM tax_filing_case_email_import WHERE false',
+          'UPDATE mail_delivery SET state=state WHERE false',
+          'UPDATE tax_filing_case_email_mailbox SET fencing_generation=fencing_generation WHERE false',
+          'UPDATE tax_filing_case_email_mailbox SET enabled=enabled WHERE false']) {
+          await assert.rejects(() => importerPool.query(statement), { code: '42501' });
+        }
+        await closeImporterProbe();
+        const cursorProbe = await openCursorConnection();
+        try {
+          for (const statement of ['SELECT * FROM "user"', 'SELECT body FROM tax_filing_case_message',
+            'SELECT raw_object_key FROM tax_filing_case_email_import',
+            'UPDATE tax_filing_case_email_mailbox SET enabled=enabled WHERE false',
+            'UPDATE tax_filing_case_email_mailbox SET uid_validity=uid_validity WHERE false',
+            "INSERT INTO tax_filing_case_email_mailbox(mailbox,folder,uid_validity,last_uid) VALUES('forbidden','INBOX',42,0)",
+            'DELETE FROM tax_filing_case_email_mailbox WHERE false']) {
+            await assert.rejects(() => cursorProbe.query(statement), { code: '42501' });
+          }
+        } finally { await cursorProbe.close(); }
+        const { filing, parent, delivery, requestId } = await notice(client);
+        const { filing: otherFiling } = await notice(client);
+        assert.deepEqual(await records.findNoticeBindings({ mailbox, parent }), bindings.get(parent),
+          'Trusted delivered-RFC evidence is checked against the actual accepted Case delivery');
+        assert.deepEqual(await records.findNoticeBindings({ mailbox, parent: `<${requestId}@example.invalid>` }), [],
+          'A provider request identifier is never an outbound RFC message identifier');
+        const verifiedReference = deliveredReferences.get(parent)[0];
+        for (const change of [{ kind: 'provider-request' }, { recipientEmail: 'other@example.invalid' },
+          { deliveryId: randomUUID() }]) {
+          deliveredReferences.set(parent, [{ ...verifiedReference, ...change }]);
+          assert.deepEqual(await records.findNoticeBindings({ mailbox, parent }), []);
+        }
+        deliveredReferences.set(parent, [verifiedReference, { ...verifiedReference }]);
+        assert.equal((await records.findNoticeBindings({ mailbox, parent })).length, 2,
+          'Ambiguous trusted reference records remain ambiguous instead of selecting one');
+        deliveredReferences.set(parent, [verifiedReference]);
+        assert.equal(await records.lookupReceipt({ mailbox, sha256: '0'.repeat(64) }), null);
+        const before = await state(filing);
+        const otherBefore = await state(otherFiling);
+        const quoted = '\r\n\r\n> Synthetic quoted outbound notice context.';
+        const capture = reply(delivery.recipient_email, parent, { quoted });
+        assert.equal((await stat(rawDirectory)).mode & 0o777, 0o700);
+        const unauthorized = /Case mailbox source is not currently authorized/;
+        const assertUntouched = async () => {
+          assert.deepEqual(await state(filing), before);
+          assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, 0);
+          assert.equal(checkpoint.lastUid, 0);
+        };
+        const invalidCalls = { custodyCalls, inspectionCalls, admissions: admissions.length };
+        for (const fencingGeneration of [undefined, null, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+          await assert.rejects(() => ingest({ ...capture, fencingGeneration }), /Invalid bounded mail capture/);
+        }
+        for (const [input, adapter] of [
+          [{ ...capture, mailbox: 'outside-case-scope' }, ports],
+          [{ ...capture, folder: 'Other' }, ports],
+          [capture, { ...ports, scope: { mailbox: 'outside-case-scope', folder: 'INBOX' } }],
+          [capture, { ...ports, authorizeSource: undefined }],
+        ]) await assert.rejects(() => importWithPorts(input, adapter), /Invalid bounded mail capture/);
+        assert.deepEqual({ custodyCalls, inspectionCalls, admissions: admissions.length }, invalidCalls);
+        const invalidCursorSource = source([capture]);
+        for (const invalid of [{ fencingGeneration: 0 }, { folder: 'Other' }, { mailbox: 'outside-case-scope' }]) {
+          await assert.rejects(() => captureCaseMailboxBatch(invalidCursorSource, { ...checkpoint, ...invalid }, advance, ports),
+            /Invalid Case mailbox checkpoint/);
+        }
+        assert.deepEqual(invalidCursorSource.fetched, []);
+        await assert.rejects(() => importWithPorts(capture, { ...ports, authorizeSource: async () => 1 }), unauthorized);
+        for (const mutate of [
+          () => owner.query('UPDATE tax_filing_case_email_mailbox SET enabled=false'),
+          () => owner.query('UPDATE tax_filing_case_email_mailbox SET fencing_generation=2'),
+          () => owner.query('UPDATE tax_filing_case_email_mailbox SET uid_validity=43'),
+          () => owner.query("UPDATE tax_filing_case_email_mailbox SET lease_expires_at=clock_timestamp()-interval '1 second'"),
+        ]) {
+          const calls = { custodyCalls, inspectionCalls };
+          await mutate();
+          try { await assert.rejects(() => poll(source([capture])), unauthorized); }
+          finally { await restoreLease(); }
+          assert.deepEqual({ custodyCalls, inspectionCalls }, calls, 'Rejected source cannot copy or inspect raw mail');
+          await assertUntouched();
+        }
+        for (const mutate of [
+          () => owner.query('UPDATE tax_filing_case_email_mailbox SET fencing_generation=2'),
+          () => owner.query("UPDATE tax_filing_case_email_mailbox SET lease_expires_at=clock_timestamp()-interval '1 second'"),
+        ]) {
+          try {
+            await assert.rejects(() => poll(source([capture]), { ...ports, async preserveRaw(input) {
+              const receipt = await ports.preserveRaw(input);
+              await mutate();
+              return receipt;
+            } }), unauthorized);
+          } finally { await restoreLease(); }
+          await assertUntouched();
+        }
+
+        // A lock wait must observe replacement lease facts, not the predicate
+        // evaluated when the old reader first attempted to acquire its lock.
+        const leaseGate = await owner.connect();
+        let replacing;
+        try {
+          await leaseGate.query('BEGIN');
+          await leaseGate.query('SELECT mailbox FROM tax_filing_case_email_mailbox WHERE mailbox=$1 FOR UPDATE', [mailbox]);
+          const calls = custodyCalls;
+          replacing = ingest(capture).then(value => ({ value }), error => ({ error }));
+          await waitForImporterBlock(leaseGate.processID);
+          await leaseGate.query('UPDATE tax_filing_case_email_mailbox SET fencing_generation=2 WHERE mailbox=$1', [mailbox]);
+          await leaseGate.query('COMMIT');
+          assert.match((await replacing).error?.message ?? '', unauthorized);
+          assert.equal(custodyCalls, calls);
+          await assertUntouched();
+        } finally {
+          await leaseGate.query('ROLLBACK'); leaseGate.release();
+          if (replacing) await replacing;
+          await restoreLease();
+        }
+
+        const caseGate = await owner.connect();
+        let expiring;
+        try {
+          await caseGate.query('BEGIN');
+          await caseGate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+          await owner.query("UPDATE tax_filing_case_email_mailbox SET lease_expires_at=clock_timestamp()+interval '2 seconds'");
+          expiring = ingest(capture).then(value => ({ value }), error => ({ error }));
+          await waitForImporterBlock(caseGate.processID);
+          await waitForLeaseExpiry();
+          await caseGate.query('COMMIT');
+          assert.match((await expiring).error?.message ?? '', unauthorized);
+          await assertUntouched();
+        } finally {
+          await caseGate.query('ROLLBACK'); caseGate.release();
+          if (expiring) await expiring;
+          await restoreLease();
+        }
+
+        const quietCalls = { custodyCalls, inspectionCalls, admissions: admissions.length };
+        const empty = await poll(source([]));
+        assert.equal(empty.state, 'complete'); assert.deepEqual(empty.receipts, []);
+        assert.deepEqual({ custodyCalls, inspectionCalls, admissions: admissions.length }, quietCalls);
+        await assertUntouched();
+        for (const mismatch of [{ storeId: '' }, { objectVersion: 'null' }, { byteCount: 0 }, { sha256: '0'.repeat(64) }]) {
+          await assert.rejects(() => poll(source([capture]), {
+            ...ports, preserveRaw: async input => ({ ...await ports.preserveRaw(input), ...mismatch }),
+          }), /Invalid private raw mail receipt/);
+        }
+        assert.equal(checkpoint.lastUid, 0);
+        assert.deepEqual(await state(filing), before);
+        assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, 0);
+        checkpointAvailable = false;
+        try { await assert.rejects(() => poll(source([capture])), /checkpoint changed/); }
+        finally { checkpointAvailable = true; }
+        assert.equal(checkpoint.lastUid, 0);
+        assert.equal((await state(filing)).messages, before.messages + 1);
+        const firstBatch = await poll(source([capture]));
+        assert.equal(firstBatch.state, 'complete');
+        const [{ receipt: first, reportedSizeMismatch, capturedBytes }] = firstBatch.receipts;
+        assert.equal(reportedSizeMismatch, true);
+        assert.equal(capturedBytes, capture.raw.length);
+        assert.equal(checkpoint.lastUid, capture.uid);
+        const [replay, replayConcurrent] = await Promise.all([ingest(capture), ingest(capture)]);
+        assert.deepEqual(first, replay);
+        assert.deepEqual(first, replayConcurrent);
+        assert.equal(first.outcome, 'imported');
+        assert.deepEqual(await state(filing), { ...before, last_message_number: String(BigInt(before.last_message_number) + 1n),
+          messages: before.messages + 1 });
+        const provenance = (await owner.query('SELECT * FROM tax_filing_case_email_import WHERE id=$1', [first.id])).rows[0];
+        assert.equal(provenance.outbound_delivery_id, delivery.id);
+        assert.equal(provenance.case_message_id, first.caseMessageId);
+        assert.equal(provenance.raw_sha256, sha(capture.raw));
+        assert.equal(provenance.raw_byte_count, capture.raw.length);
+        assert.equal(provenance.raw_object_version, 'fixture-v1');
+        assert.deepEqual(await records.lookupReceipt({ mailbox, sha256: provenance.raw_sha256 }), {
+          storeId: provenance.raw_store_id, objectKey: provenance.raw_object_key,
+          objectVersion: provenance.raw_object_version, byteCount: provenance.raw_byte_count,
+          sha256: provenance.raw_sha256,
+        }, 'Raw custody retries resolve the exact durable ledger version, not a latest object');
+        assert.equal(recordOpened, recordClosed, 'Every short records read closes its restricted connection');
+        assert.deepEqual(await state(otherFiling), otherBefore);
+        await writeFile(versionPath(provenance.raw_object_key, 'fixture-v2'), 'Synthetic newer bytes', { mode: 0o600 });
+        const restored = await restoreRaw(provenance);
+        assert.deepEqual(restored, capture.raw);
+        assert.ok(restored.includes(quoted));
+        await assert.rejects(() => restoreRaw({ ...provenance, raw_object_version: 'fixture-missing' }), { code: 'ENOENT' });
+        await writeFile(versionPath(provenance.raw_object_key, 'fixture-corrupt'), Buffer.alloc(capture.raw.length), { mode: 0o600 });
+        await assert.rejects(() => restoreRaw({ ...provenance, raw_object_version: 'fixture-corrupt' }), { code: 'ERR_ASSERTION' });
+        const view = await runtime.readClientCaseConversation(client.headers, { taxFilingCaseId: filing.id, ...binding(client) });
+        const added = view.workspace.messages.find(message => message.id === first.caseMessageId);
+        assert.equal(added.body, 'Synthetic reply received by email.');
+        assert.equal(added.authorUserId, client.userId);
+        const finalDenied = { ...ports, async authorizeSource(transaction, source, phase) {
+          const admitted = await ports.authorizeSource(transaction, source, phase);
+          return phase === 'before-commit' ? false : admitted;
+        } };
+        const beforeFinalDenial = await state(filing);
+        const ledgerBeforeFinalDenial = (await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount;
+        for (const pending of [capture,
+          { ...capture, uid: nextUid++ },
+          reply(delivery.recipient_email, parent, { attachments: true }),
+          reply(delivery.recipient_email, parent, { body: 'Synthetic CASE-0513699-K7M4 final admission rollback.' }),
+        ]) {
+          const phases = admissions.length;
+          await assert.rejects(() => importWithPorts(pending, finalDenied), unauthorized);
+          assert.deepEqual(admissions.slice(phases).map(item => item.phase),
+            ['before-preservation', 'before-write', 'before-commit']);
+          assert.deepEqual(await state(filing), beforeFinalDenial);
+          assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, ledgerBeforeFinalDenial,
+            'Replay, duplicate, review and ordinary import all recheck admission before completion');
+        }
+
+        await importTest.test('Case import cancellation prevents late evidence writes and rolls back blocked or final-phase writes', async () => {
+          const initialCaseState = await state(filing);
+          const initialLedgerCount = (await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount;
+          const initialCheckpoint = checkpoint;
+          const cursorSnapshot = async () => (await owner.query(`SELECT last_uid,fencing_generation
+            FROM tax_filing_case_email_mailbox WHERE mailbox=$1`, [mailbox])).rows[0];
+          const initialDurableCursor = await cursorSnapshot();
+          async function unchanged() {
+            assert.deepEqual(await state(filing), initialCaseState);
+            assert.equal((await owner.query('SELECT id FROM tax_filing_case_email_import')).rowCount, initialLedgerCount);
+            assert.deepEqual(checkpoint, initialCheckpoint);
+            assert.deepEqual(await cursorSnapshot(), initialDurableCursor,
+              'Canceled imports cannot acknowledge or advance a source checkpoint');
+          }
+          for (const step of ['inspect', 'findNoticeBindings']) {
+            const abort = new AbortController();
+            let entered, release, lateCompleted;
+            const evidenceEntered = new Promise(resolve => { entered = resolve; });
+            const evidenceGate = new Promise(resolve => { release = resolve; });
+            const evidenceCompleted = new Promise(resolve => { lateCompleted = resolve; });
+            const phases = admissions.length;
+            const pending = importWithPorts(reply(delivery.recipient_email, parent,
+              { body: `Synthetic canceled ${step} evidence.` }), { ...ports, signal: abort.signal,
+              async [step](...args) {
+                entered();
+                try { await evidenceGate; return await ports[step](...args); }
+                finally { lateCompleted(); }
+              },
+            }).then(value => ({ value }), error => ({ error }));
+            try {
+              await evidenceEntered;
+              abort.abort();
+              assert.ok((await pending).error, 'Cancellation interrupts an evidence wait even when its port ignores the signal');
+              await unchanged();
+              release(); await evidenceCompleted;
+              await unchanged();
+              assert.deepEqual(admissions.slice(phases).map(item => item.phase), ['before-preservation'],
+                'A late evidence result cannot start the native write transaction');
+            } finally { release(); await evidenceCompleted; await pending; }
+          }
+          for (const resource of ['user', 'case']) {
+            const abort = new AbortController();
+            const gate = await owner.connect();
+            let pending;
+            try {
+              await gate.query('BEGIN');
+              if (resource === 'user') await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE', [client.userId]);
+              else await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [filing.id]);
+              pending = importWithPorts(reply(delivery.recipient_email, parent,
+                { body: `Synthetic canceled ${resource} lock wait.` }), { ...ports, signal: abort.signal })
+                .then(value => ({ value }), error => ({ error }));
+              await waitForImporterBlock(gate.processID);
+              abort.abort();
+              await gate.query('COMMIT');
+              assert.ok((await pending).error, 'A write canceled during a native authorization lock wait must roll back');
+              await unchanged();
+            } finally {
+              await gate.query('ROLLBACK'); gate.release();
+              if (pending) await pending;
+            }
+          }
+          const finalAbort = new AbortController();
+          let finalAdmission = false;
+          await assert.rejects(() => importWithPorts(reply(delivery.recipient_email, parent,
+            { body: 'Synthetic canceled after final source admission.' }), { ...ports, signal: finalAbort.signal,
+            async authorizeSource(transaction, source, phase) {
+              const permitted = await ports.authorizeSource(transaction, source, phase);
+              if (phase === 'before-commit') { finalAdmission = true; finalAbort.abort(); }
+              return permitted;
+            },
+          }));
+          assert.equal(finalAdmission, true);
+          await unchanged();
+        });
+
+        // Simulate a committed checkpoint whose acknowledgment was lost. A
+        // stale in-memory cursor cannot overwrite it; reloading recovers safely.
+        const lostAck = { ...capture, uid: nextUid++ };
+        const cursorBeforeLostAck = checkpoint;
+        loseCheckpointAck = true;
+        try { await assert.rejects(() => poll(source([lostAck])), /checkpoint changed/); }
+        finally { loseCheckpointAck = false; }
+        assert.deepEqual(checkpoint, cursorBeforeLostAck);
+        const { rows: [durable] } = await owner.query(`SELECT last_uid FROM tax_filing_case_email_mailbox WHERE mailbox=$1`, [mailbox]);
+        assert.equal(Number(durable.last_uid), lostAck.uid);
+        const recovered = await ingest(lostAck);
+        assert.equal(recovered.outcome, 'duplicate');
+        assert.deepEqual(await ingest(capture), first);
+        assert.equal((await state(filing)).messages, before.messages + 1);
+        checkpoint = Object.freeze({ ...checkpoint, lastUid: Number(durable.last_uid) });
+        const afterLostAck = { ...capture, uid: nextUid++ };
+        const afterLostAckReceipt = await ingest(afterLostAck);
+        const nextAfterLostAck = Object.freeze({ ...checkpoint, lastUid: afterLostAck.uid });
+        assert.equal(await advance(checkpoint, nextAfterLostAck, { id: randomUUID() }), false);
+        assert.equal(await advance(checkpoint, nextAfterLostAck, first), false,
+          'A receipt for another UID cannot acknowledge this source');
+        assert.equal(await sourceRepository.renew(Object.freeze({ ...checkpoint, lastUid: checkpoint.lastUid + 1 })), false);
+        const rolledBackId = randomUUID(), rolledBackUid = nextUid++, receiptConnection = await owner.connect();
+        try {
+          await receiptConnection.query('BEGIN');
+          await receiptConnection.query(`INSERT INTO tax_filing_case_email_import(id,mailbox,folder,uid_validity,uid,
+            raw_sha256,raw_byte_count,raw_store_id,raw_object_key,raw_object_version,received_at,outcome)
+            SELECT $1,mailbox,folder,uid_validity,$2,raw_sha256,raw_byte_count,raw_store_id,raw_object_key,
+              raw_object_version,received_at,'duplicate' FROM tax_filing_case_email_import WHERE id=$3`,
+          [rolledBackId, rolledBackUid, first.id]);
+          await receiptConnection.query('ROLLBACK');
+        } finally { receiptConnection.release(); }
+        assert.equal(await advance(checkpoint, Object.freeze({ ...checkpoint, lastUid: rolledBackUid }), { id: rolledBackId }), false,
+          'An uncommitted or rolled-back receipt cannot move the durable cursor');
+        await owner.query('UPDATE tax_filing_case_email_mailbox SET fencing_generation=2');
+        const staleAdmissions = admissions.length;
+        try {
+          await assert.rejects(() => ingest(capture), unauthorized);
+          assert.equal(admissions.length, staleAdmissions + 1);
+          assert.equal(await advance(checkpoint, nextAfterLostAck, afterLostAckReceipt), false,
+            'An old generation cannot advance a committed checkpoint');
+        } finally {
+          await restoreLease();
+        }
+        const afterRecoveryAdmissions = admissions.length;
+        assert.deepEqual((await poll(source([]))).receipts, []);
+        assert.equal(admissions.length, afterRecoveryAdmissions);
+        const unrelated = await person('Synthetic unrelated case reader');
+        await assert.rejects(() => runtime.readClientCaseConversation(unrelated.headers,
+          { taxFilingCaseId: filing.id, ...binding(unrelated) }), { statusCode: 403 });
+
+        const reset = source([{ ...capture, uid: 1 }], { uidValidity: 43 });
+        assert.deepEqual(await poll(reset), { state: 'epoch-changed', observedUidValidity: 43 });
+        assert.deepEqual(reset.fetched, []);
+        assert.equal(checkpoint.uidValidity, 42);
+        const beforeReset = checkpoint;
+        checkpoint = Object.freeze({ ...checkpoint, uidValidity: 43, lastUid: 0 }); // Explicit operator reset in fixture.
+        await restoreLease();
+        assert.equal((await poll(reset)).receipts[0].receipt.outcome, 'duplicate');
+        checkpoint = beforeReset;
+        await restoreLease();
+        const conflicting = reply(delivery.recipient_email, parent, { body: 'Changed at the same UID.' });
+        await reviewed({ ...conflicting, uid: capture.uid }, 'uid-conflict');
+        await reviewed(reply(delivery.recipient_email, parent, {
+          messageId: provenance.internet_message_id, body: 'Same message ID with different bytes.',
+        }), 'message-id-conflict');
+        await reviewed(reply(delivery.recipient_email, parent, { authenticatedDirectSender: null }), 'untrusted-sender');
+        await reviewed(reply('forwarder@example.invalid', parent), 'stale-recipient');
+        await reviewed(reply(delivery.recipient_email, '<unknown@example.invalid>'), 'unmatched-reference');
+        await reviewed(reply(delivery.recipient_email, `<${requestId}@example.invalid>`), 'unmatched-reference');
+        bindings.set('<ambiguous@example.invalid>', [...bindings.get(parent), ...bindings.get(parent)]);
+        const ambiguous = reply(delivery.recipient_email, '<ambiguous@example.invalid>');
+        const attached = reply(delivery.recipient_email, parent, { attachments: true });
+        const previousCheckpoint = checkpoint;
+        const partial = source([ambiguous, attached], { failUid: ambiguous.uid });
+        await assert.rejects(() => poll(partial), /MIME literal was incomplete/);
+        assert.deepEqual(partial.fetched, [ambiguous.uid]);
+        assert.deepEqual(checkpoint, previousCheckpoint);
+        const wrongEpoch = source([ambiguous, attached], { wrongEpochUid: ambiguous.uid });
+        assert.deepEqual(await poll(wrongEpoch), { state: 'epoch-changed', observedUidValidity: 43 });
+        assert.deepEqual(wrongEpoch.fetched, [ambiguous.uid]);
+        assert.deepEqual(checkpoint, previousCheckpoint);
+        const badOrder = source([ambiguous, attached], { list: [attached.uid, ambiguous.uid] });
+        await assert.rejects(() => poll(badOrder), /UID batch/);
+        assert.deepEqual(badOrder.fetched, []);
+        const aboveFence = source([ambiguous, attached], { list: [attached.uid + 1] });
+        await assert.rejects(() => poll(aboveFence), /UID batch/);
+        assert.deepEqual(aboveFence.fetched, []);
+        const movingFence = source([ambiguous, attached], { list: [attached.uid + 1] });
+        const nextMovingUids = movingFence.nextUids;
+        movingFence.nextUids = async (...args) => {
+          const found = await nextMovingUids(...args);
+          movingFence.upperUid = attached.uid + 1;
+          return found;
+        };
+        await assert.rejects(() => poll(movingFence), /UID batch/);
+        assert.deepEqual(movingFence.fetched, [], 'A mutable adapter cannot move the captured UID ceiling');
+        const oversized = await poll(source([ambiguous], { literalBytes: 1024 * 1024 + 1 }));
+        assert.equal(oversized.state, 'blocked'); assert.equal(oversized.reason, 'oversize');
+        assert.equal(oversized.uid, ambiguous.uid);
+        await assert.rejects(() => poll(source([ambiguous], { literalBytes: ambiguous.raw.length - 1 })), /exceeded its length/);
+        assert.deepEqual(checkpoint, previousCheckpoint);
+        const reviews = await poll(source([ambiguous, attached]));
+        assert.deepEqual(reviews.receipts.map(({ receipt }) => [receipt.outcome, receipt.reviewReason]),
+          [['review', 'ambiguous-reference'], ['review', 'attachments']]);
+        assert.equal(checkpoint.lastUid, attached.uid);
+        const copied = [{ ...capture, uid: nextUid++ }, { ...capture, uid: nextUid++ }];
+        const mutableUids = copied.map(item => item.uid);
+        const copiedList = source(copied, { list: mutableUids });
+        const fetchCopied = copiedList.fetchRaw;
+        copiedList.fetchRaw = async uid => {
+          mutableUids.splice(1, 1, nextUid + 100); mutableUids.push(nextUid + 101);
+          return fetchCopied(uid);
+        };
+        assert.deepEqual((await poll(copiedList)).receipts.map(item => item.receipt.outcome), ['duplicate', 'duplicate']);
+        assert.deepEqual(copiedList.fetched, copied.map(item => item.uid),
+          'Mutating the returned UID array during fetch cannot change the bounded batch');
+        const [rawAttachment] = (await owner.query('SELECT * FROM tax_filing_case_email_import WHERE raw_sha256=$1', [sha(attached.raw)])).rows;
+        const restoredAttachment = await restoreRaw(rawAttachment);
+        assert.deepEqual(restoredAttachment, attached.raw);
+        const [, encoded] = /Content-Transfer-Encoding: base64\r\n\r\n([^\r\n]+)/.exec(restoredAttachment.toString('ascii'));
+        assert.equal(Buffer.from(encoded, 'base64').toString('ascii'), 'dummy');
+        assert.equal((await state(filing)).messages, before.messages + 1);
+
+        bindings.get(parent)[0].expiresAt = new Date('2000-01-01T00:00:00Z');
+        await reviewed(reply(delivery.recipient_email, parent), 'expired-reference');
+        bindings.get(parent)[0].expiresAt = new Date('2099-01-01T00:00:00Z');
+        const beforeFailure = await state(filing);
+        const fail = reply(delivery.recipient_email, parent);
+        await owner.query("ALTER TABLE tax_filing_case_email_import ADD CONSTRAINT fixture_import_reject CHECK (outcome <> 'imported') NOT VALID");
+        try { await assert.rejects(() => ingest(fail), error => error.cause?.code === '23514'); }
+        finally { await owner.query('ALTER TABLE tax_filing_case_email_import DROP CONSTRAINT fixture_import_reject'); }
+        assert.deepEqual(await state(filing), beforeFailure);
+        assert.equal((await ingest(fail)).outcome, 'imported');
+
+        const precise = await notice(client);
+        const previousNumber = 9007199254740993n;
+        await owner.query('UPDATE tax_filing_case SET last_message_number=$2::bigint WHERE id=$1',
+          [precise.filing.id, previousNumber.toString()]);
+        const precisionReceipt = await ingest(reply(precise.delivery.recipient_email, precise.parent,
+          { body: 'Synthetic exact bigint email sequence.' }));
+        assert.equal(precisionReceipt.outcome, 'imported');
+        const { rows: [preciseMessage] } = await owner.query(`SELECT c.last_message_number,m.message_number
+          FROM tax_filing_case c JOIN tax_filing_case_message m ON m.tax_filing_case_id=c.id
+          WHERE c.id=$1 AND m.id=$2`, [precise.filing.id, precisionReceipt.caseMessageId]);
+        assert.equal(preciseMessage.last_message_number, (previousNumber + 1n).toString());
+        assert.equal(preciseMessage.message_number, (previousNumber + 1n).toString(),
+          'The package refactor must preserve PostgreSQL bigint counters above Number.MAX_SAFE_INTEGER');
+
+        await blockedState(client, filing, connection => connection.query(`UPDATE tax_filing_case_client_access SET
+        revoked_at=clock_timestamp(),revoked_by_user_id=$2,revocation_reason='Synthetic revoke'
+        WHERE tax_filing_case_id=$1 AND user_id=$3`, [filing.id, staff.userId, client.userId]));
+        await reviewed(reply(delivery.recipient_email, parent), 'stale-recipient');
+        await owner.query(`UPDATE tax_filing_case_client_access SET revision=revision+1,
+        revoked_at=NULL,revoked_by_user_id=NULL,revocation_reason=NULL WHERE tax_filing_case_id=$1 AND user_id=$2`, [filing.id, client.userId]);
+        await reviewed(reply(delivery.recipient_email, parent), 'stale-recipient');
+        await owner.query("UPDATE tax_filing_case SET workflow_state='COMPLETED' WHERE id=$1", [filing.id]);
+        await reviewed(reply(delivery.recipient_email, parent), 'closed-case');
+        assert.equal((await state(filing)).messages, before.messages + 2);
+        assert.equal((await state(filing)).deliveries, before.deliveries);
+
+        // The durable adapter owns claims and cursor acknowledgments. Runtime
+        // roles cannot initialize a scope, enable it or reset its epoch.
+        const absentScope = Object.freeze({ mailbox: 'lark-case-uninitialized', folder: 'INBOX' });
+        const absent = repositoryFor(absentScope);
+        assert.equal(await absent.load(), null);
+        assert.equal((await absent.claim(Object.freeze({ ...absentScope, uidValidity: 42, lastUid: 0, fencingGeneration: 0 }))).state,
+          'unavailable');
+        assert.equal(await absent.load(), null);
+        assert.equal(await sourceRepository.renew(checkpoint), true);
+        const competing = repositoryFor(scope, randomUUID());
+        assert.equal((await competing.claim(checkpoint)).state, 'busy');
+        assert.equal(await sourceRepository.release(checkpoint), true);
+        const successor = await competing.claim(checkpoint);
+        assert.equal(successor.state, 'claimed');
+        assert.equal(successor.cursor.fencingGeneration, checkpoint.fencingGeneration + 1);
+        assert.equal((await sourceRepository.claim(checkpoint)).state, 'changed');
+        const futureDisposition = (await owner.query(`SELECT id,uid FROM tax_filing_case_email_import
+          WHERE mailbox=$1 AND uid_validity=42 AND uid>$2 ORDER BY uid LIMIT 1`, [mailbox, checkpoint.lastUid])).rows[0];
+        assert.ok(futureDisposition);
+        const successorNext = Object.freeze({ ...successor.cursor, lastUid: Number(futureDisposition.uid) });
+        assert.equal(await sourceRepository.release(successor.cursor), false);
+        assert.equal(await sourceRepository.renew(successor.cursor), false);
+        assert.equal(await sourceRepository.park(successor.cursor, 'oversize'), false);
+        assert.equal(await sourceRepository.advance(successor.cursor, successorNext, futureDisposition), false,
+          'Matching generation, UID and receipt cannot substitute for the current lease owner');
+        assert.equal(await competing.advance(successor.cursor, successorNext, futureDisposition), true);
+        assert.equal(await competing.renew(successorNext), true);
+        await owner.query("UPDATE tax_filing_case_email_mailbox SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE mailbox=$1", [mailbox]);
+        assert.equal(await competing.renew(successorNext), false, 'Renewal cannot resurrect an expired lease');
+        const reclaimed = await sourceRepository.claim(successorNext);
+        assert.equal(reclaimed.state, 'claimed');
+        assert.equal(reclaimed.cursor.fencingGeneration, successorNext.fencingGeneration + 1);
+        assert.equal(await sourceRepository.renew(Object.freeze({ ...reclaimed.cursor, uidValidity: 43 })), false);
+        assert.equal(await sourceRepository.renew(Object.freeze({ ...reclaimed.cursor, lastUid: reclaimed.cursor.lastUid + 1 })), false);
+        assert.equal(await sourceRepository.renew(reclaimed.cursor), true);
+        assert.equal(await sourceRepository.park(reclaimed.cursor, 'epoch-changed', 43), true);
+        const parked = await sourceRepository.load();
+        assert.equal(parked.parkedReason, 'epoch-changed'); assert.deepEqual(parked.cursor, reclaimed.cursor);
+        assert.equal((await sourceRepository.claim(parked.cursor)).state, 'unavailable');
+        const parkedRow = (await owner.query(`SELECT uid_validity,last_uid,observed_uid_validity,lease_owner
+          FROM tax_filing_case_email_mailbox WHERE mailbox=$1`, [mailbox])).rows[0];
+        assert.equal(Number(parkedRow.uid_validity), 42); assert.equal(Number(parkedRow.last_uid), reclaimed.cursor.lastUid);
+        assert.equal(Number(parkedRow.observed_uid_validity), 43); assert.equal(parkedRow.lease_owner, null);
+
+        const disabledPorts = Object.defineProperties({ enabled: false }, Object.fromEntries(
+          ['scope', 'repository', 'mailbox', 'capture'].map(key => [key, { get() { assert.fail('Disabled coordinator accessed a port'); } }])));
+        const disabledCoordinator = createCaseMailboxCoordinator(disabledPorts);
+        assert.equal((await disabledCoordinator.start()).state, 'disabled');
+        assert.equal((await disabledCoordinator.pollOnce()).state, 'disabled');
+        await disabledCoordinator.stop();
+        const disabledPipelinePorts = Object.defineProperties({ enabled: false }, Object.fromEntries(
+          ['scope', 'owner', 'leaseSeconds', 'database', 'openStateConnection', 'openRecordConnection',
+            'lark', 'larkClientFactory', 'receiverEvidence', 'references', 'custody', 'storageClients']
+            .map(key => [key, { get() { assert.fail('Disabled import pipeline accessed a connection, credential or adapter'); } }])));
+        const disabledPipeline = createCaseMailboxImportPipeline(disabledPipelinePorts);
+        assert.equal((await disabledPipeline.start()).state, 'disabled');
+        assert.equal((await disabledPipeline.pollOnce()).state, 'disabled');
+        await disabledPipeline.stop();
+        assert.throws(() => createCaseMailboxCoordinator({ enabled: true }), /Invalid Case mailbox coordinator options/);
+
+        async function coordinatorFixture(label) {
+          const configuredScope = Object.freeze({ mailbox: `lark-case-${label}`, folder: 'INBOX' });
+          const repository = repositoryFor(configuredScope, randomUUID());
+          await owner.query(`INSERT INTO tax_filing_case_email_mailbox(mailbox,folder,uid_validity,last_uid,enabled)
+            VALUES($1,'INBOX',42,0,true)`, [configuredScope.mailbox]);
+          const bound = await notice(client), initial = await state(bound.filing);
+          const captured = { ...reply(bound.delivery.recipient_email, bound.parent, { body: `Synthetic ${label} coordinator reply.` }),
+            mailbox: configuredScope.mailbox, uid: 1 };
+          const controls = { available: false, epoch: 42, incomplete: false, oversized: false,
+            lostAck: false, wait: false, probes: 0, captures: 0, chunks: 0, closes: 0, observedSignal: null, interrupt: null };
+          let entered;
+          const probeEntered = new Promise(resolve => { entered = resolve; });
+          const scopedPorts = { ...ports, scope: configuredScope, authorizeSource: repository.authorizeSource,
+            async findNoticeBindings({ mailbox: sourceMailbox, parent }) {
+              return sourceMailbox === configuredScope.mailbox ? bindings.get(parent) ?? [] : [];
+            } };
+          const coordinator = createCaseMailboxCoordinator({ enabled: true, scope: configuredScope,
+            repository: { ...repository, async advance(...args) {
+              const committed = await repository.advance(...args);
+              if (committed && controls.lostAck) { controls.lostAck = false; throw new Error('Synthetic lost checkpoint acknowledgment'); }
+              return committed;
+            } },
+            mailbox: {
+              async probe({ cursor, afterUid, limit }, signal) {
+                controls.probes += 1; controls.observedSignal = signal; entered();
+                assert.equal(limit, 25); assert.equal(cursor.mailbox, configuredScope.mailbox);
+                if (controls.wait) await new Promise((_, reject) => {
+                  const interrupted = () => reject(new Error('Synthetic read-only probe interrupted'));
+                  controls.interrupt = interrupted; signal.addEventListener('abort', interrupted, { once: true });
+                });
+                return { ...configuredScope, uidValidity: controls.epoch,
+                  upperUid: controls.available ? Math.max(1, afterUid) : afterUid,
+                  uids: controls.available && afterUid < 1 ? [1] : [] };
+              },
+              async close() { controls.closes += 1; controls.interrupt?.(); },
+            },
+            async capture({ checkpoint: expected, snapshot, advance: acknowledge, signal }) {
+              controls.captures += 1;
+              assert.ok(Object.isFrozen(expected) && Object.isFrozen(snapshot) && Object.isFrozen(snapshot.uids));
+              const readOnly = { mailbox: configuredScope.mailbox, uidValidity: snapshot.uidValidity, upperUid: snapshot.upperUid,
+                async nextUids(after, through, limit) {
+                  assert.equal(after, expected.lastUid); assert.equal(through, snapshot.upperUid); assert.equal(limit, 25);
+                  return snapshot.uids;
+                },
+                async fetchRaw(uid) {
+                  assert.equal(uid, captured.uid);
+                  async function* chunks() {
+                    controls.chunks += 1; yield captured.raw.subarray(0, 17);
+                    if (!controls.incomplete) yield captured.raw.subarray(17);
+                  }
+                  return { uid, uidValidity: snapshot.uidValidity, receivedAt: captured.receivedAt,
+                    literalBytes: controls.oversized ? 1024 * 1024 + 1 : captured.raw.length, chunks: chunks() };
+                } };
+              return transactionState.run({ active: 0 },
+                () => captureCaseMailboxBatch(readOnly, expected, acknowledge, scopedPorts, signal));
+            },
+          });
+          stagedCoordinators.push(coordinator);
+          return { configuredScope, repository, coordinator, controls, initial, filing: bound.filing, probeEntered };
+        }
+        async function quietCoordinator(fixture, attempts) {
+          const beforeQueries = cursorQueries, beforeCaptures = fixture.controls.captures;
+          for (let attempt = 0; attempt < attempts; attempt++) assert.equal((await fixture.coordinator.pollOnce()).state, 'idle');
+          assert.equal(cursorQueries, beforeQueries, 'Repeated empty probes issue zero state SQL or claims');
+          assert.equal(fixture.controls.captures, beforeCaptures);
+          assert.equal(cursorConnections.size, 0); assert.equal(importConnections.size, 0);
+          const { rows: [sessions] } = await owner.query('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=ANY($1::text[])',
+            [[cursorRole, importer]]);
+          assert.equal(sessions.count, 0, 'Empty probes leave neither source-state nor Case-import sessions open');
+        }
+        const normal = await coordinatorFixture('normal');
+        const beforeStart = cursorQueries;
+        assert.equal((await normal.coordinator.start()).state, 'ready');
+        assert.equal(cursorQueries, beforeStart + 1, 'Startup loads one committed cursor and closes its connection');
+        assert.equal((await normal.coordinator.start()).state, 'ready'); assert.equal(cursorQueries, beforeStart + 1);
+        await quietCoordinator(normal, 20);
+        normal.controls.available = true;
+        const filed = await normal.coordinator.pollOnce();
+        assert.equal(filed.state, 'complete'); assert.equal(filed.processed, 1); assert.equal(filed.cursor.lastUid, 1);
+        assert.equal((await state(normal.filing)).messages, normal.initial.messages + 1);
+        assert.equal((await state(normal.filing)).deliveries, normal.initial.deliveries);
+        await quietCoordinator(normal, 20);
+        await normal.coordinator.stop(); assert.equal(normal.controls.closes, 1);
+
+        const lost = await coordinatorFixture('lost-ack');
+        await lost.coordinator.start(); lost.controls.available = true; lost.controls.lostAck = true;
+        assert.equal((await lost.coordinator.pollOnce()).state, 'retry');
+        assert.equal((await lost.repository.load()).cursor.lastUid, 1);
+        assert.equal((await state(lost.filing)).messages, lost.initial.messages + 1);
+        assert.equal((await lost.coordinator.pollOnce()).state, 'idle');
+        assert.equal((await state(lost.filing)).messages, lost.initial.messages + 1);
+        await lost.coordinator.stop(); assert.equal(lost.controls.closes, 1);
+
+        const interrupted = await coordinatorFixture('incomplete');
+        await interrupted.coordinator.start(); interrupted.controls.available = true; interrupted.controls.incomplete = true;
+        assert.equal((await interrupted.coordinator.pollOnce()).state, 'retry');
+        assert.equal((await interrupted.repository.load()).cursor.lastUid, 0);
+        assert.equal((await state(interrupted.filing)).messages, interrupted.initial.messages);
+        interrupted.controls.incomplete = false;
+        assert.equal((await interrupted.coordinator.pollOnce()).state, 'complete');
+        assert.equal((await state(interrupted.filing)).messages, interrupted.initial.messages + 1);
+        await interrupted.coordinator.stop();
+
+        for (const reason of ['epoch-changed', 'oversize']) {
+          const blocked = await coordinatorFixture(reason);
+          await blocked.coordinator.start();
+          if (reason === 'epoch-changed') blocked.controls.epoch = 43;
+          else { blocked.controls.available = true; blocked.controls.oversized = true; }
+          const outcome = await blocked.coordinator.pollOnce();
+          assert.equal(outcome.state, 'parked'); assert.equal(outcome.reason, reason);
+          const retained = await blocked.repository.load();
+          assert.equal(retained.parkedReason, reason); assert.equal(retained.cursor.uidValidity, 42); assert.equal(retained.cursor.lastUid, 0);
+          assert.equal((await state(blocked.filing)).messages, blocked.initial.messages); assert.equal(blocked.controls.chunks, 0);
+          await blocked.coordinator.stop(); assert.equal(blocked.controls.closes, 1);
+        }
+
+        const stopping = await coordinatorFixture('stop');
+        await stopping.coordinator.start(); stopping.controls.wait = true;
+        const reading = stopping.coordinator.pollOnce();
+        assert.equal(stopping.coordinator.pollOnce(), reading, 'Two callers share one read-only mailbox probe');
+        await stopping.probeEntered;
+        await stopping.coordinator.stop();
+        assert.equal((await reading).state, 'aborted'); assert.equal(stopping.controls.observedSignal.aborted, true);
+        assert.equal(stopping.controls.closes, 1); assert.equal(stopping.controls.captures, 0);
+        assert.equal((await stopping.coordinator.pollOnce()).state, 'aborted');
+        await importTest.test('provider references and durable early replies preserve permissions, budgets and the ordered checkpoint', async pendingTest => {
+          await restoreLease();
+          const { sql } = require('drizzle-orm');
+          const providerReference = { sourceProfileId: 'case-provider-fixture', mailAgentKey: 'full-case-fixture-agent', fromAddress: 'accounts@example.test' };
+          const providerRecords = createCaseMailboxRecords({ scope, providerReference,
+            openConnection() { assert.fail('A locked reference read must use its supplied native transaction'); },
+            references: { lookup: async ({ parent }) => deliveredReferences.get(parent) ?? [],
+              lookupInTransaction: async ({ parent }) => deliveredReferences.get(parent) ?? [] } });
+          function providerEvidence(notice) {
+            const original = deliveredReferences.get(notice.parent)[0];
+            return { kind: 'zeptomail-api-rfc', mailbox, messageId: notice.parent, deliveryId: notice.delivery.id,
+              recipientEmail: notice.delivery.recipient_email, expiresAt: new Date(original.expiresAt),
+              providerMessageId: 'zeptomail:' + notice.requestId, ...providerReference,
+              providerEmailReference: notice.parent.slice(1, -1), processedAt: new Date('2026-11-20T12:00:00Z'),
+              deliveredAt: new Date('2026-11-20T12:00:01Z') };
+          }
+          const waitingPolicy = { maxWaitMs: 30000, maxAttempts: 3, retryDelayMs: 1 };
+          const pendingPorts = { ...ports, referenceWait: waitingPolicy,
+            async findNoticeBindingsInTransaction(transaction, input, signal) {
+              const native = await transaction.query('SELECT pg_backend_pid() AS pid');
+              const tagged = await transaction.execute(sql`SELECT pg_backend_pid() AS pid`);
+              assert.equal(native.rows[0].pid, tagged.rows[0].pid, 'Both query APIs must use the same native transaction');
+              return providerRecords.findNoticeBindingsInTransaction(transaction, input, signal);
+            } };
+          const currentCapture = (notice, fields = {}) => ({ ...reply(notice.delivery.recipient_email, notice.parent, fields),
+            uidValidity: checkpoint.uidValidity, fencingGeneration: checkpoint.fencingGeneration });
+          async function waitForClock(id, column = 'next_attempt_at') {
+            assert.ok(['next_attempt_at', 'deadline_at'].includes(column));
+            const end = Date.now() + 10000;
+            while (Date.now() < end) {
+              const { rows: [row] } = await owner.query(`SELECT clock_timestamp()>=${column} AS ready FROM tax_filing_case_email_pending_reference WHERE id=$1`, [id]);
+              if (row.ready) return;
+              await delay(5);
+            }
+            assert.fail('The bounded synthetic reference wait did not become due');
+          }
+          const pendingRow = async id => (await owner.query('SELECT * FROM tax_filing_case_email_pending_reference WHERE id=$1', [id])).rows[0];
+
+          await pendingTest.test('an early reply resolves once across rollback, restart and concurrent retries with immutable custody', async () => {
+            const value = await notice(client), evidence = providerEvidence(value), capture = currentCapture(value);
+            const before = await state(value.filing); deliveredReferences.delete(value.parent);
+            const first = await importWithPorts(capture, pendingPorts); assert.equal(first.outcome, 'pending-reference');
+            const pinned = await pendingRow(first.id); assert.equal(pinned.attempts, 1);
+            assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_email_import WHERE mailbox=$1 AND uid=$2', [mailbox, capture.uid])).rows[0].n, 0);
+            assert.equal((await records.lookupReceipt({ mailbox, sha256: sha(capture.raw) })).objectVersion, pinned.raw_object_version);
+            deliveredReferences.set(value.parent, [evidence]); await waitForClock(first.id);
+            await assert.rejects(() => importWithPorts(capture, { ...pendingPorts,
+              async authorizeSource(transaction, source, phase) {
+                const admitted = await ports.authorizeSource(transaction, source, phase);
+                return admitted && phase !== 'before-commit';
+              } }));
+            assert.deepEqual(await state(value.filing), before); assert.equal((await pendingRow(first.id)).resolved_at, null);
+            const results = await Promise.all([importWithPorts(capture, pendingPorts), importWithPorts(capture, { ...pendingPorts })]);
+            assert.ok(results.every(result => result.outcome === 'imported')); assert.equal(results[0].id, results[1].id);
+            const resolved = await pendingRow(first.id);
+            for (const key of ['raw_sha256', 'raw_store_id', 'raw_object_key', 'raw_object_version', 'raw_byte_count',
+              'first_observed_at', 'deadline_at', 'max_attempts', 'max_wait_ms', 'retry_delay_ms']) assert.deepEqual(resolved[key], pinned[key]);
+            assert.equal(resolved.resolved_receipt_id, results[0].id); assert.equal(resolved.resolution_kind, 'terminal');
+            const after = await state(value.filing); assert.equal(after.messages, before.messages + 1); assert.equal(after.deliveries, before.deliveries);
+            await assert.rejects(() => owner.query('UPDATE tax_filing_case_email_pending_reference SET resolution_kind=NULL WHERE id=$1', [first.id]), { code: '23514' });
+          });
+
+          await pendingTest.test('stored budgets cannot reset and rejected provider evidence is terminal rather than waiting', async () => {
+            const value = await notice(client), capture = currentCapture(value); deliveredReferences.delete(value.parent);
+            const first = await importWithPorts(capture, { ...pendingPorts, referenceWait: { maxWaitMs: 5000, maxAttempts: 2, retryDelayMs: 1 } });
+            assert.equal(first.outcome, 'pending-reference'); const original = await pendingRow(first.id); await waitForClock(first.id);
+            const final = await importWithPorts(capture, { ...pendingPorts, referenceWait: { maxWaitMs: 60000, maxAttempts: 999, retryDelayMs: 1 } });
+            assert.deepEqual([final.outcome, final.reviewReason], ['review', 'reference-wait-exhausted']);
+            const row = await pendingRow(first.id); assert.equal(row.max_attempts, 2); assert.equal(row.max_wait_ms, 5000);
+            assert.deepEqual(row.first_observed_at, original.first_observed_at); assert.deepEqual(row.deadline_at, original.deadline_at);
+            const invalid = await notice(client), invalidCapture = currentCapture(invalid);
+            deliveredReferences.set(invalid.parent, [{ ...providerEvidence(invalid), mailAgentKey: 'wrong-agent' }]);
+            const refused = await importWithPorts(invalidCapture, pendingPorts);
+            assert.deepEqual([refused.outcome, refused.reviewReason], ['review', 'unmatched-reference']);
+            assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_email_pending_reference WHERE mailbox=$1 AND uid=$2', [mailbox, invalidCapture.uid])).rows[0].n, 0);
+            for (const change of ['provider-receipt', 'expiry', 'membership']) {
+              const changed = await notice(client), changedCapture = currentCapture(changed), evidence = providerEvidence(changed);
+              deliveredReferences.delete(changed.parent);
+              const waiting = await importWithPorts(changedCapture, pendingPorts); assert.equal(waiting.outcome, 'pending-reference');
+              deliveredReferences.set(changed.parent, [evidence]); await waitForClock(waiting.id);
+              const before = await state(changed.filing), gate = await owner.connect(); let pending;
+              try {
+                await gate.query('BEGIN'); await gate.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [changed.filing.id]);
+                pending = importWithPorts(changedCapture, pendingPorts); await waitForImporterBlock(gate.processID);
+                if (change === 'provider-receipt') await gate.query("UPDATE mail_delivery SET provider_message_id='zeptomail:changed-after-wait' WHERE id=$1", [changed.delivery.id]);
+                else if (change === 'expiry') await gate.query("UPDATE mail_delivery SET expires_at=expires_at-interval '1 minute' WHERE id=$1", [changed.delivery.id]);
+                else await gate.query(`UPDATE tax_filing_case_client_access SET revoked_at=clock_timestamp(),
+                  revoked_by_user_id=$2,revocation_reason='Synthetic import lock-wait revocation',revision=revision+1
+                  WHERE tax_filing_case_id=$1`, [changed.filing.id, staff.userId]);
+                await gate.query('COMMIT'); const result = await pending;
+                assert.equal(result.outcome, 'review', change); assert.equal((await state(changed.filing)).messages, before.messages, change);
+                assert.notEqual((await pendingRow(waiting.id)).resolved_at, null, change);
+              } finally { await gate.query('ROLLBACK'); gate.release(); if (pending) await pending; }
+            }
+          });
+
+          await pendingTest.test('copied or conflicting pending bytes never poison the original or borrow another source receipt', async () => {
+            const value = await notice(client), evidence = providerEvidence(value), earlierCopyUid = nextUid++;
+            const capture = currentCapture(value); deliveredReferences.delete(value.parent);
+            const first = await importWithPorts(capture, pendingPorts); assert.equal(first.outcome, 'pending-reference');
+            const untrustedCopy = { ...capture, uid: earlierCopyUid };
+            const copyResult = await importWithPorts(untrustedCopy, { ...pendingPorts,
+              inspect: async (raw, source, signal) => ({ ...await ports.inspect(raw, source, signal), authenticatedDirectSender: null }) });
+            assert.deepEqual([copyResult.outcome, copyResult.reviewReason], ['review', 'untrusted-sender']);
+            const laterCopy = { ...capture, uid: nextUid++ };
+            assert.equal((await importWithPorts(laterCopy, pendingPorts)).outcome, 'pending-reference');
+            deliveredReferences.set(value.parent, [evidence]); await waitForClock(first.id);
+            const original = await importWithPorts(capture, pendingPorts); assert.equal(original.outcome, 'imported');
+            assert.notEqual(original.id, copyResult.id);
+            assert.equal((await importWithPorts(laterCopy, pendingPorts)).outcome, 'duplicate');
+            const conflict = await notice(client), originalBytes = currentCapture(conflict), before = await state(conflict.filing);
+            deliveredReferences.delete(conflict.parent);
+            const waiting = await importWithPorts(originalBytes, pendingPorts); assert.equal(waiting.outcome, 'pending-reference');
+            const changedBytes = { ...currentCapture(conflict, { body: 'Synthetic changed bytes for the same source UID.' }), uid: originalBytes.uid,
+              receivedAt: originalBytes.receivedAt };
+            const refused = await importWithPorts(changedBytes, pendingPorts);
+            assert.deepEqual([refused.outcome, refused.reviewReason], ['review', 'uid-conflict']);
+            const replayedOriginal = await importWithPorts(originalBytes, pendingPorts);
+            assert.deepEqual([replayedOriginal.outcome, replayedOriginal.reviewReason], ['review', 'uid-conflict']);
+            assert.notEqual(replayedOriginal.id, refused.id, 'Each byte/source pair retains its own exact receipt');
+            assert.equal((await importWithPorts(originalBytes, pendingPorts)).id, replayedOriginal.id);
+            assert.equal((await pendingRow(waiting.id)).resolved_receipt_id, refused.id);
+            assert.equal((await pendingRow(waiting.id)).resolution_kind, 'uid-conflict');
+            assert.deepEqual(await state(conflict.filing), before);
+          });
+
+          await pendingTest.test('vanished pending UID blocks broken later receipt across a real lock wait and expires to its own review', async () => {
+            const earlier = await notice(client), firstCapture = currentCapture(earlier); deliveredReferences.delete(earlier.parent);
+            const later = await notice(client), laterCapture = currentCapture(later); deliveredReferences.set(later.parent, [providerEvidence(later)]);
+            const laterRaw = await transactionState.run({ active: 0 }, () => ports.preserveRaw({ mailbox, bytes: laterCapture.raw, sha256: sha(laterCapture.raw) }));
+            const { rows: [laterReceipt] } = await owner.query(`INSERT INTO tax_filing_case_email_import(mailbox,folder,uid_validity,uid,received_at,raw_sha256,raw_byte_count,
+              raw_store_id,raw_object_key,raw_object_version,internet_message_id,in_reply_to,outcome,review_reason)
+              VALUES($1,'INBOX',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'review','unmatched-reference') RETURNING id`,
+            [mailbox, laterCapture.uidValidity, laterCapture.uid, laterCapture.receivedAt, sha(laterCapture.raw), laterCapture.raw.length,
+              laterRaw.storeId, laterRaw.objectKey, laterRaw.objectVersion, inspections.get(sha(laterCapture.raw)).messageId, later.parent]);
+            let entered, release, importerPid; const seen = new Promise(resolve => { entered = resolve; }); const held = new Promise(resolve => { release = resolve; });
+            const heldDatabase = { transaction: (callback, options) => database.transaction(async transaction => {
+              const result = await callback(transaction);
+              if (result?.outcome === 'pending-reference') { importerPid = (await transaction.query('SELECT pg_backend_pid() AS pid')).rows[0].pid; entered(); await held; }
+              return result;
+            }, options) };
+            const pending = importWithPorts(firstCapture, { ...pendingPorts, database: heldDatabase,
+              referenceWait: { maxWaitMs: 5000, maxAttempts: 3, retryDelayMs: 1 } });
+            await Promise.race([seen, pending]); assert.equal(Number.isSafeInteger(importerPid), true);
+            const next = Object.freeze({ ...checkpoint, lastUid: laterCapture.uid });
+            const advancing = sourceRepository.advance(checkpoint, next, laterReceipt);
+            try {
+              const until = Date.now() + 4000; let observed = false;
+              while (Date.now() < until) {
+                const { rows } = await owner.query('SELECT pid FROM pg_stat_activity WHERE usename=$1 AND $2=ANY(pg_blocking_pids(pid))', [cursorRole, importerPid]);
+                if (rows.length) { observed = true; break; } await delay(5);
+              }
+              assert.equal(observed, true, 'Observe the native advisory wait before releasing the pending transaction');
+            } finally { release(); }
+            const first = await pending; assert.equal(first.outcome, 'pending-reference'); assert.equal(await advancing, false);
+            assert.equal((await sourceRepository.load()).cursor.lastUid, checkpoint.lastUid);
+            const waiting = await poll(source([laterCapture]), pendingPorts);
+            assert.equal(waiting.state, 'waiting-reference'); assert.equal(waiting.receipts.length, 0);
+            assert.equal((await sourceRepository.load()).cursor.lastUid, checkpoint.lastUid);
+            await waitForClock(first.id, 'deadline_at');
+            const finished = await poll(source([laterCapture]), pendingPorts); assert.equal(finished.state, 'complete');
+            assert.equal(checkpoint.lastUid, laterCapture.uid);
+            const original = (await owner.query('SELECT * FROM tax_filing_case_email_import WHERE mailbox=$1 AND uid=$2 AND raw_sha256=$3',
+              [mailbox, firstCapture.uid, sha(firstCapture.raw)])).rows[0];
+            assert.equal(original.outcome, 'review'); assert.equal(original.review_reason, 'reference-wait-exhausted');
+            assert.notEqual(original.id, laterReceipt.id); assert.equal((await pendingRow(first.id)).resolved_receipt_id, original.id);
+          });
+          assert.equal((await owner.query('SELECT count(*)::int AS n FROM tax_filing_case_email_pending_reference WHERE mailbox=$1 AND resolved_at IS NULL', [mailbox])).rows[0].n, 0);
+        });
+
+        const sessions = (await owner.query('SELECT count(*)::int AS count FROM pg_stat_activity WHERE usename=ANY($1::text[])',
+          [[cursorRole, importer]])).rows[0];
+        assert.equal(sessions.count, 0); assert.equal(cursorConnections.size, 0); assert.equal(cursorOpened, cursorClosed);
+        assert.equal(importConnections.size, 0); assert.equal(importOpened, importClosed);
+      } finally {
+        for (const coordinator of stagedCoordinators) await coordinator.stop();
+        await closeImporterProbe();
+        assert.equal(cursorConnections.size, 0); assert.equal(cursorOpened, cursorClosed);
+        assert.equal(importConnections.size, 0); assert.equal(importOpened, importClosed);
+      }
+    });
+  });
+});
+
+describe('Case notifications — adapter proofs', () => {
+  // These proofs use the actual built Node package and maintained SDK/MIME
+  // implementations. Custom request handlers cannot open a provider socket.
+  let adapters;
+  async function loadAdapters() {
+    adapters ??= (async () => {
+      const packageFile = new URL('../../../../packages/case-mailbox/package.json', import.meta.url);
+      const packageRequire = createRequire(packageFile);
+      const names = ['importer', 'capture', 'state', 'inspection', 'raw-custody', 'records'];
+      const modules = new Map(await Promise.all(names.map(async name =>
+        [`@jambo-finance/case-mailbox/${name}`,
+          await import(new URL(`./dist/${name}.js`, packageFile).href)])));
+      const [{ S3Client }, { KMSClient }, { Readable }] = await Promise.all([
+        import(pathToFileURL(packageRequire.resolve('@aws-sdk/client-s3')).href),
+        import(pathToFileURL(packageRequire.resolve('@aws-sdk/client-kms')).href),
+        import('node:stream'),
+      ]);
+      return { modules, S3Client, KMSClient, Readable,
+        ...modules.get('@jambo-finance/case-mailbox/raw-custody'),
+        ...modules.get('@jambo-finance/case-mailbox/inspection'),
+        ...modules.get('@jambo-finance/case-mailbox/records') };
+    })();
+    return adapters;
+  }
+
+  const scope = Object.freeze({ mailbox: 'taxfilings', folder: 'INBOX' });
+  const account = '123456789012';
+  const keyArn = `arn:aws:kms:us-east-2:${account}:key/12345678-1234-4234-8234-123456789012`;
+  const config = Object.freeze({ scope, storeId: 'case-raw-fixture', bucket: 'jambo-case-raw-fixture',
+    expectedBucketOwner: account, region: 'us-east-2', kmsKeyArn: keyArn, prefix: 'case-mail/raw' });
+  const rawFixture = Buffer.from('From: client@example.test\r\nSubject: Synthetic private raw message\r\n\r\nExact original bytes.\r\n');
+  const rawHash = createHash('sha256').update(rawFixture).digest('hex');
+  const rawKey = `${config.prefix}/${scope.mailbox}/${rawHash}`;
+  const expectedReceipt = (version = 'version-1') => ({ storeId: config.storeId, objectKey: rawKey,
+    objectVersion: version, byteCount: rawFixture.length, sha256: rawHash });
+  const xml = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+  async function rawStore(t, controls = {}) {
+    const { S3Client, KMSClient, Readable, createCaseRawCustody } = await loadAdapters();
+    const state = { calls: [], getBodies: [], versions: [], putCount: 0, ...controls };
+    const metadata = { 'custody-format': 'jambo-case-mail-v1', sha256: rawHash, 'byte-count': String(rawFixture.length) };
+    function seed(version = 'version-1', fields = {}) {
+      const entry = { version, key: rawKey, bytes: Buffer.from(rawFixture), metadata: { ...metadata }, ...fields };
+      state.versions.push(entry);
+      return entry;
+    }
+    function response(statusCode, content, headers = {}, track = false) {
+      const body = Readable.from([Buffer.isBuffer(content) ? content : Buffer.from(content)]);
+      if (track) state.getBodies.push(body);
+      return { response: { statusCode, headers: { 'content-type': 'application/xml', ...headers }, body } };
+    }
+    function history(entries) {
+      const versions = entries.map(entry => `<Version><Key>${xml(entry.key)}</Key><VersionId>${xml(entry.version)}</VersionId>`
+        + `<IsLatest>true</IsLatest><LastModified>2026-11-20T12:00:00.000Z</LastModified><Size>${entry.bytes.length}</Size></Version>`).join('');
+      const deleted = state.deleteMarker ? `<DeleteMarker><Key>${xml(rawKey)}</Key><VersionId>deleted-version</VersionId><IsLatest>true</IsLatest></DeleteMarker>` : '';
+      return `<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${config.bucket}</Name>`
+        + `<Prefix>${xml(rawKey)}</Prefix><MaxKeys>2</MaxKeys><IsTruncated>${state.truncated ? 'true' : 'false'}</IsTruncated>${versions}${deleted}</ListVersionsResult>`;
+    }
+    const s3 = new S3Client({ region: config.region, maxAttempts: 1,
+      credentials: { accessKeyId: 'SYNTHETIC_CASE_FIXTURE', secretAccessKey: 'SYNTHETIC_CASE_FIXTURE_ONLY' },
+      requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED',
+      requestHandler: { async handle(request, options) {
+        assert.equal(options.abortSignal instanceof AbortSignal, true);
+        const query = { ...request.query };
+        const call = { method: request.method, path: request.path, query,
+          owner: request.headers['x-amz-expected-bucket-owner'] };
+        state.calls.push(call);
+        assert.equal(call.owner, account, 'Every S3 request is pinned to the expected bucket owner');
+        if (Object.hasOwn(query, 'versioning')) return response(200,
+          `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>${state.versioning ?? 'Enabled'}</Status></VersioningConfiguration>`);
+        if (Object.hasOwn(query, 'publicAccessBlock')) return response(200,
+          '<PublicAccessBlockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+          + `<BlockPublicAcls>true</BlockPublicAcls><IgnorePublicAcls>true</IgnorePublicAcls><BlockPublicPolicy>true</BlockPublicPolicy><RestrictPublicBuckets>${state.publicAccess === true ? 'false' : 'true'}</RestrictPublicBuckets></PublicAccessBlockConfiguration>`);
+        if (Object.hasOwn(query, 'ownershipControls')) return response(200,
+          `<OwnershipControls xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ObjectOwnership>${state.ownership ?? 'BucketOwnerEnforced'}</ObjectOwnership></Rule></OwnershipControls>`);
+        if (Object.hasOwn(query, 'encryption')) return response(200,
+          '<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><ApplyServerSideEncryptionByDefault>'
+          + `<SSEAlgorithm>aws:kms</SSEAlgorithm><KMSMasterKeyID>${xml(state.bucketKeyArn ?? keyArn)}</KMSMasterKeyID>`
+          + '</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>');
+        if (Object.hasOwn(query, 'versions')) {
+          assert.equal(query.prefix, rawKey); assert.equal(String(query['max-keys']), '2');
+          const snapshot = [...state.versions];
+          if (state.discoveryWait) await state.discoveryWait();
+          return response(200, history(snapshot));
+        }
+        assert.equal(request.path, `/${rawKey}`);
+        if (request.method === 'PUT') {
+          state.putCount += 1;
+          call.headers = Object.fromEntries(Object.entries(request.headers).filter(([name]) =>
+            !['authorization', 'x-amz-date', 'x-amz-security-token', 'amz-sdk-invocation-id'].includes(name)));
+          assert.ok(request.body instanceof Uint8Array);
+          call.bytes = Buffer.from(request.body);
+          assert.equal(request.headers['if-none-match'], '*');
+          assert.equal(request.headers['content-type'], 'message/rfc822');
+          assert.equal(Number(request.headers['content-length']), rawFixture.length);
+          assert.equal(request.headers['x-amz-checksum-sha256'], Buffer.from(rawHash, 'hex').toString('base64'));
+          assert.equal(request.headers['x-amz-server-side-encryption'], 'aws:kms');
+          assert.equal(request.headers['x-amz-server-side-encryption-aws-kms-key-id'], keyArn);
+          assert.equal(request.headers['x-amz-acl'], undefined);
+          assert.equal(request.headers['x-amz-object-lock-mode'], undefined);
+          assert.equal(request.headers['x-amz-object-lock-legal-hold'], undefined);
+          if (state.versions.length || ['409', '412'].includes(state.putMode)) return response(Number(state.putMode ?? 412),
+            '<Error><Code>PreconditionFailed</Code><Message>synthetic provider private detail</Message></Error>');
+          if (state.putMode === 'denied') return response(403,
+            '<Error><Code>AccessDenied</Code><Message>synthetic provider private detail</Message></Error>');
+          const storedMetadata = Object.fromEntries(Object.entries(request.headers).filter(([name]) => name.startsWith('x-amz-meta-'))
+            .map(([name, value]) => [name.slice('x-amz-meta-'.length), value]));
+          seed('version-1', { bytes: call.bytes, metadata: storedMetadata });
+          if (state.putMode === 'lost-ack') throw new Error('synthetic provider private detail');
+          return response(200, '', state.putMode === 'missing-version' ? {} : {
+            'x-amz-version-id': state.putMode === 'null-version' ? 'null' : 'version-1' });
+        }
+        assert.equal(request.method, 'GET');
+        assert.equal(request.headers['x-amz-checksum-mode'], 'ENABLED');
+        const entry = state.versions.find(value => value.version === query.versionId);
+        if (!entry || state.missingVersion) return response(404, '<Error><Code>NoSuchVersion</Code><Message>Private version missing</Message></Error>');
+        const bytes = state.getBytes ?? entry.bytes;
+        return response(200, bytes, {
+          'content-type': 'message/rfc822', 'content-length': String(entry.bytes.length),
+          'x-amz-version-id': entry.version, 'x-amz-server-side-encryption': 'aws:kms',
+          'x-amz-server-side-encryption-aws-kms-key-id': keyArn,
+          'x-amz-checksum-sha256': Buffer.from(rawHash, 'hex').toString('base64'),
+          ...Object.fromEntries(Object.entries(entry.metadata).map(([name, value]) => [`x-amz-meta-${name}`, value])),
+          ...(state.getHeaders ?? {}),
+        }, true);
+      } } });
+    const kms = new KMSClient({ region: config.region, maxAttempts: 1,
+      credentials: { accessKeyId: 'SYNTHETIC_CASE_FIXTURE', secretAccessKey: 'SYNTHETIC_CASE_FIXTURE_ONLY' },
+      requestHandler: { async handle(request, options) {
+        assert.equal(options.abortSignal instanceof AbortSignal, true);
+        assert.equal(request.headers['x-amz-target'], 'TrentService.DescribeKey');
+        assert.deepEqual(JSON.parse(Buffer.from(request.body).toString()), { KeyId: keyArn });
+        state.calls.push({ method: request.method, kind: 'DescribeKey' });
+        return response(200, JSON.stringify({ KeyMetadata: { Arn: keyArn, AWSAccountId: account,
+          KeyManager: 'CUSTOMER', KeyState: 'Enabled', Enabled: true, KeySpec: 'SYMMETRIC_DEFAULT',
+          KeyUsage: 'ENCRYPT_DECRYPT', MultiRegion: false, ...(state.kmsMetadata ?? {}) } }),
+        { 'content-type': 'application/x-amz-json-1.1' });
+      } } });
+    t.after(() => { s3.destroy(); kms.destroy(); });
+    const api = createCaseRawCustody(config, { s3, kms,
+      lookupReceipt: async input => {
+        assert.deepEqual(input, { mailbox: scope.mailbox, sha256: rawHash });
+        return state.knownReceipt ?? null;
+      } });
+    return { state, api, seed, s3, kms };
+  }
+  const preserve = api => api.preserveRaw({ mailbox: scope.mailbox, sha256: rawHash, bytes: rawFixture });
+  async function custodyFailure(work, reason) {
+    await assert.rejects(work, error => {
+      assert.equal(error.name, 'CaseRawCustodyError');
+      assert.match(error.message, /^CASE_RAW_CUSTODY_[A-Z]+$/);
+      assert.equal(error.code, error.message);
+      if (reason) assert.equal(error.code, `CASE_RAW_CUSTODY_${reason}`);
+      assert.equal(error.cause, undefined);
+      return true;
+    });
+  }
+
+  test('built Case mailbox exports retain the Web boundary through explicit package replacements', async () => {
+    const { modules } = await loadAdapters();
+    const names = ['server/tax-filing-cases/email-import', 'server/tax-filing-cases/email-mailbox-capture',
+      'server/tax-filing-cases/email-mailbox-state'];
+    const load = await loadSources(names, new Map(), undefined, { bareReplacements: modules });
+    for (const [index, moduleName, exportName] of [[0, 'importer', 'importTaxFilingCaseEmail'],
+      [1, 'capture', 'captureCaseMailboxBatch'], [2, 'state', 'createCaseMailboxStateRepository']]) {
+      assert.equal(typeof load(names[index])[exportName], 'function');
+      assert.equal(load(names[index])[exportName], modules.get(`@jambo-finance/case-mailbox/${moduleName}`)[exportName]);
+    }
+  });
+
+  test('native S3 and KMS protocol proof preserves conditional private bytes and restores the pinned version', async t => {
+    const { api, state, seed } = await rawStore(t);
+    const initial = await preserve(api);
+    assert.deepEqual(initial, expectedReceipt()); assert.ok(Object.isFrozen(initial));
+    assert.equal(state.putCount, 1); assert.deepEqual(state.calls.find(call => call.method === 'PUT').bytes, rawFixture);
+    assert.equal(state.calls.filter(call => call.kind === 'DescribeKey').length, 1);
+    assert.equal(await api.ready(), true);
+    state.knownReceipt = initial;
+    seed('version-2', { bytes: Buffer.from('A different newer version must not replace the ledger receipt.') });
+    state.deleteMarker = true;
+    assert.deepEqual(await api.restoreRaw(initial), rawFixture);
+    assert.deepEqual(await preserve(api), initial);
+    assert.equal(state.putCount, 1);
+    assert.equal(state.calls.filter(call => Object.hasOwn(call.query ?? {}, 'versions')).length, 1,
+      'A canonical ledger receipt uses its exact version even when newer versions or delete markers exist');
+    for (const call of state.calls.filter(call => call.method === 'GET' && call.query?.versionId)) {
+      assert.equal(call.query.versionId, 'version-1');
+    }
+    assert.ok(state.getBodies.every(body => body.destroyed), 'Every exact-version response body is consumed and closed');
+  });
+
+  test('private storage readiness fails closed and retries only after a failed policy probe', async t => {
+    for (const fields of [{ versioning: 'Suspended' }, { publicAccess: true }, { ownership: 'ObjectWriter' },
+      { bucketKeyArn: keyArn.replace('12345678-', '87654321-') }, { kmsMetadata: { MultiRegion: true } },
+      { kmsMetadata: { KeyManager: 'AWS' } }, { kmsMetadata: { KeyState: 'Disabled', Enabled: false } }]) {
+      const { api, state } = await rawStore(t, fields);
+      await custodyFailure(() => preserve(api), 'POLICY'); assert.equal(state.putCount, 0);
+    }
+    const { api, state } = await rawStore(t, { versioning: 'Suspended' });
+    await custodyFailure(() => api.ready(), 'POLICY');
+    state.versioning = 'Enabled';
+    assert.deepEqual(await Promise.all([api.ready(), api.ready()]), [true, true]);
+    assert.equal(state.calls.filter(call => call.kind === 'DescribeKey').length, 2,
+      'The failed probe is discarded; concurrent successful probes share one result');
+    await api.ready();
+    assert.equal(state.calls.filter(call => call.kind === 'DescribeKey').length, 2);
+  });
+
+  test('lost storage acknowledgements and concurrent conditional writers recover one exact version without overwriting', async t => {
+    for (const putMode of ['lost-ack', 'missing-version']) {
+      const { api, state } = await rawStore(t, { putMode });
+      assert.deepEqual(await preserve(api), expectedReceipt());
+      assert.equal(state.putCount, 1); assert.equal(state.versions.length, 1);
+      assert.equal(state.calls.filter(call => Object.hasOwn(call.query ?? {}, 'versions')).length, 2);
+    }
+    let probes = 0, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const { api, state } = await rawStore(t, { discoveryWait: async () => {
+      if (++probes === 2) release();
+      if (probes <= 2) await gate;
+    } });
+    const receipts = await Promise.all([preserve(api), preserve(api)]);
+    assert.deepEqual(receipts, [expectedReceipt(), expectedReceipt()]);
+    assert.equal(state.versions.length, 1); assert.equal(state.putCount, 2,
+      'Two attempted conditional writes commit only one version; the losing precondition discovers it');
+    assert.equal(state.calls.filter(call => Object.hasOwn(call.query ?? {}, 'versions')).length, 3);
+  });
+
+  test('unbound ambiguous or deleted history is denied and absent proof never causes a blind overwrite', async t => {
+    for (const kind of ['two-versions', 'truncated', 'delete-marker', 'neighbor-key', 'wrong-size', 'null-version']) {
+      const { api, state, seed } = await rawStore(t);
+      seed();
+      if (kind === 'two-versions') seed('version-2');
+      if (kind === 'truncated') state.truncated = true;
+      if (kind === 'delete-marker') state.deleteMarker = true;
+      if (kind === 'neighbor-key') state.versions[0].key += '-neighbor';
+      if (kind === 'wrong-size') state.versions[0].bytes = Buffer.from('wrong-size');
+      if (kind === 'null-version') state.versions[0].version = 'null';
+      await custodyFailure(() => preserve(api), 'HISTORY'); assert.equal(state.putCount, 0, kind);
+    }
+    for (const putMode of ['409', '412', 'denied']) {
+      const { api, state } = await rawStore(t, { putMode });
+      await custodyFailure(() => preserve(api), 'UNAVAILABLE');
+      assert.equal(state.putCount, 1); assert.equal(state.versions.length, 0);
+    }
+    const { api, state } = await rawStore(t, { putMode: 'null-version' });
+    await custodyFailure(() => preserve(api), 'POLICY'); assert.equal(state.putCount, 1);
+  });
+
+  test('raw receipt, metadata, hash, byte bounds and missing pinned versions fail without fallback and close streams', async t => {
+    const { api, state, seed } = await rawStore(t); seed();
+    for (const fields of [{ storeId: 'other-store' }, { objectKey: `${rawKey}-neighbor` }, { objectVersion: 'null' },
+      { byteCount: rawFixture.length + 1 }, { sha256: '0'.repeat(64) }, { unexpected: 'field' }]) {
+      state.knownReceipt = { ...expectedReceipt(), ...fields };
+      await custodyFailure(() => preserve(api), 'RECEIPT');
+    }
+    state.knownReceipt = expectedReceipt();
+    for (const fields of [{ 'x-amz-version-id': 'version-2' }, { 'content-type': 'application/octet-stream' },
+      { 'content-encoding': 'gzip' }, { 'x-amz-server-side-encryption': 'AES256' },
+      { 'x-amz-server-side-encryption-aws-kms-key-id': keyArn.replace('12345678-', '87654321-') },
+      { 'x-amz-meta-sha256': '0'.repeat(64) }, { 'x-amz-meta-byte-count': '1' },
+      { 'x-amz-meta-custody-format': 'other' }, { 'x-amz-checksum-sha256': Buffer.alloc(32).toString('base64') }]) {
+      state.getHeaders = fields;
+      await custodyFailure(() => api.restoreRaw(expectedReceipt()));
+      assert.ok(state.getBodies.at(-1).destroyed);
+    }
+    state.getHeaders = {};
+    for (const bytes of [Buffer.from(rawFixture.toString().replace('Exact', 'Wrong')), rawFixture.subarray(1),
+      Buffer.concat([rawFixture, Buffer.from('extra')])]) {
+      state.getBytes = bytes;
+      await custodyFailure(() => api.restoreRaw(expectedReceipt()));
+      assert.ok(state.getBodies.at(-1).destroyed);
+    }
+    state.getBytes = undefined; state.missingVersion = true;
+    await custodyFailure(() => api.restoreRaw(expectedReceipt()), 'UNAVAILABLE');
+    assert.equal(state.putCount, 0);
+    assert.equal(state.calls.filter(call => Object.hasOwn(call.query ?? {}, 'versions')).length, 0);
+  });
+
+  test('custody snapshots bytes and rejects malformed configuration, input and cancellation before any request', async t => {
+    const { createCaseRawCustody } = await loadAdapters();
+    let calls = 0;
+    const dependencies = { s3: { send() { calls++; throw new Error('No request permitted'); } },
+      kms: { send() { calls++; throw new Error('No request permitted'); } }, lookupReceipt: async () => null };
+    for (const fields of [{ bucket: 'bucket.example.test' }, { expectedBucketOwner: 'not-an-account' },
+      { kmsKeyArn: keyArn.replace(':us-east-2:', ':us-east-1:') }, { kmsKeyArn: keyArn.replace('key/', 'alias/') },
+      { prefix: 'case-mail//raw' }, { prefix: 'case-mail/raw/' }, { endpoint: 'https://not-permitted.example.test' }]) {
+      assert.throws(() => createCaseRawCustody({ ...config, ...fields }, dependencies), /CASE_RAW_CUSTODY_CONFIGURATION/);
+    }
+    const api = createCaseRawCustody(config, dependencies);
+    for (const input of [{ mailbox: 'other', sha256: rawHash, bytes: rawFixture },
+      { mailbox: scope.mailbox, sha256: '0'.repeat(64), bytes: rawFixture },
+      { mailbox: scope.mailbox, sha256: rawHash, bytes: Buffer.alloc(0) },
+      { mailbox: scope.mailbox, sha256: rawHash, bytes: Buffer.alloc(1024 * 1024 + 1) }]) {
+      await custodyFailure(() => api.preserveRaw(input), 'INPUT');
+    }
+    await custodyFailure(() => api.preserveRaw({ mailbox: scope.mailbox, sha256: rawHash, bytes: rawFixture },
+      AbortSignal.abort()), 'ABORTED');
+    assert.equal(calls, 0);
+    const fixture = await rawStore(t);
+    const bytes = Buffer.from(rawFixture), input = { mailbox: scope.mailbox, sha256: rawHash, bytes };
+    const pending = fixture.api.preserveRaw(input);
+    bytes.fill(0); input.mailbox = 'changed'; input.sha256 = '0'.repeat(64);
+    assert.deepEqual(await pending, expectedReceipt());
+    assert.deepEqual(fixture.state.calls.find(call => call.method === 'PUT').bytes, rawFixture);
+  });
+
+  const mailSource = () => ({ mailbox: scope.mailbox, folder: 'INBOX', uidValidity: 42, uid: 8, fencingGeneration: 1 });
+  const envelope = ['From: Demo Client <CODEX+USER@EXAMPLE.TEST>', 'To: taxfilings@jambofinance.com',
+    'Message-ID: <reply-one@example.test>', 'In-Reply-To: <delivered-one@example.test>',
+    'References: <older@example.test> <delivered-one@example.test>', 'MIME-Version: 1.0'];
+  const mime = (body = 'Synthetic direct reply.\r\n', headers = [], type = 'text/plain; charset=utf-8') =>
+    Buffer.from([...envelope, ...headers, `Content-Type: ${type}`, '', body].join('\r\n'));
+  const multipart = () => mime('--case-boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n'
+    + Buffer.from('Habari,\nSynthetic reply with https://example.test kept as text.\n\n> Existing quoted text.').toString('base64')
+    + '\r\n--case-boundary\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>HTML alternative</p>\r\n--case-boundary--\r\n',
+  [], 'multipart/alternative; boundary="case-boundary"');
+  function receiverProof(input, fields = {}) {
+    return { profileId: 'synthetic-receiver-v1', source: { ...input.source }, rawSha256: input.rawSha256,
+      authenticatedSender: 'codex+user@example.test', direct: true, forwarded: false, ...fields };
+  }
+  async function inspector(lookup) {
+    const { createCaseMailInspection } = await loadAdapters();
+    return createCaseMailInspection({ scope, receiverEvidence: { profileId: 'synthetic-receiver-v1', lookup } });
+  }
+
+  test('maintained MIME parsing preserves actual multipart plain text and requires source-bound direct sender evidence', async () => {
+    let lookups = 0;
+    const raw = multipart(), source = mailSource();
+    const inspection = await inspector(async input => {
+      lookups++;
+      assert.ok(Object.isFrozen(input)); assert.ok(Object.isFrozen(input.source));
+      assert.deepEqual(input.source, source);
+      assert.equal(input.rawSha256, createHash('sha256').update(raw).digest('hex'));
+      return receiverProof(input);
+    });
+    const result = await inspection.inspect(raw, source);
+    assert.equal(result.messageId, '<reply-one@example.test>');
+    assert.equal(result.inReplyTo, '<delivered-one@example.test>');
+    assert.equal(result.authenticatedDirectSender, 'codex+user@example.test');
+    assert.equal(result.attachments, false); assert.ok(Object.isFrozen(result));
+    assert.match(result.plainReply, /^Habari,\nSynthetic reply with https:\/\/example.test kept as text\./);
+    assert.match(result.plainReply, /> Existing quoted text\./); assert.equal(lookups, 1);
+  });
+
+  test('forged authentication headers and mismatched receiver facts cannot authorize an incoming reply', async () => {
+    const raw = mime('Synthetic reply.', [
+      'Authentication-Results: larksuite.com; dkim=pass header.d=example.test; spf=pass smtp.mailfrom=codex+user@example.test',
+      'Received-SPF: pass', 'DKIM-Signature: v=1; a=rsa-sha256; d=example.test; b=synthetic',
+    ]);
+    const source = mailSource();
+    const missing = await (await inspector(async () => null)).inspect(raw, source);
+    assert.equal(missing.plainReply, 'Synthetic reply.'); assert.equal(missing.authenticatedDirectSender, null);
+    for (const mutate of [proof => ({ ...proof, profileId: 'other' }), proof => ({ ...proof, rawSha256: '0'.repeat(64) }),
+      proof => ({ ...proof, authenticatedSender: 'attacker@example.test' }), proof => ({ ...proof, direct: 1 }),
+      proof => ({ ...proof, direct: false }), proof => ({ ...proof, forwarded: 'false' }), proof => ({ ...proof, forwarded: true }),
+      ...['mailbox', 'folder', 'uidValidity', 'uid'].map(key => proof => ({ ...proof,
+        source: { ...proof.source, [key]: typeof proof.source[key] === 'number' ? proof.source[key] + 1 : 'other' } }))]) {
+      const result = await (await inspector(async input => mutate(receiverProof(input)))).inspect(raw, source);
+      assert.equal(result.authenticatedDirectSender, null);
+    }
+    const unavailable = await inspector(async () => { throw new Error('private receiver credential detail'); });
+    await assert.rejects(() => unavailable.inspect(raw, source), { message: 'Case sender evidence is unavailable.' });
+  });
+
+  test('automatic, attached, malformed, HTML-only and excessive MIME is preserved for review without trusting a sender', async () => {
+    let lookups = 0;
+    const inspection = await inspector(async input => { lookups++; return receiverProof(input); });
+    const messages = [mime('Auto reply.', ['Auto-Submitted: auto-replied']), mime('List reply.', ['List-Id: <list.example.test>']),
+      mime('Forwarded.', ['Resent-From: other@example.test']), mime('Bulk.', ['Precedence: bulk']),
+      mime('Duplicate.', ['From: attacker@example.test']), mime('Duplicate ID.', ['Message-ID: <second@example.test>']),
+      mime('Conflicting sender.', ['Sender: attacker@example.test']), mime('Bad parent.', ['In-Reply-To: <other@example.test>']),
+      mime('<p>HTML only</p>', [], 'text/html; charset=utf-8'), mime('x'.repeat(32769)),
+      Buffer.from(' continuation-without-header\r\n\r\nBody'), mime('Bad line.', [`X-Long: ${'x'.repeat(1000)}`]),
+      mime('Too many headers.', Array.from({ length: 257 }, (_, index) => `X-Test-${index}: value`)),
+      mime('--case-boundary\r\nContent-Type: text/plain\r\n\r\nReply\r\n--case-boundary\r\n'
+        + 'Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename="synthetic.bin"\r\n'
+        + 'Content-Transfer-Encoding: base64\r\n\r\nZmljdGlvbmFs\r\n--case-boundary--\r\n',
+      [], 'multipart/mixed; boundary="case-boundary"'),
+      mime('From: other@example.test\r\n\r\nEmbedded message.', [], 'message/rfc822'),
+      mime(Array.from({ length: 34 }, () => '--case-boundary\r\nContent-Type: text/plain\r\n\r\nPart\r\n').join('')
+        + '--case-boundary--\r\n', [], 'multipart/mixed; boundary="case-boundary"')];
+    for (const raw of messages) {
+      const result = await inspection.inspect(raw, mailSource());
+      assert.equal(result.authenticatedDirectSender, null);
+      assert.equal(result.plainReply, null);
+    }
+    assert.equal(lookups, 0, 'No receiver lookup can promote unsupported MIME');
+    await assert.rejects(() => inspection.inspect(Buffer.alloc(1024 * 1024 + 1), mailSource()), /Invalid Case mail inspection input/);
+    await assert.rejects(() => inspection.inspect(mime(), { ...mailSource(), mailbox: 'other' }), /Invalid Case mail inspection input/);
+  });
+
+  test('mail inspection snapshots source and bytes before awaiting the trusted receiver boundary', async () => {
+    let entered, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const seen = new Promise(resolve => { entered = resolve; });
+    const source = mailSource(), raw = mime('Original synthetic reply.');
+    const inspection = await inspector(async input => { entered(input); await gate; return receiverProof(input); });
+    const pending = inspection.inspect(raw, source), input = await seen;
+    raw.fill(0); source.uid = 99; source.mailbox = 'changed'; release();
+    const result = await pending;
+    assert.equal(input.source.uid, 8); assert.equal(input.source.mailbox, scope.mailbox);
+    assert.equal(result.plainReply, 'Original synthetic reply.');
+    assert.equal(result.authenticatedDirectSender, 'codex+user@example.test');
+  });
+
+  test('receiver and reference evidence cancellation settles before an ignored callback can return a late positive result', async t => {
+    const { createCaseMailboxRecords } = await loadAdapters();
+    for (const kind of ['receiver', 'reference']) await t.test(kind, { timeout: 2000 }, async () => {
+      const abort = new AbortController();
+      let enter, release, observedSignal, opened = 0, completed = 0;
+      const entered = new Promise(resolve => { enter = resolve; });
+      const waiting = new Promise(resolve => { release = resolve; });
+      const callback = async (input, signal) => {
+        observedSignal = signal; enter();
+        await waiting; // Deliberately ignore cancellation to exercise the boundary race.
+        return kind === 'receiver' ? receiverProof(input) : [reference()];
+      };
+      const api = kind === 'receiver' ? await inspector(callback) : createCaseMailboxRecords({ scope,
+        references: { lookup: callback }, openConnection: async () => { opened++; assert.fail('Canceled evidence opened the database'); } });
+      const pending = kind === 'receiver' ? api.inspect(mime(), mailSource(), abort.signal)
+        : api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }, abort.signal);
+      void pending.then(() => { completed++; }, () => {});
+      await entered; abort.abort();
+      await assert.rejects(pending, { message: kind === 'receiver'
+        ? 'Case sender evidence is unavailable.' : 'Case reference evidence is unavailable.' });
+      assert.equal(observedSignal.aborted, true); assert.equal(opened, 0);
+      release(); await Promise.resolve(); await Promise.resolve();
+      assert.equal(completed, 0, 'A late positive result cannot resume the canceled boundary');
+    });
+  });
+
+  test('receiver and reference evidence have a bounded deadline even when no caller cancellation arrives', async t => {
+    const { createCaseMailboxRecords } = await loadAdapters();
+    for (const kind of ['receiver', 'reference']) await t.test(kind, async t => {
+      let enter, observedSignal, opened = 0;
+      const entered = new Promise(resolve => { enter = resolve; });
+      const callback = (_input, signal) => {
+        observedSignal = signal; enter();
+        return new Promise(() => {});
+      };
+      const api = kind === 'receiver' ? await inspector(callback) : createCaseMailboxRecords({ scope,
+        references: { lookup: callback }, openConnection: async () => { opened++; assert.fail('Expired evidence opened the database'); } });
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      t.after(() => t.mock.timers.reset());
+      const pending = kind === 'receiver' ? api.inspect(mime(), mailSource())
+        : api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
+      await entered;
+      const rejected = assert.rejects(pending, { message: kind === 'receiver'
+        ? 'Case sender evidence is unavailable.' : 'Case reference evidence is unavailable.' });
+      t.mock.timers.tick(10_001); await rejected;
+      assert.equal(observedSignal.aborted, true); assert.equal(opened, 0);
+    });
+  });
+
+  async function recordStore({ references = [], rows = [], fail = false, providerReference } = {}) {
+    const { createCaseMailboxRecords } = await loadAdapters();
+    const calls = [], opened = [];
+    const api = createCaseMailboxRecords({ scope, providerReference, references: { lookup: async input => {
+      calls.push({ reference: input }); return references;
+    }, lookupInTransaction: async (input, query) => { calls.push({ lockedReference: input, query }); return references; } },
+    openConnection: async () => {
+      const connection = { closed: false, statements: [], async query(statement, parameters) {
+        connection.statements.push({ statement, parameters });
+        if (statement.startsWith('SELECT DISTINCT')) {
+          assert.match(statement, /FROM tax_filing_case_email_import[\s\S]*UNION ALL[\s\S]*FROM tax_filing_case_email_pending_reference[\s\S]*LIMIT 2$/);
+          if (fail) throw new Error('synthetic database credential detail');
+          return { rows };
+        }
+        if (statement.startsWith('SELECT id FROM mail_delivery')) {
+          assert.match(statement, /kind='case-reply' AND state='accepted' AND recipient_email=\$2/);
+          const evidence = references.find(value => value.deliveryId === parameters[0]
+            && (parameters.length === 4 ? value.kind === 'zeptomail-api-rfc' : value.kind === 'delivered-rfc'));
+          assert.deepEqual(parameters, [evidence.deliveryId, 'codex+user@example.test', evidence.expiresAt,
+            ...(evidence.kind === 'zeptomail-api-rfc' ? [evidence.providerMessageId] : [])]);
+          return { rows };
+        }
+        return { rows: [] };
+      }, async close() { connection.closed = true; } };
+      opened.push(connection); return connection;
+    } });
+    return { api, calls, opened };
+  }
+  const deliveryId = '12345678-1234-4234-8234-123456789012';
+  const reference = () => ({ kind: 'delivered-rfc', mailbox: scope.mailbox, messageId: '<delivered-one@example.test>',
+    rawSha256: '1'.repeat(64), deliveryId, recipientEmail: 'codex+user@example.test', expiresAt: new Date('2099-01-01T00:00:00Z') });
+  const parentLookup = api => api.findNoticeBindings({ mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
+
+  test('Case records require delivered RFC evidence and accepted exact-recipient rows while retaining ambiguity', async () => {
+    const good = reference();
+    const { api, opened, calls } = await recordStore({ references: [good], rows: [{ id: deliveryId }] });
+    assert.deepEqual(await parentLookup(api), [{ deliveryId, expiresAt: good.expiresAt }]);
+    assert.ok(Object.isFrozen(calls[0].reference)); assert.equal(opened.length, 1);
+    assert.equal(opened[0].statements[0].statement, 'BEGIN READ ONLY');
+    assert.match(opened[0].statements[1].statement, /lock_timeout/);
+    assert.equal(opened[0].statements.at(-1).statement, 'COMMIT'); assert.equal(opened[0].closed, true);
+    for (const fields of [{ kind: 'provider-request' }, { mailbox: 'other' }, { messageId: '<other@example.test>' },
+      { rawSha256: null }, { rawSha256: 'not-a-hash' }, { deliveryId: 'zepto-provider-request-id' },
+      { recipientEmail: 'CODEX+USER@EXAMPLE.TEST' }, { expiresAt: new Date('invalid') }]) {
+      const bad = await recordStore({ references: [{ ...good, ...fields }], rows: [{ id: deliveryId }] });
+      assert.deepEqual(await parentLookup(bad.api), []); assert.equal(bad.opened.length, 0);
+    }
+    const unaccepted = await recordStore({ references: [good], rows: [] });
+    assert.deepEqual(await parentLookup(unaccepted.api), []); assert.equal(unaccepted.opened[0].closed, true);
+    const ambiguous = await recordStore({ references: [good, { ...good }], rows: [{ id: deliveryId }] });
+    assert.equal((await parentLookup(ambiguous.api)).length, 2, 'Duplicate RFC evidence is not silently deduplicated into authority');
+    assert.deepEqual(await api.findNoticeBindings({ mailbox: 'other', parent: good.messageId }), []);
+    assert.deepEqual(await api.findNoticeBindings({ mailbox: scope.mailbox, parent: 'provider-request-id' }), []);
+    assert.equal(opened.length, 1);
+  });
+
+  test('Case provider composition requires an explicit retry policy before constructing adapters', async () => {
+    const { createCaseMailboxImportPipeline } = await import(new URL('../../../../apps/worker/dist/case-mailbox.js', import.meta.url));
+    const options = { enabled: true, scope,
+      providerReference: { sourceProfileId: 'case-api-fixture', mailAgentKey: 'full-agent', fromAddress: 'accounts@example.test' },
+      references: { lookup: async () => [], lookupInTransaction: async () => [] } };
+    Object.defineProperty(options, 'custody', { get() { throw new Error('No adapter may be assembled before the missing-policy refusal'); } });
+    assert.throws(() => createCaseMailboxImportPipeline(options), { message: 'Case provider references require an explicit retry policy.' });
+    assert.equal(await createCaseMailboxImportPipeline({ enabled: false }).start().then(result => result.state), 'disabled');
+  });
+
+  test('Case records admit pinned provider API RFC evidence without MIME substitution and retain mixed ambiguity', async () => {
+    const providerReference = { sourceProfileId: 'case-api-fixture', mailAgentKey: 'full-fixture-agent', fromAddress: 'accounts@example.test' };
+    const metadata = () => ({ kind: 'zeptomail-api-rfc', mailbox: scope.mailbox, messageId: '<delivered-one@example.test>',
+      deliveryId, recipientEmail: 'codex+user@example.test', expiresAt: new Date('2099-01-01T00:00:00Z'),
+      providerMessageId: 'zeptomail:synthetic-request', sourceProfileId: providerReference.sourceProfileId,
+      providerEmailReference: 'delivered-one@example.test', mailAgentKey: providerReference.mailAgentKey,
+      fromAddress: providerReference.fromAddress, processedAt: new Date('2026-11-20T12:00:00Z'), deliveredAt: new Date('2026-11-20T12:00:01Z') });
+    const good = metadata();
+    const store = await recordStore({ references: [good], rows: [{ id: deliveryId }], providerReference });
+    assert.deepEqual(await parentLookup(store.api), [{ deliveryId, expiresAt: good.expiresAt, providerMessageId: good.providerMessageId }]);
+    assert.ok(store.opened[0].statements.some(value => value.statement.includes('provider_message_id=$4')));
+    assert.ok(store.opened[0].statements.every(value => !value.statement.startsWith('SELECT DISTINCT')),
+      'Provider metadata must not invoke outbound/inbound raw custody as a substitute for its proof');
+    const unconfigured = await recordStore({ references: [good], rows: [{ id: deliveryId }] });
+    assert.deepEqual(await parentLookup(unconfigured.api), []); assert.equal(unconfigured.opened.length, 0);
+    for (const fields of [{ providerMessageId: 'request-without-provider-binding' }, { sourceProfileId: 'other' },
+      { mailAgentKey: 'other' }, { fromAddress: 'other@example.test' }, { providerEmailReference: '<delivered-one@example.test>' },
+      { processedAt: new Date('invalid') }, { deliveredAt: '2026-11-20T12:00:01Z' }, { rawSha256: undefined },
+      { rawSha256: '1'.repeat(64) }, { rawStoreId: null }, { rawObjectVersion: 'invented' }]) {
+      const invalid = await recordStore({ references: [{ ...metadata(), ...fields }], rows: [{ id: deliveryId }], providerReference });
+      assert.deepEqual(await parentLookup(invalid.api), []); assert.equal(invalid.opened.length, 0);
+    }
+    const mixed = await recordStore({ references: [reference(), metadata()], rows: [{ id: deliveryId }], providerReference });
+    assert.equal((await parentLookup(mixed.api)).length, 2, 'Mixed proof kinds never silently select one parent association');
+    const partlyInvalid = await recordStore({ references: [metadata(), { ...metadata(), mailAgentKey: 'other' }],
+      rows: [{ id: deliveryId }], providerReference });
+    assert.deepEqual(await parentLookup(partlyInvalid.api), []); assert.equal(partlyInvalid.opened.length, 0);
+  });
+
+  test('Case locked reference lookup uses the supplied native transaction, separates absence from rejection and seals query authority', async () => {
+    const { createCaseMailboxRecords } = await loadAdapters();
+    const providerReference = { sourceProfileId: 'case-api-fixture', mailAgentKey: 'full-fixture-agent', fromAddress: 'accounts@example.test' };
+    let references = [{ kind: 'zeptomail-api-rfc', mailbox: scope.mailbox, messageId: '<delivered-one@example.test>',
+      deliveryId, recipientEmail: 'codex+user@example.test', expiresAt: new Date('2099-01-01T00:00:00Z'),
+      providerMessageId: 'zeptomail:synthetic-request', sourceProfileId: providerReference.sourceProfileId,
+      providerEmailReference: 'delivered-one@example.test', mailAgentKey: providerReference.mailAgentKey,
+      fromAddress: providerReference.fromAddress, processedAt: new Date('2026-11-20T12:00:00Z'), deliveredAt: new Date('2026-11-20T12:00:01Z') }];
+    const statements = []; let retainedQuery;
+    const transaction = { execute() { assert.fail('Native reference SQL must not be reparsed through another executor'); },
+      async query(statement, parameters) {
+        assert.equal(this, transaction); statements.push({ statement, parameters });
+        return { rows: [{ id: deliveryId }], rowCount: 1 };
+      } };
+    const api = createCaseMailboxRecords({ scope, providerReference,
+      openConnection() { assert.fail('Locked lookup must not borrow another connection or transaction'); },
+      references: { lookup: async () => references, lookupInTransaction: async (input, query) => {
+        assert.ok(Object.isFrozen(input)); retainedQuery = query; return references;
+      } } });
+    providerReference.sourceProfileId = 'changed-after-construction';
+    const found = await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' });
+    assert.equal(found.state, 'found'); assert.equal(found.bindings[0].providerMessageId, 'zeptomail:synthetic-request');
+    assert.equal(statements.length, 1); assert.ok(statements[0].statement.includes('expires_at=$3'));
+    assert.deepEqual(statements[0].parameters, [deliveryId, 'codex+user@example.test', new Date('2099-01-01T00:00:00Z'), 'zeptomail:synthetic-request']);
+    await assert.rejects(() => retainedQuery('SELECT private_late_query', []));
+    assert.equal(statements.length, 1, 'A producer cannot retain the transaction query past lookup completion');
+    references = [];
+    assert.equal((await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' })).state, 'missing');
+    references = [{ ...reference(), kind: 'unsupported' }];
+    assert.equal((await api.findNoticeBindingsInTransaction(transaction, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' })).state, 'rejected');
+    await assert.rejects(() => api.findNoticeBindingsInTransaction({ execute() {} }, { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }));
+
+    const queryStarted = Promise.withResolvers(), releaseNative = Promise.withResolvers();
+    const cancel = new AbortController();
+    let canceledQuery, callbackSignal, nativeCalls = 0, nativeSettled = false, lookupSettled = false;
+    const blockedTransaction = { execute() { assert.fail('Use the supplied native query'); },
+      async query(statement) {
+        assert.equal(this, blockedTransaction); assert.equal(statement, 'SELECT synthetic_pending_reference');
+        nativeCalls++; queryStarted.resolve(); await releaseNative.promise; nativeSettled = true;
+        return { rows: [], rowCount: 0 };
+      } };
+    const cancelApi = createCaseMailboxRecords({ scope,
+      openConnection() { assert.fail('No additional connection'); },
+      references: { lookup: async () => [], async lookupInTransaction(input, query, signal) {
+        assert.equal(input.parent, '<delivered-one@example.test>'); canceledQuery = query; callbackSignal = signal;
+        await query('SELECT synthetic_pending_reference'); return [];
+      } } });
+    const pendingLookup = cancelApi.findNoticeBindingsInTransaction(blockedTransaction,
+      { mailbox: scope.mailbox, parent: '<delivered-one@example.test>' }, cancel.signal);
+    void pendingLookup.then(() => { lookupSettled = true; }, () => { lookupSettled = true; });
+    try {
+      await queryStarted.promise; cancel.abort(); assert.equal(callbackSignal.aborted, true);
+      await assert.rejects(() => canceledQuery('SELECT private_late_query'), { message: 'Case reference evidence is unavailable.' });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(nativeCalls, 1, 'Cancellation seals further SQL'); assert.equal(nativeSettled, false);
+      assert.equal(lookupSettled, false, 'Lookup waits for native commands before releasing its transaction');
+      releaseNative.resolve();
+      await assert.rejects(pendingLookup, { message: 'Case reference evidence is unavailable.' });
+      assert.equal(nativeSettled, true); assert.equal(lookupSettled, true);
+      await assert.rejects(() => canceledQuery('SELECT private_after_return'), { message: 'Case reference evidence is unavailable.' });
+      assert.equal(nativeCalls, 1, 'Retained query access remains sealed after rejection');
+    } finally { releaseNative.resolve(); await Promise.allSettled([pendingLookup]); }
+  });
+
+  test('Case raw lookup is bound, read-only and private; conflicting receipts roll back and close the connection', async () => {
+    const row = { raw_store_id: config.storeId, raw_object_key: rawKey, raw_object_version: 'version-1',
+      raw_byte_count: rawFixture.length, raw_sha256: rawHash };
+    const found = await recordStore({ rows: [row] });
+    const receipt = await found.api.lookupReceipt({ mailbox: scope.mailbox, sha256: rawHash });
+    assert.deepEqual(receipt, expectedReceipt()); assert.ok(Object.isFrozen(receipt));
+    assert.deepEqual(found.opened[0].statements.find(value => value.statement.startsWith('SELECT DISTINCT')).parameters,
+      [scope.mailbox, rawHash]);
+    assert.equal(found.opened[0].closed, true);
+    const absent = await recordStore();
+    assert.equal(await absent.api.lookupReceipt({ mailbox: scope.mailbox, sha256: rawHash }), null);
+    for (const options of [{ rows: [row, { ...row, raw_object_version: 'version-2' }] },
+      { rows: [{ ...row, raw_sha256: '0'.repeat(64) }] }, { fail: true }]) {
+      const bad = await recordStore(options);
+      await assert.rejects(() => bad.api.lookupReceipt({ mailbox: scope.mailbox, sha256: rawHash }),
+        { message: 'Case mailbox records are unavailable.' });
+      assert.equal(bad.opened[0].statements.at(-1).statement, 'ROLLBACK'); assert.equal(bad.opened[0].closed, true);
+    }
+    await assert.rejects(() => found.api.lookupReceipt({ mailbox: 'other', sha256: rawHash }), /Invalid Case raw lookup/);
+    assert.equal(found.opened.length, 1);
   });
 });
 
 describe('Case notifications — Staff alerts', () => {
+  test('grant previews require explicit opt-in and keep operator notice authority unchanged', () => {
+    for (const profile of ['web', 'worker', 'operator']) {
+      const normal = buildCaseNotificationGrantStatements('fixture_case_grants', profile);
+      assert.deepEqual(buildCaseNotificationGrantStatements('fixture_case_grants', profile, { staffNotices: false }), normal);
+      assert.ok(!normal.some(statement => statement.includes('"tax_filing_case_staff_notice"')));
+      const enabled = buildCaseNotificationGrantStatements('fixture_case_grants', profile, { staffNotices: true });
+      assert.ok(Object.isFrozen(enabled));
+      if (profile === 'operator') assert.deepEqual(enabled, normal);
+      else assert.ok(enabled.some(statement => statement.includes('"tax_filing_case_staff_notice"')));
+    }
+  });
+
+  test('grant previews reject malformed roles, profiles and non-boolean options before returning SQL', () => {
+    for (const role of ['', 'Upper', 'runtime;DROP ROLE owner', 'x'.repeat(64), null]) {
+      assert.throws(() => buildCaseNotificationGrantStatements(role), /INVALID_CASE_MAIL_RUNTIME_ROLE/);
+    }
+    for (const profile of ['', 'owner', false, null]) {
+      assert.throws(() => buildCaseNotificationGrantStatements('fixture_case_grants', profile), /INVALID_CASE_MAIL_RUNTIME_PROFILE/);
+    }
+    for (const options of [null, false, 1, 'true', [], Object.create(null), Object.create({ staffNotices: true }),
+      { unknown: true }, { staffNotices: undefined }, { staffNotices: null }, { staffNotices: 'false' },
+      { [Symbol('unreviewed')]: true }]) {
+      assert.throws(() => buildCaseNotificationGrantStatements('fixture_case_grants', 'web', options), /INVALID_CASE_MAIL_RUNTIME_OPTIONS/);
+    }
+  });
+
+  test('grant previews reject accessors without evaluating them', () => {
+    let reads = 0;
+    const options = Object.defineProperty({}, 'staffNotices', { get() { reads += 1; return true; } });
+    assert.throws(() => buildCaseNotificationGrantStatements('fixture_case_grants', 'web', options), /INVALID_CASE_MAIL_RUNTIME_OPTIONS/);
+    assert.equal(reads, 0);
+  });
+
   test('actual assignment and client-reply staff alerts retain atomic, generation-bound fake delivery', { timeout: 180000 }, async t => {
     const require = createRequire(new URL('../../package.json', import.meta.url));
     const { Pool } = require('pg');
@@ -6085,7 +8997,7 @@ describe('Case notifications — Staff alerts', () => {
     await t.test('failed private worker wake rolls the assignment and reply source back before an exact retry', async () => {
       const filing = await create(), command = await assignment(filing), before = await state(filing);
       async function unavailableWake(work) {
-        process.env.MAIL_WAKE_SOCKET_PATH = path.join(fixture.directory, 'absent-staff-worker.sock');
+        process.env.MAIL_WAKE_SOCKET_PATH = join(fixture.directory, 'absent-staff-worker.sock');
         process.env.MAIL_WAKE_RELAY_SECRET = Buffer.alloc(32, 0x38).toString('base64');
         try { await assert.rejects(work, error => error.statusCode === 500 || error.statusCode === 503); }
         finally { delete process.env.MAIL_WAKE_SOCKET_PATH; delete process.env.MAIL_WAKE_RELAY_SECRET; }
@@ -6101,6 +9013,21 @@ describe('Case notifications — Staff alerts', () => {
     });
 
     await t.test('feature gates separate private notice creation from email jobs and workers cannot read protected Case content', async () => {
+      const { rows: [defaults] } = await pool.query(`SELECT
+        has_column_privilege(current_user,'tax_filing_case_staff_notice','id','INSERT') AS id,
+        has_column_privilege(current_user,'tax_filing_case_staff_notice','created_at','INSERT') AS created_at,
+        has_table_privilege(current_user,'tax_filing_case_staff_notice','INSERT') AS whole_table`);
+      assert.deepEqual(defaults, { id: true, created_at: true, whole_table: false },
+        'Current Drizzle DEFAULT columns are insertable without a blanket future-column grant');
+      await assert.rejects(() => mail.workerPool.query('SELECT created_at FROM tax_filing_case_staff_notice WHERE false'),
+        error => error.code === '42501');
+      await owner.query('ALTER TABLE tax_filing_case_staff_notice ADD COLUMN fixture_future_notice text');
+      try {
+        for (const reader of [pool, mail.workerPool]) await assert.rejects(() => reader.query(
+          'SELECT fixture_future_notice FROM tax_filing_case_staff_notice WHERE false'), error => error.code === '42501');
+        await assert.rejects(() => pool.query("INSERT INTO tax_filing_case_staff_notice(fixture_future_notice) VALUES('unreviewed')"),
+          error => error.code === '42501');
+      } finally { await owner.query('ALTER TABLE tax_filing_case_staff_notice DROP COLUMN fixture_future_notice'); }
       for (const sql of ['SELECT body FROM tax_filing_case_message LIMIT 1', 'SELECT name FROM "user" LIMIT 1',
         'SELECT grant_reason FROM tax_filing_case_support_grant LIMIT 1', 'SELECT * FROM session LIMIT 1',
         'SELECT * FROM two_factor LIMIT 1', 'UPDATE tax_filing_case_staff_notice SET kind=kind WHERE false']) {

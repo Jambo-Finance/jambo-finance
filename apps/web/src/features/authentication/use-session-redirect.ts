@@ -3,15 +3,18 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { usePathname, useRouter } from '@/localization/navigation';
 import type { AccountSessionController } from '../staff-session/controller';
-import { authenticationContinuationForPathname, sessionRecoveryContinuation, withAuthenticationContinuation } from './continuation';
+import { authenticationContinuationForPathname, sessionRecoveryContinuation, withAuthenticationContinuation,
+  type AuthenticationContinuation } from './continuation';
 import { sessionRedirectReason } from './session-redirect';
 
 /** Shared client/staff navigation; server services still authorize every action. */
-export function useSessionRedirect({ controller, disabled = false, onReauthenticate, sessionEndedHref }: {
+export function useSessionRedirect({ controller, disabled = false, onReauthenticate, sessionEndedHref,
+  continuation: selectedContinuation }: {
   controller: AccountSessionController;
   disabled?: boolean;
   onReauthenticate?: () => void;
   sessionEndedHref?: () => string;
+  continuation?: AuthenticationContinuation | null;
 }): void {
   const snapshot = useSyncExternalStore(controller.subscribe, controller.getSnapshot, controller.getServerSnapshot);
   const pathname = usePathname(), router = useRouter();
@@ -36,11 +39,12 @@ export function useSessionRedirect({ controller, disabled = false, onReauthentic
       onReauthenticate();
       return;
     }
-    const continuation = authenticationContinuationForPathname(pathname);
+    const continuation = selectedContinuation === undefined
+      ? authenticationContinuationForPathname(pathname) : selectedContinuation;
     if (!continuation) return;
     handled.current = true;
     router.replace(reason === 'session-ended'
       ? sessionEndedHref?.() ?? withAuthenticationContinuation('/sign-in?notice=session-ended', sessionRecoveryContinuation(continuation))
       : withAuthenticationContinuation('/sign-in', continuation));
-  }, [controller, disabled, onReauthenticate, pathname, router, sessionEndedHref, snapshot]);
+  }, [controller, disabled, onReauthenticate, pathname, router, selectedContinuation, sessionEndedHref, snapshot]);
 }

@@ -1,10 +1,9 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import { resolveCurrentSession } from '../authentication/current-session';
-import { listTaxFilingCases } from './case-lists';
+import { listStaffTaxFilingCases } from './case-lists';
 import { readRequestBody } from './request';
-import type { TaxFilingCaseResourceAccess } from './transactions';
+import type { TaxFilingCaseStaffReadAccess } from './transactions';
 
 function response(value: unknown, status = 200): Response {
   return Response.json(value, { status, headers: {
@@ -21,16 +20,14 @@ function failure(status: number): Response {
 /** Internal staff conversation lists; client case listing is a separate surface. */
 export function createCaseListRequestHandler(options: {
   origin: string;
-  assertResourceAccess: (headers: Headers) => Promise<void>;
-  recheckResourceAccess: TaxFilingCaseResourceAccess;
+  lockStaffReadAccess: TaxFilingCaseStaffReadAccess;
 }) {
   const origin = new URL(options.origin).origin;
   if (origin !== options.origin || !['http:', 'https:'].includes(new URL(origin).protocol)
-    || typeof options.assertResourceAccess !== 'function' || typeof options.recheckResourceAccess !== 'function') {
+    || typeof options.lockStaffReadAccess !== 'function') {
     throw new Error('Explicit origin and transaction resource policy required.');
   }
-  const assertResourceAccess = options.assertResourceAccess;
-  const policy = Object.freeze({ recheckResourceAccess: options.recheckResourceAccess });
+  const lockStaffReadAccess = options.lockStaffReadAccess;
   return async function handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
     if (url.origin !== origin || request.headers.get('origin') !== origin
@@ -49,11 +46,8 @@ export function createCaseListRequestHandler(options: {
       || !['staff', 'manager'].includes(input.scope as string)) return failure(400);
     try {
       const headers = new Headers(request.headers);
-      await assertResourceAccess(headers);
-      const viewer = await resolveCurrentSession(headers);
       request.signal.throwIfAborted();
-      const page = await listTaxFilingCases(headers, input, policy);
-      return response({ viewerUserId: viewer.userId, scope: input.scope, ...page });
+      return response({ scope: input.scope, ...await listStaffTaxFilingCases(headers, input, lockStaffReadAccess) });
     } catch (error) {
       return failure(isAPIError(error) && [400, 401, 403, 409, 429].includes(error.statusCode)
         ? error.statusCode : 500);

@@ -7,6 +7,8 @@ import { taxFilingCaseSupportGrant, taxFilingCase } from '../../database/tax-fil
 import { staffAccess } from '../../database/staff-access';
 import { recheckCurrentSession, resolveCurrentSession } from '../authentication/current-session';
 import type { CurrentSessionBinding } from '../authentication/current-session';
+import type { SessionResourceReadLockExecutor } from '../authentication/session-access';
+import type { SessionPolicyStatus } from '../../features/authentication/session-policy-contract';
 import { getDatabase } from '../database';
 
 type Database = ReturnType<typeof getDatabase>;
@@ -18,6 +20,8 @@ export type TaxFilingCaseResourceAccess = (
 export type TaxFilingCaseStaffReadAccess = (
   transaction: TaxFilingCaseTransaction,
   binding: CurrentSessionBinding,
+  // Forward only through transparent wrappers that do not wait after acquisition.
+  onInitialStatus?: (status: SessionPolicyStatus) => void,
 ) => Promise<() => Promise<void>>;
 export type TaxFilingCaseOperationPolicy = Readonly<{
   recheckResourceAccess?: TaxFilingCaseResourceAccess;
@@ -109,7 +113,10 @@ export async function lockActor(
       .where(eq(user.id, id)).for('share');
     if (!account) accessDenied();
   }
-  const assertSessionAccess = lockStaffReadAccess ? await lockStaffReadAccess(transaction, binding) : async () => {
+  const acquisition: { status?: SessionPolicyStatus } = {};
+  const assertSessionAccess = lockStaffReadAccess ? await lockStaffReadAccess(transaction, binding, status => {
+    acquisition.status = status;
+  }) : async () => {
     const current = await recheckCurrentSession(transaction, binding);
     if (!current.emailVerified) accessDenied();
     // A host-selected assurance policy uses this connection and the locks we
@@ -117,7 +124,11 @@ export async function lockActor(
     // Never call the native request session API beneath these row locks.
     await recheckResourceAccess?.(transaction, binding);
   };
-  await assertSessionAccess();
+  const initialStatus = acquisition.status;
+  // This is the immediate acquisition checkpoint. A wrapper that waits must
+  // not forward the callback; every later assertion remains a fresh check.
+  if (!initialStatus || initialStatus.reason !== null
+    || (initialStatus.state !== 'active' && initialStatus.state !== 'warning')) await assertSessionAccess();
   return { transaction, actor: binding, assertSessionAccess };
 }
 
@@ -140,11 +151,32 @@ type OperationOptions = TaxFilingCaseOperationPolicy & {
 };
 
 /** The caller already holds its user/session locks and any earlier-order Staff locks. */
-export async function lockTaxFilingCase(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, write: boolean) {
-  const [filing] = await transaction.select({
+export async function lockTaxFilingCase(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, write: boolean,
+  executeReadLock?: SessionResourceReadLockExecutor) {
+  if (write && executeReadLock) throw new Error('A checked read lock cannot be used for a write.');
+  const query = transaction.select({
     id: taxFilingCase.id, taxYear: taxFilingCase.taxYear,
     workflowState: taxFilingCase.workflowState, revision: taxFilingCase.revision,
   }).from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId)).for(write ? 'update' : 'share');
+  if (executeReadLock) return executeReadLock(query, rows => {
+    const row = rows[0];
+    // Domain absence retains its earlier denial precedence over post-lock expiry.
+    if (!row || rows.length !== 1) accessDenied();
+    if (typeof row.id !== 'string' || typeof row.tax_year !== 'number'
+      || typeof row.workflow_state !== 'string' || typeof row.revision !== 'number') {
+      throw new Error('The locked tax filing case row could not be decoded.');
+    }
+    const id = taxFilingCase.id.mapFromDriverValue(row.id);
+    const taxYear = taxFilingCase.taxYear.mapFromDriverValue(row.tax_year);
+    const workflowState = taxFilingCase.workflowState.mapFromDriverValue(row.workflow_state);
+    const revision = taxFilingCase.revision.mapFromDriverValue(row.revision);
+    if (typeof id !== 'string' || typeof taxYear !== 'number' || !Number.isSafeInteger(taxYear)
+      || typeof workflowState !== 'string' || typeof revision !== 'number' || !Number.isSafeInteger(revision)) {
+      throw new Error('The locked tax filing case row could not be decoded.');
+    }
+    return { id, taxYear, workflowState, revision };
+  });
+  const [filing] = await query;
   if (!filing) accessDenied();
   return filing;
 }

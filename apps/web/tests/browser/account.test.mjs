@@ -1,17 +1,25 @@
-/* global Event, URLSearchParams, document, innerWidth, localStorage, location, sessionStorage, window */
+/* global Event, URLSearchParams, document, innerWidth, innerHeight, localStorage, location, sessionStorage, window,
+  DataTransfer, File, crypto, getComputedStyle, HTMLInputElement, MutationObserver, performance,
+  requestAnimationFrame, structuredClone */
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 import console from 'node:console';
-import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 import test, { describe } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { clearTimeout, setImmediate as scheduleImmediate, setTimeout } from 'node:timers';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { URL, fileURLToPath } from 'node:url';
 import { loadIdentityRouteFixture } from './identity-route-fixture.mjs';
+import { createPracticeW2Storage, practiceW2UploadPath, restorePracticeW2Backup } from './practice-w-2-storage-fixture.mjs';
+import { createPracticeJointCase, practiceJointCasePath, practiceJointWalkthroughPath } from './practice-joint-case-state-fixture.mjs';
+import { createPracticeSelfEmployment, practiceSelfEmploymentPath } from './practice-self-employment-state-fixture.mjs';
 
 const sections = {
   page: runAccountPageChecks,
@@ -39,6 +47,25 @@ if (option === '--browser') {
   await sections[section]();
 }
 
+async function loadGuidedIntakeModels() {
+  const require = createRequire(import.meta.url);
+  const ts = require('typescript');
+  const modules = {};
+  for (const name of ['intake-contracts', 'residence-states', 'intake-flow-model', 'intake-review-model']) {
+    const loaded = { exports: {} };
+    const compiled = ts.transpileModule(await readFile(new URL(`../../src/features/client-account/${name}.ts`, import.meta.url), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, request => {
+      if (!request.startsWith('./')) return require(request);
+      assert.ok(modules[request.slice(2)], 'Unexpected guided model import: ' + request);
+      return modules[request.slice(2)];
+    });
+    modules[name] = loaded.exports;
+  }
+  return modules;
+}
+
 async function runAccountPageChecks() {
   const require = createRequire(import.meta.url);
   const ts = require('typescript');
@@ -53,7 +80,7 @@ async function runAccountPageChecks() {
     describe('Controller', async () => {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const names = ['client-account/controller', 'client-account/account-client', 'client-account/intake-client',
-        'client-account/intake-controller', 'staff-session/controller', 'authentication/reauthentication-state',
+        'client-account/intake-controller', 'client-account/intake-contracts', 'staff-session/controller', 'authentication/reauthentication-state',
         'authentication/continuation', 'authentication/client-session-recovery',
         'tax-filing-cases/client-routes', '../lib/route-identifiers'];
       const compiled = new Map(await Promise.all(names.map(async name => {
@@ -77,8 +104,8 @@ async function runAccountPageChecks() {
             if (name.endsWith('staff-session/http-client')) return { createAccountSessionHttpPort: () => ports.session };
             return read(path.resolve(path.dirname(filename), name + '.ts'));
           }
-          new Function('require', 'module', 'exports', 'window', 'Date', compiled.get(filename))(
-            require, entry, entry.exports, ports.window, ports.clock ?? Date);
+          new Function('require', 'module', 'exports', 'window', 'Date', 'performance', compiled.get(filename))(
+            require, entry, entry.exports, ports.window, ports.clock ?? Date, ports.performance ?? globalThis.performance);
           return entry.exports;
         }
         return name => read(path.join(app, 'src/features', name + '.ts'));
@@ -104,14 +131,16 @@ async function runAccountPageChecks() {
         const calls = { profiles: [], status: [], activity: [], intake: [], intakeAdmissions: [], intakeReads: [], intakeSaves: [], logout: [], hints: [] };
         const events = [];
         const storage = new Map();
-        const currentPolicy = () => policy({ policy: server.policy, signInId: server.signInId });
+        const currentPolicy = () => policy({ policy: server.policy, signInId: server.signInId, ...options.policyPatch });
         const ports = {
           clock: options.clock,
+          performance: options.performance,
           window: { sessionStorage: { getItem: key => storage.get(key) ?? null,
             setItem: (key, value) => storage.set(key, value), removeItem: key => storage.delete(key) } },
           session: {
             async status(signal) { calls.status.push(signal); return options.status ? options.status(signal, calls.status.length, server) : currentPolicy(); },
-            async activity(input) { calls.activity.push(input); return currentPolicy(); },
+            async activity(input, signal) { calls.activity.push(input);
+              return options.activity ? options.activity(input, signal, server, currentPolicy) : currentPolicy(); },
             async lock() { return { ...currentPolicy(), state: 'locked', reason: 'SESSION_LOCKED' }; },
           },
           async signOut() { calls.logout.push(true); events.push('native-logout-start');
@@ -302,6 +331,22 @@ async function runAccountPageChecks() {
         } finally { controller.dispose(); }
       });
 
+      test('ticket recovery does not publish a profile when the viewer changes before destination admission', async () => {
+        const { controller, server, recovery } = fixture();
+        const pathname = `/account/support/${groups.a}`;
+        controller.setRecoveryPathname(pathname);
+        controller.setIntakeView(null);
+        assert.equal(recovery.rememberClientRecovery({ pathname, viewerUserId: 'client-a' }), true);
+        assert.equal(recovery.completeClientRecovery('client-a'), pathname);
+        server.viewer = 'client-b';
+        try {
+          await ready(controller);
+          hidden(controller);
+          assert.equal(controller.getSnapshot().recoveryFallback, true);
+          assert.equal(recovery.readAdmittedClientRecovery(pathname), null);
+        } finally { controller.dispose(); }
+      });
+
       test('direct Intake and foreground return admit once and ignore a late reply after concealment', async () => {
         const gate = deferred();
         const calls = [];
@@ -372,7 +417,69 @@ async function runAccountPageChecks() {
         f.controller.dispose();
       });
 
-      test('ordinary Intake input renews activity once and concealment discards queued activity', async () => {
+      test('upload acknowledgements preserve unsaved answers and reject hidden or different cases', async () => {
+        const documentReceipt = { versionId: randomUUID(), kind: 'support', owner: 'primary', uploadedBy: 'primary',
+          formNumber: 1, part: 'whole', caption: 'Synthetic record', contentType: 'application/pdf' };
+        documentReceipt.receipt = { documentId: randomUUID(), versionId: documentReceipt.versionId,
+          sizeBytes: 12, sha256: 'a'.repeat(64), state: 'received' };
+        const f = fixture({ view: 'intake', intakeOpen(_input, _signal, server) {
+          return { kind: 'selected', viewerUserId: server.viewer, intake: { taxFilingCaseId: groups.a,
+            taxYear: 2026, revision: 1, updatedAt: new Date().toISOString(),
+            answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 0 }, documentReceipts: [] } };
+        } });
+        await ready(f.controller);
+        f.controller.intake.edit({ dependentCount: 3 });
+        const before = f.controller.intake.getSnapshot();
+        const ack = { viewerUserId: 'client-a', taxFilingCaseId: groups.a, documentReceipt };
+        assert.equal(f.controller.intake.acknowledgeDocumentReceipt(ack), true);
+        const after = f.controller.intake.getSnapshot();
+        assert.equal(after.answers, before.answers);
+        for (const key of ['dirty', 'saveState', 'pendingOperation', 'busy']) assert.equal(after[key], before[key]);
+        assert.equal(after.intake.revision, before.intake.revision);
+        assert.equal(after.intake.updatedAt, before.intake.updatedAt);
+        assert.deepEqual(after.intake.documentReceipts, [documentReceipt]);
+        assert.equal(f.controller.intake.acknowledgeDocumentReceipt(ack), true);
+        assert.equal(f.controller.intake.getSnapshot(), after, 'An exact receipt replay publishes no duplicate state.');
+        for (const invalid of [null, { ...ack, viewerUserId: 'client-b' }, { ...ack, taxFilingCaseId: groups.b },
+          { ...ack, documentReceipt: { ...documentReceipt, receipt: { ...documentReceipt.receipt, sha256: 'bad' } } }]) {
+          assert.equal(f.controller.intake.acknowledgeDocumentReceipt(invalid), false);
+          assert.equal(f.controller.intake.getSnapshot(), after);
+        }
+        f.controller.session.conceal();
+        assert.equal(f.controller.intake.acknowledgeDocumentReceipt(ack), false);
+        hidden(f.controller);
+        assert.equal(f.calls.intakeSaves.length, 0);
+        f.controller.dispose();
+      });
+
+      test('an older answer Save acknowledgement cannot discard a newer upload receipt', async () => {
+        const gate = deferred();
+        const initialIntake = { taxFilingCaseId: groups.a, taxYear: 2026, revision: 1,
+          updatedAt: new Date().toISOString(), answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 0 },
+          documentReceipts: [] };
+        const f = fixture({ view: 'intake', intakeOpen: () => ({ kind: 'selected', viewerUserId: 'client-a', intake: initialIntake }),
+          intakeSave: () => gate.promise });
+        await ready(f.controller);
+        f.controller.intake.edit({ dependentCount: 3 });
+        const saving = f.controller.intake.save();
+        const versionId = randomUUID();
+        const documentReceipt = { versionId, kind: 'support', owner: 'primary', uploadedBy: 'primary',
+          formNumber: 1, part: 'whole', caption: 'Synthetic record', contentType: 'application/pdf',
+          receipt: { documentId: randomUUID(), versionId, sizeBytes: 12, sha256: 'b'.repeat(64), state: 'received' } };
+        assert.equal(f.controller.intake.acknowledgeDocumentReceipt({ viewerUserId: 'client-a',
+          taxFilingCaseId: groups.a, documentReceipt }), true);
+        gate.resolve({ viewerUserId: 'client-a', intake: { ...initialIntake, revision: 2,
+          answers: { ...initialIntake.answers, dependentCount: 3 } } });
+        await saving;
+        const saved = f.controller.intake.getSnapshot();
+        assert.equal(saved.saveState, 'saved');
+        assert.equal(saved.dirty, false);
+        assert.equal(saved.intake.revision, 2);
+        assert.deepEqual(saved.intake.documentReceipts, [documentReceipt]);
+        f.controller.dispose();
+      });
+
+      test('ordinary Intake input renews activity once and concealment discards queued activity', async t => {
         for (const conceal of [false, true]) {
           const f = fixture({ view: 'intake' });
           await ready(f.controller);
@@ -387,6 +494,103 @@ async function runAccountPageChecks() {
           assert.equal(f.calls.activity.length, conceal ? 0 : 1);
           f.controller.dispose();
         }
+        const record = { taxFilingCaseId: groups.a, taxYear: 2026, revision: 1,
+          updatedAt: new Date().toISOString(), answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 0 } };
+        const drafts = [{ taxFilingCaseId: groups.a, taxYear: 2026, revision: 1, updatedAt: record.updatedAt,
+          filingStatus: 'single', residenceState: 'CA', dependentCount: 0 }];
+        const dashboard = options => fixture({ view: 'dashboard',
+          intakeList: () => ({ viewerUserId: 'client-a', drafts }), ...options });
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        try {
+          // A long pointer/Space gesture has no guessed 180ms start window.
+          // No-start gestures still release at the bounded normal HTTP horizon.
+          for (const finish of ['native-cancel', 'unrelated-input', 'timeout', 'conceal', 'dispose', 'route']) {
+            const f = dashboard(); await ready(f.controller);
+            const token = f.controller.recordActivity(false, groups.a);
+            assert.equal(typeof token, 'number');
+            t.mock.timers.tick(500);
+            assert.equal(f.calls.activity.length, 0);
+            if (finish === 'native-cancel') f.controller.cancelDashboardResumeActivity(token);
+            if (finish === 'unrelated-input') f.controller.recordActivity(false);
+            if (finish === 'timeout') t.mock.timers.tick(14_500);
+            if (finish === 'conceal') f.controller.session.conceal();
+            if (finish === 'dispose') f.controller.dispose();
+            if (finish === 'route') f.controller.setIntakeView(null);
+            t.mock.timers.tick(15_000); await settle();
+            assert.equal(f.calls.activity.length, ['native-cancel', 'unrelated-input', 'timeout'].includes(finish) ? 1 : 0);
+            f.controller.dispose();
+          }
+          {
+            let now = 0;
+            const activity = deferred(), read = deferred();
+            const f = dashboard({ performance: { now: () => now }, activity: () => activity.promise,
+              intakeRead: () => read.promise });
+            await ready(f.controller);
+            const first = f.controller.session.activity();
+            const obsolete = f.controller.recordActivity(false, groups.a);
+            f.controller.cancelDashboardResumeActivity(obsolete);
+            const current = f.controller.recordActivity(false, groups.a);
+            assert.notEqual(current, obsolete);
+            f.controller.cancelDashboardResumeActivity(obsolete); // Old activation-task cleanup cannot release a newer press.
+            now = 31_000; activity.resolve(policy()); await first;
+            assert.equal(f.calls.activity.length, 1);
+            const opening = f.controller.openDashboardIntake(groups.a, id => f.controller.setIntakeView('intake', id));
+            assert.equal(f.calls.activity.length, 1);
+            f.controller.session.conceal();
+            read.resolve({ viewerUserId: 'client-a', intake: record });
+            assert.equal(await opening, null);
+            t.mock.timers.tick(15_000); await settle();
+            assert.equal(f.calls.activity.length, 1, 'Concealment drops even a busy retained intent and its later completion.');
+            hidden(f.controller); f.controller.dispose();
+          }
+          // Ordinary input during the actual read coalesces with the trusted
+          // Resume intent, including a second press on its now-disabled action.
+          for (const busyFinishesFirst of [false, true]) {
+            let now = 0;
+            const activity = deferred(), read = deferred();
+            const f = dashboard({ performance: { now: () => now },
+              activity: (_input, _signal, _server, current) => f.calls.activity.length === 1 ? activity.promise : current(),
+              intakeRead: () => read.promise });
+            await ready(f.controller);
+            const initial = f.controller.session.activity();
+            assert.equal(f.calls.activity.length, 1);
+            const token = f.controller.recordActivity(false, groups.a);
+            const opening = f.controller.openDashboardIntake(groups.a, id => f.controller.setIntakeView('intake', id));
+            f.controller.cancelDashboardResumeActivity(token);
+            f.controller.recordActivity(false); f.controller.recordActivity(true);
+            now = 31_000;
+            assert.equal(f.calls.activity.length, 1);
+            if (busyFinishesFirst) { activity.resolve(policy()); await initial; }
+            read.resolve({ viewerUserId: 'client-a', intake: record });
+            assert.equal(await opening, groups.a);
+            if (!busyFinishesFirst) {
+              assert.equal(f.calls.activity.length, 1, 'Busy session keeps the genuine pending renewal.');
+              activity.resolve(policy()); await initial;
+            }
+            await settle();
+            assert.equal(f.calls.activity.length, 2);
+            assert.equal(f.calls.intakeReads.length, 1);
+            assert.equal(f.calls.intakeAdmissions.length, 0);
+            f.controller.dispose();
+          }
+          for (const urgent of ['warning', 'near-deadline', 'keep-working', 'lock']) {
+            let now = 0;
+            const read = deferred();
+            const f = dashboard({ performance: { now: () => now }, intakeRead: () => read.promise });
+            await ready(f.controller);
+            f.controller.recordActivity(false, groups.a);
+            const opening = f.controller.openDashboardIntake(groups.a, id => f.controller.setIntakeView('intake', id));
+            if (urgent === 'warning') { now = 840_001; await f.controller.session.tick(); }
+            if (urgent === 'near-deadline') { now = 839_500; f.controller.recordActivity(false); }
+            if (urgent === 'keep-working') await f.controller.session.keepWorking();
+            if (urgent === 'lock') await f.controller.session.lockNow();
+            assert.equal(f.calls.activity.length, urgent === 'lock' ? 0 : 1,
+              'Warning, near-deadline and explicit Keep working bypass the pending read.');
+            read.resolve({ viewerUserId: 'client-a', intake: record }); await opening;
+            if (urgent === 'lock') hidden(f.controller);
+            f.controller.dispose();
+          }
+        } finally { t.mock.timers.reset(); }
       });
 
       test('profile401 and refresh401 conceal the account before reconciling the authoritative session', async () => {
@@ -1617,6 +1821,7 @@ async function runAccountPageChecks() {
     ).outputText;
     const clientDependencies = new Map(await Promise.all([
       ['../staff-session/http-client', 'staff-session/http-client'], ['./account-client', 'client-account/account-client'],
+      ['./intake-contracts', 'client-account/intake-contracts'],
     ].map(async ([request, name]) => {
       const filename = new URL(`../../src/features/${name}.ts`, import.meta.url);
       const source = ts.transpileModule(await readFile(filename, 'utf8'), { compilerOptions }).outputText;
@@ -1633,6 +1838,79 @@ async function runAccountPageChecks() {
       return loaded.exports;
     }
 
+    const guidedIds = {
+      dependent: '11111111-1111-4111-8111-111111111111', employer: '22222222-2222-4222-8222-222222222222',
+      business: '33333333-3333-4333-8333-333333333333', form: '44444444-4444-4444-8444-444444444444',
+      version: '55555555-5555-4555-8555-555555555555',
+    };
+    function expandedAnswers() {
+      return { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 1,
+        guided: { hasDependents: 'yes', qualifyingPerson: 'child', homeCosts: 'yes',
+          dependents: [{ id: guidedIds.dependent, name: 'Example Child', relationship: 'child', birthDate: '2018-05-01',
+            monthsAtHome: 12, fullTimeStudent: 'no', disabled: 'no', selfSupport: 'no',
+            filerSupport: 'yes', jointReturn: 'no', otherClaimant: 'unsure' }],
+          wages: 'yes', employers: [{ id: guidedIds.employer, name: 'Example Employer' }],
+          business: 'yes', businesses: [{ id: guidedIds.business, name: 'Example Business', activity: 'Repairs',
+            payment: 'mixed', has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'unsure' }],
+          has1099Forms: 'yes', forms1099: [{ id: guidedIds.form, type: '1099-nec', payer: 'Example Payer',
+            businessId: guidedIds.business, purpose: 'business' }] } };
+    }
+    function mockGuidedReceipt() {
+      return { kind: 'w2', owner: 'primary', uploadedBy: 'primary', formNumber: 1, part: 'whole',
+        source: { type: 'employer', id: guidedIds.employer, record: 'w2' }, caption: null, contentType: 'application/pdf',
+        versionId: guidedIds.version, receipt: { documentId: 'a'.repeat(64), versionId: guidedIds.version,
+          sizeBytes: 128, sha256: 'b'.repeat(64), state: 'received' } };
+    }
+    function mockIntakeDocuments(intake, viewerUserId = 'client-a', onBehalfAllowed = false) {
+      return { viewerUserId, taxFilingCaseId: intake.taxFilingCaseId, revision: intake.revision,
+        actor: 'primary', onBehalfAllowed, items: globalThis.structuredClone(intake.documentReceipts ?? []), failedUpload: null };
+    }
+
+    test('questionnaire versions retain v1 behavior and require only applicable v2 vehicle answers', async () => {
+      const models = await loadGuidedIntakeModels();
+      const { guidedQuestionnaireVersion, isGuidedIntakeAnswers } = models['intake-contracts'];
+      const { getGuidedSupplementalQuestions, intakeSteps } = models['intake-flow-model'];
+      const { getGuidedDocumentRequirements, resolveGuidedIntakeReview } = models['intake-review-model'];
+      const legacy = expandedAnswers(), unchanged = globalThis.structuredClone(legacy);
+      assert.equal(guidedQuestionnaireVersion(legacy.guided), 1);
+      assert.deepEqual(getGuidedSupplementalQuestions(legacy), []);
+      const upgraded = globalThis.structuredClone(legacy);
+      upgraded.guided.questionnaireVersion = 2;
+      assert.deepEqual(intakeSteps(upgraded).filter(step => !step.startsWith('business-vehicle-use')), intakeSteps(legacy));
+      assert.ok(intakeSteps(upgraded).includes('business-vehicle-use'), 'Version 2 renders the new business question.');
+      const questionId = `business:${guidedIds.business}:vehicle-use`;
+      assert.deepEqual(getGuidedSupplementalQuestions(upgraded), [
+        { id: questionId, sourceId: guidedIds.business, answer: undefined, answered: false },
+      ]);
+      const files = getGuidedDocumentRequirements(upgraded).map(requirement => {
+        const file = mockGuidedReceipt(), versionId = randomUUID();
+        return { ...file, kind: requirement.kind === 'w2' ? 'w2' : 'support', caption: requirement.kind === 'w2' ? null : 'Synthetic record',
+          source: requirement.source, versionId, receipt: { ...file.receipt, versionId } };
+      });
+      const checks = { identityApproved: true, consentAccepted: true, failedUpload: false,
+        fileChecks: Object.fromEntries(files.map(file => [file.versionId, 'simulated-safe'])) };
+      const review = answers => resolveGuidedIntakeReview({ intake: { answers }, files, checks });
+      assert.equal(review(legacy).checklistVersion, 'guided-local-v1');
+      assert.equal(review(upgraded).checklistVersion, 'guided-local-v2');
+      assert.equal(review(upgraded).gates.find(gate => gate.id === 'documents').status, 'blocked');
+      for (const answer of ['yes', 'no', 'unsure']) {
+        upgraded.guided.businesses[0].vehicleUse = answer;
+        assert.equal(isGuidedIntakeAnswers(upgraded.guided), true);
+        assert.equal(getGuidedSupplementalQuestions(upgraded)[0].answered, true);
+        const resolved = review(upgraded);
+        assert.equal(resolved.gates.find(gate => gate.id === 'documents').status, 'ready');
+        assert.equal(resolved.questions.some(question => question.id === 'uncertain:' + questionId), answer === 'unsure');
+      }
+      upgraded.guided.business = 'no';
+      assert.deepEqual(getGuidedSupplementalQuestions(upgraded), [], 'Retained hidden businesses create no new vehicle question.');
+      for (const questionnaireVersion of [0, 4, '2']) {
+        assert.equal(isGuidedIntakeAnswers({ ...legacy.guided, questionnaireVersion }), false);
+      }
+      assert.equal(isGuidedIntakeAnswers({ ...legacy.guided,
+        businesses: [{ ...legacy.guided.businesses[0], vehicleUse: 'yes' }] }), false);
+      assert.deepEqual(legacy, unchanged, 'Planning and review do not rewrite an older answer snapshot.');
+    });
+
     describe('Controller', async () => {
       const { structuredClone } = globalThis;
 
@@ -1643,6 +1921,7 @@ async function runAccountPageChecks() {
       const intakeClient = loadIntakeClient();
       const controllerModule = { exports: {} };
       new Function('module', 'exports', 'require', intakeControllerSource)(controllerModule, controllerModule.exports, name => {
+        if (name === './intake-contracts') return clientDependencies.get(name);
         assert.equal(name, './intake-client'); return intakeClient;
       });
       const { createIntakeController } = controllerModule.exports;
@@ -1688,6 +1967,215 @@ async function runAccountPageChecks() {
         assert.equal(state.phase, 'concealed'); assert.equal(state.viewerUserId, null);
         assert.equal(state.intake, null); assert.equal(state.answers, null); assert.deepEqual(state.drafts, []);
       }
+
+      function configuredUpgradeResult(before) {
+        const guided = { ...before.answers.guided, questionnaireVersion: before.answers.filingStatus === 'marriedFilingJointly' ? 3 : 2 };
+        if (guided.questionnaireVersion === 3 && !guided.joint) guided.joint = { spouseId: guidedIds.form };
+        return { viewerUserId: 'client-a', selectionId: guidedIds.dependent,
+          intake: { ...clone(before), revision: before.revision + 1, questionnaireMode: 'questions-only',
+            answers: { ...clone(before.answers), guided }, documentReceipts: clone(before.documentReceipts ?? []) } };
+      }
+
+      test('configured version adoption preserves the existing MFJ case and retries its exact native intent', async () => {
+        const f = fixture();
+        const before = { ...record(caseA, 4, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: null }),
+          documentReceipts: [mockGuidedReceipt()] };
+        f.server.intake = clone(before);
+        const acknowledgement = configuredUpgradeResult(before), requests = [];
+        const upgrade = async (input, signal) => {
+          requests.push({ input: clone(input), signal });
+          if (requests.length === 1) { f.server.intake = clone(acknowledgement.intake); throw failure(503); }
+          return clone(acknowledgement);
+        };
+        await f.controller.open('client-a');
+        assert.equal(await f.controller.upgradeConfiguredVersions(upgrade), false);
+        assert.equal(f.controller.getSnapshot().pendingOperation, 'upgrade');
+        f.controller.conceal(); await f.controller.open('client-a');
+        assert.deepEqual(f.calls.open.at(-1).input, { exactTaxFilingCaseId: caseA });
+        await f.controller.retrySave();
+        assert.deepEqual(requests[0].input, requests[1].input);
+        assert.deepEqual(Object.keys(requests[0].input).sort(), ['expectedRevision', 'expectedSelectionId', 'requestId', 'taxFilingCaseId']);
+        const saved = f.controller.getSnapshot();
+        assert.equal(saved.intake.taxFilingCaseId, caseA); assert.equal(saved.answers.filingStatus, 'marriedFilingJointly');
+        assert.deepEqual(saved.answers.guided, { questionnaireVersion: 3, joint: { spouseId: guidedIds.form } });
+        assert.equal(saved.answers.dependentCount, null); assert.deepEqual(saved.intake.documentReceipts, before.documentReceipts);
+        assert.equal(saved.pendingOperation, null); assert.equal(saved.hasUnsavedWork, false); assert.equal(f.calls.create.length, 0);
+        assert.equal(await f.controller.upgradeConfiguredVersions(upgrade), true);
+        assert.equal(requests[2].input.expectedRevision, saved.intake.revision);
+        assert.equal(requests[2].input.expectedSelectionId, acknowledgement.selectionId);
+        assert.notEqual(requests[2].input.requestId, requests[0].input.requestId);
+        assert.equal(f.controller.getSnapshot().intake.revision, saved.intake.revision, 'A configured no-op does not invent another revision.');
+        f.controller.dispose();
+      });
+
+      test('a historical configured-upgrade acknowledgement settles without replacing a newer admitted draft', async () => {
+        const f = fixture();
+        const before = { ...record(caseA, 4, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: 0 }),
+          documentReceipts: [mockGuidedReceipt()] };
+        f.server.intake = clone(before);
+        const historical = configuredUpgradeResult(before), requests = [];
+        const upgrade = async input => {
+          requests.push(clone(input));
+          if (requests.length === 1) { f.server.intake = clone(historical.intake); throw failure(503); }
+          return requests.length === 2 ? clone(historical)
+            : { ...clone(historical), intake: clone(f.server.intake) };
+        };
+        await f.controller.open('client-a'); await f.controller.upgradeConfiguredVersions(upgrade);
+        f.server.intake = { ...clone(historical.intake), revision: 6, answers: { ...clone(historical.intake.answers), residenceState: 'NY',
+          guided: { ...clone(historical.intake.answers.guided), joint: { spouseId: guidedIds.form, spouseName: 'Updated Spouse' } } } };
+        f.controller.conceal(); await f.controller.open('client-a'); await f.controller.retrySave();
+        const state = f.controller.getSnapshot();
+        assert.deepEqual(requests[0], requests[1]); assert.equal(requests.length, 3);
+        assert.equal(requests[2].expectedRevision, 6); assert.equal(requests[2].expectedSelectionId, null);
+        assert.notEqual(requests[2].requestId, requests[0].requestId);
+        assert.equal(state.intake.revision, 6); assert.equal(state.answers.residenceState, 'NY');
+        assert.equal(state.answers.guided.joint.spouseName, 'Updated Spouse');
+        assert.deepEqual(state.intake.documentReceipts, before.documentReceipts);
+        assert.equal(state.pendingOperation, null); assert.equal(state.hasUnsavedWork, false);
+        f.controller.dispose();
+      });
+
+      test('configured adoption blocks dirty or conflicted answers and discards concealed or wrong-viewer replies', async () => {
+        const dirty = fixture(); await dirty.controller.open('client-a'); dirty.controller.edit({ dependentCount: 1 });
+        let reads = 0;
+        assert.equal(await dirty.controller.upgradeConfiguredVersions(async () => { reads++; }), false);
+        assert.equal(reads, 0); dirty.controller.dispose();
+        const conflict = fixture({ save: async () => { throw failure(409); } });
+        await conflict.controller.open('client-a'); conflict.controller.edit({ dependentCount: 1 }); await conflict.controller.save();
+        assert.equal(await conflict.controller.upgradeConfiguredVersions(async () => { reads++; }), false);
+        assert.equal(reads, 0); conflict.controller.dispose();
+        const pending = fixture(), gate = deferred(); let activeSignal;
+        pending.server.intake = record(caseA, 2, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: null });
+        await pending.controller.open('client-a');
+        const late = pending.controller.upgradeConfiguredVersions(async (_input, signal) => { activeSignal = signal; return gate.promise; });
+        pending.controller.conceal(); assert.equal(activeSignal.aborted, true);
+        gate.resolve(configuredUpgradeResult(pending.server.intake)); assert.equal(await late, false); concealed(pending.controller);
+        pending.controller.dispose();
+        let denied = 0;
+        const changed = fixture({}, { onViewerChanged: () => denied++ });
+        changed.server.intake = record(caseA, 2, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: null });
+        await changed.controller.open('client-a');
+        assert.equal(await changed.controller.upgradeConfiguredVersions(async () => ({
+          ...configuredUpgradeResult(changed.server.intake), viewerUserId: 'client-b' })), false);
+        assert.equal(denied, 1); concealed(changed.controller); changed.controller.dispose();
+      });
+
+      test('spouse income edits are independently dirty and nested answers are copied before acknowledgement', async () => {
+        const f = fixture();
+        f.server.intake = { ...record(caseA, 3, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: 0,
+          guided: { questionnaireVersion: 3, joint: { spouseId: guidedIds.form, spouseName: 'Sample Spouse', agreement: 'yes',
+            spouseIncome: { business: 'yes', businesses: [{ id: guidedIds.business, name: 'Spouse Work', activity: 'Repairs' }] } } } }),
+          questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
+        await f.controller.open('client-a');
+        f.server.intake.answers.guided.joint.spouseIncome.businesses[0].activity = 'Changed outside the reader';
+        assert.equal(f.controller.getSnapshot().answers.guided.joint.spouseIncome.businesses[0].activity, 'Repairs');
+        const original = f.controller.getSnapshot().answers.guided;
+        f.controller.edit({ guided: { ...original, joint: { ...original.joint, spouseIncome: { ...original.joint.spouseIncome,
+          businesses: [{ ...original.joint.spouseIncome.businesses[0], activity: 'Cleaning' }] } } } });
+        assert.equal(f.controller.getSnapshot().dirty, true); await f.controller.save();
+        assert.equal(f.calls.save[0].input.answers.guided.joint.spouseIncome.businesses[0].activity, 'Cleaning');
+        const saved = f.controller.getSnapshot().answers.guided;
+        f.controller.edit({ guided: { ...saved, joint: { ...saved.joint, agreement: 'no' } } });
+        assert.equal(f.controller.getSnapshot().dirty, true);
+        assert.equal(f.controller.getSnapshot().answers.guided.joint.spouseIncome.businesses[0].id, guidedIds.business);
+        assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt()]);
+        f.controller.dispose();
+      });
+
+      test('prepared document access is private, copied and replaced after concealment or a saved revision', async () => {
+        let allowed = true;
+        const incoming = () => ({ viewerUserId: 'client-a', kind: 'selected', intake: clone(f.server.intake),
+          documents: mockIntakeDocuments(f.server.intake, 'client-a', allowed) });
+        const f = fixture({ open: async () => incoming() });
+        f.server.intake = { ...record(caseA, 3, { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: 0,
+          guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'yes',
+            employers: [{ id: guidedIds.employer, name: 'Example Employer' }], business: 'no', has1099Forms: 'no',
+            joint: { spouseId: guidedIds.form, spouseName: 'Synthetic Spouse', agreement: 'yes', uploadChoice: 'primary' } } }), questionnaireMode: 'questions-only',
+          documentReceipts: [mockGuidedReceipt()] };
+        await f.controller.open('client-a');
+        const first = f.controller.getSnapshot().documents;
+        assert.deepEqual(first, mockIntakeDocuments(f.server.intake, 'client-a', true));
+        assert.ok(Object.isFrozen(first) && Object.isFrozen(first.items)
+          && Object.isFrozen(first.items[0].receipt) && Object.isFrozen(first.items[0].source));
+        f.controller.conceal();
+        assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'Concealment removes prepared private files and authority.');
+        allowed = false;
+        f.server.intake.revision++;
+        f.server.intake.answers.guided.joint.spouseName = 'Synthetic Spouse Updated';
+        await f.controller.open('client-a');
+        assert.equal(f.controller.getSnapshot().documents.onBehalfAllowed, false,
+          'Readmission replaces an earlier upload grant with the current decision.');
+        assert.equal(f.controller.getSnapshot().answers.guided.joint.spouseName, 'Synthetic Spouse Updated');
+        assert.deepEqual(f.controller.getSnapshot().documents.items, f.server.intake.documentReceipts);
+        f.controller.edit({ residenceState: 'NY' });
+        assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'An edited answer cannot reuse a prepared document view.');
+        await f.controller.save();
+        assert.equal(Boolean(f.controller.getSnapshot().documents), false, 'Save acknowledgement without a projection leaves no old authority.');
+        f.controller.invalidate();
+        assert.equal(Boolean(f.controller.getSnapshot().documents), false);
+        f.controller.dispose();
+      });
+
+      test('only the exact new questionnaire snapshot may remove initialization metadata for a basic filing route', async () => {
+        const { isPristineQuestionsIntake, intakeFilingStatuses } = clientDependencies.get('./intake-contracts');
+        const pristine = { ...record(caseA, 1, { ...empty(), guided: { questionnaireVersion: 2 } }),
+          questionnaireMode: 'questions-only', documentReceipts: [] };
+        assert.equal(isPristineQuestionsIntake(pristine), true);
+        assert.deepEqual(intakeFilingStatuses, ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse']);
+        for (const changed of [{ ...pristine, revision: 0 }, { ...pristine, revision: 2 },
+          { ...pristine, questionnaireMode: undefined }, { ...pristine, documentReceipts: undefined },
+          { ...pristine, documentReceipts: [mockGuidedReceipt()] },
+          { ...pristine, answers: { ...pristine.answers, residenceState: 'CA' } },
+          { ...pristine, answers: { ...pristine.answers, guided: { questionnaireVersion: 2, wages: 'no' } } }]) {
+          assert.equal(isPristineQuestionsIntake(changed), false);
+          const f = fixture(); f.server.intake = clone(changed);
+          await f.controller.open('client-a');
+          f.controller.edit({ filingStatus: 'marriedFilingJointly' });
+          assert.deepEqual(f.controller.getSnapshot().answers.guided, changed.answers.guided);
+          assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, changed.documentReceipts);
+        }
+        const f = fixture(); f.server.intake = clone(pristine);
+        await f.controller.open('client-a');
+        f.controller.edit({ filingStatus: 'marriedFilingJointly' });
+        assert.equal(Object.hasOwn(f.controller.getSnapshot().answers, 'guided'), false);
+        f.controller.edit({ filingStatus: 'single', guided: { questionnaireVersion: 2 } });
+        assert.deepEqual(f.controller.getSnapshot().answers.guided, { questionnaireVersion: 2 });
+        assert.deepEqual(f.server.intake, pristine, 'Choosing before Save does not rewrite the acknowledged snapshot.');
+        for (const filingStatus of ['marriedFilingJointly', 'marriedFilingSeparately', 'qualifyingSurvivingSpouse']) {
+          const latest = fixture(); latest.server.intake = { ...clone(pristine), answers: { ...empty(), guided: { questionnaireVersion: 3 } } };
+          await latest.controller.open('client-a'); latest.controller.edit({ filingStatus });
+          assert.deepEqual(latest.controller.getSnapshot().answers.guided,
+            filingStatus === 'marriedFilingJointly' ? { questionnaireVersion: 3 } : undefined);
+          assert.equal(latest.server.intake.answers.guided.questionnaireVersion, 3);
+          latest.controller.dispose();
+        }
+      });
+
+      test('initial basic-route classification freezes the full save intent and retries its exact body once', async () => {
+        const pristine = { ...record(caseA, 1, { ...empty(), guided: { questionnaireVersion: 2 } }),
+          questionnaireMode: 'questions-only', documentReceipts: [] };
+        let attempts = 0, result;
+        const f = fixture({ save: async (input, _signal, server) => {
+          if (!result) {
+            server.intake = { ...record(caseA, 2, clone(input.answers)), documentReceipts: [] };
+            result = { viewerUserId: server.viewer, intake: clone(server.intake) };
+          }
+          if (++attempts === 1) throw failure(504);
+          return clone(result);
+        } });
+        f.server.intake = clone(pristine);
+        await f.controller.open('client-a');
+        f.controller.edit({ filingStatus: 'marriedFilingJointly' });
+        await f.controller.save();
+        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+        assert.deepEqual(f.calls.save[0].input.answers, { filingStatus: 'marriedFilingJointly', residenceState: null, dependentCount: null });
+        assert.deepEqual(f.controller.getSnapshot().intake, pristine);
+        await f.controller.retrySave();
+        assert.deepEqual(f.calls.save[1].input, f.calls.save[0].input);
+        assert.equal(f.controller.getSnapshot().intake.revision, 2);
+        assert.deepEqual(f.controller.getSnapshot().intake, result.intake);
+        assert.equal(f.controller.getSnapshot().dirty, false);
+      });
 
       test('one authorized revision-zero draft opens; empty/multiple lists wait for an explicit action', async () => {
         const first = fixture(); await first.controller.open('client-a');
@@ -1777,6 +2265,148 @@ async function runAccountPageChecks() {
         assert.equal(f.controller.getSnapshot().answers.residenceState, 'CA');
       });
 
+      test('expanded answers and exact receipt bindings survive uncertain retry, reopening and stale conflict', async () => {
+        let attempts = 0, historical;
+        const incoming = { ...record(caseA, 0), documentReceipts: [mockGuidedReceipt()] };
+        const f = fixture({ open: async () => ({ viewerUserId: 'client-a', kind: 'selected', intake: f.server.intake }),
+          save: async (input, _signal, server) => {
+            if (!historical) {
+              server.intake = { ...record(caseA, input.expectedRevision + 1, clone(input.answers)),
+                questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
+              historical = { viewerUserId: 'client-a', intake: clone(server.intake) };
+            }
+            if (++attempts === 1) throw failure(503);
+            return clone(historical);
+          } });
+        f.server.intake = incoming;
+        await f.controller.open('client-a');
+        const openReceipt = f.controller.getSnapshot().intake.documentReceipts[0];
+        assert.ok(Object.isFrozen(openReceipt) && Object.isFrozen(openReceipt.receipt) && Object.isFrozen(openReceipt.source));
+        incoming.documentReceipts[0].source.id = caseB;
+        assert.equal(openReceipt.source.id, guidedIds.employer);
+        const olderAnswers = expandedAnswers(); olderAnswers.guided.questionnaireVersion = 2;
+        f.controller.edit(olderAnswers);
+        const expected = clone(f.controller.getSnapshot().answers);
+        await f.controller.save();
+        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+        const pageTwo = mockGuidedReceipt();
+        pageTwo.versionId = randomUUID(); pageTwo.receipt.versionId = pageTwo.versionId; pageTwo.part = 'page-2';
+        const currentAnswers = { ...clone(expected), guided: { ...clone(expected.guided), questionnaireVersion: 3 } };
+        f.server.intake = { ...record(caseA, 2, currentAnswers), questionnaireMode: 'questions-only',
+          documentReceipts: [mockGuidedReceipt(), pageTwo] };
+        f.controller.conceal();
+        await f.controller.open('client-a');
+        assert.deepEqual(f.controller.getSnapshot().answers, expected, 'An unconfirmed command retains its exact v2 body.');
+        assert.equal(f.controller.getSnapshot().intake.answers.guided.questionnaireVersion, 3);
+        assert.equal(f.calls.save.length, 1);
+        await f.controller.retrySave();
+        assert.deepEqual(f.calls.save[0].input, f.calls.save[1].input);
+        assert.equal(f.controller.getSnapshot().saveState, 'saved');
+        assert.equal(f.controller.getSnapshot().intake.revision, 2);
+        assert.deepEqual(f.controller.getSnapshot().answers, currentAnswers, 'The historical ACK settles without downgrading current v3 answers.');
+        assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt(), pageTwo]);
+        assert.deepEqual(historical.intake.answers, expected, 'The old receipt remains an exact frozen v2 result.');
+        f.controller.edit({ guided: { ...currentAnswers.guided, homeCosts: 'unsure' } });
+        f.controller.conceal();
+        f.server.intake = { ...record(caseA, 3, currentAnswers), documentReceipts: [mockGuidedReceipt(), pageTwo] };
+        await f.controller.open('client-a');
+        assert.equal(f.controller.getSnapshot().saveState, 'conflict');
+        assert.equal(f.controller.getSnapshot().answers.guided.homeCosts, 'unsure');
+        await f.controller.save();
+        assert.equal(f.calls.save.length, 2);
+        await f.controller.reload();
+        assert.deepEqual(f.controller.getSnapshot().answers, currentAnswers);
+        assert.equal(f.controller.getSnapshot().dirty, false);
+        assert.equal(f.controller.getSnapshot().saveState, 'idle');
+        f.controller.dispose();
+
+        let rejectedAttempts = 0;
+        const uncommitted = fixture({ save: async () => { throw failure(++rejectedAttempts === 1 ? 503 : 409); } });
+        uncommitted.server.intake = { ...record(caseA, 4, olderAnswers), questionnaireMode: 'questions-only',
+          documentReceipts: [mockGuidedReceipt()] };
+        await uncommitted.controller.open('client-a');
+        uncommitted.controller.edit({ residenceState: 'NY' });
+        await uncommitted.controller.save();
+        uncommitted.controller.conceal();
+        uncommitted.server.intake = { ...record(caseA, 5, currentAnswers), questionnaireMode: 'questions-only',
+          documentReceipts: [mockGuidedReceipt()] };
+        await uncommitted.controller.open('client-a');
+        await uncommitted.controller.retrySave();
+        assert.deepEqual(uncommitted.calls.save[0].input, uncommitted.calls.save[1].input);
+        assert.equal(uncommitted.controller.getSnapshot().saveState, 'conflict');
+        assert.equal(uncommitted.controller.getSnapshot().answers.residenceState, 'NY');
+        assert.equal(uncommitted.controller.getSnapshot().intake.answers.guided.questionnaireVersion, 3);
+        await uncommitted.controller.save(); assert.equal(uncommitted.calls.save.length, 2);
+        await uncommitted.controller.reload();
+        assert.deepEqual(uncommitted.controller.getSnapshot().answers, currentAnswers);
+        assert.deepEqual(uncommitted.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt()]);
+        uncommitted.controller.dispose();
+
+        for (const alter of [
+          answers => { delete answers.guided; },
+          answers => { answers.guided.employers[0].id = caseB; },
+        ]) {
+          const invalid = fixture({ save: async input => {
+            const changed = clone(input.answers); alter(changed);
+            return { viewerUserId: 'client-a', intake: record(caseA, 1, changed) };
+          } });
+          await invalid.controller.open('client-a');
+          invalid.controller.edit(expandedAnswers());
+          await invalid.controller.save();
+          assert.equal(invalid.controller.getSnapshot().saveState, 'unconfirmed');
+          assert.deepEqual(invalid.controller.getSnapshot().answers, expandedAnswers());
+          invalid.controller.dispose();
+        }
+      });
+
+      test('version-only changes are dirty and preserve the exact upgrade intent after a lost response', async () => {
+        let attempts = 0;
+        const legacy = expandedAnswers();
+        const f = fixture({ save: async (input, _signal, server) => {
+          if (++attempts === 1) {
+            server.intake = { ...record(caseA, input.expectedRevision + 1, clone(input.answers)), documentReceipts: [mockGuidedReceipt()] };
+            throw failure(503);
+          }
+          return { viewerUserId: 'client-a', intake: clone(server.intake) };
+        } });
+        f.server.intake = { ...record(caseA, 4, clone(legacy)), documentReceipts: [mockGuidedReceipt()] };
+        await f.controller.open('client-a');
+        f.controller.edit({ guided: { ...legacy.guided, questionnaireVersion: 1 } });
+        assert.equal(f.controller.getSnapshot().dirty, false, 'Missing version and explicit v1 keep the same questionnaire.');
+        f.controller.edit({ guided: { ...legacy.guided, questionnaireVersion: 2 } });
+        assert.equal(f.controller.getSnapshot().dirty, true);
+        await f.controller.save();
+        const sent = clone(f.calls.save[0].input);
+        assert.equal(sent.answers.guided.questionnaireVersion, 2);
+        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+        f.controller.conceal();
+        await f.controller.open('client-a');
+        assert.equal(f.calls.save.length, 1, 'Reopening never resends the upgrade automatically.');
+        assert.equal(f.controller.getSnapshot().answers.guided.questionnaireVersion, 2);
+        await f.controller.retrySave();
+        assert.deepEqual(f.calls.save[1].input, sent);
+        assert.equal(f.controller.getSnapshot().saveState, 'saved');
+        assert.equal(f.controller.getSnapshot().intake.revision, 5);
+        assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt()]);
+        f.controller.dispose();
+      });
+
+      test('a wrong questionnaire version cannot acknowledge an upgrade', async () => {
+        const legacy = expandedAnswers();
+        const f = fixture({ save: async input => {
+          const wrong = clone(input.answers); delete wrong.guided.questionnaireVersion;
+          return { viewerUserId: 'client-a', intake: record(caseA, input.expectedRevision + 1, wrong) };
+        } });
+        f.server.intake = record(caseA, 3, clone(legacy));
+        await f.controller.open('client-a');
+        f.controller.edit({ guided: { ...legacy.guided, questionnaireVersion: 2 } });
+        await f.controller.save();
+        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+        assert.equal(f.controller.getSnapshot().dirty, true);
+        assert.equal(f.controller.getSnapshot().answers.guided.questionnaireVersion, 2);
+        f.controller.dispose();
+      });
+
       test('save acknowledgement after conceal cannot restore content or silently resolve an uncertain command', async () => {
         const gate = deferred(); let attempts = 0;
         const f = fixture({ save: async input => ++attempts === 1 ? gate.promise : { viewerUserId: 'client-a', intake: record(caseA, 1, input.answers) } });
@@ -1842,17 +2472,70 @@ async function runAccountPageChecks() {
       });
 
       test('creation lost before hide can be explicitly reconciled after the created draft appears', async () => {
-        let attempts = 0;
-        const f = fixture({ createOrResume: async () => {
-          if (++attempts === 1) throw failure(503);
-          return { viewerUserId: 'client-a', intake: record() };
-        } });
-        f.server.drafts = []; await f.controller.open('client-a'); await f.controller.createOrResume();
-        f.controller.conceal(); f.server.drafts = [summary(record())]; await f.controller.open('client-a');
-        assert.equal(f.controller.getSnapshot().phase, 'editing'); assert.equal(f.controller.getSnapshot().pendingOperation, 'create');
-        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed'); assert.equal(f.calls.create.length, 1);
-        await f.controller.createOrResume(); assert.deepEqual(f.calls.create[0].input, f.calls.create[1].input);
-        assert.equal(f.controller.getSnapshot().pendingOperation, null); assert.equal(f.controller.getSnapshot().saveState, 'idle');
+        for (const dashboard of [false, true]) {
+          let attempts = 0, reads = 0;
+          const historical = { viewerUserId: 'client-a', intake: { ...record(caseA, 1,
+            { ...empty(), guided: { questionnaireVersion: 2 } }), questionnaireMode: 'questions-only', documentReceipts: [] } };
+          const current = { ...record(caseA, 2, { ...empty(), guided: { questionnaireVersion: 3 } }),
+            questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
+          const f = fixture({ createOrResume: async () => {
+            if (++attempts === 1) throw failure(503);
+            return clone(historical);
+          }, read: async () => {
+            if (++reads === 1) throw failure(503);
+            return { viewerUserId: 'client-a', intake: clone(current) };
+          } });
+          const open = () => dashboard ? f.controller.loadDashboard('client-a') : f.controller.open('client-a');
+          const start = () => dashboard ? f.controller.openDashboard('client-a') : f.controller.createOrResume();
+          f.server.drafts = []; await open(); await start();
+          f.controller.conceal(); f.server.intake = clone(current); f.server.drafts = [summary(current)]; await open();
+          assert.equal(f.controller.getSnapshot().pendingOperation, 'create');
+          assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed'); assert.equal(f.calls.create.length, 1);
+          await start();
+          assert.equal(f.controller.getSnapshot().pendingOperation, 'create', 'Failed current read preserves the same creation retry intent.');
+          assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+          assert.equal(f.controller.getSnapshot().intake, null, 'The historical v2 receipt is not exposed as the current draft.');
+          const selected = await start();
+          if (dashboard) { assert.equal(selected, caseA); assert.equal(f.controller.usePreparedDashboardIntake('client-a', caseA), true); }
+          assert.deepEqual(f.calls.create.map(call => call.input), Array(3).fill(f.calls.create[0].input));
+          assert.deepEqual(f.calls.read.map(call => call.input), [{ taxFilingCaseId: caseA }, { taxFilingCaseId: caseA }]);
+          assert.equal(f.calls.read[0].signal, f.calls.create[1].signal);
+          assert.equal(f.calls.read[1].signal, f.calls.create[2].signal);
+          assert.deepEqual(f.controller.getSnapshot().intake, current);
+          assert.equal(f.controller.getSnapshot().pendingOperation, null); assert.equal(f.controller.getSnapshot().hasUnsavedWork, false);
+          assert.equal(historical.intake.answers.guided.questionnaireVersion, 2);
+          f.controller.dispose();
+        }
+
+        for (const outcome of ['conceal', 'viewer-change', 'wrong-case']) {
+          const gate = deferred(), reading = deferred(); let changes = 0;
+          const historical = { viewerUserId: 'client-a', intake: { ...record(caseA, 1,
+            { ...empty(), guided: { questionnaireVersion: 2 } }), questionnaireMode: 'questions-only', documentReceipts: [] } };
+          const current = { ...record(caseA, 2, { ...empty(), guided: { questionnaireVersion: 3 } }),
+            questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
+          const f = fixture({ createOrResume: async () => clone(historical), read: async () => {
+            reading.resolve(); return gate.promise;
+          } }, { onViewerChanged() { changes++; concealed(f.controller); } });
+          f.server.drafts = []; await f.controller.open('client-a');
+          const pending = f.controller.createOrResume(); await reading.promise;
+          assert.equal(f.controller.getSnapshot().intake, null);
+          if (outcome === 'conceal') f.controller.conceal();
+          gate.resolve({ viewerUserId: outcome === 'viewer-change' ? 'client-b' : 'client-a',
+            intake: outcome === 'wrong-case' ? { ...clone(current), taxFilingCaseId: caseB } : clone(current) });
+          await pending;
+          if (outcome === 'wrong-case') {
+            assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+            assert.equal(f.controller.getSnapshot().pendingOperation, 'create');
+            assert.equal(f.controller.getSnapshot().intake, null);
+          } else {
+            concealed(f.controller);
+            assert.equal(f.controller.getSnapshot().hasUnsavedWork, outcome === 'conceal');
+            assert.equal(changes, outcome === 'viewer-change' ? 1 : 0);
+          }
+          assert.equal(f.calls.read[0].signal, f.calls.create[0].signal);
+          if (outcome === 'conceal') assert.equal(f.calls.read[0].signal.aborted, true);
+          f.controller.dispose();
+        }
       });
 
       test('wrong-case and non-acknowledging save responses fail without claiming success', async () => {
@@ -1888,12 +2571,16 @@ async function runAccountPageChecks() {
 
       test('pending create/save warnings survive concealment and late receipts until exact explicit reconciliation', async () => {
         for (const operation of ['createOrResume', 'save']) {
-          const gate = deferred(); let attempts = 0;
+          const gate = deferred(); let attempts = 0, historical;
+          const legacyAnswers = { ...empty(), guided: { questionnaireVersion: 2 } };
           const f = fixture({ [operation]: async input => {
+            historical ??= { viewerUserId: 'client-a', intake: { ...record(caseA, operation === 'save' ? 2 : 1,
+              operation === 'save' ? clone(input.answers) : clone(legacyAnswers)), questionnaireMode: 'questions-only',
+              documentReceipts: [mockGuidedReceipt()] } };
             if (++attempts === 1) return gate.promise;
-            return { viewerUserId: 'client-a', intake: record(caseA, operation === 'save' ? 1 : 0,
-              operation === 'save' ? input.answers : empty()) };
+            return clone(historical);
           } });
+          f.server.intake = { ...record(caseA, 1, legacyAnswers), questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
           if (operation === 'createOrResume') f.server.drafts = [];
           await f.controller.open('client-a');
           if (operation === 'save') f.controller.edit({ dependentCount: 2 });
@@ -1901,9 +2588,10 @@ async function runAccountPageChecks() {
           assert.equal(f.controller.getSnapshot().hasUnsavedWork, true);
           f.controller.conceal(); concealed(f.controller);
           assert.equal(f.controller.getSnapshot().hasUnsavedWork, true);
-          f.server.intake = record(caseA, operation === 'save' ? 1 : 0, operation === 'save' ? { ...empty(), dependentCount: 2 } : empty());
+          f.server.intake = { ...record(caseA, 3, { ...legacyAnswers, dependentCount: operation === 'save' ? 2 : null,
+            guided: { questionnaireVersion: 3 } }), questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()] };
           f.server.drafts = [summary(f.server.intake)];
-          gate.resolve({ viewerUserId: 'client-a', intake: clone(f.server.intake) }); await pending;
+          gate.resolve(clone(historical)); await pending;
           concealed(f.controller); assert.equal(f.controller.getSnapshot().hasUnsavedWork, true);
           await f.controller.open('client-a');
           assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
@@ -1911,9 +2599,13 @@ async function runAccountPageChecks() {
           if (operation === 'save') await f.controller.retrySave(); else await f.controller.createOrResume();
           const calls = operation === 'save' ? f.calls.save : f.calls.create;
           assert.deepEqual(calls[0].input, calls[1].input);
+          assert.deepEqual(f.controller.getSnapshot().intake, f.server.intake);
+          assert.equal(f.controller.getSnapshot().answers.guided.questionnaireVersion, 3);
+          assert.deepEqual(f.controller.getSnapshot().intake.documentReceipts, [mockGuidedReceipt()]);
           assert.equal(f.controller.getSnapshot().hasUnsavedWork, false);
           assert.equal(f.controller.getSnapshot().pendingOperation, null);
           f.controller.conceal(); assert.equal(f.controller.getSnapshot().hasUnsavedWork, false);
+          f.controller.dispose();
         }
       });
 
@@ -2042,6 +2734,218 @@ async function runAccountPageChecks() {
           assert.throws(() => client.save({ taxFilingCaseId: caseId, expectedRevision: 0, requestId, answers: answers(), ...patch }, signal()), safeFailure(400));
         }
         assert.throws(() => client.createOrResume({ taxYear: 2025, requestId }, signal()), safeFailure(400));
+      });
+
+      test('local guided transport accepts bounded answers and published receipts while the default stays strict', async () => {
+        const value = { viewerUserId: 'client-a', intake: { ...intake(), revision: 1,
+          answers: expandedAnswers(), documentReceipts: [mockGuidedReceipt()] } };
+        const calls = [];
+        let incoming = value;
+        const { createIntakeClient } = fixture(async (_endpoint, options) => {
+          calls.push(JSON.parse(options.body)); return response(incoming);
+        });
+        const client = createIntakeClient(undefined, { allowGuidedAnswers: true });
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), value);
+        assert.deepEqual(await client.save({ taxFilingCaseId: caseId, expectedRevision: 0, requestId,
+          answers: expandedAnswers() }, signal()), value);
+        assert.deepEqual(calls.at(-1).input.answers, expandedAnswers());
+        const legacy = createIntakeClient();
+        assert.throws(() => legacy.save({ taxFilingCaseId: caseId, expectedRevision: 0, requestId,
+          answers: expandedAnswers() }, signal()), safeFailure(400));
+        await assert.rejects(legacy.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        incoming = { ...value, intake: { ...value.intake, questionnaireMode: 'questions-only' } };
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), incoming);
+        await assert.rejects(legacy.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        for (const patch of [{ questionnaireMode: 'practice' }, { questionnaireMode: 'questions-only',
+          answers: { ...value.intake.answers, filingStatus: 'marriedFilingJointly' } }]) {
+          incoming = { ...value, intake: { ...value.intake, ...patch } };
+          await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        }
+        const malformed = [
+          { ...mockGuidedReceipt(), receipt: { ...mockGuidedReceipt().receipt, versionId: requestId } },
+          { ...mockGuidedReceipt(), source: { type: 'business', id: guidedIds.business, record: 'income' } },
+          { ...mockGuidedReceipt(), safety: 'approved' },
+        ];
+        for (const item of malformed) {
+          incoming = { ...value, intake: { ...value.intake, documentReceipts: [item] } };
+          await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        }
+
+        const sequenceId = number => '66666666-6666-4666-8666-' + String(number).padStart(12, '0');
+        const large = expandedAnswers();
+        const name = '界'.repeat(120);
+        large.guided.dependents = Array.from({ length: 99 }, (_, index) => ({
+          ...large.guided.dependents[0], id: sequenceId(index + 1), name,
+        }));
+        large.dependentCount = 99;
+        large.guided.employers = Array.from({ length: 20 }, (_, index) => ({ id: sequenceId(index + 100), name }));
+        large.guided.businesses = Array.from({ length: 20 }, (_, index) => ({
+          ...large.guided.businesses[0], id: sequenceId(index + 200), name, activity: name,
+        }));
+        large.guided.forms1099 = Array.from({ length: 20 }, (_, index) => ({
+          ...large.guided.forms1099[0], id: sequenceId(index + 300), payer: name,
+          businessId: large.guided.businesses[index].id,
+        }));
+        incoming = { ...value, intake: { ...value.intake, answers: large, documentReceipts: [] } };
+        const encoded = new TextEncoder().encode(JSON.stringify({ data: incoming })).byteLength;
+        assert.ok(encoded > 65_536 && encoded < 262_144);
+        assert.deepEqual((await client.read({ taxFilingCaseId: caseId }, signal())).intake.answers, large);
+        assert.deepEqual((await client.save({ taxFilingCaseId: caseId, expectedRevision: 0, requestId,
+          answers: large }, signal())).intake.answers, large);
+        const oversized = fixture(async () => new Response('x'.repeat(262_145),
+          { headers: { 'content-type': 'application/json' } })).createIntakeClient(undefined, { allowGuidedAnswers: true });
+        await assert.rejects(oversized.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+      });
+
+      test('prepared documents must match the admitted viewer, case, revision and exact receipt bindings', async () => {
+        const value = { viewerUserId: 'client-a', intake: { ...intake(), revision: 2,
+          questionnaireMode: 'questions-only', answers: expandedAnswers(), documentReceipts: [mockGuidedReceipt()] } };
+        const documents = mockIntakeDocuments(value.intake);
+        let incoming = { ...value, documents };
+        const client = fixture(async () => response(incoming)).createIntakeClient(undefined, { allowGuidedAnswers: true });
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), incoming);
+        incoming = { ...value, documents, kind: 'selected' };
+        assert.deepEqual((await client.open({ exactTaxFilingCaseId: caseId }, signal())).documents, documents);
+        const mismatched = mockGuidedReceipt();
+        mismatched.versionId = guidedIds.form; mismatched.receipt.versionId = guidedIds.form;
+        for (const patch of [{ viewerUserId: 'client-b' }, { taxFilingCaseId: guidedIds.form }, { revision: 1 },
+          { actor: 'spouse' }, { onBehalfAllowed: 'yes' }, { failedUpload: {} }, { items: [] },
+          { items: [mismatched] }, { items: [documents.items[0], documents.items[0]] },
+          { items: [{ ...documents.items[0], source: { ...documents.items[0].source, id: guidedIds.form } }] },
+          { items: [{ ...documents.items[0], receipt: { ...documents.items[0].receipt, versionId: guidedIds.form } }] },
+          { privateBytes: 'PRIVATE' }]) {
+          incoming = { ...value, documents: { ...documents, ...patch } };
+          await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        }
+        incoming = value;
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), value,
+          'Omitting the optional projection keeps the ordinary document recovery route available.');
+      });
+
+      test('configured version adoption projects only the acknowledged case and sends no rule or mapping IDs', async () => {
+        const next = { ...intake(), revision: 2, questionnaireMode: 'questions-only', documentReceipts: [mockGuidedReceipt()],
+          answers: { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: null,
+            guided: { questionnaireVersion: 3, joint: { spouseId: guidedIds.form } } } };
+        const selection = { id: guidedIds.dependent, taxFilingCaseId: caseId, sequence: 1, previousSelectionId: null,
+          ruleSetVersionId: guidedIds.business, taxSlayerMappingVersionId: guidedIds.employer, answerRevision: 2,
+          snapshot: { intake: next, ruleSetVersion: { privateDefinition: 'PRIVATE_RULE_DEFINITION' }, taxSlayerMappingVersion: null },
+          createdAt: next.updatedAt, mode: 'local-rehearsal' };
+        const valid = { viewerUserId: 'client-a', intake: next, selection }, calls = [];
+        let incoming = valid;
+        const { createIntakeReviewClient } = fixture(async (_endpoint, options) => {
+          calls.push(JSON.parse(options.body)); return response(incoming);
+        });
+        assert.equal(createIntakeReviewClient(undefined, { allowGuidedAnswers: true }).upgradeConfiguredVersions, undefined);
+        const client = createIntakeReviewClient(undefined, { allowGuidedAnswers: true, requireVersionSelection: true });
+        const input = { taxFilingCaseId: caseId, expectedRevision: 1, expectedSelectionId: null, requestId };
+        const acknowledged = await client.upgradeConfiguredVersions({ ...input, ruleSetVersionId: 'forged',
+          taxSlayerMappingVersionId: 'forged', actorUserId: 'forged' }, signal());
+        assert.deepEqual(calls, [{ operation: 'upgrade-configured-versions', input }]);
+        assert.deepEqual(acknowledged, { viewerUserId: 'client-a', intake: next, selectionId: selection.id });
+        assert.ok(!JSON.stringify(acknowledged).includes('PRIVATE_RULE_DEFINITION'));
+        for (const changed of [
+          { ...valid, extra: true }, { ...valid, selection: { ...selection, id: 'wrong' } },
+          { ...valid, selection: { ...selection, taxFilingCaseId: guidedIds.version } },
+          { ...valid, selection: { ...selection, answerRevision: 3 } },
+          { ...valid, intake: { ...next, answers: { ...next.answers, guided: { ...next.answers.guided, questionnaireVersion: 4 } } } },
+        ]) { incoming = changed; await assert.rejects(client.upgradeConfiguredVersions(input, signal()), safeFailure(502)); }
+        assert.throws(() => client.upgradeConfiguredVersions({ ...input, expectedSelectionId: 'wrong' }, signal()), safeFailure(400));
+      });
+
+      test('local Review and send binds acknowledgements to the exact saved intent and rejects malformed review', async () => {
+        const file = mockGuidedReceipt();
+        const confirmation = { id: guidedIds.dependent, requestId, taxFilingCaseId: caseId, revision: 1,
+          reviewToken: 'synthetic-review-token', sentAt: intake().updatedAt, mode: 'local-rehearsal', caseStatus: 'DRAFT' };
+        const review = { viewerUserId: 'client-a', taxFilingCaseId: caseId, taxYear: 2026, revision: 1,
+          answers: expandedAnswers(), reviewToken: confirmation.reviewToken, checklistVersion: 'guided-local-v1', files: [file],
+          requirements: [{ id: 'w2-' + guidedIds.employer, kind: 'w2', sourceId: guidedIds.employer,
+            source: file.source, status: 'complete', versionIds: [file.versionId] }],
+          questions: [{ id: 'dependent-review', code: 'other-claimant', sourceId: guidedIds.dependent }],
+          gates: ['identity', 'consent', 'file-safety', 'failed-upload', 'documents'].map(id => ({ id, status: 'ready' })),
+          confirmation: null };
+        const calls = [];
+        let incoming;
+        const { createIntakeReviewClient } = fixture(async (_endpoint, options) => {
+          const request = JSON.parse(options.body); calls.push(request);
+          return response(incoming ?? (request.operation === 'review' ? review : { viewerUserId: 'client-a', confirmation }));
+        });
+        const client = createIntakeReviewClient(undefined, { allowGuidedAnswers: true });
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), review);
+        const intent = { taxFilingCaseId: caseId, expectedRevision: 1, reviewToken: confirmation.reviewToken, requestId, confirmed: true };
+        const sent = await client.send({ ...intent, safety: 'approved', actorUserId: 'forged' }, signal());
+        assert.deepEqual(sent, { viewerUserId: 'client-a', confirmation });
+        assert.deepEqual(await client.send(intent, signal()), sent);
+        assert.deepEqual(calls.at(-1), { operation: 'send-review', input: intent });
+        assert.deepEqual(calls.at(-1), calls.at(-2));
+        assert.throws(() => createIntakeReviewClient().read({ taxFilingCaseId: caseId }, signal()), safeFailure(400));
+        assert.throws(() => client.send({ ...intent, confirmed: false }, signal()), safeFailure(400));
+
+        for (const patch of [{ requestId: guidedIds.form }, { taxFilingCaseId: guidedIds.business },
+          { revision: 2 }, { reviewToken: 'different-review' }, { caseStatus: 'READY_FOR_STAFF' }]) {
+          incoming = { viewerUserId: 'client-a', confirmation: { ...confirmation, ...patch } };
+          await assert.rejects(client.send(intent, signal()), safeFailure(502));
+        }
+        const dependents = Array.from({ length: 99 }, (_, index) => ({
+          ...expandedAnswers().guided.dependents[0], relationship: 'unsure', birthDate: 'unsure',
+          monthsAtHome: 'unsure', fullTimeStudent: 'unsure', disabled: 'unsure', selfSupport: 'unsure',
+          filerSupport: 'unsure', jointReturn: 'unsure', otherClaimant: 'unsure',
+          id: '77777777-7777-4777-8777-' + String(index + 1).padStart(12, '0'),
+        }));
+        const uncertainFields = ['relationship', 'birth-date', 'months', 'student', 'disability',
+          'self-support', 'filer-support', 'joint-return', 'other-claimant'];
+        const questions = dependents.flatMap(dependent => uncertainFields.map(field => ({
+          id: field + ':' + dependent.id, code: 'dependent-' + field, sourceId: dependent.id,
+        })));
+        const largeReview = { ...review, answers: { ...expandedAnswers(), dependentCount: dependents.length,
+          guided: { ...expandedAnswers().guided, dependents } }, questions };
+        assert.ok(questions.length > 500 && questions.length <= 2_000);
+        assert.ok(new TextEncoder().encode(JSON.stringify({ data: largeReview })).byteLength < 262_144);
+        incoming = largeReview;
+        assert.deepEqual(await client.read({ taxFilingCaseId: caseId }, signal()), largeReview);
+
+        for (const patch of [{ taxFilingCaseId: guidedIds.business },
+          { gates: review.gates.slice(1) },
+          { requirements: [{ ...review.requirements[0], versionIds: [] }] },
+          { questions: Array.from({ length: 2_001 }, (_, index) => ({ id: 'question-' + index, code: 'unsure' })) },
+          { requirements: [{ ...review.requirements[0], versionIds: [guidedIds.form] }] },
+          { files: [{ ...file, receipt: { ...file.receipt, versionId: guidedIds.form } }] }]) {
+          incoming = { ...review, ...patch };
+          await assert.rejects(client.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        }
+      });
+
+      test('local v2 transport preserves vehicle answers and rejects mismatched questionnaire checklists', async () => {
+        const upgraded = expandedAnswers();
+        upgraded.guided.questionnaireVersion = 2;
+        upgraded.guided.businesses[0].vehicleUse = 'unsure';
+        const file = mockGuidedReceipt();
+        const review = { viewerUserId: 'client-a', taxFilingCaseId: caseId, taxYear: 2026, revision: 2,
+          answers: upgraded, reviewToken: 'version-two-review', checklistVersion: 'guided-local-v2', files: [file],
+          requirements: [{ id: 'w2-' + guidedIds.employer, kind: 'w2', sourceId: guidedIds.employer,
+            status: 'complete', versionIds: [file.versionId] }], questions: [],
+          gates: ['identity', 'consent', 'file-safety', 'failed-upload', 'documents'].map(id => ({ id, status: 'ready' })), confirmation: null };
+        let incoming;
+        const calls = [];
+        const { createIntakeClient, createIntakeReviewClient } = fixture(async (_endpoint, options) => {
+          calls.push(JSON.parse(options.body)); return response(incoming);
+        });
+        const client = createIntakeClient(undefined, { allowGuidedAnswers: true });
+        incoming = { viewerUserId: 'client-a', intake: { ...intake(), revision: 2, answers: upgraded, documentReceipts: [file] } };
+        assert.deepEqual((await client.read({ taxFilingCaseId: caseId }, signal())).intake.answers, upgraded);
+        await client.save({ taxFilingCaseId: caseId, expectedRevision: 1, requestId, answers: upgraded }, signal());
+        assert.deepEqual(calls.at(-1).input.answers, upgraded);
+        const reviewClient = createIntakeReviewClient(undefined, { allowGuidedAnswers: true });
+        incoming = review;
+        assert.deepEqual(await reviewClient.read({ taxFilingCaseId: caseId }, signal()), review);
+        for (const invalid of [{ ...review, checklistVersion: 'guided-local-v1' },
+          { ...review, answers: expandedAnswers() }]) {
+          incoming = invalid;
+          await assert.rejects(reviewClient.read({ taxFilingCaseId: caseId }, signal()), safeFailure(502));
+        }
+        for (const questionnaireVersion of [0, 4, '2']) {
+          assert.throws(() => client.save({ taxFilingCaseId: caseId, expectedRevision: 1, requestId,
+            answers: { ...upgraded, guided: { ...upgraded.guided, questionnaireVersion } } }, signal()), safeFailure(400));
+        }
       });
 
       test('revision zero and nullable answers are valid without implying completed intake', async () => {
@@ -3285,7 +4189,7 @@ async function runAccountProfileChecks() {
 async function runAccountRouteChecks() {
   const require = createRequire(import.meta.url), ts = require('typescript');
   const { APIError, isAPIError } = require('better-auth/api');
-  const { AbortController, Headers, Request } = globalThis;
+  const { AbortController, Headers, Request, Response } = globalThis;
   const methods = ['GET', 'POST', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'DELETE'];
   const operations = { profile: 'GET', 'session/status': 'GET', 'session/activity': 'POST', 'session/lock': 'POST' };
   const intent = { signInId: 'a17de81b-2162-4123-aa62-a6f1d36831b3', revision: '496833db-64c4-4e41-9308-73db35153d06' };
@@ -3305,7 +4209,8 @@ async function runAccountRouteChecks() {
       'x-forwarded-port': '443', 'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' } },
   };
   const names = ['configuration/authentication-access', 'server/authentication/account-handler',
-    'server/authentication/session-policy-handler', ...Object.keys(operations).map(path => `app/api/account/${path}/route`)];
+    'server/authentication/session-policy-handler', 'app/api/account/intake/route', 'app/api/account/dashboard/route',
+    ...Object.keys(operations).map(path => `app/api/account/${path}/route`)];
   const sources = Object.fromEntries(await Promise.all(names.map(async name => [name,
     ts.transpileModule(await readFile(new URL(`../../src/${name}.ts`, import.meta.url), 'utf8'), {
       compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -3350,6 +4255,7 @@ async function runAccountRouteChecks() {
       if (name === 'better-auth/api') return { isAPIError };
       if (name === './own-account') return services;
       if (name === './session-policy-handler') return transport;
+      if (name === './database-trace') return { traceAuthRequest: (_operation, run) => run() };
       assert.fail(`Unexpected account facade dependency ${name}`);
     });
     const routes = Object.fromEntries(Object.keys(operations).map(path => [path,
@@ -3366,7 +4272,7 @@ async function runAccountRouteChecks() {
         assert.fail(`Unexpected account route dependency ${name}`);
       }),
     ]));
-    return { routes, state, facade };
+    return { routes, state, facade, boundary, settings };
   }
   function request(profile = 'local', path = 'profile', options = {}) {
     const selected = profiles[profile], method = options.method ?? operations[path];
@@ -3386,6 +4292,103 @@ async function runAccountRouteChecks() {
     assert.equal(response.headers.get('set-cookie'), null);
     assert.equal(response.headers.get('access-control-allow-origin'), null);
   }
+
+  function intakeTimingFixture(profile, options = {}) {
+    const f = fixture(profile), calls = [], traces = [], imports = [], timings = [];
+    const response = new Response('synthetic intake response', { headers: { 'Cache-Control': 'private, no-store' } });
+    const route = evaluate(`app/api/account/${options.dashboard ? 'dashboard' : 'intake'}/route`, f.settings, name => {
+      if (name === '@/configuration/authentication-access') return f.boundary;
+      imports.push(name);
+      if (name === '@/server/authentication/database-trace') return { async traceAuthRequest(operation, work, timing) {
+        traces.push(operation);
+        timings.push(timing);
+        if (options.traceError) throw options.traceError;
+        return work();
+      } };
+      if (name === '@/server/tax-filing-cases/intake-handler') return { createIntakeRequestHandler(configuration) {
+        assert.equal(configuration.origin, profiles[profile].origin);
+        return async input => {
+          calls.push({ input, body: await input.text() });
+          if (options.handlerError) throw options.handlerError;
+          return response;
+        };
+      } };
+      if (name === '@/server/authentication/dashboard-handler') return { async handleDashboardRequest(input, configuration) {
+        assert.equal(configuration.origin, profiles[profile].origin);
+        calls.push({ input, body: await input.text() });
+        if (options.handlerError) throw options.handlerError;
+        return response;
+      } };
+      assert.fail(`Unexpected Intake timing dependency ${name}`);
+    });
+    return { route, response, calls, traces, imports, timings };
+  }
+
+  for (const profile of Object.keys(profiles)) {
+    test(`${profile}: Intake timing preserves admitted request, response and one handler invocation`, async () => {
+      const f = intakeTimingFixture(profile), controller = new AbortController();
+      const body = { operation: 'read', input: { taxFilingCaseId: 'synthetic-case' } };
+      const input = request(profile, 'intake', { method: 'POST', body, signal: controller.signal });
+      const response = await f.route.POST(input);
+      assert.equal(response, f.response); privateResponse(response);
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.calls[0].input.url, `${profiles[profile].origin}/api/account/intake`);
+      assert.equal(f.calls[0].input.headers.get('cookie'), 'synthetic-private-cookie');
+      assert.equal(f.calls[0].body, JSON.stringify(body));
+      controller.abort(); assert.equal(f.calls[0].input.signal.aborted, true);
+      assert.deepEqual(f.traces, profile === 'deployed' ? [] : ['intake']);
+      if (profile !== 'deployed') assert(Number.isFinite(f.timings[0].enteredAt) && f.timings[0].enteredAt >= 0);
+      assert.equal(f.imports.includes('@/server/authentication/database-trace'), profile !== 'deployed');
+
+      for (const options of [{ headers: { origin: 'https://foreign.invalid' } },
+        { pathname: '/api/account/intake?trace=true' }, { method: 'GET' }]) {
+        const denied = intakeTimingFixture(profile);
+        const candidate = request(profile, 'intake', { method: 'POST', body, ...options });
+        assert.equal((await denied.route.POST(candidate)).status, 404);
+        assert.equal(candidate.bodyUsed, false); assert.deepEqual(denied.imports, []);
+        assert.deepEqual(denied.traces, []); assert.deepEqual(denied.calls, []);
+      }
+      for (const method of methods.filter(value => value !== 'POST')) {
+        const denied = intakeTimingFixture(profile);
+        assert.equal((await denied.route[method](request(profile, 'intake', { method }))).status, 404);
+        assert.deepEqual(denied.imports, []);
+      }
+    });
+  }
+
+  test('Intake timing failures never replay work or reveal private diagnostics', async () => {
+    for (const options of [{ traceError: new Error('private trace failure') },
+      { handlerError: new Error('private handler failure') }]) {
+      const f = intakeTimingFixture('local', options);
+      const result = await f.route.POST(request('local', 'intake', { method: 'POST' }));
+      assert.equal(result.status, 503); privateResponse(result);
+      assert.deepEqual(await result.json(), { code: 'INTAKE_UNAVAILABLE' });
+      assert.deepEqual(f.traces, ['intake']);
+      assert.equal(f.calls.length, options.traceError ? 0 : 1);
+    }
+  });
+
+  test('Dashboard timing preserves GET admission, response identity and production bypass', async () => {
+    for (const profile of Object.keys(profiles)) {
+      const f = intakeTimingFixture(profile, { dashboard: true });
+      const response = await f.route.GET(request(profile, 'dashboard', { method: 'GET' }));
+      assert.equal(response, f.response); privateResponse(response);
+      assert.equal(f.calls.length, 1); assert.equal(f.calls[0].body, '');
+      assert.equal(f.calls[0].input.url, `${profiles[profile].origin}/api/account/dashboard`);
+      assert.deepEqual(f.traces, profile === 'deployed' ? [] : ['dashboard']);
+      if (profile !== 'deployed') assert(Number.isFinite(f.timings[0].enteredAt) && f.timings[0].enteredAt >= 0);
+      for (const options of [{ headers: { host: 'foreign.invalid' } }, { pathname: '/api/account/dashboard?trace=true' }]) {
+        const denied = intakeTimingFixture(profile, { dashboard: true });
+        assert.equal((await denied.route.GET(request(profile, 'dashboard', { method: 'GET', ...options }))).status, 404);
+        assert.deepEqual(denied.imports, []); assert.deepEqual(denied.calls, []);
+      }
+      for (const method of methods.filter(value => value !== 'GET')) {
+        const denied = intakeTimingFixture(profile, { dashboard: true });
+        assert.equal((await denied.route[method](request(profile, 'dashboard', { method }))).status, 404);
+        assert.deepEqual(denied.imports, []);
+      }
+    }
+  });
 
   for (const profile of Object.keys(profiles)) {
     test(`${profile}: standard account route entries dispatch through configured-origin admission and the bounded facade`, async () => {
@@ -3552,6 +4555,7 @@ async function runPasskeyManagementChecks() {
         const entry = { exports: {} }; cache.set(filename, entry);
         function require(name) {
           if (name === 'server-only') return {};
+          if (name === './database-trace') return { traceAuthRequest: (_operation, work) => work() };
           if (name === 'better-auth/api') return { isAPIError };
           if (name === './passkey-management') return { PasskeyManagementError: ServiceError,
             readSavedPasskeys: services.list, renameSavedPasskey: services.rename, removeSavedPasskey: services.remove };
@@ -3911,6 +4915,16 @@ async function runIntakeDatabaseChecks() {
   const checksSessionClock = query => /\bsession_clock\b/i.test(query?.sql ?? '');
   const checksDraftScope = query => /"tax_filing_case_client_access"/i.test(query?.sql ?? '');
   const checksCurrentDraft = query => checksSessionClock(query) && checksDraftScope(query);
+  const writesIntakeCommand = query => /\binsert into "tax_filing_case_intake_command"/i.test(query?.sql ?? '');
+  async function assureFixtureActor(owner, person) {
+    const version = randomUUID(), recovery = randomUUID();
+    await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,
+      recovery_codes_version=$3,recovery_codes_acknowledged_version=$3 WHERE id=$1`, [person.userId, version, recovery]);
+    await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+      VALUES($1,$2,'synthetic-unused-secret','synthetic-unused-encrypted-codes',true)`, [randomUUID(), person.userId]);
+    await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+      factor_authenticator_version=$2,factor_recovery_codes_version=NULL,factor_passkey_id=NULL WHERE id=$1`, [person.sessionId, version]);
+  }
 
   test('registered0010 preserves the reviewed draft and adds only two tables and the intake audit actions', async () => {
     const { statements } = await readRegisteredIntakeMigration();
@@ -3920,6 +4934,1759 @@ async function runIntakeDatabaseChecks() {
       .every(sql => /^ALTER TABLE "audit_event"/.test(sql)));
     assert.match(await readFile(new URL('../../drizzle.config.ts', import.meta.url), 'utf8'),
       /['"]\.\/src\/database\/tax-filing-case-intake\.ts['"]/);
+  });
+
+  test('guided questionnaire versions preserve frozen v1 receipts and explicit v2 upgrades across restart', { timeout: 120000 }, async t => {
+    const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const models = await loadGuidedIntakeModels();
+    const { getGuidedDocumentRequirements, resolveGuidedIntakeReview } = models['intake-review-model'];
+    const { getGuidedSupplementalQuestions } = models['intake-flow-model'];
+    const root = await mkdtemp(new URL('../../../../docs/output/.tmp/intake-questionnaire-', import.meta.url));
+    let backend, documents, proof;
+    const projectFiles = () => documents.snapshot().items.map(({ versionId, receipt, kind, owner, uploadedBy,
+      formNumber, part, caption, contentType, source }) => ({ versionId, receipt: { ...receipt }, kind, owner,
+      uploadedBy, formNumber, part, caption, contentType, ...(source ? { source: { ...source } } : {}) }));
+    t.after(async () => {
+      try { await backend?.close(); } finally {
+        await rm(root, { recursive: true, force: true });
+        await assert.rejects(access(root), { code: 'ENOENT' });
+      }
+      t.diagnostic(JSON.stringify({ ...proof, nativeBackendStopped: true, ownedMockFilesRemoved: true }));
+    });
+    backend = await startNativeGuidedIntakeBackend({ publicOrigin: 'http://localhost:3000',
+      resolveDocuments: async ({ taxFilingCaseId, userId }) => {
+        assert.equal(taxFilingCaseId, backend.caseId); assert.equal(userId, backend.userId); return projectFiles();
+      },
+      resolveReview: async ({ intake, userId, files }) => {
+        assert.equal(userId, backend.userId);
+        return resolveGuidedIntakeReview({ intake, files, checks: { identityApproved: true, consentAccepted: true,
+          failedUpload: false, fileChecks: Object.fromEntries(files.map(file => [file.versionId, 'simulated-safe'])) } });
+      } });
+    documents = await createPracticeJointCase(root, backend.caseId, { durable: true });
+    const employers = [{ id: randomUUID(), name: 'Synthetic Market' }];
+    const businesses = ['Synthetic Bakery', 'Synthetic Repairs'].map(name => ({ id: randomUUID(), name,
+      activity: name, payment: 'cash', has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes' }));
+    const forms1099 = businesses.map((business, index) => ({ id: randomUUID(), type: index ? '1099-k' : '1099-nec',
+      payer: 'Synthetic payer ' + index, businessId: business.id, ...(index ? { purpose: 'business' } : {}) }));
+    const legacy = { filingStatus: 'single', residenceState: 'CA', dependentCount: 0,
+      guided: { hasDependents: 'no', wages: 'yes', employers, business: 'yes', businesses, has1099Forms: 'yes', forms1099 } };
+    const storedFiles = [];
+    const binding = { actor: 'primary', userId: backend.userId, sessionId: backend.sessionId };
+    for (const { kind, source } of getGuidedDocumentRequirements(legacy)) {
+      const bytes = Buffer.from('%PDF-1.4\nSYNTHETIC QUESTIONNAIRE ' + source.id + ' ' + source.record + '\n%%EOF');
+      const requestId = randomUUID();
+      const result = await documents.handle({ operation: 'upload', requestId, source, kind: kind === 'w2' ? 'w2' : 'support',
+        owner: 'primary', caption: kind === 'w2' ? null : 'Synthetic ' + source.record, formNumber: 1, part: 'whole',
+        contentType: 'application/pdf', sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+        fileData: bytes.toString('base64') }, binding);
+      assert.equal(result.status, 200); storedFiles.push({ requestId, bytes, stored: await documents.read(requestId) });
+    }
+    const originalFiles = globalThis.structuredClone(projectFiles());
+    const api = async (operation, input, status = 200, code) => {
+      const result = await backend.request(operation, input);
+      assert.equal(result.status, status, JSON.stringify(result.value));
+      if (code) assert.equal(result.value.code, code);
+      return result.value.data;
+    };
+    const save = (answers, expectedRevision, requestId = randomUUID()) => ({
+      taxFilingCaseId: backend.caseId, expectedRevision, requestId, answers: globalThis.structuredClone(answers),
+    });
+    const read = () => api('read', { taxFilingCaseId: backend.caseId });
+    const review = () => api('review', { taxFilingCaseId: backend.caseId });
+    const legacyInput = save(legacy, 0);
+    const legacyResult = await api('save', legacyInput);
+    assert.deepEqual(legacyResult.intake.answers, legacy);
+    assert.deepEqual(legacyResult.intake.documentReceipts, originalFiles);
+    const oldReview = await review();
+    assert.equal(oldReview.checklistVersion, 'guided-local-v1');
+    assert.ok(oldReview.gates.every(gate => gate.status === 'ready'));
+    const oldSend = { taxFilingCaseId: backend.caseId, expectedRevision: oldReview.revision,
+      reviewToken: oldReview.reviewToken, requestId: randomUUID(), confirmed: true };
+    const oldConfirmation = (await api('send-review', oldSend)).confirmation;
+    const legacyCounts = await backend.counts();
+    assert.equal(legacyCounts.handoffs, 1);
+    const upgraded = globalThis.structuredClone(legacy);
+    upgraded.guided.questionnaireVersion = 2;
+    const upgradeInput = save(upgraded, legacyResult.intake.revision);
+    const upgradedResult = await api('save', upgradeInput);
+    const upgradeCounts = await backend.counts();
+    assert.equal(upgradedResult.intake.revision, legacyResult.intake.revision + 1);
+    assert.deepEqual(upgradedResult.intake.answers, upgraded);
+    assert.deepEqual(upgradedResult.intake.documentReceipts, originalFiles);
+    assert.equal(upgradeCounts.commands, legacyCounts.commands + 1);
+    assert.equal(upgradeCounts.guided_commands, legacyCounts.guided_commands + 1);
+    const unanswered = getGuidedSupplementalQuestions(upgradedResult.intake.answers);
+    assert.equal(unanswered.length, businesses.length);
+    assert.ok(unanswered.every(question => !question.answered));
+    const blockedReview = await review();
+    assert.equal(blockedReview.checklistVersion, 'guided-local-v2');
+    assert.notEqual(blockedReview.reviewToken, oldReview.reviewToken);
+    assert.deepEqual(blockedReview.confirmation, oldConfirmation);
+    assert.equal(blockedReview.gates.find(gate => gate.id === 'documents').status, 'blocked');
+    await api('send-review', { ...oldSend, expectedRevision: blockedReview.revision,
+      reviewToken: blockedReview.reviewToken, requestId: randomUUID() }, 409);
+    assert.deepEqual(await api('save', legacyInput), legacyResult, 'An old unversioned command replays its frozen v1 result.');
+    assert.deepEqual(await api('save', upgradeInput), upgradedResult, 'An uncertain upgrade reuses its exact command result.');
+    assert.deepEqual(await backend.counts(), upgradeCounts);
+    await api('save', { ...legacyInput, answers: { ...legacy, guided: { ...legacy.guided, questionnaireVersion: 1 } } },
+      409, 'REQUEST_KEY_REUSED');
+    await api('save', save(upgraded, legacyResult.intake.revision), 409, 'INTAKE_CHANGED');
+    for (const questionnaireVersion of [undefined, 1]) {
+      const downgraded = globalThis.structuredClone(legacy);
+      if (questionnaireVersion !== undefined) downgraded.guided.questionnaireVersion = questionnaireVersion;
+      await api('save', save(downgraded, upgradedResult.intake.revision), 409);
+    }
+    for (const questionnaireVersion of [0, 4, '2']) {
+      await api('save', save({ ...upgraded, guided: { ...upgraded.guided, questionnaireVersion } }, upgradedResult.intake.revision), 400, 'INVALID_REQUEST');
+    }
+    for (const questionnaireVersion of [undefined, 1]) {
+      const invalid = globalThis.structuredClone(legacy);
+      if (questionnaireVersion !== undefined) invalid.guided.questionnaireVersion = questionnaireVersion;
+      invalid.guided.businesses[0].vehicleUse = 'yes';
+      await api('save', save(invalid, upgradedResult.intake.revision), 400, 'INVALID_REQUEST');
+    }
+    assert.deepEqual(await backend.counts(), upgradeCounts, 'Rejected updates add no revision, command or confirmation.');
+    const originalSnapshot = documents.snapshot();
+    documents = await createPracticeJointCase(root, backend.caseId, { durable: true });
+    assert.deepEqual(documents.snapshot(), originalSnapshot);
+    await backend.restart();
+    assert.deepEqual(await read(), upgradedResult);
+    assert.deepEqual((await review()).confirmation, oldConfirmation);
+    assert.deepEqual(await api('save', upgradeInput), upgradedResult);
+    let current = upgradedResult.intake;
+    const readsMs = [], savesMs = [], choices = ['yes', 'no', 'unsure'];
+    for (let index = 0; index < 20; index++) {
+      const answers = globalThis.structuredClone(current.answers);
+      answers.guided.businesses.forEach((business, offset) => { business.vehicleUse = choices[(index + offset) % choices.length]; });
+      let started = process.hrtime.bigint();
+      current = (await api('save', save(answers, current.revision))).intake;
+      savesMs.push(Number(process.hrtime.bigint() - started) / 1e6);
+      started = process.hrtime.bigint();
+      const reopened = (await read()).intake;
+      readsMs.push(Number(process.hrtime.bigint() - started) / 1e6);
+      assert.deepEqual(reopened.answers, answers);
+      assert.deepEqual(reopened.documentReceipts, originalFiles);
+      const resolved = await review();
+      assert.equal(resolved.checklistVersion, 'guided-local-v2');
+      assert.ok(resolved.gates.every(gate => gate.status === 'ready'));
+      assert.deepEqual(resolved.confirmation, oldConfirmation);
+      for (const business of answers.guided.businesses) {
+        assert.equal(resolved.questions.some(question => question.id === `uncertain:business:${business.id}:vehicle-use`),
+          business.vehicleUse === 'unsure');
+      }
+    }
+    const finalReview = await review();
+    const nextConfirmation = (await api('send-review', { taxFilingCaseId: backend.caseId, expectedRevision: current.revision,
+      reviewToken: finalReview.reviewToken, requestId: randomUUID(), confirmed: true })).confirmation;
+    assert.notEqual(nextConfirmation.id, oldConfirmation.id);
+    assert.deepEqual((await api('send-review', oldSend)).confirmation, oldConfirmation);
+    assert.deepEqual((await review()).confirmation, nextConfirmation);
+    assert.deepEqual(await api('save', legacyInput), legacyResult);
+    assert.deepEqual(await api('save', upgradeInput), upgradedResult);
+    for (const { requestId, bytes, stored } of storedFiles) {
+      assert.deepEqual(await documents.read(requestId), stored);
+      assert.deepEqual((await documents.read(requestId)).bytes, bytes);
+    }
+    assert.deepEqual(projectFiles(), originalFiles);
+    const timing = values => {
+      const sorted = values.toSorted((first, second) => first - second);
+      return { samples: sorted.length, p50Ms: sorted[Math.ceil(sorted.length * .5) - 1], p95Ms: sorted[Math.ceil(sorted.length * .95) - 1] };
+    };
+    proof = { test: 'guided questionnaire versioning', previousVersion: 1, upgradedVersion: 2, mockFiles: originalFiles.length,
+      databaseVersion: backend.databaseVersion,
+      nativeBackendGenerations: backend.generations.length, v1SaveAndConfirmationFrozen: true, duplicateUpgradeCommands: 0,
+      vehicleChoicesPersisted: choices, timings: { nativeApiRead: timing(readsMs), nativeApiSave: timing(savesMs) },
+      timingScope: 'Local native API and IPC only; no browser or public-network timing.' };
+    assert.ok(proof.timings.nativeApiRead.p95Ms < 2000 && proof.timings.nativeApiSave.p95Ms < 2000);
+  });
+
+  test('versioned intake rules and separate TaxSlayer mappings preserve an older case', { timeout: 180000 }, async t => {
+    const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const { getGuidedDocumentRequirements, resolveGuidedIntakeReview } = (await loadGuidedIntakeModels())['intake-review-model'];
+    const root = await mkdtemp(new URL('../../../../docs/output/.tmp/intake-rule-versions-', import.meta.url));
+    let backend, documents, proof;
+    const files = () => documents.snapshot().items.map(({ versionId, receipt, kind, owner, uploadedBy, formNumber, part,
+      caption, contentType, source }) => ({ versionId, receipt: { ...receipt }, kind, owner, uploadedBy, formNumber, part,
+      caption, contentType, ...(source ? { source: { ...source } } : {}) }));
+    t.after(async () => {
+      try { await backend?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+      t.diagnostic(JSON.stringify({ ...proof, nativeBackendStopped: true, ownedMockFilesRemoved: true }));
+    });
+    backend = await startNativeGuidedIntakeBackend({ publicOrigin: 'http://localhost:3000', versioning: true,
+      resolveDocuments: async ({ taxFilingCaseId, userId }) => {
+        assert.equal(taxFilingCaseId, backend.caseId); assert.equal(userId, backend.userId); return files();
+      },
+      resolveReview: async ({ intake, userId, files }) => {
+        assert.equal(userId, backend.userId);
+        return resolveGuidedIntakeReview({ intake, files, checks: { identityApproved: true, consentAccepted: true,
+          failedUpload: false, fileChecks: Object.fromEntries(files.map(file => [file.versionId, 'simulated-safe'])) } });
+      } });
+    documents = await createPracticeJointCase(root, backend.caseId, { durable: true });
+    const employer = { id: randomUUID(), name: 'Synthetic Version Market' };
+    const business = { id: randomUUID(), name: 'Synthetic Version Bakery', activity: 'Baking bread', payment: 'cash',
+      has1099: 'no', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes' };
+    const legacy = { filingStatus: 'single', residenceState: 'CA', dependentCount: 0,
+      guided: { hasDependents: 'no', wages: 'yes', employers: [employer], business: 'yes', businesses: [business], has1099Forms: 'no' } };
+    const stored = [];
+    const binding = { actor: 'primary', userId: backend.userId, sessionId: backend.sessionId };
+    for (const { kind, source } of getGuidedDocumentRequirements(legacy)) {
+      const bytes = Buffer.from('%PDF-1.4\nSYNTHETIC VERSION CATALOG ' + source.record + '\n%%EOF');
+      const requestId = randomUUID();
+      assert.equal((await documents.handle({ operation: 'upload', requestId, source, kind: kind === 'w2' ? 'w2' : 'support',
+        owner: 'primary', caption: kind === 'w2' ? null : 'Synthetic ' + source.record, formNumber: 1, part: 'whole',
+        contentType: 'application/pdf', sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+        fileData: bytes.toString('base64') }, binding)).status, 200);
+      stored.push({ requestId, bytes, record: await documents.read(requestId) });
+    }
+    const receipts = structuredClone(files());
+    const api = async (operation, input, expected = 200) => {
+      const result = await backend.request(operation, input);
+      assert.equal(result.status, expected, JSON.stringify(result.value)); return result.value.data;
+    };
+    const versionApi = async (operation, input, expected = 200) => {
+      const result = await backend.versions(operation, input);
+      assert.equal(result.status, expected, JSON.stringify(result.value)); return result.value.data;
+    };
+    const legacySave = { taxFilingCaseId: backend.caseId, expectedRevision: 0, requestId: randomUUID(), answers: legacy };
+    const legacyResult = await api('save', legacySave);
+    const reviewed = await api('review', { taxFilingCaseId: backend.caseId });
+    const oldSend = { taxFilingCaseId: backend.caseId, expectedRevision: reviewed.revision, reviewToken: reviewed.reviewToken,
+      requestId: randomUUID(), confirmed: true };
+    const oldConfirmation = (await api('send-review', oldSend)).confirmation;
+    const beforeMigration = await backend.retainedIntakeRows();
+    const draft = await backend.installVersionsDraft();
+    assert.equal(draft.addedTables.length, 3);
+    assert.deepEqual(await backend.retainedIntakeRows(), beforeMigration, 'Additive DDL preserves every older populated row.');
+    const originalStore = documents.snapshot();
+    documents = await createPracticeJointCase(root, backend.caseId, { durable: true });
+    assert.deepEqual(documents.snapshot(), originalStore);
+    await backend.restart();
+    const noSelection = await versionApi('read', { taxFilingCaseId: backend.caseId });
+    assert.equal(noSelection.selection, null);
+    assert.deepEqual(noSelection.intake, legacyResult.intake, 'Reopening never chooses or upgrades rules implicitly.');
+    const definition = async version => (await backend.versions('definition', version)).value.data;
+    const v1 = await definition(1), v2 = await definition(2);
+    const rule = (version, questionnaireVersion, manifest, patch = {}) => ({ id: randomUUID(), key: 'mock:individual-return',
+      version, taxYear: 2026, questionnaireVersion, checklistVersion: `guided-local-v${questionnaireVersion}`,
+      states: ['CA'], filingStatuses: ['single', 'headOfHousehold'], definition: manifest,
+      reviewStatus: 'local-rehearsal', reviewReference: 'mock:rule-review-' + version, ...patch });
+    const rules = [rule(1, 1, v1), rule(2, 2, v2), rule(3, 2, v2, { reviewStatus: 'draft', reviewReference: null }),
+      rule(4, 2, v2, { states: ['NY'] }), rule(5, 2, v2, { taxYear: 2027 }), rule(6, 3, v2),
+      rule(7, 2, { ...v2, questionIds: [...v2.questionIds, 'unreviewed.newQuestion'] })];
+    const mapping = (version, selectedRule, target = 'mock.filing_status', patch = {}) => ({ id: randomUUID(),
+      key: 'mock:proweb-office', version, ruleSetVersionId: selectedRule.id, providerProduct: 'proweb', providerVersion: null,
+      officeProfile: 'mock:office', definition: { schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: target }] },
+      reviewStatus: 'local-rehearsal', reviewReference: 'mock:mapping-review-' + version, ...patch });
+    const mappings = [mapping(1, rules[0]), mapping(2, rules[1]), mapping(3, rules[1], 'mock.filing_status_updated'),
+      mapping(4, rules[1], 'mock.filing_status', { reviewStatus: 'draft', reviewReference: null }),
+      mapping(5, rules[1], 'mock.filing_status', { definition: { schemaVersion: 1,
+        fields: [{ questionId: 'unknown.field', targetFieldId: 'mock.unknown' }] } }),
+      mapping(6, rules[1], 'mock.filing_status', { providerVersion: 'unverified-provider-version' })];
+    await backend.seedVersionCatalog({ rules, mappings });
+    await assert.rejects(backend.seedVersionCatalog({ rules: [{ ...rules[0], id: randomUUID() }] }),
+      error => error.code === '23505', 'An existing rule key/version cannot be replaced.');
+    const permissions = await backend.assertVersionPermissions();
+    const base = { taxFilingCaseId: backend.caseId, expectedRevision: legacyResult.intake.revision, expectedSelectionId: null,
+      ruleSetVersionId: rules[0].id, taxSlayerMappingVersionId: mappings[0].id, requestId: randomUUID() };
+    const counts = await backend.counts();
+    for (const invalid of [
+      ...rules.slice(2).map(rule => ({ ...base, ruleSetVersionId: rule.id, taxSlayerMappingVersionId: null, requestId: randomUUID() })),
+      { ...base, ruleSetVersionId: rules[1].id, requestId: randomUUID() },
+      { ...base, ruleSetVersionId: randomUUID(), requestId: randomUUID() },
+    ]) await versionApi('upgrade', invalid, 409);
+    await versionApi('read', { taxFilingCaseId: randomUUID() }, 403);
+    assert.deepEqual(await backend.counts(), counts, 'Unreviewed, unsupported and mismatched rules write nothing.');
+    const first = await versionApi('upgrade', base);
+    assert.deepEqual(first.intake.answers, legacy);
+    assert.deepEqual(first.intake.documentReceipts, receipts);
+    assert.equal(first.selection.sequence, 1);
+    assert.equal(first.selection.previousSelectionId, null);
+    assert.deepEqual(first.selection.snapshot.ruleSetVersion.definition, v1);
+    const firstCounts = await backend.counts();
+    assert.deepEqual(await versionApi('upgrade', base), first);
+    assert.deepEqual(await backend.counts(), firstCounts);
+    await versionApi('upgrade', { ...base, ruleSetVersionId: rules[1].id, taxSlayerMappingVersionId: mappings[1].id }, 409);
+    const nextInput = { ...base, expectedRevision: first.intake.revision, expectedSelectionId: first.selection.id,
+      ruleSetVersionId: rules[1].id, taxSlayerMappingVersionId: mappings[1].id, requestId: randomUUID() };
+    for (const invalidMapping of mappings.slice(3)) await versionApi('upgrade', {
+      ...nextInput, taxSlayerMappingVersionId: invalidMapping.id, requestId: randomUUID(),
+    }, 409);
+    const upgraded = await versionApi('upgrade', nextInput);
+    const expectedAnswers = { ...legacy, guided: { ...legacy.guided, questionnaireVersion: 2 } };
+    assert.deepEqual(upgraded.intake.answers, expectedAnswers);
+    assert.deepEqual(upgraded.intake.documentReceipts, receipts);
+    assert.equal(upgraded.intake.answers.guided.businesses[0].vehicleUse, undefined, 'The new question is unanswered, never No.');
+    assert.equal(upgraded.selection.sequence, 2);
+    assert.equal(upgraded.selection.previousSelectionId, first.selection.id);
+    assert.equal(upgraded.selection.snapshot.ruleSetVersion.id, rules[1].id);
+    const upgradedReview = await api('review', { taxFilingCaseId: backend.caseId });
+    assert.deepEqual(upgradedReview.confirmation, oldConfirmation);
+    assert.equal(upgradedReview.gates.find(gate => gate.id === 'documents').status, 'blocked');
+    await api('save', { taxFilingCaseId: backend.caseId, expectedRevision: upgraded.intake.revision,
+      requestId: randomUUID(), answers: legacy }, 409);
+    const mappingInput = { ...nextInput, expectedRevision: upgraded.intake.revision, expectedSelectionId: upgraded.selection.id,
+      taxSlayerMappingVersionId: mappings[2].id, requestId: randomUUID() };
+    const remapped = await versionApi('upgrade', mappingInput);
+    assert.deepEqual(remapped.intake.answers, upgraded.intake.answers, 'Changing a mapping changes no customer answer.');
+    assert.deepEqual(remapped.intake.documentReceipts, receipts);
+    assert.equal(remapped.selection.ruleSetVersionId, upgraded.selection.ruleSetVersionId);
+    assert.equal(remapped.selection.taxSlayerMappingVersionId, mappings[2].id);
+    await versionApi('upgrade', { ...mappingInput, expectedRevision: upgraded.intake.revision, requestId: randomUUID() }, 409);
+    await versionApi('upgrade', { ...mappingInput, expectedRevision: remapped.intake.revision,
+      expectedSelectionId: first.selection.id, requestId: randomUUID() }, 409);
+    await versionApi('upgrade', { ...mappingInput, expectedRevision: remapped.intake.revision,
+      expectedSelectionId: remapped.selection.id, ruleSetVersionId: rules[0].id,
+      taxSlayerMappingVersionId: mappings[0].id, requestId: randomUUID() }, 409);
+    const frozenRows = await backend.versionRows();
+    assert.equal(frozenRows.tax_filing_case_intake_rule_selection.length, 3);
+    await backend.restart();
+    assert.deepEqual(await versionApi('read', { taxFilingCaseId: backend.caseId }), remapped);
+    assert.deepEqual(await versionApi('upgrade', base), first, 'An older rule-selection retry keeps its original snapshot.');
+    assert.deepEqual(await versionApi('upgrade', nextInput), upgraded);
+    assert.deepEqual(await api('save', legacySave), legacyResult);
+    assert.deepEqual((await api('send-review', oldSend)).confirmation, oldConfirmation);
+    assert.deepEqual(await backend.versionRows(), frozenRows);
+    const readMs = [], retryMs = [];
+    for (let index = 0; index < 20; index++) {
+      let started = process.hrtime.bigint();
+      assert.deepEqual(await versionApi('read', { taxFilingCaseId: backend.caseId }), remapped);
+      readMs.push(Number(process.hrtime.bigint() - started) / 1e6);
+      started = process.hrtime.bigint();
+      assert.deepEqual(await versionApi('upgrade', mappingInput), remapped);
+      retryMs.push(Number(process.hrtime.bigint() - started) / 1e6);
+    }
+    assert.deepEqual(await backend.versionRows(), frozenRows, 'Repeated reads and exact retries append no duplicate selection.');
+    const answerUpdate = { ...expectedAnswers, guided: { ...expectedAnswers.guided,
+      businesses: [{ ...business, vehicleUse: 'unsure' }] } };
+    const edited = await api('save', { taxFilingCaseId: backend.caseId, expectedRevision: remapped.intake.revision,
+      requestId: randomUUID(), answers: answerUpdate });
+    assert.deepEqual(edited.intake.answers, answerUpdate);
+    assert.deepEqual(edited.intake.documentReceipts, receipts);
+    assert.deepEqual((await versionApi('read', { taxFilingCaseId: backend.caseId })).selection, remapped.selection);
+    assert.deepEqual(await backend.versionRows(), frozenRows, 'Later answers do not rewrite an earlier selection snapshot.');
+    for (const file of stored) {
+      assert.deepEqual(await documents.read(file.requestId), file.record);
+      assert.deepEqual((await documents.read(file.requestId)).bytes, file.bytes);
+    }
+    assert.deepEqual(files(), receipts);
+    assert.deepEqual((await api('send-review', oldSend)).confirmation, oldConfirmation);
+    const percentile = values => values.toSorted((a, b) => a - b)[18];
+    const beforeLock = await backend.counts();
+    const activeSession = await backend.session('status');
+    assert.equal((await backend.session('lock', { signInId: activeSession.value.signInId })).status, 200);
+    for (const [operation, input] of [['read', { taxFilingCaseId: backend.caseId }], ['upgrade', mappingInput]]) {
+      const denied = await backend.versions(operation, input);
+      assert.ok([401,403].includes(denied.status), 'A locked session cannot read or replay a version selection.');
+    }
+    assert.deepEqual(await backend.counts(), beforeLock);
+    assert.deepEqual(await backend.versionRows(), frozenRows);
+    proof = { test: 'versioned intake rules and separate TaxSlayer mappings', addedTables: draft.addedTables,
+      sourceProjectionMatchesDraft: true, populatedMigrationPreservedRows: true, mockFiles: receipts.length,
+      oldAnswersAndReceiptBytesPreserved: true, newQuestionUnanswered: true, previousConfirmationUnchanged: true,
+      mappingUpgradePreservedAnswers: true, immutableSelections: 3, duplicateSelections: 0,
+      rejectedDraftsWrongScopeUnsupportedVersionAndMapping: true, nativeBackendGenerations: backend.generations.length,
+      lockedSessionReadAndReplayDenied: true,
+      permissions, nativeApi: { samplesPerAction: 20, readP95Ms: percentile(readMs), exactRetryP95Ms: percentile(retryMs) },
+      scope: 'Owned local socket PostgreSQL and private IPC; no browser/public p95, live data, real TaxSlayer fields, UI or OCR.' };
+    assert.ok(proof.nativeApi.readP95Ms < 2000 && proof.nativeApi.exactRetryP95Ms < 2000);
+  });
+
+  test('normal intake submissions preserve versioned packages and staff access', { timeout: 180000 }, async t => {
+    const { createSubmissionIntakeFixture, createNativeIntakeMockStorage } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const { APIError } = require('better-auth/api');
+    const { getGuidedDocumentRequirements, isGuidedDocumentRequested, resolveGuidedIntakeReview } = (await loadGuidedIntakeModels())['intake-review-model'];
+    const root = await mkdtemp(new URL('../../../../docs/output/.tmp/normal-intake-submissions-', import.meta.url));
+    let runtime, fixture, client, proof;
+    let checkpoint = 'schema and runtime setup';
+    let documents = await createNativeIntakeMockStorage(root);
+    let legacyPerson, legacyCaseId, legacyIntake, legacyFile, legacyCommand;
+    t.after(async () => {
+      runtime?.close();
+      try { await fixture?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+      if (fixture) await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+      await assert.rejects(access(root), { code: 'ENOENT' });
+      t.diagnostic(JSON.stringify({ ...proof, checkpoint, ownedDatabaseStopped: true, mockFilesRemoved: true }));
+    });
+    fixture = await createSubmissionIntakeFixture({ spousePermissions: true, beforeMigration: async owner => {
+      const previous = await createIntakeRuntime(owner, { fixtureOwnerPool: owner });
+      try {
+        legacyPerson = await previous.seed();
+        await assureFixtureActor(owner, legacyPerson);
+        const created = await previous.createOrResumeOwnIntake(legacyPerson.headers, { taxYear: 2026, requestId: randomUUID() });
+        legacyCaseId = created.intake.taxFilingCaseId;
+        const employerId = randomUUID(), saveId = randomUUID();
+        const saved = await previous.saveOwnIntake(legacyPerson.headers, { taxFilingCaseId: legacyCaseId,
+          expectedRevision: created.intake.revision, requestId: saveId,
+          answers: { filingStatus: 'single', residenceState: 'CA', dependentCount: 0 } });
+        const guided = { hasDependents: 'no', wages: 'yes', employers: [{ id: employerId, name: 'Synthetic Earlier Employer' }],
+          business: 'no', has1099Forms: 'no' };
+        const requestId = randomUUID(), data = Buffer.from('%PDF-1.4\nSYNTHETIC EARLIER W-2\n%%EOF');
+        const upload = await documents.receive({ taxFilingCaseId: legacyCaseId, userId: legacyPerson.userId,
+          sessionId: legacyPerson.sessionId, requestId, kind: 'w2', owner: 'primary', caption: null,
+          formNumber: 1, part: 'whole', contentType: 'application/pdf', sizeBytes: data.length,
+          sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64'),
+          source: { type: 'employer', id: employerId, record: 'w2' } });
+        await owner.query(`INSERT INTO tax_filing_case_guided_intake(tax_filing_case_id,guided_answers,document_receipts)
+          VALUES($1,$2,$3)`, [legacyCaseId, JSON.stringify(guided), JSON.stringify([upload.documentReceipt])]);
+        legacyIntake = { ...saved.intake, answers: { ...saved.intake.answers, guided },
+          documentReceipts: [upload.documentReceipt], questionnaireMode: 'questions-only' };
+        legacyFile = { requestId, data, record: await documents.read(requestId,
+          { taxFilingCaseId: legacyCaseId, userId: legacyPerson.userId }) };
+        legacyCommand = (await owner.query('SELECT row_to_json(c) AS value FROM tax_filing_case_intake_command c WHERE request_id=$1', [saveId])).rows[0].value;
+      } finally { previous.close(); }
+    } });
+    const owner = fixture.pool;
+    let caseId = legacyCaseId;
+    let caseChecks = 0, mockAllowed = true;
+    const ruleId = randomUUID(), mapOne = randomUUID(), mapTwo = randomUUID();
+    const documentConfiguration = { root, caseIds: [caseId], ruleSetVersionId: ruleId, taxSlayerMappingVersionId: mapOne };
+    const binding = () => ({ taxFilingCaseId: caseId, userId: client.userId });
+    const byVersion = rows => rows.toSorted((a, b) => a.versionId.localeCompare(b.versionId));
+    const files = async () => byVersion((await documents.listCase(binding())).map(upload => upload.documentReceipt));
+    const migration = fixture.migrationProof;
+    assert.deepEqual({ statements: migration.statements, oldTables: migration.oldTablesPreserved,
+      newTables: migration.newTables, before: migration.migrationsBefore, after: migration.migrationsAfter },
+    { statements: 30, oldTables: 38, newTables: 6, before: 21, after: 22 });
+    for (const statement of [
+      'INSERT INTO tax_filing_case_intake_review_grant DEFAULT VALUES',
+      'UPDATE tax_filing_case_intake_review_grant SET grant_reason=grant_reason WHERE false',
+      'DELETE FROM tax_filing_case_intake_review_grant WHERE false',
+      'UPDATE tax_filing_case_intake_spouse_permission SET reason=reason WHERE false',
+      'DELETE FROM tax_filing_case_intake_spouse_permission WHERE false',
+    ]) await assert.rejects(fixture.runtimePool.query(statement), error => error.code === '42501');
+    const permissionPrivileges = (await owner.query(`SELECT
+      has_column_privilege($1,c.oid,a.attnum,'SELECT') AS select,
+      has_column_privilege($1,c.oid,a.attnum,'INSERT') AS insert,
+      has_column_privilege($1,c.oid,a.attnum,'UPDATE') AS update,
+      has_column_privilege($1,c.oid,a.attnum,'REFERENCES') AS references,
+      has_column_privilege($1,c.oid,a.attnum,'SELECT WITH GRANT OPTION') AS select_grant,
+      has_column_privilege($1,c.oid,a.attnum,'INSERT WITH GRANT OPTION') AS insert_grant,
+      has_table_privilege($1,c.oid,'DELETE') AS delete,
+      has_table_privilege($1,c.oid,'TRUNCATE') AS truncate
+      FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+      JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+      WHERE n.nspname='public' AND c.relname='tax_filing_case_intake_spouse_permission'`,
+    [fixture.runtimePool.options.user])).rows;
+    assert.equal(permissionPrivileges.length, 16);
+    assert.equal(permissionPrivileges.every(row => row.select && row.insert
+      && !row.update && !row.references && !row.select_grant && !row.insert_grant && !row.delete && !row.truncate), true);
+    assert.deepEqual((await owner.query(`SELECT to_regclass('public.tax_filing_preparation_case') AS preparation,
+      to_regclass('public.tax_filing_preparation_pickup') AS pickup,
+      to_regclass('public.tax_filing_preparation_worker') AS worker`)).rows[0], { preparation: null, pickup: null, worker: null });
+    const normalMock = {
+      initialVersions: { ruleSetVersionId: ruleId, taxSlayerMappingVersionId: mapOne },
+      accessPredicate({ taxFilingCaseId, userId }) {
+        if (taxFilingCaseId !== caseId) return;
+        return sql`(${mockAllowed} AND ${userId} = ${(client ?? legacyPerson)?.userId ?? ''} AND EXISTS (
+          SELECT 1 FROM "user" WHERE id = ${userId} AND email_verified = true))`;
+      },
+      async assertCase({ taxFilingCaseId, userId, transaction }) {
+        caseChecks++;
+        if (!mockAllowed || !caseId || taxFilingCaseId !== caseId || userId !== client?.userId) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        const { rows } = await transaction.execute(sql`SELECT email_verified FROM "user" WHERE id=${userId}`);
+        if (rows[0]?.email_verified !== true) throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+      },
+      async resolveCompletedUpload({ uploadRequestId, taxFilingCaseId, userId, intake, transaction }) {
+        const record = await documents.read(uploadRequestId, { taxFilingCaseId, userId });
+        assert.equal(record.taxFilingCaseId, caseId);
+        assert.equal(record.userId, client.userId);
+        if (record.documentReceipt.owner === 'spouse') {
+          assert.ok(record.documentReceipt.source?.personId && record.spousePersonBindingHash);
+          await runtime.assertMockSpouseUploadPermission(transaction, intake, userId, {
+            spousePersonId: record.documentReceipt.source.personId, personBindingHash: record.spousePersonBindingHash });
+        }
+        return record.documentReceipt;
+      },
+      async readDocuments(context) {
+        const { intake, userId, transaction } = context;
+        if (!client || intake.taxFilingCaseId !== caseId) return;
+        const scope = { taxFilingCaseId: intake.taxFilingCaseId, userId, transaction };
+        if (!context.scopeChecked) await normalMock.assertCase(scope);
+        const projected = runtime.projectIntakeDocumentState({ intake, userId,
+          stored: await documents.listCase(binding()),
+          onBehalfAllowed: await runtime.hasMockSpouseUploadPermission(transaction, intake, userId),
+          spouseBinding: runtime.mockSpousePersonBinding(intake) });
+        if (!context.scopeChecked) await normalMock.assertCase(scope);
+        return projected.complete ? projected.snapshot : undefined;
+      },
+      async resolveReview({ intake, userId, files: retained, transaction }) {
+        assert.equal(intake.taxFilingCaseId, caseId);
+        const stored = await documents.listCase(binding()), person = runtime.mockSpousePersonBinding(intake);
+        for (const file of retained) assert.deepEqual(stored.find(row => row.documentReceipt.versionId === file.versionId)?.documentReceipt, file);
+        const inactiveVersionIds = stored.filter(row => row.documentReceipt.owner === 'spouse'
+          && (!person || row.documentReceipt.source?.personId !== person.spousePersonId
+            || row.spousePersonBindingHash !== person.personBindingHash)).map(row => row.documentReceipt.versionId);
+        const inactive = new Set(inactiveVersionIds), indexed = new Set(retained.map(file => file.versionId));
+        return resolveGuidedIntakeReview({ intake, files: retained, checks: { identityApproved: true,
+          consentAccepted: true, spouseUploadAllowed: await runtime.hasMockSpouseUploadPermission(transaction, intake, userId),
+          inactiveVersionIds, failedUpload: stored.some(row => !indexed.has(row.documentReceipt.versionId)
+            && !inactive.has(row.documentReceipt.versionId) && isGuidedDocumentRequested(intake, row.documentReceipt)),
+          fileChecks: Object.fromEntries(retained.map(file => [file.versionId, 'simulated-safe'])) } });
+      },
+    };
+    const reopen = async features => {
+      runtime?.close();
+      runtime = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: owner, normalMock,
+        normalDocuments: { configuration: documentConfiguration, storage: documents }, ...(features ? { features } : {}) });
+    };
+    const http = async (handler, person, path, method, input, status = 200, overrides = {}) => {
+      const origin = runtime.caseRequestOrigin, headers = new Headers(person?.headers);
+      for (const [name, value] of Object.entries({ host: new URL(origin).host, origin,
+        'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+        'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
+        'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8', ...overrides })) headers.set(name, value);
+      const response = await handler(new Request(origin + path, { method, headers,
+        ...(input === undefined ? {} : { body: JSON.stringify(input) }) }));
+      const body = await response.text();
+      assert.equal(response.status, status, JSON.stringify({ method, path, body: body.slice(0, 200) }));
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      return JSON.parse(body);
+    };
+    const documentsHttp = (person, method, input, status, overrides, path = `/api/account/intake/documents?caseId=${caseId}`) =>
+      http(runtime.intakeDocumentsHandler, person, path, method, input, status, overrides);
+    const staffHttp = (person, operation, input, status, overrides) => http(runtime.staffIntakeSubmissionsHandler,
+      person, '/api/staff/intake-submissions', 'POST', { operation, input }, status, overrides);
+    const permissionHttp = (person, operation, input, status, overrides) => http(runtime.staffIntakeSpousePermissionsHandler,
+      person, '/api/staff/intake-spouse-permissions', 'POST', { operation, input }, status, overrides);
+    const intakeHttp = async (person, operation, input, status, overrides) => (await http(runtime.intakeRoute.POST,
+      person, '/api/account/intake', 'POST', { operation, input }, status, overrides)).data;
+    documents = await createNativeIntakeMockStorage(root);
+    await reopen();
+    checkpoint = 'read unchanged legacy case';
+    assert.deepEqual((await runtime.readOwnIntake(legacyPerson.headers, { taxFilingCaseId: legacyCaseId })).intake, legacyIntake);
+    checkpoint = 'configure current mock catalogs';
+    const definition = runtime.createLocalIntakeRuleDefinition(2);
+    await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+      (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+      VALUES($1,'mock:normal-submissions',1,2026,2,'guided-local-v2','["CA"]','["single"]',$2,'local-rehearsal','mock:normal-review')`,
+    [ruleId, JSON.stringify(definition)]);
+    const seedMapping = (id, version, target) => owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+      (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+      VALUES($1,'mock:normal-proweb',$2,$3,'proweb',NULL,'mock:office',$4,'local-rehearsal','mock:mapping-review')`,
+    [id, version, ruleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'filingStatus', targetFieldId: target }] })]);
+    await seedMapping(mapOne, 1, 'mock.filing_status');
+    client = legacyPerson;
+    const outsider = await runtime.seed();
+    await assureFixtureActor(owner, outsider);
+    const caseCount = async person => (await owner.query('SELECT count(*)::int AS count FROM tax_filing_case WHERE created_by_user_id=$1',
+      [person.userId])).rows[0].count;
+    const ordinaryStarts = await Promise.all([0, 1].map(() => intakeHttp(outsider, 'create-or-resume',
+      { taxYear: 2026, requestId: randomUUID() })));
+    assert.equal(ordinaryStarts[0].intake.taxFilingCaseId, ordinaryStarts[1].intake.taxFilingCaseId);
+    assert.equal(await caseCount(outsider), 1);
+    await owner.query("UPDATE tax_filing_case SET workflow_state='COMPLETED' WHERE id=$1", [ordinaryStarts[0].intake.taxFilingCaseId]);
+    await intakeHttp(outsider, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() }, 409);
+    assert.equal(await caseCount(outsider), 1);
+    const resumed = await intakeHttp(client, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+    assert.equal(resumed.intake.taxFilingCaseId, caseId);
+    assert.deepEqual(resumed.intake, legacyIntake);
+    assert.equal((await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId })).selection, null);
+    const adoptionIntent = { taxFilingCaseId: caseId, expectedRevision: resumed.intake.revision,
+      expectedSelectionId: null, requestId: randomUUID() };
+    await intakeHttp(outsider, 'upgrade-configured-versions', adoptionIntent, 403);
+    await intakeHttp(client, 'upgrade-configured-versions', { ...adoptionIntent, ruleSetVersionId: randomUUID() }, 400);
+    documentConfiguration.caseIds.splice(0, 1, randomUUID());
+    await intakeHttp(client, 'upgrade-configured-versions', adoptionIntent, 403);
+    documentConfiguration.caseIds.splice(0, 1, caseId);
+    const pin = await intakeHttp(client, 'upgrade-configured-versions', adoptionIntent);
+    assert.equal(pin.intake.taxFilingCaseId, legacyCaseId);
+    assert.deepEqual(pin.intake.answers, { ...legacyIntake.answers,
+      guided: { ...legacyIntake.answers.guided, questionnaireVersion: 2 } });
+    assert.deepEqual(pin.intake.documentReceipts, legacyIntake.documentReceipts);
+    assert.equal(pin.selection.ruleSetVersionId, ruleId);
+    assert.equal(pin.selection.taxSlayerMappingVersionId, mapOne);
+    assert.equal(pin.selection.answerRevision, pin.intake.revision);
+    assert.deepEqual(await intakeHttp(client, 'upgrade-configured-versions', adoptionIntent), pin);
+    await intakeHttp(client, 'upgrade-configured-versions', { ...adoptionIntent, requestId: randomUUID() }, 409);
+    assert.equal(await caseCount(client), 1);
+    const adoptionAudit = (await owner.query(`SELECT actor_kind,actor_user_id,actor_session_id,action
+      FROM audit_event WHERE tax_filing_case_id=$1 AND request_id=$2`, [caseId, adoptionIntent.requestId])).rows;
+    assert.deepEqual(adoptionAudit, [{ actor_kind: 'user', actor_user_id: client.userId,
+      actor_session_id: client.sessionId, action: 'intake.saved' }]);
+    const employer = { id: randomUUID(), name: 'Synthetic Submission Market' };
+    const business = { id: randomUUID(), name: 'Synthetic Submission Bakery', activity: 'Baking bread', payment: 'cash',
+      has1099: 'no', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes', vehicleUse: 'no' };
+    const answers = { filingStatus: 'single', residenceState: 'CA', dependentCount: 0, guided: { questionnaireVersion: 2,
+      hasDependents: 'no', wages: 'yes', employers: [employer], business: 'yes', businesses: [business], has1099Forms: 'no' } };
+    const firstSaveIntent = { taxFilingCaseId: caseId, expectedRevision: pin.intake.revision, requestId: randomUUID(), answers };
+    const firstSave = await intakeHttp(client, 'save', firstSaveIntent);
+    let current = firstSave.intake;
+    const selected = await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId });
+    assert.deepEqual(selected.intake, current);
+    assert.equal(selected.selection.id, pin.selection.id);
+    assert.deepEqual(await intakeHttp(client, 'save', firstSaveIntent), firstSave);
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_intake_rule_selection')).rows[0].count, 1);
+    const ensureCounts = async () => (await owner.query(`SELECT
+      (SELECT count(*)::int FROM tax_filing_case_intake_rule_selection WHERE tax_filing_case_id=$1) AS selections,
+      (SELECT count(*)::int FROM tax_filing_case_intake_command WHERE tax_filing_case_id=$1) AS commands,
+      (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$1) AS audits`, [caseId])).rows[0];
+    const beforeEnsure = await ensureCounts();
+    for (const expectedSelectionId of [null, pin.selection.id]) {
+      const ensured = await intakeHttp(client, 'upgrade-configured-versions', { taxFilingCaseId: caseId,
+        expectedRevision: current.revision, expectedSelectionId, requestId: randomUUID() });
+      assert.deepEqual(ensured.intake, current); assert.deepEqual(ensured.selection, pin.selection);
+    }
+    await intakeHttp(client, 'upgrade-configured-versions', { taxFilingCaseId: caseId,
+      expectedRevision: current.revision, expectedSelectionId: randomUUID(), requestId: randomUUID() }, 409);
+    assert.deepEqual(await ensureCounts(), beforeEnsure);
+    assert.deepEqual(await intakeHttp(client, 'upgrade-configured-versions', adoptionIntent), pin);
+    const bytes = [legacyFile];
+    const requirements = getGuidedDocumentRequirements(answers);
+    const pagePhoto = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+C0kAAAAASUVORK5CYII=', 'base64');
+    for (const { kind, source } of requirements) {
+      const requestId = randomUUID(), data = kind === 'w2' ? pagePhoto
+        : Buffer.from('%PDF-1.4\nSYNTHETIC NORMAL SUBMISSION ' + source.record + '\n%%EOF');
+      const result = await documentsHttp(client, 'POST', { operation: 'upload', requestId, source,
+        kind: kind === 'w2' ? 'w2' : 'support', owner: 'primary', caption: kind === 'w2' ? null : 'Synthetic ' + source.record,
+        formNumber: 1, part: kind === 'w2' ? 'page-1' : 'whole', contentType: kind === 'w2' ? 'image/png' : 'application/pdf', sizeBytes: data.length,
+        sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64') });
+      assert.equal(result.receiptAcknowledgement.taxFilingCaseId, caseId);
+      assert.equal(result.receiptAcknowledgement.documentReceipt.receipt.sha256, createHash('sha256').update(data).digest('hex'));
+      bytes.push({ requestId, data, record: await documents.read(requestId, binding()) });
+    }
+    const preparedBeforePageTwo = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+    const beforePageTwo = preparedBeforePageTwo.intake;
+    assert.deepEqual({ ...preparedBeforePageTwo.documents, items: byVersion(preparedBeforePageTwo.documents.items) }, { viewerUserId: client.userId, taxFilingCaseId: caseId,
+      revision: beforePageTwo.revision, actor: 'primary', onBehalfAllowed: false,
+      items: byVersion(beforePageTwo.documentReceipts), failedUpload: null },
+    'A common-path native read includes the current admitted document projection.');
+    const pageTwoId = randomUUID(), pageTwoBytes = Buffer.from(pagePhoto);
+    // The private fixture persists bytes without a SQL acknowledgement, as a closed tab could.
+    const pageTwo = await documents.receive({ ...binding(), sessionId: client.sessionId, requestId: pageTwoId,
+      source: requirements.find(requirement => requirement.kind === 'w2').source, kind: 'w2', owner: 'primary',
+      caption: null, formNumber: 1, part: 'page-2', contentType: 'image/png', sizeBytes: pageTwoBytes.length,
+      sha256: createHash('sha256').update(pageTwoBytes).digest('hex'), fileData: pageTwoBytes.toString('base64') });
+    assert.equal(beforePageTwo.documentReceipts.some(file => file.versionId === pageTwo.documentReceipt.versionId), false);
+    const pendingPageTwo = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+    assert.equal(Object.hasOwn(pendingPageTwo, 'documents'), false,
+      'Unacknowledged custody leaves the existing document recovery route responsible for completion.');
+    assert.deepEqual(pendingPageTwo.intake.documentReceipts, beforePageTwo.documentReceipts);
+    const recovered = await documentsHttp(client, 'GET');
+    assert.equal(recovered.receiptAcknowledgements.length, 1);
+    assert.deepEqual(recovered.receiptAcknowledgements[0].documentReceipt, pageTwo.documentReceipt);
+    const retriedPageTwo = await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoId });
+    assert.deepEqual(retriedPageTwo.receiptAcknowledgement, recovered.receiptAcknowledgements[0]);
+    assert.deepEqual(retriedPageTwo.items, recovered.items);
+    assert.equal(retriedPageTwo.items.filter(file => file.versionId === pageTwo.documentReceipt.versionId).length, 1);
+    assert.equal((await documentsHttp(client, 'GET')).receiptAcknowledgements.length, 0);
+    const preparedAfterRecovery = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+    assert.equal(preparedAfterRecovery.documents.revision, preparedAfterRecovery.intake.revision);
+    assert.deepEqual(byVersion(preparedAfterRecovery.documents.items), byVersion(recovered.items),
+      'The next ready projection includes the same recovered receipt once.');
+    bytes.push({ requestId: pageTwoId, data: pageTwoBytes, record: await documents.read(pageTwoId, binding()) });
+    const stranger = await runtime.seed();
+    await assureFixtureActor(owner, stranger);
+    await documentsHttp(undefined, 'GET', undefined, 401);
+    await documentsHttp(stranger, 'GET', undefined, 403);
+    await documentsHttp(client, 'GET', undefined, 403, {}, `/api/account/intake/documents?caseId=${randomUUID()}`);
+    await documentsHttp(client, 'GET', undefined, 400, {}, `/api/account/intake/documents?caseId=${caseId}&download=true`);
+    await documentsHttp(client, 'DELETE', undefined, 405);
+    for (const extra of [{ failOnce: true }, { actor: 'admin' }, { identityApproved: true }]) {
+      await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoId, ...extra }, 400);
+    }
+    await documentsHttp(client, 'POST', { operation: 'complete-checks', requestId: pageTwoId }, 400);
+    await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoId }, 403,
+      { origin: 'https://other.example.invalid' });
+    await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoId }, 413, { 'content-length': '360001' });
+    await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoId }, 415, { 'content-encoding': 'gzip' });
+    const receipts = structuredClone(await files());
+    assert.equal(receipts.length, 5);
+    current = (await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake;
+    assert.deepEqual(current.answers, answers);
+    assert.deepEqual(byVersion(current.documentReceipts), receipts);
+    const firstReview = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
+    assert.deepEqual(byVersion(firstReview.files), receipts);
+    assert.equal(firstReview.versionSelection.id, pin.selection.id);
+    assert.equal(firstReview.versionSelection.ruleSetVersionId, ruleId);
+    assert.equal(firstReview.versionSelection.taxSlayerMappingVersionId, mapOne);
+    const sendIntent = review => ({ taxFilingCaseId: caseId, expectedRevision: review.revision,
+      reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true });
+    const firstIntent = sendIntent(firstReview);
+    const first = await intakeHttp(client, 'send-review', firstIntent);
+    const count = async () => (await owner.query(`SELECT
+      (SELECT count(*)::int FROM tax_filing_case_guided_intake_handoff) AS handoffs,
+      (SELECT count(*)::int FROM tax_filing_case_intake_submission_versions) AS versions`)).rows[0];
+    assert.deepEqual(await count(), { handoffs: 1, versions: 1 });
+    assert.deepEqual(await runtime.sendOwnGuidedIntake(client.headers, firstIntent), first);
+    await assert.rejects(runtime.sendOwnGuidedIntake(client.headers, { ...firstIntent, requestId: randomUUID() }),
+      error => error.statusCode === 409);
+    assert.deepEqual(await count(), { handoffs: 1, versions: 1 });
+    const firstVersionRow = (await owner.query('SELECT row_to_json(v) AS value FROM tax_filing_case_intake_submission_versions v')).rows[0].value;
+    assert.deepEqual(firstVersionRow.version_snapshot, pin.selection.snapshot);
+    const originalStore = await files();
+    documents = await createNativeIntakeMockStorage(root);
+    assert.deepEqual(await files(), originalStore);
+    await reopen();
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, current);
+    assert.equal(current.documentReceipts.some(file => file.versionId === legacyFile.record.documentReceipt.versionId), true);
+    assert.deepEqual((await runtime.reviewOwnGuidedIntake(client.headers, { taxFilingCaseId: caseId })).confirmation, first.confirmation);
+    assert.deepEqual(await runtime.sendOwnGuidedIntake(client.headers, firstIntent), first);
+    const seedStaff = async role => {
+      const person = await runtime.seed();
+      await assureFixtureActor(owner, person);
+      await owner.query(`INSERT INTO staff_access(user_id,status,can_handle_support,can_manage_support)
+        VALUES($1,'active',true,$2)`, [person.userId, role === 'admin']);
+      await owner.query(`INSERT INTO staff_workspace_membership(user_id,role,state) VALUES($1,$2,'active')`, [person.userId, role]);
+      if (role === 'admin') await owner.query(`INSERT INTO audit_event(actor_kind,subject_user_id,action,request_id,
+        revision,staff_status,can_handle_support,can_manage_support)
+        VALUES('bootstrap',$1,'staff.bootstrap',$2,1,'active',true,true)`, [person.userId, randomUUID()]);
+      return person;
+    };
+    const operations = await seedStaff('admin'), unrelated = await seedStaff('admin'), support = await seedStaff('staff');
+    await owner.query(`INSERT INTO tax_filing_case_support_grant
+      (tax_filing_case_id,staff_user_id,staff_revision,kind,granted_by_user_id,grant_reason)
+      VALUES($1,$2,1,'primary',$3,'Synthetic case conversation only')`, [caseId, support.userId, operations.userId]);
+    const grantReview = async (reviewer, revision = 1) => {
+      const id = randomUUID();
+      const connection = await owner.connect();
+      try {
+        await connection.query('BEGIN');
+        await connection.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+        await connection.query(`INSERT INTO tax_filing_case_intake_review_grant
+          (id,tax_filing_case_id,reviewer_user_id,membership_revision,granted_by_user_id,grant_reason)
+          VALUES($1,$2,$3,$4,$5,'Synthetic intake-package review only')`, [id, caseId, reviewer.userId, revision, operations.userId]);
+        await connection.query('COMMIT');
+      } catch (error) { await connection.query('ROLLBACK'); throw error; }
+      finally { connection.release(); }
+      return id;
+    };
+    await grantReview(operations);
+    await assert.rejects(grantReview(operations), error => error.code === '23505'
+      && error.constraint === 'intake_review_active_grant_uq');
+    const staffPolicy = { mockCaseIds: [caseId] };
+    const detailInput = { taxFilingCaseId: caseId, submissionId: first.confirmation.id };
+    const readsSubmission = query => /\bfrom\s+"tax_filing_case_guided_intake_handoff"(?:\s|$)/i.test(query.sql)
+      && /\bjoin\s+"tax_filing_case_intake_submission_versions"(?:\s|$)/i.test(query.sql);
+    const readsResourceLock = query => /\bWITH locked_resource_rows AS MATERIALIZED\b/i.test(query.sql);
+    const readsMembership = query => readsResourceLock(query)
+      && /\bfrom\s+"staff_workspace_membership"(?:\s|$)/i.test(query.sql);
+    const readsCase = query => readsResourceLock(query)
+      && /\bfrom\s+"tax_filing_case"(?:\s|$)/i.test(query.sql);
+    const observedRead = runtime.observe(() => runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy));
+    const readResult = await observedRead.done;
+    assert.equal(readResult.ok, true, readResult.error?.message);
+    const firstDetail = readResult.value;
+    const packageStatements = observedRead.queries.filter(readsSubmission);
+    assert.equal(packageStatements.length, 1, 'An authorized selected read loads one immutable package.');
+    const packagePosition = observedRead.queries.indexOf(packageStatements[0]);
+    // The package COUNT and final predicate may legitimately mention the grant table.
+    const grantStatementsBeforePackage = observedRead.queries.slice(0, packagePosition)
+      .filter(query => /\bfrom\s+"tax_filing_case_intake_review_grant"(?:\s|$)/i.test(query.sql)).length;
+    assert.equal(grantStatementsBeforePackage, 0, 'Grant admission shares the selected-package statement.');
+    const acquisitionStatements = observedRead.queries.filter(query => /\bresource_native_session AS MATERIALIZED\b/i.test(query.sql));
+    assert.equal(acquisitionStatements.length, 1, 'The actual selected read uses one exact native/policy acquisition statement.');
+    const acquisitionPosition = observedRead.queries.indexOf(acquisitionStatements[0]);
+    const memberPosition = observedRead.queries.findIndex(readsMembership);
+    const casePosition = observedRead.queries.findIndex(readsCase);
+    const lockAndClockPositions = observedRead.queries.flatMap((query, index) =>
+      /\bresource_session_clock AS MATERIALIZED\b/i.test(query.sql) ? [index] : []);
+    const finalClockPositions = observedRead.queries.flatMap((query, index) =>
+      /\bWITH session_clock AS MATERIALIZED\b/i.test(query.sql) ? [index] : []);
+    assert.ok(acquisitionPosition >= 0 && acquisitionPosition < memberPosition && memberPosition < casePosition);
+    assert.deepEqual(lockAndClockPositions, [memberPosition, casePosition],
+      'Each owning resource lock exhausts its rows before sampling a fresh native clock.');
+    assert.ok(casePosition < packagePosition, 'The package uses a new statement after the Case wait.');
+    assert.equal(finalClockPositions.length, 1);
+    assert.ok(packagePosition < finalClockPositions[0], 'The final authority statement follows the real package projection.');
+    const checkedMembership = await runtime.withWorkspaceSessionRead(operations.headers, async context => {
+      await context.session.assertCurrent();
+      return runtime.lockActiveMembershipForRead(context.transaction, context.binding.userId, context.session.lockAndAssertCurrent);
+    });
+    assert.ok(checkedMembership.createdAt instanceof Date && checkedMembership.updatedAt instanceof Date,
+      'The owning membership schema decoder preserves native Date values.');
+    const selectedReadQueries = { samples: 1, factor: 'totp', statements: observedRead.queries.length,
+      packageStatements: packageStatements.length, grantStatementsBeforePackage,
+      acquisitionStatements: acquisitionStatements.length, lockAndClockStatements: lockAndClockPositions.length,
+      separateFinalClocks: finalClockPositions.length };
+    assert.deepEqual(firstDetail.submission.confirmation, first.confirmation);
+    assert.deepEqual(firstDetail.submission.review, { ...firstReview, confirmation: first.confirmation });
+    const firstHttpList = (await staffHttp(operations, 'list', {})).data;
+    assert.equal(firstHttpList.viewer.userId, operations.userId);
+    assert.deepEqual(firstHttpList.submissions.map(submission => submission.id), [first.confirmation.id]);
+    assert.deepEqual((await staffHttp(operations, 'read', detailInput)).data, firstDetail);
+    assert.deepEqual((await staffHttp(unrelated, 'list', {})).data.submissions, []);
+    await staffHttp(undefined, 'read', detailInput, 401);
+    for (const person of [unrelated, support, client]) await staffHttp(person, 'read', detailInput, 403);
+    await staffHttp(operations, 'read', { taxFilingCaseId: randomUUID() }, 403);
+    await staffHttp(operations, 'read', { ...detailInput, actor: 'admin' }, 400);
+    await staffHttp(operations, 'complete-checks', {}, 400);
+    await staffHttp(operations, 'list', {}, 403, { origin: 'https://other.example.invalid' });
+    await staffHttp(operations, 'list', {}, 413, { 'content-length': '2049' });
+    for (const person of [unrelated, support]) {
+      assert.deepEqual((await runtime.listStaffIntakeSubmissions(person.headers, {}, staffPolicy)).submissions, []);
+      await assert.rejects(runtime.readStaffIntakeSubmission(person.headers, detailInput, staffPolicy), error => error.statusCode === 403);
+    }
+    await assert.rejects(runtime.readStaffIntakeSubmission(client.headers, detailInput, staffPolicy), error => error.statusCode === 403);
+    const editedAnswers = { ...answers, guided: { ...answers.guided, businesses: [{ ...business, vehicleUse: 'unsure' }] } };
+    current = (await runtime.saveOwnIntake(client.headers, { taxFilingCaseId: caseId, expectedRevision: current.revision,
+      requestId: randomUUID(), answers: editedAnswers })).intake;
+    assert.equal((await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId })).selection.id, pin.selection.id);
+    const secondReview = await runtime.reviewOwnGuidedIntake(client.headers, { taxFilingCaseId: caseId });
+    assert.notEqual(secondReview.reviewToken, firstReview.reviewToken);
+    assert.equal(secondReview.questions.some(question => question.code === 'uncertain-answer'), true);
+    const second = await runtime.sendOwnGuidedIntake(client.headers, sendIntent(secondReview));
+    assert.notEqual(second.confirmation.id, first.confirmation.id);
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    await seedMapping(mapTwo, 2, 'mock.filing_status_updated');
+    const remapped = await runtime.upgradeOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId,
+      expectedRevision: current.revision, expectedSelectionId: pin.selection.id, ruleSetVersionId: ruleId,
+      taxSlayerMappingVersionId: mapTwo, requestId: randomUUID() });
+    assert.deepEqual(remapped.intake.answers, current.answers);
+    current = remapped.intake;
+    await intakeHttp(client, 'upgrade-configured-versions', { taxFilingCaseId: caseId, expectedRevision: current.revision,
+      expectedSelectionId: remapped.selection.id, requestId: randomUUID() }, 409);
+    await assert.rejects(runtime.sendOwnGuidedIntake(client.headers, sendIntent(secondReview)), error => error.statusCode === 409);
+    const thirdReview = await runtime.reviewOwnGuidedIntake(client.headers, { taxFilingCaseId: caseId });
+    assert.notEqual(thirdReview.reviewToken, secondReview.reviewToken);
+    assert.equal(thirdReview.versionSelection.taxSlayerMappingVersionId, mapTwo);
+    const thirdIntent = sendIntent(thirdReview);
+    const third = await runtime.sendOwnGuidedIntake(client.headers, thirdIntent);
+    assert.deepEqual(await count(), { handoffs: 3, versions: 3 });
+    assert.deepEqual((await staffHttp(operations, 'list', {})).data.submissions.map(submission => submission.id),
+      [third.confirmation.id, second.confirmation.id, first.confirmation.id]);
+    assert.deepEqual((await staffHttp(operations, 'read', { taxFilingCaseId: caseId })).data.submission.confirmation, third.confirmation);
+    assert.deepEqual((await staffHttp(operations, 'read', detailInput)).data.submission, firstDetail.submission);
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, { taxFilingCaseId: caseId }, staffPolicy)).submission,
+      { confirmation: third.confirmation, review: { ...thirdReview, confirmation: third.confirmation } });
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    const firstRetained = (await owner.query('SELECT row_to_json(v) AS value FROM tax_filing_case_intake_submission_versions v WHERE handoff_id=$1',
+      [first.confirmation.id])).rows[0].value;
+    assert.deepEqual(firstRetained, firstVersionRow);
+    const rows = (await owner.query(`SELECT h.id,v.rule_set_version_id,v.tax_slayer_mapping_version_id,v.version_snapshot
+      FROM tax_filing_case_guided_intake_handoff h JOIN tax_filing_case_intake_submission_versions v ON v.handoff_id=h.id`)).rows;
+    assert.equal(rows.filter(row => row.rule_set_version_id === ruleId).length, 3);
+    assert.equal(rows.filter(row => row.tax_slayer_mapping_version_id === mapOne).length, 2);
+    assert.equal(rows.filter(row => row.tax_slayer_mapping_version_id === mapTwo).length, 1);
+    const readMs = [], retryMs = [];
+    for (let index = 0; index < 20; index++) {
+      let start = process.hrtime.bigint();
+      assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+      readMs.push(Number(process.hrtime.bigint() - start) / 1e6);
+      start = process.hrtime.bigint();
+      assert.deepEqual(await runtime.sendOwnGuidedIntake(client.headers, thirdIntent), third);
+      retryMs.push(Number(process.hrtime.bigint() - start) / 1e6);
+    }
+    assert.deepEqual(await count(), { handoffs: 3, versions: 3 });
+    assert.deepEqual((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [caseId])).rows[0], { workflow_state: 'DRAFT' });
+    const pendingSaveIntent = { taxFilingCaseId: caseId, expectedRevision: current.revision, requestId: randomUUID(),
+      answers: { ...current.answers, guided: { ...current.answers.guided,
+        businesses: current.answers.guided.businesses.map(row => ({ ...row, activity: row.activity + ' after resume' })) } } };
+    const pendingSaveAck = await intakeHttp(client, 'save', pendingSaveIntent);
+    current = pendingSaveAck.intake;
+    const retainedCase = async () => {
+      const result = {};
+      for (const table of ['tax_filing_case_intake', 'tax_filing_case_guided_intake', 'tax_filing_case_intake_rule_selection',
+        'tax_filing_case_guided_intake_handoff', 'tax_filing_case_intake_submission_versions', 'tax_filing_case_intake_command', 'audit_event']) {
+        result[table] = (await owner.query(`SELECT to_jsonb(t) AS value FROM "${table}" t WHERE tax_filing_case_id=$1 ORDER BY to_jsonb(t)::text`, [caseId])).rows;
+      }
+      result.guidedCommands = (await owner.query(`SELECT to_jsonb(g) AS value
+        FROM tax_filing_case_guided_intake_command g JOIN tax_filing_case_intake_command c
+        ON c.actor_user_id=g.actor_user_id AND c.request_id=g.request_id
+        WHERE c.tax_filing_case_id=$1 ORDER BY to_jsonb(g)::text`, [caseId])).rows;
+      return result;
+    };
+    const beforeSuspension = await retainedCase();
+    for (const features of [{ guided: true, mock: false }, { guided: false, mock: false }]) {
+      await reopen(features);
+      for (const [operation, input] of [
+        ['read', { taxFilingCaseId: caseId }], ['open', { exactTaxFilingCaseId: caseId }],
+        ['open', { preferredTaxFilingCaseId: caseId }], ['open', {}],
+        ['create-or-resume', { taxYear: 2026, requestId: randomUUID() }],
+        ['save', pendingSaveIntent],
+        ['save', { taxFilingCaseId: caseId, expectedRevision: current.revision, requestId: randomUUID(),
+          answers: { filingStatus: 'single', residenceState: 'NY', dependentCount: 2 } }],
+      ]) await intakeHttp(client, operation, input, 503);
+      for (const open of [{ exactTaxFilingCaseId: caseId }, { preferredTaxFilingCaseId: caseId }, {}]) {
+        const admission = await intakeHttp(client, 'admit', { open, expectedViewerUserId: client.userId });
+        assert.deepEqual(admission.draft, { kind: 'unavailable', code: 'INTAKE_UNAVAILABLE' });
+        assert.equal(admission.profile.viewer.userId, client.userId);
+      }
+      await intakeHttp(outsider, 'read', { taxFilingCaseId: caseId }, 403);
+      assert.deepEqual(await retainedCase(), beforeSuspension);
+    }
+    await reopen({ guided: true, mock: true });
+    assert.deepEqual(await intakeHttp(client, 'save', pendingSaveIntent), pendingSaveAck,
+      'The same native pending save remains replayable after both feature flags return.');
+    assert.deepEqual((await intakeHttp(client, 'read', { taxFilingCaseId: caseId })).intake, current);
+    assert.deepEqual(await retainedCase(), beforeSuspension);
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    await t.test('retained normal scope preserves atomic saves, final denial and exact retries', async () => {
+      checkpoint = 'optimized normal save final guards and exact replay';
+      const isPinnedWrite = query => /\bWITH\s+intake_core_write\s+AS\b/i.test(query.sql);
+      const nextSave = () => ({ taxFilingCaseId: caseId, expectedRevision: current.revision,
+        requestId: randomUUID(), answers: current.answers });
+      const retainedReceipts = structuredClone(current.documentReceipts);
+      const assertRetry = async intent => {
+        const ack = await intakeHttp(client, 'save', intent);
+        assert.equal(ack.intake.revision, intent.expectedRevision + 1);
+        assert.deepEqual(ack.intake.answers, intent.answers);
+        assert.deepEqual(ack.intake.documentReceipts, retainedReceipts);
+        assert.ok(Number.isFinite(Date.parse(ack.intake.updatedAt)));
+        current = ack.intake;
+        // The first acknowledgement is deliberately discarded by the caller.
+        // Repeating its exact intent must recover the one durable result.
+        assert.deepEqual(await intakeHttp(client, 'save', intent), ack);
+        assert.deepEqual((await owner.query(`SELECT
+          (SELECT count(*)::int FROM tax_filing_case_intake_command WHERE actor_user_id=$1 AND request_id=$2) AS commands,
+          (SELECT count(*)::int FROM tax_filing_case_guided_intake_command WHERE actor_user_id=$1 AND request_id=$2) AS companions,
+          (SELECT count(*)::int FROM audit_event WHERE tax_filing_case_id=$3 AND request_id=$2 AND action='intake.saved') AS audits`,
+        [client.userId, intent.requestId, caseId])).rows[0], { commands: 1, companions: 1, audits: 1 });
+      };
+      const beforeVeto = await retainedCase(), vetoIntent = nextSave();
+      let wroteBeforeVeto = false;
+      try {
+        const veto = runtime.observe(() => intakeHttp(client, 'save', vetoIntent, 403), async (query, run) => {
+          const result = await run();
+          if (isPinnedWrite(query)) { wroteBeforeVeto = true; mockAllowed = false; }
+          return result;
+        });
+        const outcome = await veto.done;
+        assert.equal(outcome.ok, true, outcome.error?.message);
+      } finally { mockAllowed = true; }
+      assert.equal(wroteBeforeVeto, true, 'The final scope denial follows the actual optimized write.');
+      assert.deepEqual(await retainedCase(), beforeVeto, 'Core, guidance, commands and audit all roll back together.');
+      await assertRetry(vetoIntent);
+
+      const beforeExpiry = await retainedCase(), expiryIntent = nextSave();
+      const originalExpiry = (await owner.query('SELECT expires_at FROM session WHERE id=$1', [client.sessionId])).rows[0].expires_at;
+      let wroteBeforeExpiry = false;
+      try {
+        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [client.sessionId]);
+        const expiredSave = runtime.observe(() => intakeHttp(client, 'save', expiryIntent, 401), async (query, run) => {
+          const result = await run();
+          if (isPinnedWrite(query)) {
+            wroteBeforeExpiry = true;
+            const deadline = Date.now() + 5000;
+            let expired = false;
+            while (!expired && Date.now() < deadline) {
+              expired = (await owner.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1',
+                [client.sessionId])).rows[0]?.expired === true;
+              if (!expired) await delay(5);
+            }
+            assert.equal(expired, true, 'The native session clock must expire after the optimized write.');
+          }
+          return result;
+        });
+        const outcome = await expiredSave.done;
+        assert.equal(outcome.ok, true, outcome.error?.message);
+      } finally { await owner.query('UPDATE session SET expires_at=$2 WHERE id=$1', [client.sessionId, originalExpiry]); }
+      assert.equal(wroteBeforeExpiry, true);
+      assert.deepEqual(await retainedCase(), beforeExpiry);
+      await assertRetry(expiryIntent);
+
+      const beforeHook = await retainedCase(), hookIntent = nextSave();
+      let receiptWritten = false, hookVetoed = false;
+      const hooked = runtime.observe(() => runtime.saveOwnIntake(client.headers, hookIntent, {
+        async recheckResourceAccess() {
+          if (!receiptWritten) return;
+          hookVetoed = true;
+          throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' });
+        },
+      }), async (query, run) => {
+        const result = await run();
+        if (writesIntakeCommand(query)) receiptWritten = true;
+        return result;
+      });
+      const hookedOutcome = await hooked.done;
+      assert.equal(hookedOutcome.ok, false);
+      assert.equal(hookedOutcome.error.statusCode, 403);
+      assert.equal(hookVetoed, true);
+      assert.equal(hooked.queries.some(isPinnedWrite), false, 'A mutating resource hook retains its full fallback checks.');
+      assert.deepEqual(await retainedCase(), beforeHook);
+      await assertRetry(hookIntent);
+      assert.deepEqual(await files(), byVersion(retainedReceipts));
+      assert.deepEqual((await runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy)).submission,
+        firstDetail.submission, 'Later draft saves never rewrite the earlier submitted package.');
+    });
+    await t.test('normal user-lock timeout is configured before its actual lock wait', async () => {
+      checkpoint = 'configured timeout before native user lock';
+      const held = await owner.connect();
+      let pending;
+      try {
+        await held.query('BEGIN');
+        let heldBeforeIntakeLock = false;
+        pending = runtime.observe(() => intakeHttp(client, 'read', { taxFilingCaseId: caseId }, 409), async (query, run) => {
+          if (!heldBeforeIntakeLock && /from "user"[\s\S]+for share/i.test(query.sql)) {
+            await held.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE', [client.userId]);
+            heldBeforeIntakeLock = true;
+          }
+          return run();
+        });
+        const deadline = Date.now() + 4000;
+        let blocked = false;
+        while (!blocked && Date.now() < deadline) {
+          for (const pid of pending.pids) {
+            blocked = (await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [held.processID, pid])).rows[0].blocked;
+            if (blocked) break;
+          }
+          if (!blocked) await delay(5);
+        }
+        assert.equal(blocked, true, 'The operation must actually wait on the held user row.');
+        assert.equal(heldBeforeIntakeLock, true, 'Native identity resolution precedes the deliberately held Intake user lock.');
+        const outcome = await Promise.race([pending.done, delay(6500).then(() => null)]);
+        assert.ok(outcome, 'The configured lock timeout ends the wait before the owner releases its lock.');
+        assert.equal(outcome.ok, true, outcome.error?.message);
+        const settings = pending.queries.findIndex(query => /set_config\('lock_timeout'/i.test(query.sql)
+          && /set_config\('statement_timeout'/i.test(query.sql));
+        const lock = pending.queries.findIndex(query => /from "user"[\s\S]+for share/i.test(query.sql));
+        assert.ok(settings >= 0 && settings < lock, 'The configured statement timer applies before the user-lock statement starts.');
+      } finally {
+        await held.query('ROLLBACK'); held.release();
+        await pending?.done;
+      }
+      assert.deepEqual((await intakeHttp(client, 'read', { taxFilingCaseId: caseId })).intake, current);
+    });
+    await t.test('current Staff selected reads recheck clocks after resource waits and preserve exact saved packages', async () => {
+      const reader = await seedStaff('staff');
+      await grantReview(reader);
+      const before = await retainedCase();
+      const expires = async () => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if ((await owner.query('SELECT expires_at<=clock_timestamp() AS expired FROM session WHERE id=$1',
+            [reader.sessionId])).rows[0]?.expired === true) return;
+          await delay(5);
+        }
+        assert.fail('The native session must actually expire before the guarded read continues.');
+      };
+      const readSelected = () => runtime.readStaffIntakeSubmission(reader.headers, detailInput, staffPolicy);
+      const originalExpiry = (await owner.query('SELECT expires_at FROM session WHERE id=$1', [reader.sessionId])).rows[0].expires_at;
+
+      const membership = await owner.connect();
+      let initiallyDenied;
+      try {
+        await owner.query(`UPDATE sign_in_policy SET locked_at=clock_timestamp() WHERE sign_in_id=(
+          SELECT sign_in_id FROM session_reference WHERE native_session_id=$1)`, [reader.sessionId]);
+        await membership.query('BEGIN');
+        // Deliberate fixture contention only; this is not a production membership writer.
+        await membership.query('SELECT user_id FROM staff_workspace_membership WHERE user_id=$1 FOR UPDATE', [reader.userId]);
+        initiallyDenied = runtime.observe(readSelected);
+        const denied = await initiallyDenied.done;
+        assert.equal(denied.ok, false);
+        assert.equal(denied.error.statusCode, 403);
+        assert.equal(denied.error.body?.code, 'SESSION_LOCKED');
+        assert.equal(initiallyDenied.queries.some(readsMembership), false,
+          'Current policy denial precedes the actual membership-lock query, even while that row is held.');
+      } finally {
+        await membership.query('ROLLBACK'); membership.release();
+        await initiallyDenied?.done;
+        await owner.query(`UPDATE sign_in_policy SET locked_at=NULL WHERE sign_in_id=(
+          SELECT sign_in_id FROM session_reference WHERE native_session_id=$1)`, [reader.sessionId]);
+      }
+
+      // The standing resource lock timer must still reach Workspace's error
+      // sanitizer; this fixture does not shorten or replace the configured timer.
+      const beforeBusy = await runtime.withWorkspaceSessionRead(reader.headers, async context => context.session.assertCurrent());
+      assert.equal(beforeBusy.reason, null);
+      const now = new Date(beforeBusy.serverNow).getTime();
+      assert.ok(new Date(beforeBusy.idleExpiresAt).getTime() - now > 15000
+        && new Date(beforeBusy.absoluteExpiresAt).getTime() - now > 15000,
+      'Current native/factor/policy admission must outlive the standing lock-timeout test.');
+      const busyOwner = await owner.connect();
+      let busyRead;
+      try {
+        await busyOwner.query('BEGIN');
+        await busyOwner.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+        busyRead = runtime.observe(readSelected);
+        const deadline = Date.now() + 4000;
+        let blocked = false;
+        while (!blocked && Date.now() < deadline) {
+          for (const query of busyRead.queries.filter(readsCase)) {
+            blocked = (await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked',
+              [busyOwner.processID, query.processId])).rows[0].blocked;
+            if (blocked) break;
+          }
+          if (!blocked) await delay(5);
+        }
+        assert.equal(blocked, true, 'The selected read must actually wait on the owned Case row.');
+        const busy = await Promise.race([busyRead.done, delay(6500).then(() => null)]);
+        assert.ok(busy, 'The standing five-second lock timeout settles before the fixture releases its row.');
+        assert.equal(busy.ok, false);
+        assert.equal(busy.error.statusCode, 503);
+        assert.equal(busy.error.body?.code, 'WORKSPACE_UNAVAILABLE');
+        assert.equal(busyRead.queries.some(readsSubmission), false);
+      } finally {
+        await busyOwner.query('ROLLBACK'); busyOwner.release();
+        await busyRead?.done;
+      }
+      assert.deepEqual(await retainedCase(), before);
+      assert.deepEqual((await readSelected()).submission, firstDetail.submission,
+        'After the timed-out transaction rolls back, a new checked read can reuse the pool safely.');
+
+      for (const target of ['membership', 'case']) {
+        const held = await owner.connect();
+        let pending;
+        const lockedRead = target === 'membership' ? readsMembership : readsCase;
+        try {
+          await held.query('BEGIN');
+          await held.query(target === 'membership'
+            ? 'SELECT user_id FROM staff_workspace_membership WHERE user_id=$1 FOR UPDATE'
+            : 'SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE',
+          [target === 'membership' ? reader.userId : caseId]);
+          await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [reader.sessionId]);
+          pending = runtime.observe(readSelected);
+          const deadline = Date.now() + 4000;
+          let blocked = false;
+          while (!blocked && Date.now() < deadline) {
+            for (const query of pending.queries.filter(lockedRead)) {
+              blocked = (await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked',
+                [held.processID, query.processId])).rows[0].blocked;
+              if (blocked) break;
+            }
+            if (!blocked) await delay(5);
+          }
+          assert.equal(blocked, true, `The selected read must actually wait on the held ${target} row.`);
+          await expires();
+          await held.query('ROLLBACK');
+          const expired = await pending.done;
+          assert.equal(expired.ok, false);
+          assert.equal(expired.error.statusCode, 401, `Native expiry after the ${target} wait cannot disclose the package.`);
+          assert.equal(pending.queries.some(readsSubmission), false,
+            'Post-wait expiry is rejected before reading the submitted package.');
+        } finally {
+          await held.query('ROLLBACK'); held.release();
+          await pending?.done;
+          await owner.query('UPDATE session SET expires_at=$2 WHERE id=$1', [reader.sessionId, originalExpiry]);
+        }
+      }
+
+      let projected = false, finalExpiry;
+      try {
+        await owner.query("UPDATE session SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=$1", [reader.sessionId]);
+        finalExpiry = runtime.observe(readSelected, async (query, run) => {
+          const result = await run();
+          if (readsSubmission(query)) {
+            assert.ok(result.rows.length > 0, 'The real selected-package query must return its saved row.');
+            projected = true;
+            await expires();
+          }
+          return result;
+        });
+        const denied = await finalExpiry.done;
+        assert.equal(projected, true);
+        assert.equal(denied.ok, false);
+        assert.equal(denied.error.statusCode, 401, 'A package already read still needs a fresh final native clock.');
+      } finally {
+        await finalExpiry?.done;
+        await owner.query('UPDATE session SET expires_at=$2 WHERE id=$1', [reader.sessionId, originalExpiry]);
+      }
+
+      await staffHttp(reader, 'read', { ...detailInput, submissionId: randomUUID() }, 403);
+      const storedSnapshot = (await owner.query('SELECT snapshot::text AS value FROM tax_filing_case_guided_intake_handoff WHERE id=$1',
+        [first.confirmation.id])).rows[0].value;
+      try {
+        // Fixture-only stored-data fault; preserve all IDs, version links and file bytes.
+        await owner.query(`UPDATE tax_filing_case_guided_intake_handoff
+          SET snapshot=jsonb_set(snapshot,'{revision}','null'::jsonb,false) WHERE id=$1`, [first.confirmation.id]);
+        assert.deepEqual(await staffHttp(reader, 'read', detailInput, 503), { code: 'WORKSPACE_UNAVAILABLE' });
+      } finally {
+        await owner.query('UPDATE tax_filing_case_guided_intake_handoff SET snapshot=$2::jsonb WHERE id=$1',
+          [first.confirmation.id, storedSnapshot]);
+      }
+      assert.equal((await owner.query('SELECT snapshot::text AS value FROM tax_filing_case_guided_intake_handoff WHERE id=$1',
+        [first.confirmation.id])).rows[0].value, storedSnapshot);
+      assert.deepEqual((await staffHttp(reader, 'read', detailInput)).data.submission, firstDetail.submission);
+      assert.deepEqual((await staffHttp(reader, 'read', { taxFilingCaseId: caseId })).data.submission,
+        { confirmation: third.confirmation, review: { ...thirdReview, confirmation: third.confirmation } });
+      assert.deepEqual(await retainedCase(), before);
+      assert.deepEqual(await files(), receipts);
+    });
+    const reviewer = await seedStaff('staff'), firstGrantId = await grantReview(reviewer);
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(reviewer.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    await owner.query('UPDATE staff_workspace_membership SET revision=revision+1 WHERE user_id=$1', [reviewer.userId]);
+    await assert.rejects(runtime.readStaffIntakeSubmission(reviewer.headers, detailInput, staffPolicy), error => error.statusCode === 403);
+    const retire = await owner.connect();
+    try {
+      await retire.query('BEGIN');
+      await retire.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+      await retire.query(`UPDATE tax_filing_case_intake_review_grant SET revoked_at=clock_timestamp(),
+        revoked_by_user_id=$2,revocation_reason='Synthetic membership revision replaced' WHERE id=$1`, [firstGrantId, operations.userId]);
+      await retire.query('COMMIT');
+    } catch (error) { await retire.query('ROLLBACK'); throw error; }
+    finally { retire.release(); }
+    const currentGrantId = await grantReview(reviewer, 2);
+    assert.deepEqual((await runtime.readStaffIntakeSubmission(reviewer.headers, detailInput, staffPolicy)).submission, firstDetail.submission);
+    const revoke = await owner.connect();
+    let blockedRead;
+    try {
+      await revoke.query('BEGIN');
+      await revoke.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+      blockedRead = runtime.observe(() => runtime.readStaffIntakeSubmission(reviewer.headers, detailInput, staffPolicy));
+      const deadline = Date.now() + 4000;
+      let observedBlock = false;
+      while (!observedBlock && Date.now() < deadline) {
+        for (const pid of blockedRead.pids) {
+          if ((await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [revoke.processID, pid])).rows[0].blocked) {
+            observedBlock = true; break;
+          }
+        }
+        if (!observedBlock) await delay(5);
+      }
+      assert.equal(observedBlock, true, 'The native staff read must actually wait on the operator-held case lock.');
+      await revoke.query(`UPDATE tax_filing_case_intake_review_grant SET revoked_at=clock_timestamp(),
+        revoked_by_user_id=$2,revocation_reason='Synthetic access withdrawn during read' WHERE id=$1`, [currentGrantId, operations.userId]);
+      await revoke.query('COMMIT');
+    } catch (error) { await revoke.query('ROLLBACK'); throw error; }
+    finally { revoke.release(); }
+    const deniedAfterWait = await blockedRead.done;
+    assert.equal(deniedAfterWait.ok, false);
+    assert.equal(deniedAfterWait.error.statusCode, 403);
+    assert.deepEqual((await runtime.listStaffIntakeSubmissions(reviewer.headers, {}, staffPolicy)).submissions, []);
+    await owner.query('UPDATE staff_workspace_membership SET state=$2 WHERE user_id=$1', [operations.userId, 'revoked']);
+    await assert.rejects(runtime.readStaffIntakeSubmission(operations.headers, detailInput, staffPolicy), error => error.statusCode === 403);
+    for (const file of bytes) {
+      assert.deepEqual(await documents.read(file.requestId, binding()), file.record);
+      assert.deepEqual((await documents.read(file.requestId, binding())).bytes, file.data);
+    }
+    assert.deepEqual(await files(), receipts);
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, current);
+    assert.deepEqual((await owner.query('SELECT row_to_json(c) AS value FROM tax_filing_case_intake_command c WHERE actor_user_id=$1 AND request_id=$2',
+      [legacyPerson.userId, legacyCommand.request_id])).rows[0].value, legacyCommand);
+    const primaryCaseId = caseId, primaryClient = client;
+    let jointProof;
+    try {
+      const jointRuleId = randomUUID(), jointMapId = randomUUID();
+      await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+        (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+        VALUES($1,'mock:joint-submissions',1,2026,3,'guided-local-v3','["CA"]','["marriedFilingJointly"]',$2,'local-rehearsal','mock:joint-review')`,
+      [jointRuleId, JSON.stringify(runtime.createLocalIntakeRuleDefinition(3))]);
+      assert.deepEqual(runtime.createLocalIntakeRuleDefinition(2), definition, 'Adding MFJ must not rewrite the v2 manifest.');
+      await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+        (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+        VALUES($1,'mock:joint-proweb',1,$2,'proweb',NULL,'mock:office',$3,'local-rehearsal','mock:joint-mapping-review')`,
+      [jointMapId, jointRuleId, JSON.stringify({ schemaVersion: 1, fields: [{ questionId: 'guided.joint.spouseName', targetFieldId: 'mock.spouse_name' }] })]);
+      client = await runtime.seed();
+      await assureFixtureActor(owner, client);
+      // Only this owned fixture uses the selected mock client alias. Native
+      // sessions remain library-created; no permission or factor is fabricated.
+      await owner.query('UPDATE "user" SET email=$2 WHERE id=$1', [client.userId, 'codex+user1@placeq.com']);
+      const basic = await runtime.createTaxFilingCase(client.headers, { taxYear: 2026,
+        serviceCode: 'individual_return', creationRequestId: randomUUID() },
+      { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess });
+      caseId = basic.taxFilingCase.id;
+      documentConfiguration.caseIds.splice(0, 1, caseId);
+      normalMock.initialVersions = { ruleSetVersionId: jointRuleId, taxSlayerMappingVersionId: jointMapId };
+      documentConfiguration.ruleSetVersionId = jointRuleId; documentConfiguration.taxSlayerMappingVersionId = jointMapId;
+      await reopen();
+      await owner.query(`INSERT INTO tax_filing_case_intake(tax_filing_case_id,filing_status,residence_state,dependent_count)
+        VALUES($1,'marriedFilingJointly','CA',0)`, [caseId]);
+      const oldBasic = (await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake;
+      assert.equal(oldBasic.answers.guided.questionnaireVersion, 3);
+      assert.equal(oldBasic.answers.guided.joint.agreement, undefined);
+      assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_guided_intake WHERE tax_filing_case_id=$1', [caseId])).rows[0].count, 1);
+      const adoptedBasic = await intakeHttp(client, 'upgrade-configured-versions', { taxFilingCaseId: caseId,
+        expectedRevision: oldBasic.revision, expectedSelectionId: null, requestId: randomUUID() });
+      const spouseId = adoptedBasic.intake.answers.guided.joint.spouseId;
+      assert.equal(adoptedBasic.intake.taxFilingCaseId, oldBasic.taxFilingCaseId);
+      assert.deepEqual(adoptedBasic.intake.answers, { ...oldBasic.answers, guided: { questionnaireVersion: 3, joint: { spouseId } } });
+      assert.deepEqual(adoptedBasic.intake.documentReceipts, []);
+      assert.equal(adoptedBasic.intake.questionnaireMode, 'questions-only');
+      assert.equal(await caseCount(client), 1);
+      const jointAnswers = { ...oldBasic.answers, guided: { questionnaireVersion: 3,
+        hasDependents: 'no', wages: 'no', business: 'no', has1099Forms: 'no',
+        joint: { spouseId, spouseName: 'Synthetic Spouse', agreement: 'yes', maritalChange: 'no', differentStates: 'no',
+          uploadChoice: 'primary', spouseIncome: { wages: 'no', business: 'no', has1099Forms: 'no' } } } };
+      let jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: adoptedBasic.intake.revision,
+        requestId: randomUUID(), answers: jointAnswers })).intake;
+      const jointReviewer = await seedStaff('admin'); await grantReview(jointReviewer);
+      const jointStaffPolicy = { mockCaseIds: [caseId] };
+      assert.deepEqual((await permissionHttp(jointReviewer, 'list', {})).data.requests, []);
+      const sideBusiness = { id: randomUUID(), name: 'Synthetic Spouse Cash Work', activity: 'Making crafts', payment: 'cash',
+        has1099: 'no', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes', vehicleUse: 'no' };
+      const sideAnswers = { ...jointAnswers, guided: { ...jointAnswers.guided, joint: { ...jointAnswers.guided.joint,
+        spouseIncome: { wages: 'no', business: 'yes', businesses: [sideBusiness], has1099Forms: 'no' } } } };
+      jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+        requestId: randomUUID(), answers: sideAnswers })).intake;
+      assert.equal((await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_guided_intake_handoff WHERE tax_filing_case_id=$1', [caseId])).rows[0].count, 0);
+      assert.equal((await permissionHttp(jointReviewer, 'list', {})).data.requests.length, 1,
+        'The Admin can find a draft permission request before the client can Send.');
+      jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+        requestId: randomUUID(), answers: jointAnswers })).intake;
+      const jointReview = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
+      assert.equal(jointReview.checklistVersion, 'guided-local-v3');
+      assert.equal(jointReview.requirements.length, 0, 'A spouse with no income does not automatically need a W-2 or upload grant.');
+      assert.equal(jointReview.gates.every(gate => gate.status === 'ready'), true);
+      assert.equal(jointReview.questions.some(question => question.code === 'joint-filing'), true);
+      const jointSend = sendIntent(jointReview);
+      const jointSent = await intakeHttp(client, 'send-review', jointSend);
+      assert.deepEqual(await intakeHttp(client, 'send-review', jointSend), jointSent);
+      const jointDetailInput = { taxFilingCaseId: caseId, submissionId: jointSent.confirmation.id };
+      const jointDetail = await runtime.readStaffIntakeSubmission(jointReviewer.headers, jointDetailInput, jointStaffPolicy);
+      assert.equal(jointDetail.submission.review.versionSelection.questionnaireVersion, 3);
+      jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+        requestId: randomUUID(), answers: sideAnswers })).intake;
+      const sideReview = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
+      assert.deepEqual(sideReview.requirements.map(item => item.kind), ['business-income', 'business-expenses']);
+      assert.equal(sideReview.requirements.every(item => item.source.personId === spouseId), true);
+      assert.equal(sideReview.gates.find(gate => gate.id === 'consent').status, 'pending');
+      await intakeHttp(client, 'send-review', sendIntent(sideReview), 409);
+      await t.test('native spouse permissions serialize custody, revocation and exact retries', async () => {
+        const ordinary = await seedStaff('staff'); await grantReview(ordinary);
+        await owner.query(`INSERT INTO tax_filing_case_support_grant
+          (tax_filing_case_id,staff_user_id,staff_revision,kind,granted_by_user_id,grant_reason)
+          VALUES($1,$2,1,'primary',$3,'Synthetic conversation authority only')`, [caseId, support.userId, jointReviewer.userId]);
+        const permissionRows = async () => (await owner.query('SELECT count(*)::int AS count FROM tax_filing_case_intake_spouse_permission WHERE tax_filing_case_id=$1', [caseId])).rows[0].count;
+        const readPermission = async () => (await permissionHttp(jointReviewer, 'read', { taxFilingCaseId: caseId })).data.request;
+        const intent = (request, decision) => ({ taxFilingCaseId: caseId, spousePersonId: request.spousePersonId,
+          personBindingHash: request.personBindingHash, expectedIntakeRevision: request.intakeRevision,
+          expectedPermissionId: request.permission?.id ?? null, decision, reason: 'Synthetic permission ' + decision, requestId: randomUUID() });
+        const decision = async value => (await permissionHttp(jointReviewer, 'record', value)).data;
+        const spouseEmployer = { id: randomUUID(), name: 'Synthetic Spouse Employer' };
+        const uploadAnswers = { ...sideAnswers, guided: { ...sideAnswers.guided, joint: { ...sideAnswers.guided.joint,
+          spouseIncome: { ...sideAnswers.guided.joint.spouseIncome, wages: 'yes', employers: [spouseEmployer] } } } };
+        jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+          requestId: randomUUID(), answers: uploadAnswers })).intake;
+        const required = getGuidedDocumentRequirements(uploadAnswers), spouseSource = required.find(row => row.kind === 'w2').source;
+        const payload = (source, part = 'whole', requestId = randomUUID()) => {
+          const photo = source.record === 'w2', data = photo ? pagePhoto : Buffer.from('%PDF-1.4\nSYNTHETIC SPOUSE RECORD\n%%EOF');
+          return { operation: 'upload', requestId, source, owner: 'spouse', kind: photo ? 'w2' : 'support',
+            caption: photo ? null : 'Synthetic ' + source.record, formNumber: 1, part,
+            contentType: photo ? 'image/png' : 'application/pdf', sizeBytes: data.length,
+            sha256: createHash('sha256').update(data).digest('hex'), fileData: data.toString('base64') };
+        };
+        const firstRequest = await readPermission(), firstGrantIntent = intent(firstRequest, 'grant');
+        await permissionHttp(undefined, 'record', firstGrantIntent, 401);
+        for (const actor of [client, unrelated, support, ordinary]) await permissionHttp(actor, 'record', firstGrantIntent, 403);
+        assert.deepEqual((await permissionHttp(unrelated, 'list', {})).data.requests, []);
+        await permissionHttp(ordinary, 'read', { taxFilingCaseId: caseId }, 403);
+        assert.deepEqual((await runtime.readStaffIntakeSubmission(ordinary.headers, jointDetailInput, jointStaffPolicy)).submission, jointDetail.submission);
+        await permissionHttp(jointReviewer, 'record', { ...firstGrantIntent, expectedIntakeRevision: firstRequest.intakeRevision - 1 }, 409);
+        await permissionHttp(jointReviewer, 'record', { ...firstGrantIntent, personBindingHash: '0'.repeat(64) }, 409);
+        await permissionHttp(jointReviewer, 'record', { ...firstGrantIntent, actor: 'admin' }, 400);
+        assert.equal(await permissionRows(), 0);
+        const realReceive = documents.receive.bind(documents), realRetry = documents.retry.bind(documents);
+        let receiveCalls = 0, retryCalls = 0;
+        documents.receive = async input => { receiveCalls++; return realReceive(input); };
+        documents.retry = async (...args) => { retryCalls++; return realRetry(...args); };
+        try {
+          await documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403);
+          assert.equal(receiveCalls, 0, 'No bytes may enter custody before a current grant.');
+          const firstGrant = await decision(firstGrantIntent);
+          assert.equal(firstGrant.request.permission.active, true);
+          assert.deepEqual((await decision(firstGrantIntent)).receipt, firstGrant.receipt);
+          assert.equal(await permissionRows(), 1);
+          for (const requirement of required) {
+            const input = payload(requirement.source, requirement.kind === 'w2' ? 'page-1' : 'whole');
+            const response = await documentsHttp(client, 'POST', input);
+            assert.equal(response.receiptAcknowledgement.documentReceipt.owner, 'spouse');
+            assert.equal(response.receiptAcknowledgement.documentReceipt.uploadedBy, 'primary');
+          }
+          const pageTwoInput = payload(spouseSource, 'page-2');
+          const pageTwoSent = await documentsHttp(client, 'POST', pageTwoInput);
+          const retry = await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoInput.requestId });
+          assert.deepEqual(retry.receiptAcknowledgement, pageTwoSent.receiptAcknowledgement);
+          assert.equal(retry.items.filter(row => row.versionId === pageTwoSent.receiptAcknowledgement.documentReceipt.versionId).length, 1);
+          const complete = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
+          assert.equal(complete.gates.every(gate => gate.status === 'ready'), true);
+          const grantedDocuments = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+          assert.equal(grantedDocuments.documents.onBehalfAllowed, true);
+          assert.deepEqual(byVersion(grantedDocuments.documents.items), byVersion(retry.items));
+          // Same private crash-gap fixture as Page2 above: authorised bytes
+          // exist, but their native SQL acknowledgement never arrived.
+          const orphanInput = payload(spouseSource, 'page-2');
+          const { operation: orphanOperation, ...orphanFile } = orphanInput;
+          assert.equal(orphanOperation, 'upload');
+          const orphan = await realReceive({ ...orphanFile, ...binding(), sessionId: client.sessionId,
+            spousePersonBindingHash: runtime.mockSpousePersonBinding(jointIntake).personBindingHash });
+          const earlier = structuredClone(retry.items), beforeRevokeReceive = receiveCalls;
+          const revokeIntent = intent(await readPermission(), 'revoke');
+          await decision(revokeIntent);
+          const visible = await documentsHttp(client, 'GET');
+          assert.equal(visible.onBehalfAllowed, false); assert.deepEqual(byVersion(visible.items), byVersion(earlier));
+          assert.equal(visible.receiptAcknowledgements.length, 0);
+          assert.equal(visible.items.some(row => row.versionId === orphan.documentReceipt.versionId), false,
+            'GET must not reconcile an unacknowledged spouse file after revocation.');
+          const revokedDocuments = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+          assert.equal(Boolean(revokedDocuments.documents?.onBehalfAllowed), false,
+            'Readmission cannot carry the earlier prepared upload authority after revocation.');
+          await documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403);
+          const beforeRetry = retryCalls;
+          await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoInput.requestId }, 403);
+          assert.equal(receiveCalls, beforeRevokeReceive); assert.equal(retryCalls, beforeRetry);
+          assert.equal((await intakeHttp(client, 'review', { taxFilingCaseId: caseId })).gates.find(gate => gate.id === 'consent').status, 'pending');
+          await intakeHttp(client, 'send-review', sendIntent(complete), 409);
+          const grantReplay = await decision(firstGrantIntent);
+          assert.deepEqual(grantReplay.receipt, firstGrant.receipt);
+          assert.equal(grantReplay.request.permission.active, false);
+          assert.equal(await permissionRows(), 2, 'An exact old grant replay cannot undo a later revoke.');
+          const originalDecisions = (await owner.query(`SELECT to_jsonb(p) AS value FROM tax_filing_case_intake_spouse_permission p
+            WHERE tax_filing_case_id=$1 ORDER BY sequence`, [caseId])).rows;
+
+          const blockedBy = async (observation, blockers) => {
+            const until = Date.now() + 4000;
+            while (Date.now() < until) {
+              for (const pid of observation.pids) for (const blocker of typeof blockers === 'function' ? blockers() : blockers) {
+                if ((await owner.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [blocker, pid])).rows[0].blocked) return;
+              }
+              await delay(5);
+            }
+            const finished = await Promise.race([observation.done, delay(0).then(() => null)]);
+            assert.fail(`Expected an actual PostgreSQL lock wait: ${JSON.stringify({
+              pids: [...observation.pids], blockers: [...(typeof blockers === 'function' ? blockers() : blockers)],
+              completed: finished?.ok ?? null, error: finished?.error?.message ?? null,
+              lastQuery: observation.queries.at(-1)?.sql.slice(0, 100) ?? null,
+            })}`);
+          };
+          await decision(intent(await readPermission(), 'grant'));
+          const waitingRevokeIntent = intent(await readPermission(), 'revoke'), held = await owner.connect();
+          let revokeWait, uploadWait, retryWait;
+          const filesBeforeWait = await documents.listCase(binding()), callsBeforeWait = { receive: receiveCalls, retry: retryCalls };
+          try {
+            await held.query('BEGIN'); await held.query('SELECT id FROM tax_filing_case WHERE id=$1 FOR UPDATE', [caseId]);
+            revokeWait = runtime.observe(() => runtime.recordMockSpousePermission(jointReviewer.headers, waitingRevokeIntent, jointStaffPolicy));
+            await blockedBy(revokeWait, [held.processID]);
+            uploadWait = runtime.observe(() => documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403));
+            retryWait = runtime.observe(() => documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoInput.requestId }, 403));
+            await blockedBy(uploadWait, () => revokeWait.pids); await blockedBy(retryWait, () => revokeWait.pids);
+            await held.query('COMMIT');
+          } catch (error) { await held.query('ROLLBACK'); throw error; } finally { held.release(); }
+          for (const operation of [revokeWait, uploadWait, retryWait]) assert.equal((await operation.done).ok, true);
+          assert.deepEqual({ receive: receiveCalls, retry: retryCalls }, callsBeforeWait);
+          assert.deepEqual(await documents.listCase(binding()), filesBeforeWait,
+            'Revocation after a real lock wait denies new custody and exact retry.');
+
+          await decision(intent(await readPermission(), 'grant'));
+          const duringRevokeIntent = intent(await readPermission(), 'revoke'), racingInput = payload(spouseSource, 'page-2');
+          let enterCustody, releaseCustody;
+          const entered = new Promise(resolve => { enterCustody = resolve; });
+          const released = new Promise(resolve => { releaseCustody = resolve; });
+          documents.receive = async input => {
+            receiveCalls++;
+            if (input.requestId === racingInput.requestId) { enterCustody(); await released; }
+            return realReceive(input);
+          };
+          const custodyUpload = runtime.observe(() => documentsHttp(client, 'POST', racingInput));
+          let duringRevoke;
+          try {
+            await Promise.race([entered, delay(4000).then(() => assert.fail('Custody callback was not reached.'))]);
+            duringRevoke = runtime.observe(() => runtime.recordMockSpousePermission(jointReviewer.headers, duringRevokeIntent, jointStaffPolicy));
+            await blockedBy(duringRevoke, () => custodyUpload.pids);
+            assert.equal(await permissionRows(), 5, 'Revoke cannot commit while the native upload holds custody and receipt admission.');
+          } finally { releaseCustody(); }
+          const custodyResult = await custodyUpload.done, duringResult = await duringRevoke.done;
+          assert.equal(custodyResult.ok, true); assert.equal(duringResult.ok, true);
+          assert.equal(await permissionRows(), 6);
+          const afterCustody = await documentsHttp(client, 'GET');
+          assert.equal(afterCustody.onBehalfAllowed, false);
+          const racingReceipt = custodyResult.value.receiptAcknowledgement.documentReceipt;
+          assert.equal(afterCustody.items.filter(row => row.versionId === racingReceipt.versionId).length, 1);
+          assert.equal(afterCustody.items.length, earlier.length + 1);
+          const callsAfterRevoke = receiveCalls;
+          await documentsHttp(client, 'POST', payload(spouseSource, 'page-1'), 403);
+          await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: racingInput.requestId }, 403);
+          assert.equal(receiveCalls, callsAfterRevoke, 'No storage.receive call may occur after the queued revoke commits.');
+          assert.deepEqual(byVersion((await documentsHttp(client, 'GET')).items), byVersion(afterCustody.items));
+
+          await decision(intent(await readPermission(), 'grant'));
+          const renamed = { ...uploadAnswers, guided: { ...uploadAnswers.guided,
+            joint: { ...uploadAnswers.guided.joint, spouseName: 'Synthetic Spouse Updated' } } };
+          jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+            requestId: randomUUID(), answers: renamed })).intake;
+          assert.equal((await readPermission()).permission.active, false);
+          const renamedDocuments = await intakeHttp(client, 'read', { taxFilingCaseId: caseId });
+          assert.equal(Boolean(renamedDocuments.documents?.onBehalfAllowed), false,
+            'Changing the named spouse cannot reuse a prepared grant for the earlier person binding.');
+          await documentsHttp(client, 'POST', { operation: 'retry-upload', requestId: pageTwoInput.requestId }, 403);
+          assert.deepEqual(byVersion((await documentsHttp(client, 'GET')).items), byVersion(afterCustody.items));
+          assert.equal(new Set(afterCustody.items.map(row => row.versionId)).size, afterCustody.items.length);
+          assert.equal(await permissionRows(), 7);
+          assert.deepEqual((await owner.query(`SELECT to_jsonb(p) AS value FROM tax_filing_case_intake_spouse_permission p
+            WHERE tax_filing_case_id=$1 AND sequence<=2 ORDER BY sequence`, [caseId])).rows, originalDecisions,
+          'Later decisions append without rewriting the original grant or revoke.');
+          assert.deepEqual((await runtime.readStaffIntakeSubmission(jointReviewer.headers, jointDetailInput, jointStaffPolicy)).submission, jointDetail.submission);
+        } finally { documents.receive = realReceive; documents.retry = realRetry; }
+      });
+      for (const agreement of ['no', 'unsure']) {
+        const retained = { ...sideAnswers, guided: { ...sideAnswers.guided, joint: { ...sideAnswers.guided.joint, agreement } } };
+        jointIntake = (await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: jointIntake.revision,
+          requestId: randomUUID(), answers: retained })).intake;
+        assert.deepEqual(jointIntake.answers.guided.joint.spouseIncome, sideAnswers.guided.joint.spouseIncome);
+        const review = await intakeHttp(client, 'review', { taxFilingCaseId: caseId });
+        assert.equal(review.requirements.length, 0);
+        assert.equal(review.questions.some(question => question.code === 'joint-agreement'), true);
+      }
+      await reopen();
+      assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, jointIntake);
+      assert.deepEqual((await runtime.readStaffIntakeSubmission(jointReviewer.headers, jointDetailInput, jointStaffPolicy)).submission, jointDetail.submission);
+      jointProof = { filingStatusPreserved: true, nativeV3AdoptionAndReopen: true, noAutomaticSpouseW2: true,
+        cashWorkWithout1099RequestsRecords: true, spousePermissionGateEnforced: true,
+        adminAndCaseGrantRequired: true, permissionRequestBeforeSubmission: true,
+        nativeCustodyLockSerializesRevoke: true, revokedUploadNeverReceivesBytes: true,
+        exactPermissionAndFileRetriesDoNotDuplicate: true, namedSpouseChangeInvalidatesPermission: true,
+        agreementNoAndUnsureRetainHiddenIncome: true, earlierJointSubmissionUnchanged: true };
+    } finally {
+      caseId = primaryCaseId; client = primaryClient;
+      documentConfiguration.caseIds.splice(0, 1, caseId);
+      normalMock.initialVersions = { ruleSetVersionId: ruleId, taxSlayerMappingVersionId: mapOne };
+      documentConfiguration.ruleSetVersionId = ruleId; documentConfiguration.taxSlayerMappingVersionId = mapOne;
+      await reopen();
+    }
+    // Compatible updates append a reviewed selection and preserve every sent snapshot.
+    const oldVersion = await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId });
+    const immutablePackages = () => owner.query(`SELECT h.id,md5(h.snapshot::text) AS snapshot,
+      md5(v.version_snapshot::text) AS versions FROM tax_filing_case_guided_intake_handoff h
+      JOIN tax_filing_case_intake_submission_versions v ON v.handoff_id=h.id ORDER BY h.id`).then(result => result.rows);
+    const packagesBeforeCompatibility = await immutablePackages();
+    const oldRule = oldVersion.selection.snapshot.ruleSetVersion, oldMapping = oldVersion.selection.snapshot.taxSlayerMappingVersion;
+    const compatibleRuleId = randomUUID(), compatibleMapId = randomUUID();
+    assert.equal(oldVersion.intake.answers.guided.questionnaireVersion, 2);
+    await owner.query(`INSERT INTO tax_filing_case_intake_rule_version
+      (id,key,version,tax_year,questionnaire_version,checklist_version,states,filing_statuses,definition,review_status,review_reference)
+      VALUES($1,$2,$3,2026,3,'guided-local-v3',$4,$5,$6,'local-rehearsal','mock:compatible-rule')`,
+      [compatibleRuleId,oldRule.key,oldRule.version+1,JSON.stringify(oldRule.states),JSON.stringify(oldRule.filingStatuses),
+        JSON.stringify(runtime.createLocalIntakeRuleDefinition(3))]);
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, oldVersion.intake,
+      'A missing equivalent mapping cannot silently replace a selected contract.');
+    await owner.query(`INSERT INTO tax_filing_case_taxslayer_mapping_version
+      (id,key,version,rule_set_version_id,provider_product,provider_version,office_profile,definition,review_status,review_reference)
+      VALUES($1,$2,$3,$4,'proweb',NULL,$5,$6,'local-rehearsal','mock:compatible-mapping')`,
+      [compatibleMapId,oldMapping.key,oldMapping.version+1,compatibleRuleId,oldMapping.officeProfile,JSON.stringify(oldMapping.definition)]);
+    normalMock.initialVersions = { ruleSetVersionId: compatibleRuleId, taxSlayerMappingVersionId: compatibleMapId };
+    documentConfiguration.ruleSetVersionId = compatibleRuleId; documentConfiguration.taxSlayerMappingVersionId = compatibleMapId;
+    await reopen();
+    const compatible = (await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake;
+    assert.equal(compatible.revision, oldVersion.intake.revision+1);
+    assert.deepEqual(compatible.answers, { ...oldVersion.intake.answers,
+      guided: { ...oldVersion.intake.answers.guided, questionnaireVersion: 3 } });
+    assert.deepEqual(compatible.documentReceipts, oldVersion.intake.documentReceipts);
+    const selectedCompatible = await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId });
+    assert.equal(selectedCompatible.selection.previousSelectionId, oldVersion.selection.id);
+    assert.equal(selectedCompatible.selection.ruleSetVersionId, compatibleRuleId);
+    assert.equal(selectedCompatible.selection.taxSlayerMappingVersionId, compatibleMapId);
+    await reopen();
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, compatible);
+    assert.deepEqual(await immutablePackages(), packagesBeforeCompatibility);
+    // Catalogue compatibility does not grant mock custody or permit flag-off overwrites.
+    documentConfiguration.caseIds.splice(0, 1, randomUUID());
+    await reopen({ guided: true, mock: false });
+    assert.deepEqual((await intakeHttp(client, 'read', { taxFilingCaseId: caseId })).intake, compatible);
+    await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: compatible.revision,
+      requestId: randomUUID(), answers: { ...compatible.answers, residenceState: 'NY' } }, 409);
+    await reopen({ guided: false, mock: false });
+    await intakeHttp(client, 'read', { taxFilingCaseId: caseId }, 503);
+    await intakeHttp(client, 'save', { taxFilingCaseId: caseId, expectedRevision: compatible.revision,
+      requestId: randomUUID(), answers: { filingStatus: 'single', residenceState: 'NY', dependentCount: 0 } }, 503);
+    await intakeHttp(client, 'save', { taxFilingCaseId: caseId, requestId: legacyCommand.request_id,
+      expectedRevision: legacyCommand.result_revision - 1, answers: { filingStatus: legacyCommand.result_filing_status,
+        residenceState: legacyCommand.result_residence_state, dependentCount: legacyCommand.result_dependent_count } }, 503);
+    documentConfiguration.caseIds.splice(0, 1, caseId);
+    await reopen();
+    assert.deepEqual((await runtime.readOwnIntake(client.headers, { taxFilingCaseId: caseId })).intake, compatible);
+    assert.deepEqual((await runtime.readOwnIntakeVersions(client.headers, { taxFilingCaseId: caseId })).selection, selectedCompatible.selection);
+    assert.deepEqual(await immutablePackages(), packagesBeforeCompatibility);
+
+    await assert.rejects(runtime.saveOwnIntake(client.headers, { taxFilingCaseId: caseId, expectedRevision: oldVersion.intake.revision,
+      requestId: randomUUID(), answers: oldVersion.intake.answers }), error => error.body?.code === 'INTAKE_CHANGED');
+    assert.deepEqual((await owner.query('SELECT workflow_state FROM tax_filing_case WHERE id=$1', [caseId])).rows[0], { workflow_state: 'DRAFT' });
+    assert.deepEqual(await files(), receipts, 'The separate spouse case does not disturb earlier primary-case receipts.');
+    const percentile = values => values.toSorted((a, b) => a - b)[18];
+    proof = { test: 'normal versioned intake submissions', migration, mockFiles: receipts.length, submissions: 3, jointV3: jointProof,
+      populatedEarlierCaseAnswersAndReceiptPreserved: true,
+      duplicateSubmissions: 0, reopenedAnswersAndReceiptsPreserved: true, fullRuleAndMappingSnapshotsSaved: true,
+      existingCaseUpgradedInPlace: true, originalAnswersAndReceiptPreservedByUpgrade: true,
+      basicCaseWithoutGuidedCompanionAdoptedExplicitly: true, earlierNativeSaveReceiptUnchanged: true,
+      duplicateAndLaterSaveKeptInitialSelection: true, normalStartEnforcesOneCaseAcrossWorkflowStates: true,
+      suspendedFlagRecovery: { guidedOnlyDenied: true, bothOffDenied: true, exactPreferredGenericAdmissionChecked: true,
+        noBasicOverwrite: true, allRetainedCaseRowsUnchanged: true, samePendingSaveResumed: true },
+      normalDocumentHttp: { uploads: 3, pageTwoCrashGapReconciled: true, pageTwoRetryDuplicated: false,
+        nativeAuthCaseOriginBodyLimitsAndPrivateControlsChecked: true },
+      staffHttp: { currentAndEarlierPackagesRead: true, historyListed: true, authorityAndRequestGuardsChecked: true },
+      earlierPackageUnchangedAfterEdits: true, mappingUpdateRequiresFreshReview: true,
+      currentCaseAuthorityRequired: true, explicitIntakeReviewGrantRequired: true, preparationTablesRequired: false,
+      grantMembershipRevisionAndLockWaitRevocationChecked: true, runtimeGrantMutationsDenied: true,
+      selectedReadQueries,
+      unrelatedAdminSupportAndClientDenied: true, revokedWorkspaceMembershipDenied: true,
+      nativeMockCaseChecks: caseChecks, nativeApi: { samplesPerAction: 20, staffReadP95Ms: percentile(readMs), exactSendRetryP95Ms: percentile(retryMs) },
+      scope: 'Owned local PostgreSQL/native sessions with mock files; no browser/public p95, live database, filing, mail or OCR.' };
+    assert.ok(proof.nativeApi.staffReadP95Ms < 2000 && proof.nativeApi.exactSendRetryP95Ms < 2000);
+  });
+
+  test('registered0019 questions-only route preserves legacy drafts, upgrades, receipts and restricted grants', { timeout: 120000 }, async t => {
+    const { createQuestionsIntakeFixture, readRegisteredGuidedQuestionsMigration } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const registered = await readRegisteredGuidedQuestionsMigration();
+    assert.equal(registered.statements.filter(statement => /^CREATE TABLE/.test(statement)).length, 2);
+    assert.ok(registered.statements.every(statement => !statement.includes('guided_intake_handoff')));
+    const savedEnvironment = { ...process.env };
+    let legacyPerson, legacyCase, jointCase, legacySave, legacyRecord, baselineRows;
+    const rows = owner => owner.query('SELECT row_to_json(i) AS value FROM tax_filing_case_intake i ORDER BY tax_filing_case_id').then(result => result.rows);
+    const fixture = await createQuestionsIntakeFixture({ beforeMigration: async owner => {
+      const previous = await createIntakeRuntime(owner, { fixtureOwnerPool: owner });
+      try {
+        legacyPerson = await previous.seed();
+        await assureFixtureActor(owner, legacyPerson);
+        const create = async () => (await previous.createTaxFilingCase(legacyPerson.headers, {
+          taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+        }, { recheckResourceAccess: previous.recheckTaxFilingCaseSessionAccess })).taxFilingCase.id;
+        legacyCase = await create(); jointCase = await create();
+        legacySave = { taxFilingCaseId: legacyCase, expectedRevision: 0, requestId: randomUUID(), answers: { ...answers } };
+        legacyRecord = (await previous.saveOwnIntake(legacyPerson.headers, legacySave)).intake;
+        await previous.saveOwnIntake(legacyPerson.headers, { ...legacySave, taxFilingCaseId: jointCase,
+          requestId: randomUUID(), answers: { ...answers, filingStatus: 'marriedFilingJointly' } });
+        baselineRows = await rows(owner);
+      } finally { previous.close(); }
+    } });
+    let runtime;
+    t.after(async () => {
+      runtime?.close();
+      await fixture.close();
+      await assert.rejects(access(fixture.directory), { code: 'ENOENT' });
+      assert.deepEqual({ ...process.env }, savedEnvironment);
+    });
+    assert.deepEqual(await rows(fixture.pool), baselineRows, 'The additive migration preserves populated legacy answers.');
+    assert.equal((await fixture.pool.query("SELECT to_regclass('public.tax_filing_case_guided_intake_handoff') AS name")).rows[0].name, null);
+    const history = () => fixture.pool.query('SELECT hash,created_at::text AS time FROM drizzle.__drizzle_migrations ORDER BY id').then(result => result.rows);
+    const applied = await history(); assert.equal(applied.length, 20);
+    await fixture.reapplyMigration(); assert.deepEqual(await history(), applied);
+    for (const statement of [
+      'UPDATE tax_filing_case_guided_intake_command SET guided_answers=guided_answers WHERE false',
+      'DELETE FROM tax_filing_case_guided_intake_command WHERE false',
+      'DELETE FROM tax_filing_case_guided_intake WHERE false', 'TRUNCATE tax_filing_case_guided_intake',
+      'UPDATE tax_filing_case_guided_intake SET tax_filing_case_id=tax_filing_case_id WHERE false',
+      'CREATE TABLE forbidden_questions_table(id integer)',
+    ]) await assert.rejects(() => fixture.runtimePool.query(statement), error => error.code === '42501');
+    runtime = await createIntakeRuntime(fixture.runtimePool, { fixtureOwnerPool: fixture.pool, questions: true });
+    const origin = runtime.caseRequestOrigin;
+    const api = async (actor, operation, input, status = 200) => {
+      const headers = new Headers(actor?.headers);
+      for (const [key, value] of Object.entries({ host: new URL(origin).host, origin,
+        'sec-fetch-site': 'same-origin', 'content-type': 'application/json',
+        'x-forwarded-host': new URL(origin).host, 'x-forwarded-proto': 'https', 'x-forwarded-port': '443',
+        'x-forwarded-for': '203.0.113.8', 'x-real-ip': '203.0.113.8' })) headers.set(key, value);
+      const response = await runtime.intakeRoute.POST(new Request(origin + '/api/account/intake', {
+        method: 'POST', headers, body: JSON.stringify({ operation, input }),
+      }));
+      const text = await response.text();
+      assert.equal(response.status, status, JSON.stringify({ operation, body: text.slice(0, 200) }));
+      const value = JSON.parse(text);
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      return value.data;
+    };
+    const legacy = (await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase })).intake;
+    assert.equal(legacy.questionnaireMode, 'questions-only');
+    assert.deepEqual(legacy.answers, { ...legacyRecord.answers, guided: { questionnaireVersion: 3 } });
+    assert.equal(legacy.revision, legacyRecord.revision + 1);
+    assert.deepEqual((await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase })).intake, legacy, 'Current openings add no second upgrade.');
+    const historical = (await api(legacyPerson, 'save', legacySave)).intake;
+    assert.deepEqual(historical.answers, legacyRecord.answers); assert.equal(historical.revision, legacyRecord.revision);
+    const joint = (await api(legacyPerson, 'read', { taxFilingCaseId: jointCase })).intake;
+    assert.equal(joint.questionnaireMode, 'questions-only'); assert.equal(joint.answers.filingStatus, 'marriedFilingJointly');
+    assert.equal(joint.answers.guided.questionnaireVersion, 3);
+    assert.ok(joint.answers.guided.joint.spouseId);
+    assert.equal(joint.answers.guided.joint.agreement, undefined, 'Spouse permission and agreement are never invented.');
+    await api(legacyPerson, 'save', { taxFilingCaseId: jointCase, expectedRevision: joint.revision,
+      requestId: randomUUID(), answers: { ...joint.answers, guided: { questionnaireVersion: 2 } } }, 400);
+    const originalGuided = { hasDependents: 'no', wages: 'no', business: 'no', has1099Forms: 'no' };
+    const receipt = { versionId: randomUUID(), kind: 'w2', owner: 'primary', uploadedBy: 'primary',
+      formNumber: 1, part: 'whole', caption: null, contentType: 'application/pdf' };
+    receipt.receipt = { documentId: 'a'.repeat(64), versionId: receipt.versionId, sizeBytes: 128, sha256: 'b'.repeat(64), state: 'received' };
+    await fixture.pool.query(`INSERT INTO tax_filing_case_guided_intake(tax_filing_case_id,guided_answers,document_receipts)
+      VALUES($1,$2,$3) ON CONFLICT(tax_filing_case_id) DO UPDATE SET guided_answers=excluded.guided_answers,document_receipts=excluded.document_receipts`, [legacyCase, JSON.stringify(originalGuided), JSON.stringify([receipt])]);
+    const originalAnswers = { ...legacy.answers, guided: originalGuided };
+    const upgrade = { taxFilingCaseId: legacyCase, expectedRevision: legacy.revision, requestId: randomUUID(),
+      answers: { ...originalAnswers, guided: { ...originalGuided, questionnaireVersion: 2 } } };
+    await api(legacyPerson, 'save', { ...upgrade, requestId: randomUUID(),
+      answers: { ...upgrade.answers, residenceState: 'NY' } }, 409);
+    await api(legacyPerson, 'save', { ...upgrade, requestId: randomUUID(),
+      answers: { ...upgrade.answers, guided: { questionnaireVersion: 2 } } }, 409);
+    const upgraded = await api(legacyPerson, 'save', upgrade);
+    assert.deepEqual(upgraded.intake.answers, upgrade.answers);
+    assert.deepEqual(upgraded.intake.documentReceipts, [receipt]);
+    await api(legacyPerson, 'save', { ...upgrade, requestId: randomUUID(), expectedRevision: upgraded.intake.revision,
+      answers: originalAnswers }, 409);
+    await api(legacyPerson, 'save', { ...upgrade, requestId: randomUUID(), expectedRevision: upgraded.intake.revision,
+      answers: { ...upgrade.answers, residenceState: 'NY' } });
+    assert.deepEqual(await api(legacyPerson, 'save', upgrade), upgraded, 'Exact upgrade retry retains its own answer and receipt snapshot.');
+    for (const operation of ['review', 'send-review']) await api(legacyPerson, operation, { taxFilingCaseId: legacyCase }, 400);
+    const person = await runtime.seed(); await assureFixtureActor(fixture.pool, person);
+    const create = { taxYear: 2026, requestId: randomUUID() };
+    const created = await api(person, 'create-or-resume', create);
+    assert.equal(created.intake.answers.guided.questionnaireVersion, 3);
+    assert.equal(created.intake.questionnaireMode, 'questions-only');
+    assert.deepEqual(await api(person, 'create-or-resume', create), created);
+    for (const filingStatus of ['single', 'headOfHousehold', 'marriedFilingJointly', 'marriedFilingSeparately', 'qualifyingSurvivingSpouse']) {
+      const actor = await runtime.seed(); await assureFixtureActor(fixture.pool, actor);
+      const createInput = { taxYear: 2026, requestId: randomUUID() };
+      const opened = await api(actor, 'create-or-resume', createInput);
+      const command = { taxFilingCaseId: opened.intake.taxFilingCaseId, expectedRevision: 1, requestId: randomUUID(),
+        answers: { filingStatus, residenceState: null, dependentCount: null } };
+      const classified = await api(actor, 'save', command);
+      assert.equal(classified.intake.answers.filingStatus, filingStatus);
+      const supported = ['single', 'headOfHousehold', 'marriedFilingJointly'].includes(filingStatus);
+      assert.equal(classified.intake.questionnaireMode, supported ? 'questions-only' : undefined);
+      assert.equal(classified.intake.answers.guided?.questionnaireVersion, supported ? 3 : undefined);
+      const changed = await api(actor, 'save', { ...command, expectedRevision: classified.intake.revision,
+        requestId: randomUUID(), answers: { ...command.answers, residenceState: 'CA' } });
+      assert.equal(changed.intake.revision, 3);
+      assert.deepEqual(await api(actor, 'save', command), classified, 'Classification replay returns the original complete result.');
+      assert.deepEqual(await api(actor, 'create-or-resume', createInput), opened, 'Create replay keeps its own initial questionnaire snapshot.');
+    }
+    const zeroActor = await runtime.seed(); await assureFixtureActor(fixture.pool, zeroActor);
+    const zeroCase = (await runtime.createTaxFilingCase(zeroActor.headers, {
+      taxYear: 2026, serviceCode: 'individual_return', creationRequestId: randomUUID(),
+    }, { recheckResourceAccess: runtime.recheckTaxFilingCaseSessionAccess })).taxFilingCase.id;
+    const resumeZero = { taxYear: 2026, requestId: randomUUID() };
+    const resumedZero = await api(zeroActor, 'create-or-resume', resumeZero);
+    assert.equal(resumedZero.intake.taxFilingCaseId, zeroCase);
+    assert.equal(resumedZero.intake.revision, 0);
+    assert.equal((await fixture.pool.query('SELECT count(*)::int AS count FROM tax_filing_case_guided_intake WHERE tax_filing_case_id=$1', [zeroCase])).rows[0].count, 0);
+    const firstJoint = { taxFilingCaseId: zeroCase, expectedRevision: 0, requestId: randomUUID(),
+      answers: { filingStatus: 'marriedFilingJointly', residenceState: null, dependentCount: null } };
+    const jointSaved = await api(zeroActor, 'save', firstJoint);
+    assert.equal(jointSaved.intake.revision, 1);
+    assert.deepEqual(await api(zeroActor, 'save', firstJoint), jointSaved);
+    assert.deepEqual(await api(zeroActor, 'create-or-resume', resumeZero), resumedZero, 'Logical revision-zero replay remains frozen after the first joint save.');
+    const zeroSingle = await api(zeroActor, 'save', { ...firstJoint, expectedRevision: 1, requestId: randomUUID(),
+      answers: { ...firstJoint.answers, filingStatus: 'single' } });
+    assert.equal(zeroSingle.intake.questionnaireMode, 'questions-only');
+    assert.equal(zeroSingle.intake.answers.guided?.questionnaireVersion, undefined);
+    const beforeConcurrent = await fixture.pool.query('SELECT revision FROM tax_filing_case_intake WHERE tax_filing_case_id=$1', [legacyCase]);
+    const beforeCommands = await fixture.pool.query('SELECT count(*)::int AS count FROM tax_filing_case_intake_command WHERE tax_filing_case_id=$1', [legacyCase]);
+    const openedTogether = await Promise.all([
+      api(legacyPerson, 'read', { taxFilingCaseId: legacyCase }),
+      api(legacyPerson, 'open', { exactTaxFilingCaseId: legacyCase }),
+      api(legacyPerson, 'admit', { open: { exactTaxFilingCaseId: legacyCase } }),
+    ]);
+    const records = openedTogether.map(value => value.intake ?? value.draft.intake);
+    const populated = records[0];
+    for (const current of records) assert.deepEqual(current, populated);
+    assert.equal(populated.revision, beforeConcurrent.rows[0].revision + 1);
+    assert.equal(populated.answers.guided.questionnaireVersion, 3);
+    assert.deepEqual(populated.answers.guided, { ...originalGuided, questionnaireVersion: 3 });
+    assert.deepEqual(populated.documentReceipts, [receipt]);
+    assert.equal((await fixture.pool.query('SELECT count(*)::int AS count FROM tax_filing_case_intake_command WHERE tax_filing_case_id=$1', [legacyCase])).rows[0].count, beforeCommands.rows[0].count + 1);
+    await api(legacyPerson, 'save', { ...upgrade, requestId: randomUUID() }, 409);
+    const readMs = [];
+    for (let index = 0; index < 20; index++) {
+      const started = performance.now();
+      assert.deepEqual((await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase })).intake, populated);
+      readMs.push(performance.now() - started);
+    }
+    t.diagnostic('Compatible-current local native API:20/0fail p95=' + readMs.toSorted((a,b) => a-b)[18].toFixed(2) + 'ms; not public browser timing.');
+    const { guided: retainedGuided, ...populatedCore } = populated.answers;
+    assert.ok(retainedGuided);
+    const changedStatus = await api(legacyPerson, 'save', { taxFilingCaseId: legacyCase, expectedRevision: populated.revision,
+      requestId: randomUUID(), answers: { ...populatedCore, filingStatus: 'marriedFilingJointly' } });
+    assert.equal(changedStatus.intake.answers.filingStatus, 'marriedFilingJointly');
+    assert.deepEqual(changedStatus.intake.answers.guided, retainedGuided);
+    assert.deepEqual(changedStatus.intake.documentReceipts, populated.documentReceipts);
+    assert.deepEqual((await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase })).intake, changedStatus.intake);
+    const returnedStatus = await api(legacyPerson, 'save', { taxFilingCaseId: legacyCase,
+      expectedRevision: changedStatus.intake.revision, requestId: randomUUID(), answers: populated.answers });
+    assert.equal(returnedStatus.intake.taxFilingCaseId, populated.taxFilingCaseId);
+    assert.equal(returnedStatus.intake.revision, populated.revision + 2);
+    assert.deepEqual(returnedStatus.intake.answers, populated.answers, 'Single → joint → Single preserves every earlier answer.');
+    assert.deepEqual(returnedStatus.intake.documentReceipts, populated.documentReceipts);
+    assert.deepEqual((await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase })).intake, returnedStatus.intake);
+    const readmittedStatus = await api(legacyPerson, 'admit', { open: { exactTaxFilingCaseId: legacyCase } });
+    assert.equal(readmittedStatus.draft.kind, 'selected');
+    assert.deepEqual(readmittedStatus.draft.intake, returnedStatus.intake, 'Fresh admission restores the same case, answers and receipts.');
+    await api(person, 'read', { taxFilingCaseId: legacyCase }, 403);
+    await api(null, 'read', { taxFilingCaseId: legacyCase }, 401);
+    await fixture.pool.query('DELETE FROM tax_filing_case_guided_intake_command WHERE actor_user_id=$1 AND request_id=$2', [person.userId, create.requestId]);
+    await api(person, 'create-or-resume', create, 503);
+    await fixture.pool.query('DELETE FROM tax_filing_case_guided_intake WHERE tax_filing_case_id=$1', [legacyCase]);
+    await api(legacyPerson, 'read', { taxFilingCaseId: legacyCase }, 503);
+    t.diagnostic('Registered0019 preserved populated legacy rows; 20-migration rerun was unchanged; normal native route and restricted grants passed.');
   });
 
   test('C1 actual account intake route uses native sessions, restricted services and saved migration rehearsal', { timeout: 120000 }, async t => {
@@ -3951,13 +6718,7 @@ async function runIntakeDatabaseChecks() {
     // These owner-written synthetic facts exercise real resource policy. This is
     // not evidence of native authenticator enrollment, mail delivery or a ceremony.
     async function assurance(person) {
-      const version = randomUUID(), recovery = randomUUID();
-      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,
-      recovery_codes_version=$3,recovery_codes_acknowledged_version=$3 WHERE id=$1`, [person.userId, version, recovery]);
-      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
-      VALUES($1,$2,'synthetic-unused-secret','synthetic-unused-encrypted-codes',true)`, [randomUUID(), person.userId]);
-      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
-      factor_authenticator_version=$2,factor_recovery_codes_version=NULL,factor_passkey_id=NULL WHERE id=$1`, [person.sessionId, version]);
+      await assureFixtureActor(owner, person);
     }
     async function person({ assured = true, staff = false, founder = false, workspaceOnly = false } = {}) {
       const value = await runtime.seed();
@@ -4335,7 +7096,7 @@ async function runIntakeDatabaseChecks() {
       const save = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'save', command, { signal: disconnect.signal })),
         async (query, run) => {
           const result = await run();
-          if (/^insert into "tax_filing_case_intake_command"/i.test(query.sql)) wroteReceipt = true;
+          if (writesIntakeCommand(query)) wroteReceipt = true;
           if (wroteReceipt && /^commit$/i.test(query.sql)) disconnect.abort();
           return result;
         });
@@ -4343,7 +7104,7 @@ async function runIntakeDatabaseChecks() {
       const caseLock = save.queries.findIndex(query => /^select.*from "tax_filing_case".*for update/is.test(query.sql));
       const intakeLock = save.queries.findIndex(query => /^select.*from "tax_filing_case_intake".*for update/is.test(query.sql));
       const write = save.queries.findIndex(query => /^update "tax_filing_case_intake"/i.test(query.sql));
-      const receipt = save.queries.findIndex(query => /^insert into "tax_filing_case_intake_command"/i.test(query.sql));
+      const receipt = save.queries.findIndex(writesIntakeCommand);
       assert.ok(caseLock >= 0 && caseLock < intakeLock && intakeLock < write && write < receipt);
       assert.ok(checksCurrentDraft(save.queries[caseLock + 1]));
       assert.ok(checksCurrentDraft(save.queries[intakeLock + 1]));
@@ -4621,7 +7382,7 @@ async function runIntakeDatabaseChecks() {
       let observed = false;
       const operation = runtime.observe(() => runtime.intakeRoute.POST(request(actor, 'save', saveInput(id, 1))), async (query, run) => {
         const result = await run();
-        if (/^insert into "tax_filing_case_intake_command"/i.test(query.sql)) { observed = true; await expired(actor); }
+        if (writesIntakeCommand(query)) { observed = true; await expired(actor); }
         return result;
       });
       await routedOutcome(operation, 401); assert.equal(observed, true);
@@ -4642,7 +7403,7 @@ async function runIntakeDatabaseChecks() {
         },
       }), async (query, run) => {
         const result = await run();
-        if (/^insert into "tax_filing_case_intake_command"/i.test(query.sql)) received = true;
+        if (writesIntakeCommand(query)) received = true;
         return result;
       });
       const outcome = await operation.done;
@@ -4748,14 +7509,42 @@ async function runAccountBrowser(args, startWorkspaceHost) {
   const { Browser, Page } = await import('../../../../docs/skills/taste/skills/taste-skill/scripts/lib/cdp.mjs');
 
   const app = fileURLToPath(new URL('../../', import.meta.url));
+  const guidedRuntime = await loadGuidedIntakeModels();
+  const { resolveGuidedIntakeReview, hasActiveGuidedUploadFailure } = guidedRuntime['intake-review-model'];
+  const practiceIntakeReviewPath = '/api/account/practice-intake-review';
+  const intakeDocumentsPath = '/api/account/intake/documents';
   const repository = path.resolve(app, '../..');
   const fixtureFile = fileURLToPath(new URL('./client-account-fixture.tsx', import.meta.url));
   const outputRoot = path.join(repository, 'docs/output/.tmp/account-browser');
+  const scannerDemo = path.join(repository, 'docs/output/.tmp/w2-scan-demo-2026-11-15/site');
+  const scannerAssetPath = '/practice-w2-scanner/';
+  const jointPhotoSource = 'tests/browser/practice-joint-photos';
+  const jointPhotoAssetPath = '/practice-joint-photos/';
+  const jointViewportEvidence = `${jointPhotoAssetPath}viewport-evidence`;
   const { AbortSignal, Buffer, fetch } = globalThis;
   const caseId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const secondCaseId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
   const otherViewerCaseId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const selfEmploymentCaseId = '77777777-7777-4777-8777-777777777777';
+  let guidedIntakeCaseId = '99999999-9999-4999-8999-999999999999';
+  let databaseRun = null;
+  const jointChecklistCaseId = '88888888-8888-4888-8888-888888888888';
+  const jointIntakeCaseId = '66666666-6666-4666-8666-666666666666';
+  const jointCorrectionCaseId = '55555555-5555-4555-8555-555555555555';
+  const boundJointCaseIds = [jointIntakeCaseId, jointCorrectionCaseId];
+  const jointIntakeViewers = { primary: 'synthetic-joint-primary', spouse: 'synthetic-joint-spouse',
+    unrelated: 'synthetic-client-b', reviewer: 'synthetic-joint-reviewer', preparer: 'synthetic-joint-preparer' };
   const exactIntakePath = id => `/dashboard/tax-filing-cases/${id}/intake`;
+  const jointCaseRoute = locale => `/${locale}${exactIntakePath(caseId)}?practiceW2=joint#practice-joint-case`;
+  const jointChecklistRoute = locale => `/${locale}${exactIntakePath(jointChecklistCaseId)}`;
+  const jointStaffQueueRoute = '/staff/practice-w2';
+  const jointStaffWalkthroughPath = `${practiceJointWalkthroughPath}/staff`;
+  const jointCorrectionRolePath = '/practice-joint-correction/';
+  const jointCorrectionIntake = `/en${exactIntakePath(jointCorrectionCaseId)}`;
+  const jointCorrectionRoleDestinations = { spouse: jointCorrectionIntake, primary: jointCorrectionIntake,
+    reviewer: `/en${jointStaffQueueRoute}/${jointCorrectionCaseId}`, preparer: `/en${jointStaffQueueRoute}`, unrelated: jointCorrectionIntake };
+  const selfEmploymentRoute = locale => `/${locale}${exactIntakePath(selfEmploymentCaseId)}#practice-self-employment`;
+  const guidedIntakeRoute = locale => `/${locale}${exactIntakePath(guidedIntakeCaseId)}`;
   const exactConversationPath = id => `/dashboard/tax-filing-cases/${id}/conversation`;
   const conversationPath = exactConversationPath(caseId);
   const legacyConversationPath = `/account/tax-filing-cases/${caseId}/conversation`;
@@ -4790,7 +7579,7 @@ async function runAccountBrowser(args, startWorkspaceHost) {
     identity: await readJson(`message-catalogs/client-identity/${locale}.json`),
   };
 
-  async function hashes() {
+  async function hashes(includeScanner) {
     const names = ['src/app/globals.css', 'message-catalogs/en.json', 'message-catalogs/sw.json',
       'src/app/[locale]/(client)/account/intake/page.tsx',
       'src/app/[locale]/(client)/account/tax-filing-cases/[caseId]/conversation/page.tsx',
@@ -4803,16 +7592,69 @@ async function runAccountBrowser(args, startWorkspaceHost) {
       'src/features/tax-filing-cases/client-routes.ts', 'src/features/tax-filing-cases/client-conversation.css',
       'src/features/tax-filing-cases/client-conversation.tsx', 'src/lib/route-identifiers.ts',
       'tests/browser/client-account-fixture.tsx', 'tests/browser/account.test.mjs',
-      'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs'];
+      'tests/browser/auth-session-fixture.tsx', 'tests/browser/workspace-host.mjs', 'tests/browser/practice-w-2-storage-fixture.mjs',
+      'tests/browser/practice-joint-case-fixture.tsx', 'tests/browser/practice-joint-case-state-fixture.mjs',
+      'tests/browser/practice-self-employment-fixture.tsx', 'tests/browser/practice-self-employment-state-fixture.mjs',
+      'public/licenses/intake-chapters.json'];
+    for (const name of await readdir(path.join(app, 'public/images/intake-chapters'))) {
+      names.push(path.join('public/images/intake-chapters', name));
+    }
+    if (databaseRun) names.push('tests/database/tax-filing-case-intake-fixture.mjs', 'tests/database/runtime.mjs',
+      'tests/database/fixture.mjs', 'tests/database/migration-prefix.mjs',
+      'src/database/tax-filing-case-guided-intake.ts', 'migrations/drafts/tax-filing-case-guided-intake.sql',
+      ...['intake', 'intake-guided', 'intake-handler', 'intake-admission', 'request', 'transactions', 'session-access',
+        'creation'].map(name => 'src/server/tax-filing-cases/' + name + '.ts'),
+      ...['current-session', 'session-access', 'options', 'session-references', 'transaction-scope', 'logout',
+        'session-policy', 'account-session-policy', 'own-account'].map(name => 'src/server/authentication/' + name + '.ts'));
     for (const folder of sourceFolders) for (const name of await readdir(path.join(app, folder), { recursive: true })) {
       if (/\.(?:tsx?|json|css)$/.test(name)) names.push(path.join(folder, name));
+    }
+    if (includeScanner) {
+      for (const name of await readdir(path.join(app, jointPhotoSource))) names.push(path.join(jointPhotoSource, name));
+      for (const name of await readdir(scannerDemo, { recursive: true })) {
+        if (/\.(?:m?js|wasm|ort|jpg)$/.test(name)) names.push(path.relative(app, path.join(scannerDemo, name)));
+      }
     }
     return Object.fromEntries(await Promise.all(names.map(async name => [name,
       createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
   }
 
-  async function prepare({ temporaryDirectory, appDirectory, publicOrigin }, useRecoverySignIn) {
-    await symlink(path.join(app, 'public'), path.join(temporaryDirectory, 'public'), 'dir');
+  async function prepare({ temporaryDirectory, appDirectory, publicOrigin }, useRecoverySignIn, practiceRelay, publicFilesLinked = false) {
+    const publicFiles = path.join(temporaryDirectory, 'public');
+    const withScannerObserver = practiceRelay && !practiceRelay.interactivePreview;
+    const withJointViewportCheck = practiceRelay?.interactivePreview === 'joint';
+    const withJointCorrection = practiceRelay?.interactivePreview === 'joint-correction';
+    const withJointWalkthrough = !practiceRelay?.interactivePreview || withJointCorrection;
+    const jointCaseIds = withJointCorrection ? boundJointCaseIds : [jointIntakeCaseId];
+    if (useRecoverySignIn && !publicFilesLinked) {
+      // Stage the already pinned scanner and workers in the same temporary web app.
+      const scanner = path.join(publicFiles, scannerAssetPath);
+      await mkdir(scanner, { recursive: true });
+      const entries = await readdir(path.join(app, 'public'));
+      await Promise.all([
+        ...entries.map(name => symlink(path.join(app, 'public', name), path.join(publicFiles, name))),
+        ...['assets', 'corner-worker.mjs', 'enhance-worker.js'].map(name =>
+          cp(path.join(scannerDemo, name), path.join(scanner, name), { recursive: true })),
+        cp(path.join(app, jointPhotoSource), path.join(publicFiles, jointPhotoAssetPath), { recursive: true }),
+      ]);
+      if (withScannerObserver) {
+        await Promise.all([
+          ...['clean.jpg', 'challenge.jpg'].map(name => cp(path.join(scannerDemo, 'photos', name), path.join(scanner, name))),
+          writeFile(path.join(scanner, 'emulators.js'), `void (${exercisePracticeScanner.toString()})(${JSON.stringify(scannerAssetPath)});\n`),
+        ]);
+      }
+      if (withJointViewportCheck) {
+        await Promise.all([
+          writeFile(path.join(publicFiles, jointPhotoAssetPath, 'viewport-check.js'),
+            `void (${exerciseJointViewport.toString()})(${JSON.stringify(jointViewportEvidence)});\n`),
+          writeFile(path.join(publicFiles, jointPhotoAssetPath, 'camera-check.js'),
+            `void (${exerciseJointCamera.toString()})(${JSON.stringify(jointViewportEvidence + '?flow=camera')});\n`),
+        ]);
+      }
+      if (practiceRelay) publicOrigin = practiceRelay.origin;
+    } else if (!publicFilesLinked) {
+      await symlink(path.join(app, 'public'), publicFiles, 'dir');
+    }
     const client = path.join(appDirectory, '[locale]', '(client)');
     const account = path.join(client, 'account');
     const dashboard = path.join(client, 'dashboard');
@@ -4851,7 +7693,11 @@ import { getAuthenticationMessages } from ${source('features/authentication/mess
 async function selected(params: Promise<{locale:string}>) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return locale; }
 export default async function Layout({children,params}:{children:ReactNode;params:Promise<{locale:string}>}) {
   const locale=await selected(params);
-  return <ClientAccountFixtureLayout locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}>{children}</ClientAccountFixtureLayout>;
+  return <ClientAccountFixtureLayout locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}
+    ${useRecoverySignIn ? `${databaseRun?.questionsOnly ? '' : `guidedCasePath=${JSON.stringify(exactIntakePath(guidedIntakeCaseId))}`}
+      jointCasePath=${JSON.stringify(exactIntakePath(jointChecklistCaseId))}` : ''}
+    ${databaseRun?.questionsOnly || ['guided-intake','guided-loading'].includes(selection) ? 'questionsOnly' : ''}
+    ${practiceRelay?.interactivePreview === 'guided' ? 'guidedPreview' : ''}>{children}</ClientAccountFixtureLayout>;
 }
 `);
     await writeFile(path.join(account, 'page.tsx'), `import { notFound } from 'next/navigation';
@@ -4868,15 +7714,247 @@ export default async function LegacyIntake({params}:{params:Promise<{locale:stri
   redirect('/'+(await params).locale+clientIntakePath);
 }
 `);
-    const fixtureIntake = `import { notFound } from 'next/navigation';
+    // The exact joint preview has its layout even while Account withholds the route contents.
+    const jointShell = ':is([data-joint-preview] .client-account,.client-account:has([data-joint-compact]))';
+    const compactJointStyle = `
+${jointShell} .account-main > .account-heading { display: none; }
+[data-joint-preview] [data-account-skeleton="intake"], [data-joint-checklist-loading] {
+  position: static;
+  display: grid;
+  gap: .75rem;
+  overflow: clip;
+}
+[data-joint-preview] [data-account-skeleton="intake"] > .account-sheet { display: none; }
+:is([data-joint-preview] [data-account-skeleton="intake"], [data-joint-checklist-loading])::before {
+  content: "";
+  block-size: 4rem;
+  background: linear-gradient(var(--border),var(--border)) 0 .25rem / min(60%,17rem) 1.75rem no-repeat,
+    linear-gradient(var(--border),var(--border)) 0 2.625rem / min(45%,12rem) .875rem no-repeat;
+}
+:is([data-joint-preview] [data-account-skeleton="intake"], [data-joint-checklist-loading])::after {
+  content: "";
+  block-size: 16.5rem;
+  border-radius: .75rem;
+  background: linear-gradient(var(--muted),var(--muted)) left / calc((100% - .75rem) / 2) 100% no-repeat,
+    linear-gradient(var(--muted),var(--muted)) right / calc((100% - .75rem) / 2) 100% no-repeat;
+}
+[data-joint-compact] [data-joint-case] > .account-sheet { padding-block-start: 1rem; }
+[data-joint-case]:has([data-joint-review-layout]) {
+  --joint-window-tone: light-dark(#eae0f2, #2b2036);
+  position: relative;
+  isolation: isolate;
+  border-radius: 1.125rem;
+  background: var(--joint-window-tone);
+  padding: clamp(1.125rem, 2.5vw, 1.5rem);
+}
+[data-joint-case]:has([data-joint-review-layout])::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 0 38%;
+  border-start-end-radius: inherit;
+  border-end-end-radius: inherit;
+  background: linear-gradient(90deg, var(--joint-window-tone), transparent 43%),
+    linear-gradient(0deg, rgb(34 22 41 / .28), transparent 50%), url("${jointPhotoAssetPath}household.jpg") center 46% / cover no-repeat;
+}
+[data-guided-documents] [data-joint-case]:has([data-joint-review-layout])::before {
+  background-image: linear-gradient(90deg, var(--joint-window-tone), transparent 43%),
+    linear-gradient(0deg, rgb(34 22 41 / .28), transparent 50%), url('/images/client-dashboard/neighborhood-moments/documents-576.webp');
+}
+[data-joint-case] > .account-heading { margin-block-end: .875rem; }
+[data-joint-case] > .account-heading h1 {
+  max-inline-size: 14ch;
+  margin-block-start: .35rem;
+  font-size: clamp(1.875rem, 4.1vw, 3rem);
+  line-height: 1.02;
+  letter-spacing: -.052em;
+}
+[data-joint-case] > .account-heading [data-joint-tax-year] { margin-block-start: 0; font-size: .875rem; font-weight: 600; }
+[data-joint-case] > .account-heading [data-joint-intro] { max-inline-size: 34ch; font-size: 1rem; line-height: 1.4; }
+[data-joint-document-icon] {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 2rem;
+  block-size: 2.25rem;
+  border-radius: .5rem;
+  background: var(--secondary);
+  color: var(--primary);
+}
+[data-joint-review-layout] { display: grid; gap: .75rem; }
+[data-joint-case] > .account-sheet:has([data-joint-review-layout]) { padding: 0; background: none; }
+[data-joint-checklist-column], [data-joint-photo-tips] {
+  min-inline-size: 0;
+  border: 1px solid var(--border);
+  border-radius: .875rem;
+  background: var(--muted);
+  box-shadow: 0 .65rem 1.5rem rgb(41 20 56 / .13);
+}
+[data-joint-checklist-column] { align-content: start; padding: .75rem; }
+[data-joint-checklist-heading] { font-size: 1.0625rem; line-height: 1.25; }
+[data-joint-checklist-footer] { justify-content: space-between; }
+[data-joint-photo-tips] { padding: 0 .75rem .75rem; }
+[data-joint-photo-gallery] { display: grid; gap: .5rem; }
+[data-joint-photo-figure] {
+  display: grid;
+  grid-template-columns: minmax(0, 6rem) minmax(0, 1fr);
+  gap: .75rem;
+  align-items: center;
+}
+[data-joint-tip-image] { inline-size: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: .5rem; }
+[data-joint-tip-caption] { display: grid; gap: .25rem; }
+[data-joint-tip-controls] { justify-content: end; }
+[data-joint-tip-controls] button { color: var(--primary); }
+@media (min-width: 42.01rem) {
+  [data-joint-review-layout] { grid-template-columns: minmax(0, 1.15fr) minmax(0, .85fr); align-items: end; gap: 1.25rem; }
+  [data-joint-inline-uploads] :is([data-joint-w2-help], [data-joint-practice]) {
+    max-inline-size: min(58%, 32rem);
+    padding-inline: .75rem;
+    border-radius: .625rem;
+    background: var(--muted);
+  }
+}
+@media (max-width: 42rem) {
+  [data-joint-case]:has([data-joint-review-layout]) { padding: 0; background: transparent; }
+  [data-joint-case]:has([data-joint-review-layout])::before {
+    position: static;
+    display: block;
+    block-size: clamp(3.75rem, 21vw, 6rem);
+    margin-block-end: .5rem;
+    border-radius: .75rem;
+    background: linear-gradient(0deg, rgb(34 22 41 / .28), transparent 70%),
+      url("${jointPhotoAssetPath}household.jpg") 52% 24% / cover no-repeat;
+  }
+  ${jointShell} .account-main:has(> .account-session [data-client-session-toolbar]:not([data-client-session-warning])) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+  }
+  ${jointShell} .account-main:has(> .account-session [data-client-session-toolbar]:not([data-client-session-warning])) > .account-content { grid-column: 1 / -1; }
+  ${jointShell} .account-main:has(> .account-session [data-client-session-toolbar]:not([data-client-session-warning])) > .account-session { grid-column: 2; grid-row: 1; }
+  ${jointShell} .account-main:has(> .account-session [data-client-session-toolbar]:not([data-client-session-warning])) > .account-back-link { grid-column: 1; grid-row: 1; }
+  ${jointShell} [data-client-session-toolbar]:not([data-client-session-warning]) .client-session-warning-copy,
+  ${jointShell} [data-client-session-toolbar]:not([data-client-session-warning]) .client-session-actions > [data-reserved]:not([data-client-session-lock]) { display: none; }
+  ${jointShell} .account-main { padding: .625rem .75rem 1rem; }
+  ${jointShell} .account-main > :is(.account-session, .account-back-link) { margin-block-end: .375rem; }
+  :is([data-joint-preview] [data-account-skeleton="intake"], [data-joint-checklist-loading])::before {
+    block-size: 2.875rem;
+    background-position: 0 .25rem, 0 1.875rem;
+  }
+  :is([data-joint-preview] [data-account-skeleton="intake"], [data-joint-checklist-loading])::after {
+    block-size: 17rem;
+    background: var(--muted);
+  }
+  [data-joint-compact] [data-joint-case] > .account-heading { margin-block-end: .5rem; }
+  [data-joint-compact] [data-joint-case] > .account-heading h1 { max-inline-size: none; font-size: clamp(1.625rem, 7vw, 2rem); }
+  [data-joint-compact] [data-joint-case] > .account-heading p { margin-block-start: .25rem; font-size: .875rem; line-height: 1.3; }
+  [data-joint-case] > .account-heading [data-joint-tax-year] { font-size: .8125rem; }
+  [data-joint-compact] [data-joint-case] > .account-sheet { padding: .875rem; }
+  [data-joint-compact] [data-joint-case] > .account-sheet:has([data-joint-review-layout]) {
+    padding: 0;
+    background: transparent;
+  }
+  [data-joint-document-icon] { inline-size: 1.5rem; block-size: 1.75rem; }
+  [data-joint-review-layout] { gap: .5rem; }
+  [data-joint-checklist-column] { padding: .625rem; }
+  [data-joint-checklist-column] [data-joint-checklist-footer] { flex-wrap: nowrap; align-items: center; gap: .375rem; }
+  [data-joint-checklist-footer] [data-joint-sample-only] { font-size: .8125rem; line-height: 1.25; }
+  [data-joint-checklist-footer] button { flex-shrink: 0; padding-inline: .625rem; }
+  [data-joint-photo-tips] { position: relative; padding-inline: .625rem; padding-block-end: .5rem; }
+  [data-joint-photo-tips-toggle] { inline-size: fit-content; max-inline-size: calc(100% - 8.25rem); }
+  [data-joint-photo-figure] { grid-template-columns: 4rem minmax(0, 1fr); gap: .5rem; }
+  [data-joint-tip-caption] { gap: .125rem; font-size: .875rem; line-height: 1.2; }
+  [data-joint-tip-caption] p + p { font-size: .8125rem; line-height: 1.2; }
+  [data-joint-tip-controls] { position: absolute; inset-block-start: 0; inset-inline-end: .25rem; gap: .25rem; }
+}
+@media (max-width: 42rem) and (max-height: 39rem) {
+  [data-joint-case]:has([data-joint-review-layout])::before { block-size: 2.75rem; margin-block-end: .375rem; }
+  [data-joint-compact] [data-joint-case] > .account-heading { margin-block-end: .375rem; }
+  [data-joint-checklist-column] { padding: .5rem; gap: .375rem; }
+  [data-joint-checklist-footer] { margin: 0; }
+}
+@media (forced-colors: active) {
+  [data-joint-case]:has([data-joint-review-layout])::before { display: none; }
+}
+@media (min-width: 80rem) {
+  ${jointShell} .account-main:has([data-joint-review-layout],[data-joint-checklist-loading],[data-account-skeleton="intake"]) { max-width: 70rem; }
+}
+
+
+`;
+    const fixtureIntake = withPractice => `import { notFound } from 'next/navigation';
 import { ClientIntakePage } from ${source('features/client-account/intake-page')};
 import { intakeLabels } from ${source('features/client-account/labels')};
-export async function generateMetadata({params}:{params:Promise<{locale:string}>}) { const {locale}=await params; if(locale!=='en'&&locale!=='sw') notFound(); return {...intakeLabels[locale].Metadata, robots:{index:false,follow:false}}; }
-export default async function Page({searchParams}:{searchParams:Promise<{identityReview?:string}>}){
-  return <ClientIntakePage showIdentityReview={(await searchParams).identityReview === 'preview'} />;
+${withPractice ? `import CaseIntakePage from ${JSON.stringify(path.join(app, 'src/app/[locale]/(client)/dashboard/tax-filing-cases/[caseId]/intake/page'))};
+import { IntakeDocumentsProvider, JointCaseDocumentsProvider } from ${source('features/client-account/case-intake-content')};` : ''}
+${withPractice ? `import { PracticeW2Fixture } from ${fixtureImport};` : ''}
+${withPractice ? `import { AdmittedPracticeJointCaseFixture, PracticeGuidedIntakeProvider } from ${JSON.stringify(path.join(app, 'tests/browser/practice-joint-case-fixture.tsx'))};` : ''}
+${withPractice ? `import { PracticeSelfEmploymentFixture } from ${JSON.stringify(path.join(app, 'tests/browser/practice-self-employment-fixture.tsx'))};` : ''}
+${withPractice && (withScannerObserver || withJointViewportCheck) ? "import Script from 'next/script';" : ''}
+export async function generateMetadata({params}:{params:Promise<{locale:string;caseId?:string}>}) {
+  const {locale,caseId}=await params;
+  if(locale!=='en'&&locale!=='sw') notFound();
+  return {...intakeLabels[locale].Metadata,
+    ${withPractice ? `...(${JSON.stringify([jointChecklistCaseId, ...jointCaseIds])}.includes(caseId ?? '') ? {title:locale === 'en' ? 'Document checklist | Jambo Finance' : 'Orodha ya nyaraka | Jambo Finance'} : {}),` : ''}
+    robots:{index:false,follow:false}};
+}
+export default async function Page({params,searchParams}:{params:Promise<{caseId?:string;locale:'en'|'sw'}>;searchParams:Promise<{identityReview?:string;practiceW2?:string;practiceViewport?:string}>}){
+  const query = await searchParams;
+  ${withPractice ? `const location = await params;
+  if (location.caseId === ${JSON.stringify(guidedIntakeCaseId)}) {
+    ${databaseRun?.automaticReceipts ? `return <IntakeDocumentsProvider apiPath=${JSON.stringify(intakeDocumentsPath)} practiceControls>
+      <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />
+    </IntakeDocumentsProvider>;` : databaseRun?.questionsOnly ? 'return <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />;' : ''}
+    return <PracticeGuidedIntakeProvider apiPath=${JSON.stringify(practiceJointCasePath)} reviewPath=${JSON.stringify(practiceIntakeReviewPath)}
+      caseId={location.caseId} locale={location.locale}>
+      <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId})} />
+    </PracticeGuidedIntakeProvider>;
+  }
+  const sessionBound = ${JSON.stringify(jointCaseIds)}.includes(location.caseId ?? '');
+  if (sessionBound || location.caseId === ${JSON.stringify(jointChecklistCaseId)}
+    || (query.practiceW2 === 'joint' && location.caseId === ${JSON.stringify(caseId)})) {
+    const documents = <div data-joint-compact>
+      <AdmittedPracticeJointCaseFixture apiPath=${JSON.stringify(practiceJointCasePath)} caseId={location.caseId!} locale={location.locale}
+        sessionBound={sessionBound}
+        ${withJointWalkthrough ? `walkthroughApiPath={${withJointCorrection
+          ? `location.caseId === ${JSON.stringify(jointCorrectionCaseId)}` : '!sessionBound'}
+          ? ${JSON.stringify(practiceJointWalkthroughPath)} : undefined}` : ''} />
+      ${withJointViewportCheck ? `{query.practiceViewport === 'check' && <Script src=${JSON.stringify(jointPhotoAssetPath + 'viewport-check.js')} strategy='afterInteractive' />}
+      {query.practiceViewport === 'camera' && <Script src=${JSON.stringify(jointPhotoAssetPath + 'camera-check.js')} strategy='afterInteractive' />}` : ''}
+    </div>;
+    if (location.caseId === ${JSON.stringify(caseId)}) return documents;
+    return <JointCaseDocumentsProvider caseId={location.caseId!} content={documents}>
+      <CaseIntakePage params={Promise.resolve({...location, caseId:location.caseId!})} />
+    </JointCaseDocumentsProvider>;
+  }` : ''}
+  return <><ClientIntakePage showIdentityReview={query.identityReview === 'preview'}
+    ${withPractice ? `documentStep={location.caseId === ${JSON.stringify(selfEmploymentCaseId)}
+      ? <PracticeSelfEmploymentFixture apiPath=${JSON.stringify(practiceSelfEmploymentPath)} caseId={location.caseId} locale={location.locale} />
+      : query.practiceW2 === 'preview' ? <PracticeW2Fixture scannerAssetPath=${JSON.stringify(scannerAssetPath)} uploadPath=${JSON.stringify(practiceW2UploadPath)} /> : undefined}` : ''} />
+    ${withPractice && withScannerObserver ? `
+      {query.practiceW2 === 'preview' && <Script src=${JSON.stringify(scannerAssetPath + 'emulators.js')} strategy='afterInteractive' />}` : ''}</>;
 }
 `;
-    await Promise.all(intakeFolders.map(folder => writeFile(path.join(folder, 'page.tsx'), fixtureIntake)));
+    await Promise.all(intakeFolders.map((folder, index) =>
+      writeFile(path.join(folder, 'page.tsx'), fixtureIntake(useRecoverySignIn && index === 1))));
+    if (useRecoverySignIn && withJointWalkthrough) {
+      const queue = path.join(appDirectory, '[locale]', jointStaffQueueRoute);
+      const review = path.join(queue, '[caseId]');
+      const staffPracticeCaseId = withJointCorrection ? jointCorrectionCaseId : jointChecklistCaseId;
+      await mkdir(review, { recursive: true });
+      for (const [folder, view] of [[queue, 'queue'], [review, 'review']]) {
+        await writeFile(path.join(folder, 'page.tsx'), `import { notFound } from 'next/navigation';
+import { PracticeJointStaffFixture } from ${fixtureImport};
+export default async function Page({params}:{params:Promise<{locale:string;caseId?:string}>}){
+  const {locale,caseId}=await params;
+  if(locale!=='en'&&locale!=='sw') notFound();
+  ${withJointCorrection ? `if(caseId && caseId !== ${JSON.stringify(staffPracticeCaseId)}) notFound();` : ''}
+  return <PracticeJointStaffFixture locale={locale} view='${view}' caseId={caseId ?? ${JSON.stringify(staffPracticeCaseId)}}
+    apiPath=${JSON.stringify(jointStaffWalkthroughPath)} />;
+}
+`);
+      }
+    }
     for (const destination of ['sign-in', 'forgot-password']) {
       if (destination === 'sign-in' && useRecoverySignIn) continue;
       const folder = path.join(appDirectory, '[locale]', destination);
@@ -4914,26 +7992,53 @@ export default function Page(){return <SyntheticDestination destination='public-
     const css = await readFile(path.join(appDirectory, 'review.css'), 'utf8');
     const sources = ['client-account', 'account-settings', 'client-dashboard', 'client-identity'];
     await writeFile(path.join(appDirectory, 'review.css'), css + '\n' + sources.map(name =>
-      `@source ${JSON.stringify(path.join(app, 'src/features', name))};\n`).join(''));
+      `@source ${JSON.stringify(path.join(app, 'src/features', name))};\n`).join('') + (useRecoverySignIn ? compactJointStyle : ''));
   }
 
-  function backend({ recoverySignIn = false } = {}) {
+  function backend({ recoverySignIn = false, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor,
+    jointSessionId } = {}) {
     const started = Date.now();
-    const state = { viewer: 'synthetic-client-a', email: 'client@example.invalid', policy: 'client', active: true, locked: false, lastActivity: started,
-      policyRevision: 1, draft: true, extraDraft: false, revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null },
+    const guidedCase = jointCase?.caseId === guidedIntakeCaseId;
+    const jointCorrection = jointCase?.caseId === jointCorrectionCaseId;
+    const boundJointCase = boundJointCaseIds.includes(jointCase?.caseId);
+    const correctionStaff = jointCorrection && ['reviewer', 'preparer'].includes(jointViewer);
+    const state = { viewer: jointIntakeViewers[jointIntakeActor] ?? 'synthetic-client-a',
+      email: jointIntakeActor ? `${jointIntakeActor}@example.invalid` : 'client@example.invalid',
+      policy: correctionStaff ? 'staff' : 'client', active: true, locked: false, lastActivity: started,
+      policyRevision: 1, draft: !guidedCase || Boolean(databaseRun), extraDraft: false,
+      revision: databaseRun?.saved?.revision ?? 0,
+      answers: databaseRun?.saved ? globalThis.structuredClone(databaseRun.saved.answers) : { filingStatus: null, residenceState: null, dependentCount: null },
       nextCreate: 'normal', nextSave: 'normal', nextSignOut: 'normal', failNextStatus: false, denyStatus: false, identitySchemaAvailable: true,
       dialogDecision: false, profileGate: null, dashboardGate: null, activityGate: null, passkeysGate: null,
-      draftOpenGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
+      draftOpenGate: null, jointSnapshotGate: null, saveGate: null, identityGate: null, passwordResetGate: null,
       passwordResetResponse: { status: 200, value: { status: true } }, expired: null,
-      nativeSession: 'synthetic-native-session', signInId, pendingViewer: null, conversationMessageCount: 24 };
+      nativeSession: databaseRun?.backend.sessionId ?? jointSessionId ?? (jointIntakeActor ? randomUUID() : 'synthetic-native-session'),
+      signInId, pendingViewer: null, conversationMessageCount: 24, jointIdentityApproved: true,
+      reviewConsentAccepted: false, reviewFileChecks: {}, nextReviewSend: 'normal', reviewDelayMs: 0, nextReviewFailure: false,
+      practiceUploadApproved: false, practiceUploadFailure: null, practiceUploadGate: null };
+    const jointActor = guidedCase ? 'primary' : jointIntakeActor;
+    const jointBinding = jointActor === 'primary' || jointActor === 'spouse'
+      ? { actor: jointActor, userId: state.viewer, sessionId: state.nativeSession } : null;
+    const hasJointBinding = () => jointBinding && jointBinding.userId === state.viewer && jointBinding.sessionId === state.nativeSession;
     const calls = [], activityBodies = [], createBodies = [], saveBodies = [], conversationReads = [], passwordResetRequests = [], receipts = new Map();
+    const reviewReads = [], reviewSendBodies = [], reviewSubmissions = [];
+    const practiceUploads = [];
+    const canonical = value => JSON.stringify(value, (_key, entry) => entry && !Array.isArray(entry) && typeof entry === 'object'
+      ? Object.fromEntries(Object.entries(entry).toSorted(([a], [b]) => a.localeCompare(b))) : entry);
+    const projectReviewFiles = snapshot => snapshot.items.map(({ versionId, receipt, kind, owner, uploadedBy,
+      formNumber, part, caption, contentType, source }) => ({ versionId, receipt: { ...receipt }, kind, owner, uploadedBy,
+      formNumber, part, caption, contentType, ...(source ? { source: { ...source } } : {}) }));
     const intake = (taxFilingCaseId = caseId) => {
-      const record = taxFilingCaseId === otherViewerCaseId || recoverySignIn && taxFilingCaseId === caseId
-        ? { revision: 0, answers: { filingStatus: null, residenceState: null, dependentCount: null } } : state;
+      const isJointCase = !guidedCase && jointCase?.caseId === taxFilingCaseId;
+      const record = taxFilingCaseId === otherViewerCaseId || isJointCase || recoverySignIn && taxFilingCaseId === caseId
+        ? { revision: 0, answers: { filingStatus: isJointCase ? 'marriedFilingJointly' : null,
+          residenceState: null, dependentCount: null } } : state;
       return { taxFilingCaseId, taxYear: 2026, revision: record.revision,
-        answers: { ...record.answers }, updatedAt: new Date(started + record.revision * 1000).toISOString() };
+        answers: { ...record.answers }, updatedAt: new Date(started + record.revision * 1000).toISOString(),
+        ...(guidedCase && taxFilingCaseId === guidedIntakeCaseId ? { documentReceipts: projectReviewFiles(jointCase.snapshot(jointBinding)) } : {}) };
     };
     function policy() {
+      if (state.nativePolicy) return state.nativePolicy;
       if (!state.active) return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
         signInId: null, revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
       const idle = state.lastActivity + (state.policy === 'staff' ? 300_000 : 900_000);
@@ -4949,8 +8054,10 @@ export default function Page(){return <SyntheticDestination destination='public-
         security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: true }, session };
     }
     function drafts() {
-      if (state.viewer === 'synthetic-client-b') {
-        const { taxFilingCaseId, taxYear, revision, updatedAt } = intake(otherViewerCaseId);
+      const customCaseId = jointCase?.caseId ?? (selfEmployment ? selfEmploymentCaseId : null);
+      if (state.viewer === 'synthetic-client-b' || customCaseId && state.draft) {
+        const id = state.viewer === 'synthetic-client-b' ? otherViewerCaseId : customCaseId;
+        const { taxFilingCaseId, taxYear, revision, updatedAt } = intake(id);
         return [{ taxFilingCaseId, taxYear, revision, updatedAt }];
       }
       if (!state.draft) return [];
@@ -4969,8 +8076,300 @@ export default function Page(){return <SyntheticDestination destination='public-
     async function handle(request) {
       const url = new URL(request.url);
       const input = request.postData ? JSON.parse(request.postData) : null;
-      calls.push({ path: url.pathname, method: request.method, operation: input?.operation ?? null });
+      const call = { path: url.pathname, method: request.method, operation: input?.operation ?? null };
+      calls.push(call);
       const reply = (value, status = 200) => ({ value, status });
+      if (databaseRun && guidedCase) {
+        const action = { '/api/account/session/status': 'status', '/api/account/session/activity': 'activity',
+          '/api/account/session/lock': 'lock' }[url.pathname];
+        const native = await databaseRun.backend.session(action ?? 'status', action ? input : undefined);
+        native.headers = native.headers.filter(({ name }) => !['content-type', 'cache-control'].includes(name.toLowerCase()));
+        call.nativeStatus = native.status;
+        call.nativeReason = native.value.reason ?? native.value.code ?? null;
+        if (native.status === 200) state.nativePolicy = native.value;
+        if (action) {
+          if (action === 'activity') activityBodies.push(input);
+          return native;
+        }
+        if (native.status !== 200) return native;
+      }
+      if (databaseRun && guidedCase && ['/api/account/intake', practiceIntakeReviewPath].includes(url.pathname)) {
+        const operation = input?.operation;
+        if (operation === 'complete-practice-checks' && url.pathname === practiceIntakeReviewPath) {
+          if (request.method !== 'POST' || input?.input?.taxFilingCaseId !== guidedIntakeCaseId
+            || Object.keys(input).length !== 2 || Object.keys(input.input).length !== 1) return reply({ code: 'INVALID_REQUEST' }, 400);
+          const review = await databaseRun.backend.request('review', input.input);
+          if (review.status !== 200) return review;
+          databaseRun.checks = { consentAccepted: true,
+            fileChecks: Object.fromEntries(review.value.data.files.map(file => [file.versionId, 'simulated-safe'])) };
+          return reply({ data: { completed: true, mode: 'local-rehearsal' } });
+        }
+        const result = await databaseRun.backend.request(operation, input?.input);
+        const saved = result.value.data?.intake ?? result.value.data?.draft?.intake;
+        if (saved) {
+          state.draft = true;
+          state.revision = saved.revision;
+          state.answers = globalThis.structuredClone(saved.answers);
+          databaseRun.saved = globalThis.structuredClone(saved);
+          if (databaseRun.questionsOnly && operation === 'create-or-resume') {
+            guidedIntakeCaseId = saved.taxFilingCaseId;
+            databaseRun.documents.caseId = guidedIntakeCaseId;
+          }
+        }
+        databaseRun.requests.push({ operation, input: globalThis.structuredClone(input?.input), status: result.status });
+        if (operation === 'save') {
+          saveBodies.push(request.postData);
+          if (databaseRun.dropNextSave && result.status === 200) {
+            databaseRun.dropNextSave = false;
+            return { fail: true };
+          }
+        }
+        return { ...result, headers: result.headers.filter(({ name }) => !['content-type', 'cache-control'].includes(name.toLowerCase())) };
+      }
+      if (url.pathname === practiceIntakeReviewPath) {
+        const allowed = () => guidedCase && state.draft && policy().state === 'active' && hasJointBinding()
+          && input?.input?.taxFilingCaseId === guidedIntakeCaseId;
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        if (request.method !== 'POST' || origin !== url.origin || !allowed()) return reply({ code: 'FORBIDDEN' }, 403);
+        const keys = (value, expected) => value && typeof value === 'object' && !Array.isArray(value)
+          && Object.keys(value).toSorted().join(',') === expected.toSorted().join(',');
+        const makeReview = async () => {
+          const revision = state.revision, answers = structuredClone(state.answers);
+          const snapshot = jointCase.snapshot(jointBinding), files = projectReviewFiles(snapshot);
+          const before = canonical({ revision, answers, snapshot, checks: state.reviewFileChecks, consent: state.reviewConsentAccepted });
+          const requestIds = [...new Set(calls.filter(call => call.jointUpload).map(call => call.jointUpload.requestId))];
+          const verified = new Set();
+          for (const requestId of requestIds) {
+            let stored;
+            try { stored = await jointCase.read(requestId); } catch { continue; }
+            const file = files.find(file => file.versionId === stored.receipt.versionId);
+            if (!file) continue;
+            if (canonical(file.receipt) !== canonical(stored.receipt)
+              || stored.bytes.length !== file.receipt.sizeBytes
+              || createHash('sha256').update(stored.bytes).digest('hex') !== file.receipt.sha256
+              || canonical(file.source ?? null) !== canonical(stored.source ?? null)) throw new Error('INTAKE_UNAVAILABLE');
+            verified.add(file.versionId);
+          }
+          if (verified.size !== files.length) throw new Error('INTAKE_UNAVAILABLE');
+          if (!allowed()) throw new Error('FORBIDDEN');
+          if (before !== canonical({ revision: state.revision, answers: state.answers, snapshot: jointCase.snapshot(jointBinding),
+            checks: state.reviewFileChecks, consent: state.reviewConsentAccepted })) throw new Error('INTAKE_CHANGED');
+          const checks = { identityApproved: state.jointIdentityApproved, consentAccepted: state.reviewConsentAccepted,
+            fileChecks: { ...state.reviewFileChecks }, failedUpload: hasActiveGuidedUploadFailure(answers, snapshot.failedUpload) };
+          const resolved = resolveGuidedIntakeReview({ intake: { answers }, files, checks });
+          const reviewToken = createHash('sha256').update(canonical({ caseId: guidedIntakeCaseId, revision, answers, files, checks, ...resolved })).digest('hex');
+          const confirmation = reviewSubmissions.findLast(entry => entry.viewerUserId === state.viewer
+            && entry.confirmation.reviewToken === reviewToken)?.confirmation ?? null;
+          return { viewerUserId: state.viewer, taxFilingCaseId: guidedIntakeCaseId, taxYear: 2026, revision, answers,
+            reviewToken, files, ...resolved, confirmation: confirmation ? { ...confirmation } : null };
+        };
+        try {
+          if (['review', 'complete-practice-checks'].includes(input.operation)) {
+            if (!keys(input, ['operation', 'input']) || !keys(input.input, ['taxFilingCaseId'])) return reply({ code: 'INVALID_REQUEST' }, 400);
+            if (state.reviewDelayMs) await delay(state.reviewDelayMs);
+            if (state.nextReviewFailure) {
+              const status = state.nextReviewFailure === 403 ? 403 : 503;
+              state.nextReviewFailure = false;
+              return reply({ code: status === 403 ? 'FORBIDDEN' : 'INTAKE_UNAVAILABLE' }, status);
+            }
+            const review = await makeReview();
+            if (input.operation === 'complete-practice-checks') {
+              // This fixture deliberately simulates consent and byte-check completion; it performs no malware scan.
+              state.reviewConsentAccepted = true;
+              state.reviewFileChecks = Object.fromEntries(review.files.map(file => [file.versionId, 'simulated-safe']));
+              return reply({ data: { completed: true, mode: 'local-rehearsal' } });
+            }
+            reviewReads.push(structuredClone(review));
+            return reply({ data: review });
+          }
+          if (input.operation !== 'send-review' || !keys(input, ['operation', 'input'])
+            || !keys(input.input, ['taxFilingCaseId', 'expectedRevision', 'reviewToken', 'requestId', 'confirmed'])
+            || !Number.isInteger(input.input.expectedRevision) || input.input.expectedRevision < 0
+            || !/^[0-9a-f]{64}$/.test(input.input.reviewToken ?? '')
+            || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.input.requestId ?? '')
+            || input.input.confirmed !== true) return reply({ code: 'INVALID_REQUEST' }, 400);
+          reviewSendBodies.push(structuredClone(input.input));
+          const fingerprint = canonical(input.input), prior = reviewSubmissions.find(entry => entry.confirmation.requestId === input.input.requestId);
+          if (prior) return prior.viewerUserId !== state.viewer ? reply({ code: 'FORBIDDEN' }, 403)
+            : prior.fingerprint !== fingerprint ? reply({ code: 'REQUEST_KEY_REUSED' }, 409)
+              : reply({ data: { viewerUserId: state.viewer, confirmation: { ...prior.confirmation } } });
+          const review = await makeReview();
+          if (review.revision !== input.input.expectedRevision || review.reviewToken !== input.input.reviewToken
+            || review.gates.some(gate => gate.status !== 'ready') || review.requirements.some(requirement => requirement.status !== 'complete')
+            || reviewSubmissions.some(entry => entry.confirmation.reviewToken === review.reviewToken)) return reply({ code: 'INTAKE_CHANGED' }, 409);
+          const confirmation = { id: randomUUID(), requestId: input.input.requestId, taxFilingCaseId: guidedIntakeCaseId,
+            revision: review.revision, reviewToken: review.reviewToken, sentAt: new Date().toISOString(), mode: 'local-rehearsal', caseStatus: 'DRAFT' };
+          reviewSubmissions.push(structuredClone({ viewerUserId: state.viewer, fingerprint, confirmation, review }));
+          if (state.nextReviewSend === 'commit-unconfirmed') {
+            state.nextReviewSend = 'normal';
+            return reply({ code: 'INTAKE_UNAVAILABLE' }, 503);
+          }
+          return reply({ data: { viewerUserId: state.viewer, confirmation } });
+        } catch (error) {
+          return reply({ code: ['FORBIDDEN', 'INTAKE_CHANGED'].includes(error.message) ? error.message : 'INTAKE_UNAVAILABLE' },
+            error.message === 'FORBIDDEN' ? 403 : error.message === 'INTAKE_CHANGED' ? 409 : 503);
+        }
+      }
+      if (url.pathname === practiceSelfEmploymentPath) {
+        if (!selfEmployment) return reply({ code: 'NOT_FOUND' }, 404);
+        if (policy().state !== 'active' || state.viewer !== 'synthetic-client-a' || !state.draft) {
+          return reply({ code: 'SELF_EMPLOYMENT_PRACTICE_UNAVAILABLE' }, 403);
+        }
+        if (request.method === 'GET' && url.searchParams.get('caseId') === selfEmploymentCaseId) {
+          return reply(await selfEmployment.snapshot());
+        }
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        if (request.method !== 'POST' || origin !== url.origin) return reply({ code: 'SELF_EMPLOYMENT_PRACTICE_UNAVAILABLE' }, 403);
+        return selfEmployment.handle(input);
+      }
+      if ([practiceJointWalkthroughPath, jointStaffWalkthroughPath].includes(url.pathname)) {
+        const unavailable = () => reply({ code: 'JOINT_PRACTICE_UNAVAILABLE' }, 403);
+        if (!jointCase || !jointViewer || policy().state !== 'active') return unavailable();
+        const staff = url.pathname === jointStaffWalkthroughPath;
+        if (staff ? !['reviewer', 'preparer'].includes(jointViewer)
+          : !state.draft || (jointCorrection ? !hasJointBinding() || !state.jointIdentityApproved
+            : jointViewer !== 'primary' || state.viewer !== 'synthetic-client-a')) return unavailable();
+        if (request.method === 'GET') {
+          const operation = url.searchParams.get('operation');
+          if (!['case', 'file', 'queue'].includes(operation)) return unavailable();
+          if (jointCorrection && !staff && operation !== 'case') return unavailable();
+          return jointCase.walkthrough(jointViewer, { operation, caseId: url.searchParams.get('caseId'),
+            versionId: url.searchParams.get('versionId') ?? undefined });
+        }
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        if (request.method !== 'POST' || origin !== url.origin) return unavailable();
+        if (jointCorrection && !staff && (jointViewer !== 'primary' || input?.operation !== 'handoff')) return unavailable();
+        return jointCase.walkthrough(jointViewer, input);
+      }
+      if (url.pathname === (databaseRun?.automaticReceipts ? intakeDocumentsPath : practiceJointCasePath)) {
+        if (!jointCase) return reply({ code: 'NOT_FOUND' }, 404);
+        const unavailable = () => reply({ code: 'JOINT_PRACTICE_UNAVAILABLE' }, 403);
+        const exactParticipant = boundJointCase || guidedCase;
+        const allowed = () => policy().state === 'active' && state.draft && (exactParticipant
+          ? hasJointBinding() && url.searchParams.get('caseId') === jointCase.caseId && state.jointIdentityApproved
+          : (!jointViewer || jointViewer === 'primary') && state.viewer === 'synthetic-client-a');
+        if (!allowed()) return unavailable();
+        const binding = exactParticipant ? jointBinding : undefined;
+        if (request.method === 'GET') {
+          if (state.jointSnapshotGate) await state.jointSnapshotGate.promise;
+          if (!allowed()) return unavailable();
+          const receiptAcknowledgements = [];
+          if (databaseRun?.automaticReceipts) {
+            const read = await databaseRun.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+            if (read.status !== 200) return read;
+            const indexed = new Set((read.value.data.intake.documentReceipts ?? []).map(file => file.versionId));
+            const uploads = await jointCase.completedUploads(binding);
+            for (const { uploadRequestId, documentReceipt } of uploads) {
+              // Already indexed history stays visible after a conditional answer changes.
+              if (indexed.has(documentReceipt.versionId)) continue;
+              const result = await databaseRun.backend.request('record-upload', { taxFilingCaseId: guidedIntakeCaseId,
+                uploadRequestId, requestId: uploadRequestId });
+              databaseRun.receiptRequests.push({ stage: 'reopen', uploadRequestId, status: result.status });
+              if (result.status !== 200) return result;
+              receiptAcknowledgements.push(result.value.data);
+            }
+          }
+          return allowed() ? reply({ ...jointCase.snapshot(binding),
+            ...(databaseRun?.automaticReceipts ? { receiptAcknowledgements } : {}) }) : unavailable();
+        }
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        if (request.method !== 'POST' || origin !== url.origin) return unavailable();
+        if (guidedCase && ['upload', 'retry-upload'].includes(input?.operation)) {
+          let target = input;
+          if (input.operation === 'retry-upload') {
+            const failed = jointCase.snapshot(binding).failedUpload;
+            if (failed?.requestId === input.requestId) target = failed;
+            else {
+              try {
+                const stored = await jointCase.read(input.requestId);
+                target = stored;
+              } catch {
+                // The store validates unknown retry requests and preserves its own error contract.
+                target = null;
+              }
+            }
+          }
+          if (!allowed()) return unavailable();
+          const source = target?.source;
+          if (source) {
+            const guided = state.answers.guided;
+            const employer = source.type === 'employer' && source.record === 'w2' && target.kind === 'w2'
+              && guided?.wages === 'yes' && guided.employers?.some(employer => employer.id === source.id);
+            const business = source.type === 'business' && target.kind === 'support' && guided?.business === 'yes'
+              && guided.businesses?.find(business => business.id === source.id);
+            const businessRecord = business && (source.record === 'income'
+              || source.record === 'expenses' && business.hasExpenses === 'yes');
+            const form1099 = source.type === 'form1099' && source.record === '1099' && target.kind === 'support'
+              && guided?.has1099Forms === 'yes' && guided.forms1099?.some(form => form.id === source.id);
+            if (!employer && !businessRecord && !form1099) return unavailable();
+          } else if (target?.kind === 'w2' && state.answers.guided?.employers) {
+            return unavailable();
+          }
+        }
+        let result = await jointCase.handle(input, binding);
+        if (databaseRun?.automaticReceipts && result.status === 200 && ['upload', 'retry-upload'].includes(input?.operation)) {
+          if (databaseRun.failNextReceiptRecord) {
+            databaseRun.failNextReceiptRecord = false;
+            result = reply({ code: 'INTAKE_UNAVAILABLE' }, 503);
+          } else {
+            const recorded = await databaseRun.backend.request('record-upload', { taxFilingCaseId: guidedIntakeCaseId,
+              uploadRequestId: input.requestId, requestId: input.requestId });
+            databaseRun.receiptRequests.push({ stage: 'completion', uploadRequestId: input.requestId, status: recorded.status });
+            result = recorded.status === 200 ? reply({ ...result.value, receiptAcknowledgement: recorded.value.data }) : recorded;
+          }
+        }
+        if (input?.operation === 'upload' && [200, 503].includes(result.status)) {
+          call.jointUpload = { requestId: input.requestId, sha256: input.sha256, sizeBytes: input.sizeBytes,
+            ...(input.source ? { source: { ...input.source } } : {}) };
+        }
+        if (jointCorrection && result.status === 200 && result.value.receipt) {
+          const receipt = result.value.receipt;
+          const item = result.value.items.find(value => value.versionId === receipt.versionId);
+          if (item?.kind === 'w2' && item.owner === 'spouse' && item.formNumber === 1 && item.part === 'page-2') {
+            const simulated = await jointCase.markWalkthroughVersionSafe(receipt.versionId);
+            if (simulated.status !== 200) return simulated;
+            result = reply({ ...jointCase.snapshot(binding), receipt });
+          }
+        }
+        if (databaseRun?.pageRetry && input?.operation === 'retry-upload') call.jointRetry = { requestId: input.requestId };
+        call.status = result.status;
+        return result;
+      }
+      if (url.pathname === practiceW2UploadPath) {
+        if (!practiceStorage || request.method !== 'POST') return reply({ code: 'NOT_FOUND' }, 404);
+        const origin = Object.entries(request.headers).find(([name]) => name.toLowerCase() === 'origin')?.[1];
+        const allowed = () => origin === url.origin && policy().state === 'active' && state.practiceUploadApproved
+          && state.viewer === 'synthetic-client-a' && state.draft && input?.caseId === caseId
+          && input.userId === state.viewer && input.sessionId === state.nativeSession;
+        if (!allowed()) return reply({ code: 'PRACTICE_UPLOAD_BLOCKED' }, 403);
+        const attempt = { requestId: input.requestId, sizeBytes: input.sizeBytes, sha256: input.sha256,
+          boxOne: input.boxOne, outcome: null };
+        practiceUploads.push(attempt);
+        const gate = state.practiceUploadGate;
+        if (gate) {
+          gate.entered.resolve();
+          await gate.release.promise;
+          if (!allowed()) {
+            attempt.outcome = 'blocked-after-wait';
+            return reply({ code: 'PRACTICE_UPLOAD_BLOCKED' }, 403);
+          }
+        }
+        const failure = state.practiceUploadFailure;
+        state.practiceUploadFailure = null;
+        if (failure === 'before-write') {
+          attempt.outcome = failure;
+          return { fail: true };
+        }
+        try {
+          const saved = await practiceStorage.receive(input);
+          attempt.outcome = failure === 'after-write' ? failure : 'received';
+          return failure === 'after-write' ? { fail: true } : reply(saved);
+        } catch (error) {
+          if (![400, 409].includes(error.statusCode)) throw error;
+          attempt.outcome = 'rejected';
+          return reply({ code: 'PRACTICE_UPLOAD_REJECTED' }, error.statusCode);
+        }
+      }
       if (recoverySignIn && url.pathname === '/api/auth/sign-in/email') {
         const viewer = Object.keys(intakeViewers).find(id => intakeViewers[id] === input.email);
         assert.ok(viewer && input.password === fixturePassword, 'Use only the registered synthetic sign-in inputs.');
@@ -5043,9 +8442,15 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (url.pathname === '/api/account/dashboard' && request.method === 'GET') {
         if (state.dashboardGate) await state.dashboardGate.promise;
         const session = policy();
-        const answeredCount = Object.values(state.answers).filter(answer => answer !== null).length;
+        if (databaseRun?.questionsOnly && guidedCase) {
+          const listed = await databaseRun.backend.request('list', { includeProgress: true });
+          if (listed.status !== 200) return listed;
+          return reply({ session, profile: profile(session), drafts: listed.value.data, staffAccess: false });
+        }
+        const { filingStatus, residenceState, dependentCount } = state.answers;
+        const answeredCount = [filingStatus, residenceState, dependentCount].filter(answer => answer !== null).length;
         const summary = { viewerUserId: state.viewer, drafts: drafts().map(draft => ({ ...draft,
-          answeredCount: recoverySignIn && draft.taxFilingCaseId !== secondCaseId ? 0 : answeredCount })) };
+          answeredCount: recoverySignIn && draft.taxFilingCaseId !== secondCaseId && !guidedCase ? 0 : answeredCount })) };
         return reply({ session, profile: profile(session), drafts: summary, staffAccess: false });
       }
       if (url.pathname === '/api/account/passkeys' && request.method === 'GET') {
@@ -5097,7 +8502,7 @@ export default function Page(){return <SyntheticDestination destination='public-
         createBodies.push(request.postData);
         state.draft = true;
         if (state.nextCreate === 'commit-unconfirmed') { state.nextCreate = 'normal'; return { fail: true }; }
-        return reply(envelope());
+        return reply(envelope(guidedCase ? guidedIntakeCaseId : caseId));
       }
       assert.equal(input.operation, 'save'); saveBodies.push(request.postData);
       if (state.saveGate) await state.saveGate.promise;
@@ -5113,8 +8518,523 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (state.nextSave === 'commit-unconfirmed') { state.nextSave = 'normal'; return { fail: true }; }
       return reply(result);
     }
-    return { state, calls, activityBodies, createBodies, saveBodies, conversationReads, passwordResetRequests, handle };
+    return { state, calls, activityBodies, createBodies, saveBodies, conversationReads, passwordResetRequests, practiceUploads,
+      reviewReads, reviewSendBodies, reviewSubmissions, handle };
   }
+
+  // Runs in the actual simulator browsers. The account, route and photo are synthetic.
+  async function exercisePracticeScanner(assetPath) {
+    const selector = name => document.querySelector(`[data-practice-${name}]`);
+    const scanStage = () => selector('scan')?.dataset.practiceScan;
+    const until = async (condition, message, timeout = 12000) => {
+      const start = performance.now();
+      while (performance.now() - start < timeout) {
+        if (await condition()) return Math.round(performance.now() - start);
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      throw new Error(`${message} (${scanStage() ?? 'no preview'})`);
+    };
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const modelInFlight = async () => (await (await fetch(`${assetPath}evidence`, { cache: 'no-store' })).json()).inFlight;
+    const report = result => fetch(`${assetPath}evidence`, { method: 'POST', body: JSON.stringify(result) });
+    const workers = [];
+    const NativeWorker = window.Worker;
+    try {
+      window.Worker = class extends NativeWorker {
+        constructor(url, options) {
+          super(url, options);
+          this.run = { name: new URL(url, location.href).pathname.split('/').at(-1), stopped: false };
+          workers.push(this.run);
+        }
+        terminate() {
+          this.run.stopped = true;
+          super.terminate();
+        }
+      };
+      await until(() => selector('w2'), 'The signed-in practice step did not open', 30000);
+      const clean = await (await fetch(`${assetPath}clean.jpg`)).blob();
+      const hard = await (await fetch(`${assetPath}challenge.jpg`)).blob();
+      const pick = (blob, name) => {
+        const input = document.querySelector('#practice-w2-camera');
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([blob], name, { type: 'image/jpeg' }));
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      pick(clean, 'clean.jpg');
+      await until(() => scanStage() === 'ready' && selector('photo')?.naturalWidth, 'The clean photo did not scan');
+      check(workers.length === 0, 'The clean photo started a worker');
+      const cleanUrl = selector('photo').currentSrc;
+      pick(hard, 'challenge.jpg');
+      await until(() => selector('photo')?.currentSrc && selector('photo').currentSrc !== cleanUrl,
+        'The difficult photo did not replace the choice');
+      await until(() => scanStage() === 'fallback' && selector('photo')?.naturalWidth, 'The difficult scan did not start AI');
+      await until(modelInFlight, 'No model download began during the original preview', 18000);
+      const originalUrl = selector('photo').currentSrc;
+      check(!selector('photo').hidden, 'The original was hidden while downloading');
+      const keepStarted = performance.now();
+      selector('keep').click();
+      await until(() => scanStage() === 'kept' && workers[0]?.stopped, 'Keeping the original did not stop the worker');
+      const keepMs = Math.round(performance.now() - keepStarted);
+      check(selector('photo').currentSrc === originalUrl && !selector('photo').hidden, 'Keeping the original changed it');
+      check(!selector('clearer'), 'A canceled result took over the preview');
+      await until(async () => !(await modelInFlight()), 'Canceled model response did not close');
+      pick(hard, 'challenge.jpg');
+      await until(() => scanStage() === 'fallback' && selector('photo')?.naturalWidth, 'The second difficult scan did not start');
+      const aiMs = await until(() => scanStage() === 'ready', 'The difficult scan did not finish', 49000);
+      check(workers.length === 2 && workers.every(worker => worker.stopped), 'A corner worker remained running');
+      const keptUrl = selector('photo').currentSrc;
+      check(!selector('photo').hidden, 'The AI result replaced the original');
+      selector('choose-clearer').click();
+      const enhanceMs = await until(() => selector('clearer')?.naturalWidth, 'The clearer photo did not open');
+      const dimensions = [selector('clearer').naturalWidth, selector('clearer').naturalHeight];
+      check(Math.max(...dimensions) <= 960 && selector('photo').hidden, 'The clearer photo exceeded the preview or did not switch');
+      check(workers[2]?.name === 'enhance-worker.js' && workers[2].stopped, 'The enhancement worker did not stop');
+      selector('original').click();
+      await until(() => !selector('clearer') && !selector('photo')?.hidden, 'Switching back did not show the original');
+      check(selector('photo').currentSrc === keptUrl, 'The original photo bytes changed');
+      selector('choose-clearer').click();
+      await until(() => selector('clearer')?.naturalWidth, 'The saved clearer preview did not reopen');
+      selector('clearer').scrollIntoView({ block: 'center' });
+      await report({ status: 'passed', keepMs, aiMs, enhanceMs, dimensions, workers,
+        viewport: [window.innerWidth, window.innerHeight], visible: document.visibilityState === 'visible' });
+    } catch (error) {
+      await report({ status: 'failed', message: String(error), workers });
+    } finally {
+      window.Worker = NativeWorker;
+    }
+  }
+
+  async function exerciseJointViewport(evidencePath) {
+    const evidence = data => fetch(evidencePath, { method: 'POST', body: JSON.stringify(data) });
+    const guide = '[data-joint-photo-tips]';
+    const selectors = {
+      addW2: '[data-joint-request="primary"]',
+      addDocument: '[data-joint-add-document]',
+      navigation: '.account-masthead',
+      wordmark: '.account-masthead .brand span',
+      PhotoTips: guide,
+      photo: '[data-joint-tip-image]',
+      previous: '[data-joint-tip-previous]',
+      next: '[data-joint-tip-next]',
+    };
+    try {
+      const until = performance.now() + 20_000;
+      while (!document.querySelector(selectors.photo)?.naturalWidth) {
+        if (performance.now() > until) throw new Error('The practice checklist and its first photo did not load.');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      await document.fonts.ready;
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const visible = window.visualViewport;
+      if (!visible) throw new Error('The phone browser did not expose its visible viewport.');
+      const viewport = { x: visible.offsetLeft, y: visible.offsetTop,
+        width: visible.width, height: visible.height, scale: visible.scale };
+      const bounds = Object.fromEntries(Object.entries(selectors).map(([key, selector]) => {
+        const element = document.querySelector(selector);
+        if (!element) throw new Error(`Missing ${key}`);
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return [key, { x, y, width, height, fits: width > 0 && height > 0
+          && x >= viewport.x - 1 && y >= viewport.y - 1
+          && x + width <= viewport.x + viewport.width + 1 && y + height <= viewport.y + viewport.height + 1 }];
+      }));
+      const links = [...document.querySelectorAll('.client-account-navigation a')];
+      const navLabels = links.map(link => link.textContent.trim());
+      const navVisible = links.length === 5 && links.every(link => link.getBoundingClientRect().height >= 43);
+      const expanded = document.querySelector(guide).open;
+      const scroll = [window.scrollX, window.scrollY];
+      const fullChecklist = expanded && navVisible && scroll.every(value => value === 0)
+        && Object.values(bounds).every(value => value.fits);
+      await evidence({ status: fullChecklist ? 'passed' : 'failed', viewport, scroll, bounds, expanded, navLabels,
+        screen: [window.screen.width, window.screen.height], pixelRatio: window.devicePixelRatio, locale: document.documentElement.lang });
+    } catch (error) {
+      await evidence({ status: 'failed', message: String(error) });
+    }
+  }
+
+  async function exerciseJointCamera(evidencePath) {
+    const report = data => fetch(evidencePath, { method: 'POST', body: JSON.stringify(data) });
+    const view = new URL(location.href).searchParams.get('cameraView');
+    const camera = '[data-joint-step="camera"]';
+    const hint = '[data-joint-camera-hint]';
+    const sample = '[data-joint-camera-sample]';
+    const review = '[data-joint-preview-dialog]';
+    const send = '[data-joint-submit]';
+    const retake = '[data-joint-retake]';
+    const navbar = '.account-masthead';
+    const pageOne = '[data-joint-item][data-kind="w2"][data-owner="primary"][data-part="page-1"]';
+    const pageTwo = '[data-joint-item][data-kind="w2"][data-owner="primary"][data-part="page-2"]';
+    const failedPage = '[data-joint-failed][data-part="page-2"]';
+    async function waitFor(match, message) {
+      const until = performance.now() + 12_000;
+      let found;
+      while (!(found = match())) {
+        if (performance.now() > until) throw new Error(message);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      return found;
+    }
+    const get = selector => waitFor(() => document.querySelector(selector), `Missing ${selector}`);
+    const click = async selector => (await get(selector)).click();
+    async function measure(selectors, scrollContainer = window) {
+      await document.fonts.ready;
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const screen = window.visualViewport;
+      const viewport = { width: screen.width, height: screen.height, x: screen.offsetLeft, y: screen.offsetTop };
+      const bounds = Object.fromEntries(selectors.map(selector => {
+        const { left, top, right, bottom, width, height } = document.querySelector(selector).getBoundingClientRect();
+        return [selector, { left, top, right, bottom, fits: width > 0 && height > 0 && left >= viewport.x - 1
+          && right <= viewport.x + viewport.width + 1 && top >= viewport.y - 1 && bottom <= viewport.y + viewport.height + 1 }];
+      }));
+      const scroll = scrollContainer === window ? window.scrollY : scrollContainer.scrollTop;
+      if (!Object.values(bounds).every(bound => bound.fits) || scroll !== 0) {
+        throw new Error(`Camera controls need scrolling: ${JSON.stringify({ viewport, bounds, scroll })}`);
+      }
+      return { viewport, bounds };
+    }
+    try {
+      if (view === 'retry-page-2') {
+        const first = (await get(pageOne)).dataset.receiptVersionId;
+        const second = (await get(failedPage)).dataset.requestId;
+        await click(`${failedPage} [data-joint-retry]`);
+        const recovered = (await get(pageTwo)).dataset.receiptVersionId;
+        const receipts = document.querySelectorAll('[data-joint-item]').length;
+        if (document.querySelector(failedPage) || document.querySelector(pageOne)?.dataset.receiptVersionId !== first || receipts !== 2) {
+          throw new Error('Retry changed another receipt or left the failed page behind.');
+        }
+        await report({ status: 'passed', view, pageOneReceipt: first, retriedRequest: second, pageTwoReceipt: recovered, receipts });
+        return;
+      }
+      await click('[data-joint-request="primary"]');
+      if (view === 'fail-page-2') {
+        const part = await get('[data-joint-part]');
+        part.value = 'page-1';
+        part.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await click('[data-joint-continue]');
+      await click('[data-joint-camera-button]');
+      const cameraBounds = await measure([camera, '[data-joint-camera-launch]', sample, hint]);
+      if ((await get(navbar)).getBoundingClientRect().height) throw new Error('The camera did not fill the page.');
+      if (view === 'capture') {
+        await report({ status: 'passed', view, camera: cameraBounds });
+        return;
+      }
+      await click(hint);
+      await get('[data-joint-camera-hint-content]');
+      if (view === 'tips') {
+        await report({ status: 'passed', view, camera: cameraBounds, hintOpened: true });
+        return;
+      }
+      await click(hint);
+      await waitFor(() => document.querySelector(hint)?.getAttribute('aria-expanded') === 'false', 'The hint stayed open.');
+      await click(sample);
+      const photo = await waitFor(() => {
+        const image = document.querySelector(`${review} [data-joint-photo-preview]`);
+        return image?.naturalWidth && image.currentSrc;
+      }, 'The first photo did not load in Review.');
+      const reviewBounds = await measure([review, `${review} ${retake}`, `${review} ${send}`], await get(review));
+      const reviewBox = reviewBounds.bounds[review];
+      if (Math.abs(reviewBox.bottom - reviewBox.top - reviewBounds.viewport.height) > 1
+        || Math.abs(reviewBox.right - reviewBox.left - reviewBounds.viewport.width) > 1) {
+        throw new Error('The photo review did not fill the page.');
+      }
+      if (view === 'review') {
+        await report({ status: 'passed', view, camera: cameraBounds, review: reviewBounds, hintOpened: true });
+        return;
+      }
+      if (view === 'fail-page-2') {
+        await click(`${review} ${send}`);
+        const first = (await get(pageOne)).dataset.receiptVersionId;
+        await click('[data-joint-add-file]');
+        if ((await get('[data-joint-part]')).value !== 'page-2') throw new Error('The next page was not selected.');
+        await click('[data-joint-continue]');
+        const samePage = document.querySelector('[data-joint-step="file"]')
+          && document.querySelector('[data-joint-add-dialog] [data-joint-file]')?.getBoundingClientRect().height
+          && document.querySelector(`[data-joint-step="file"] ${pageOne}`)?.getBoundingClientRect().height;
+        if (!samePage) throw new Error('The Page 1 receipt was missing during Page 2 selection.');
+        await click('[data-joint-add-dialog] [data-joint-practice-toggle]');
+        await click('[data-joint-load-sample]');
+        await click('[data-joint-fail-once]');
+        await click('[data-joint-file-next]');
+        await click(`${review} ${send}`);
+        const second = (await get(failedPage)).dataset.requestId;
+        if (document.querySelector(pageOne)?.dataset.receiptVersionId !== first || document.querySelector(pageTwo)) {
+          throw new Error('The interrupted upload changed another page.');
+        }
+        await report({ status: 'passed', view, pageOneReceipt: first, failedRequest: second,
+          samePage, camera: cameraBounds, review: reviewBounds });
+        return;
+      }
+      await click(retake);
+      await get(camera);
+      await click(sample);
+      await waitFor(() => {
+        const image = document.querySelector(`${review} [data-joint-photo-preview]`);
+        return image?.naturalWidth && image.currentSrc !== photo;
+      }, 'Review did not show the replacement photo.');
+      await click(send);
+      const receipt = await get('[data-joint-item][data-kind="w2"][data-owner="primary"]');
+      const receipts = document.querySelectorAll('[data-joint-item]').length;
+      if (receipts !== 1) throw new Error(`Expected one mock receipt, got ${receipts}.`);
+      await report({ status: 'passed', view: 'send', camera: cameraBounds, review: reviewBounds,
+        hintOpened: true, retookPhoto: true, receipts, receipt: receipt.innerText });
+    } catch (error) {
+      await report({ status: 'failed', view, message: String(error) });
+    }
+  }
+
+  async function startPracticeRelay(interactivePreview) {
+    const jointPreview = interactivePreview === 'joint';
+    const correctionPreview = interactivePreview === 'joint-correction';
+    const guidedPreview = interactivePreview === 'guided';
+    const previewPort = jointPreview ? 57473 : correctionPreview ? 57474 : 0;
+    const cookieName = databaseRun && guidedPreview ? 'jambo-guided-database-practice'
+      : correctionPreview ? 'jambo-joint-correction-practice'
+      : jointPreview ? 'jambo-joint-checklist-practice'
+        : guidedPreview ? 'jambo-guided-intake-practice' : 'jambo-self-employment-practice';
+    const cookieValue = correctionPreview ? '[0-9a-f]{64}' : '[a-f0-9-]{36}';
+    const cookiePattern = new RegExp(`(?:^|;\\s*)${cookieName}=(${cookieValue})(?:;|$)`);
+    const models = new Map();
+    const results = new Map();
+    const transfers = [];
+    const requests = [];
+    const liveSockets = new Set();
+    const activeOperations = new Set();
+    const previewModels = new Map();
+    const correctionRoles = new Map();
+    let closing = false;
+    let upstreamOrigin;
+    let previewRoot;
+    let origin;
+    function track(operation) {
+      activeOperations.add(operation);
+      return operation.finally(() => activeOperations.delete(operation));
+    }
+    const server = createServer((request, response) => {
+      void (async () => {
+        if (closing || !upstreamOrigin) { response.writeHead(503).end(); return; }
+        const agent = request.headers['user-agent'] ?? '';
+        const device = /iPhone/.test(agent) ? 'iphone' : /Android/.test(agent) ? 'android' : null;
+        const url = new URL(request.url, upstreamOrigin);
+        if (url.origin !== upstreamOrigin) { response.writeHead(400).end(); return; }
+        if (interactivePreview && request.headers.host !== new URL(origin).host) { response.writeHead(421).end(); return; }
+        const suppliedCookie = cookiePattern.exec(request.headers.cookie ?? '')?.[1];
+        if (guidedPreview && request.method === 'GET' && /^\/(en|sw)\/dashboard(?:\/|$)/.test(url.pathname)
+          && request.headers['sec-fetch-dest'] === 'document' && !previewModels.has(suppliedCookie)) {
+          const session = randomUUID();
+          const model = track((databaseRun ? Promise.resolve(databaseRun.documents)
+            : createPracticeJointCase(path.join(previewRoot, session), guidedIntakeCaseId))
+            .then(jointCase => backend({ recoverySignIn: true, jointCase })));
+          previewModels.set(session, model);
+          await model;
+          response.setHeader('Set-Cookie', `${cookieName}=${session}; Path=/; HttpOnly; SameSite=Strict`);
+        }
+        if (correctionPreview && url.pathname.startsWith(jointCorrectionRolePath)) {
+          const role = url.pathname.slice(jointCorrectionRolePath.length);
+          const selected = correctionRoles.get(role);
+          if (!selected || request.method !== 'GET' || url.search) { response.writeHead(404).end(); return; }
+          response.writeHead(303, { Location: jointCorrectionRoleDestinations[role], 'Cache-Control': 'private, no-store',
+            'Set-Cookie': `${cookieName}=${selected.cookie}; Path=/; HttpOnly; SameSite=Strict` }).end();
+          return;
+        }
+        if (device && requests.length < 150 && !url.pathname.endsWith('/evidence')) {
+          response.on('finish', () => requests.push({ device, path: url.pathname, status: response.statusCode }));
+        }
+        if (jointPreview && url.pathname === jointViewportEvidence) {
+          response.setHeader('Cache-Control', 'no-store');
+          if (request.method === 'GET') {
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(Object.fromEntries(results)));
+          } else if (request.method === 'POST' && device) {
+            const body = JSON.parse(await readRequest(request, 8_192));
+            const key = url.searchParams.get('flow') === 'camera' ? `${device}-camera` : device;
+            results.set(key, { ...body, agent });
+            response.writeHead(204).end();
+          } else response.writeHead(405).end();
+          return;
+        }
+        if (!interactivePreview && url.pathname === `${scannerAssetPath}evidence`) {
+          if (!device) { response.writeHead(400).end(); return; }
+          response.setHeader('Cache-Control', 'no-store');
+          if (request.method === 'POST') {
+            const body = await readRequest(request);
+            results.set(device, { ...JSON.parse(body), agent });
+            response.writeHead(204).end();
+          } else {
+            const inFlight = transfers.some(entry => entry.device === device && entry.path.endsWith('.ort')
+              && entry.bytes > 0 && entry.finished === undefined);
+            response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ inFlight }));
+          }
+          return;
+        }
+        if (url.pathname.startsWith('/api/')) {
+          if (databaseRun && request.method === 'POST' && request.headers.origin !== origin) {
+            response.writeHead(403, { 'Cache-Control': 'private, no-store' }).end(); return;
+          }
+          let model;
+          if (correctionPreview) {
+            const selected = [...correctionRoles.values()].find(entry => entry.cookie === suppliedCookie);
+            if (!selected) {
+              response.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' })
+                .end(JSON.stringify({ code: 'JOINT_PRACTICE_UNAVAILABLE' }));
+              return;
+            }
+            model = selected.model;
+          } else if (guidedPreview) {
+            const selected = previewModels.get(suppliedCookie);
+            if (!selected) { response.writeHead(403, { 'Cache-Control': 'private, no-store' }).end(); return; }
+            model = await selected;
+          } else if (interactivePreview) {
+            const existingSession = jointPreview ? suppliedCookie : previewModels.has(suppliedCookie) ? suppliedCookie : undefined;
+            const session = existingSession ?? randomUUID();
+            if (!existingSession) {
+              response.setHeader('Set-Cookie', `${cookieName}=${session}; Path=/; HttpOnly; SameSite=Strict`);
+            }
+            if (!previewModels.has(session)) {
+              previewModels.set(session, track(jointPreview
+                ? createPracticeJointCase(path.join(previewRoot, session), jointChecklistCaseId, { durable: true })
+                  .then(jointCase => backend({ recoverySignIn: true, jointCase }))
+                : createPracticeSelfEmployment(previewRoot, selfEmploymentCaseId)
+                  .then(selfEmployment => backend({ recoverySignIn: true, selfEmployment }))));
+            }
+            try { model = await previewModels.get(session); } catch (error) { previewModels.delete(session); throw error; }
+          } else {
+            assert.ok(device, 'Use only local phone simulator browsers.');
+            if (!models.has(device)) models.set(device, backend({ recoverySignIn: true }));
+            model = models.get(device);
+          }
+          const postData = request.method === 'POST'
+            ? await readRequest(request, interactivePreview && [practiceJointCasePath, intakeDocumentsPath].includes(url.pathname) ? 360_000
+              : databaseRun ? 262_144 : 32_768) : null;
+          if (closing) { response.writeHead(503).end(); return; }
+          const result = await track(model.handle({ url: origin + url.pathname + url.search, method: request.method, postData,
+            headers: request.headers }));
+          if (result.fail) { response.destroy(); return; }
+          response.writeHead(result.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+            ...Object.fromEntries((result.headers ?? []).map(({ name, value }) => [name, value])) });
+          response.end(JSON.stringify(result.value));
+          return;
+        }
+        const modelAsset = !interactivePreview && url.pathname.startsWith(`${scannerAssetPath}assets/scanic-ml/`);
+        const upstream = httpRequest(url, { method: request.method, headers: request.headers }, source => {
+          if (!modelAsset) { response.writeHead(source.statusCode, source.headers); source.pipe(response); return; }
+          void streamModel(source, response, device, url.pathname);
+        });
+        upstream.on('error', () => response.destroy());
+        response.on('close', () => upstream.destroy());
+        request.pipe(upstream);
+      })().catch(error => {
+        process.stderr.write(`Local practice relay: ${error.message}\n`);
+        if (!response.headersSent) response.writeHead(500);
+        response.end();
+      });
+    });
+
+    // Next development hydration also reads its React debug channel over HMR.
+    server.on('upgrade', (request, client, head) => {
+      if (closing || !upstreamOrigin) { client.destroy(); return; }
+      const url = new URL(request.url, upstreamOrigin);
+      if (url.origin !== upstreamOrigin || url.pathname !== '/_next/hmr'
+        || interactivePreview && request.headers.host !== new URL(origin).host) { client.destroy(); return; }
+      liveSockets.add(client);
+      client.on('close', () => liveSockets.delete(client));
+      const upstream = httpRequest(url, { headers: request.headers });
+      upstream.on('response', () => client.destroy());
+      upstream.on('error', () => client.destroy());
+      upstream.on('upgrade', (response, socket, received) => {
+        const headers = Object.entries(response.headers).map(([name, value]) => `${name}: ${value}`).join('\r\n');
+        client.write(`HTTP/1.1 101 Switching Protocols\r\n${headers}\r\n\r\n`);
+        if (received.length) client.write(received);
+        if (head.length) socket.write(head);
+        client.on('error', () => socket.destroy());
+        socket.on('error', () => client.destroy());
+        client.on('close', () => socket.destroy());
+        socket.pipe(client).pipe(socket);
+      });
+      upstream.end();
+    });
+
+    async function streamModel(source, response, device, pathname) {
+      const transfer = { device, path: pathname, status: source.statusCode, bytes: 0 };
+      transfers.push(transfer);
+      response.on('close', () => { transfer.finished = response.writableFinished; });
+      try {
+        await delay(150);
+        if (response.destroyed) return;
+        response.writeHead(source.statusCode, source.headers);
+        for await (const chunk of source) {
+          for (let offset = 0; offset < chunk.length; offset += 12_500) {
+            const part = chunk.subarray(offset, offset + 12_500);
+            await delay(part.length / 125);
+            if (response.destroyed) return;
+            response.write(part);
+            transfer.bytes += part.length;
+          }
+        }
+        response.end();
+      } catch { response.destroy(); }
+    }
+
+    async function prepareCorrectionRoles() {
+      const directory = await lstat(previewRoot);
+      assert.ok(directory.isDirectory() && !(directory.mode & 0o077), 'The synthetic correction preview directory must stay private.');
+      const keyFile = path.join(previewRoot, 'synthetic-role-key');
+      try { await writeFile(keyFile, randomBytes(32), { flag: 'wx', mode: 0o600, flush: true }); }
+      catch (error) { if (error.code !== 'EEXIST') throw error; }
+      const keyInfo = await lstat(keyFile);
+      assert.ok(keyInfo.isFile() && !(keyInfo.mode & 0o077), 'The synthetic role key must stay private.');
+      const key = await readFile(keyFile);
+      assert.equal(key.length, 32, 'The synthetic role key is incomplete.');
+      const token = (purpose, role) => createHmac('sha256', key).update(`${jointCorrectionCaseId}:${purpose}:${role}`).digest('hex');
+      const jointCase = await createPracticeJointCase(previewRoot, jointCorrectionCaseId,
+        { walkthrough: 'spouse-page-2', identityApproved: true, durable: true });
+      // A restart may occur after receipt publication but before the mock safety step.
+      for (const version of jointCase.snapshot().walkthrough.versions) {
+        if (version.safety === 'pending') assert.equal((await jointCase.markWalkthroughVersionSafe(version.versionId)).status, 200);
+      }
+      for (const role of Object.keys(jointCorrectionRoleDestinations)) {
+        correctionRoles.set(role, { cookie: token('role', role), model: backend({ recoverySignIn: true, jointCase,
+          jointIntakeActor: role, jointViewer: role, jointSessionId: token('session', role) }) });
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(previewPort, '127.0.0.1', resolve);
+    });
+    origin = `http://localhost:${server.address().port}`;
+    return { origin, models, results, transfers, requests, interactivePreview,
+      setUpstream(origin) { upstreamOrigin = origin; },
+      async prepareInteractivePreview() {
+        await mkdir(outputRoot, { recursive: true });
+        if (previewPort) {
+          previewRoot = path.join(outputRoot, `${correctionPreview ? 'joint-correction-ready-preview' : 'joint-case-preview'}-${previewPort}`);
+          await mkdir(previewRoot, { recursive: true, mode: 0o700 });
+          if (correctionPreview) await prepareCorrectionRoles();
+        } else {
+          previewRoot = await mkdtemp(path.join(outputRoot, guidedPreview ? 'guided-intake-preview-' : 'self-employment-preview-'));
+        }
+      },
+      async close() {
+        closing = true;
+        await Promise.allSettled(activeOperations);
+        for (const socket of liveSockets) socket.destroy();
+        await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+        if (previewRoot && !previewPort) await rm(previewRoot, { recursive: true, force: true });
+      } };
+  }
+
+  async function readRequest(request, maximumBytes = 32_768, strictUtf8 = false) {
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of request) {
+      bytes += chunk.length;
+      if (bytes > maximumBytes) throw new Error('The synthetic request exceeded its fixture byte limit');
+      chunks.push(chunk);
+    }
+    const body = Buffer.concat(chunks);
+    return strictUtf8 ? new globalThis.TextDecoder('utf-8', { fatal: true }).decode(body) : body.toString('utf8');
+  }
+
 
   async function waitFor(page, fn, argument, timeout = 15_000) {
     const deadline = Date.now() + timeout;
@@ -5126,13 +9046,46 @@ export default function Page(){return <SyntheticDestination destination='public-
       content: document.querySelector('main')?.innerText.slice(0, 600) }));
     throw new Error(`Browser condition timed out: ${fn.toString().slice(0, 100)}\n${JSON.stringify(observed)}`);
   }
+
+  async function waitForFixture(origin) {
+    const deadline = Date.now() + 60_000;
+    for (;;) {
+      try {
+        if ((await fetch(origin + '/en/account', { signal: AbortSignal.timeout(2000) })).ok) return;
+      } catch { /* Wait only for this owned loopback host. */ }
+      if (Date.now() >= deadline) throw new Error('Owned fixture host did not become ready.');
+      await delay(100);
+    }
+  }
+
+  function measurePracticeTiming(values) {
+    const ordered = values.toSorted((a, b) => a - b);
+    const middle = Math.floor(ordered.length / 2);
+    return { attempts: values.length, failures: 0, samplesMs: values,
+      p50Ms: (ordered[Math.floor((ordered.length - 1) / 2)] + ordered[middle]) / 2,
+      p95Ms: ordered[Math.ceil(ordered.length * 0.95) - 1], maxMs: ordered.at(-1) };
+  }
   async function click(page, selector) {
-    const box = await page.eval(selector => { const node = document.querySelector(selector); if (!node || node.disabled) return null;
-      node.scrollIntoView({ block: 'center' }); const rect = node.getBoundingClientRect();
-      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; }, selector);
+    const box = await page.eval(async selector => {
+      const node = document.querySelector(selector);
+      if (!node || node.disabled || !node.checkVisibility()) return null;
+      const withinJointOverlay = node.closest('[data-joint-composer], [data-joint-preview-dialog]');
+      if (withinJointOverlay) {
+        // Let the fixed panel finish positioning before sending pointer input.
+        node.scrollIntoView({ block: 'nearest' });
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      } else {
+        node.scrollIntoView({ block: 'center' });
+      }
+      const rect = node.getBoundingClientRect();
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      return { x, y, hit: !withinJointOverlay || node.contains(document.elementFromPoint(x, y)) };
+    }, selector);
     assert.ok(box, `Clickable source element: ${selector}`);
-    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...box });
-    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...box });
+    const { hit, x, y } = box;
+    assert.ok(hit, `The joint overlay obscured ${selector} at ${x}, ${y}.`);
+    await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x, y });
+    await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x, y });
   }
   async function clickText(page, text) {
     const selector = await page.eval(text => {
@@ -5143,6 +9096,189 @@ export default function Page(){return <SyntheticDestination destination='public-
     assert.ok(selector, `Rendered action: ${text}`);
     try { await click(page, selector); }
     finally { await page.eval(() => document.querySelectorAll('[data-fixture-click]').forEach(node => node.removeAttribute('data-fixture-click'))); }
+  }
+  async function openGuidedReceiptDetails(page, receiptSelector) {
+    await waitFor(page, selector => Boolean(document.querySelector(selector)), receiptSelector);
+    const ancestors=await page.eval(selector=>{
+      const ancestors=[]; let node=document.querySelector(selector)?.closest('details');
+      while(node){
+        if(ancestors.length>=16) throw new Error('Receipt disclosure ancestry exceeded its bounded depth.');
+        ancestors.unshift(node);node=node.parentElement?.closest('details');
+      }
+      return ancestors.map((node,index)=>{node.dataset.fixtureReceiptAncestor=String(index);return index;});
+    },receiptSelector);
+    try {
+      for(const index of ancestors) {
+        const details=`[data-fixture-receipt-ancestor="${index}"]`;
+        if(await page.eval(selector=>!document.querySelector(selector).open,details)) await click(page,details+' > summary');
+        await waitFor(page,selector=>document.querySelector(selector).open,details);
+      }
+      await waitFor(page,selector=>document.querySelector(selector).checkVisibility(),receiptSelector);
+    } finally {
+      await page.eval(()=>document.querySelectorAll('[data-fixture-receipt-ancestor]').forEach(node=>node.removeAttribute('data-fixture-receipt-ancestor')));
+    }
+  }
+  async function openGuidedReviewNotes(page) {
+    const closed = '[data-guided-review-notes]:not([open]) > summary';
+    if (await page.eval(selector => Boolean(document.querySelector(selector)), closed)) await click(page, closed);
+  }
+  async function openIntakeReviewAnswers(page) {
+    const values = [];
+    const open = async selector => {
+      await page.eval(async selector => {
+        const summary=document.querySelector(selector);
+        summary.focus({preventScroll:true}); summary.scrollIntoView({block:'nearest'});
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+      },selector);
+      const enter={key:'Enter',code:'Enter',windowsVirtualKeyCode:13};
+      await page.send('Input.dispatchKeyEvent',{type:'keyDown',...enter,text:'\r',unmodifiedText:'\r'});
+      await page.send('Input.dispatchKeyEvent',{type:'keyUp',...enter});
+    };
+    // Read each exclusive section and repeated-record group while it is open.
+    // Opening the next section must close the previous one without losing values.
+    for (const section of ['household', 'income']) {
+      const details=`[data-review-section="${section}"]`;
+      if (await page.eval(selector=>!document.querySelector(selector).open,details)) await open(details+' > summary');
+      await waitFor(page,selector=>document.querySelector(selector).open,details);
+      assert.equal(await page.eval(() => document.querySelectorAll('[data-review-section][open]').length), 1,
+        'Only one main Review section stays open.');
+      values.push(...await page.eval(selector => [...document.querySelectorAll(selector+' .intake-review-answers dd')]
+        .filter(node => node.checkVisibility()).map(node => node.innerText), details));
+      const groups = await page.eval(selector => [...document.querySelectorAll(selector+' [data-review-answer-group]')]
+        .map((node,index) => {node.dataset.fixtureAnswerGroup=String(index); return index;}), details);
+      for (const index of groups) {
+        const group=details+` [data-fixture-answer-group="${index}"]`;
+        if (await page.eval(selector=>!document.querySelector(selector).open,group)) await open(group+' > summary');
+        await waitFor(page,selector=>document.querySelector(selector).open,group);
+        values.push(...await page.eval(selector => [...document.querySelectorAll(selector+' .intake-review-answers dd')]
+          .filter(node => node.checkVisibility()).map(node => node.innerText), group));
+      }
+    }
+    await page.eval(() => document.querySelectorAll('[data-fixture-answer-group]').forEach(node => node.removeAttribute('data-fixture-answer-group')));
+    return values;
+  }
+  function maxSessionWindowCls(entries) {
+    const shifts = entries.filter(entry => !entry.hadRecentInput).toSorted((a, b) => a.startTime - b.startTime);
+    let start = 0, last = 0, value = 0, maximum = 0;
+    for (const entry of shifts) {
+      if (!value || entry.startTime - last >= 1000 || entry.startTime - start >= 5000) {
+        start = entry.startTime; value = 0;
+      }
+      value += entry.value; last = entry.startTime; maximum = Math.max(maximum, value);
+    }
+    return maximum;
+  }
+
+  async function guidedWorkspaceSurface(page) {
+    return page.eval(async () => {
+      const scene = document.querySelector('.guided-intake-scene');
+      const picture = scene?.querySelector(':scope > [data-intake-chapter-artwork]');
+      const image = picture?.querySelector('[data-photo-current="true"] img') ?? picture?.querySelector('img');
+      if (image && !image.complete) await image.decode().catch(() => {});
+      const glass = scene?.querySelector('.guided-intake-glass');
+      const sceneBox = scene?.getBoundingClientRect(), photoBox = picture?.getBoundingClientRect();
+      const pictureStyle = picture && getComputedStyle(picture), glassStyle = glass && getComputedStyle(glass);
+      const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d');
+      const rgba = value => {
+        context.clearRect(0, 0, 1, 1); context.fillStyle = value; context.fillRect(0, 0, 1, 1);
+        return [...context.getImageData(0, 0, 1, 1).data].map((value,index)=>index===3?value/255:value);
+      };
+      const luminance = rgb => rgb.slice(0,3).map(value=>value/255)
+        .map(value=>value<=.04045?value/12.92:((value+.055)/1.055)**2.4)
+        .reduce((sum,value,index)=>sum+value*[.2126,.7152,.0722][index],0);
+      const caption = picture?.querySelector('.intake-chapter-photo-caption');
+      const captionStyle = caption && getComputedStyle(caption);
+      const background = captionStyle && rgba(captionStyle.backgroundColor);
+      const captionVisible = Boolean(caption?.checkVisibility());
+      const captionContrasts = captionVisible ? [...caption.querySelectorAll('h2,h3,p,span')].filter(node=>node.textContent.trim())
+        .map(node=>{
+          const style=getComputedStyle(node), foreground=rgba(style.color);
+          const ratio = base => {
+            const ground=background.slice(0,3).map(value=>value*background[3]+base*(1-background[3]));
+            const ink=foreground.slice(0,3).map((value,index)=>value*foreground[3]+ground[index]*(1-foreground[3]));
+            const a=luminance(ink),b=luminance(ground);
+            return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+          };
+          return {text:node.textContent.trim(),opacity:Number(style.opacity),worstContrast:Math.min(ratio(0),ratio(255))};
+        }) : [];
+      const links = [...document.querySelectorAll('.client-account-navigation a')];
+      return {
+        photoVisible: Boolean(pictureStyle && pictureStyle.display !== 'none' && pictureStyle.visibility !== 'hidden'
+          && Number(pictureStyle.opacity) > 0 && photoBox.width > 0 && photoBox.height > 0),
+        photoLoaded: Boolean(image?.complete && image.naturalWidth > 0),
+        photoSource: image?.currentSrc, photoLayers: picture?.querySelectorAll('img').length,
+        photoCoversScene: Boolean(sceneBox && photoBox && photoBox.top <= sceneBox.top + 1
+          && photoBox.left <= sceneBox.left + 1 && photoBox.right >= sceneBox.right - 1 && photoBox.bottom >= sceneBox.bottom - 1),
+        phoneBackdrop: window.matchMedia('(max-width:42rem)').matches,
+        photoLeftFraction: sceneBox && photoBox ? (photoBox.left - sceneBox.left) / sceneBox.width : null,
+        photoRightGap: sceneBox && photoBox ? sceneBox.right-photoBox.right : null,
+        photoMask: image && getComputedStyle(image).maskImage,
+        photoWash: picture && getComputedStyle(picture, '::after').backgroundImage,
+        captionVisible, captionContrasts, captionFilter: captionStyle?.backdropFilter,
+        glassVisible: Boolean(glassStyle && glassStyle.display !== 'none' && glassStyle.visibility !== 'hidden'),
+        glassFilter: glassStyle?.backdropFilter, glassAlpha: glassStyle ? Math.round(rgba(glassStyle.backgroundColor)[3]*255) : null,
+        glassOpacity: glassStyle?.getPropertyValue('--support-glass-opacity').trim(),
+        navigationLinks: links.length, navigationRows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
+        navigationLabels: links.map(link => link.textContent.trim()),
+        forcedColors: window.matchMedia('(forced-colors: active)').matches,
+        reducedTransparency: window.matchMedia('(prefers-reduced-transparency: reduce)').matches,
+      };
+    });
+  }
+  function assertGuidedWorkspaceSurface(surface) {
+    assert.equal(surface.glassVisible, true, 'The workspace keeps its readable panel.');
+    assert.equal(surface.navigationLinks, 5, 'The original navigation links remain.');
+    assert.equal(surface.navigationRows, 1, 'The original navigation stays on one row.');
+    assert.ok(surface.photoLayers<=2,'The chapter photo retains at most the current and incoming image.');
+    if (surface.forcedColors || surface.reducedTransparency) {
+      assert.equal(surface.glassFilter, 'none', 'Accessibility modes remove the glass filter.');
+      assert.equal(surface.glassAlpha, 255, 'Accessibility modes use an opaque reading surface.');
+      if (surface.forcedColors) assert.equal(surface.photoVisible, false, 'Forced colors hides the decorative photo.');
+    } else {
+      assert.equal(surface.photoVisible, true, 'The selected chapter photo remains visible on Documents and Review.');
+      assert.equal(surface.photoLoaded, true);
+      assert.match(surface.photoSource,/\/images\/intake-chapters\/(family|work|records)-(phone|desktop)\.webp/);
+      if (surface.phoneBackdrop) {
+        assert.equal(surface.photoCoversScene, true, 'Only phones use the full workspace photo backdrop.');
+        assert.equal(surface.photoMask, 'none');
+        assert.match(surface.photoWash, /gradient/);
+        assert.match(surface.glassFilter, /blur\(/);
+        assert.equal(surface.glassOpacity, '82%');
+        assert.ok(Math.abs(surface.glassAlpha - 209) <= 1, 'Phones retain their 82% glass reading surface.');
+        assert.equal(surface.captionVisible,false,'The phone crop has no empty caption panel.');
+      } else {
+        assert.equal(surface.photoCoversScene, false, 'Desktop keeps the photo arranged on the right.');
+        assert.ok(surface.photoLeftFraction>=.4 && surface.photoLeftFraction<=.7,'The photo occupies the right-hand lane.');
+        assert.ok(Math.abs(surface.photoRightGap)<=2,'The chapter photo aligns with the scene’s right edge.');
+        assert.equal(surface.photoMask, 'none','The new scene uses its own complete photo crop.');
+        assert.equal(surface.glassOpacity, '100%');
+        assert.equal(surface.glassFilter, 'none', 'The desktop form does not blur the photo behind it.');
+        assert.equal(surface.glassAlpha, 255, 'Desktop keeps its opaque reading panel.');
+        assert.equal(surface.captionVisible,true,'Desktop keeps the photo caption.');
+        assert.equal(surface.captionFilter,'none','The caption adds no extra blur.');
+        assert.ok(surface.captionContrasts.length>=2);
+        for (const caption of surface.captionContrasts) {
+          assert.equal(caption.opacity,1);
+          assert.ok(caption.worstContrast>=4.5,'Every caption line clears normal-text AA against either photographic extreme.');
+        }
+      }
+    }
+  }
+  async function phoneNavigationFocus(page) {
+    if (await page.eval(() => innerWidth > 864)) return null;
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    const focused = await page.eval(() => {
+      const link = document.querySelector('.client-account-navigation a');
+      link.focus({ preventScroll: true });
+      return { visible: link.matches(':focus-visible'), offset: getComputedStyle(link).outlineOffset,
+        outlineWidth: getComputedStyle(link).outlineWidth, height: link.getBoundingClientRect().height };
+    });
+    assert.equal(focused.visible, true);
+    assert.equal(focused.offset, '1px');
+    assert.ok(focused.height >= 44, 'Navigation keeps its 44px touch target.');
+    return focused;
   }
   async function typeNumber(page, value) {
     await click(page, '#intake-dependents');
@@ -5182,15 +9318,19 @@ export default function Page(){return <SyntheticDestination destination='public-
       ? ['Tunakagua ufikiaji wa akaunti…', 'Tunakagua kama unaweza kufikia akaunti…',
         'Tunakagua kama unaweza kufikia sehemu hii…', 'Tunafungua muhtasari wako…', 'Subiri kidogo…']
       : ['Checking account access…', 'Checking your access…', 'Loading your account…', 'Loading your dashboard…'];
-    return waitFor(page, ({ screen, protectedSelector, notices }) => {
-      const skeleton = document.querySelector(`[data-account-skeleton="${screen}"]`);
+    return waitFor(page, ({ screen, protectedSelector, notices, loadingLabels }) => {
+      const loading = screen === 'intake' ? document.querySelector('[data-account-loading="intake"]') : null;
+      const skeleton = loading ?? document.querySelector('[data-account-skeleton="' + screen + '"]');
+      const progress = loading?.querySelector('progress');
+      const nativeProgress = !loading || Boolean(progress && !progress.hasAttribute('value')
+        && progress.getAttribute('aria-label') && !progress.closest('[aria-hidden="true"]'));
       const visibleNotice = [...document.querySelectorAll('main :is(h1, h2, p, [role="status"])')].some(node =>
-        notices.includes(node.textContent.trim()) && !node.closest('.sr-only,[hidden]') && node.getClientRects().length);
+        notices.includes(node.textContent.trim()) && !(screen === 'intake' && loadingLabels.includes(node.textContent.trim())) && !node.closest('.sr-only,[hidden]') && node.getClientRects().length);
       return Boolean(skeleton?.getBoundingClientRect().height)
         && skeleton.closest('.account-content')?.getAttribute('aria-busy') === 'true'
-        && !document.querySelector(protectedSelector) && !visibleNotice;
+        && !document.querySelector(protectedSelector) && !visibleNotice && nativeProgress;
     }, { screen, protectedSelector,
-      notices: [...retiredNotices, intake.loading] });
+      notices: [...retiredNotices, intake.loading], loadingLabels: [intake.loading, catalog[locale].overview.access.checking] });
   }
 
   async function accessGeometry(page, selectors) {
@@ -5198,46 +9338,142 @@ export default function Page(){return <SyntheticDestination destination='public-
       await document.fonts.ready;
       await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
       const boxes = Object.fromEntries(selectors.map(selector => {
-        const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect();
+        const element = document.querySelector(selector);
+        if (!element) throw new Error(`Missing layout element ${selector} at ${location.pathname}`);
+        const { x, y, width, height } = element.getBoundingClientRect();
         return [selector, [x, y + window.scrollY, width, height].map(value => Math.round(value))];
       }));
       return { scroll: Math.round(window.scrollY), boxes };
     }, selectors);
   }
 
-  async function recordLayoutShifts(page, includeRecentInput = false) {
-    assert.equal(await page.eval(includeRecentInput => {
+  async function recordLayoutShifts(page, includeRecentInput = false, buffered = false) {
+    assert.equal(await page.eval(({includeRecentInput, buffered}) => {
       if (!window.PerformanceObserver.supportedEntryTypes.includes('layout-shift')) return false;
       const shifts = [];
-      const record = entries => shifts.push(...entries.filter(entry => includeRecentInput || !entry.hadRecentInput).map(entry => entry.value));
+      const rect = value => ({ x: value.x, y: value.y, width: value.width, height: value.height });
+      const record = entries => shifts.push(...entries.filter(entry => includeRecentInput || !entry.hadRecentInput).map(entry => ({
+        value: entry.value, startTime: entry.startTime, hadRecentInput: entry.hadRecentInput,
+        sources: entry.sources.slice(0, 5).map(source => {
+          const node = source.node?.nodeType === 1 ? source.node : source.node?.parentElement;
+          return { node: node ? node.tagName.toLowerCase() + (node.id ? '#' + node.id : '')
+            + [...node.classList].slice(0, 4).map(name => '.' + name).join('') : 'detached',
+          previousRect: rect(source.previousRect), currentRect: rect(source.currentRect) };
+        }),
+      })));
       const observer = new window.PerformanceObserver(list => record(list.getEntries()));
-      observer.observe({ type: 'layout-shift' });
-      window.fixtureLayoutShifts = () => {
+      observer.observe({ type: 'layout-shift', buffered });
+      window.fixtureLayoutShiftEntries = () => {
         record(observer.takeRecords()); observer.disconnect(); return shifts;
       };
+      window.fixtureLayoutShifts = () => window.fixtureLayoutShiftEntries().map(entry => entry.value);
       return true;
-    }, includeRecentInput), true, 'The browser can record layout shifts.');
+    }, {includeRecentInput, buffered}), true, 'The browser can record layout shifts.');
   }
 
   async function layoutShifts(page) {
     return page.eval(() => window.fixtureLayoutShifts());
   }
 
-  async function run({ publicOrigin, child }, selection) {
+  async function run({ publicOrigin, child }, selection, practiceRelay) {
     await mkdir(outputRoot, { recursive: true });
     const output = await mkdtemp(path.join(outputRoot, 'run-'));
     process.stdout.write(`Account browser evidence: ${output}\n`);
-    const before = await hashes();
-    const recoverySignIn = selection === 'intake-recovery';
-    const receipt = { selection, scope: 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
-      limits: ['No real Auth, credentials, account, database, provider, mail or migration.',
-        recoverySignIn ? 'Actual routed sign-in and authenticator forms use synthetic HTTP responses. No native cookie or database proof.'
+    const recoverySignIn = ['intake-recovery', 'guided-intake', 'guided-loading'].includes(selection);
+    const before = await hashes(recoverySignIn);
+    const receipt = { selection,
+      scope: databaseRun ? 'Actual Intake UI and native signed session with an owned socket PostgreSQL fixture.'
+        : 'Actual Dashboard, Account and Intake UI with a shared layout and fictional HTTP responses.',
+      limits: [databaseRun ? 'Made-up accounts, owner-simulated factor assurance and mock document custody. No retained database or live service.'
+        : 'No real Auth, credentials, account, database, provider, mail or migration.',
+        databaseRun ? 'The seeded native signed session is verified by the real handler. The sign-in ceremony and factor enrollment are simulated.'
+          : recoverySignIn ? 'Actual routed sign-in and authenticator forms use synthetic HTTP responses. No native cookie or database proof.'
           : 'Sign-in/password-reset destinations are route markers, not native ceremony evidence.',
         'Dashboard, Account access layout and Intake use actual Chromium tab visibility. Other focus and select changes can be synthetic.',
         'Tab-return shifts are measured before departure. Entry and renewal measure the held UI to its reveal. No physical-device, passkey, assistive-technology or native-language acceptance.'],
       node: process.version, startedAt: new Date().toISOString(), sourceHashes: before, screenshots: [], flows: [],
       dialogs: [], canceledRequests: [], externalRequests: [], errors: [] };
     let browser;
+    async function checkChapterPhotos(page, locale) {
+      const art = '[data-intake-chapter-artwork]';
+      const currentPhoto = () => page.eval(selector => document.querySelector(selector+' [data-photo-current="true"]')?.dataset.photoId, art);
+      const settled = () => waitFor(page, selector => {
+        const node=document.querySelector(selector), image=node?.querySelector('[data-photo-current="true"] img');
+        return node?.querySelectorAll('img').length===1 && image?.complete && image.naturalWidth>0;
+      }, art);
+      await settled();
+      assert.equal(await page.eval(selector=>document.querySelector(selector).dataset.photoPlaying,art),'false',
+        'The slideshow starts still until the client presses Play.');
+      const initial=await currentPhoto();
+      const contrasts=[];
+      const initialTheme=await page.eval(()=>document.documentElement.dataset.theme);
+      for (let theme=0;theme<2;theme++) {
+        const surface=await guidedWorkspaceSurface(page);
+        assertGuidedWorkspaceSurface(surface);
+        contrasts.push({theme:await page.eval(()=>document.documentElement.dataset.theme),caption:surface.captionContrasts});
+        await click(page,'.account-masthead button.account-theme-button');
+        await waitFor(page,previous=>document.documentElement.dataset.theme!==previous,contrasts.at(-1).theme);
+      }
+      assert.equal(await page.eval(()=>document.documentElement.dataset.theme),initialTheme);
+      assert.equal(await currentPhoto(),initial,'Changing the theme does not advance a still photo.');
+      const manual=[];
+      for(let attempt=0;attempt<20;attempt++) {
+        await settled();
+        const previous=await currentPhoto(), started=process.hrtime.bigint();
+        await click(page,'[data-photo-next]');
+        await waitFor(page,({art,previous})=>{
+          const layer=document.querySelector(art+' [data-photo-current="true"]'), image=layer?.querySelector('img');
+          return layer?.dataset.photoId!==previous && image?.complete && image.naturalWidth>0;
+        },{art,previous});
+        manual.push(Number(process.hrtime.bigint()-started)/1e6);
+        assert.ok(await page.eval(selector=>document.querySelector(selector).querySelectorAll('img').length<=2,art));
+      }
+      await settled();
+      const beforeBack=await currentPhoto();
+      await click(page,'[data-photo-previous]');
+      await waitFor(page,({art,previous})=>document.querySelector(art+' [data-photo-current="true"]')?.dataset.photoId!==previous,
+        {art,previous:beforeBack});
+      await settled();
+      await page.eval(selector=>{
+        const node=document.querySelector(selector);
+        const sample=()=>{
+          window.chapterPhotoBurst.maxImages=Math.max(window.chapterPhotoBurst.maxImages,node.querySelectorAll('img').length);
+          if(!node.querySelector('[data-photo-current="true"] img')) window.chapterPhotoBurst.blankFrames++;
+        };
+        window.chapterPhotoBurst={maxImages:node.querySelectorAll('img').length,blankFrames:0};
+        window.chapterPhotoBurstObserver=new MutationObserver(sample);
+        window.chapterPhotoBurstObserver.observe(node,{childList:true,subtree:true,attributes:true,attributeFilter:['data-photo-current']});
+      },art);
+      await click(page,'[data-photo-next]');
+      await click(page,'[data-photo-next]');
+      await click(page,'[data-photo-previous]');
+      await settled();
+      const burst=await page.eval(()=>{
+        window.chapterPhotoBurstObserver.disconnect(); return window.chapterPhotoBurst;
+      });
+      assert.ok(burst.maxImages<=2,'Rapid photo changes never accumulate a third image.');
+      assert.equal(burst.blankFrames,0,'Rapid changes retain a current photo while the next one loads.');
+      await click(page,'[data-photo-toggle]');
+      await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='true',art);
+      await page.eval(()=>document.querySelector('input[name="filingStatus"]').focus());
+      await waitFor(page,selector=>document.querySelector(selector).dataset.photoPlaying==='false',art);
+      await page.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
+      await waitFor(page,()=>document.querySelector('[data-photo-toggle]')?.disabled);
+      assert.equal(await page.eval(()=>document.querySelector('[data-photo-next]').disabled),false,
+        'Reduced motion keeps manual still-photo navigation available.');
+      const reducedBefore=await currentPhoto();
+      await click(page,'[data-photo-next]');
+      await waitFor(page,({art,previous})=>document.querySelector(art+' [data-photo-current="true"]')?.dataset.photoId!==previous,
+        {art,previous:reducedBefore});
+      await settled();
+      await page.send('Emulation.setEmulatedMedia',{features:[]});
+      await waitFor(page,()=>!document.querySelector('[data-photo-toggle]')?.disabled);
+      const timing=measurePracticeTiming(manual);
+      assert.equal(timing.attempts,20); assert.equal(timing.failures,0);
+      assert.ok(timing.p95Ms<2000,'Warm manual chapter-photo changes stay below two seconds at p95.');
+      (receipt.chapterPhotos??=[]).push({locale,viewport:[1440,900],initial,staticDefault:true,manualPrevious:true,
+        focusStopsPlayback:true,reducedMotionStopsAutoplay:true,manualUnderReducedMotion:true,maxImages:2,rapidChanges:burst,contrasts,timing});
+    }
     async function coverPage(page, selector) {
       const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', newWindow: false, background: false });
       const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
@@ -5253,18 +9489,21 @@ export default function Page(){return <SyntheticDestination destination='public-
       await page.screenshot({ path: path.join(output, file), format: 'png' });
       receipt.screenshots.push({ file });
     }
-    async function scenario(theme = 'light', width = 1440, height = 900) {
-      const model = backend({ recoverySignIn });
+    async function scenario(theme = 'light', width = 1440, height = 900, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor) {
+      const model = backend({ recoverySignIn, practiceStorage, jointCase, selfEmployment, jointViewer, jointIntakeActor });
       const page = await browser.newPage({ width, height });
       await page.send('Page.bringToFront');
       const send = page.send.bind(page);
       page.send = (method, parameters = {}, timeout) => send(method, method === 'Page.handleJavaScriptDialog'
-        ? { ...parameters, accept: model.state.dialogDecision } : parameters, timeout);
+        ? { ...parameters, accept: model.state.dialogDecision } : parameters, timeout).catch(error => {
+        error.cdpMethod ??= method;
+        throw error;
+      });
       const stopDialog = browser.on(page.sessionId, 'Page.javascriptDialogOpening', event => {
         receipt.dialogs.push({ type: event.type, message: event.message, accepted: model.state.dialogDecision });
       });
       await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('jambo-finance-theme',${JSON.stringify(theme)});` });
-      await page.send('Network.enable');
+      await page.send('Network.enable', practiceStorage || jointCase ? { maxPostDataSize: 360_000 } : {});
       const canceled = new Set();
       const stopNetwork = browser.on(page.sessionId, 'Network.loadingFailed', event => {
         if (event.canceled) canceled.add(event.requestId);
@@ -5285,10 +9524,13 @@ export default function Page(){return <SyntheticDestination destination='public-
         })().catch(async error => {
           // An Intake concealment can abort an intercepted request before the
           // synthetic handler replies. Match that cancellation to the same request.
-          if (error.message === 'Invalid InterceptionId.' && event.networkId) {
+          if (error.message === 'Invalid InterceptionId.') {
             await delay(0);
-            if (canceled.has(event.networkId)) {
-              receipt.canceledRequests.push(new URL(event.request.url).pathname);
+            const url = new URL(event.request.url);
+            const releasedScanner = event.request.method === 'GET' && url.origin === publicOrigin
+              && url.pathname.startsWith(scannerAssetPath);
+            if (canceled.has(event.networkId) || releasedScanner) {
+              receipt.canceledRequests.push(url.pathname);
               return;
             }
           }
@@ -5298,7 +9540,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       });
       async function goto(pathname) {
         await page.goto(publicOrigin + pathname, { settleMs: 100 });
-        await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-account-skeleton],[data-fixture-destination],.staff-session-panel,.client-dashboard,[data-conversation-slot]'));
+        await waitFor(page, () => !!document.querySelector('#profile,.account-intake-form,.account-draft-list,.account-sheet>.account-access,[data-account-skeleton],[data-fixture-destination],.staff-session-panel,.client-dashboard,[data-conversation-slot],[data-joint-case],[data-guided-intake-step]'));
       }
       return { page, model, goto, async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message })));
         stopFetch(); stopDialog(); await page.close(); stopNetwork(); } };
@@ -5476,6 +9718,5235 @@ export default function Page(){return <SyntheticDestination destination='public-
             exactOriginalCaseRestored: viewer === 'synthetic-client-a', unrelatedCaseHidden: viewer === 'synthetic-client-b',
             confirmedRevision: 1, exactRetry: true, recoveryCreates: 0, recoverySaves: 0 });
         } finally { await covering?.close(); await current.close(); }
+      }
+    }
+
+    async function practiceW2Review() {
+      const step = '[data-practice-w2]';
+      const submit = `${step} button[type="submit"]`;
+      const readable = 'input[name="practice-w2-readability"][value="readable"]';
+      const complete = `${step} [data-practice-complete]`;
+      const waitForUploadStatus = (page, status) => waitFor(page,
+        status => Boolean(document.querySelector(`[data-practice-upload-status="${status}"]`)), status);
+      async function selectPracticeFile(page, kind, sample = 'zero') {
+        return page.eval(async ({ kind, sample }) => {
+          const input = document.querySelector(kind === 'jpeg' ? '#practice-w2-camera' : '#practice-w2-file');
+          const transfer = new DataTransfer();
+          if (kind === 'pdf') {
+            transfer.items.add(new File(['%PDF-1.4\n%%EOF'], 'practice-w2.pdf', { type: 'application/pdf' }));
+          } else {
+            const canvas = document.createElement('canvas');
+            canvas.width = 600;
+            canvas.height = 320;
+            const context = canvas.getContext('2d');
+            context.fillStyle = '#fff';
+            context.fillRect(0, 0, canvas.width, canvas.height);
+            context.fillStyle = '#16141b';
+            context.font = '24px sans-serif';
+            context.fillText('Practice W-2 · 2026', 25, 40);
+            context.font = '18px sans-serif';
+            context.fillText('Example employer', 25, 90);
+            context.fillText('Box 1', 25, 150);
+            context.strokeRect(90, 130, 90, 28);
+            if (sample === 'zero') context.fillText('0.00', 98, 150);
+            if (sample === 'unreadable') {
+              context.save();
+              context.beginPath();
+              context.rect(98, 145, 18, 4);
+              context.clip();
+              context.fillText('0.00', 98, 150);
+              context.restore();
+            }
+            context.fillText('State and local entries', 25, 285);
+            const picture = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'));
+            transfer.items.add(new File([picture], 'practice-w2.jpg', { type: 'image/jpeg' }));
+          }
+          input.files = transfer.files;
+          const previous = document.querySelector('[data-practice-photo]')?.src;
+          const started = performance.now();
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          if (kind !== 'jpeg') return null;
+          while (performance.now() - started < 4000) {
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            const preview = document.querySelector('[data-practice-photo]');
+            if (preview?.src !== previous && preview?.naturalWidth === 600) {
+              return performance.now() - started;
+            }
+          }
+          throw new Error('Practice W-2 photo preview did not become usable');
+        }, { kind, sample });
+      }
+      for (const locale of ['en', 'sw']) {
+        const storageRoot = await mkdtemp(path.join(output, 'mock-storage-'));
+        const storage = await createPracticeW2Storage(storageRoot);
+        let current, covering, held;
+        try {
+          current = await scenario('light', 390, 844, storage);
+          const { page, model } = current;
+          const route = `/${locale}${exactIntakePath(caseId)}`;
+          await current.goto(route);
+          await waitFor(page, () => !!document.querySelector('#intake-dependents'));
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), step), false);
+          await current.goto(`${route}?practiceW2=preview`);
+          await waitFor(page, selector => Boolean(document.querySelector(selector)), step);
+          const writes = model.saveBodies.length;
+          assert.equal(await page.eval(() => document.querySelector('#practice-w2-camera').getAttribute('capture')), 'environment');
+
+          await selectPracticeFile(page, 'jpeg');
+          await waitFor(page, () => document.querySelector('[data-practice-photo]')?.naturalWidth === 600);
+          await waitFor(page, () => document.querySelector('[data-practice-scan]')?.dataset.practiceScan !== 'finding');
+          const timings = [];
+          for (let attempt = 0; attempt < 20; attempt += 1) timings.push(await selectPracticeFile(page, 'jpeg'));
+          assert.equal(await page.eval(() => Boolean(document.querySelector('#practice-w2-section'))), false);
+          await click(page, 'input[name="practice-w2-readability"][value="issue"]');
+          await choose(page, '#practice-w2-section', 'wages');
+          await click(page, '#practice-w2-box-one');
+          await page.send('Input.insertText', { text: '0.00' });
+          const preview = await page.eval(() => document.querySelector('[data-practice-photo]').src);
+          const originalDigest = await page.eval(async url => {
+            const bytes = await (await fetch(url)).arrayBuffer();
+            const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+            return { sizeBytes: bytes.byteLength, sha256: Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('') };
+          }, preview);
+          await click(page, submit);
+          await waitForUploadStatus(page, 'blocked');
+          assert.equal(await storage.count(), 0);
+
+          model.state.practiceUploadApproved = true;
+          model.state.practiceUploadFailure = 'after-write';
+          await click(page, submit);
+          await waitForUploadStatus(page, 'retry');
+          assert.equal(await storage.count(), 1);
+          const originalRequest = model.practiceUploads.at(-1).requestId;
+          const original = await storage.read(originalRequest);
+          assert.deepEqual({ sizeBytes: original.receipt.sizeBytes, sha256: original.receipt.sha256 }, originalDigest);
+          assert.equal(original.boxOne, '0.00');
+          assert.equal(Object.hasOwn(original, 'boxOneSource'), false);
+          assert.equal(original.receipt.state, 'received');
+          assert.deepEqual(await page.eval(() => ({
+            original: document.querySelector('[data-practice-photo]').src,
+            value: document.querySelector('#practice-w2-box-one').value,
+          })), { original: preview, value: '0.00' });
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth), 390);
+          await page.eval(() => document.querySelector('#practice-w2-box-one').scrollIntoView({ block: 'center' }));
+          await captureAccess(page, `practice-w2-retry-${locale}`);
+          await click(page, submit);
+          await waitFor(page, selector => Boolean(document.querySelector(selector)), complete);
+          assert.equal(await page.eval(selector => document.querySelector(selector).dataset.practiceComplete, complete), original.receipt.versionId);
+          assert.equal(model.practiceUploads.at(-1).requestId, originalRequest);
+          assert.equal(await storage.count(), 1);
+          assert.equal(model.saveBodies.length, writes);
+
+          await selectPracticeFile(page, 'pdf');
+          await waitFor(page, () => document.querySelector('[data-practice-pdf]')?.href.startsWith('blob:'));
+          assert.equal(await page.eval(() => Boolean(document.querySelector('#practice-w2-box-one'))), false);
+          await click(page, readable);
+          model.state.practiceUploadFailure = 'before-write';
+          await click(page, submit);
+          await waitForUploadStatus(page, 'retry');
+          assert.equal(await storage.count(), 1);
+          const replacementRequest = model.practiceUploads.at(-1).requestId;
+          await click(page, submit);
+          await waitFor(page, selector => Boolean(document.querySelector(selector)), complete);
+          const replacement = await storage.read(replacementRequest);
+          assert.equal(await page.eval(selector => document.querySelector(selector).dataset.practiceComplete, complete), replacement.receipt.versionId);
+          assert.notEqual(replacement.receipt.versionId, original.receipt.versionId);
+          assert.equal(replacement.receipt.documentId, original.receipt.documentId);
+          assert.notEqual(replacement.receipt.sha256, original.receipt.sha256);
+          assert.equal(replacement.section, null);
+          assert.equal(replacement.boxOne, null);
+          assert.equal(Object.hasOwn(replacement, 'boxOneSource'), false);
+          assert.deepEqual(await storage.read(originalRequest), original);
+          assert.equal(model.practiceUploads.at(-1).requestId, replacementRequest);
+          assert.equal(await storage.count(), 2);
+
+          const sameOriginUpload = (update, saved = replacement) => model.handle({
+            url: publicOrigin + practiceW2UploadPath, method: 'POST', headers: { origin: publicOrigin },
+            postData: JSON.stringify({ requestId: saved.requestId, caseId, userId: model.state.viewer, sessionId: model.state.nativeSession,
+              sizeBytes: saved.receipt.sizeBytes, sha256: saved.receipt.sha256, contentType: saved.contentType,
+              fileData: saved.bytes.toString('base64'), section: saved.section, boxOne: saved.boxOne,
+              boxOneSource: saved.boxOneSource, ...update }),
+          });
+          assert.equal((await sameOriginUpload({ caseId: otherViewerCaseId })).status, 403);
+          assert.equal((await sameOriginUpload({ sessionId: 'expired-session' })).status, 403);
+          assert.equal((await sameOriginUpload({ sha256: '0'.repeat(64) })).status, 400);
+          assert.equal((await sameOriginUpload({ boxOneSource: 'blank' })).status, 400);
+          assert.equal((await sameOriginUpload({ boxOneSource: 'blank' }, original)).status, 400);
+          const altered = Buffer.concat([replacement.bytes, Buffer.from('\nSynthetic replacement changed')]);
+          assert.equal((await sameOriginUpload({ fileData: altered.toString('base64'), sizeBytes: altered.length,
+            sha256: createHash('sha256').update(altered).digest('hex') })).status, 409);
+          assert.equal(await storage.count(), 2);
+
+          const retained = [original, replacement];
+          for (const source of ['blank', 'unreadable', undefined]) {
+            await selectPracticeFile(page, 'jpeg', source ?? 'unreadable');
+            await click(page, 'input[name="practice-w2-readability"][value="issue"]');
+            await waitFor(page, () => document.querySelector('#practice-w2-section')?.matches(':enabled'));
+            await choose(page, '#practice-w2-section', 'wages');
+            const sourceSelect = '#practice-w2-box-one-source';
+            assert.equal(await page.eval(selector => document.querySelector(selector).value, sourceSelect), '');
+            if (source) await choose(page, sourceSelect, source);
+            assert.equal(await page.eval(() => Boolean(document.querySelector('#practice-w2-box-one'))), !source);
+            await click(page, submit);
+            await waitFor(page, selector => Boolean(document.querySelector(selector)), complete);
+            const saved = await storage.read(model.practiceUploads.at(-1).requestId);
+            assert.equal(await page.eval(selector => document.querySelector(selector).dataset.practiceComplete, complete), saved.receipt.versionId);
+            assert.equal(saved.receipt.documentId, original.receipt.documentId);
+            assert.equal(saved.boxOne, null);
+            assert.equal(saved.boxOneSource, source);
+            assert.equal(Object.hasOwn(saved, 'boxOneSource'), Boolean(source));
+            retained.push(saved);
+          }
+          const blank = retained.find(saved => saved.boxOneSource === 'blank');
+          assert.ok(blank);
+          assert.equal((await sameOriginUpload({ boxOneSource: 'unreadable' }, blank)).status, 409);
+          assert.deepEqual(await storage.read(blank.requestId), blank);
+          assert.equal(new Set(retained.map(saved => saved.receipt.versionId)).size, retained.length);
+          assert.equal(await storage.count(), retained.length);
+          const recoveryKey = randomBytes(32);
+          await storage.backUp(retained.map(saved => saved.requestId), recoveryKey);
+
+          const saveTimings = [];
+          for (let attempt = 0; attempt < 20; attempt += 1) {
+            await selectPracticeFile(page, 'pdf');
+            await waitFor(page, selector => !document.querySelector(selector) && !!document.querySelector('[data-practice-pdf]'), complete);
+            await click(page, readable);
+            saveTimings.push(await page.eval(({ submit, complete }) => new Promise((resolve, reject) => {
+              const button = document.querySelector(submit);
+              if (!button || button.disabled) { reject(new Error('Practice upload was not ready')); return; }
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                if (!document.querySelector(complete)) return;
+                observer.disconnect();
+                clearTimeout(timeout);
+                resolve(performance.now() - started);
+              });
+              const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('Practice receipt was not shown')); }, 5000);
+              observer.observe(document.querySelector('[data-practice-w2]'), { childList: true, subtree: true });
+              button.click();
+            }), { submit, complete }));
+          }
+          const expectedStoredVersions = retained.length + saveTimings.length;
+          assert.equal(await storage.count(), expectedStoredVersions);
+
+          held = { entered: deferred(), release: deferred() };
+          model.state.practiceUploadGate = held;
+          await selectPracticeFile(page, 'pdf');
+          await waitFor(page, selector => !document.querySelector(selector), complete);
+          await click(page, readable);
+          await click(page, submit);
+          await Promise.race([held.entered.promise, delay(6000).then(() => { throw new Error('Practice upload did not enter the mock'); })]);
+          covering = await coverPage(page, step);
+          model.state.practiceUploadApproved = false;
+          held.release.resolve();
+          await page.send('Page.bringToFront');
+          await waitFor(page, selector => Boolean(document.querySelector(selector)), step);
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-practice-pdf],[data-practice-photo],[data-practice-complete]'))), false);
+          assert.equal(model.practiceUploads.at(-1).outcome, 'blocked-after-wait');
+          assert.equal(await storage.count(), expectedStoredVersions);
+          assert.equal(model.saveBodies.length, writes);
+
+          await rm(path.join(storageRoot, 'primary'), { recursive: true });
+          await assert.rejects(() => storage.read(originalRequest), { code: 'ENOENT' });
+          await assert.rejects(() => restorePracticeW2Backup(storageRoot, randomBytes(32)));
+          const restored = await restorePracticeW2Backup(storageRoot, recoveryKey);
+          assert.deepEqual(restored, retained);
+          receipt.flows.push({ name: 'Practice W-2 exact receipt, retry, hidden-tab cleanup and encrypted mock restore',
+            viewport: [390, 844], locale, preservedZero: true, draftWrites: 0,
+            boxOneCases: ['printed-zero', 'readable-without-typing', 'blank', 'unreadable', 'unreported'],
+            simulatedApprovalRequired: true, originalReceiptReused: true, replacementHasSeparateVersion: true,
+            restoredVersionsWithoutPrimary: restored.length, wrongRecoveryKeyRejected: true,
+            warmPreview: measurePracticeTiming(timings), warmMockReceipt: measurePracticeTiming(saveTimings) });
+        } finally {
+          held?.release.resolve();
+          await covering?.close();
+          await current?.close();
+          await rm(storageRoot, { recursive: true, force: true });
+        }
+      }
+    }
+
+    function waitForJointStep(page, step, readyControl) {
+      return waitFor(page, ({ step, readyControl }) => {
+        const panels = document.querySelectorAll('[data-joint-step]');
+        const scope = panels[0]?.closest('.account-content') ?? panels[0];
+        return panels.length === 1 && panels[0].dataset.jointStep === step
+          && (!readyControl || scope.querySelector(readyControl)?.matches(':enabled'));
+      }, { step, readyControl });
+    }
+
+    const jointAddDocument = '[data-joint-add-document]';
+    const jointFileInput = '[data-joint-file]';
+    const jointContinue = '[data-joint-continue]';
+    const jointBack = '[data-joint-back]';
+    const jointFileNext = '[data-joint-file-next]';
+    const jointSubmit = '[data-joint-submit]';
+    const jointKind = '[data-joint-kind]';
+    const jointOwner = '[data-joint-owner]';
+    const jointForm = '[data-joint-form-number]';
+    const jointPart = '[data-joint-part]';
+    const jointCaption = '[data-joint-caption]';
+    const jointRequest = owner => `[data-joint-request="${owner}"]`;
+    const jointBasicIntake = '[data-intake-activity],#intake-tax-year,#intake-filing-status,#intake-residence-state,#intake-dependents';
+    const jointMobileProfiles = [[320, 568], [390, 844]];
+
+    async function assertJointControlViewport(page, locale, [width, height], step, controls) {
+      const layout = await page.eval(async ({ controls, basicIntake }) => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const viewport = window.visualViewport;
+        const top = viewport?.offsetTop ?? 0;
+        const left = viewport?.offsetLeft ?? 0;
+        const bottom = top + (viewport?.height ?? window.innerHeight);
+        const right = left + (viewport?.width ?? window.innerWidth);
+        const outside = controls.filter(selector => {
+          const bounds = document.querySelector(selector)?.getBoundingClientRect();
+          return !bounds || !bounds.width || !bounds.height || bounds.top < top - 1 || bounds.bottom > bottom + 1
+            || bounds.left < left - 1 || bounds.right > right + 1;
+        });
+        return { outside, width: window.innerWidth, height: window.innerHeight, scrollY: window.scrollY,
+          intakeBasics: Boolean(document.querySelector(basicIntake)), path: location.pathname + location.search };
+      }, { controls, basicIntake: jointBasicIntake });
+      assert.deepEqual([layout.width, layout.height, layout.intakeBasics], [width, height, false], layout.path);
+      assert.deepEqual(layout.outside, [], `${locale} ${width}×${height} ${layout.path} ${step}: viewport at scroll ${layout.scrollY}`);
+    }
+
+    async function assertJointStartingChecklist(page, locale, profile) {
+      await waitForJointStep(page, 'review', jointRequest('primary'));
+      await assertJointControlViewport(page, locale, profile, 'review', [jointRequest('primary'), jointAddDocument]);
+      const checklist = await page.eval(({ primary, addDocument }) => {
+        const help = document.querySelector('details[data-joint-w2-help]');
+        const helpToggle = help?.querySelector('summary[data-joint-w2-help-toggle]');
+        const helpBody = help && [...help.children].filter(node => node !== helpToggle);
+        return {
+          heading: document.querySelector('#practice-joint-step-title')?.textContent.trim(),
+          actionsEnabled: [primary, addDocument].every(selector => document.querySelector(selector)?.matches(':enabled')),
+          addDocument: document.querySelector(addDocument)?.textContent.trim(),
+          helpCollapsed: Boolean(help && !help.open && helpToggle && helpBody.length
+            && helpBody.every(node => !node.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }))),
+          photoTipsExpanded: Boolean(document.querySelector(
+            'details[data-joint-photo-tips][open] [data-joint-photo-tip="w2"]',
+          )?.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true })),
+        };
+      }, { primary: jointRequest('primary'), addDocument: jointAddDocument });
+      assert.deepEqual(checklist, {
+        heading: locale === 'en' ? 'Your tax documents' : 'Nyaraka zako za tax',
+        actionsEnabled: true,
+        addDocument: locale === 'en' ? 'Add another document' : 'Ongeza nyaraka nyingine',
+        helpCollapsed: true,
+        photoTipsExpanded: true,
+      });
+      await assertJointPracticeClosed(page, ['[data-joint-actor="primary"]', '[data-joint-reset]']);
+    }
+
+    async function assertJointRequestedActions(page, allowedOwners) {
+      const owners = ['primary', 'spouse'];
+      const actions = await page.eval(owners => owners.map(owner => ({
+        request: Boolean(document.querySelector(`[data-joint-request="${owner}"]:enabled`)),
+        hiddenRequest: !document.querySelector(`[data-joint-request="${owner}"]`),
+        unavailable: Boolean(document.querySelector(`[data-joint-unavailable="${owner}"]`)?.checkVisibility()),
+      })), owners);
+      assert.deepEqual(actions, owners.map(owner => {
+        const allowed = allowedOwners.includes(owner);
+        return { request: allowed, hiddenRequest: !allowed, unavailable: !allowed };
+      }));
+    }
+
+    async function moveJointStep(page, action, step, readyControl) {
+      try {
+        await waitFor(page,selector=>{
+          const node=document.querySelector(selector);
+          return node?.matches(':enabled') && node.checkVisibility();
+        },action);
+      } catch(error) {
+        (receipt.jointActionFailures??=[]).push(await page.eval(selector=>{
+          const node=document.querySelector(selector);
+          return {selector,present:Boolean(node),disabled:node?.disabled,visible:node?.checkVisibility(),
+            guidedStep:document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep,
+            jointStep:document.querySelector('[data-joint-step]')?.dataset.jointStep,
+            message:document.querySelector('[data-guided-workspace]')?.innerText.slice(0,1000)};
+        },action));
+        await captureAccess(page,'joint-action-not-ready-'+receipt.jointActionFailures.length);
+        throw error;
+      }
+      await click(page, action);
+      await waitForJointStep(page, step, readyControl);
+    }
+
+    async function selectJointNativeFile(page, filename, selector = jointFileInput) {
+      const { root } = await page.send('DOM.getDocument');
+      const { nodeId } = await page.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+      assert.ok(nodeId, 'The native file chooser is mounted in the current file step.');
+      await page.send('DOM.setFileInputFiles', { nodeId, files: [filename] });
+    }
+
+    async function expectJointValidation(page, action, step, selector, message) {
+      await click(page, action);
+      await waitForJointStep(page, step, action);
+      try {
+        await waitFor(page, ({ selector, message }) => {
+          const input = document.querySelector(selector);
+          const alert = document.querySelector('[data-joint-validation][role="alert"]');
+          return input?.getAttribute('aria-invalid') === 'true' && document.activeElement === input
+            && alert?.textContent.trim() === message
+            && input.getAttribute('aria-describedby')?.split(/\s+/).includes(alert.id);
+        }, { selector, message });
+      } catch (error) {
+        const validation = await page.eval(selector => {
+          const input = document.querySelector(selector);
+          const alert = document.querySelector('[data-joint-validation][role="alert"]');
+          return { inputPresent: Boolean(input), invalid: input?.getAttribute('aria-invalid'),
+            describedBy: input?.getAttribute('aria-describedby'), alertId: alert?.id,
+            alertText: alert?.textContent.trim(), focused: document.activeElement === input,
+            activeId: document.activeElement?.id, activeTag: document.activeElement?.tagName };
+        }, selector);
+        error.message += `\nJoint validation state: ${JSON.stringify(validation)}`;
+        throw error;
+      }
+    }
+
+    async function openJointPractice(page, step) {
+      await waitForJointStep(page, step);
+      const tools = `${step === 'file' ? '[data-joint-composer]' : '[data-joint-step="review"]'} [data-joint-practice]`;
+      if (!await page.eval(selector => document.querySelector(selector)?.open, tools)) {
+        await click(page, `${tools} [data-joint-practice-toggle]`);
+      }
+      await waitFor(page, selector => Boolean(document.querySelector(`${selector}[open]`)), tools);
+    }
+
+    async function confirmGuidedFile(page, format = 'photo') {
+      const checklist = ['.guided-intake-scene', '.guided-intake-card', '[data-guided-documents]', '[data-joint-case]'];
+      const before = await accessGeometry(page, checklist);
+      await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+      if (format === 'photo') {
+        await waitFor(page, () => {
+          const image = document.querySelector('[data-joint-preview-dialog] [data-joint-photo-preview]');
+          return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0;
+        });
+        await page.eval(async () => {
+          await document.querySelector('[data-joint-preview-dialog] [data-joint-photo-preview]').decode();
+          return true;
+        });
+      }
+      // Observe the first painted preview before click() can scroll a control into view.
+      const preview = await page.eval(async format => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const dialog = document.querySelector('[data-joint-preview-dialog]');
+        const overlay = dialog?.parentElement.querySelector(':scope > .dialog-overlay[data-state="open"]');
+        const viewport = window.visualViewport;
+        const frame = { left: viewport?.offsetLeft ?? 0, top: viewport?.offsetTop ?? 0,
+          right: (viewport?.offsetLeft ?? 0) + (viewport?.width ?? innerWidth),
+          bottom: (viewport?.offsetTop ?? 0) + (viewport?.height ?? innerHeight) };
+        const visibleControl = selector => {
+          const node = dialog?.querySelector(selector);
+          const box = node?.getBoundingClientRect();
+          const style = node && getComputedStyle(node);
+          return Boolean(node?.checkVisibility({ visibilityProperty: true }) && node.textContent.trim()
+            && box.width > 0 && box.height > 0 && style.opacity !== '0'
+            && box.left >= frame.left - 1 && box.right <= frame.right + 1
+            && box.top >= frame.top - 1 && box.bottom <= frame.bottom + 1
+            && node.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)));
+        };
+        const image = dialog?.querySelector('[data-joint-photo-preview]');
+        const imageBox = image?.getBoundingClientRect();
+        const overlayBox = overlay?.getBoundingClientRect();
+        const shade = overlay && getComputedStyle(overlay).backgroundColor;
+        const masthead = document.querySelector('.account-masthead')?.getBoundingClientRect();
+        const mastheadPoint = masthead && {
+          x: Math.max(frame.left + 1, Math.min(frame.right - 1, masthead.left + masthead.width / 2)),
+          y: Math.max(frame.top + 1, Math.min(frame.bottom - 1, masthead.top + masthead.height / 2)),
+        };
+        const mastheadHit = mastheadPoint && document.elementFromPoint(mastheadPoint.x, mastheadPoint.y);
+        return {
+          role: dialog?.getAttribute('role'),
+          outsideClippedScene: Boolean(dialog?.closest('.account-content') && !dialog.closest('.guided-intake-scene')
+            && overlay?.closest('.account-content') && !overlay.closest('.guided-intake-scene')),
+          titleVisible: visibleControl('[data-joint-preview-title]'),
+          contextVisible: visibleControl('[data-joint-file-target]'),
+          sendReachable: visibleControl('[data-joint-submit]') && !dialog.querySelector('[data-joint-submit]').disabled,
+          backReachable: visibleControl('[data-joint-back]') && !dialog.querySelector('[data-joint-back]').disabled,
+          photoVisible: format !== 'photo' || Boolean(image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+            && image.checkVisibility({ visibilityProperty: true }) && imageBox.width > 0 && imageBox.height > 0
+            && imageBox.left >= frame.left - 1 && imageBox.right <= frame.right + 1
+            && imageBox.top >= frame.top - 1 && imageBox.bottom <= frame.bottom + 1
+            && image.contains(document.elementFromPoint(imageBox.x + imageBox.width / 2, imageBox.y + imageBox.height / 2))),
+          pdfVisible: format !== 'pdf' || visibleControl('[data-joint-pdf-name]') && visibleControl('[data-joint-open-pdf]')
+            && dialog.querySelector('[data-joint-open-pdf]').href.startsWith('blob:'),
+          viewportShaded: Boolean(overlay?.matches('.dialog-overlay') && overlay.checkVisibility({ visibilityProperty: true })
+            && shade !== 'transparent' && shade !== 'rgba(0, 0, 0, 0)' && getComputedStyle(overlay).opacity !== '0'
+            && overlayBox.left <= frame.left && overlayBox.right >= frame.right
+            && overlayBox.top <= frame.top && overlayBox.bottom >= frame.bottom),
+          aboveMasthead: Boolean(mastheadHit && (dialog?.contains(mastheadHit) || overlay?.contains(mastheadHit))),
+        };
+      }, format);
+      assert.deepEqual(preview, { role: 'dialog', outsideClippedScene: true, titleVisible: true, contextVisible: true,
+        sendReachable: true, backReachable: true, photoVisible: true, pdfVisible: true,
+        viewportShaded: true, aboveMasthead: true }, 'The normal Window Chapters file preview must paint above the navbar without scrolling.');
+      assert.deepEqual(await accessGeometry(page, checklist), before, 'Opening the file preview must not move the checklist.');
+    }
+
+    async function sendGuidedPhotoPage(page, model, employerId, part, failOnce = false, expectUnconfirmed = false) {
+      const add = `[data-guided-add-employer="${employerId}"]`;
+      const source = { type: 'employer', id: employerId, record: 'w2' };
+      await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+        && document.querySelector(selector).checkVisibility(), add);
+      await moveJointStep(page, add, 'part', jointPart);
+      if (part === 'page-2') assert.equal(await page.eval(selector => document.querySelector(selector)?.value, jointPart), 'page-2',
+        'Adding another page selects the missing page for this exact employer.');
+      await choose(page, jointPart, part);
+      await moveJointStep(page, jointContinue, 'file', jointFileInput);
+      await openJointPractice(page, 'file');
+      await click(page, '[data-joint-load-sample]');
+      await waitFor(page, () => document.querySelector('[data-joint-file]')?.files?.[0]?.type === 'image/jpeg');
+      const photo = await page.eval(async () => {
+        const file = document.querySelector('[data-joint-file]').files[0];
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new window.FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reject; reader.readAsDataURL(file);
+        });
+        return { name: file.name, contentType: file.type, sizeBytes: file.size, dataUrl };
+      });
+      const bytes = Buffer.from(photo.dataUrl.split(',')[1], 'base64');
+      assert.deepEqual([...bytes.subarray(0, 3)], [255, 216, 255]);
+      if (failOnce && !await page.eval(() => document.querySelector('[data-joint-fail-once]')?.checked)) {
+        await click(page, '[data-joint-fail-once]');
+      }
+      await confirmGuidedFile(page);
+      const count = model.calls.filter(call => call.jointUpload).length;
+      const started = process.hrtime.bigint();
+      await click(page, jointSubmit);
+      if (expectUnconfirmed) await waitFor(page, () => document.querySelector('[data-joint-error]')?.checkVisibility()
+        && document.querySelector('[data-joint-preview-dialog]')?.checkVisibility());
+      else await waitForJointStep(page, 'review', failOnce ? `[data-joint-failed][data-source-id="${employerId}"] [data-joint-retry]` : add);
+      const sendMs = Number(process.hrtime.bigint() - started) / 1e6;
+      assert.equal(model.calls.filter(call => call.jointUpload).length, count + 1);
+      const request = model.calls.findLast(call => call.jointUpload).jointUpload;
+      assert.deepEqual(request.source, source);
+      assert.equal(request.sha256, createHash('sha256').update(bytes).digest('hex'));
+      assert.equal(request.sizeBytes, bytes.length);
+      return { part, request, bytes, photo: { name: photo.name, contentType: photo.contentType, sizeBytes: photo.sizeBytes }, sendMs };
+    }
+
+    async function assertJointPracticeClosed(page, selectors) {
+      assert.deepEqual(await page.eval(selectors => {
+        const tools = document.querySelector(selectors[0])?.closest('[data-joint-practice]');
+        return { closed: Boolean(tools?.matches('details:not([open])')), controlsHidden: selectors.every(selector => {
+          const control = tools?.querySelector(selector);
+          return Boolean(control && !control.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }));
+        }) };
+      }, selectors), { closed: true, controlsHidden: true });
+    }
+
+    async function resetJointPractice(page) {
+      await openJointPractice(page, 'review');
+      await click(page, '[data-joint-reset]');
+      await waitForJointStep(page, 'review', jointAddDocument);
+      await waitFor(page, () => !document.querySelector('[data-joint-item],[data-joint-failed]'));
+    }
+
+    async function openJointDocumentStep(page, kind, owner, formNumber = 1) {
+      if (await page.eval(() => Boolean(document.querySelector('[data-joint-step="review"]')))) {
+        await moveJointStep(page, jointAddDocument, 'document', jointKind);
+      }
+      await choose(page, jointKind, kind);
+      await moveJointStep(page, jointContinue, 'owner', jointOwner);
+      await choose(page, jointOwner, owner);
+      const next = kind === 'w2' ? { step: 'part', input: jointPart } : { step: 'caption', input: jointCaption };
+      if (kind === 'w2' && owner === 'primary') {
+        await moveJointStep(page, jointContinue, 'form', jointForm);
+        await choose(page, jointForm, String(formNumber));
+      }
+      await moveJointStep(page, jointContinue, next.step, next.input);
+    }
+
+    async function practiceJointReview() {
+      const form = '[data-joint-case]';
+      const sample = '[data-joint-load-sample]';
+      const actorButton = actor => `[data-joint-actor="${actor}"]`;
+      const ready = (page, actor) => waitFor(page, selector => {
+        const button = document.querySelector(selector);
+        return button && !button.matches(':disabled') && button.getAttribute('aria-pressed') === 'true';
+      }, actorButton(actor));
+
+      for (const locale of ['en', 'sw']) {
+        const root = await mkdtemp(path.join(output, 'joint-case-test-'));
+        let current;
+        try {
+          const jointCase = await createPracticeJointCase(root, caseId);
+          current = await scenario('light', 390, 844, undefined, jointCase);
+          const { page, model } = current;
+          for (const [width, height] of jointMobileProfiles) {
+            await page.setViewport({ width, height, mobile: true });
+            await current.goto(jointCaseRoute(locale));
+            await assertJointStartingChecklist(page, locale, [width, height]);
+          }
+          await page.setViewport({ width: 390, height: 844 });
+          const sampleW2Path = path.join(scannerDemo, 'photos', 'clean.jpg');
+          await assertJointRequestedActions(page, ['primary']);
+          const draftWrites = model.saveBodies.length;
+          const validation = locale === 'en' ? {
+            missing: 'Choose a photo or PDF first.',
+            badFile: 'Choose a PDF, JPEG or PNG with content and no more than 256 KB.',
+            caption: 'Enter a short description of this file.',
+          } : {
+            missing: 'Chagua picha au PDF kwanza.',
+            badFile: 'Chagua faili la PDF, JPEG au PNG lenye maudhui na lisilozidi KB 256.',
+            caption: 'Andika maelezo mafupi ya faili hili.',
+          };
+
+          async function switchActor(actor) {
+            await openJointPractice(page, 'review');
+            await click(page, actorButton(actor));
+            await ready(page, actor);
+          }
+
+          async function send(kind, owner, { note = '', firstUse = false } = {}) {
+            if (firstUse) {
+              await moveJointStep(page, jointRequest(owner), 'part', jointPart);
+              assert.equal(await page.eval(selector => document.querySelector(selector)?.value, jointPart), 'whole');
+              await moveJointStep(page, jointContinue, 'file', jointFileInput);
+              const fileTarget = await page.eval(() => document.querySelector('[data-joint-file-target]')?.textContent ?? '');
+              assert.ok(fileTarget.includes(locale === 'en' ? 'Your W-2' : 'Fomu yako ya W-2'));
+              await assertJointPracticeClosed(page, [sample, '[data-joint-fail-once]']);
+              await expectJointValidation(page, jointFileNext, 'file', jointFileInput, validation.missing);
+              await page.eval(selector => {
+                const input = document.querySelector(selector);
+                const transfer = new DataTransfer();
+                transfer.items.add(new File(['practice'], 'practice.txt', { type: 'text/plain' }));
+                input.files = transfer.files;
+                input.dispatchEvent(new Event('change', { bubbles: true }));
+              }, jointFileInput);
+              await expectJointValidation(page, jointFileNext, 'file', jointFileInput, validation.badFile);
+              await selectJointNativeFile(page, sampleW2Path);
+              await assertJointPracticeClosed(page, [sample, '[data-joint-fail-once]']);
+            } else {
+              await openJointDocumentStep(page, kind, owner);
+              if (kind === 'support') {
+                await click(page, jointCaption);
+                await page.send('Input.insertText', { text: '   ' });
+                await expectJointValidation(page, jointContinue, 'caption', jointCaption, validation.caption);
+                await page.eval(selector => document.querySelector(selector).select(), jointCaption);
+                await page.send('Input.insertText', { text: note });
+              } else {
+                await choose(page, jointPart, 'whole');
+              }
+              await moveJointStep(page, jointContinue, 'file', jointFileInput);
+              await openJointPractice(page, 'file');
+              await click(page, sample);
+            }
+            await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+            if (firstUse) {
+              await waitFor(page, () => Boolean(document.querySelector('[data-joint-photo-preview]')));
+              assert.equal(jointCase.snapshot().items.length, 0);
+              assert.equal(model.calls.some(call => call.path === practiceJointCasePath && call.operation === 'upload'), false);
+            }
+            const previous = jointCase.snapshot().items.map(item => item.versionId);
+            const duration = await page.eval(({ form, submit, previous, kind, owner }) => new Promise((resolve, reject) => {
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                if (document.querySelector('[data-joint-error]')) {
+                  observer.disconnect(); clearTimeout(timeout); reject(new Error('Joint practice upload failed')); return;
+                }
+                const item = [...document.querySelectorAll('[data-joint-item]')].find(({ dataset }) =>
+                  dataset.kind === kind && dataset.owner === owner && !previous.includes(dataset.versionId));
+                if (!item) return;
+                observer.disconnect();
+                clearTimeout(timeout);
+                resolve(performance.now() - started);
+              });
+              const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('Joint practice receipt did not appear')); }, 5000);
+              observer.observe(document.querySelector(form), { childList: true, subtree: true });
+              document.querySelector(submit).click();
+            }), { form, submit: jointSubmit, previous, kind, owner });
+            await waitForJointStep(page, 'review', jointAddDocument);
+            return duration;
+          }
+
+          async function lastFile() {
+            const upload = model.calls.findLast(call => call.jointUpload).jointUpload;
+            const file = await jointCase.read(upload.requestId);
+            assert.equal(file.caseId, caseId);
+            assert.equal(file.receipt.sha256, upload.sha256);
+            assert.equal(createHash('sha256').update(file.bytes).digest('hex'), upload.sha256);
+            assert.equal(file.bytes.length, upload.sizeBytes);
+            return file;
+          }
+
+          const post = (operation, origin = publicOrigin) => model.handle({ url: publicOrigin + practiceJointCasePath,
+            method: 'POST', postData: JSON.stringify(operation), headers: { origin } });
+          const submitAs = (file, changes) => post({ operation: 'upload', kind: 'w2', owner: 'spouse', caption: null,
+            requestId: randomUUID(), contentType: file.contentType, sizeBytes: file.bytes.length, sha256: file.receipt.sha256,
+            fileData: file.bytes.toString('base64'), ...changes });
+          const note = locale === 'sw' ? 'Maelezo ya faili la mfano' : 'Practice case support note';
+
+          await send('w2', 'primary', { firstUse: true });
+          const primary = await lastFile();
+          assert.deepEqual(primary.bytes, await readFile(sampleW2Path));
+          assert.equal(primary.subject, 'primary');
+          assert.equal(primary.userId, 'practice-primary');
+          assert.equal((await submitAs(primary, { uploadedBy: 'spouse' })).status, 403);
+          assert.equal((await post({ operation: 'set-on-behalf', allowed: true })).status, 403);
+          assert.equal((await post({ operation: 'switch-actor', actor: 'spouse' }, 'https://example.invalid')).status, 403);
+          assert.equal(jointCase.snapshot().items.length, 1);
+
+          await switchActor('spouse');
+          await assertJointRequestedActions(page, ['spouse']);
+          assert.equal((await submitAs(primary, { owner: 'primary' })).status, 403);
+          await send('w2', 'spouse');
+          const self = await lastFile();
+          assert.notEqual(self.receipt.sha256, primary.receipt.sha256);
+          assert.notEqual(self.receipt.documentId, primary.receipt.documentId);
+          assert.equal(self.subject, 'spouse');
+          assert.equal(self.userId, 'practice-spouse');
+          await switchActor('primary');
+          assert.equal((await submitAs(primary, { kind: 'support', owner: 'primary', caption: '  ' })).status, 400);
+          await send('support', 'primary', { note });
+          const support = await lastFile();
+          assert.equal(support.kind, 'support');
+          assert.equal(support.caption, note);
+          assert.equal(support.userId, 'practice-primary');
+          assert.notEqual(support.receipt.documentId, primary.receipt.documentId);
+          assert.deepEqual(jointCase.snapshot().items.map(({ kind, owner, uploadedBy }) => [kind, owner, uploadedBy]),
+            [['w2', 'primary', 'primary'], ['w2', 'spouse', 'spouse'], ['support', 'primary', 'primary']]);
+
+          await resetJointPractice(page);
+          await assert.rejects(() => jointCase.read(primary.requestId), { code: 'ENOENT' });
+          await send('w2', 'primary');
+          await switchActor('spouse');
+          await click(page, '[data-joint-delegation]');
+          await waitFor(page, () => document.querySelector('[data-joint-delegation]')?.checked
+            && !document.querySelector('[data-joint-delegation]').matches(':disabled'));
+          await switchActor('primary');
+          await assertJointRequestedActions(page, ['primary', 'spouse']);
+          await send('w2', 'spouse');
+          const delegated = await lastFile();
+          assert.equal(delegated.subject, 'spouse');
+          assert.equal(delegated.userId, 'practice-primary');
+          assert.equal(delegated.receipt.documentId, self.receipt.documentId);
+          assert.equal((await submitAs(primary, { kind: 'support', caption: note })).status, 403);
+          await send('support', 'primary', { note });
+          const expected = [['w2', 'primary', 'primary'], ['w2', 'spouse', 'primary'], ['support', 'primary', 'primary']];
+          assert.deepEqual(jointCase.snapshot().items.map(({ kind, owner, uploadedBy }) => [kind, owner, uploadedBy]), expected);
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-joint-item]')]
+            .map(({ dataset }) => [dataset.kind, dataset.owner, dataset.uploader])), expected);
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth), 390);
+          await page.eval(() => document.querySelector('#practice-joint-checklist').scrollIntoView({ block: 'center' }));
+          await captureAccess(page, `practice-joint-checklist-${locale}`);
+
+          await switchActor('spouse');
+          await click(page, '[data-joint-delegation]');
+          await waitFor(page, () => !document.querySelector('[data-joint-delegation]')?.checked
+            && !document.querySelector('[data-joint-delegation]').matches(':disabled'));
+          await switchActor('primary');
+          await assertJointRequestedActions(page, ['primary']);
+          assert.equal((await submitAs(primary, {})).status, 403);
+          assert.equal(jointCase.snapshot().items.length, 3);
+          const samples = [];
+          for (let run = 0; run < 20; run++) samples.push(await send('w2', 'primary'));
+          assert.equal(model.saveBodies.length, draftWrites);
+          receipt.flows.push({ name: 'Practice joint case with spouse self-upload, delegated upload and case support file',
+            locale, viewport: [390, 844], verifiedFileCountPerPath: 3, deniedWithoutPermission: true,
+            requestedChecklistFirst: true, nativeFileSelectedWithPracticeControlsClosed: true, confirmationBeforeUpload: true,
+            checklistActionProfiles: jointMobileProfiles, checklistHelpCollapsed: true, intakeBasicsAbsent: true,
+            localizedFileAndCaptionValidation: true,
+            captionRequired: true, uploaderSeparateFromOwner: true, onBehalfWithdrawalVerified: true,
+            distinctOriginalVersions: true, warmMockJointReceipt: measurePracticeTiming(samples) });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+
+      const root = await mkdtemp(path.join(output, 'joint-intake-route-'));
+      const views = [];
+      const id = jointIntakeCaseId;
+      const route = `/en${exactIntakePath(id)}`;
+      const endpoint = `${practiceJointCasePath}?caseId=${id}`;
+      const retry = '[data-joint-retry]';
+      const draft = `[data-dashboard-draft="${id}"]`;
+      const delegation = '[data-joint-delegation]';
+      const controls = '[data-joint-actor], [data-joint-reset]';
+      const timings = {};
+      try {
+        let jointCase = await createPracticeJointCase(root, id, { durable: true });
+        const storage = { caseId: id, handle: (...args) => jointCase.handle(...args),
+          snapshot: (...args) => jointCase.snapshot(...args) };
+        async function openIntake(actor) {
+          const view = await scenario('light', 390, 844, undefined, storage, undefined, undefined, actor);
+          views.push(view);
+          await view.page.setViewport({ width: 390, height: 844, mobile: true });
+          await view.goto(route);
+          if (actor === 'unrelated') return view;
+          await waitForJointStep(view.page, 'review', jointRequest(actor));
+          assert.equal(await view.page.eval(({ route, controls }) => location.pathname === route
+            && Boolean(document.querySelector('[data-joint-compact] [data-joint-case]'))
+            && !document.querySelector(controls), { route, controls }), true);
+          if (actor === 'spouse') await assertJointPracticeClosed(view.page, [delegation]);
+          else assert.equal(await view.page.eval(selector => Boolean(document.querySelector(selector)), delegation), false);
+          await assertJointRequestedActions(view.page, [actor]);
+          return view;
+        }
+        const request = (view, input, url = endpoint) => view.page.eval(async ({ url, input }) => {
+          const response = await fetch(url, { cache: 'no-store', ...(input && {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input),
+          }) });
+          return { status: response.status, value: await response.json() };
+        }, { url, input });
+        const elapsed = start => Number(process.hrtime.bigint() - start) / 1e6;
+        async function send(view, owner, part, timing, failOnce = false) {
+          const page = view.page;
+          await moveJointStep(page, jointRequest(owner), 'part', jointPart);
+          await choose(page, jointPart, part);
+          await moveJointStep(page, jointContinue, 'file', jointFileInput);
+          await openJointPractice(page, 'file');
+          await click(page, sample);
+          if (failOnce) await click(page, '[data-joint-fail-once]');
+          await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+          const callsBefore = view.model.calls.length;
+          const start = process.hrtime.bigint();
+          await click(page, jointSubmit);
+          await waitForJointStep(page, 'review', failOnce ? retry : jointAddDocument);
+          timings[timing] = elapsed(start);
+          const [call, unexpected] = view.model.calls.slice(callsBefore).filter(call => call.jointUpload);
+          assert.ok(call && !unexpected);
+          assert.equal(call.status, failOnce ? 503 : 200);
+          return call.jointUpload;
+        }
+        const primary = await openIntake('primary');
+        const { page, model } = primary;
+        const originalSession = model.state.nativeSession;
+        async function reopenFromDashboard(readyControl) {
+          await click(page, '.client-account-navigation a[href="/en/dashboard"]');
+          await waitFor(page, selector => location.pathname === '/en/dashboard'
+            && document.querySelector(selector)?.matches(':enabled'), draft);
+          jointCase = await createPracticeJointCase(root, id, { durable: true });
+          const reopening = process.hrtime.bigint();
+          await click(page, draft);
+          await waitForJointStep(page, 'review', readyControl);
+          assert.equal(await page.eval(() => location.pathname), route);
+          assert.equal(model.state.nativeSession, originalSession);
+          return elapsed(reopening);
+        }
+        const readFiles = files => Promise.all(files.map(file => jointCase.read(file.requestId)));
+        const bytes = await readFile(path.join(scannerDemo, 'photos', 'clean.jpg'));
+        const upload = { operation: 'upload', kind: 'w2', owner: 'primary', caption: null, part: 'whole', formNumber: 1,
+          contentType: 'image/jpeg', sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+          fileData: bytes.toString('base64') };
+        model.state.jointIdentityApproved = false;
+        assert.equal((await request(primary, { ...upload, requestId: randomUUID() })).status, 403);
+        assert.deepEqual(jointCase.snapshot().items, []);
+        model.state.jointIdentityApproved = true;
+        assert.equal((await request(primary, null, `${practiceJointCasePath}?caseId=${caseId}`)).status, 403);
+        assert.equal((await request(primary, { operation: 'set-on-behalf', allowed: true })).status, 403);
+
+        const pageOne = await send(primary, 'primary', 'page-1', 'pageOneSend');
+        const spouse = await openIntake('spouse');
+        assert.notEqual(spouse.model.state.viewer, model.state.viewer);
+        assert.notEqual(spouse.model.state.nativeSession, model.state.nativeSession);
+        const spouseW2 = await send(spouse, 'spouse', 'whole', 'spouseSend');
+        const firstFiles = await readFiles([pageOne, spouseW2]);
+        assert.deepEqual(firstFiles.map(file => [file.caseId, file.subject, file.part]),
+          [[id, 'primary', 'page-1'], [id, 'spouse', 'whole']]);
+        assert.notEqual(firstFiles[0].userId, firstFiles[1].userId);
+        assert.deepEqual(firstFiles.map(file => createHash('sha256').update(file.bytes).digest('hex')),
+          [pageOne.sha256, spouseW2.sha256]);
+        const earlier = jointCase.snapshot().items;
+        assert.deepEqual(earlier.map(item => [item.uploadedBy, item.versionId]),
+          [['primary', firstFiles[0].receipt.versionId], ['spouse', firstFiles[1].receipt.versionId]]);
+
+        await page.send('Page.bringToFront');
+        await waitForJointStep(page, 'review', jointRequest('primary'));
+        const failed = await send(primary, 'primary', 'page-2', 'pageTwoInterrupted', true);
+        assert.equal(jointCase.snapshot().failedUpload.requestId, failed.requestId);
+        await assert.rejects(() => jointCase.read(failed.requestId), { code: 'ENOENT' });
+        const retryInput = { operation: 'retry-upload', requestId: failed.requestId };
+        assert.equal((await request(spouse, retryInput)).status, 403);
+        timings.dashboardReopen = await reopenFromDashboard(retry);
+        assert.deepEqual(await readFiles(firstFiles), firstFiles);
+        assert.deepEqual(jointCase.snapshot().items, earlier);
+        assert.equal(jointCase.snapshot().failedUpload.requestId, failed.requestId);
+        await assert.rejects(() => jointCase.read(failed.requestId), { code: 'ENOENT' });
+        assert.equal((await request(spouse, retryInput)).status, 403);
+        assert.equal(await page.eval(() => document.querySelector('[data-joint-failed]')?.dataset.requestId), failed.requestId);
+        const displayedVersions = () => page.eval(() => [...document.querySelectorAll('[data-joint-item]')]
+          .map(item => item.dataset.versionId).sort());
+        const earlierVersions = earlier.map(item => item.versionId).sort();
+        assert.deepEqual(await displayedVersions(), earlierVersions);
+        const startCall = model.calls.length;
+        const retryStarted = process.hrtime.bigint();
+        await click(page, retry);
+        await waitFor(page, () => !document.querySelector('[data-joint-failed]')
+          && Boolean(document.querySelector('[data-joint-item][data-part="page-2"]')));
+        timings.singleFileRetry = elapsed(retryStarted);
+        assert.deepEqual(model.calls.slice(startCall).filter(call => call.path === practiceJointCasePath && call.method === 'POST')
+          .map(({ operation, status }) => [operation, status]), [['retry-upload', 200]]);
+        const pageTwo = await jointCase.read(failed.requestId);
+        assert.deepEqual([pageTwo.caseId, pageTwo.subject, pageTwo.part, pageTwo.receipt.sha256], [id, 'primary', 'page-2', failed.sha256]);
+        assert.equal(createHash('sha256').update(pageTwo.bytes).digest('hex'), failed.sha256);
+        const finalVersions = [...earlierVersions, pageTwo.receipt.versionId].sort();
+        assert.deepEqual(await displayedVersions(), finalVersions);
+        const after = jointCase.snapshot().items;
+        assert.deepEqual(after.filter(item => earlierVersions.includes(item.versionId)), earlier);
+        timings.reopenAfterRetry = await reopenFromDashboard(jointAddDocument);
+        assert.deepEqual(await readFiles([...firstFiles, pageTwo]), [...firstFiles, pageTwo]);
+        assert.deepEqual(await displayedVersions(), finalVersions);
+        assert.equal(jointCase.snapshot().failedUpload, null);
+        assert.deepEqual((await request(primary, retryInput)).value.receipt, pageTwo.receipt);
+        assert.deepEqual(jointCase.snapshot().items, after);
+
+        async function changeDelegation(allowed) {
+          const spousePage = spouse.page;
+          await spousePage.send('Page.bringToFront');
+          await openJointPractice(spousePage, 'review');
+          assert.equal(await spousePage.eval(selector => document.querySelector(selector)?.checked, delegation), !allowed);
+          await click(spousePage, delegation);
+          await waitFor(spousePage, ({ selector, allowed }) => {
+            const control = document.querySelector(selector);
+            return control?.checked === allowed && control.matches(':enabled');
+          }, { selector: delegation, allowed });
+          assert.equal(jointCase.snapshot().onBehalfAllowed, allowed);
+        }
+        await assertJointRequestedActions(page, ['primary']);
+        assert.equal((await request(primary, { ...upload, owner: 'spouse', requestId: randomUUID() })).status, 403);
+        await changeDelegation(true);
+        await page.send('Page.bringToFront');
+        await reopenFromDashboard(jointRequest('spouse'));
+        await assertJointRequestedActions(page, ['primary', 'spouse']);
+        assert.equal((await request(primary, { ...upload, owner: 'spouse', kind: 'support',
+          caption: 'Practice case support note', requestId: randomUUID() })).status, 403);
+        const delegated = await send(primary, 'spouse', 'page-1', 'delegatedSend');
+        const delegatedFile = await jointCase.read(delegated.requestId);
+        assert.deepEqual([delegatedFile.caseId, delegatedFile.subject, delegatedFile.part, delegatedFile.userId, delegatedFile.sessionId],
+          [id, 'spouse', 'page-1', model.state.viewer, originalSession]);
+        assert.equal(createHash('sha256').update(delegatedFile.bytes).digest('hex'), delegated.sha256);
+        const withDelegated = jointCase.snapshot().items;
+        assert.deepEqual(withDelegated.filter(item => finalVersions.includes(item.versionId)), after);
+        const delegatedRow = `[data-joint-item][data-owner="spouse"][data-uploader="primary"]`
+          + `[data-part="page-1"][data-version-id="${delegatedFile.receipt.versionId}"]`;
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), delegatedRow), true);
+
+        const pendingDelegated = await send(primary, 'spouse', 'page-2', 'delegatedInterrupted', true);
+        assert.notEqual(pendingDelegated.requestId, delegated.requestId);
+        assert.equal(jointCase.snapshot().failedUpload.requestId, pendingDelegated.requestId);
+        const pendingRetry = { operation: 'retry-upload', requestId: pendingDelegated.requestId };
+        const staleRetry = `[data-joint-failed][data-request-id="${pendingDelegated.requestId}"] ${retry}`;
+        // Keep the primary view open like a separate device while the spouse withdraws permission.
+        await setVisibility(page, 'visible');
+        try {
+          await changeDelegation(false);
+          await waitForJointStep(page, 'review', staleRetry);
+          const since = model.calls.length;
+          await page.eval(selector => document.querySelector(selector).click(), staleRetry);
+          await waitFor(page, selector => !document.querySelector(selector)
+            && Boolean(document.querySelector('[data-joint-error][role="alert"]')), staleRetry);
+          assert.deepEqual(model.calls.slice(since).filter(call => call.path === practiceJointCasePath && call.method === 'POST')
+            .map(({ operation, status }) => [operation, status]), [['retry-upload', 403]]);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), delegatedRow), true);
+        } finally {
+          await page.eval(() => { delete document.visibilityState; });
+        }
+        await page.send('Page.bringToFront');
+        await reopenFromDashboard(jointRequest('primary'));
+        await assertJointRequestedActions(page, ['primary']);
+        assert.equal(jointCase.snapshot().failedUpload, null);
+        await assert.rejects(() => jointCase.read(pendingDelegated.requestId), { code: 'ENOENT' });
+
+        await changeDelegation(true);
+        await page.send('Page.bringToFront');
+        await reopenFromDashboard(jointRequest('spouse'));
+        await assertJointRequestedActions(page, ['primary', 'spouse']);
+        assert.equal((await request(primary, pendingRetry)).status, 409);
+        assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), staleRetry), false);
+        await assert.rejects(() => jointCase.read(pendingDelegated.requestId), { code: 'ENOENT' });
+        assert.deepEqual(jointCase.snapshot().items, withDelegated);
+        const preservedFiles = [...firstFiles, pageTwo, delegatedFile];
+        assert.deepEqual(await readFiles(preservedFiles), preservedFiles);
+        model.state.locked = true;
+        assert.equal((await request(primary, retryInput)).status, 403);
+        const unrelated = await openIntake('unrelated');
+        await waitFor(unrelated.page, () => Boolean(document.querySelector('.account-access [role="alert"]')));
+        assert.equal(await unrelated.page.eval(() => Boolean(document.querySelector('[data-joint-case],[data-joint-item]'))), false);
+        assert.equal((await request(unrelated)).status, 403);
+        receipt.flows.push({ name: 'Exact joint intake route with separate filer sessions and mock file retry',
+          locale: 'en', viewport: [390, 844], distinctFilerSessions: true, preservedReceipts: earlier.length,
+          restoredMockStorageBeforeAndAfterRetry: true, sameBrowserSession: true, exactFileBytesPreserved: true,
+          spouseCheckboxClosedByDefault: true, onBehalfUploadFromPrimary: true, onBehalfOwnerSeparateFromUploader: true,
+          staleRetryRefreshedAfterWithdrawal: true, regrantWithoutRevivingRetry: true, noRevokedFileWritten: true,
+          identityDenied: true, wrongCaseDenied: true, wrongActorRetryDenied: true, revokedDelegationDenied: true,
+          lockedRetryDenied: true, unrelatedIntakeAndFilesDenied: true, idempotentRetry: true, singleScenarioTimingsMs: timings });
+      } finally {
+        await Promise.all(views.map(view => view.close()));
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+
+    async function nativeQuestionsOnlyReview() {
+      const context = databaseRun;
+      if (context.phase === 'before' && !context.saved) {
+        const current = await scenario('light', 390, 844, undefined, context.documents);
+        const { page } = current;
+        const ready = name => waitFor(page, name => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === name
+          && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false', name);
+        const next = async name => { await click(page, '[data-guided-continue]'); await ready(name); };
+        const choice = (name, value) => click(page, `label:has(input[name="${name}"][value="${value}"])`);
+        const text = async (selector, value) => {
+          await page.eval(selector => { const input = document.querySelector(selector); input.focus(); input.select(); }, selector);
+          await page.send('Input.insertText', { text: value });
+        };
+        try {
+          assert.equal(context.backend.caseId, null);
+          const emptyCounts = await context.backend.counts();
+          assert.equal(emptyCounts.commands, 0);
+          await current.goto('/en/dashboard');
+          const action = '.dashboard-hero-actions button.dashboard-action';
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility() && !document.querySelector(selector).disabled, action);
+          const started = process.hrtime.bigint();
+          await click(page, action); await ready('filing');
+          const startMs = Number(process.hrtime.bigint() - started) / 1e6;
+          assert.ok(context.backend.caseId);
+          assert.equal(context.saved.taxFilingCaseId, context.backend.caseId);
+          assert.equal(context.saved.revision, 1);
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('input[name="filingStatus"]')].map(node => node.value)),
+            ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse']);
+          const created = structuredClone(context.saved);
+          const create = context.requests.find(request => request.operation === 'create-or-resume');
+          const counts = await context.backend.counts();
+          assert.deepEqual((await context.backend.request('create-or-resume', create.input)).value.data.intake, created);
+          assert.deepEqual(await context.backend.counts(), counts);
+          const freshStartLayouts = [];
+          for (const locale of ['en', 'sw']) for (const [width, height] of [[1440, 900], [390, 699]]) {
+            await page.setViewport({ width, height, mobile: width < 700 });
+            await current.goto(guidedIntakeRoute(locale));
+            await ready('filing');
+            const surface = await guidedWorkspaceSurface(page);
+            const fit = await page.eval(() => {
+              const next = document.querySelector('[data-guided-continue]'), box = next.getBoundingClientRect();
+              const choices = [...document.querySelectorAll('input[name="filingStatus"]')];
+              return { choices: choices.map(node => node.value), horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+                continueVisible: next.checkVisibility() && box.top >= 0 && box.bottom <= innerHeight,
+                continueBox: { top: box.top, bottom: box.bottom, width: box.width, height: box.height },
+                allChoicesVisible: choices.every(node => { const label = node.closest('label'), bounds = label.getBoundingClientRect();
+                  return label.checkVisibility() && bounds.top >= 0 && bounds.bottom <= innerHeight && bounds.height >= 44; }) };
+            });
+            await captureAccess(page, `native-questions-filing-start-${locale}-${width}`);
+            assertGuidedWorkspaceSurface(surface);
+            assert.deepEqual(fit.choices, ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse']);
+            assert.equal(fit.horizontalOverflow, false);
+            assert.equal(fit.continueVisible && fit.continueBox.width >= 44 && fit.continueBox.height >= 44 && fit.allChoicesVisible,
+              true, 'All five normal filing choices and Continue fit before the first answer: ' + JSON.stringify({ locale, width, height, fit }));
+            assert.deepEqual(context.saved, created, 'Responsive first-step checks do not change the new case.');
+            freshStartLayouts.push({ locale, viewport: [width, height], surface, fit });
+          }
+          assert.deepEqual(await context.backend.counts(), counts, 'First-step layout checks write no answers or commands.');
+          await page.setViewport({ width: 390, height: 844, mobile: true });
+          await current.goto(guidedIntakeRoute('en'));
+          await ready('filing');
+          await choice('filingStatus', 'marriedFilingJointly');
+          await choice('filingStatus', 'single');
+          assert.deepEqual(context.saved, created, 'Changing the initial choice does not save or strip the acknowledged v2 metadata.');
+          await choice('filingStatus', 'marriedFilingJointly');
+          context.dropNextSave = true;
+          const firstSave = context.requests.length;
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, text => document.querySelector('#guided-intake-error')?.textContent === text, catalog.en.intake.saveUnconfirmed);
+          const committed = await context.backend.counts();
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, () => Boolean(document.querySelector('#intake-filing-status')));
+          assert.deepEqual(await context.backend.counts(), committed);
+          const classified = context.requests.slice(firstSave).filter(request => request.operation === 'save');
+          assert.equal(classified.length, 2); assert.deepEqual(classified[0].input, classified[1].input);
+          assert.equal(Object.hasOwn(classified[0].input.answers, 'guided'), false);
+          assert.equal(context.saved.answers.filingStatus, 'marriedFilingJointly');
+          assert.equal(context.saved.questionnaireMode, undefined);
+          assert.equal(context.saved.answers.guided, undefined);
+          await choose(page, '#intake-filing-status', 'single');
+          await click(page, '.account-intake-form button[type="submit"]');
+          await ready('dependents');
+          assert.equal(context.saved.answers.guided?.questionnaireVersion, undefined, 'Changing a basic draft to Single does not silently upgrade it.');
+          const beforeUpgrade = structuredClone(context.saved.answers);
+          await click(page, '[data-guided-upgrade] > summary');
+          await click(page, '[data-guided-upgrade-action]');
+          await ready('dependents');
+          await waitFor(page, text => document.querySelector('[data-guided-save-status]')?.textContent.trim() === text, catalog.en.intake.saved);
+          assert.deepEqual(context.saved.answers, { ...beforeUpgrade, guided: { questionnaireVersion: 2 } });
+          await choice('dependents', 'no'); await next('residence');
+          await choose(page, '#intake-residence-state', 'CA'); await next('wages');
+          await choice('wages', 'no'); await next('business');
+          await choice('business', 'yes'); await next('business-count');
+          await text('#intake-business-count', '1'); await next('business-name:0');
+          await text('#intake-business-name', 'Synthetic Repairs'); await next('business-activity');
+          await text('#intake-business-activity', 'Repairs'); await next('business-payment');
+          await choice('businessPayment', 'cash'); await next('business-1099');
+          await choice('business1099', 'no'); await next('business-income-records');
+          await choice('businessIncomeRecords', 'yes'); await next('business-expenses');
+          await choice('businessExpenses', 'no'); await next('business-vehicle-use');
+          await choice('businessVehicleUse', 'yes'); await next('forms-1099');
+          await choice('forms1099', 'no'); await next('documents');
+          const complete = structuredClone(context.saved.answers);
+          delete complete.guided.businesses[0].vehicleUse;
+          const incomplete = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: context.saved.revision, requestId: randomUUID(), answers: complete });
+          assert.equal(incomplete.status, 200);
+          context.saved = structuredClone(incomplete.value.data.intake);
+          context.freshStart = { actualBrowserCreate: true, allFiveInitialChoices: true, startMs,
+            initialJointUsesBasicIntake: true, initialSaveExactRetry: true, createExactReplay: true,
+            supportedChangePreservesLegacyVersion: true, explicitV1Upgrade: true, freshStartLayouts };
+          receipt.flows.push({ name: 'Fresh normal Intake Start and initial filing-route choice', ...context.freshStart });
+        } finally { await current.close(); }
+      }
+      if (context.phase === 'after') {
+        const restored = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+        assert.equal(restored.status, 200);
+        assert.deepEqual(restored.value.data.intake, context.expected, 'The real restarted route retains the full acknowledged snapshot.');
+        context.saved = structuredClone(restored.value.data.intake);
+      }
+      {
+        const facts = structuredClone(context.saved.answers);
+        const dependent = (name, birthDate) => ({ id: randomUUID(), name, relationship: 'child', birthDate,
+          monthsAtHome: 12, disabled: 'no', selfSupport: 'no', filerSupport: 'yes', jointReturn: 'no', otherClaimant: 'no' });
+        facts.dependentCount = 2;
+        facts.guided.hasDependents = 'yes';
+        facts.guided.dependents ??= [dependent('Synthetic Child', '2015-06-20'), dependent('Synthetic Student', '2005-06-20')];
+        delete facts.guided.dependents[1].fullTimeStudent;
+        const stored = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+          expectedRevision: context.saved.revision, requestId: randomUUID(), answers: facts });
+        assert.equal(stored.status, 200); context.saved = structuredClone(stored.value.data.intake);
+        const ids = facts.guided.dependents.map(row => row.id);
+        const current = await scenario('light', 390, 699, undefined, context.documents);
+        try {
+          await current.goto('/sw/dashboard');
+          const resume = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+          await waitFor(current.page, selector => document.querySelector(selector)?.checkVisibility(), resume);
+          await click(current.page, resume);
+          await waitFor(current.page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'dependent-student:1');
+          const fit = await current.page.eval(() => {
+            const box = selector => {
+              const node = document.querySelector(selector); if (!node) return null;
+              const { top, bottom, height, width } = node.getBoundingClientRect();
+              return { top, bottom, height, width };
+            };
+            return { bottom: box('[data-guided-continue]').bottom,
+              viewport: [innerWidth, innerHeight], noPreviewOverride: !document.querySelector('[data-guided-preview]'),
+              horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1, rootScroll: window.scrollY,
+              navigation: box('.client-account-navigation'), meta: box('.guided-intake-meta'),
+              summary: box('[data-guided-summary]'), card: box('.guided-intake-card'),
+              question: box('#guided-intake-question'), actions: box('.guided-intake-card .account-action-row') };
+          });
+          await captureAccess(current.page, `native-questions-student-${context.phase}-sw-390`);
+          if (fit.bottom > 700 || fit.horizontalOverflow) (receipt.questionOverflow ??= []).push({
+            locale: 'sw', step: 'dependent-student:1', ...fit });
+          assert.ok(fit.bottom <= 700, 'The actual Swahili student question fits the 699px phone viewport: ' + JSON.stringify(fit));
+          assert.equal(fit.noPreviewOverride, true); assert.equal(fit.horizontalOverflow, false);
+          fit.navigationFocus = await phoneNavigationFocus(current.page);
+          await click(current.page, 'label:has(input[name="dependentStudent"][value="yes"])');
+          await click(current.page, '[data-guided-save]');
+          await waitFor(current.page, text => document.querySelector('[data-guided-save-status]')?.textContent.trim() === text,
+            catalog.sw.intake.saved);
+          assert.deepEqual(context.saved.answers.guided.dependents.map(row => row.id), ids);
+          assert.equal(context.saved.answers.guided.dependents[1].fullTimeStudent, 'yes');
+          assert.equal(await current.page.eval(() => document.querySelector('[data-guided-intake-step]').dataset.guidedIntakeStep), 'dependent-student:1');
+          context.expected = structuredClone(context.saved);
+          receipt.flows.push({ name: 'Actual normal Swahili student question without private layout overrides', phase: context.phase,
+            locale: 'sw', viewport: [390, 699], fit, stableDependentIds: ids,
+            nativeBackendGenerations: context.backend.generations.length, restartVerifiedBeforeEditing: context.phase === 'after' });
+        } finally { await current.close(); }
+      }
+      const expectedReceipts = JSON.stringify(context.saved.documentReceipts ?? []);
+      const expectedDependents = context.saved.answers.guided.dependents.map(row => row.id);
+      const expectedSources = context.saved.answers.guided.businesses.map(row => row.id);
+      const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+      for (const locale of ['en', 'sw']) for (const [width, height] of [[390, 844], [1440, 900]]) {
+        const current = await scenario('light', width, height, undefined, context.documents);
+        const { page } = current;
+        const labels = catalog[locale].intake;
+        const samples = { saves: [], resumes: [], documents: [], reviews: [] };
+        const ready = name => waitFor(page, name => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === name
+          && document.querySelector('[data-questionnaire-mode="questions-only"]')?.getAttribute('aria-busy') === 'false', name);
+        const step = () => page.eval(() => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep);
+        const assertReceipts = () => {
+          assert.equal(JSON.stringify(context.saved.documentReceipts ?? []), expectedReceipts);
+          assert.deepEqual(context.saved.answers.guided.businesses.map(row => row.id), expectedSources);
+          assert.deepEqual(context.saved.answers.guided.dependents.map(row => row.id), expectedDependents);
+        };
+        const noCollection = async () => {
+          assert.equal(await page.eval(() => Boolean(document.querySelector(
+            'input[type="file"],[data-joint-case],[data-review-send],[data-review-confirm],[data-review-practice-checks]'))), false);
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-guided-preview]'))), false,
+            'The normal route uses its real composition without private preview styling.');
+        };
+        async function saved() {
+          await waitFor(page, text => document.querySelector('[data-guided-save-status]')?.textContent.trim() === text
+            && document.querySelector('[data-questionnaire-mode="questions-only"]')?.getAttribute('aria-busy') === 'false', labels.saved);
+          assertReceipts();
+        }
+        async function resume(expected) {
+          await current.goto(`/${locale}/dashboard`);
+          const button = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+          await waitFor(page, button => document.querySelector(button)?.checkVisibility() && !document.querySelector(button).disabled, button);
+          const navigation = await page.eval(() => {
+            const links = [...document.querySelectorAll('.client-account-navigation a')];
+            return { count: links.length, rows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
+              horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
+          });
+          assert.equal(navigation.count, 5); assert.equal(navigation.rows, 1); assert.equal(navigation.horizontalOverflow, false);
+          const started = process.hrtime.bigint();
+          await click(page, button);
+          await ready(expected);
+          await saved();
+          return elapsed(started);
+        }
+        async function vehicle() {
+          if (await step() === 'review') { await click(page, '[data-review-documents]'); await ready('documents'); }
+          if (await step() === 'documents') {
+            await click(page, '.guided-intake-actions button:first-child');
+            await ready('forms-1099');
+          }
+          for (let attempt = 0; await step() !== 'business-vehicle-use' && attempt < 20; attempt++) {
+            await clickText(page, labels.guided.back);
+          }
+          await ready('business-vehicle-use');
+        }
+        async function documents() {
+          for (let attempt = 0; await step() !== 'documents' && attempt < 30; attempt++) {
+            await click(page, '[data-guided-continue]');
+            await saved();
+          }
+          await ready('documents');
+        }
+        async function writeName(value) {
+          await page.eval(() => { const input = document.querySelector('#intake-business-name'); input.focus(); input.select(); });
+          if (value) await page.send('Input.insertText', { text: value });
+          else {
+            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+            await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+          }
+          await waitFor(page, value => document.querySelector('#intake-business-name')?.value === value, value);
+        }
+        async function surface(screen) {
+          await ready(screen);
+          await noCollection();
+          const initial = await guidedWorkspaceSurface(page);
+          try { assertGuidedWorkspaceSurface(initial); }
+          catch (error) { await captureAccess(page, `native-questions-surface-failure-${screen}-${locale}-${width}`); throw error; }
+          const navigationFocus = await phoneNavigationFocus(page);
+          const layout = await page.eval(() => {
+            const reading = document.querySelector('[data-intake-scroll]');
+            return { horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+              inFlow: document.querySelector('.client-account').hasAttribute('data-intake-in-flow'),
+              scrollRegions: [...document.querySelectorAll('[data-guided-workspace] *')].filter(node => {
+                const style = getComputedStyle(node);
+                return /auto|scroll/.test(style.overflowY) && node.clientHeight > 0 && node.scrollHeight > node.clientHeight + 1;
+              }).map(node => node === reading ? 'reading' : node.className) };
+          });
+          assert.equal(layout.horizontalOverflow, false);
+          assert.ok(layout.scrollRegions.every(name => name === 'reading'));
+          for (const feature of [{ name: 'prefers-reduced-transparency', value: 'reduce' }, { name: 'forced-colors', value: 'active' }]) {
+            await page.send('Emulation.setEmulatedMedia', { features: [feature] });
+            const fallback = await guidedWorkspaceSurface(page);
+            assertGuidedWorkspaceSurface(fallback);
+            assert.deepEqual(fallback.navigationLabels, initial.navigationLabels);
+          }
+          await page.send('Emulation.setEmulatedMedia', { features: [] });
+          return { ...layout, surface: initial, navigationFocus, accessibleFallbacks: true };
+        }
+        try {
+          const initialQuestion = context.saved.answers.guided.businesses[0].vehicleUse ? 'documents' : 'business-vehicle-use';
+          const entryMs = await resume(initialQuestion);
+          assert.equal(context.saved.questionnaireMode, 'questions-only');
+          assert.equal(context.saved.answers.guided.questionnaireVersion, 2);
+          await noCollection();
+          if (context.phase === 'before') {
+            await vehicle();
+            await click(page, 'label:has(input[name="businessVehicleUse"][value="unsure"])');
+            await click(page, '[data-guided-save]');
+            await saved();
+            assert.equal(await step(), 'business-vehicle-use', 'Partial Save keeps the current question open.');
+            assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, 'unsure');
+            await click(page, '[data-guided-summary]');
+            await ready('review');
+            assert.equal(await page.eval(() => Boolean(document.querySelector('[data-questionnaire-unsure="business-vehicle-use"]'))), true);
+            await vehicle();
+            for (let attempt = -2; attempt < 20; attempt++) {
+              const value = ['yes', 'no', 'unsure'][(attempt + 3) % 3];
+              const previous = context.saved.revision;
+              await click(page, `label:has(input[name="businessVehicleUse"][value="${value}"])`);
+              const started = process.hrtime.bigint();
+              await click(page, '[data-guided-save]');
+              await saved();
+              assert.equal(context.saved.revision, previous + 1);
+              assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, value);
+              if (attempt >= 0) samples.saves.push(elapsed(started));
+            }
+            for (let attempt = 0; await step() !== 'business-name:0' && attempt < 20; attempt++) await clickText(page, labels.guided.back);
+            await ready('business-name:0');
+            const original = context.saved.answers.guided.businesses[0].name;
+            await writeName('');
+            await click(page, '[data-guided-save]');
+            await saved();
+            assert.equal(context.saved.answers.guided.businesses[0].name, '', 'An incomplete answer remains a resumable draft.');
+            await resume('business-name:0');
+            assert.equal(await page.eval(() => document.querySelector('#intake-business-name').value), '');
+            await writeName(original);
+            await click(page, '[data-guided-save]');
+            await saved();
+            await documents();
+          } else {
+            assert.deepEqual(context.saved, context.expected, 'The acknowledged draft survives both process restarts.');
+            await ready('documents');
+            for (let attempt = -2; attempt < 20; attempt++) {
+              const value = await resume('documents');
+              if (attempt >= 0) samples.resumes.push(value);
+            }
+          }
+          const documentsLayout = await surface('documents');
+          await captureAccess(page, `native-questions-documents-${context.phase}-${locale}-${width}`);
+          assert.equal(await page.eval(text => document.querySelector('[data-questionnaire-documents]').textContent.includes(text), labels.Questions.collectionUnavailable), true);
+          assert.equal(await page.eval(() => document.querySelectorAll('[data-questionnaire-document]').length), 1);
+          const count = context.phase === 'before' ? 22 : 1;
+          await recordLayoutShifts(page, true);
+          for (let attempt = 0; attempt < count; attempt++) {
+            let started = process.hrtime.bigint();
+            await click(page, '[data-guided-review]');
+            await ready('review');
+            if (count > 1 && attempt >= 2) samples.reviews.push(elapsed(started));
+            await noCollection();
+            started = process.hrtime.bigint();
+            await click(page, '[data-review-documents]');
+            await ready('documents');
+            if (count > 1 && attempt >= 2) samples.documents.push(elapsed(started));
+          }
+          await click(page, '[data-guided-review]');
+          await ready('review');
+          const reviewLayout = await surface('review');
+          const shifts = await page.eval(() => window.fixtureLayoutShiftEntries());
+          const cls = maxSessionWindowCls(shifts);
+          assert.ok(cls <= .1, 'Normal Documents and Review retain a stable workspace.');
+          await captureAccess(page, `native-questions-review-${context.phase}-${locale}-${width}`);
+          const visibleAnswers = await openIntakeReviewAnswers(page);
+          assert.ok(visibleAnswers.some(value => value.includes(context.saved.answers.guided.businesses[0].name)));
+          for (const dependent of context.saved.answers.guided.dependents) {
+            assert.ok(visibleAnswers.some(value => value.includes(dependent.name)));
+          }
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-questionnaire-missing]'))), false);
+          const beforeDenied = await context.backend.counts();
+          for (const operation of ['review', 'send-review', 'complete-practice-checks']) {
+            assert.equal((await context.backend.request(operation, { taxFilingCaseId: guidedIntakeCaseId })).status, 400);
+          }
+          assert.deepEqual(await context.backend.counts(), beforeDenied);
+          assert.equal(beforeDenied.handoffs, 0);
+          assertReceipts();
+          const timings = Object.fromEntries(Object.entries(samples).filter(([, values]) => values.length)
+            .map(([name, values]) => [name, measurePracticeTiming(values)]));
+          for (const [name, result] of Object.entries(timings)) {
+            assert.equal(result.attempts, 20); assert.equal(result.failures, 0);
+            assert.ok(result.p95Ms < 2000, `Normal questions-only ${name} p95 must stay below two seconds.`);
+          }
+          await captureAccess(page, `native-questions-${context.phase}-${locale}-${width}`);
+          receipt.flows.push({ name: 'Normal questions-only Intake on the actual native route', phase: context.phase,
+            locale, viewport: [width, height], freshStartVerifiedSeparately: Boolean(context.freshStart), entryMs,
+            normalRoute: '/api/account/intake', questionnaireVersion: 2, partialDraftResumed: context.phase === 'before',
+            savedSummary: true, v2VehicleAnswerRetained: true, documentCollectionUnavailable: true,
+            privatePracticeActionsAbsentAndDenied: true, retainedReceiptHash: createHash('sha256').update(expectedReceipts).digest('hex'),
+            nativeBackendGenerations: context.backend.generations.length, layouts: { documents: documentsLayout, review: reviewLayout, cls,
+              rawShiftSumIncludingRecentInput: shifts.reduce((sum, entry) => sum + entry.value, 0), entries: shifts }, timings });
+        } finally { await current.close(); }
+      }
+      context.expected = structuredClone(context.saved);
+    }
+
+    async function nativePageTwoDatabaseReview() {
+      const context = databaseRun;
+      const current = await scenario('light', 390, 844, undefined, context.documents);
+      const { page, model } = current;
+      const employer = context.saved.answers.guided.employers[0];
+      const source = { type: 'employer', id: employer.id, record: 'w2' };
+      const resumeAction = `[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+      const state = context.pageRetryState;
+      const observations = [];
+      const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+      const evidence = async ids => Promise.all(ids.map(async requestId => ({ requestId, stored: await context.documents.read(requestId) })));
+      async function syncSaved() {
+        context.files = context.projectFiles();
+        const read = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+        assert.equal(read.status, 200);
+        let acknowledged = read.value.data.intake;
+        const changed = !isDeepStrictEqual(acknowledged.documentReceipts, context.files);
+        if (context.automaticReceipts) {
+          assert.equal(changed, false, 'Upload completion must save the exact receipt without an answer Save.');
+          assert.equal(acknowledged.revision, context.receiptRevision);
+          assert.deepEqual(acknowledged.answers, context.pageRetryState.answers);
+          assert.equal(model.saveBodies.length, 0, 'The browser sends no answer Save to record a file.');
+          const snapshots = context.pageRetryState.receiptSnapshots;
+          const previousIds = snapshots.at(-1)?.receiptVersionIds ?? context.pageRetryState.originalItems.map(file => file.versionId);
+          const versionIds = context.files.map(file => file.versionId);
+          if (!isDeepStrictEqual(previousIds, versionIds)) snapshots.push({ automaticUploadHook: true,
+            acknowledgedRevision: acknowledged.revision, answerSaves: 0, receiptVersionIds: versionIds,
+            nativeCounts: await context.backend.counts() });
+        } else if (changed) {
+          // The private rehearsal retains its earlier explicit answer Save contract.
+          const before = await context.backend.counts();
+          const input = { taxFilingCaseId: guidedIntakeCaseId, expectedRevision: acknowledged.revision,
+            requestId: randomUUID(), answers: acknowledged.answers };
+          const saved = await context.backend.request('save', input);
+          assert.equal(saved.status, 200);
+          assert.deepEqual(saved.value.data.intake.answers, acknowledged.answers);
+          acknowledged = saved.value.data.intake;
+          const after = await context.backend.counts();
+          assert.equal(after.revision, before.revision + 1);
+          assert.equal(after.commands, before.commands + 1);
+          assert.equal(after.guided_commands, before.guided_commands + 1);
+          assert.equal(after.handoffs, before.handoffs);
+          context.pageRetryState.receiptSnapshots.push({ requestId: input.requestId,
+            expectedRevision: input.expectedRevision, acknowledgedRevision: acknowledged.revision,
+            receiptVersionIds: context.files.map(file => file.versionId), countsBefore: before, countsAfter: after });
+        }
+        assert.deepEqual(acknowledged.documentReceipts, context.files);
+        context.saved = structuredClone(acknowledged);
+        context.expected = structuredClone(context.saved);
+        if (changed && !context.automaticReceipts) {
+          await current.goto(guidedIntakeRoute('en'));
+          await waitFor(page, count => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+            && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false'
+            && document.querySelectorAll('[data-joint-item]').length === count, context.files.length);
+          assert.equal(model.state.revision, context.saved.revision, 'The browser reload acknowledges the saved receipt revision.');
+        }
+      }
+      async function assertAutomaticReview(items) {
+        if (!context.automaticReceipts) return;
+        const readsBefore = context.requests.filter(request => request.operation === 'save').length;
+        await click(page, '[data-guided-review]');
+        await waitFor(page, () => Boolean(document.querySelector('[data-questionnaire-review]')));
+        assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+          .map(node => node.dataset.reviewFileVersion)), items.map(item => item.versionId),
+        'The live normal Review includes the receipt acknowledgement without a second reopen or Save.');
+        const files = '[data-review-section="files"]';
+        if (!await page.eval(selector => document.querySelector(selector)?.open, files)) await click(page, files + ' > summary');
+        await waitFor(page, () => [...document.querySelectorAll('[data-review-file-version]')].every(node => node.checkVisibility()));
+        assert.equal(await page.eval(() => Boolean(document.querySelector('[data-review-send],[data-review-practice-checks]'))), false);
+        assert.equal(context.requests.filter(request => request.operation === 'save').length, readsBefore);
+        await click(page, '[data-review-documents]');
+        await waitFor(page, count => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+          && document.querySelectorAll('[data-joint-item]').length === count, items.length);
+      }
+      async function assertRetained(items, files) {
+        for (const item of items) assert.deepEqual(context.documents.snapshot().items.find(row => row.versionId === item.versionId), item);
+        for (const file of files) assert.deepEqual(await context.documents.read(file.requestId), file.stored);
+        assert.deepEqual(context.saved.answers, context.pageRetryState.answers);
+        assert.deepEqual(model.state.answers, context.pageRetryState.answers);
+      }
+      async function resume(locale) {
+        await current.goto(`/${locale}/dashboard`);
+        await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+          && document.querySelector(selector).checkVisibility(), resumeAction);
+        const started = process.hrtime.bigint();
+        await click(page, resumeAction);
+        await waitFor(page, count => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+          && document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'false'
+          && document.querySelectorAll('[data-joint-item]').length === count, context.documents.snapshot().items.length);
+        return elapsed(started);
+      }
+      const retrySelector = requestId => `[data-joint-failed][data-request-id="${requestId}"] [data-joint-retry]`;
+      try {
+        await resume('en');
+        let previousItems, previousFiles;
+        if (context.phase === 'before') {
+          const originalItems = structuredClone(context.documents.snapshot().items);
+          assert.equal(originalItems.length, 4);
+          assert.equal(originalItems.some(item => item.kind === 'w2'), false);
+          context.pageRetryState = { answers: structuredClone(context.saved.answers), originalItems, receiptSnapshots: [],
+            originalFiles: await evidence(context.fileEvidence.map(file => file.requestId)) };
+          await recordLayoutShifts(page);
+          if (context.automaticReceipts) context.failNextReceiptRecord = true;
+          const first = await sendGuidedPhotoPage(page, model, employer.id, 'page-1', false, context.automaticReceipts);
+          const firstUploadCls = maxSessionWindowCls(await layoutShifts(page));
+          if (context.automaticReceipts) {
+            assert.equal(model.calls.findLast(call => call.jointUpload).status, 503);
+            const interrupted = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+            assert.equal(interrupted.status, 200);
+            assert.deepEqual(interrupted.value.data.intake.documentReceipts, context.files,
+              'A simulated post-blob acknowledgement failure leaves the earlier SQL receipts untouched.');
+            const beforeRecovery = await context.backend.counts();
+            const uploadsBeforeRecovery = model.calls.filter(call => call.jointUpload).length;
+            await resume('en');
+            const recovered = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+            assert.equal(recovered.status, 200);
+            assert.equal(recovered.value.data.intake.documentReceipts.length, 5);
+            assert.equal(recovered.value.data.intake.revision, context.receiptRevision);
+            assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBeforeRecovery);
+            const afterRecovery = await context.backend.counts();
+            assert.equal(afterRecovery.commands, beforeRecovery.commands + 1);
+            assert.equal(afterRecovery.guided_commands, beforeRecovery.guided_commands + 1);
+            assert.equal(afterRecovery.handoffs, beforeRecovery.handoffs);
+            context.pageRetryState.receiptRecovery = { uploadRequestId: first.request.requestId,
+              simulatedPostBlobFailure: true, reopenedGetSavedSameRequest: true, uploadedAgain: false,
+              countsBefore: beforeRecovery, countsAfter: afterRecovery };
+          }
+          const firstStored = await context.documents.read(first.request.requestId);
+          assert.deepEqual(firstStored.bytes, first.bytes);
+          assert.deepEqual(firstStored.source, source);
+          const firstItem = structuredClone(context.documents.snapshot().items.find(item => item.source?.id === employer.id));
+          assert.deepEqual([firstItem.kind, firstItem.owner, firstItem.uploadedBy, firstItem.formNumber, firstItem.part],
+            ['w2', 'primary', 'primary', 1, 'page-1']);
+          assert.deepEqual(firstItem.source, source);
+          await assertAutomaticReview([...originalItems, firstItem]);
+          await syncSaved();
+          await assertRetained(originalItems, context.pageRetryState.originalFiles);
+          const snapshotsBeforeFailure = context.pageRetryState.receiptSnapshots.length;
+          await recordLayoutShifts(page);
+          const pending = await sendGuidedPhotoPage(page, model, employer.id, 'page-2', true);
+          assert.notEqual(pending.request.sha256, first.request.sha256);
+          assert.equal(model.calls.findLast(call => call.jointUpload).status, 503);
+          assert.deepEqual(context.documents.snapshot().failedUpload.source, source);
+          assert.equal(context.documents.snapshot().failedUpload.part, 'page-2');
+          assert.equal(context.documents.snapshot().failedUpload.requestId, pending.request.requestId);
+          await assert.rejects(() => context.documents.read(pending.request.requestId), { code: 'ENOENT' });
+          previousItems = [...originalItems, firstItem];
+          previousFiles = [...context.pageRetryState.originalFiles, { requestId: first.request.requestId, stored: firstStored }];
+          context.pageRetryState = { ...context.pageRetryState, source, first, pending, previousItems, previousFiles,
+            failedUpload: structuredClone(context.documents.snapshot().failedUpload),
+            uploadCls: Math.max(firstUploadCls, maxSessionWindowCls(await layoutShifts(page))) };
+          assert.ok(context.pageRetryState.uploadCls <= .1, 'The native mock upload does not displace the checklist.');
+          context.fileEvidence.push({ requestId: first.request.requestId, sizeBytes: first.bytes.length, sha256: first.request.sha256 });
+          await syncSaved();
+          assert.equal(context.pageRetryState.receiptSnapshots.length, snapshotsBeforeFailure,
+            'An interrupted Page 2 leaves the acknowledged receipt set unchanged and requires no snapshot Save.');
+          assert.deepEqual(context.documents.snapshot().items, previousItems);
+          assert.equal(context.files.length, 5);
+        } else {
+          previousItems = state.previousItems; previousFiles = state.previousFiles;
+          assert.equal(context.backend.generations.length, 2);
+          assert.deepEqual(context.documents.snapshot().items, previousItems);
+          assert.deepEqual(context.documents.snapshot().failedUpload, state.failedUpload);
+          assert.deepEqual(context.saved, context.expected);
+          await assertRetained(previousItems, previousFiles);
+          const retry = retrySelector(state.pending.request.requestId);
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+            && document.querySelector(selector).checkVisibility(), retry);
+          await recordLayoutShifts(page);
+          const uploadsBefore = model.calls.filter(call => call.jointUpload).length;
+          const started = process.hrtime.bigint();
+          await click(page, retry);
+          await waitFor(page, () => !document.querySelector('[data-joint-failed]')
+            && document.querySelectorAll('[data-joint-item]').length === 6);
+          const retryMs = elapsed(started);
+          assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBefore, 'Retry sends no second file upload.');
+          assert.deepEqual(model.calls.filter(call => call.jointRetry).map(call => [call.jointRetry.requestId, call.status]),
+            [[state.pending.request.requestId, 200]], 'The UI retries the pending request retained across both process restarts.');
+          const secondStored = await context.documents.read(state.pending.request.requestId);
+          assert.deepEqual(secondStored.bytes, state.pending.bytes);
+          assert.deepEqual(secondStored.source, source);
+          const secondItem = structuredClone(context.documents.snapshot().items.find(item => item.source?.id === employer.id && item.part === 'page-2'));
+          assert.deepEqual([secondItem.kind, secondItem.owner, secondItem.uploadedBy, secondItem.formNumber, secondItem.part],
+            ['w2', 'primary', 'primary', 1, 'page-2']);
+          assert.deepEqual(secondItem.source, source);
+          const retryCls = maxSessionWindowCls(await layoutShifts(page));
+          await assertAutomaticReview([...previousItems, secondItem]);
+          await syncSaved();
+          await assertRetained(previousItems, previousFiles);
+          const completed = structuredClone(context.documents.snapshot().items);
+          const nativeCountsBeforeReplay = await context.backend.counts();
+          const replay = await model.handle({ url: publicOrigin + (context.automaticReceipts ? intakeDocumentsPath : practiceJointCasePath)
+            + '?caseId=' + guidedIntakeCaseId, method: 'POST', headers: { origin: publicOrigin },
+            postData: JSON.stringify({ operation: 'retry-upload', requestId: state.pending.request.requestId }) });
+          assert.equal(replay.status, 200);
+          assert.deepEqual(replay.value.receipt, secondItem.receipt);
+          assert.deepEqual(await context.backend.counts(), nativeCountsBeforeReplay,
+            'Replaying the same upload retry leaves native intake commands and its saved revision unchanged.');
+          assert.deepEqual(context.documents.snapshot().items, completed);
+          assert.equal(new Set(completed.map(item => item.versionId)).size, 6);
+          assert.deepEqual(model.calls.filter(call => call.jointRetry).map(call => call.jointRetry.requestId),
+            [state.pending.request.requestId, state.pending.request.requestId]);
+          context.fileEvidence.push({ requestId: state.pending.request.requestId,
+            sizeBytes: state.pending.bytes.length, sha256: state.pending.request.sha256 });
+          context.pageRetryState.completedItems = completed;
+          context.pageRetryState.completedFiles = [...previousFiles, { requestId: state.pending.request.requestId, stored: secondStored }];
+          context.pageRetryState.retryMs = retryMs;
+          context.pageRetryState.retryCls = retryCls;
+          assert.ok(context.pageRetryState.retryCls <= .1, 'The native Page 2 retry keeps its checklist stable.');
+        }
+        const proof = context.pageRetryState;
+        for (const locale of ['en', 'sw']) for (const [width, height] of [[1440, 900], [390, 699]]) {
+          await page.setViewport({ width, height, mobile: width < 700 });
+          const samples = [];
+          for (let attempt = 0; attempt < (context.phase === 'after' ? 20 : 1); attempt++) samples.push(await resume(locale));
+          const surface = await guidedWorkspaceSurface(page);
+          assertGuidedWorkspaceSurface(surface);
+          assert.deepEqual(context.saved.answers, proof.answers);
+          const expectedItems = context.phase === 'before' ? proof.previousItems : proof.completedItems;
+          const expectedFiles = context.phase === 'before' ? proof.previousFiles : proof.completedFiles;
+          await assertRetained(expectedItems, expectedFiles);
+          let bounds = null;
+          if (context.phase === 'before') {
+            const retry = retrySelector(proof.pending.request.requestId);
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled')
+              && document.querySelector(selector).checkVisibility(), retry);
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)?.closest('[data-joint-received-groups]')), retry), false);
+            await page.eval(selector => document.querySelector(selector).scrollIntoView({ block: 'center' }), retry);
+            bounds = await page.eval(selector => {
+              const node = document.querySelector(selector), box = node.getBoundingClientRect();
+              return { visible: node.checkVisibility(), width: box.width, height: box.height,
+                inViewport: box.top >= 0 && box.bottom <= innerHeight, horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
+            }, retry);
+            assert.equal(bounds.visible && bounds.width >= 44 && bounds.height >= 44 && bounds.inViewport, true);
+            assert.equal(bounds.horizontalOverflow, false);
+            assert.deepEqual(context.documents.snapshot().failedUpload, proof.failedUpload);
+          } else assert.equal(await page.eval(() => Boolean(document.querySelector('[data-joint-failed]'))), false);
+          for (const item of expectedItems) {
+            const selector = `[data-joint-item][data-version-id="${item.versionId}"]`;
+            await openGuidedReceiptDetails(page, selector);
+            assert.deepEqual(await page.eval(selector => {
+              const node = document.querySelector(selector);
+              return [node.dataset.kind, node.dataset.owner, node.dataset.uploader, Number(node.dataset.formNumber), node.dataset.part,
+                node.dataset.sourceId, node.dataset.sourceType, node.dataset.record];
+            }, selector), [item.kind, item.owner, item.uploadedBy, item.formNumber, item.part, item.source.id, item.source.type, item.source.record]);
+          }
+          await captureAccess(page, `native-page-two-${context.phase}-${locale}-${width}`);
+          const timing = context.phase === 'after' ? measurePracticeTiming(samples) : null;
+          if (timing) { assert.equal(timing.attempts, 20); assert.equal(timing.failures, 0); assert.ok(timing.p95Ms < 2000); }
+          observations.push({ locale, viewport: [width, height], surface, retryBounds: bounds,
+            exactReceiptReferences: expectedItems.length, warmResumes: timing });
+        }
+        if (context.phase === 'before') proof.beforeRestart = observations;
+        else {
+          proof.afterRestart = observations;
+          context.pageRetrySummary = { pendingRequestId: proof.pending.request.requestId, source, owner: 'primary', uploadedBy: 'primary',
+            fourOriginalReceipts: proof.originalItems.map(item => item.versionId),
+            pageOneVersionId: proof.previousItems.find(item => item.source.id === employer.id && item.part === 'page-1').versionId,
+            pageTwoVersionId: proof.completedItems.find(item => item.source.id === employer.id && item.part === 'page-2').versionId,
+            earlierFivePreserved: true, pendingPageTwoPreservedAcrossRestart: true, retryUsesOriginalRequest: true,
+            replayUsesSameIntent: true, zeroDuplicateReceipts: true, finalReceipts: context.documents.snapshot().items.length,
+            receiptSnapshotSavedViaNativeService: { automaticUploadHook: context.automaticReceipts,
+              acknowledgedSaves: proof.receiptSnapshots, answerSavesForFiles: context.automaticReceipts ? 0 : proof.receiptSnapshots.length,
+              answerRevisionUnchanged: context.automaticReceipts ? context.saved.revision === context.receiptRevision : undefined,
+              liveReviewMergedAcknowledgements: context.automaticReceipts || undefined,
+              reopenRecovery: proof.receiptRecovery, pendingFailureSavedNoSnapshot: true, duplicateReplayChangedNoNativeCounts: true },
+            exactBytesAndMetadata: true, files: context.fileEvidence.map(file => ({ ...file })),
+            beforeRestart: proof.beforeRestart, afterRestart: proof.afterRestart,
+            singleScenarioTimingsMs: { pageOneSend: proof.first.sendMs, interruptedPageTwoSend: proof.pending.sendMs, pageTwoRetry: proof.retryMs },
+            cls: { upload: proof.uploadCls, retry: proof.retryCls } };
+        }
+        receipt.flows.push({ name: context.automaticReceipts
+          ? 'Normal Intake automatic mock receipts and Page 2 retry across actual app and backend restart'
+          : 'Native mock W-2 Page 2 retry across actual app and backend restart',
+          phase: context.phase, nativeBackendGenerations: context.backend.generations.length,
+          fakeFilesOnly: true, noOcr: true, observations, pendingPageTwo: context.phase === 'before',
+          receipts: context.documents.snapshot().items.length, duplicateReceipts: 0 });
+      } finally { await current.close(); }
+    }
+
+    async function nativeGuidedDatabaseReview() {
+      const context = databaseRun;
+      const current = await scenario('light', 390, 844, undefined, context.documents);
+      const { page, model } = current;
+      const route = guidedIntakeRoute('en');
+      const expectedVersions = context.files.map(file => file.versionId).toSorted();
+      const saves = [], reopens = [], reviews = [], sends = [];
+      async function assertVersionedReview(blocked) {
+        const observations = [];
+        for (const locale of ['en', 'sw']) for (const [width, height] of [[390, 844], [1440, 900]]) {
+          await page.setViewport({ width, height, mobile: width < 700 });
+          await current.goto(guidedIntakeRoute(locale));
+          await waitFor(page, () => Boolean(document.querySelector('[data-guided-intake-step]')));
+          assert.equal(await page.eval(() => document.querySelectorAll(
+            '.guided-intake[data-questionnaire-mode="questions-only"]:not([data-guided-workspace]) .guided-intake-scene').length), 0,
+          'The normal questions-only compact rule cannot match the private rehearsal.');
+          if (blocked) {
+            await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'business-vehicle-use');
+            assert.equal(await page.eval(() => document.querySelector('input[name="businessVehicleUse"]:checked')?.value), undefined);
+            const pending = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+            assert.equal(pending.status, 200);
+            assert.equal(pending.value.data.gates.find(gate => gate.id === 'documents').status, 'blocked');
+            assert.ok(pending.value.data.questions.some(question => question.id === 'missing-answers'));
+            assert.equal(pending.value.data.confirmation.id, context.versioning.v1Confirmation.id);
+            assert.deepEqual(pending.value.data.files.map(file => file.versionId).toSorted(), expectedVersions);
+            observations.push({ locale, viewport: [width, height], newVehicleQuestionVisible: true,
+              missingAnswerBlocksSend: true, earlierConfirmationRetained: true, exactReceiptReferencesRetained: true });
+            continue;
+          }
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents'
+            && !document.querySelector('[data-guided-workspace][aria-busy="true"]'));
+          await captureAccess(page, `native-guided-documents-${locale}-${width}`);
+          await click(page, '[data-guided-review]');
+          await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
+            && Boolean(document.querySelector('[data-review-confirm]')));
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]').disabled), blocked);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-send]').disabled), true);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-gate="documents"]')?.dataset.reviewStatus), blocked ? 'blocked' : 'ready');
+          assert.equal(await page.eval(() => Boolean(document.querySelector('[data-review-question="missing-answers"]'))), blocked);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirmation]')?.dataset.reviewConfirmation), context.versioning.v1Confirmation.id);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirmation] h3')?.textContent), catalog[locale].intake.Review.previousConfirmation);
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+            .map(row => row.dataset.versionId).toSorted()), expectedVersions);
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+          await captureAccess(page, `native-guided-review-${locale}-${width}`);
+          observations.push({ locale, viewport: [width, height], missingAnswerBlocksSend: blocked,
+            earlierConfirmationRetained: true, exactReceiptReferencesRetained: true, horizontalOverflow: false });
+        }
+        await page.setViewport({ width: 390, height: 844, mobile: true });
+        await current.goto(route);
+        await waitFor(page, () => Number.isFinite(window.nativeGuidedReadyAt));
+        return observations;
+      }
+      async function assertFileBytes() {
+        for (const file of context.fileEvidence) {
+          const stored = await context.documents.read(file.requestId);
+          assert.equal(stored.bytes.length, file.sizeBytes);
+          assert.equal(createHash('sha256').update(stored.bytes).digest('hex'), file.sha256);
+        }
+      }
+      async function writeEmployer(value) {
+        await waitFor(page, () => Boolean(document.querySelector('#intake-employer-name')));
+        await page.eval(() => {
+          const input = document.querySelector('#intake-employer-name');
+          input.focus(); input.select();
+        });
+        await page.send('Input.insertText', { text: value });
+        assert.equal(await page.eval(() => document.querySelector('#intake-employer-name').value), value);
+      }
+      async function employerStep() {
+        const editing = await page.eval(() => Boolean(document.querySelector('[data-guided-edit]')));
+        if (editing) await click(page, '[data-guided-edit]');
+        await waitFor(page, () => Boolean(document.querySelector('[data-guided-intake-step]')));
+        for (let index = 0; index < 40; index++) {
+          const step = await page.eval(() => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep);
+          if (step === 'employer-name:0') return;
+          assert.ok(step && step !== 'review' && step !== 'documents',
+            'The saved answers must reach the employer field: ' + JSON.stringify({ step,
+              text: await page.eval(() => document.body.innerText), calls: model.calls.slice(-8) }));
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, previous => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep !== previous, step);
+        }
+        assert.fail('The saved employer step did not open.');
+      }
+      async function saveEmployer(value) {
+        await writeEmployer(value);
+        return page.eval(savedLabel => new Promise((resolve, reject) => {
+          const started = window.performance.now();
+          const observer = new window.MutationObserver(() => {
+            const step = document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep;
+            if (step !== 'business' || document.querySelector('[data-guided-save-status]')?.textContent.trim() !== savedLabel) return;
+            clearTimeout(timer); observer.disconnect(); resolve(window.performance.now() - started);
+          });
+          const timer = setTimeout(() => { observer.disconnect(); reject(new Error('The database save was not visibly confirmed.')); }, 10_000);
+          observer.observe(document.querySelector('.guided-intake'), { childList: true, subtree: true, characterData: true, attributes: true });
+          document.querySelector('[data-guided-continue]').click();
+        }), catalog.en.intake.saved);
+      }
+      try {
+        if (context.phase === 'before') {
+          const request = (action, input) => model.handle({
+            url: publicOrigin + '/api/account/session/' + action,
+            method: action === 'status' ? 'GET' : 'POST',
+            ...(input ? { postData: JSON.stringify(input) } : {}), headers: { origin: publicOrigin },
+          });
+          const initial = await request('status');
+          assert.equal(initial.status, 200);
+          const previous = initial.value;
+          assert.equal(previous.state, 'active');
+          const renewed = await request('activity', { signInId: previous.signInId, revision: previous.revision });
+          assert.equal(renewed.status, 200);
+          assert.notEqual(renewed.value.revision, previous.revision);
+          assert.ok(Date.parse(renewed.value.idleExpiresAt) > Date.parse(previous.idleExpiresAt));
+          assert.equal(renewed.value.absoluteExpiresAt, previous.absoluteExpiresAt);
+          const native = await context.backend.session('status');
+          assert.equal(native.value.revision, renewed.value.revision);
+          assert.equal(native.value.idleExpiresAt, renewed.value.idleExpiresAt);
+          assert.ok([403, 409].includes((await request('activity', {
+            signInId: previous.signInId, revision: previous.revision,
+          })).status));
+          assert.equal((await context.backend.session('status')).value.revision, renewed.value.revision);
+          context.nativeSessionRenewal = { samePolicyClock: true, idleDeadlineAdvanced: true,
+            absoluteDeadlineUnchanged: true, staleActivityDenied: true };
+        }
+        await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+          const observer = new window.MutationObserver(() => {
+            const step = document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep;
+            if (!step || document.querySelector('[data-guided-intake-step]')?.getAttribute('aria-busy') === 'true'
+              || document.querySelector('[data-guided-save-status]')?.textContent.trim() !== ${JSON.stringify(catalog.en.intake.saved)}
+              || step === 'documents' && document.querySelectorAll('[data-joint-item][data-version-id]').length !== ${expectedVersions.length}) return;
+            window.nativeGuidedReadyAt = window.performance.now(); observer.disconnect();
+          });
+          observer.observe(document, { childList: true, subtree: true, characterData: true, attributes: true });
+        })();` });
+        await current.goto(route);
+        await waitFor(page, () => Number.isFinite(window.nativeGuidedReadyAt));
+        if (context.phase === 'before') assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].map(row => row.dataset.versionId).toSorted()), expectedVersions);
+        assert.equal(await page.eval(() => document.querySelector('[data-guided-save-status]').textContent.trim()), catalog.en.intake.saved);
+        if (context.phase === 'before') {
+          await waitFor(page, () => Boolean(document.querySelector('[data-joint-received-groups]')));
+          assert.equal(await page.eval(() => document.querySelector('[data-joint-received-groups]').open), false);
+          assert.equal(await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].some(node => node.checkVisibility())), false);
+        }
+        await captureAccess(page, `native-guided-compact-documents-${context.phase}`);
+
+        if (context.phase === 'before') {
+          await employerStep();
+          for (let attempt = -2; attempt < 20; attempt++) {
+            const value = 'Synthetic Market ' + (attempt + 3);
+            const elapsed = await saveEmployer(value);
+            if (attempt >= 0) saves.push(elapsed);
+            await click(page, '.account-action-row button[type="button"]');
+            await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'employer-name:0');
+          }
+          context.dropNextSave = true;
+          const beforeLost = await context.backend.counts();
+          const firstRequest = context.requests.length;
+          await writeEmployer('Synthetic Market exact retry');
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, text => document.querySelector('#guided-intake-error')?.textContent === text, catalog.en.intake.saveUnconfirmed);
+          assert.notEqual(await page.eval(() => document.querySelector('[data-guided-save-status]').textContent.trim()), catalog.en.intake.saved);
+          const committed = await context.backend.counts();
+          assert.equal(committed.revision, beforeLost.revision + 1);
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'business');
+          assert.deepEqual(await context.backend.counts(), committed);
+          const retries = context.requests.slice(firstRequest).filter(request => request.operation === 'save');
+          assert.equal(retries.length, 2);
+          assert.deepEqual(retries[0].input, retries[1].input);
+          context.lostResponse = { exactRequestRetried: true, oneRevision: true, duplicateCommandCount: 0 };
+
+          await click(page, '.account-action-row button[type="button"]');
+          await writeEmployer('This stale edit must not replace the saved employer');
+          const latest = context.saved;
+          const changed = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: latest.revision, requestId: randomUUID(), answers: { ...latest.answers, residenceState: 'NY' } });
+          assert.equal(changed.status, 200);
+          const beforeStale = await context.backend.counts();
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, text => document.querySelector('#guided-intake-error')?.textContent === text, catalog.en.intake.conflict);
+          assert.deepEqual(await context.backend.counts(), beforeStale);
+          model.state.dialogDecision = true;
+          await clickText(page, catalog.en.intake.reload);
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents');
+          await employerStep();
+          await waitFor(page, () => document.querySelector('#intake-employer-name')?.value === 'Synthetic Market exact retry');
+          context.staleSaveRejected = true;
+          context.expected = globalThis.structuredClone(context.saved);
+          context.checks = { consentAccepted: true,
+            fileChecks: Object.fromEntries(context.files.map(file => [file.versionId, 'simulated-safe'])) };
+          const originalReview = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+          assert.equal(originalReview.status, 200);
+          assert.equal(originalReview.value.data.checklistVersion, 'guided-local-v1');
+          assert.equal(originalReview.value.data.gates.every(gate => gate.status === 'ready'), true);
+          const v1Send = { taxFilingCaseId: guidedIntakeCaseId, expectedRevision: context.saved.revision,
+            reviewToken: originalReview.value.data.reviewToken, requestId: randomUUID(), confirmed: true };
+          const v1Sent = await context.backend.request('send-review', v1Send);
+          assert.equal(v1Sent.status, 200);
+          context.versioning = { v1Send, v1Confirmation: structuredClone(v1Sent.value.data.confirmation),
+            originalAnswers: structuredClone(context.saved.answers) };
+          const upgraded = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: context.saved.revision, requestId: randomUUID(), answers: { ...context.saved.answers,
+              guided: { ...context.saved.answers.guided, questionnaireVersion: 2 } } });
+          assert.equal(upgraded.status, 200);
+          context.saved = structuredClone(upgraded.value.data.intake);
+          context.expected = structuredClone(context.saved);
+          assert.deepEqual(context.saved.answers, { ...context.versioning.originalAnswers,
+            guided: { ...context.versioning.originalAnswers.guided, questionnaireVersion: 2 } });
+          assert.deepEqual(context.saved.documentReceipts, context.files);
+          context.versioning.beforeRestart = await assertVersionedReview(true);
+          await assertFileBytes();
+        } else {
+          assert.deepEqual(context.saved, context.expected);
+          for (let attempt = -2; attempt < 20; attempt++) {
+            await current.goto('/en/dashboard');
+            await waitFor(page, id => document.querySelector(`[data-dashboard-draft="${id}"]`)?.checkVisibility(), guidedIntakeCaseId);
+            const started = process.hrtime.bigint();
+            await click(page, `[data-dashboard-draft="${guidedIntakeCaseId}"]`);
+            await waitFor(page, () => Number.isFinite(window.nativeGuidedReadyAt));
+            if (attempt >= 0) reopens.push(Number(process.hrtime.bigint() - started) / 1e6);
+          }
+          assert.deepEqual(context.saved, context.expected);
+          context.versioning.afterRestart = await assertVersionedReview(true);
+          await assertFileBytes();
+          await click(page, 'label:has(input[name="businessVehicleUse"][value="yes"])');
+          await click(page, '[data-guided-continue]');
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'forms-1099');
+          for (let attempt = 0; attempt < 24; attempt++) {
+            const previous = await page.eval(() => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep);
+            if (previous === 'documents') break;
+            await click(page, '[data-guided-continue]');
+            await waitFor(page, previous => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep !== previous, previous);
+          }
+          await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'documents');
+          assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, 'yes');
+          context.expected = structuredClone(context.saved);
+          await click(page, '[data-guided-review]');
+          await waitFor(page, () => document.querySelectorAll('.intake-review-answers dd').length > 0);
+          assert.equal(await page.eval(() => [...document.querySelectorAll('[data-review-section]')].every(node => !node.open)), true);
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+          assert.equal(await page.eval(() => [...document.querySelectorAll('.intake-review-answers dd')].some(node => node.checkVisibility())), false);
+          await captureAccess(page, 'native-guided-compact-review');
+          const values = await openIntakeReviewAnswers(page);
+          for (const expected of ['Synthetic Child', 'Synthetic Parent', 'Synthetic Market exact retry',
+            'Synthetic Bakery', 'Baking bread', 'Synthetic NEC payer', 'Synthetic K payer', 'New York']) {
+            assert.ok(values.some(value => value.includes(expected)), 'The reopened review must show ' + expected);
+          }
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+            .map(row => row.dataset.versionId).toSorted()), expectedVersions);
+          const read = await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId });
+          assert.equal(read.status, 200);
+          assert.deepEqual(read.value.data.intake, context.expected);
+          assert.deepEqual(read.value.data.intake.documentReceipts, context.files);
+          const versionedReview = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+          assert.equal(versionedReview.status, 200);
+          assert.equal(versionedReview.value.data.checklistVersion, 'guided-local-v2');
+          assert.deepEqual(versionedReview.value.data.confirmation, context.versioning.v1Confirmation);
+          const [supplemental] = guidedRuntime['intake-flow-model'].getGuidedSupplementalQuestions(context.saved.answers);
+          assert.equal(supplemental.sourceId, context.saved.answers.guided.businesses[0].id);
+          assert.equal(supplemental.answered, true);
+          const answered = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: context.saved.revision, requestId: randomUUID(), answers: { ...context.saved.answers,
+              guided: { ...context.saved.answers.guided, homeCosts: 'unsure' } } });
+          assert.equal(answered.status, 200);
+          context.saved = structuredClone(answered.value.data.intake);
+          context.expected = structuredClone(context.saved);
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, text => document.querySelector('[data-intake-review] [role="alert"]')?.textContent.includes(text),
+            catalog.en.intake.Review.errors.changed);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.disabled), true);
+          assert.deepEqual(await page.eval(() => ({
+            current: document.querySelector('[data-intake-review]')?.dataset.reviewCurrent,
+            household: Boolean(document.querySelector('[data-review-section="household"]')),
+            files: document.querySelectorAll('[data-review-file-version]').length,
+          })), { current: 'false', household: false, files: 0 }, 'A changed revision clears the stale review snapshot.');
+          context.versioning.staleRefreshDenied = true;
+          context.versioning.answeredAfterReload = await assertVersionedReview(false);
+          await employerStep();
+          for (let attempt = -2; attempt < 20; attempt++) {
+            const saveTime = await saveEmployer('Synthetic Market version 2 ' + (attempt + 3));
+            assert.equal(context.saved.answers.guided.questionnaireVersion, 2);
+            assert.equal(context.saved.answers.guided.businesses[0].vehicleUse, 'yes');
+            if (attempt >= 0) saves.push(saveTime);
+            await click(page, '.account-action-row button[type="button"]');
+            await waitFor(page, () => document.querySelector('[data-guided-intake-step]')?.dataset.guidedIntakeStep === 'employer-name:0');
+          }
+          context.checks = { consentAccepted: true,
+            fileChecks: Object.fromEntries(context.files.map(file => [file.versionId, 'simulated-safe'])) };
+          for (let attempt = -2; attempt < 20; attempt++) {
+            const latest = context.saved;
+            const next = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+              expectedRevision: latest.revision, requestId: randomUUID(), answers: { ...latest.answers,
+                guided: { ...latest.answers.guided, homeCosts: attempt % 2 ? 'yes' : 'unsure' } } });
+            assert.equal(next.status, 200);
+            context.saved = structuredClone(next.value.data.intake);
+            context.expected = structuredClone(context.saved);
+            await current.goto(route);
+            await waitFor(page, () => Number.isFinite(window.nativeGuidedReadyAt));
+            const reviewTime = await page.eval(() => new Promise((resolve, reject) => {
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                const confirm = document.querySelector('[data-review-confirm]');
+                if (!confirm || confirm.disabled || document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') !== 'false') return;
+                clearTimeout(timer); observer.disconnect(); resolve(performance.now() - started);
+              });
+              const timer = setTimeout(() => { observer.disconnect(); reject(new Error('The native Review did not become usable.')); }, 10_000);
+              observer.observe(document.querySelector('.guided-intake'), { childList: true, subtree: true, attributes: true });
+              document.querySelector('[data-guided-review]').click();
+            }));
+            await click(page, '[data-review-confirm]');
+            const sendTime = await page.eval(() => new Promise((resolve, reject) => {
+              const previous = document.querySelector('[data-review-confirmation]')?.dataset.reviewConfirmation;
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                const confirmed = document.querySelector('[data-review-confirmation]')?.dataset.reviewConfirmation;
+                if (!confirmed || confirmed === previous) return;
+                clearTimeout(timer); observer.disconnect(); resolve(performance.now() - started);
+              });
+              const timer = setTimeout(() => { observer.disconnect(); reject(new Error('The native Send did not show its confirmation.')); }, 10_000);
+              observer.observe(document.querySelector('[data-intake-review]'), { childList: true, subtree: true, attributes: true });
+              document.querySelector('[data-review-send]').click();
+            }));
+            if (attempt >= 0) { reviews.push(reviewTime); sends.push(sendTime); }
+          }
+          assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-review-file-version]')]
+            .map(row => row.dataset.versionId).toSorted()), expectedVersions);
+          const currentReview = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+          assert.equal(currentReview.status, 200);
+          assert.equal(currentReview.value.data.checklistVersion, 'guided-local-v2');
+          assert.notEqual(currentReview.value.data.confirmation.id, context.versioning.v1Confirmation.id);
+          const replayed = await context.backend.request('send-review', context.versioning.v1Send);
+          assert.equal(replayed.status, 200);
+          assert.deepEqual(replayed.value.data.confirmation, context.versioning.v1Confirmation);
+          assert.deepEqual((await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId })).value.data.confirmation,
+            currentReview.value.data.confirmation);
+          await assertFileBytes();
+          context.versioning.v1ReplayPreservesLatestConfirmation = true;
+          await captureAccess(page, 'native-guided-after-app-restart');
+          const activeAnswers = structuredClone(context.saved.answers);
+          const source = { type: 'form1099', id: activeAnswers.guided.forms1099[0].id, record: '1099' };
+          const interruptedBytes = Buffer.from('%PDF-1.4\nSYNTHETIC INTERRUPTED REPLACEMENT\n%%EOF');
+          const requestId = randomUUID();
+          const interrupted = await context.documents.handle({ operation: 'upload', requestId, failOnce: true,
+            kind: 'support', owner: 'primary', caption: 'Synthetic interrupted replacement', formNumber: 1, part: 'whole',
+            contentType: 'application/pdf', sizeBytes: interruptedBytes.length,
+            sha256: createHash('sha256').update(interruptedBytes).digest('hex'), fileData: interruptedBytes.toString('base64'), source },
+          { actor: 'primary', userId: context.backend.userId, sessionId: context.backend.sessionId });
+          assert.equal(interrupted.status, 503);
+          for (const active of [false, true]) {
+            const changed = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+              expectedRevision: context.saved.revision, requestId: randomUUID(), answers: { ...activeAnswers,
+                guided: { ...activeAnswers.guided, has1099Forms: active ? 'yes' : 'no' } } });
+            assert.equal(changed.status, 200);
+            context.saved = structuredClone(changed.value.data.intake);
+            await current.goto(route);
+            await waitFor(page, () => Number.isFinite(window.nativeGuidedReadyAt));
+            if (!active) assert.equal(await page.eval(id => document.querySelector(
+              `[data-joint-failed][data-source-id="${id}"] [data-joint-retry]`)?.disabled, source.id), true);
+            await click(page, '[data-guided-review]');
+            await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false');
+            const review = await context.backend.request('review', { taxFilingCaseId: guidedIntakeCaseId });
+            assert.equal(review.status, 200);
+            assert.equal(review.value.data.gates.find(gate => gate.id === 'failed-upload').status, active ? 'blocked' : 'ready');
+            assert.deepEqual(review.value.data.files, context.files);
+            assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.disabled), active);
+            assert.equal(context.documents.snapshot().failedUpload.requestId, requestId);
+          }
+          context.inactiveFailureDoesNotBlock = true;
+          await clickText(page, catalog.en.overview.session.lockNow);
+          await waitFor(page, title => document.body.innerText.includes(title)
+            && !document.querySelector('[data-intake-review],[data-joint-case]'), catalog.en.overview.session.lockedTitle);
+          const locked = await context.backend.session('status');
+          assert.equal(locked.value.state, 'locked');
+          assert.equal(locked.value.reason, 'SESSION_LOCKED');
+          assert.ok([401, 403].includes((await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId })).status));
+          assert.equal((await model.handle({ url: publicOrigin + practiceJointCasePath + '?caseId=' + guidedIntakeCaseId,
+            method: 'GET', headers: {} })).status, 403);
+          assert.deepEqual(context.documents.snapshot().items.map(file => file.versionId).toSorted(), expectedVersions);
+          context.nativeLock = { lockNowReachedNativeSession: true, intakeAndMockFilesDenied: true,
+            previousReceiptsPreserved: true };
+        }
+        const timings = { ...(saves.length ? { warmSaves: measurePracticeTiming(saves) } : {}),
+          ...(reopens.length ? { warmReopens: measurePracticeTiming(reopens) } : {}),
+          ...(reviews.length ? { warmReviews: measurePracticeTiming(reviews) } : {}),
+          ...(sends.length ? { warmSends: measurePracticeTiming(sends) } : {}) };
+        for (const result of Object.values(timings)) {
+          assert.equal(result.attempts, 20); assert.equal(result.failures, 0);
+          assert.ok(result.p95Ms < 2000, 'Native guided Intake must be usable below 2 seconds at p95.');
+        }
+        receipt.flows.push({ name: 'PostgreSQL guided answers and mocked receipt references across real app restart',
+          phase: context.phase, locale: 'en', viewport: [390, 844], nativeBackendGenerations: context.backend.generations.length,
+          actualNativeSignedSession: true, documentReceipts: expectedVersions.length, nativeSignInCeremony: false,
+          nativeSessionRenewal: context.nativeSessionRenewal, nativeLock: context.nativeLock,
+          lostResponse: context.lostResponse, staleSaveRejected: context.staleSaveRejected,
+          questionnaireVersioning: context.versioning,
+          timingQuestionnaireVersions: { ...(saves.length ? { warmSaves: context.phase === 'before' ? 1 : 2 } : {}),
+            ...(reopens.length ? { warmReopens: 2 } : {}), ...(reviews.length ? { warmReviews: 2, warmSends: 2 } : {}) },
+          ...(context.inactiveFailureDoesNotBlock ? { inactiveFailureDoesNotBlock: true, restoringSourceRestoresFailure: true } : {}), timings,
+          counts: await context.backend.counts() });
+      } finally { await current.close(); }
+    }
+
+    async function guidedIntakeReview(loadingOnly = false) {
+      const action = '.dashboard-hero-actions button.dashboard-action';
+      const resume = `button[data-dashboard-draft="${guidedIntakeCaseId}"]`;
+      const next = '[data-guided-continue]';
+      const status = value => `label:has(input[name="filingStatus"][value="${value}"])`;
+      const residence = '#intake-residence-state';
+      function businessRecordPdf(title, rows) {
+        const content = ['BT', '/F1 12 Tf', '50 740 Td',
+          ...['SAMPLE RECORD - NOT FOR FILING', title, ...rows]
+            .flatMap(line => ['(' + line + ') Tj', '0 -22 Td']), 'ET'].join('\n');
+        const objects = [
+          '<< /Type /Catalog /Pages 2 0 R >>',
+          '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+          '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+          '<< /Length ' + Buffer.byteLength(content) + ' >>\nstream\n' + content + '\nendstream',
+          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        ];
+        let pdf = '%PDF-1.4\n';
+        const offsets = [0];
+        for (const [index, object] of objects.entries()) {
+          offsets.push(Buffer.byteLength(pdf));
+          pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
+        }
+        const xref = Buffer.byteLength(pdf);
+        pdf += 'xref\n0 6\n0000000000 65535 f \n'
+          + offsets.slice(1).map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')
+          + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
+        return Buffer.from(pdf);
+      }
+      for (const [locale, filingStatus] of [['en', 'single'], ['sw', 'headOfHousehold']]) {
+        const root = await mkdtemp(path.join(output, 'guided-intake-test-'));
+        let current;
+        try {
+          const jointCase = await createPracticeJointCase(root, guidedIntakeCaseId);
+          current = await scenario('light', 390, 699, undefined, jointCase);
+          const { page, model } = current;
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          const exact = guidedIntakeRoute(locale);
+          const timings = { saves: [], unchangedSteps: [], resumes: [] };
+          const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+          const step = name => `[data-guided-intake-step="${name}"]`;
+          const ready = name => waitFor(page, ({ exact, selector }) => location.pathname === exact
+            && document.querySelector(selector)?.checkVisibility(), { exact, selector: step(name) });
+          const advance = async name => {
+            const started = process.hrtime.bigint();
+            const saves = model.saveBodies.length;
+            await click(page, next);
+            await ready(name);
+            (model.saveBodies.length > saves ? timings.saves : timings.unchangedSteps).push(elapsed(started));
+          };
+          const writeAnswer = async (selector, value) => {
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            await page.send('Input.insertText', { text: String(value) });
+            await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value,
+              { selector, value: String(value) });
+          };
+          const oneEmployer = async () => {
+            await advance('employer-count');
+            await writeAnswer('#intake-employer-count', 1);
+            await advance('employer-name:0');
+            await writeAnswer('#intake-employer-name', 'Example employer');
+            await advance('business');
+          };
+          const finishWithout1099Forms = async () => {
+            await advance('forms-1099');
+            await click(page, 'label:has(input[name="forms1099"][value="no"])');
+            await advance('documents');
+          };
+          const dashboard = async () => {
+            await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
+            await waitFor(page, selector => Boolean(document.querySelector(`${selector}:enabled`)), resume);
+          };
+          const reopen = async name => {
+            await dashboard();
+            const count = model.saveBodies.length;
+            const started = process.hrtime.bigint();
+            await click(page, resume);
+            await ready(name);
+            timings.resumes.push(elapsed(started));
+            assert.equal(model.saveBodies.length, count, 'Resume does not replay a prior answer save.');
+          };
+          const chooseNoDependents = async () => {
+            await click(page, 'label:has(input[name="dependents"][value="no"])');
+            if (filingStatus === 'headOfHousehold') {
+              await advance('qualifying-person');
+              await click(page, 'label:has(input[name="qualifyingPerson"][value="none"])');
+            }
+            await advance('residence');
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), step('dependent-count')), false);
+          };
+
+          await current.goto(`/${locale}/dashboard`);
+          await waitFor(page, selector => Boolean(document.querySelector(`${selector}:enabled`)), action);
+          assert.equal(model.state.draft, false);
+          const start = process.hrtime.bigint();
+          await click(page, action);
+          await ready('filing');
+          timings.startMs = elapsed(start);
+          assert.equal(model.createBodies.length, 1);
+          const initialLayout = await page.eval(selector => {
+            const links = [...document.querySelectorAll('.client-account-navigation a')];
+            const viewport = window.visualViewport;
+            return { navigationLinks: links.length, navigationRows: new Set(links.map(link => Math.round(link.getBoundingClientRect().top))).size,
+              continueInView: document.querySelector(selector).getBoundingClientRect().bottom <= (viewport?.height ?? innerHeight),
+              pageOverflows: document.documentElement.scrollWidth > innerWidth + 1 };
+          }, next);
+          assert.equal(initialLayout.navigationLinks, 5);
+          assert.equal(initialLayout.navigationRows, 1);
+          assert.equal(initialLayout.continueInView, true);
+          assert.equal(initialLayout.pageOverflows, false);
+          const glassLayout = async () => page.eval(async () => {
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const panel = document.querySelector('.guided-intake-card');
+            const picture = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork]');
+            const card = panel.getBoundingClientRect();
+            const photo = picture.getBoundingClientRect();
+            const style = getComputedStyle(panel.querySelector('.guided-intake-glass'));
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 1;
+            const context = canvas.getContext('2d');
+            context.fillStyle = style.backgroundColor;
+            context.fillRect(0, 0, 1, 1);
+            return { photoBehindPanel: getComputedStyle(picture).position === 'absolute'
+                && photo.top <= card.top && photo.left <= card.left && photo.right >= card.right && photo.bottom >= card.bottom,
+              backdropFilter: style.backdropFilter, panelAlpha: context.getImageData(0, 0, 1, 1).data[3],
+              continueInView: document.querySelector('[data-guided-continue]').getBoundingClientRect().bottom <= innerHeight,
+              navigationRows: new Set([...document.querySelectorAll('.client-account-navigation a')]
+                .map(link => Math.round(link.getBoundingClientRect().top))).size };
+          });
+          const lightGlass = await glassLayout();
+          assert.equal(lightGlass.photoBehindPanel, true);
+          assert.match(lightGlass.backdropFilter, /blur\([78]px\)/);
+          assert.equal(lightGlass.continueInView, true);
+          assert.equal(lightGlass.navigationRows, 1);
+          await captureAccess(page, `guided-intake-start-${locale}`);
+          await click(page, '.account-masthead button.account-theme-button');
+          await waitFor(page, () => document.documentElement.dataset.theme === 'dark');
+          const darkGlass = await glassLayout();
+          assert.equal(darkGlass.photoBehindPanel, true);
+          assert.match(darkGlass.backdropFilter, /blur\([78]px\)/);
+          assert.equal(darkGlass.continueInView, true);
+          assert.equal(darkGlass.navigationRows, 1);
+          await captureAccess(page, `guided-intake-start-dark-${locale}`);
+          await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
+          await waitFor(page, () => getComputedStyle(document.querySelector('.guided-intake-glass')).backdropFilter === 'none');
+          const reducedTransparency = await glassLayout();
+          assert.equal(reducedTransparency.backdropFilter, 'none');
+          assert.equal(reducedTransparency.panelAlpha, 255);
+          await captureAccess(page, `guided-intake-reduced-transparency-${locale}`);
+          await page.send('Emulation.setEmulatedMedia', { features: [] });
+          await click(page, '.account-masthead button.account-theme-button');
+          await waitFor(page, () => document.documentElement.dataset.theme === 'light');
+          await page.setViewport({ width: 1440, height: 900 });
+          await waitFor(page, () => {
+            const photo = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork] img');
+            return photo?.complete && photo.naturalWidth >= 576;
+          });
+          const desktopLayout = await page.eval(() => {
+            const scene = document.querySelector('.guided-intake-scene').getBoundingClientRect();
+            const panel = document.querySelector('.guided-intake-card').getBoundingClientRect();
+            const photo = document.querySelector('.guided-intake-scene > [data-intake-chapter-artwork] img');
+            return { stableScene: scene.height >= 468, photoLoaded: photo.complete && photo.naturalWidth >= 576,
+              panelBesidePhoto: panel.right < scene.right - 150,
+              filingTiles: document.querySelectorAll('input[name="filingStatus"]').length };
+          });
+          assert.deepEqual(desktopLayout, { stableScene: true, photoLoaded: true, panelBesidePhoto: true, filingTiles: 2 });
+          await captureAccess(page, `guided-intake-start-desktop-${locale}`);
+          {
+            const saves=model.saveBodies.length;
+            if (!loadingOnly) await checkChapterPhotos(page,locale);
+            assert.equal(model.saveBodies.length,saves,'Photo controls do not save or change intake answers.');
+          }
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          await click(page, next);
+          await waitFor(page, () => document.querySelector('#guided-intake-error')?.checkVisibility());
+          assert.equal(model.saveBodies.length, 0, 'A blank filing status must not be saved.');
+          await click(page, status(filingStatus));
+          {
+            const boxes = ['.account-main', '.guided-intake-scene', '.guided-intake-card'];
+            const viewports = [[1440, 900], [390, 699]];
+            const beforeSave = new Map();
+            const viewport = async size => { await page.setViewport({ width: size[0], height: size[1], mobile: size[0] < 672 }); };
+            for (const size of viewports) {
+              await viewport(size); beforeSave.set(size[0], await accessGeometry(page, boxes));
+            }
+            await page.eval(() => { document.querySelector('.guided-intake-card').dataset.fixtureLoadingCard = 'same'; });
+            const saving = deferred();
+            model.state.saveGate = saving;
+            try {
+              await recordLayoutShifts(page, true);
+              await click(page, next);
+              await waitFor(page, label => {
+                const card = document.querySelector('.guided-intake-card[data-fixture-loading-card="same"]');
+                const overlay = card?.querySelector('[data-intake-progress]');
+                const progress = overlay?.querySelector('progress');
+                const inputs = card ? [...card.querySelectorAll('input,select,textarea')] : [];
+                return card && overlay && getComputedStyle(overlay).position === 'absolute'
+                  && progress?.getAttribute('aria-label') === label && !progress.hasAttribute('value')
+                  && inputs.length > 0 && inputs.every(input => input.matches(':disabled'))
+                  && !document.querySelector('[data-account-loading="intake"],[data-account-skeleton="intake"]');
+              }, catalog[locale].intake.saving);
+              assert.deepEqual(await accessGeometry(page, boxes), beforeSave.get(390));
+              await captureAccess(page, `guided-intake-saving-phone-${locale}`);
+              const saveHeldShifts = await layoutShifts(page);
+              assert.ok(saveHeldShifts.reduce((sum, value) => sum + value, 0) < .01,
+                JSON.stringify(await page.eval(() => window.fixtureLayoutShiftEntries())));
+              await viewport(viewports[0]);
+              assert.deepEqual(await accessGeometry(page, boxes), beforeSave.get(1440));
+              assert.equal(await page.eval(() => Boolean(document.querySelector('.guided-intake-card[data-fixture-loading-card="same"] [data-intake-progress]'))), true);
+              await captureAccess(page, `guided-intake-saving-desktop-${locale}`);
+              await viewport(viewports[1]);
+              await recordLayoutShifts(page, true);
+              model.state.saveGate = null; saving.resolve();
+              await ready('dependents');
+              assert.deepEqual(await accessGeometry(page, boxes), beforeSave.get(390));
+              assert.equal(await page.eval(() => Boolean(document.querySelector('.guided-intake-card[data-fixture-loading-card="same"]'))
+                && !document.querySelector('[data-intake-progress]')), true);
+              const saveRevealShifts = await layoutShifts(page);
+              assert.ok(saveRevealShifts.reduce((sum, value) => sum + value, 0) < .01,
+                JSON.stringify(await page.eval(() => window.fixtureLayoutShiftEntries())));
+              (receipt.intakeLoading ??= []).push({ locale, phase: 'ordinary Save', viewports,
+                heldCardPreserved: true, nativeIndeterminateProgress: true, saveHeldShifts, saveRevealShifts,
+                excludedFromWarmTimings: 'Intentionally held synthetic Save.' });
+            } finally { model.state.saveGate = null; saving.resolve(); }
+            for (const size of viewports) {
+              await viewport(size); await ready('dependents');
+              const admitted = await accessGeometry(page, boxes), admission = deferred();
+              const privateSelector = '[data-guided-intake-step] input,[data-guided-intake-step] select,[data-guided-intake-step] textarea,[data-joint-item],[data-review-file-version],[data-joint-preview],[src^="blob:"],[href^="blob:"]';
+              let covering;
+              try {
+                model.state.draftOpenGate = admission;
+                await recordLayoutShifts(page, true);
+                covering = await coverPage(page, privateSelector);
+                assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), privateSelector), false);
+                await page.send('Page.bringToFront');
+                await accessSkeleton(page, 'intake', privateSelector, locale);
+                assert.equal(await page.eval(() => {
+                  const shell = document.querySelector('.client-account[data-guided-intake][data-intake-placeholder]');
+                  const loading = shell?.querySelector('[data-account-loading="intake"] .guided-intake[data-intake-loading]');
+                  const progress = loading?.querySelector('progress');
+                  return Boolean(loading?.querySelector('.guided-intake-scene > [data-intake-chapter-artwork]')
+                    && loading.querySelector('.guided-intake-card .guided-intake-glass')
+                    && progress && !progress.hasAttribute('value') && progress.getAttribute('aria-label')
+                    && !progress.closest('[aria-hidden="true"]')
+                    && !loading.querySelector('input,select,textarea,.account-intake-field,.account-intake-form')
+                    && !shell.querySelector('[data-account-skeleton="intake"]'));
+                }), true);
+                assert.deepEqual(await accessGeometry(page, boxes), admitted);
+                const surface = await guidedWorkspaceSurface(page);
+                assert.equal(surface.photoVisible, true);
+                assert.equal(surface.photoCoversScene, size[0] < 672);
+                assert.equal(surface.glassOpacity, size[0] < 672 ? '82%' : '100%');
+                if (size[0] >= 672) assert.ok(surface.photoLeftFraction >= .4 && surface.photoLeftFraction <= .7);
+                await captureAccess(page, `guided-intake-checking-${size[0]}-${locale}`);
+                model.state.draftOpenGate = null; admission.resolve();
+                await ready('dependents');
+                assert.deepEqual(await accessGeometry(page, boxes), admitted);
+                assert.equal(await page.eval(() => Boolean(document.querySelector('[data-account-loading="intake"]'))), false);
+                const shifts = await layoutShifts(page);
+                assert.ok(shifts.reduce((sum, value) => sum + value, 0) < .01);
+                (receipt.intakeLoading ??= []).push({ locale, phase: 'real hidden-tab readmission',
+                  viewport: size, privateDomAbsent: true, nativeIndeterminateProgress: true, geometryPreserved: true, shifts });
+              } finally {
+                model.state.draftOpenGate = null; admission.resolve(); await covering?.close();
+              }
+            }
+            await viewport(viewports[1]);
+          }
+          if (loadingOnly) {
+            receipt.flows.push({ name: 'Stable Intake Save and private readmission', locale, viewports: [[1440,900],[390,699]] });
+            continue;
+          }
+          await reopen('dependents');
+          assert.equal(model.state.answers.filingStatus, filingStatus);
+          await chooseNoDependents();
+          assert.equal(model.state.answers.dependentCount, 0);
+          await choose(page, residence, 'CA');
+          await advance('wages');
+          await reopen('wages');
+          await click(page, 'label:has(input[name="wages"][value="yes"])');
+          await oneEmployer();
+          await click(page, 'label:has(input[name="business"][value="no"])');
+          await finishWithout1099Forms();
+          await waitForJointStep(page, 'review', jointRequest('primary'));
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), jointRequest('spouse')), false);
+
+          await moveJointStep(page, jointRequest('primary'), 'part', jointPart);
+          await choose(page, jointPart, 'whole');
+          await moveJointStep(page, jointContinue, 'file', jointFileInput);
+          await selectJointNativeFile(page, path.join(scannerDemo, 'photos', 'clean.jpg'));
+          await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+          const started = process.hrtime.bigint();
+          await click(page, jointSubmit);
+          const itemSelector = '[data-joint-step="review"] [data-joint-item][data-version-id]';
+          await openGuidedReceiptDetails(page, itemSelector);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), itemSelector);
+          timings.receiptMs = elapsed(started);
+          const [item] = jointCase.snapshot().items;
+          const receiptSelector = `${itemSelector}[data-version-id="${item.versionId}"]`;
+          const upload = model.calls.find(call => call.jointUpload)?.jointUpload;
+          assert.ok(upload, 'The upload form sent the sample file to mock storage.');
+          const stored = await jointCase.read(upload.requestId);
+          assert.ok(stored, 'The mock store issued a receipt.');
+          await reopen('documents');
+          await openGuidedReceiptDetails(page, receiptSelector);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), receiptSelector);
+
+          await click(page, '[data-guided-edit]');
+          await ready('filing');
+          await advance('dependents');
+          await chooseNoDependents();
+          await advance('wages');
+          await click(page, 'label:has(input[name="wages"][value="no"])');
+          await advance('business');
+          await finishWithout1099Forms();
+          await reopen('documents');
+          const historyReceipt = `[data-joint-receipt-history] [data-joint-item][data-version-id="${item.versionId}"]`;
+          await openGuidedReceiptDetails(page, historyReceipt);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), historyReceipt);
+          assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), jointRequest('primary')), false);
+          assert.deepEqual(model.state.answers.guided, { hasDependents: 'no',
+            ...(filingStatus === 'headOfHousehold' ? { qualifyingPerson: 'none' } : {}), wages: 'no', business: 'no', has1099Forms: 'no' });
+          assert.deepEqual(jointCase.snapshot().items, [item]);
+          assert.deepEqual(await jointCase.read(upload.requestId), stored);
+          assert.equal(model.createBodies.length, 1, 'Changes and resumes retain the exact case.');
+          assert.equal(model.calls.filter(call => call.jointUpload).length, 1, 'Changes and resumes do not duplicate the receipt.');
+          await captureAccess(page, `guided-intake-receipt-history-${locale}`);
+          receipt.flows.push({ name: 'Guided Intake Start, exact Resume and preserved mock receipt', locale, filingStatus,
+            viewport: [390, 699], initialLayout, desktopLayout, glass: { light: lightGlass, dark: darkGlass, reducedTransparency },
+            noDependentsSkipped: true, qualifyingPersonAsked: filingStatus === 'headOfHousehold',
+            preservedMockReceipt: true, failures: 0, timing: { startMs: timings.startMs, receiptMs: timings.receiptMs,
+              warmSaves: measurePracticeTiming(timings.saves.slice()), unchangedSteps: measurePracticeTiming(timings.unchangedSteps.slice()),
+              warmResumes: measurePracticeTiming(timings.resumes.slice()) } });
+
+          const sideWorkTimingStart = { saves: timings.saves.length, unchangedSteps: timings.unchangedSteps.length,
+            resumes: timings.resumes.length };
+          await click(page, '[data-guided-edit]');
+          await ready('filing');
+          await advance('dependents');
+          await chooseNoDependents();
+          await advance('wages');
+          await click(page, 'label:has(input[name="wages"][value="yes"])');
+          await oneEmployer();
+          await click(page, 'label:has(input[name="business"][value="yes"])');
+          await advance('business-count');
+          await writeAnswer('#intake-business-count', 1);
+          await advance('business-name:0');
+          await writeAnswer('#intake-business-name', 'House cleaning');
+          await advance('business-activity');
+          const savesBeforeBlankActivity = model.saveBodies.length;
+          await click(page, next);
+          await waitFor(page, () => document.querySelector('#guided-intake-error')?.checkVisibility());
+          assert.equal(model.saveBodies.length, savesBeforeBlankActivity, 'An empty work description is not saved.');
+          const businessActivity = locale === 'en' ? 'House cleaning after work' : 'Usafi wa nyumba baada ya kazi';
+          await click(page, '#intake-business-activity');
+          await page.send('Input.insertText', { text: businessActivity });
+          await waitFor(page, value => document.querySelector('#intake-business-activity')?.value === value, businessActivity);
+          await advance('business-payment');
+          await reopen('business-payment');
+          assert.equal(model.state.answers.guided.businessActivity, businessActivity);
+          await click(page, 'label:has(input[name="businessPayment"][value="cash"])');
+          await advance('business-1099');
+          await click(page, 'label:has(input[name="business1099"][value="no"])');
+          await advance('business-income-records');
+          await reopen('business-income-records');
+          assert.equal(model.state.answers.guided.businessPayment, 'cash');
+          assert.equal(model.state.answers.guided.business1099, 'no');
+          await click(page, 'label:has(input[name="businessIncomeRecords"][value="yes"])');
+          await advance('business-expenses');
+          await click(page, 'label:has(input[name="businessExpenses"][value="yes"])');
+          await advance('business-expense-records');
+          await click(page, 'label:has(input[name="businessExpenseRecords"][value="yes"])');
+          await finishWithout1099Forms();
+          const sideWorkAnswers = { hasDependents: 'no',
+            ...(filingStatus === 'headOfHousehold' ? { qualifyingPerson: 'none' } : {}),
+            wages: 'yes', business: 'yes', businessActivity, businessPayment: 'cash', business1099: 'no', has1099Forms: 'no',
+            businessIncomeRecords: 'yes', businessExpenses: 'yes', businessExpenseRecords: 'yes' };
+          const { employers, businesses, ...savedSideWork } = model.state.answers.guided;
+          assert.deepEqual(savedSideWork, sideWorkAnswers);
+          assert.equal(employers.length, 1);
+          assert.equal(employers[0].name, 'Example employer');
+          assert.equal(businesses.length, 1);
+          assert.equal(businesses[0].name, 'House cleaning');
+          const savedSideWorkAnswers = structuredClone(model.state.answers.guided);
+          await waitFor(page, () => document.querySelector('[data-guided-business-records]')?.checkVisibility());
+          await waitFor(page, () => document.querySelector('[data-guided-add-business]')?.checkVisibility()
+            && !document.querySelector('[data-guided-add-business]').disabled);
+          await waitFor(page, () => document.querySelector('[data-guided-business-no-1099]')?.checkVisibility());
+          await openGuidedReviewNotes(page);
+          await waitFor(page, () => document.querySelector('[data-guided-business-review="tax-team-review"]')?.checkVisibility());
+          await openGuidedReceiptDetails(page, receiptSelector);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), receiptSelector);
+          await reopen('documents');
+          assert.deepEqual(model.state.answers.guided, savedSideWorkAnswers);
+          await waitFor(page, () => document.querySelector('[data-guided-business-records]')?.checkVisibility()
+            && document.querySelector('[data-guided-business-no-1099]')?.checkVisibility());
+          await openGuidedReceiptDetails(page, receiptSelector);
+          await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), receiptSelector);
+          assert.deepEqual(jointCase.snapshot().items, [item], 'Schedule C answers retain the original W-2 receipt.');
+          assert.deepEqual(await jointCase.read(upload.requestId), stored, 'Schedule C answers leave the stored W-2 bytes intact.');
+          assert.equal(model.createBodies.length, 1, 'Side-work questions remain in the original exact case.');
+          assert.equal(model.calls.filter(call => call.jointUpload).length, 1, 'Side-work answers do not duplicate the W-2 upload.');
+          await captureAccess(page, `guided-intake-cash-side-work-${locale}`);
+          const businessRecords = [
+            { name: 'side-work-income.pdf', title: 'Cash income record',
+              caption: locale === 'en' ? 'Side-work cash income record' : 'Rekodi ya mapato ya pesa taslimu',
+              rows: ['Payment: Cash', '2026-06-01  Cleaning work  80.00', '2026-06-08  Cleaning work  90.00', 'Total received: 170.00'] },
+            { name: 'side-work-expenses.pdf', title: 'Expense record',
+              caption: locale === 'en' ? 'Side-work expense record' : 'Rekodi ya gharama za kazi',
+              rows: ['2026-06-01  Cleaning supplies  20.00', '2026-06-08  Bus fare  5.00', 'Total recorded: 25.00'] },
+          ];
+          const businessUploads = [];
+          for (const record of businessRecords) {
+            const bytes = businessRecordPdf(record.title, record.rows);
+            const filePath = path.join(root, record.name);
+            await writeFile(filePath, bytes);
+            const recordType = record.name.includes('expenses') ? 'expenses' : 'income';
+            await moveJointStep(page, `[data-guided-add-record="${businesses[0].id}"][data-record="${recordType}"]`, 'caption', jointCaption);
+            await page.eval(selector => document.querySelector(selector).select(), jointCaption);
+            await page.send('Input.insertText', { text: record.caption });
+            await moveJointStep(page, jointContinue, 'file', jointFileInput);
+            await selectJointNativeFile(page, filePath);
+            await confirmGuidedFile(page, 'pdf');
+            const started = process.hrtime.bigint();
+            await click(page, jointSubmit);
+            await waitFor(page, count => document.querySelectorAll('[data-joint-step="review"] [data-joint-item]').length === count,
+              businessUploads.length + 2);
+            const uploaded = jointCase.snapshot().items.find(item => item.caption === record.caption);
+            assert.ok(uploaded, 'Each business record has its own receipt.');
+            assert.deepEqual([uploaded.kind, uploaded.owner, uploaded.uploadedBy, uploaded.contentType],
+              ['support', 'primary', 'primary', 'application/pdf']);
+            const submitted = model.calls.findLast(call => call.jointUpload)?.jointUpload;
+            assert.ok(submitted);
+            const file = await jointCase.read(submitted.requestId);
+            assert.deepEqual(file.bytes, bytes, 'The mock store keeps the exact business PDF bytes.');
+            assert.deepEqual(file.receipt, uploaded.receipt);
+            assert.equal(createHash('sha256').update(bytes).digest('hex'), submitted.sha256);
+            businessUploads.push({ record, uploaded, submitted, file, uploadMs: elapsed(started) });
+          }
+          const bundledItems = jointCase.snapshot().items;
+          const assertBundle = async () => {
+            await waitFor(page, ids => {
+              const actual = [...document.querySelectorAll('[data-joint-step="review"] [data-joint-item]')]
+                .map(node => node.dataset.versionId).sort();
+              return JSON.stringify(actual) === JSON.stringify(ids);
+            }, bundledItems.map(item => item.versionId).sort());
+            await openGuidedReceiptDetails(page, '[data-joint-item]');
+            assert.deepEqual(jointCase.snapshot().items, bundledItems);
+            assert.deepEqual(await jointCase.read(upload.requestId), stored);
+            for (const { record, uploaded, submitted, file } of businessUploads) {
+              assert.deepEqual(await jointCase.read(submitted.requestId), file);
+              await openGuidedReceiptDetails(page, `[data-joint-item][data-version-id="${uploaded.versionId}"]`);
+              const caption = await page.eval(id => document.querySelector(`[data-joint-item][data-version-id="${id}"]`)?.textContent,
+                uploaded.versionId);
+              assert.ok(caption?.includes(record.caption));
+            }
+            assert.equal(model.createBodies.length, 1, 'All three files stay in the original case.');
+            assert.equal(model.calls.filter(call => call.jointUpload).length, 3, 'Reopening does not upload the files again.');
+          };
+          assert.equal(bundledItems.length, 3);
+          assert.equal(new Set(bundledItems.map(item => item.versionId)).size, 3);
+          await reopen('documents');
+          await assertBundle();
+          const reloadStarted = process.hrtime.bigint();
+          await current.goto(exact);
+          await ready('documents');
+          await assertBundle();
+          const bundleReloadMs = elapsed(reloadStarted);
+          assert.deepEqual(model.state.answers.guided, savedSideWorkAnswers);
+          await captureAccess(page, `guided-intake-business-bundle-${locale}`);
+          await click(page, '.account-masthead button.account-theme-button');
+          await waitFor(page, () => document.documentElement.dataset.theme === 'dark');
+          await captureAccess(page, `guided-intake-business-bundle-dark-${locale}`);
+          await click(page, '.account-masthead button.account-theme-button');
+          await waitFor(page, () => document.documentElement.dataset.theme === 'light');
+          for (const business of ['no', 'unsure']) {
+            await click(page, '[data-guided-edit]');
+            await ready('filing');
+            await advance('dependents');
+            await chooseNoDependents();
+            await advance('wages');
+            await oneEmployer();
+            await click(page, `label:has(input[name="business"][value="${business}"])`);
+            await finishWithout1099Forms();
+            await reopen('documents');
+            assert.deepEqual(model.state.answers.guided, { hasDependents: 'no',
+              ...(filingStatus === 'headOfHousehold' ? { qualifyingPerson: 'none' } : {}), wages: 'yes', employers, business, has1099Forms: 'no' },
+            'Changing the business answer clears its old detail answers.');
+            assert.equal(await page.eval(() => Boolean(document.querySelector('[data-guided-business-records]'))), false);
+            assert.equal(await page.eval(() => Boolean(document.querySelector('[data-guided-business-review="tax-team-review"]'))),
+              business === 'unsure', 'An unsure business answer remains available for tax-team review.');
+            await openGuidedReceiptDetails(page, receiptSelector);
+            await waitFor(page, selector => document.querySelector(selector)?.checkVisibility(), receiptSelector);
+            await assertBundle();
+          }
+          receipt.flows.push({ name: 'Guided W-2 filer with cash side work and no 1099 resumes saved answers and receipt',
+            locale, filingStatus, viewport: [390, 699], cashPayment: true, no1099NeededToContinue: true,
+            businessRecordRequestVisible: true, taxTeamReviewVisible: true, blankActivityBlocked: true,
+            exactCasePreserved: true, originalW2ReceiptPreserved: true, originalW2BytesPreserved: true,
+            businessNoSkipsAndClearsDetails: true, businessUnsureSkipsAndKeepsReview: true,
+            bundle: { files: bundledItems.map(item => ({ kind: item.kind, owner: item.owner, uploadedBy: item.uploadedBy,
+              versionId: item.versionId, receiptVersionId: item.receipt.versionId, caption: item.caption })),
+              businessFiles: businessUploads.map(({ record, submitted, uploadMs }) => ({
+                name: record.name, caption: record.caption, sha256: submitted.sha256, uploadMs })),
+              dashboardResumePreservedAllReceipts: true, fullReloadPreservedAllReceipts: true, fullReloadMs: bundleReloadMs },
+            duplicateUploads: 0, failures: 0, timing: {
+              warmSaves: measurePracticeTiming(timings.saves.slice(sideWorkTimingStart.saves)),
+              unchangedSteps: measurePracticeTiming(timings.unchangedSteps.slice(sideWorkTimingStart.unchangedSteps)),
+              warmResumes: measurePracticeTiming(timings.resumes.slice(sideWorkTimingStart.resumes)),
+            } });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+
+      if (loadingOnly) return;
+
+      for (const locale of ['en', 'sw']) {
+        const root = await mkdtemp(path.join(output, 'guided-multiple-income-'));
+        let current;
+        try {
+          const jointCase = await createPracticeJointCase(root, guidedIntakeCaseId);
+          current = await scenario('light', 390, 699, undefined, jointCase);
+          const { page, model } = current;
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          const exact = guidedIntakeRoute(locale);
+          const ready = async name => {
+            await waitFor(page, ({ exact, name }) => location.pathname === exact
+              && document.querySelector(`[data-guided-intake-step="${name}"]`)?.checkVisibility(), { exact, name });
+            if (name.startsWith('employer') || name.startsWith('business')) {
+              assert.equal(await page.eval(() => document.querySelector('.guided-intake [aria-current="step"]')?.textContent),
+                catalog[locale].intake.guided.sections.income, 'Employer and business questions stay in the Income section.');
+            }
+          };
+          const savesMs = [], resumesMs = [], uploadsMs = [], retryMs = [];
+          const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+          const advance = async name => {
+            const before = model.saveBodies.length;
+            const started = process.hrtime.bigint();
+            await click(page, next);
+            await ready(name);
+            if (model.saveBodies.length > before) savesMs.push(elapsed(started));
+          };
+          const writeAnswer = async (selector, value) => {
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            await page.send('Input.insertText', { text: String(value) });
+            await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value,
+              { selector, value: String(value) });
+          };
+          const reopen = async name => {
+            await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), resume);
+            const saved = model.saveBodies.length;
+            const started = process.hrtime.bigint();
+            await click(page, resume);
+            await ready(name);
+            resumesMs.push(elapsed(started));
+            assert.equal(model.saveBodies.length, saved, 'Resume does not resubmit saved income answers.');
+          };
+
+          await current.goto(`/${locale}/dashboard`);
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), action);
+          await click(page, action);
+          await ready('filing');
+          await click(page, status('single'));
+          await advance('dependents');
+          await click(page, 'label:has(input[name="dependents"][value="no"])');
+          await advance('residence');
+          await choose(page, residence, 'CA');
+          await advance('wages');
+          await click(page, 'label:has(input[name="wages"][value="yes"])');
+          await advance('employer-count');
+          await writeAnswer('#intake-employer-count', 2);
+          await advance('employer-name:0');
+          await writeAnswer('#intake-employer-name', 'Example Market');
+          await advance('employer-name:1');
+          const firstEmployerId = model.state.answers.guided.employers[0].id;
+          await reopen('employer-name:1');
+          assert.equal(model.state.answers.guided.employers[0].id, firstEmployerId);
+          await writeAnswer('#intake-employer-name', 'Example Hotel');
+          await advance('business');
+          await click(page, 'label:has(input[name="business"][value="yes"])');
+          await advance('business-count');
+          await writeAnswer('#intake-business-count', 2);
+          await advance('business-name:0');
+          const examples = [
+            { name: 'House cleaning', activity: 'Cleaning homes after work', payment: 'cash' },
+            { name: 'Delivery work', activity: 'Delivering parcels on weekends', payment: 'card-app' },
+          ];
+          for (const [index, business] of examples.entries()) {
+            const suffix = index ? ':' + index : '';
+            await writeAnswer('#intake-business-name', business.name);
+            await advance('business-activity' + suffix);
+            await writeAnswer('#intake-business-activity', business.activity);
+            await advance('business-payment' + suffix);
+            await click(page, `label:has(input[name="businessPayment"][value="${business.payment}"])`);
+            await advance('business-1099' + suffix);
+            await click(page, 'label:has(input[name="business1099"][value="no"])');
+            await advance('business-income-records' + suffix);
+            await click(page, 'label:has(input[name="businessIncomeRecords"][value="yes"])');
+            await advance('business-expenses' + suffix);
+            await click(page, 'label:has(input[name="businessExpenses"][value="yes"])');
+            await advance('business-expense-records' + suffix);
+            await click(page, 'label:has(input[name="businessExpenseRecords"][value="yes"])');
+            await advance(index === 0 ? 'business-name:1' : 'forms-1099');
+            if (index === 0) await reopen('business-name:1');
+          }
+          await click(page, 'label:has(input[name="forms1099"][value="no"])');
+          await advance('documents');
+          const savedAnswers = structuredClone(model.state.answers.guided);
+          const { employers, businesses } = savedAnswers;
+          assert.deepEqual(employers.map(row => row.name), ['Example Market', 'Example Hotel']);
+          assert.deepEqual(businesses.map(row => row.name), examples.map(row => row.name));
+          assert.equal(new Set([...employers, ...businesses].map(row => row.id)).size, 4);
+          assert.equal(employers[0].id, firstEmployerId);
+          await reopen('documents');
+          assert.deepEqual(model.state.answers.guided, savedAnswers);
+
+          const files = [
+            ...employers.map((employer, index) => ({ source: { type: 'employer', id: employer.id, record: 'w2' },
+              name: `employer-${index + 1}-w2.pdf`, title: `W-2 from ${employer.name}`,
+              caption: null, rows: ['Employee: Amina Example', 'Employer: ' + employer.name, 'Box 1: 5000.00'] })),
+            ...businesses.flatMap((business, index) => ['income', 'expenses'].map(record => ({
+              source: { type: 'business', id: business.id, record }, name: `business-${index + 1}-${record}.pdf`,
+              title: `${business.name} ${record}`, caption: `${business.name} - ${record}`,
+              rows: ['Business: ' + business.name, record === 'income' ? 'Money received: 170.00' : 'Recorded costs: 25.00'],
+            }))),
+          ];
+          const received = [];
+          let pending;
+          for (const [index, file] of files.entries()) {
+            const bytes = businessRecordPdf(file.title, file.rows);
+            const filePath = path.join(root, file.name);
+            await writeFile(filePath, bytes);
+            if (file.source.type === 'employer') {
+              await moveJointStep(page, `[data-guided-add-employer="${file.source.id}"]`, 'part', jointPart);
+              await choose(page, jointPart, 'whole');
+              await moveJointStep(page, jointContinue, 'file', jointFileInput);
+            } else {
+              await moveJointStep(page, `[data-guided-add-record="${file.source.id}"][data-record="${file.source.record}"]`,
+                'caption', jointCaption);
+              await writeAnswer(jointCaption, file.caption);
+              await moveJointStep(page, jointContinue, 'file', jointFileInput);
+            }
+            await selectJointNativeFile(page, filePath);
+            const failOnce = index === files.length - 1;
+            if (failOnce) {
+              await openJointPractice(page, 'file');
+              await click(page, '[data-joint-fail-once]');
+            }
+            await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+            const started = process.hrtime.bigint();
+            await click(page, jointSubmit);
+            await waitForJointStep(page, 'review', failOnce ? '[data-joint-retry]' : '[data-joint-add-document]');
+            uploadsMs.push(elapsed(started));
+            const request = model.calls.findLast(call => call.jointUpload)?.jointUpload;
+            assert.deepEqual(request.source, file.source);
+            if (failOnce) {
+              const failed = jointCase.snapshot().failedUpload;
+              assert.equal(failed.requestId, request.requestId);
+              assert.deepEqual(failed.source, file.source);
+              assert.equal(jointCase.snapshot().items.length, 5);
+              pending = { file, bytes, request, failed };
+            } else {
+              const item = jointCase.snapshot().items.find(item => item.source?.id === file.source.id
+                && item.source.record === file.source.record);
+              assert.ok(item, 'Each file has a receipt under the chosen employer or business.');
+              assert.deepEqual(item.source, file.source);
+              assert.equal(item.caption, file.caption);
+              assert.deepEqual([item.owner, item.uploadedBy], ['primary', 'primary']);
+              const stored = await jointCase.read(request.requestId);
+              assert.deepEqual(stored.bytes, bytes);
+              assert.deepEqual(stored.source, file.source);
+              received.push({ file, bytes, request, item, stored });
+            }
+          }
+          const initialReceipts = received.map(({ item }) => structuredClone(item));
+          const assertSavedFiles = async expectedCount => {
+            await waitFor(page, count => document.querySelectorAll('[data-joint-step="review"] [data-joint-item]').length === count, expectedCount);
+            const currentItems = jointCase.snapshot().items;
+            for (const { file, item, request, stored } of received) {
+              assert.deepEqual(currentItems.find(candidate => candidate.versionId === item.versionId), item);
+              assert.deepEqual(await jointCase.read(request.requestId), stored);
+              const association = await page.eval(versionId => {
+                const row = document.querySelector(`[data-joint-item][data-version-id="${versionId}"]`);
+                return row && { id: row.dataset.sourceId, record: row.dataset.record, type: row.dataset.sourceType };
+              }, item.versionId);
+              assert.deepEqual(association, { id: file.source.id, record: file.source.record, type: file.source.type });
+            }
+            assert.deepEqual(model.state.answers.guided, savedAnswers);
+            assert.equal(model.createBodies.length, 1);
+            assert.equal(model.calls.filter(call => call.jointUpload).length, 6);
+          };
+          await reopen('documents');
+          await assertSavedFiles(5);
+          assert.deepEqual(jointCase.snapshot().failedUpload, pending.failed);
+          await current.goto(exact);
+          await ready('documents');
+          await assertSavedFiles(5);
+          await waitFor(page, id => document.querySelector(`[data-joint-failed][data-request-id="${id}"] [data-joint-retry]`)?.checkVisibility(),
+            pending.request.requestId);
+          const retryStarted = process.hrtime.bigint();
+          await click(page, `[data-joint-failed][data-request-id="${pending.request.requestId}"] [data-joint-retry]`);
+          await waitFor(page, () => !document.querySelector('[data-joint-failed]')
+            && document.querySelectorAll('[data-joint-step="review"] [data-joint-item]').length === 6);
+          retryMs.push(elapsed(retryStarted));
+          const replacement = jointCase.snapshot().items.find(item => item.source?.id === pending.file.source.id
+            && item.source.record === pending.file.source.record);
+          assert.ok(replacement);
+          assert.deepEqual(replacement.source, pending.file.source);
+          const retryFile = await jointCase.read(pending.request.requestId);
+          assert.deepEqual(retryFile.bytes, pending.bytes);
+          assert.deepEqual(retryFile.source, pending.file.source);
+          const repeat = await model.handle({ url: publicOrigin + practiceJointCasePath + '?caseId=' + guidedIntakeCaseId,
+            method: 'POST', headers: { origin: publicOrigin },
+            postData: JSON.stringify({ operation: 'retry-upload', requestId: pending.request.requestId }) });
+          assert.equal(repeat.status, 200);
+          assert.equal(repeat.value.receipt.versionId, replacement.versionId);
+          assert.deepEqual(received.map(({ item }) => item), initialReceipts);
+          received.push({ file: pending.file, bytes: pending.bytes, request: pending.request, item: replacement, stored: retryFile });
+          await reopen('documents');
+          await assertSavedFiles(6);
+          await current.goto(exact);
+          await ready('documents');
+          await assertSavedFiles(6);
+          assert.equal(jointCase.snapshot().items.length, 6);
+          assert.equal(new Set(jointCase.snapshot().items.map(item => item.versionId)).size, 6);
+          await click(page, '[data-guided-edit]');
+          await ready('filing');
+          await advance('dependents');
+          await advance('residence');
+          await advance('wages');
+          await advance('employer-count');
+          const editCountWithoutReplacingSources = async (selector, nextStep) => {
+            const saved = model.saveBodies.length;
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            const backspace = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 };
+            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...backspace });
+            await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...backspace });
+            await waitFor(page, selector => document.querySelector(selector)?.value === '', selector);
+            assert.equal(model.saveBodies.length, saved, 'Clearing a count does not save an incomplete answer.');
+            assert.deepEqual(model.state.answers.guided, savedAnswers, 'Clearing a count preserves saved sources and answers.');
+            await writeAnswer(selector, 2);
+            await writeAnswer(selector, 3);
+            await writeAnswer(selector, 2);
+            assert.equal(model.saveBodies.length, saved, 'Changing a count is saved only after Continue.');
+            await advance(nextStep);
+            assert.deepEqual(model.state.answers.guided, savedAnswers, 'Confirming the original count retains source IDs and details.');
+          };
+          await editCountWithoutReplacingSources('#intake-employer-count', 'employer-name:0');
+          for (const [index, employer] of employers.entries()) {
+            assert.equal(await page.eval(() => document.querySelector('#intake-employer-name')?.value), employer.name);
+            await advance(index === 0 ? 'employer-name:1' : 'business');
+          }
+          await advance('business-count');
+          await editCountWithoutReplacingSources('#intake-business-count', 'business-name:0');
+          for (const [index, business] of businesses.entries()) {
+            const suffix = index ? ':' + index : '';
+            assert.equal(await page.eval(() => document.querySelector('#intake-business-name')?.value), business.name);
+            for (const step of ['business-activity', 'business-payment', 'business-1099', 'business-income-records',
+              'business-expenses', 'business-expense-records']) await advance(step + suffix);
+            await advance(index === 0 ? 'business-name:1' : 'forms-1099');
+          }
+          await advance('documents');
+          await assertSavedFiles(6);
+          await reopen('documents');
+          await assertSavedFiles(6);
+          await captureAccess(page, `guided-multiple-income-receipts-${locale}`);
+          receipt.flows.push({ name: 'Two employers and two businesses keep source-bound receipts through Resume and one-file retry',
+            locale, employers: employers.map(({ id, name }) => ({ id, name })), businesses: businesses.map(({ id, name }) => ({ id, name })),
+            files: jointCase.snapshot().items.map(({ source, versionId, caption }) => ({ source, versionId, caption })),
+            sixReceiptsAfterReload: true, fiveEarlierReceiptsUnchanged: true, idempotentRetry: true,
+            exactBytesAndSourceBindings: true, transientCountEditsPreserveSourcesAndReceipts: true, duplicateUploads: 0, failures: 0,
+            timing: { saves: measurePracticeTiming(savesMs), resumes: measurePracticeTiming(resumesMs),
+              uploadAttempts: measurePracticeTiming(uploadsMs), retryMs } });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+
+      for (const locale of ['en', 'sw']) {
+        const root = await mkdtemp(path.join(output, 'guided-dependent-details-'));
+        let current;
+        try {
+          const jointCase = await createPracticeJointCase(root, guidedIntakeCaseId);
+          current = await scenario('light', 390, 699, undefined, jointCase);
+          const { page, model } = current;
+          await page.setViewport({ width: 390, height: 699, mobile: true });
+          const exact = guidedIntakeRoute(locale);
+          const timings = { saves: [], unchangedSteps: [], resumes: [] };
+          const questionLayouts = [];
+          const compactLayouts = [], disclosureTimes = [];
+          const stableWorkspaceLayouts = [];
+          const workspaceBox = screen => page.eval(screen => {
+            const box = selector => {
+              const node = document.querySelector(selector);
+              if (!node) return null;
+              const { top, bottom, left, right, height, width } = node.getBoundingClientRect();
+              return { top, bottom, left, right, height, width };
+            };
+            const reading = document.querySelector('[data-intake-scroll]');
+            return {
+              screen, at: performance.now(), viewport: [innerWidth, innerHeight],
+              inFlow: document.querySelector('.client-account').hasAttribute('data-intake-in-flow'),
+              mainDisplay: getComputedStyle(document.querySelector('.account-main')).display,
+              back: box('.account-back-link'), lock: box('.account-session [data-client-session-lock]'),
+              content: box('.account-main > .account-content'),
+              heading: box(screen === 'review' ? '.intake-review-heading' : '.guided-intake-heading'),
+              footer: box(screen === 'review' ? '.intake-review-actions' : '.guided-intake-actions'),
+              toolbar: box('.intake-review-toolbar'),
+              reviewCurrent: document.querySelector('[data-intake-review]')?.dataset.reviewCurrent,
+              reading: box('[data-intake-scroll]'),
+              scrollTop: reading.scrollTop, readingExtent: reading.scrollHeight,
+              rootScroll: window.scrollY, rootExtent: document.documentElement.scrollHeight,
+              sideways: document.documentElement.scrollWidth > innerWidth + 1,
+              scrollers: [...document.querySelectorAll('[data-guided-workspace] *')].filter(node => {
+                const style = getComputedStyle(node);
+                return /auto|scroll/.test(style.overflowY) && node.clientHeight > 0
+                  && node.scrollHeight > node.clientHeight + 1;
+              }).map(node => node.hasAttribute('data-intake-scroll') ? 'reading' : node.className),
+            };
+          }, screen);
+
+          // Parallel timestamped capture avoids altering the existing numeric-array helper
+          // used elsewhere. Start only after each viewport/font layout has settled.
+          async function beginStableWorkspaceShifts() {
+            await page.eval(async () => {
+              await document.fonts.ready;
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            });
+            await recordLayoutShifts(page, true);
+          }
+          async function nativeKey(key = 'Tab', code = 'Tab', windowsVirtualKeyCode = 9) {
+            await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode });
+            await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode });
+          }
+          async function clickWithoutScrolling(selector) {
+            const point = await page.eval(selector => {
+              const node = document.querySelector(selector), box = node.getBoundingClientRect();
+              const x = box.x + box.width / 2, y = box.y + box.height / 2;
+              return { x, y, hit: node.contains(document.elementFromPoint(x, y)) };
+            }, selector);
+            assert.equal(point.hit, true, JSON.stringify({selector,point}));
+            await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, x: point.x, y: point.y });
+            await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, x: point.x, y: point.y });
+          }
+          async function checkStableWorkspace(screen) {
+            const modes = [
+              { name: 'desktop', width: 1440, height: 900 },
+              { name: 'tablet', width: 768, height: 1024 },
+              { name: 'phone', width: 390, height: 844 },
+              { name: 'small', width: 320, height: 740, automatic: true },
+              { name: 'landscape', width: 844, height: 420, flow: true },
+              { name: 'large-text', width: 390, height: 844, textScale: 2, flow: true },
+              { name: 'reduced-transparency', width: 390, height: 844,
+                media: { name: 'prefers-reduced-transparency', value: 'reduce' } },
+              { name: 'forced-colors', width: 1440, height: 900,
+                media: { name: 'forced-colors', value: 'active' } },
+            ];
+            for (const mode of modes) {
+              await page.setViewport({ width: mode.width, height: mode.height, mobile: mode.width < 700 });
+              await page.send('Emulation.setEmulatedMedia', { features: mode.media ? [mode.media] : [] });
+              await page.eval(async scale => {
+                document.documentElement.style.fontSize = scale === 2 ? '200%' : '';
+                window.scrollTo(0, 0);
+                await document.fonts.ready;
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              }, mode.textScale ?? 1);
+              await waitFor(page, screen => Boolean(document.querySelector(`[data-guided-intake-step="${screen}"] [data-intake-scroll]`)), screen);
+              const initial = await workspaceBox(screen);
+              const surface = await guidedWorkspaceSurface(page);
+              assertGuidedWorkspaceSurface(surface);
+              surface.navigationFocus = await phoneNavigationFocus(page);
+              assert.equal(initial.sideways, false, `${locale} ${screen} ${mode.name}: no horizontal overflow.`);
+              if (!initial.inFlow) {
+                assert.equal(initial.inFlow, false);
+                if (mode.width > 672) {
+                  assert.equal(initial.mainDisplay, 'grid');
+                  assert.ok(initial.back && initial.lock && initial.content, 'Desktop retains Back and Lock above the intake panel.');
+                  assert.ok(Math.abs((initial.back.top + initial.back.bottom) / 2
+                    - (initial.lock.top + initial.lock.bottom) / 2) <= 1, 'Desktop Back and Lock share one row.');
+                  assert.ok(initial.back.right <= initial.lock.left && initial.back.height >= 44 && initial.lock.height >= 44,
+                    'Desktop controls remain separate, usable targets.');
+                  const gap = initial.content.top - Math.max(initial.back.bottom, initial.lock.bottom);
+                  assert.ok(gap >= -1 && gap <= 7, `The panel follows the shared control row without an empty row: ${gap}px.`);
+                }
+                assert.ok(initial.heading.top >= 0 && initial.footer.bottom <= mode.height + 1, JSON.stringify({locale,mode,initial}));
+                assert.ok(initial.reading.height >= 120, 'The reading area retains usable height.');
+                assert.ok(initial.rootExtent <= mode.height + 1, 'The bounded workspace does not grow the body.');
+                assert.ok(initial.scrollers.every(name => name === 'reading'), 'Only the reading region can scroll.');
+              } else {
+                assert.ok(mode.flow || mode.automatic, 'Only short, enlarged or insufficient-room screens use page flow.');
+                await page.eval(screen => document.querySelector(screen === 'review' ? '.intake-review-actions' : '.guided-intake-actions')
+                  .scrollIntoView({ block: 'end' }), screen);
+                const reachable = await workspaceBox(screen);
+                assert.ok(reachable.footer.bottom <= mode.height + 1 && reachable.footer.top >= -1, 'All footer actions remain reachable.');
+              }
+              if (screen === 'review') {
+                // First ensure the fixed Refresh action is in view. The generic click()
+                // deliberately scrolls its target, so it is unsuitable for this assertion.
+                await page.eval(() => window.scrollTo(0, 0));
+                const section = '[data-review-section="household"]';
+                if (!await page.eval(selector => document.querySelector(selector).open, section)) await click(page, section + ' > summary');
+                if (!initial.inFlow) await page.eval(() => { document.querySelector('[data-intake-scroll]').scrollTop = 120; });
+                await page.eval(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+                if (initial.inFlow) await page.eval(() => document.querySelector('[data-review-refresh]').scrollIntoView({block:'nearest'}));
+              const before = await workspaceBox(screen), warmRefreshMs = [];
+                await beginStableWorkspaceShifts();
+                for (let attempt = 0; attempt < 20; attempt++) {
+                  const reads = model.reviewReads.length, saves = model.saveBodies.length;
+                  const started = process.hrtime.bigint();
+                  await clickWithoutScrolling('[data-review-refresh]');
+                  await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false');
+                  warmRefreshMs.push(elapsed(started));
+                  assert.equal(model.reviewReads.length, reads + 1);
+                  assert.equal(model.saveBodies.length, saves);
+                  const refreshed = await workspaceBox(screen);
+                  assert.equal(await page.eval(selector => document.querySelector(selector).open, section), true);
+                  assert.equal(await page.eval(() => document.activeElement?.hasAttribute('data-review-refresh')), true);
+                  if (!before.inFlow) {
+                    assert.ok(Math.abs(before.scrollTop - refreshed.scrollTop) <= 1, 'Refresh keeps the reader’s scroll position.');
+                    for (const field of ['top', 'bottom', 'height']) {
+                      assert.ok(Math.abs(before.heading[field] - refreshed.heading[field]) <= 1);
+                      assert.ok(Math.abs(before.footer[field] - refreshed.footer[field]) <= 1);
+                    }
+                  }
+                }
+                model.state.nextReviewFailure = true;
+                await clickWithoutScrolling('[data-review-refresh]');
+                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false'
+                  && Boolean(document.querySelector('[data-intake-review] [role="alert"]')));
+                const failed = await workspaceBox(screen);
+                assert.equal(failed.reviewCurrent, 'false', 'A failed refresh cannot authorize Send.');
+                assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+                assert.equal(await page.eval(selector => document.querySelector(selector)?.open, section), true,
+                  'A temporary refresh failure keeps the admitted household details open.');
+                model.state.reviewDelayMs = 650;
+                await clickWithoutScrolling('[data-review-refresh]');
+                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'true');
+                const loading = await workspaceBox(screen);
+                assert.equal(loading.reviewCurrent, 'false');
+                assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+                assert.equal(await page.eval(selector => document.querySelector(selector)?.open, section), true);
+                await waitFor(page, () => document.querySelector('[data-intake-review]').getAttribute('aria-busy') === 'false'
+                  && Boolean(document.querySelector('[data-review-section="household"]')));
+                model.state.reviewDelayMs = 0;
+                const after = await workspaceBox(screen);
+                assert.equal(after.reviewCurrent, 'true');
+                assert.equal(await page.eval(selector => document.querySelector(selector)?.open, section), true);
+                if (!before.inFlow || mode.automatic) {
+                  const moved = [failed, loading, after].flatMap((sample, index) =>
+                    ['heading', 'footer', 'reading'].flatMap(region => ['top', 'bottom', 'height']
+                      .filter(field => Math.abs(before[region][field] - sample[region][field]) > 1)
+                      .map(field => ({ phase: ['failed', 'loading', 'recovered'][index], region, field }))));
+                  if (moved.length) {
+                    (receipt.stableWorkspaceFailures ??= []).push({ locale, screen, mode: mode.name,
+                      before, failed, loading, after, moved, entries: await page.eval(() => window.fixtureLayoutShiftEntries()) });
+                    await captureAccess(page, `guided-workspace-geometry-${locale}-${screen}-${mode.name}`);
+                  }
+                  assert.deepEqual(moved, [], 'The admitted heading, reading area and footer stay in place through refresh failure and recovery.');
+                }
+                const refreshTiming = measurePracticeTiming(warmRefreshMs);
+                assert.ok(refreshTiming.p95Ms < 2000, 'Warm review Refresh p95 remains below two seconds.');
+                await nativeKey();
+                assert.equal(await page.eval(() => document.querySelector('[data-guided-workspace]').contains(document.activeElement)), true);
+                const shifts = await page.eval(() => window.fixtureLayoutShiftEntries());
+                const cls = maxSessionWindowCls(shifts);
+                if (cls > .1) {
+                  (receipt.stableWorkspaceFailures ??= []).push({ locale, screen, mode: mode.name, cls,
+                    before, failed, loading, after, entries: shifts });
+                  await captureAccess(page, `guided-workspace-cls-${locale}-${screen}-${mode.name}`);
+                }
+                assert.ok(cls <= .1, `${locale} ${mode.name}: max session-window CLS ${cls} exceeds .1. ${JSON.stringify(shifts)}`);
+                stableWorkspaceLayouts.push({ locale, screen, mode: mode.name, ...after, surface, cls, refreshTiming, delayedReadMs:650, errorRecovery:true,
+                  rawShiftSumIncludingRecentInput: shifts.reduce((sum, entry) => sum + entry.value, 0),
+                  entries: shifts, warmRefreshDisclosureRetained: true, refreshFocusRetained: true, nativeTab: true });
+                // Keep the existing compact check's closed-state assumptions intact.
+                if (await page.eval(selector => document.querySelector(selector).open, section)) await click(page, section + ' > summary');
+              } else stableWorkspaceLayouts.push({ locale, screen, mode: mode.name, ...initial, surface });
+              await captureAccess(page, `guided-stable-${screen}-${mode.name}-${locale}`);
+            }
+            await page.send('Emulation.setEmulatedMedia', { features: [] });
+            await page.eval(() => { document.documentElement.style.fontSize = ''; window.scrollTo(0, 0); });
+            await page.setViewport({ width: 390, height: 699, mobile: true });
+            await page.eval(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+          }
+
+          // Run during Documents after opening an existing business Add record dialog;
+          // it changes no receipt or file. Close via data-joint-add-close in finally.
+          async function checkWorkspaceDirectOpen() {
+            for (const [width,height] of [[1440,900],[390,844]]) {
+              await page.setViewport({width,height,mobile:width<700});
+              await current.goto(exact);
+              await ready('documents');
+              await page.eval(async()=> { await document.fonts.ready; await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))); });
+              await recordLayoutShifts(page,false,true);
+              await page.eval(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+              const entries=await page.eval(()=>window.fixtureLayoutShiftEntries());
+              const cls=maxSessionWindowCls(entries);
+              const measurement={locale,screen:'documents',mode:'warm-direct-open',viewport:[width,height],cls,entries};
+              (receipt.intakeDirectOpen??=[]).push(measurement);
+              assert.ok(cls<=.1,JSON.stringify(measurement));
+            }
+            await page.setViewport({width:390,height:699,mobile:true});
+          }
+          async function checkIntakeKeyboardFallback() {
+            await page.setViewport({ width: 390, height: 844, mobile: true });
+            const versions = await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].map(node => node.dataset.versionId));
+            const receivedClosed = await page.eval(() => Boolean(document.querySelector('[data-joint-received-groups]:not([open])')));
+            if (receivedClosed) await click(page, '[data-joint-received-groups-toggle]');
+            await click(page,'[data-photo-toggle]');
+            await waitFor(page,()=>document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying==='true');
+            await click(page, '[data-guided-add-record]');
+            await waitFor(page, () => Boolean(document.querySelector('[data-joint-caption]')));
+            await waitFor(page,()=>document.querySelector('[data-intake-chapter-artwork]').dataset.photoPlaying==='false');
+            await page.eval(() => document.querySelector('[data-joint-caption]').focus({ preventScroll: true }));
+            try {
+              await page.eval(() => {
+                Object.defineProperty(window.visualViewport, 'height', { configurable: true, value: 390 });
+                window.visualViewport.dispatchEvent(new Event('resize'));
+              });
+              await waitFor(page, () => document.querySelector('.client-account').hasAttribute('data-intake-in-flow'));
+              await page.eval(() => document.querySelector('[data-joint-caption]').scrollIntoView({ block: 'center' }));
+              const input = await page.eval(() => {
+                const box = document.querySelector('[data-joint-caption]').getBoundingClientRect();
+                return { top: box.top, bottom: box.bottom, viewportHeight: window.visualViewport.height,
+                  focused: document.activeElement.hasAttribute('data-joint-caption') };
+              });
+              assert.ok(input.top >= 0 && input.bottom <= input.viewportHeight + 1 && input.focused, JSON.stringify({locale,input}));
+              await nativeKey();
+              assert.equal(await page.eval(() => document.querySelector('[data-joint-add-dialog]').contains(document.activeElement)), true);
+              stableWorkspaceLayouts.push({ locale, screen: 'documents', mode: 'simulated-keyboard', ...input });
+            } finally {
+              await page.eval(() => { Reflect.deleteProperty(window.visualViewport, 'height'); window.visualViewport.dispatchEvent(new Event('resize')); });
+              await click(page, '[data-joint-add-close]');
+              if (receivedClosed) await click(page, '[data-joint-received-groups-toggle]');
+              await page.setViewport({ width: 390, height: 699, mobile: true });
+            }
+            assert.deepEqual(await page.eval(() => [...document.querySelectorAll('[data-joint-item]')].map(node => node.dataset.versionId)), versions);
+          }
+          const elapsed = started => Number(process.hrtime.bigint() - started) / 1e6;
+          const inspectCompact = async (screen, width, height) => {
+            if (screen === 'documents') await waitFor(page, () => Boolean(document.querySelector('[data-joint-received-groups]')));
+            await page.setViewport({ width, height, mobile: width < 700 });
+            await page.eval(async () => { window.scrollTo(0, 0); await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+            const layout = await page.eval(screen => {
+              const review = document.querySelector('[data-intake-review]');
+              const cards = [...document.querySelectorAll('[data-review-section]')];
+              const visibleRows = [...document.querySelectorAll('[data-joint-item]')].filter(node => node.checkVisibility());
+              return { screen, viewport: [innerWidth, innerHeight], horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+                receiptCollectionClosed: !document.querySelector('[data-joint-received-groups]')?.open,
+                receiptCollectionExists: Boolean(document.querySelector('[data-joint-received-groups]')),
+                receiptDetailsClosed: !document.querySelector('[data-joint-receipt-details][open]'),
+                notesClosed: !document.querySelector('[data-guided-review-notes]')?.open,
+                visibleReceiptRows: visibleRows.length,
+                cards: cards.map(node => ({ section: node.dataset.reviewSection, open: node.open,
+                  summaryHeight: node.querySelector('summary').getBoundingClientRect().height,
+                  summaryWidth: node.querySelector('summary').getBoundingClientRect().width })),
+                visibleAnswerRows: [...document.querySelectorAll('.intake-review-answers dd')].filter(node => node.checkVisibility()).length,
+                overviewHeight: document.querySelector('.intake-review-overview')?.getBoundingClientRect().height ?? null,
+                reviewHeight: review?.getBoundingClientRect().height ?? null,
+                columns: review ? getComputedStyle(document.querySelector('.intake-review-layout')).gridTemplateColumns.split(' ').length : null,
+              };
+            }, screen);
+            assert.equal(layout.horizontalOverflow, false, `${screen} fits ${width}px without sideways scrolling.`);
+            if (screen === 'documents') {
+              assert.equal(layout.receiptCollectionExists, true);
+              assert.equal(layout.receiptCollectionClosed, true);
+              assert.equal(layout.receiptDetailsClosed, true);
+              assert.equal(layout.notesClosed, true);
+              assert.equal(layout.visibleReceiptRows, 0, 'The initial checklist keeps successful receipt details folded.');
+            } else {
+              assert.equal(layout.cards.length, 4);
+              assert.equal(layout.cards.every(card => !card.open && card.summaryHeight >= 44 && card.summaryWidth >= 44), true);
+              assert.equal(layout.visibleAnswerRows, 0, 'The initial review does not show a long answer transcript.');
+              assert.ok(layout.overviewHeight <= 450, 'The four closed review cards form a compact overview.');
+              assert.ok(layout.reviewHeight <= height * 2, 'The initial review stays within two viewport heights.');
+              assert.equal(layout.columns, 1, 'Review cards stay together in the left work panel beside the photo.');
+            }
+            compactLayouts.push(layout);
+            await captureAccess(page, `guided-compact-${screen}-${width}-${locale}`);
+          };
+          const toggleReviewCard = async (section, keyboard = false) => {
+            const selector = `[data-review-section="${section}"]`;
+            const reads = model.reviewReads.length, saves = model.saveBodies.length;
+            const expected = await page.eval(selector => {
+              const details = document.querySelector(selector), summary = details.querySelector('summary');
+              window.guidedDisclosureResult = null;
+              const expected = !details.open;
+              summary.addEventListener('click', () => {
+                const started = performance.now();
+                details.addEventListener('toggle', () => requestAnimationFrame(() => requestAnimationFrame(() => {
+                  const content = details.querySelector('.intake-review-detail');
+                  window.guidedDisclosureResult = { ms: performance.now() - started, open: details.open,
+                    summaryVisible: summary.checkVisibility(), contentVisible: content.checkVisibility() };
+                })), { once: true });
+              }, { once: true });
+              return expected;
+            }, selector);
+            if (keyboard) {
+              await page.eval(selector => { const summary = document.querySelector(selector).querySelector('summary'); summary.focus(); summary.scrollIntoView({ block: 'center' }); }, selector);
+              const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+              await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...enter, text: '\r', unmodifiedText: '\r' });
+              await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+            } else await click(page, selector + ' > summary');
+            await waitFor(page, expected => window.guidedDisclosureResult?.open === expected
+              && window.guidedDisclosureResult.summaryVisible && window.guidedDisclosureResult.contentVisible === expected, expected);
+            const result = await page.eval(() => window.guidedDisclosureResult);
+            const disclosure=await page.eval(selector=>{
+              const details=document.querySelector(selector), summary=details.querySelector('summary');
+              return {name:details.name,openCount:[...document.querySelectorAll('details[open]')].filter(node=>node.name===details.name).length,
+                expandVisible:summary.querySelector('.intake-disclosure-expand')?.checkVisibility(),
+                collapseVisible:summary.querySelector('.intake-disclosure-collapse')?.checkVisibility(),
+                nestedActions:summary.querySelectorAll('button,a,input,select').length,height:summary.getBoundingClientRect().height};
+            },selector);
+            assert.ok(disclosure.name,'Exclusive Review sections have an instance-specific group name.');
+            assert.ok(disclosure.openCount<=1,'Opening a Review section closes its sibling.');
+            assert.equal(disclosure.nestedActions,0,'The whole summary is one native control.');
+            assert.ok(disclosure.height>=44);
+            assert.equal(disclosure.expandVisible,!expected); assert.equal(disclosure.collapseVisible,expected);
+            if (keyboard) assert.equal(await page.eval(selector => document.activeElement === document.querySelector(selector + ' > summary'), selector), true);
+            assert.equal(model.reviewReads.length, reads, 'Opening review details makes no hidden review read.');
+            assert.equal(model.saveBodies.length, saves, 'Opening review details does not save answers.');
+            return result.ms;
+          };
+          const ready = async name => {
+            await waitFor(page, ({ exact, name }) => location.pathname === exact
+              && document.querySelector(`[data-guided-intake-step="${name}"]`)?.checkVisibility(), { exact, name });
+            if (name === 'documents' || name === 'review') return;
+            const layout = await page.eval(() => {
+              const box = selector => { const { top, bottom, height } = document.querySelector(selector).getBoundingClientRect(); return { top, bottom, height }; };
+              const action = box('[data-guided-continue]');
+              return { continueInView: action.bottom <= (window.visualViewport?.height ?? innerHeight) + 1,
+                horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+                viewport: [innerWidth, innerHeight], visualHeight: window.visualViewport?.height, rootScroll: window.scrollY,
+                action, card: box('.guided-intake-card'), heading: box('#guided-intake-question'), navigation: box('.client-account-navigation') };
+            });
+            if (!layout.continueInView || layout.horizontalOverflow) {
+              (receipt.questionOverflow ??= []).push({ locale, step: name, ...layout });
+              await captureAccess(page, `guided-question-overflow-${locale}-${name.replaceAll(':', '-')}`);
+            }
+            assert.equal(layout.continueInView, true, `${name}: Continue fits the phone screen. ${JSON.stringify(layout)}`);
+            assert.equal(layout.horizontalOverflow, false, `${name}: The question fits the phone width.`);
+            questionLayouts.push({ step: name, ...layout });
+          };
+          const advance = async name => {
+            const saved = model.saveBodies.length;
+            const started = process.hrtime.bigint();
+            await click(page, next);
+            await ready(name);
+            (model.saveBodies.length > saved ? timings.saves : timings.unchangedSteps).push(elapsed(started));
+          };
+          const writeAnswer = async (selector, value) => {
+            await click(page, selector);
+            await page.eval(selector => document.querySelector(selector).select(), selector);
+            await page.send('Input.insertText', { text: String(value) });
+            await waitFor(page, ({ selector, value }) => document.querySelector(selector)?.value === value,
+              { selector, value: String(value) });
+          };
+          const writeBirthDate = async value => {
+            // Exercise the date field's React handler, not the operating system's date picker.
+            await page.eval(value => {
+              const input = document.querySelector('#intake-dependent-birth-date');
+              input.focus();
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+            }, value);
+            await waitFor(page, value => document.querySelector('#intake-dependent-birth-date')?.value === value, value);
+          };
+          const answerChoice = async (name, value, nextStep) => {
+            await click(page, `label:has(input[name="${name}"][value="${value}"])`);
+            await advance(nextStep);
+          };
+          const reopen = async name => {
+            await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), resume);
+            const saved = model.saveBodies.length;
+            const started = process.hrtime.bigint();
+            await click(page, resume);
+            await ready(name);
+            timings.resumes.push(elapsed(started));
+            assert.equal(model.saveBodies.length, saved, 'Resume does not save dependent answers a second time.');
+          };
+          const walkTo1099Forms = async () => {
+            if (model.state.answers.guided.business === 'yes') {
+              await advance('business-count');
+              for (const [index, business] of model.state.answers.guided.businesses.entries()) {
+                await advance(`business-name:${index}`);
+                const suffix = index ? ':' + index : '';
+                for (const step of ['business-activity', 'business-payment', 'business-1099', 'business-income-records',
+                  'business-expenses', ...(business.hasExpenses === 'yes' ? ['business-expense-records'] : [])]) await advance(step + suffix);
+              }
+            }
+            await advance('forms-1099');
+          };
+          const walkSavedIncome = async () => {
+            for (const step of ['wages', 'employer-count', 'employer-name:0', 'business']) await advance(step);
+            await walkTo1099Forms();
+            await advance('documents');
+          };
+
+          await current.goto(`/${locale}/dashboard`);
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), action);
+          await click(page, action);
+          await ready('filing');
+          await click(page, status('single'));
+          await advance('dependents');
+          await answerChoice('dependents', 'no', 'residence');
+          await choose(page, residence, 'CA');
+          await advance('wages');
+          await answerChoice('wages', 'yes', 'employer-count');
+          await writeAnswer('#intake-employer-count', 1);
+          await advance('employer-name:0');
+          await writeAnswer('#intake-employer-name', 'Example Market');
+          await advance('business');
+          await answerChoice('business', 'no', 'forms-1099');
+          await answerChoice('forms1099', 'no', 'documents');
+          const w2Bytes = businessRecordPdf('W-2 from Example Market',
+            ['Employee: Amina Example', 'Employer: Example Market', 'Box 1: 5000.00']);
+          const w2Path = path.join(root, 'household-example-w2.pdf');
+          await writeFile(w2Path, w2Bytes);
+          await moveJointStep(page, jointRequest('primary'), 'part', jointPart);
+          await choose(page, jointPart, 'whole');
+          await moveJointStep(page, jointContinue, 'file', jointFileInput);
+          await selectJointNativeFile(page, w2Path);
+          await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+          const uploadStarted = process.hrtime.bigint();
+          await click(page, jointSubmit);
+          await waitForJointStep(page, 'review', jointAddDocument);
+          const uploadMs = elapsed(uploadStarted);
+          const [w2Item] = structuredClone(jointCase.snapshot().items);
+          const w2Upload = model.calls.find(call => call.jointUpload).jointUpload;
+          const storedW2 = await jointCase.read(w2Upload.requestId);
+          assert.deepEqual(storedW2.bytes, w2Bytes);
+          const assertW2Preserved = async (visible = false, uploadCount = 1) => {
+            assert.deepEqual(jointCase.snapshot().items.filter(item => item.kind === 'w2'), [w2Item]);
+            assert.deepEqual(await jointCase.read(w2Upload.requestId), storedW2);
+            assert.equal(model.calls.filter(call => call.jointUpload).length, uploadCount, 'Saved files are not sent again while editing answers.');
+            assert.equal(model.createBodies.length, 1, 'Dependent edits and Resume retain the same case.');
+            if (visible) {
+              await openGuidedReceiptDetails(page, `[data-joint-item][data-version-id="${w2Item.versionId}"]`);
+              await waitFor(page, versionId => document.querySelector(
+                `[data-joint-step="review"] [data-joint-item][data-version-id="${versionId}"]`)?.checkVisibility(), w2Item.versionId);
+            }
+          };
+
+          await click(page, '[data-guided-edit]');
+          await ready('filing');
+          await advance('dependents');
+          await answerChoice('dependents', 'yes', 'dependent-count');
+          await writeAnswer('#intake-dependents', 2);
+          await advance('dependent-name:0');
+          const savesBeforeMissingName = model.saveBodies.length;
+          await click(page, next);
+          await waitFor(page, () => document.querySelector('#guided-intake-error')?.checkVisibility());
+          assert.equal(model.saveBodies.length, savesBeforeMissingName, 'A missing dependent name is blocked before save.');
+          assert.equal(await page.eval(() => document.querySelector('[data-guided-intake-step="dependent-name:0"]')?.checkVisibility()), true);
+          await writeAnswer('#intake-dependent-name', 'Maya Example');
+          await advance('dependent-relationship:0');
+          await choose(page, '#intake-dependent-relationship', 'child');
+          await advance('dependent-birth-date:0');
+          await writeBirthDate('2018-05-14');
+          await advance('dependent-months:0');
+          await writeAnswer('#intake-dependent-months', 12);
+          await advance('dependent-disability:0');
+          await answerChoice('dependentDisability', 'no', 'dependent-self-support:0');
+          await answerChoice('dependentSelfSupport', 'no', 'dependent-joint-return:0');
+          await answerChoice('dependentJointReturn', 'no', 'dependent-other-claimant:0');
+          await answerChoice('dependentOtherClaimant', 'no', 'dependent-name:1');
+          const afterFirstDependent = structuredClone(model.state.answers.guided.dependents);
+          assert.equal(afterFirstDependent.length, 2);
+          assert.equal(afterFirstDependent[0].name, 'Maya Example');
+          assert.equal(new Set(afterFirstDependent.map(row => row.id)).size, 2);
+          await reopen('dependent-name:1');
+          assert.deepEqual(model.state.answers.guided.dependents, afterFirstDependent);
+          await assertW2Preserved();
+
+          await writeAnswer('#intake-dependent-name', 'Noah Example');
+          await advance('dependent-relationship:1');
+          await choose(page, '#intake-dependent-relationship', 'child');
+          await advance('dependent-birth-date:1');
+          await writeBirthDate('2005-08-20');
+          await advance('dependent-months:1');
+          await writeAnswer('#intake-dependent-months', 8);
+          await advance('dependent-student:1');
+          const beforeStudentAnswer = structuredClone(model.state.answers.guided.dependents);
+          await reopen('dependent-student:1');
+          assert.deepEqual(model.state.answers.guided.dependents, beforeStudentAnswer);
+          await captureAccess(page, `guided-dependent-student-question-${locale}`);
+          await answerChoice('dependentStudent', 'yes', 'dependent-disability:1');
+          await answerChoice('dependentDisability', 'no', 'dependent-self-support:1');
+          await answerChoice('dependentSelfSupport', 'no', 'dependent-filer-support:1');
+          await answerChoice('dependentFilerSupport', 'yes', 'dependent-joint-return:1');
+          await answerChoice('dependentJointReturn', 'no', 'dependent-other-claimant:1');
+          await answerChoice('dependentOtherClaimant', 'unsure', 'residence');
+          await walkSavedIncome();
+          const dependentRows = [
+            { id: afterFirstDependent[0].id, name: 'Maya Example', relationship: 'child', birthDate: '2018-05-14',
+              monthsAtHome: 12, disabled: 'no', selfSupport: 'no', jointReturn: 'no', otherClaimant: 'no' },
+            { id: afterFirstDependent[1].id, name: 'Noah Example', relationship: 'child', birthDate: '2005-08-20',
+              monthsAtHome: 8, fullTimeStudent: 'yes', disabled: 'no', selfSupport: 'no', filerSupport: 'yes',
+              jointReturn: 'no', otherClaimant: 'unsure' },
+          ];
+          assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+          assert.equal(model.state.answers.dependentCount, 2);
+          await assertW2Preserved(true);
+          await openGuidedReviewNotes(page);
+          await waitFor(page, () => document.querySelector('[data-guided-dependent-review="tax-team-review"]')?.checkVisibility());
+          const savedAnswers = structuredClone(model.state.answers);
+          await reopen('documents');
+          assert.deepEqual(model.state.answers, savedAnswers);
+          const reloadStarted = process.hrtime.bigint();
+          await current.goto(exact);
+          await ready('documents');
+          const reloadMs = elapsed(reloadStarted);
+          assert.deepEqual(model.state.answers, savedAnswers);
+          await assertW2Preserved(true);
+          await captureAccess(page, `guided-dependent-details-${locale}`);
+
+          for (const value of ['no', 'unsure']) {
+            await click(page, '[data-guided-edit]');
+            await ready('filing');
+            await advance('dependents');
+            await answerChoice('dependents', value, 'residence');
+            assert.equal(model.state.answers.dependentCount, value === 'no' ? 0 : null);
+            assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+            assert.equal(await page.eval(() => Boolean(document.querySelector(
+              '[data-guided-intake-step="dependent-count"],[data-guided-intake-step^="dependent-name:"]'))), false);
+            await walkSavedIncome();
+            await assertW2Preserved(true);
+            assert.equal(await page.eval(() => Boolean(document.querySelector(
+              '[data-guided-dependent-review="tax-team-review"]'))), value === 'unsure');
+            await reopen('documents');
+            assert.equal(model.state.answers.guided.hasDependents, value);
+            assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+            await assertW2Preserved(true);
+          }
+          await click(page, '[data-guided-edit]');
+          await ready('filing');
+          await advance('dependents');
+          await answerChoice('dependents', 'yes', 'dependent-count');
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependents')?.value), '2');
+          const savesBeforeCountEdit = model.saveBodies.length;
+          await click(page, '#intake-dependents');
+          await page.eval(() => document.querySelector('#intake-dependents').select());
+          const backspace = { key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 };
+          await page.send('Input.dispatchKeyEvent', { type: 'keyDown', ...backspace });
+          await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...backspace });
+          await waitFor(page, () => document.querySelector('#intake-dependents')?.value === '');
+          assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+          await writeAnswer('#intake-dependents', 2);
+          await writeAnswer('#intake-dependents', 3);
+          await writeAnswer('#intake-dependents', 2);
+          assert.equal(model.saveBodies.length, savesBeforeCountEdit, 'Transient dependent counts are not saved.');
+          assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+          for (const [index] of dependentRows.entries()) {
+            for (const step of ['dependent-name', 'dependent-relationship', 'dependent-birth-date', 'dependent-months',
+              ...(index === 1 ? ['dependent-student'] : []), 'dependent-disability', 'dependent-self-support',
+              ...(index === 1 ? ['dependent-filer-support'] : []), 'dependent-joint-return', 'dependent-other-claimant']) {
+              await advance(`${step}:${index}`);
+            }
+          }
+          await advance('residence');
+          await walkSavedIncome();
+          assert.deepEqual(model.state.answers, savedAnswers);
+          await current.goto(exact);
+          await ready('documents');
+          assert.deepEqual(model.state.answers, savedAnswers);
+          await assertW2Preserved(true);
+
+          const editSecondBirthDate = async () => {
+            await click(page, '[data-guided-edit]');
+            await ready('filing');
+            await advance('dependents');
+            await advance('dependent-count');
+            for (const step of ['dependent-name:0', 'dependent-relationship:0', 'dependent-birth-date:0', 'dependent-months:0',
+              'dependent-disability:0', 'dependent-self-support:0', 'dependent-joint-return:0', 'dependent-other-claimant:0',
+              'dependent-name:1', 'dependent-relationship:1', 'dependent-birth-date:1']) await advance(step);
+          };
+          const finishSecondDependent = async () => {
+            for (const step of ['dependent-disability:1', 'dependent-self-support:1', 'dependent-filer-support:1',
+              'dependent-joint-return:1', 'dependent-other-claimant:1', 'residence']) await advance(step);
+            await walkSavedIncome();
+          };
+          await editSecondBirthDate();
+          await click(page, '#intake-dependent-birth-date-unsure');
+          await advance('dependent-months:1');
+          await click(page, '#intake-dependent-months-unsure');
+          await advance('dependent-student:1');
+          const uncertainRows = structuredClone(dependentRows);
+          uncertainRows[1].birthDate = 'unsure';
+          uncertainRows[1].monthsAtHome = 'unsure';
+          assert.deepEqual(model.state.answers.guided.dependents, uncertainRows);
+          await finishSecondDependent();
+          await reopen('documents');
+          assert.deepEqual(model.state.answers.guided.dependents, uncertainRows);
+          await assertW2Preserved(true);
+
+          await editSecondBirthDate();
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependent-birth-date-unsure')?.checked), true);
+          await click(page, '#intake-dependent-birth-date-unsure');
+          await writeBirthDate('2005-08-20');
+          await advance('dependent-months:1');
+          assert.equal(await page.eval(() => document.querySelector('#intake-dependent-months-unsure')?.checked), true);
+          await click(page, '#intake-dependent-months-unsure');
+          await writeAnswer('#intake-dependent-months', 0);
+          await advance('dependent-student:1');
+          assert.equal(model.state.answers.guided.dependents[1].monthsAtHome, 0, 'A dependent can live elsewhere for the whole year.');
+          await click(page, '[data-intake-activity] .account-action-row button[type="button"]');
+          await ready('dependent-months:1');
+          await writeAnswer('#intake-dependent-months', 13);
+          const savesBeforeInvalidMonths = model.saveBodies.length;
+          await click(page, next);
+          await waitFor(page, () => document.querySelector('#guided-intake-error')?.checkVisibility());
+          assert.equal(model.saveBodies.length, savesBeforeInvalidMonths, 'Thirteen months is blocked before save.');
+          assert.equal(model.state.answers.guided.dependents[1].monthsAtHome, 0);
+          await writeAnswer('#intake-dependent-months', 8);
+          await advance('dependent-student:1');
+          await finishSecondDependent();
+          assert.deepEqual(model.state.answers, savedAnswers);
+          await reopen('documents');
+          assert.deepEqual(model.state.answers, savedAnswers);
+          await assertW2Preserved(true);
+          const edit1099Answers = async (stopAtBusiness = false) => {
+            await click(page, '[data-guided-edit]');
+            await ready('filing');
+            await advance('dependents');
+            await advance('dependent-count');
+            for (const [index] of dependentRows.entries()) {
+              for (const step of ['dependent-name', 'dependent-relationship', 'dependent-birth-date', 'dependent-months',
+                ...(index === 1 ? ['dependent-student'] : []), 'dependent-disability', 'dependent-self-support',
+                ...(index === 1 ? ['dependent-filer-support'] : []), 'dependent-joint-return', 'dependent-other-claimant']) {
+                await advance(`${step}:${index}`);
+              }
+            }
+            for (const step of ['residence', 'wages', 'employer-count', 'employer-name:0', 'business']) await advance(step);
+            if (!stopAtBusiness) await walkTo1099Forms();
+          };
+          await edit1099Answers(true);
+          await answerChoice('business', 'yes', 'business-count');
+          await writeAnswer('#intake-business-count', 1);
+          await advance('business-name:0');
+          await writeAnswer('#intake-business-name', 'Weekend repair work');
+          await advance('business-activity');
+          await writeAnswer('#intake-business-activity', 'Small repairs after work');
+          await advance('business-payment');
+          await answerChoice('businessPayment', 'cash', 'business-1099');
+          await answerChoice('business1099', 'yes', 'business-income-records');
+          await answerChoice('businessIncomeRecords', 'no', 'business-expenses');
+          await answerChoice('businessExpenses', 'no', 'forms-1099');
+          const [savedBusiness] = structuredClone(model.state.answers.guided.businesses);
+          assert.equal(savedBusiness.name, 'Weekend repair work');
+          assert.equal(savedBusiness.incomeRecords, 'no');
+          assert.equal(savedBusiness.hasExpenses, 'no');
+          await answerChoice('forms1099', 'yes', 'forms-1099-count');
+          await writeAnswer('#intake-1099-count', 2);
+          await advance('form-1099-type:0');
+          const forms = [
+            { type: '1099-nec', payer: 'Example Community Services', businessId: savedBusiness.id,
+              caption: 'Example Community Services 1099-NEC' },
+            { type: '1099-k', payer: 'Example Payments', businessId: savedBusiness.id, purpose: 'business',
+              caption: 'Example Payments 1099-K' },
+          ];
+          for (const [index, form] of forms.entries()) {
+            await choose(page, '#intake-1099-type', form.type);
+            await advance(`form-1099-payer:${index}`);
+            await writeAnswer('#intake-1099-payer', form.payer);
+            await advance(`form-1099-business:${index}`);
+            await choose(page, '#intake-1099-business', form.businessId);
+            await advance(form.purpose ? `form-1099-purpose:${index}` : 'form-1099-type:1');
+            if (form.purpose) {
+              await choose(page, '#intake-1099-purpose', form.purpose);
+              await advance('documents');
+            }
+          }
+          const savedForms = structuredClone(model.state.answers.guided.forms1099);
+          assert.deepEqual(savedForms.map(form => {
+            const answers = { ...form }; delete answers.id; return answers;
+          }), forms.map(form => {
+            const answers = { ...form }; delete answers.caption; return answers;
+          }));
+          assert.equal(new Set(savedForms.map(form => form.id)).size, 2);
+          assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+          await openGuidedReviewNotes(page);
+          await waitFor(page, () => document.querySelector('[data-guided-1099-review="tax-team-review"]')?.checkVisibility());
+          const formFiles = [];
+          const formUploadTimes = [], formRetryTimes = [];
+          let pending1099;
+          for (const [index, form] of savedForms.entries()) {
+            const source = { type: 'form1099', id: form.id, record: '1099' };
+            const bytes = businessRecordPdf(`${form.type} from ${form.payer}`,
+              ['Recipient: Amina Example', 'Payer: ' + form.payer, 'Example payment: 200.00']);
+            const filePath = path.join(root, `example-${form.type}.pdf`);
+            await writeFile(filePath, bytes);
+            await moveJointStep(page, `[data-guided-add-1099="${form.id}"]`, 'caption', jointCaption);
+            await writeAnswer(jointCaption, forms[index].caption);
+            await moveJointStep(page, jointContinue, 'file', jointFileInput);
+            await selectJointNativeFile(page, filePath);
+            if (index === 1) {
+              await openJointPractice(page, 'file');
+              await click(page, '[data-joint-fail-once]');
+            }
+            await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+            const started = process.hrtime.bigint();
+            await click(page, jointSubmit);
+            await waitForJointStep(page, 'review', index === 1 ? '[data-joint-retry]' : '[data-joint-add-document]');
+            formUploadTimes.push(elapsed(started));
+            const request = model.calls.findLast(call => call.jointUpload).jointUpload;
+            assert.deepEqual(request.source, source);
+            if (index === 1) {
+              pending1099 = { source, bytes, request, failed: structuredClone(jointCase.snapshot().failedUpload) };
+              assert.deepEqual(pending1099.failed.source, source);
+            } else {
+              const item = jointCase.snapshot().items.find(item => item.source?.id === source.id);
+              const stored = await jointCase.read(request.requestId);
+              assert.deepEqual(stored.bytes, bytes);
+              assert.deepEqual(stored.source, source);
+              formFiles.push({ source, request, item: structuredClone(item), stored });
+            }
+          }
+          await reopen('documents');
+          assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+          assert.deepEqual(model.state.answers.guided.businesses, [savedBusiness]);
+          assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+          assert.deepEqual(jointCase.snapshot().failedUpload, pending1099.failed);
+          assert.equal(jointCase.snapshot().items.length, 2);
+          await assertW2Preserved(true, 3);
+          await current.goto(exact);
+          await ready('documents');
+          assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+          assert.deepEqual(model.state.answers.guided.businesses, [savedBusiness]);
+          const failedUploadReview = await model.handle({ url: publicOrigin + practiceIntakeReviewPath, method: 'POST',
+            headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'review', input: { taxFilingCaseId: guidedIntakeCaseId } }) });
+          assert.equal(failedUploadReview.status, 200);
+          assert.equal(failedUploadReview.value.data.gates.find(gate => gate.id === 'failed-upload').status, 'blocked');
+          const failedUploadSend = await model.handle({ url: publicOrigin + practiceIntakeReviewPath, method: 'POST',
+            headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'send-review', input: {
+              taxFilingCaseId: guidedIntakeCaseId, expectedRevision: failedUploadReview.value.data.revision,
+              reviewToken: failedUploadReview.value.data.reviewToken, requestId: randomUUID(), confirmed: true } }) });
+          assert.equal(failedUploadSend.status, 409);
+          assert.equal(model.reviewSubmissions.length, 0);
+          const activeFormAnswers = structuredClone(model.state.answers);
+          for (const active of [false, true]) {
+            const changed = await model.handle({ url: publicOrigin + '/api/account/intake', method: 'POST',
+              headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'save', input: {
+                taxFilingCaseId: guidedIntakeCaseId, expectedRevision: model.state.revision, requestId: randomUUID(),
+                answers: { ...activeFormAnswers, guided: { ...activeFormAnswers.guided, has1099Forms: active ? 'yes' : 'no' } } } }) });
+            assert.equal(changed.status, 200);
+            const changedReview = await model.handle({ url: publicOrigin + practiceIntakeReviewPath, method: 'POST',
+              headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'review', input: { taxFilingCaseId: guidedIntakeCaseId } }) });
+            assert.equal(changedReview.status, 200);
+            assert.equal(changedReview.value.data.gates.find(gate => gate.id === 'failed-upload').status, active ? 'blocked' : 'ready');
+            assert.deepEqual(changedReview.value.data.files, failedUploadReview.value.data.files);
+            assert.deepEqual(jointCase.snapshot().failedUpload, pending1099.failed, 'Removing a request keeps its interrupted attempt for restoration.');
+            if (!active) {
+              const inactiveRetry = await model.handle({ url: publicOrigin + practiceJointCasePath + '?caseId=' + guidedIntakeCaseId,
+                method: 'POST', headers: { origin: publicOrigin },
+                postData: JSON.stringify({ operation: 'retry-upload', requestId: pending1099.request.requestId }) });
+              assert.equal(inactiveRetry.status, 403);
+            }
+          }
+          await current.goto(exact);
+          await ready('documents');
+          const retrySelector = `[data-joint-failed][data-source-id="${pending1099.source.id}"] [data-joint-retry]`;
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), retrySelector);
+          const retry1099Started = process.hrtime.bigint();
+          await click(page, retrySelector);
+          await waitFor(page, () => !document.querySelector('[data-joint-failed]')
+            && document.querySelectorAll('[data-joint-step="review"] [data-joint-item]').length === 3);
+          formRetryTimes.push(elapsed(retry1099Started));
+          const retried1099 = jointCase.snapshot().items.find(item => item.source?.id === pending1099.source.id);
+          const retryStored = await jointCase.read(pending1099.request.requestId);
+          assert.deepEqual(retryStored.bytes, pending1099.bytes);
+          assert.deepEqual(retryStored.source, pending1099.source);
+          formFiles.push({ source: pending1099.source, request: pending1099.request, item: structuredClone(retried1099), stored: retryStored });
+          const repeat1099 = () => model.handle({ url: publicOrigin + practiceJointCasePath + '?caseId=' + guidedIntakeCaseId,
+            method: 'POST', headers: { origin: publicOrigin },
+            postData: JSON.stringify({ operation: 'retry-upload', requestId: pending1099.request.requestId }) });
+          const repeated1099 = await repeat1099();
+          assert.equal(repeated1099.status, 200);
+          assert.equal(repeated1099.value.receipt.versionId, retried1099.versionId);
+          const assert1099Files = async (history = false, total = 3) => {
+            assert.equal(jointCase.snapshot().items.length, total);
+            assert.equal(new Set(jointCase.snapshot().items.map(item => item.versionId)).size, total);
+            for (const { source, request, item, stored } of formFiles) {
+              assert.deepEqual(jointCase.snapshot().items.find(row => row.versionId === item.versionId), item);
+              assert.deepEqual(await jointCase.read(request.requestId), stored);
+              await openGuidedReceiptDetails(page,
+                `${history ? '[data-joint-receipt-history] ' : ''}[data-joint-item][data-source-id="${source.id}"][data-version-id="${item.versionId}"]`);
+            }
+            assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+            assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+            assert.deepEqual(model.state.answers.guided.businesses, [savedBusiness]);
+            await assertW2Preserved(true, total);
+          };
+          await reopen('documents');
+          await assert1099Files();
+          await current.goto(exact);
+          await ready('documents');
+          await assert1099Files();
+          for (const value of ['no', 'unsure']) {
+            await edit1099Answers();
+            await answerChoice('forms1099', value, 'documents');
+            assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+            assert.equal(await page.eval(() => Boolean(document.querySelector('[data-guided-add-1099]'))), false);
+            assert.equal((await repeat1099()).status, 403, 'A saved form is required before retrying its file.');
+            await assert1099Files(true);
+            await reopen('documents');
+            assert.equal(model.state.answers.guided.has1099Forms, value);
+            await assert1099Files(true);
+          }
+          await edit1099Answers();
+          await answerChoice('forms1099', 'yes', 'forms-1099-count');
+          const savesBefore1099CountEdit = model.saveBodies.length;
+          await writeAnswer('#intake-1099-count', 3);
+          await writeAnswer('#intake-1099-count', 2);
+          assert.equal(model.saveBodies.length, savesBefore1099CountEdit);
+          assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+          for (const step of ['form-1099-type:0', 'form-1099-payer:0', 'form-1099-business:0', 'form-1099-type:1',
+            'form-1099-payer:1', 'form-1099-business:1', 'form-1099-purpose:1', 'documents']) await advance(step);
+          assert.equal(model.saveBodies.length, savesBefore1099CountEdit, 'Unchanged nested form answers are not posted again.');
+          assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+          await assert1099Files();
+          await reopen('documents');
+          assert.deepEqual(model.state.answers.guided.forms1099, savedForms);
+          await inspectCompact('documents', 1440, 1000);
+          await inspectCompact('documents', 390, 699);
+          await assert1099Files();
+          await checkStableWorkspace('documents');
+          await checkIntakeKeyboardFallback();
+          await checkWorkspaceDirectOpen();
+          await captureAccess(page, `guided-dependent-1099-bundle-${locale}`);
+          const reviewRequest = input => model.handle({ url: publicOrigin + practiceIntakeReviewPath, method: 'POST',
+            headers: { origin: publicOrigin }, postData: JSON.stringify(input) });
+          const reviewReadTimes = [];
+          const openReview = async () => {
+            const started = process.hrtime.bigint();
+            await click(page, '[data-guided-review]');
+            await ready('review');
+            await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
+              && Boolean(document.querySelector('[data-review-file-version]')));
+            reviewReadTimes.push(elapsed(started));
+          };
+          await openReview();
+          const missingIncomeId = `business:${savedBusiness.id}:income`;
+          await waitFor(page, id => document.querySelector(`[data-review-missing="${id}"]`)?.checkVisibility(), missingIncomeId);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+          await inspectCompact('review', 1440, 1000);
+          await inspectCompact('review', 390, 699);
+          await checkStableWorkspace('review');
+          const visiblePendingGates = await page.eval(() => [...document.querySelectorAll('[data-review-gate]')]
+            .filter(node => node.dataset.reviewStatus !== 'ready').every(node => node.checkVisibility()));
+          assert.equal(visiblePendingGates, true, 'Pending checks stay visible while the detail cards are folded.');
+          const visibleAnswers = await openIntakeReviewAnswers(page);
+          const missingReview = structuredClone(model.reviewReads.at(-1));
+          assert.deepEqual(missingReview.answers, model.state.answers);
+          assert.deepEqual(missingReview.files.map(file => file.versionId).toSorted(), jointCase.snapshot().items.map(item => item.versionId).toSorted());
+          assert.ok(['Maya Example', 'Noah Example', 'Weekend repair work'].every(name =>
+            visibleAnswers.some(value => value.includes(name))));
+          const blockedSend = await reviewRequest({ operation: 'send-review', input: { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: missingReview.revision, reviewToken: missingReview.reviewToken, requestId: randomUUID(), confirmed: true } });
+          assert.equal(blockedSend.status, 409);
+          assert.equal(model.reviewSubmissions.length, 0);
+          await captureAccess(page, `guided-review-missing-income-${locale}`);
+          await click(page, '[data-review-documents]');
+          await ready('documents');
+          const incomeSource = { type: 'business', id: savedBusiness.id, record: 'income' };
+          const incomeBytes = businessRecordPdf('Weekend repair work income', ['Repair payments: 400.00', 'Cash received: 100.00']);
+          const incomePath = path.join(root, 'weekend-repair-income.pdf');
+          await writeFile(incomePath, incomeBytes);
+          const addIncome = `[data-guided-add-record="${savedBusiness.id}"][data-record="income"]`;
+          await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), addIncome);
+          await moveJointStep(page, addIncome, 'caption', jointCaption);
+          await writeAnswer(jointCaption, 'Weekend repair work income');
+          await moveJointStep(page, jointContinue, 'file', jointFileInput);
+          await selectJointNativeFile(page, incomePath);
+          await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+          await click(page, jointSubmit);
+          await waitForJointStep(page, 'review', '[data-joint-add-document]');
+          const incomeRequest = model.calls.findLast(call => call.jointUpload).jointUpload;
+          const incomeStored = await jointCase.read(incomeRequest.requestId);
+          assert.deepEqual(incomeStored.bytes, incomeBytes);
+          assert.deepEqual(incomeStored.source, incomeSource);
+          await assert1099Files(false, 4);
+          await openReview();
+          assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.disabled), true);
+          assert.equal(model.reviewReads.at(-1).gates.find(gate => gate.id === 'file-safety').status, 'pending');
+          const staleSend = await reviewRequest({ operation: 'send-review', input: { taxFilingCaseId: guidedIntakeCaseId,
+            expectedRevision: missingReview.revision, reviewToken: missingReview.reviewToken, requestId: randomUUID(), confirmed: true } });
+          assert.equal(staleSend.status, 409, 'Adding a file invalidates the earlier review token.');
+          await click(page, '[data-intake-review] details:has([data-review-practice-checks]) summary');
+          const checksStarted = process.hrtime.bigint();
+          await click(page, '[data-review-practice-checks]');
+          await waitFor(page, () => document.querySelector('[data-review-confirm]')?.matches(':enabled'));
+          const simulatedChecksMs = elapsed(checksStarted);
+          const checkedReview = structuredClone(model.reviewReads.at(-1));
+          assert.equal(checkedReview.gates.every(gate => gate.status === 'ready'), true);
+          assert.equal(checkedReview.requirements.every(requirement => requirement.status === 'complete'), true);
+          assert.equal(checkedReview.files.length, 4);
+          model.state.nextReviewFailure = 403;
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, () => document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
+            && Boolean(document.querySelector('[data-intake-review] [role="alert"]')));
+          assert.deepEqual(await page.eval(() => ({
+            current: document.querySelector('[data-intake-review]')?.dataset.reviewCurrent,
+            household: Boolean(document.querySelector('[data-review-section="household"]')),
+            files: document.querySelectorAll('[data-review-file-version]').length,
+            sendDisabled: document.querySelector('[data-review-send]')?.disabled,
+          })), { current: 'false', household: false, files: 0, sendDisabled: true },
+          'A denied refresh clears the previously admitted review and disables Send.');
+          await click(page, '[data-review-refresh]');
+          await waitFor(page, () => document.querySelector('[data-intake-review]')?.dataset.reviewCurrent === 'true'
+            && document.querySelector('[data-review-confirm]')?.matches(':enabled'));
+          assert.deepEqual(model.reviewReads.at(-1), checkedReview);
+          const unauthorizedViewer = model.state.viewer;
+          model.state.viewer = 'synthetic-client-b';
+          try {
+            assert.equal((await reviewRequest({ operation: 'send-review', input: { taxFilingCaseId: guidedIntakeCaseId,
+              expectedRevision: checkedReview.revision, reviewToken: checkedReview.reviewToken, requestId: randomUUID(), confirmed: true } })).status, 403);
+          } finally { model.state.viewer = unauthorizedViewer; }
+          assert.equal(model.reviewSubmissions.length, 0);
+          await page.send('Page.bringToFront');
+          await waitFor(page, () => document.visibilityState === 'visible'
+            && document.querySelector('[data-intake-review]')?.getAttribute('aria-busy') === 'false'
+            && document.querySelector('[data-review-confirm]')?.matches(':enabled'));
+          await click(page, '[data-review-confirm]');
+          for (let index = 0; index < 20; index++) {
+            disclosureTimes.push(await toggleReviewCard(['household', 'income', 'files', 'questions'][index % 4], index === 0));
+            assert.equal(await page.eval(() => document.querySelector('[data-review-confirm]')?.checked), true,
+              'Opening a detail card preserves the confirmation checkbox.');
+            assert.equal(await page.eval(() => document.querySelector('[data-review-send]')?.matches(':enabled')), true);
+          }
+          assert.equal(disclosureTimes.length, 20);
+          assert.ok(measurePracticeTiming(disclosureTimes).p95Ms < 2000, 'Warm disclosure p95 stays below two seconds.');
+          for (const section of ['household', 'income', 'files', 'questions']) {
+            if (await page.eval(section => document.querySelector(`[data-review-section="${section}"]`)?.open, section)) {
+              await click(page, `[data-review-section="${section}"] > summary`);
+            }
+          }
+          model.state.nextReviewSend = 'commit-unconfirmed';
+          const sendStarted = process.hrtime.bigint();
+          await click(page, '[data-review-send]');
+          await waitFor(page, () => document.querySelector('[data-review-retry]')?.matches(':enabled'));
+          const unconfirmedSendMs = elapsed(sendStarted);
+          const committed = structuredClone(model.reviewSubmissions[0]);
+          assert.equal(model.reviewSubmissions.length, 1);
+          assert.deepEqual(committed.review.answers.guided.dependents, dependentRows);
+          assert.deepEqual(committed.review.files, checkedReview.files);
+          const retainedSend = structuredClone(model.reviewSendBodies.at(-1));
+          const pendingConfirmation = await page.eval(() => ({ checked: document.querySelector('[data-review-confirm]')?.checked,
+            disabled: document.querySelector('[data-review-confirm]')?.disabled }));
+          await toggleReviewCard('household', true);
+          await toggleReviewCard('household', true);
+          assert.deepEqual(await page.eval(() => ({ checked: document.querySelector('[data-review-confirm]')?.checked,
+            disabled: document.querySelector('[data-review-confirm]')?.disabled })), pendingConfirmation);
+          assert.equal(await page.eval(() => document.querySelector('[data-review-retry]')?.matches(':enabled')), true);
+          assert.deepEqual(model.reviewSendBodies.at(-1), retainedSend);
+          assert.equal(model.reviewSubmissions.length, 1, 'Disclosures leave the pending Send intent unchanged.');
+          const confirmedRetryStarted = process.hrtime.bigint();
+          await click(page, '[data-review-retry]');
+          await waitFor(page, id => document.querySelector(`[data-review-confirmation="${id}"]`)?.checkVisibility(), committed.confirmation.id);
+          const confirmedRetryMs = elapsed(confirmedRetryStarted);
+          const sendRetryMs = elapsed(sendStarted);
+          assert.deepEqual(model.reviewSendBodies.slice(-2), [retainedSend, retainedSend]);
+          assert.equal(model.reviewSubmissions.length, 1);
+          assert.equal(committed.confirmation.mode, 'local-rehearsal');
+          assert.equal(committed.confirmation.caseStatus, 'DRAFT');
+          assert.equal((await reviewRequest({ operation: 'send-review', input: { ...retainedSend, requestId: randomUUID() } })).status, 409,
+            'A second request key cannot create another submission for the same review.');
+          await captureAccess(page, `guided-review-sent-${locale}`);
+          await reopen('documents');
+          await assert1099Files(false, 4);
+          assert.deepEqual(await jointCase.read(incomeRequest.requestId), incomeStored);
+          await openReview();
+          await waitFor(page, id => document.querySelector(`[data-review-confirmation="${id}"]`)?.checkVisibility(), committed.confirmation.id);
+          await current.goto(exact);
+          await ready('documents');
+          await assert1099Files(false, 4);
+          await openReview();
+          await waitFor(page, id => document.querySelector(`[data-review-confirmation="${id}"]`)?.checkVisibility(), committed.confirmation.id);
+          assert.deepEqual(model.reviewSubmissions, [committed]);
+          const changedAnswers = structuredClone(model.state.answers);
+          changedAnswers.guided.businesses[0].name = 'Weekend repair work updated';
+          const changedDraft = await model.handle({ url: publicOrigin + '/api/account/intake', method: 'POST',
+            headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'save', input: {
+              taxFilingCaseId: guidedIntakeCaseId, expectedRevision: model.state.revision, requestId: randomUUID(), answers: changedAnswers } }) });
+          assert.equal(changedDraft.status, 200);
+          const originalReplay = await reviewRequest({ operation: 'send-review', input: retainedSend });
+          assert.equal(originalReplay.status, 200);
+          assert.deepEqual(originalReplay.value.data.confirmation, committed.confirmation);
+          assert.deepEqual(model.reviewSubmissions, [committed], 'Later draft edits cannot change the submitted snapshot.');
+          const condensedPageRetries = [];
+          const publishedFiles = async items => {
+            const files = [];
+            for (const requestId of new Set(model.calls.filter(call => call.jointUpload).map(call => call.jointUpload.requestId))) {
+              let stored;
+              try { stored = await jointCase.read(requestId); } catch { continue; }
+              if (items.some(item => item.versionId === stored.receipt.versionId)) files.push({ requestId, stored });
+            }
+            assert.equal(files.length, items.length, 'Every retained receipt still resolves to its original stored file.');
+            return files;
+          };
+          const closeReceiptDetails = async () => {
+            const rows=await page.eval(()=>[...document.querySelectorAll('[data-guided-intake-step="documents"] [data-joint-receipt-details][open]')]
+              .map((node,index)=>{node.dataset.fixtureCloseReceipt=String(index);return index;}));
+            assert.ok(rows.length<=128,'Receipt closing stays bounded by the supported document groups.');
+            try {
+              for(const index of rows) {
+                const details=`[data-fixture-close-receipt="${index}"]`;
+                // An exclusive sibling may have hidden this still-open child. Make
+                // its ancestors visible before using the native summary to close it.
+                await openGuidedReceiptDetails(page,details);
+                await click(page,details+' > summary');
+                await waitFor(page,selector=>!document.querySelector(selector).open,details);
+              }
+              assert.equal(await page.eval(()=>document.querySelectorAll('[data-guided-intake-step="documents"] [data-joint-receipt-details][open]').length),0);
+              const collection = '[data-joint-received-groups][open] > [data-joint-received-groups-toggle]';
+              if (await page.eval(selector => Boolean(document.querySelector(selector)), collection)) await click(page, collection);
+            } finally {
+              await page.eval(()=>document.querySelectorAll('[data-fixture-close-receipt]').forEach(node=>node.removeAttribute('data-fixture-close-receipt')));
+            }
+          };
+          for (const [width, height] of [[1440, 1000], [390, 699]]) {
+            const earlierItems = structuredClone(jointCase.snapshot().items);
+            const earlierFiles = await publishedFiles(earlierItems);
+            assert.equal(earlierItems.length, width === 1440 ? 4 : 6);
+            const employer = { id: randomUUID(), name: width === 1440 ? 'Example Desktop Employer' : 'Example Phone Employer' };
+            const answers = structuredClone(model.state.answers);
+            answers.guided.employers.push(employer);
+            const prepared = await model.handle({ url: publicOrigin + '/api/account/intake', method: 'POST',
+              headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'save', input: {
+                taxFilingCaseId: guidedIntakeCaseId, expectedRevision: model.state.revision, requestId: randomUUID(), answers } }) });
+            assert.equal(prepared.status, 200);
+            await page.setViewport({ width, height, mobile: width < 700 });
+            await current.goto(exact);
+            await page.send('Page.bringToFront');
+            await waitFor(page, () => document.visibilityState === 'visible');
+            await ready('documents');
+            const add = `[data-guided-add-employer="${employer.id}"]`;
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), add);
+            assert.deepEqual(model.state.answers, answers);
+            const source = { type: 'employer', id: employer.id, record: 'w2' };
+            const sourceItems = () => jointCase.snapshot().items.filter(item => item.source?.id === employer.id);
+            const assertRetained = async (items, files) => {
+              for (const item of items) assert.deepEqual(jointCase.snapshot().items.find(row => row.versionId === item.versionId), item);
+              for (const { requestId, stored } of files) assert.deepEqual(await jointCase.read(requestId), stored);
+              assert.deepEqual(model.state.answers, answers);
+              assert.deepEqual(model.state.answers.guided.dependents, dependentRows);
+              assert.deepEqual(model.reviewSubmissions, [committed]);
+            };
+            const sendPhotoPage = (part, failOnce = false) => sendGuidedPhotoPage(page, model, employer.id, part, failOnce);
+            const first = await sendPhotoPage('page-1');
+            const [firstItem] = structuredClone(sourceItems());
+            const firstStored = await jointCase.read(first.request.requestId);
+            assert.deepEqual(firstStored.bytes, first.bytes);
+            assert.deepEqual([firstItem.kind, firstItem.owner, firstItem.uploadedBy, firstItem.formNumber, firstItem.part], ['w2', 'primary', 'primary', 1, 'page-1']);
+            assert.deepEqual(firstItem.source, source);
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)?.closest('[data-joint-received-groups]')), add), false);
+            await assertRetained(earlierItems, earlierFiles);
+            await captureAccess(page, `guided-condensed-w2-partial-${width}-${locale}`);
+            const failed = await sendPhotoPage('page-2', true);
+            assert.notEqual(failed.request.sha256, first.request.sha256);
+            const previousItems = [...earlierItems, firstItem];
+            const previousFiles = [...earlierFiles, { requestId: first.request.requestId, stored: firstStored }];
+            assert.deepEqual(jointCase.snapshot().items, previousItems);
+            assert.deepEqual(jointCase.snapshot().failedUpload.source, source);
+            assert.equal(jointCase.snapshot().failedUpload.part, 'page-2');
+            await assert.rejects(() => jointCase.read(failed.request.requestId), { code: 'ENOENT' });
+            const reloadStarted = process.hrtime.bigint();
+            await current.goto(exact);
+            await ready('documents');
+            const retry = `[data-joint-failed][data-request-id="${failed.request.requestId}"] [data-joint-retry]`;
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled') && document.querySelector(selector).checkVisibility(), retry);
+            const pageReloadMs = elapsed(reloadStarted);
+            const reopenStarted = process.hrtime.bigint();
+            await reopen('documents');
+            await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled') && document.querySelector(selector).checkVisibility(), retry);
+            const dashboardResumeMs = elapsed(reopenStarted);
+            await assertRetained(previousItems, previousFiles);
+            assert.equal(jointCase.snapshot().items.length, earlierItems.length + 1);
+            assert.equal(await page.eval(() => document.querySelector('[data-joint-received-groups]')?.open), false);
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)?.closest('[data-joint-received-groups]')), retry), false);
+            assert.equal(await page.eval(selector => {
+              const node = document.querySelector(selector); return !node || node.disabled;
+            }, add), true, 'The interrupted W-2 offers Retry before another upload to that same request.');
+            await page.eval(selector => document.querySelector(selector).closest('[data-joint-failed]').scrollIntoView({ block: 'center' }), retry);
+            const bounds = await page.eval(({ retry }) => ({ viewport: [innerWidth, innerHeight],
+              horizontalOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+              controls: [retry].map(selector => { const node = document.querySelector(selector), box = node.getBoundingClientRect();
+                return { selector, visible: node.checkVisibility(), width: box.width, height: box.height,
+                  inViewport: box.top >= 0 && box.bottom <= innerHeight, top: box.top, bottom: box.bottom }; }) }), { add, retry });
+            assert.equal(bounds.horizontalOverflow, false);
+            assert.equal(bounds.controls.every(control => control.visible && control.width >= 44 && control.height >= 44), true);
+            assert.equal(bounds.controls.every(control => control.inViewport), true, 'Page 2 retry fits while the failed card is in view.');
+            await captureAccess(page, `guided-condensed-w2-page2-failed-${width}-${locale}`);
+            for (const item of previousItems) {
+              await openGuidedReceiptDetails(page, `[data-joint-item][data-version-id="${item.versionId}"]`);
+            }
+            await closeReceiptDetails();
+            const beforeRetry = model.calls.length, uploadsBeforeRetry = model.calls.filter(call => call.jointUpload).length;
+            const retryStarted = process.hrtime.bigint();
+            await click(page, retry);
+            await waitFor(page, count => !document.querySelector('[data-joint-failed]')
+              && document.querySelectorAll('[data-joint-item]').length === count, earlierItems.length + 2);
+            const retryMs = elapsed(retryStarted);
+            assert.deepEqual(model.calls.slice(beforeRetry).filter(call => call.path === practiceJointCasePath && call.method === 'POST')
+              .map(call => [call.operation, call.status]), [['retry-upload', 200]]);
+            assert.equal(model.calls.filter(call => call.jointUpload).length, uploadsBeforeRetry);
+            const secondItem = structuredClone(sourceItems().find(item => item.part === 'page-2'));
+            const secondStored = await jointCase.read(failed.request.requestId);
+            assert.deepEqual(secondStored.bytes, failed.bytes);
+            assert.deepEqual(secondStored.source, source);
+            assert.deepEqual([secondItem.owner, secondItem.uploadedBy, secondItem.formNumber, secondItem.part], ['primary', 'primary', 1, 'page-2']);
+            assert.deepEqual(sourceItems().map(item => item.part).toSorted(), ['page-1', 'page-2']);
+            await assertRetained(previousItems, previousFiles);
+            const completedItems = structuredClone(jointCase.snapshot().items);
+            const repeat = await model.handle({ url: publicOrigin + practiceJointCasePath + '?caseId=' + guidedIntakeCaseId,
+              method: 'POST', headers: { origin: publicOrigin }, postData: JSON.stringify({ operation: 'retry-upload', requestId: failed.request.requestId }) });
+            assert.equal(repeat.status, 200);
+            assert.deepEqual(repeat.value.receipt, secondItem.receipt);
+            assert.deepEqual(jointCase.snapshot().items, completedItems);
+            assert.equal(new Set(completedItems.map(item => item.versionId)).size, earlierItems.length + 2);
+            await reopen('documents');
+            await waitFor(page, selector => Boolean(document.querySelector(selector)?.closest('[data-joint-received-groups]')), add);
+            assert.equal(await page.eval(() => document.querySelector('[data-joint-received-groups]')?.open), false);
+            await assertRetained(completedItems, [...previousFiles, { requestId: failed.request.requestId, stored: secondStored }]);
+            for (const item of completedItems) {
+              await openGuidedReceiptDetails(page, `[data-joint-item][data-version-id="${item.versionId}"]`);
+            }
+            await closeReceiptDetails();
+            await captureAccess(page, `guided-condensed-w2-page2-restored-${width}-${locale}`);
+            condensedPageRetries.push({ locale, viewport: [width, height], employer, source, owner: 'primary', uploadedBy: 'primary',
+              photos: [first.photo, failed.photo], earlierReceipts: earlierItems.length, finalReceipts: completedItems.length,
+              pageOneVersionId: firstItem.versionId, pageTwoVersionId: secondItem.versionId,
+              earlierFilesAndReceiptsUnchanged: true, partialAndRetryOutsideReceived: true, completedW2InsideReceived: true,
+              exactPhotoBytesPreserved: true, duplicateReceipts: 0, plannedUploadFailures: 1, uiRetryAttempts: 1, idempotenceReplays: 1,
+              bounds, timing: { pageOneSendMs: first.sendMs, interruptedPageTwoSendMs: failed.sendMs,
+                reloadMs: pageReloadMs, dashboardResumeMs, pageTwoRetryMs: retryMs } });
+          }
+          receipt.flows.push({ name: 'Two dependents resume their answers and earlier W-2 through No and Not sure changes',
+            locale, viewport: [390, 699], dependents: dependentRows, missingNameBlockedBeforeSave: true,
+            youngerChildSkipsStudentAndFilerSupport: true, adultChildAnswersStudentAndFilerSupport: true,
+            intermediateResumePreserved: true, finalReloadPreserved: true, noAndUnsureSkipDetails: true,
+            restoredPriorDependentIds: true, taxTeamReviewRequired: true, originalW2ReceiptPreserved: true,
+            originalW2BytesPreserved: true, duplicateUploads: 0, failures: 0,
+            transientCountEditsPreserveRows: true, unknownBirthDateAndMonthsResume: true,
+            unknownBirthDateKeepsStudentAndFilerQuestions: true, zeroMonthsAccepted: true, thirteenMonthsBlockedBeforeSave: true,
+            questionLayouts,
+            compactUi: { layouts: compactLayouts, disclosures: measurePracticeTiming(disclosureTimes),
+              keyboardSummaryFocusPreserved: true, confirmationCheckboxPreserved: true, pendingSendIntentPreserved: true },
+            condensedPageRetries,
+            forms1099: { forms: savedForms, receipts: formFiles.map(({ source, item }) => ({ source, versionId: item.versionId })),
+              business: savedBusiness, bothFormsKeepExactBusinessAssociation: true, missingIncomeRecordsDoNotBlockUpload: true,
+              resumeAndReloadPreserved: true, failedFileOnlyRetried: true, idempotentRetry: true,
+              noAndUnsureKeepReceiptHistory: true, inactiveSourceRetryDenied: true, countEditsPreserveFormIds: true,
+              unchangedNestedAnswersSkipSave: true, plannedUploadFailures: 1,
+              timing: { uploadAttempts: measurePracticeTiming(formUploadTimes), retry: measurePracticeTiming(formRetryTimes) } },
+            dateInputHandlerChecked: true, nativeDatePickerNotTested: true,
+            reviewAndSend: { missingIncomeBlocksSend: true, failedUploadBlocksSend: true, inactiveFailureDoesNotBlock: true,
+              restoringSourceRestoresFailure: true, changedFilesInvalidateToken: true, unrelatedViewerDenied: true,
+              simulatedChecksOnly: true, lostResponseRetriedWithSameIntent: true, immutableSubmittedSnapshot: true,
+              reopenAndReloadKeepConfirmation: true, fourOriginalReceiptsPreserved: true, confirmation: committed.confirmation,
+              stableWorkspaceLayouts,
+              timing: { reviewReads: measurePracticeTiming(reviewReadTimes), simulatedChecksMs, unconfirmedSendMs,
+                confirmedRetryMs, sendAndExplicitRetryMs: sendRetryMs } },
+            timing: { warmSaves: measurePracticeTiming(timings.saves), unchangedSteps: measurePracticeTiming(timings.unchangedSteps),
+              warmResumes: measurePracticeTiming(timings.resumes), uploadMs, reloadMs } });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    }
+
+    async function practiceJointChecklistReview() {
+      const retry = '[data-joint-retry]';
+      const sample = '[data-joint-load-sample]';
+      const addFile = '[data-joint-add-file]';
+      const navigation = '.account-masthead .client-account-navigation';
+      const brand = '.account-masthead [data-jambo-finance-logo]';
+      const themeButton = '.account-masthead button.account-theme-button';
+      const languagePicker = '.account-masthead .account-locale-select';
+      const draft = `[data-dashboard-draft="${jointChecklistCaseId}"]`;
+      const attempts = model => model.calls.filter(call => call.path === practiceJointCasePath && call.jointUpload);
+      const elapsed = start => Number(process.hrtime.bigint() - start) / 1e6;
+
+      for (const locale of ['en', 'sw']) {
+        const root = await mkdtemp(path.join(output, 'joint-checklist-test-'));
+        let current;
+        try {
+          const jointCase = await createPracticeJointCase(root, jointChecklistCaseId);
+          current = await scenario('light', 390, 844, undefined, jointCase);
+          const { page, model } = current;
+          await page.setViewport({ width: 390, height: 844, mobile: true });
+          const ready = (actor = 'primary') => waitFor(page, actor =>
+            document.querySelector(`[data-joint-actor="${actor}"][aria-pressed="true"]`)?.matches(':enabled'), actor);
+          async function switchActor(actor) {
+            await openJointPractice(page, 'review');
+            await click(page, `[data-joint-actor="${actor}"]`);
+            await ready(actor);
+          }
+          const rows = () => page.eval(() => [...document.querySelectorAll('[data-joint-item]')]
+            .map(({ dataset }) => [dataset.kind, dataset.owner, dataset.uploader, Number(dataset.formNumber),
+              dataset.part, dataset.versionId, dataset.contentType]));
+          const row = ({ kind, owner, uploadedBy, formNumber, part, versionId, contentType }) =>
+            [kind, owner, uploadedBy, formNumber, part, versionId, contentType];
+          const post = operation => model.handle({ url: publicOrigin + practiceJointCasePath, method: 'POST',
+            headers: { origin: publicOrigin }, postData: JSON.stringify(operation) });
+          const cameraButton = '[data-joint-camera-button]';
+          const cameraInput = '[data-joint-camera-input]';
+          const cameraLaunch = '[data-joint-camera-launch]';
+          const cameraSample = '[data-joint-camera-sample]';
+          const cameraChooseFile = '[data-joint-camera-choose-file]';
+          const cameraHint = '[data-joint-camera-hint]';
+          const cameraHintContent = '[data-joint-camera-hint-content]';
+          const cameraRetake = '[data-joint-retake]';
+          const photoPreview = '[data-joint-photo-preview]';
+          const previewDialog = '[data-joint-preview-dialog]';
+          const addDialog = '[data-joint-add-dialog]';
+          const addClose = '[data-joint-add-close]';
+          const links = ['/dashboard', '/account', '/account/support', '/about', '/blog'].map(href => `/${locale}${href}`);
+          const mastheadControls = [brand, themeButton, languagePicker];
+          const navigationControls = [...mastheadControls,
+            ...links.map(href => `${navigation} a[href="${href}"]`)];
+          const mobileNavigation = [];
+
+          async function verifyOneLineNavigation(viewport) {
+            const result = await page.eval(({ navigation, links }) => {
+              const nav = document.querySelector(navigation);
+              const items = [...nav.querySelectorAll('a')];
+              const first = items[0];
+              const last = items.at(-1);
+              const style = getComputedStyle(nav);
+              const boxes = items.map(item => item.getBoundingClientRect());
+              const fullLabels = items.every(item => getComputedStyle(item).whiteSpace === 'nowrap'
+                && item.scrollWidth <= item.clientWidth + 1);
+              const overflow = nav.scrollWidth > nav.clientWidth + 1;
+              const scrollY = window.scrollY;
+              last.focus();
+              const navBox = nav.getBoundingClientRect();
+              const finalLink = last.getBoundingClientRect();
+              const lastReachable = last === document.activeElement && finalLink.right <= navBox.right + 1
+                && finalLink.left >= navBox.left - 1 && window.scrollY === scrollY;
+              first.focus({ preventScroll: true });
+              nav.scrollLeft = 0;
+              first.blur();
+              return { linksInOrder: items.every((item, index) => item.getAttribute('href') === links[index]) && items.length === links.length,
+                singleRow: style.flexWrap === 'nowrap' && boxes.every(rect => Math.abs(rect.top - boxes[0].top) < 1),
+                fullLabels, overflow, contained: document.documentElement.scrollWidth === window.innerWidth,
+                lastReachable, tapTargets: boxes.every(rect => rect.height >= 44 && rect.width >= 44) };
+            }, { navigation, links });
+            const checks = { ...result };
+            delete checks.overflow;
+            assert.ok(Object.values(checks).every(Boolean), `${locale} ${viewport.join('×')} navigation: ${JSON.stringify(result)}`);
+            mobileNavigation.push({ viewport, ...result });
+          }
+
+          const admission = deferred(), snapshot = deferred();
+          const loadingFrame = ['.account-masthead', '.account-back-link', '.account-session', '.account-content'];
+          const positions = async () => Object.fromEntries(Object.entries((await accessGeometry(page, loadingFrame)).boxes)
+            .map(([selector, rect]) => [selector, rect.slice(0, 3)]));
+          let loadingShift;
+          try {
+            model.state.draftOpenGate = admission;
+            model.state.jointSnapshotGate = snapshot;
+            await current.goto(jointChecklistRoute(locale));
+            await accessSkeleton(page, 'intake', '[data-joint-case]', locale);
+            assert.deepEqual(await page.eval(() => {
+              const placeholder = document.querySelector('[data-account-skeleton="intake"]');
+              return [getComputedStyle(placeholder.querySelector('.account-sheet')).display,
+                placeholder.getBoundingClientRect().top - placeholder.parentElement.getBoundingClientRect().top];
+            }), ['none', 0]);
+            const initialFrame = await positions();
+            await recordLayoutShifts(page);
+            admission.resolve();
+            await waitFor(page, () => document.querySelector('[data-joint-checklist-loading]')?.getBoundingClientRect().height > 0
+              && !document.querySelector('[data-account-skeleton],[data-joint-item],[data-joint-add-document]'));
+            assert.deepEqual(await positions(), initialFrame);
+            snapshot.resolve();
+            await assertJointStartingChecklist(page, locale, [390, 844]);
+            assert.deepEqual(await positions(), initialFrame);
+            loadingShift = (await layoutShifts(page)).reduce((sum, shift) => sum + shift, 0);
+            assert.ok(loadingShift < 0.01, `The checklist loading handoff shifted by ${loadingShift}.`);
+          } finally {
+            admission.resolve();
+            snapshot.resolve();
+            model.state.draftOpenGate = null;
+            model.state.jointSnapshotGate = null;
+          }
+
+          async function verifyNativeCameraLaunch(cameraPage) {
+            const control = await cameraPage.eval(({ cameraLaunch, cameraInput, fileInput }) => {
+              const button = document.querySelector(cameraLaunch);
+              const camera = document.querySelector(cameraInput);
+              const regular = document.querySelector(fileInput);
+              const activated = [];
+              function observePicker(event) {
+                if (event.target !== camera && event.target !== regular) return;
+                event.preventDefault();
+                activated.push(event.target === camera ? 'camera' : 'file');
+              }
+              document.addEventListener('click', observePicker, true);
+              try {
+                button.click();
+              } finally {
+                document.removeEventListener('click', observePicker, true);
+              }
+              return {
+                isButton: button.matches('button[type="button"]:enabled'),
+                label: button.textContent.trim(),
+                captureInputHidden: !camera.checkVisibility(),
+                fileInput: camera.type,
+                capture: camera.getAttribute('capture'),
+                activated,
+              };
+            }, { cameraLaunch, cameraInput, fileInput: jointFileInput });
+            assert.deepEqual(control, {
+              isButton: true,
+              label: locale === 'en' ? 'Open camera' : 'Fungua kamera',
+              captureInputHidden: true,
+              fileInput: 'file',
+              capture: 'environment',
+              activated: ['camera'],
+            });
+          }
+
+          async function pressEscape(targetPage) {
+            const escapeKey = { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 };
+            await targetPage.send('Input.dispatchKeyEvent', { type: 'keyDown', ...escapeKey });
+            await targetPage.send('Input.dispatchKeyEvent', { type: 'keyUp', ...escapeKey });
+          }
+
+          const addOverlays = [];
+          async function verifyAddDialog(targetPage, viewport, { phone, theme = 'light', attempts = 2 }) {
+            const triggers = { w2: jointRequest('primary'), anotherDocument: jointAddDocument };
+            const checklist = ['#practice-joint-checklist', '[data-joint-form][data-owner="primary"]',
+              '[data-joint-form][data-owner="spouse"]', ...Object.values(triggers)];
+            const warmOpen = {};
+            async function activate(point) {
+              if (phone) {
+                await targetPage.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+                await targetPage.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+              } else {
+                await targetPage.send('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...point });
+                await targetPage.send('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...point });
+              }
+            }
+            async function activateControl(selector) {
+              const point = await targetPage.eval(selector => {
+                const node = document.querySelector(selector);
+                const box = node?.getBoundingClientRect();
+                if (!box?.width || !box.height || node.matches(':disabled')) return null;
+                const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+                return node.contains(document.elementFromPoint(point.x, point.y)) ? point : null;
+              }, selector);
+              assert.ok(point, `${selector} must be usable without scrolling at ${viewport.join('×')}.`);
+              await activate(point);
+            }
+            const initial = await accessGeometry(targetPage, checklist);
+            assert.equal(initial.scroll, 0, 'The demo starts at the top of the checklist page.');
+            for (const [action, trigger] of Object.entries(triggers)) {
+              const [step, input] = action === 'w2' ? ['part', jointPart] : ['document', jointKind];
+              const samples = [];
+              for (let run = 0; run < attempts; run++) {
+                const started = process.hrtime.bigint();
+                await activateControl(trigger);
+                await waitForJointStep(targetPage, step, `${addDialog} ${input}`);
+                await waitFor(targetPage, selector => {
+                  const control = document.querySelector(selector);
+                  if (!control?.matches(':enabled')) return false;
+                  const { x, y, width, height } = control.getBoundingClientRect();
+                  return width > 0 && height > 0 && control.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+                }, `${addDialog} ${input}`);
+                samples.push(elapsed(started));
+
+                if (run === 0) {
+                  const panel = await targetPage.eval(({ addDialog, addClose, input }) => {
+                    const content = document.querySelector(addDialog);
+                    const bounds = content.getBoundingClientRect();
+                    const screen = window.visualViewport;
+                    const heading = document.getElementById(content.getAttribute('aria-labelledby'));
+                    const field = content.querySelector(input);
+                    const close = content.querySelector(addClose);
+                    const shade = document.elementFromPoint(4, 8);
+                    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+                    return { role: content.getAttribute('role'), labelled: Boolean(heading?.textContent.trim()),
+                      focusInside: content.contains(document.activeElement), shadedBackdrop: Boolean(shade?.matches('.joint-add-backdrop')
+                        && getComputedStyle(shade).backgroundColor !== 'rgba(0, 0, 0, 0)'),
+                      sheetAtBottom: Math.abs(bounds.bottom - screen.offsetTop - screen.height) < 1
+                        && Math.abs(bounds.left - screen.offsetLeft) < 1
+                        && Math.abs(bounds.right - screen.offsetLeft - screen.width) < 1 && bounds.top > screen.offsetTop,
+                      centered: Math.abs(bounds.left + bounds.width / 2 - screen.offsetLeft - screen.width / 2) < 1
+                        && Math.abs(bounds.top + bounds.height / 2 - screen.offsetTop - screen.height / 2) < 1
+                        && Math.abs(bounds.width - Math.min(32.5 * rem, screen.width - 2 * rem)) < 1,
+                      headingSize: Number.parseFloat(getComputedStyle(heading).fontSize),
+                      fieldSize: Number.parseFloat(getComputedStyle(field).fontSize),
+                      controlSize: Math.min(field.getBoundingClientRect().height, close.getBoundingClientRect().width,
+                        close.getBoundingClientRect().height),
+                    };
+                  }, { addDialog, addClose, input });
+                  assert.deepEqual([panel.role, panel.labelled, panel.focusInside, panel.shadedBackdrop], ['dialog', true, true, true]);
+                  assert.equal(phone ? panel.sheetAtBottom : panel.centered, true, `${action} opens a ${phone ? 'bottom sheet' : 'centered modal'}.`);
+                  assert.ok(panel.headingSize >= 22 && panel.fieldSize >= 16 && panel.controlSize >= 44,
+                    `${action} uses the roomier type and controls: ${JSON.stringify(panel)}`);
+                  await assertJointControlViewport(targetPage, locale, viewport, step, [addDialog, `${addDialog} ${input}`, `${addDialog} ${addClose}`]);
+                  assert.deepEqual(await accessGeometry(targetPage, checklist), initial, `${action} moved the checklist when it opened.`);
+                  await activate({ x: 4, y: 8 });
+                  await waitForJointStep(targetPage, step, `${addDialog} ${input}`);
+                  assert.deepEqual(await accessGeometry(targetPage, checklist), initial, `${action} moved the checklist after an outside press.`);
+                  await captureAccess(targetPage, `practice-joint-add-${viewport[0]}-${theme}-${locale}-${action}`);
+                  await pressEscape(targetPage);
+                } else {
+                  await activateControl(`${addDialog} ${addClose}`);
+                }
+
+                await waitForJointStep(targetPage, 'review', trigger);
+                await waitFor(targetPage, ({ addDialog, trigger }) => !document.querySelector(addDialog)
+                  && document.querySelector(trigger) === document.activeElement, { addDialog, trigger });
+                if (run < 2) assert.deepEqual(await accessGeometry(targetPage, checklist), initial,
+                  `${action} moved the checklist when it closed.`);
+              }
+              warmOpen[action] = measurePracticeTiming(samples);
+            }
+            addOverlays.push({ viewport, theme, surface: phone ? 'bottom sheet' : 'centered modal',
+              openingAndClosingKeepChecklistInPlace: true, outsidePressKeptOpen: true, escapeAndCloseRestoreFocus: true, warmOpen });
+          }
+
+          async function verifyCameraHint(cameraPage) {
+            await click(cameraPage, cameraHint);
+            await waitFor(cameraPage, ({ cameraHint, cameraHintContent }) =>
+              document.querySelector(cameraHint)?.getAttribute('aria-expanded') === 'true'
+              && document.querySelector(cameraHintContent)?.checkVisibility(), { cameraHint, cameraHintContent });
+            await pressEscape(cameraPage);
+            await waitFor(cameraPage, ({ cameraHint, cameraHintContent }) =>
+              document.querySelector(cameraHint)?.getAttribute('aria-expanded') === 'false'
+              && !document.querySelector(cameraHintContent)?.checkVisibility()
+              && document.activeElement === document.querySelector(cameraHint), { cameraHint, cameraHintContent });
+          }
+
+          async function verifyPhotoTips(tipsPage) {
+            const previous = '[data-joint-tip-previous]';
+            const next = '[data-joint-tip-next]';
+            const position = () => tipsPage.eval(({ previous, next }) => {
+              const panel = document.querySelector('details[data-joint-photo-tips][open]');
+              const controls = [previous, next].map(selector => panel?.querySelector(selector));
+              return {
+                visibleTips: [...panel?.querySelectorAll('[data-joint-photo-tip]') ?? []]
+                  .filter(tip => tip.checkVisibility({ contentVisibilityAuto: true, visibilityProperty: true }))
+                  .map(tip => tip.dataset.jointPhotoTip),
+                count: panel?.querySelector('[data-joint-tip-count]')?.textContent.trim(),
+                enabled: controls.map(control => Boolean(control?.matches(':enabled'))),
+              };
+            }, { previous, next });
+            const start = await position();
+            assert.deepEqual([start.visibleTips, start.enabled], [['w2'], [false, true]]);
+            assert.ok(start.count, 'The open photo tips show the current position.');
+
+            await click(tipsPage, next);
+            const middle = await position();
+            assert.deepEqual([middle.visibleTips, middle.enabled], [['pages'], [true, true]]);
+            assert.notEqual(middle.count, start.count);
+
+            await click(tipsPage, next);
+            const end = await position();
+            assert.deepEqual([end.visibleTips, end.enabled], [['quality'], [true, false]]);
+            assert.notEqual(end.count, middle.count);
+
+            await click(tipsPage, previous);
+            assert.deepEqual(await position(), middle);
+            await click(tipsPage, previous);
+            assert.deepEqual(await position(), start);
+          }
+
+          const stepControls = {
+            review: [jointRequest('primary'), jointAddDocument],
+            document: [jointKind, jointBack, jointContinue],
+            owner: [jointOwner, jointBack, jointContinue],
+            form: [jointForm, jointBack, jointContinue],
+            part: [jointPart, jointBack, jointContinue],
+            caption: [jointCaption, jointBack, jointContinue],
+            file: [jointFileInput, cameraButton, jointBack, jointFileNext],
+            camera: [cameraLaunch, cameraSample, cameraChooseFile, cameraHint, jointBack],
+            confirm: [photoPreview, jointBack, jointSubmit],
+          };
+
+          async function verifyPhoneSurface(phonePage, selector) {
+            const edges = await phonePage.eval(selector => {
+              const rect = document.querySelector(selector)?.getBoundingClientRect();
+              const viewport = window.visualViewport;
+              if (!rect || !viewport) return null;
+              return [rect.top - viewport.offsetTop, rect.left - viewport.offsetLeft,
+                rect.right - (viewport.offsetLeft + viewport.width), rect.bottom - (viewport.offsetTop + viewport.height)];
+            }, selector);
+            assert.ok(edges && edges.every(edge => Math.abs(edge) < 1),
+              `${locale} ${selector} should fill the phone viewport. Edge offsets: ${edges}.`);
+          }
+
+          async function verifyMobileSteps(width, height) {
+            await page.setViewport({ width, height, mobile: true });
+            await current.goto(jointChecklistRoute(locale));
+            const uploadsBefore = attempts(model).length;
+            async function visible(step) {
+              await waitForJointStep(page, step, step === 'confirm' ? jointSubmit : stepControls[step][0]);
+              const controls = step === 'confirm' ? stepControls.confirm.map(selector => `${previewDialog} ${selector}`)
+                : stepControls[step];
+              await assertJointControlViewport(page, locale, [width, height], step, controls);
+              if (step === 'camera') await verifyPhoneSurface(page, '[data-joint-step="camera"]');
+              if (step === 'confirm') await verifyPhoneSurface(page, previewDialog);
+            }
+            async function advance(action, step) {
+              // Leave the browser where the app placed it. The test must not scroll controls into the frame.
+              await page.eval(selector => document.querySelector(selector).click(), action);
+              await visible(step);
+            }
+            await assertJointStartingChecklist(page, locale, [width, height]);
+            await assertJointControlViewport(page, locale, [width, height], 'mobile Account navigation',
+              [...mastheadControls, navigation, `${brand} > span`]);
+            await verifyOneLineNavigation([width, height]);
+            assert.equal(await page.eval(selector =>
+              document.querySelector(`${selector} [aria-current="location"]`)?.getAttribute('href'), navigation), links[0]);
+            assert.ok(await page.eval(() => window.navigator.maxTouchPoints > 0), 'Chromium touch emulation is active.');
+            await assertJointRequestedActions(page, ['primary']);
+            assert.deepEqual(await rows(), []);
+            await captureAccess(page, `practice-joint-initial-${width}-${locale}`);
+            await verifyAddDialog(page, [width, height], { phone: true, attempts: 20 });
+            await advance(jointRequest('primary'), 'part');
+            await advance(jointContinue, 'file');
+            await advance(cameraButton, 'camera');
+            await verifyNativeCameraLaunch(page);
+            await verifyCameraHint(page);
+            await captureAccess(page, `practice-joint-camera-${width}-${locale}`);
+            await advance(cameraChooseFile, 'file');
+
+            await selectJointNativeFile(page, path.join(scannerDemo, 'photos', 'clean.jpg'));
+            await waitFor(page, selector => document.querySelector(selector)?.files.length === 1, jointFileInput);
+            await advance(jointFileNext, 'confirm');
+            await advance(jointBack, 'file');
+            await waitFor(page, selector => document.querySelector(selector)?.files[0]?.name === 'clean.jpg', jointFileInput);
+            await advance(jointFileNext, 'confirm');
+            await advance(jointBack, 'file');
+            await advance(jointBack, 'part');
+            await advance(jointBack, 'review');
+            assert.deepEqual(await rows(), []);
+            await advance(jointAddDocument, 'document');
+            await advance(jointContinue, 'owner');
+            await advance(jointContinue, 'form');
+            await advance(jointBack, 'owner');
+            await advance(jointBack, 'document');
+            await page.eval(selector => {
+              const select = document.querySelector(selector);
+              select.value = 'support';
+              select.dispatchEvent(new Event('change', { bubbles: true }));
+            }, jointKind);
+            await advance(jointContinue, 'owner');
+            await advance(jointContinue, 'caption');
+            await advance(jointBack, 'owner');
+            await advance(jointBack, 'document');
+            await advance(jointBack, 'review');
+            await verifyPhotoTips(page);
+
+            // Checking or replacing a photo must not send it before the client confirms.
+            await advance(jointRequest('primary'), 'part');
+            await advance(jointContinue, 'file');
+            await advance(cameraButton, 'camera');
+            await advance(cameraSample, 'confirm');
+            await assertJointControlViewport(page, locale, [width, height], 'camera confirmation',
+              [...stepControls.confirm, cameraRetake].map(selector => `${previewDialog} ${selector}`));
+            const previewSource = () => page.eval(selector => document.querySelector(selector)?.src, photoPreview);
+            const original = await previewSource();
+            assert.ok(original?.startsWith('blob:'));
+            await advance(cameraRetake, 'camera');
+            await advance(jointBack, 'confirm');
+            assert.equal(await previewSource(), original);
+            await advance(cameraRetake, 'camera');
+            await advance(cameraSample, 'confirm');
+            const replacement = await previewSource();
+            assert.ok(replacement?.startsWith('blob:'));
+            assert.notEqual(replacement, original);
+            assert.equal(attempts(model).length, uploadsBefore);
+            assert.deepEqual(jointCase.snapshot().items, []);
+
+            await click(page, jointSubmit);
+            await waitForJointStep(page, 'review', jointAddDocument);
+            const sent = attempts(model).slice(uploadsBefore);
+            assert.equal(sent.length, 1);
+            assert.equal(sent[0].status, 200);
+            const [item] = jointCase.snapshot().items;
+            assert.deepEqual(await rows(), [row(item)]);
+            const stored = await verifyStored(sent[0].jointUpload, item.receipt);
+            assert.equal(stored.contentType, 'image/jpeg');
+            await resetJointPractice(page);
+          }
+          for (const [width, height] of jointMobileProfiles) await verifyMobileSteps(width, height);
+
+          // The two Add buttons are available together when the spouse has given permission.
+          for (const operation of [{ operation: 'switch-actor', actor: 'spouse' }, { operation: 'set-on-behalf', allowed: true },
+            { operation: 'switch-actor', actor: 'primary' }]) assert.equal((await post(operation)).status, 200);
+          for (const [width, height] of [[390, 699], [393, 704]]) {
+            await page.setViewport({ width, height, mobile: true });
+            await current.goto(jointChecklistRoute(locale));
+            await assertJointStartingChecklist(page, locale, [width, height]);
+            await assertJointRequestedActions(page, ['primary', 'spouse']);
+            await verifyOneLineNavigation([width, height]);
+            await assertJointControlViewport(page, locale, [width, height], 'Window Light with both Add buttons',
+              [jointRequest('primary'), jointRequest('spouse'), '[data-joint-photo-tips][open]', '[data-joint-tip-next]']);
+            assert.equal(await page.eval(() => window.scrollY), 0);
+            await captureAccess(page, `practice-joint-window-light-${width}-${locale}`);
+          }
+          await resetJointPractice(page);
+          await page.setViewport({ width: 390, height: 844, mobile: true });
+
+          async function verifyDesktopFrame() {
+            const viewport = [1440, 900];
+            const [width, height] = viewport;
+            const desktopCase = await createPracticeJointCase(path.join(root, 'desktop'), jointChecklistCaseId);
+            const desktop = await scenario('light', width, height, undefined, desktopCase);
+            const desktopPage = desktop.page;
+            const heading = '[data-joint-case] > .account-heading > h1#practice-joint-step-title';
+            try {
+              await desktop.goto(jointChecklistRoute(locale));
+              const surfaces = [];
+              for (const theme of ['light', 'dark']) {
+                await waitFor(desktopPage, theme => document.documentElement.dataset.theme === theme, theme);
+                await assertJointStartingChecklist(desktopPage, locale, viewport);
+                await assertJointControlViewport(desktopPage, locale, viewport, 'desktop frame', [
+                  heading, ...navigationControls,
+                ]);
+                const frame = await desktopPage.eval(({ brand, heading, navigation }) => {
+                  const title = document.querySelector(heading);
+                  const sheet = title.parentElement.nextElementSibling;
+                  const layout = sheet?.querySelector('[data-joint-review-layout]');
+                  const panels = [...(layout?.children ?? [])];
+                  const [checklist, tips] = panels.map(panel => panel.getBoundingClientRect());
+                  const panelStyles = panels.map(panel => getComputedStyle(panel));
+                  const account = title.closest('.client-account');
+                  const caseScene = title.closest('[data-joint-case]');
+                  const backdrop = getComputedStyle(caseScene, '::before');
+                  const logo = document.querySelector(brand);
+                  return {
+                    visibleHeadings: [...document.querySelectorAll('main h1')].filter(item => item.checkVisibility())
+                      .map(item => item.id),
+                    separateSheet: sheet?.matches('.account-sheet')
+                      && Boolean(sheet.querySelector('[data-joint-step="review"]'))
+                      && title.getBoundingClientRect().bottom <= sheet.getBoundingClientRect().top,
+                    twoPanels: panels.length === 2 && panels[0].matches('[data-joint-checklist-column]')
+                      && panels[1].matches('details[data-joint-photo-tips][open]'),
+                    reviewWidth: layout?.getBoundingClientRect().width,
+                    alignedPanels: Boolean(checklist && tips && checklist.right < tips.left
+                      && checklist.width > tips.width && checklist.top < tips.top && Math.abs(checklist.bottom - tips.bottom) < 1),
+                    roundedPanels: panelStyles.every(style => Number.parseFloat(style.borderTopLeftRadius) > 0),
+                    panelSurfaces: panelStyles.map(style => style.backgroundColor),
+                    panelFilters: panelStyles.map(style => style.backdropFilter),
+                    sheetSurface: getComputedStyle(sheet).backgroundColor,
+                    mastheadSurface: getComputedStyle(document.querySelector('.account-masthead')).backgroundColor,
+                    rootSurface: getComputedStyle(account).backgroundColor,
+                    backdropWidth: Number.parseFloat(backdrop.width),
+                    sceneWidth: caseScene.getBoundingClientRect().width,
+                    hasHouseholdPhoto: backdrop.backgroundImage.includes('household.jpg'),
+                    colorScheme: getComputedStyle(document.documentElement).colorScheme,
+                    brandHref: logo.getAttribute('href'),
+                    brandText: logo.textContent.trim(),
+                    navLinks: [...document.querySelectorAll(`${navigation} a`)].map(link => link.getAttribute('href')),
+                    currentLink: document.querySelector(`${navigation} [aria-current="location"]`)?.getAttribute('href'),
+                  };
+                }, { brand, heading, navigation });
+                assert.deepEqual(frame.visibleHeadings, ['practice-joint-step-title']);
+                assert.equal(frame.separateSheet, true);
+                assert.equal(frame.sheetSurface, 'rgba(0, 0, 0, 0)');
+                assert.equal(frame.twoPanels, true);
+                assert.ok(frame.reviewWidth >= 960, 'The extra-large desktop review uses the wider panel layout.');
+                assert.equal(frame.alignedPanels, true);
+                assert.equal(frame.roundedPanels, true);
+                assert.equal(frame.hasHouseholdPhoto, true);
+                assert.ok(frame.backdropWidth > frame.sceneWidth / 2 && frame.backdropWidth < frame.sceneWidth * .7);
+                const [checklistSurface, tipsSurface] = frame.panelSurfaces;
+                assert.equal(checklistSurface, tipsSurface);
+                assert.notEqual(checklistSurface, frame.sheetSurface);
+                assert.notEqual(checklistSurface, frame.rootSurface);
+                assert.equal(checklistSurface, frame.mastheadSurface);
+                assert.deepEqual(frame.panelFilters, ['none', 'none']);
+                assert.equal(frame.colorScheme, theme);
+                assert.equal(frame.brandHref, `/${locale}`);
+                assert.equal(frame.brandText, 'Jambo Finance');
+                assert.deepEqual(frame.navLinks, links);
+                assert.equal(frame.currentLink, links[0]);
+                surfaces.push(checklistSurface);
+                await captureAccess(desktopPage, `practice-joint-desktop-${locale}-${theme}`);
+                await verifyAddDialog(desktopPage, viewport, { phone: false, theme, attempts: theme === 'light' ? 20 : 2 });
+
+                await moveJointStep(desktopPage, jointRequest('primary'), 'part', jointPart);
+                await moveJointStep(desktopPage, jointContinue, 'file', cameraButton);
+                await assertJointControlViewport(desktopPage, locale, viewport, 'desktop file', stepControls.file);
+                await moveJointStep(desktopPage, cameraButton, 'camera', cameraLaunch);
+                await assertJointControlViewport(desktopPage, locale, viewport, 'desktop camera', stepControls.camera);
+                await verifyNativeCameraLaunch(desktopPage);
+                await moveJointStep(desktopPage, jointBack, 'file', jointFileInput);
+
+                await selectJointNativeFile(desktopPage, path.join(scannerDemo, 'photos', 'clean.jpg'));
+                await moveJointStep(desktopPage, jointFileNext, 'confirm', jointSubmit);
+                await assertJointControlViewport(desktopPage, locale, viewport, 'desktop file review',
+                  [previewDialog, ...stepControls.confirm.map(selector => `${previewDialog} ${selector}`)]);
+                const opened = await desktopPage.eval(({ previewDialog, photoPreview }) => {
+                  const dialog = document.querySelector(previewDialog);
+                  const rect = dialog.getBoundingClientRect();
+                  return {
+                    role: dialog.getAttribute('role'),
+                    title: document.getElementById(dialog.getAttribute('aria-labelledby'))?.textContent.trim(),
+                    focusInside: dialog.contains(document.activeElement),
+                    width: rect.width, height: rect.height,
+                    source: dialog.querySelector(photoPreview)?.src,
+                  };
+                }, { previewDialog, photoPreview });
+                assert.equal(opened.role, 'dialog');
+                assert.ok(opened.title && opened.focusInside && opened.source?.startsWith('blob:'));
+                assert.ok(opened.width < width && opened.height < height, 'Desktop preview is a bounded dialog.');
+                await captureAccess(desktopPage, `practice-joint-desktop-preview-${locale}-${theme}`);
+                await pressEscape(desktopPage);
+                await waitForJointStep(desktopPage, 'file', jointFileNext);
+                await waitFor(desktopPage, ({ previewDialog, jointFileNext, jointFileInput }) =>
+                  !document.querySelector(previewDialog)?.checkVisibility()
+                  && document.activeElement?.matches(jointFileNext)
+                  && document.querySelector(jointFileInput)?.files[0]?.name === 'clean.jpg',
+                { previewDialog, jointFileNext, jointFileInput });
+                await moveJointStep(desktopPage, jointFileNext, 'confirm', jointSubmit);
+                assert.equal(await desktopPage.eval(selector => document.querySelector(selector)?.src,
+                  `${previewDialog} ${photoPreview}`), opened.source);
+                await moveJointStep(desktopPage, `${previewDialog} ${jointBack}`, 'file', jointFileInput);
+
+                await moveJointStep(desktopPage, jointBack, 'part', jointPart);
+                await moveJointStep(desktopPage, jointBack, 'review', jointRequest('primary'));
+                if (theme === 'light') await click(desktopPage, themeButton);
+              }
+              assert.notEqual(surfaces[0], surfaces[1]);
+              assert.equal(attempts(desktop.model).length, 0);
+            } finally {
+              await desktop.close();
+            }
+          }
+
+          const documentToFile = [];
+          async function upload({ kind = 'w2', owner = 'primary', formNumber = 1, part = 'whole', format = 'image',
+            failOnce = false, sameFormShortcut = false } = {}) {
+            if (sameFormShortcut) {
+              await waitForJointStep(page, 'review', addFile);
+              await moveJointStep(page, addFile, 'part', jointPart);
+              assert.equal(await page.eval(selector => document.querySelector(selector)?.value, jointPart), part);
+            } else {
+              await openJointDocumentStep(page, kind, owner, formNumber);
+              if (kind === 'w2') {
+                await choose(page, jointPart, part);
+              } else {
+                await click(page, jointCaption);
+                await page.send('Input.insertText', { text: locale === 'en' ? 'Practice case support note' : 'Maelezo ya faili la mfano' });
+              }
+            }
+            const stepStarted = process.hrtime.bigint();
+            await moveJointStep(page, jointContinue, 'file', jointFileInput);
+            if (!sameFormShortcut) documentToFile.push(elapsed(stepStarted));
+            if (sameFormShortcut && part === 'page-2') {
+              const firstPage = jointCase.snapshot().items.find(item =>
+                item.kind === kind && item.owner === owner && item.formNumber === formNumber && item.part === 'page-1');
+              assert.ok(firstPage, 'The mock case retains the first page before adding page 2.');
+              assert.equal(await page.eval(({ jointFileInput, versionId }) => {
+                const step = document.querySelector('[data-joint-step="file"]');
+                const receipt = step?.querySelector(`[data-joint-item][data-part="page-1"][data-version-id="${versionId}"]`);
+                return Boolean(step?.querySelector(jointFileInput)?.checkVisibility() && receipt?.checkVisibility());
+              }, { jointFileInput, versionId: firstPage.versionId }), true,
+              'The saved page 1 receipt stays on the same screen as the page 2 upload controls.');
+            }
+            await openJointPractice(page, 'file');
+            if (kind === 'w2' && part === 'whole') await choose(page, '[data-joint-sample-format]', format);
+            await click(page, sample);
+            if (failOnce) {
+              const armed = await page.eval(() => {
+                const control = document.querySelector('[data-joint-fail-once]');
+                if (!control || control.disabled) return false;
+                if (!control.checked) control.click();
+                return control.checked;
+              });
+              assert.equal(armed, true, 'The practice interruption is selected before sending.');
+            }
+            await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+            if (kind === 'w2' && part === 'whole' && format === 'pdf') {
+              assert.ok(await page.eval(() => document.querySelector('[data-joint-open-pdf]')?.href.startsWith('blob:')),
+                'The selected PDF can be opened before sending.');
+            }
+            await waitFor(page, async selector => {
+              await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+              const button = document.querySelector(selector);
+              if (!button || button.disabled) return false;
+              const box = button.getBoundingClientRect();
+              return button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+            }, `${previewDialog} ${jointSubmit}`);
+            const before = attempts(model).length;
+            const previousVersions = jointCase.snapshot().items.map(item => item.versionId);
+            const started = process.hrtime.bigint();
+            await click(page, jointSubmit);
+            if (failOnce) {
+              await waitFor(page, selector => document.querySelector(selector)?.matches(':enabled'), retry);
+            } else {
+              await waitFor(page, versions => [...document.querySelectorAll('[data-joint-item]')]
+                .some(item => !versions.includes(item.dataset.versionId)), previousVersions);
+            }
+            const duration = elapsed(started);
+            await waitForJointStep(page, 'review', failOnce ? retry : jointAddDocument);
+            const saved = attempts(model).slice(before);
+            assert.equal(saved.length, 1);
+            assert.equal(saved[0].status, failOnce ? 503 : 200);
+            return { ...saved[0].jointUpload, duration };
+          }
+
+          async function leaveAndReopen(failedRequestId) {
+            await click(page, `.client-account-navigation a[href="/${locale}/dashboard"]`);
+            await waitFor(page, ({ locale, draft }) => location.pathname === `/${locale}/dashboard`
+              && document.querySelector(draft)?.matches(':enabled'), { locale, draft });
+            const started = process.hrtime.bigint();
+            await click(page, draft);
+            await waitForJointStep(page, 'review', failedRequestId ? retry : jointAddDocument);
+            const duration = elapsed(started);
+            if (failedRequestId) {
+              assert.equal(await page.eval(() => document.querySelector('[data-joint-failed]')?.dataset.requestId), failedRequestId);
+            }
+            assert.equal(await page.eval(() => location.pathname), jointChecklistRoute(locale));
+            assert.equal(await page.eval(selector => Boolean(document.querySelector(selector)), jointBasicIntake), false);
+            await assertJointPracticeClosed(page, ['[data-joint-actor="primary"]', '[data-joint-reset]']);
+            return duration;
+          }
+
+          async function verifyStored(attempt, expected) {
+            const file = await jointCase.read(attempt.requestId);
+            assert.equal(file.caseId, jointChecklistCaseId);
+            assert.equal(file.bytes.length, attempt.sizeBytes);
+            assert.equal(file.receipt.sha256, attempt.sha256);
+            assert.equal(createHash('sha256').update(file.bytes).digest('hex'), attempt.sha256);
+            if (expected) assert.deepEqual(file.receipt, expected);
+            return file;
+          }
+
+          async function retryOnly(failed, previous) {
+            const startCall = model.calls.length;
+            const started = process.hrtime.bigint();
+            await click(page, `[data-joint-failed][data-request-id="${failed.requestId}"] ${retry}`);
+            await waitFor(page, count => !document.querySelector('[data-joint-failed]')
+              && document.querySelectorAll('[data-joint-item]').length === count, previous.length + 1);
+            const duration = elapsed(started);
+            assert.deepEqual(model.calls.slice(startCall).filter(call => call.path === practiceJointCasePath && call.method === 'POST')
+              .map(({ operation, status }) => [operation, status]), [['retry-upload', 200]]);
+            const after = jointCase.snapshot().items;
+            assert.deepEqual(after.filter(item => previous.some(old => old.versionId === item.versionId)), previous);
+            const added = after.find(item => !previous.some(old => old.versionId === item.versionId));
+            assert.ok(added);
+            return { file: await verifyStored(failed, added.receipt), added, duration };
+          }
+
+          const saves = [], reopens = [], retries = [], formats = [];
+          for (const format of ['image', 'pdf']) {
+            await resetJointPractice(page);
+            const support = await upload({ kind: 'support' });
+            saves.push(support.duration);
+            const secondW2 = await upload({ formNumber: 2 });
+            saves.push(secondW2.duration);
+            await switchActor('spouse');
+            const spouseW2 = await upload({ owner: 'spouse' });
+            saves.push(spouseW2.duration);
+            let shown = await rows();
+            await switchActor('primary');
+            const earlier = [support, secondW2, spouseW2];
+            if (format === 'image') {
+              const firstPage = await upload({ part: 'page-1' });
+              earlier.push(firstPage);
+              saves.push(firstPage.duration);
+              shown = await rows();
+            }
+            const previous = jointCase.snapshot().items;
+            const partKey = item => [item.kind, item.owner, item.uploadedBy, item.formNumber, item.part];
+            const expected = [['support', 'primary', 'primary', 1, 'whole'], ['w2', 'primary', 'primary', 2, 'whole'],
+              ['w2', 'spouse', 'spouse', 1, 'whole']];
+            if (format === 'image') expected.push(['w2', 'primary', 'primary', 1, 'page-1']);
+            assert.deepEqual(previous.map(partKey).toSorted(), expected.toSorted());
+            const part = format === 'image' ? 'page-2' : 'whole';
+            const failed = await upload({ part, format, failOnce: true, sameFormShortcut: format === 'image' });
+            assert.equal(jointCase.snapshot().failedUpload.requestId, failed.requestId);
+            assert.deepEqual(jointCase.snapshot().items, previous);
+            await assert.rejects(() => jointCase.read(failed.requestId), { code: 'ENOENT' });
+            reopens.push(await leaveAndReopen(failed.requestId));
+            assert.deepEqual(await rows(), shown);
+            if (format === 'image') {
+              assert.equal(await page.eval(selector => document.querySelector(selector)?.textContent.trim(), retry),
+                locale === 'en' ? 'Try page 2 again' : 'Jaribu kutuma ukurasa wa 2 tena');
+            }
+            await page.eval(() => document.querySelector('[data-joint-failed]').scrollIntoView({ block: 'center' }));
+            await captureAccess(page, `practice-joint-${format}-failed-${locale}`);
+            const recovered = await retryOnly(failed, previous);
+            retries.push(recovered.duration);
+            assert.deepEqual([recovered.added.owner, recovered.added.uploadedBy, recovered.added.formNumber, recovered.added.part],
+              ['primary', 'primary', 1, part]);
+            if (format === 'pdf') {
+              assert.equal(recovered.file.contentType, 'application/pdf');
+              const pdf = recovered.file.bytes.toString('ascii');
+              assert.equal([...pdf.matchAll(/\/Type\s*\/Page\b/g)].length, 2);
+              const offset = Number(pdf.match(/startxref\s+(\d+)/)?.[1]);
+              assert.equal(pdf.slice(offset, offset + 4), 'xref');
+            } else {
+              assert.equal(recovered.file.contentType, 'image/jpeg');
+            }
+            const visible = await rows();
+            const finalItems = jointCase.snapshot().items;
+            assert.deepEqual(visible.toSorted(), finalItems.map(row).toSorted());
+            assert.equal(new Set(finalItems.map(item => item.versionId)).size, earlier.length + 1);
+            assert.notEqual(recovered.added.receipt.documentId, (await jointCase.read(secondW2.requestId)).receipt.documentId);
+            assert.deepEqual(visible.filter(item => item[0] === 'w2' && item[1] === 'primary' && item[3] === 1).map(item => item[4]),
+              format === 'image' ? ['page-1', 'page-2'] : ['whole']);
+            const repeat = await post({ operation: 'retry-upload', requestId: failed.requestId });
+            assert.equal(repeat.status, 200);
+            assert.deepEqual(repeat.value.receipt, recovered.file.receipt);
+            assert.deepEqual(jointCase.snapshot().items, finalItems);
+            await leaveAndReopen();
+            assert.deepEqual(await rows(), visible);
+            for (const upload of earlier) {
+              const item = previous.find(item => item.receipt.sha256 === upload.sha256);
+              assert.ok(item);
+              await verifyStored(upload, item.receipt);
+            }
+            assert.equal(await page.eval(() => document.documentElement.scrollWidth), 390);
+            await page.eval(() => document.querySelector('#practice-joint-checklist').scrollIntoView({ block: 'center' }));
+            await captureAccess(page, `practice-joint-${format}-restored-${locale}`);
+            formats.push({ format: format === 'pdf' ? 'two-page PDF' : 'two page photos',
+              preservedReceipts: previous.length, finalReceipts: finalItems.length, idempotentRetry: true });
+          }
+
+          // Measure repeatable warm actions with the same test-only failure control.
+          for (let run = 0; run < 18; run++) {
+            await resetJointPractice(page);
+            saves.push((await upload({ formNumber: 2 })).duration);
+            const previous = jointCase.snapshot().items;
+            const failed = await upload(run % 2 ? { format: 'pdf', failOnce: true } : { part: 'page-2', failOnce: true });
+            reopens.push(await leaveAndReopen(failed.requestId));
+            retries.push((await retryOnly(failed, previous)).duration);
+          }
+          assert.equal(model.saveBodies.length, 0);
+          await verifyDesktopFrame();
+          receipt.flows.push({ name: 'Practice joint checklist with page photos, multi-page PDF and individual retry',
+            locale, viewport: [390, 844], chromiumMobileTouch: true, formats, injectedFailures: 20,
+            visibleStepProfiles: jointMobileProfiles, viewportChecksWithoutTestScrolling: true, intakeBasicsAbsent: true,
+            checklistActionsVisible: true, checklistHelpCollapsed: true,
+            mobileAccountNavigation: true, mobileNavigation, photoTipsExpanded: true, manualPhotoTipNavigation: true, loadingShift, addOverlays,
+            dedicatedCameraStep: true, nativeCameraCaptureButton: true, cameraHintOpenedAndDismissed: true,
+            syntheticCameraPhotoConfirmed: true, cameraRetakePreservedOrReplacedPhoto: true, singleMockCameraReceipt: true,
+            phoneCameraAndReviewFillViewport: true, firstPageReceiptVisibleWhileAddingPageTwo: true,
+            desktopFrame: { viewport: [1440, 900], themes: ['light', 'dark'], fullNavigation: true, cameraVerified: true,
+              alignedPhotoAndChecklistPanels: true, themedPanelSurfaces: true, windowLight: true,
+              previewDialog: true, escapeRestoresFocusAndSelection: true },
+            stepIsolationVerified: true, backReturnsToChecklist: true, sameFormShortcutVerified: true, reopenedInReview: true,
+            warmDocumentToFile: measurePracticeTiming(documentToFile),
+            warmMockSave: measurePracticeTiming(saves), warmMockReopen: measurePracticeTiming(reopens),
+            warmMockRetry: measurePracticeTiming(retries) });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
+      }
+    }
+
+    async function practiceW2Walkthrough() {
+      const root = await mkdtemp(path.join(output, 'joint-walkthrough-'));
+      const views = [];
+      const id = jointChecklistCaseId;
+      const browserRoute = jointChecklistRoute('en');
+      const staffQueue = `/en${jointStaffQueueRoute}`;
+      const staffReview = `${staffQueue}/${id}`;
+      const openView = async (viewer, width, height) => {
+        const view = await scenario('light', width, height, undefined, jointCase, undefined, viewer);
+        views.push(view);
+        return view;
+      };
+      const request = (page, apiPath, fields, method = 'GET') => page.eval(async ({ apiPath, fields, method }) => {
+        const url = method === 'GET' ? `${apiPath}?${new URLSearchParams(fields)}` : apiPath;
+        const response = await window.fetch(url, method === 'GET' ? { cache: 'no-store' } : {
+          method, cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fields),
+        });
+        return { status: response.status, value: await response.json() };
+      }, { apiPath, fields, method });
+      const clientRead = (page, operation, fields = {}) => request(page, practiceJointWalkthroughPath, { operation, caseId: id, ...fields });
+      const staffRead = (page, operation, fields = {}) => request(page, jointStaffWalkthroughPath, { operation, caseId: id, ...fields });
+      const present = (page, selector) => waitFor(page, selector => Boolean(document.querySelector(selector)), selector);
+      const enabled = (page, selector) => waitFor(page, selector => Boolean(document.querySelector(`${selector}:enabled`)), selector);
+      async function sampleW2Bytes(page, unreadable, subject = 'Primary taxpayer · Form 1') {
+        const encoded = await page.eval(({ unreadable, subject }) => {
+          const canvas = document.createElement('canvas');
+          canvas.width = 600;
+          canvas.height = 320;
+          const context = canvas.getContext('2d');
+          context.fillStyle = '#fff';
+          context.fillRect(0, 0, 600, 320);
+          context.fillStyle = '#16141b';
+          context.font = '24px sans-serif';
+          context.fillText('2026 W-2 · Practice only', 24, 42);
+          context.font = '18px sans-serif';
+          context.fillText(`Example employer · ${subject}`, 24, 88);
+          context.fillText('Box 1 · Wages', 24, 150);
+          context.fillText('Box 10', 24, 219);
+          context.strokeRect(174, 124, 108, 38);
+          context.strokeRect(174, 193, 108, 38);
+          if (unreadable) {
+            context.beginPath();
+            context.rect(181, 142, 18, 4);
+            context.clip();
+          }
+          context.fillText('0.00', 183, 150);
+          return canvas.toDataURL('image/jpeg').split(',')[1];
+        }, { unreadable, subject });
+        return Buffer.from(encoded, 'base64');
+      }
+      async function observeW2(page, versionId, boxOne) {
+        const openFile = `[data-joint-staff-open-file][data-version-id="${versionId}"]`;
+        await enabled(page, openFile);
+        await click(page, openFile);
+        await waitFor(page, selector => document.querySelector(selector)?.naturalWidth === 600,
+          `[data-joint-staff-photo][data-version-id="${versionId}"]`);
+        await choose(page, '[data-joint-staff-box-one]', boxOne);
+        await choose(page, '[data-joint-staff-box-ten]', 'blank');
+      }
+      const timings = {};
+      async function timed(label, action) {
+        const start = process.hrtime.bigint();
+        await action();
+        timings[label] = Number(process.hrtime.bigint() - start) / 1e6;
+        assert.ok(timings[label] < 2000, `${label} exceeded 2 seconds on this warm run.`);
+      }
+      async function verifyDurableSpouseReplacement(page) {
+        const caseId = jointCorrectionCaseId;
+        const reopen = () => createPracticeJointCase(root, caseId, { walkthrough: 'spouse-page-2', durable: true });
+        let stored = await reopen();
+        const spouse = { actor: 'spouse', userId: jointIntakeViewers.spouse, sessionId: randomUUID() };
+        const primary = { actor: 'primary', userId: jointIntakeViewers.primary, sessionId: randomUUID() };
+        const review = (viewer, operation, fields = {}) => stored.walkthrough(viewer, { operation, caseId, ...fields });
+        const file = (owner, part, bytes) => ({ operation: 'upload', kind: 'w2', owner, formNumber: 1, part, caption: null,
+          requestId: randomUUID(), contentType: 'image/jpeg', sizeBytes: bytes.length, fileData: bytes.toString('base64'),
+          sha256: createHash('sha256').update(bytes).digest('hex') });
+        const pageOne = file('spouse', 'page-1', await sampleW2Bytes(page, false, 'Spouse taxpayer · Page 1'));
+        const original = file('spouse', 'page-2', await sampleW2Bytes(page, true, 'Spouse taxpayer · Page 2'));
+        const replacement = file('spouse', 'page-2', await sampleW2Bytes(page, false, 'Spouse taxpayer · Page 2'));
+        const first = (await stored.handle(original, spouse)).value.receipt;
+        assert.deepEqual(stored.snapshot(spouse).walkthrough.versions.map(version => version.versionId), [first.versionId]);
+        assert.equal((await stored.markWalkthroughVersionSafe(first.versionId)).status, 200);
+        const correction = await review('reviewer', 'request-correction', { versionId: first.versionId,
+          observations: { boxOne: 'unreadable', boxTen: 'blank' } });
+        assert.equal(correction.status, 200);
+        assert.equal((await stored.handle(replacement, primary)).status, 403);
+        const grant = allowed => stored.handle({ operation: 'set-on-behalf', allowed }, spouse);
+        const interrupted = { ...replacement, requestId: randomUUID(), failOnce: true };
+        const retry = { operation: 'retry-upload', requestId: interrupted.requestId };
+        assert.equal((await grant(true)).status, 200);
+        assert.equal((await stored.handle(interrupted, primary)).status, 503);
+        assert.equal((await grant(false)).status, 200);
+        assert.equal((await stored.handle(retry, primary)).status, 403);
+        stored = await reopen();
+        assert.deepEqual((await review('spouse', 'case')).value.correction, correction.value.correction);
+        assert.equal(stored.snapshot(primary).failedUpload, null);
+        assert.equal((await grant(true)).status, 200);
+        assert.equal((await stored.handle(retry, primary)).status, 409);
+        const clearer = (await stored.handle(replacement, primary)).value.receipt;
+        assert.equal(clearer.documentId, first.documentId);
+        assert.notEqual(clearer.versionId, first.versionId);
+        assert.equal((await stored.markWalkthroughVersionSafe(clearer.versionId)).status, 200);
+        assert.equal((await review('reviewer', 'approve-replacement', { versionId: clearer.versionId,
+          observations: { boxOne: '0.00', boxTen: 'blank' } })).status, 200);
+        const exactVersion = { versionId: clearer.versionId };
+        assert.equal((await review('preparer', 'file', exactVersion)).status, 403);
+        assert.equal((await review('spouse', 'handoff', exactVersion)).status, 403);
+        const handoffRequest = () => review('primary', 'handoff', exactVersion);
+        const required = ['primary-w2', 'spouse-page-1'];
+        async function handoffBlocked(missing) {
+          assert.deepEqual((await review('primary', 'case')).value.missingRequired, missing);
+          const blocked = await handoffRequest();
+          assert.equal(blocked.status, 409);
+          assert.deepEqual([blocked.value.code, blocked.value.missingRequired, blocked.value.approvedVersionId, blocked.value.handoff],
+            ['JOINT_REQUIRED_DOCUMENTS_MISSING', missing, clearer.versionId, null]);
+          assert.deepEqual((await review('preparer', 'queue')).value.cases, []);
+        }
+        await handoffBlocked(required);
+        const support = { ...file('primary', 'whole', await sampleW2Bytes(page, false, 'Sample support attachment')),
+          kind: 'support', caption: 'Practice support attachment' };
+        const optional = await stored.handle(support, primary);
+        assert.equal(optional.status, 200);
+        await handoffBlocked(required);
+        const primaryOne = file('primary', 'page-1', await sampleW2Bytes(page, false, 'Primary taxpayer · Page 1'));
+        const primaryTwo = { ...file('primary', 'page-2', await sampleW2Bytes(page, false, 'Primary taxpayer · Page 2')),
+          failOnce: true };
+        const primaryFirst = await stored.handle(primaryOne, primary);
+        assert.equal(primaryFirst.status, 200);
+        await handoffBlocked(required);
+        assert.equal((await stored.handle(primaryTwo, primary)).status, 503);
+        stored = await reopen();
+        assert.deepEqual((await stored.read(primaryOne.requestId)).receipt, primaryFirst.value.receipt);
+        assert.equal(stored.snapshot(primary).failedUpload?.requestId, primaryTwo.requestId);
+        await assert.rejects(() => stored.read(primaryTwo.requestId), { code: 'ENOENT' });
+        await handoffBlocked(required);
+        const retryPrimary = { operation: 'retry-upload', requestId: primaryTwo.requestId };
+        const primarySecond = await stored.handle(retryPrimary, primary);
+        assert.equal(primarySecond.status, 200);
+        assert.deepEqual((await stored.handle(retryPrimary, primary)).value.receipt, primarySecond.value.receipt);
+        await handoffBlocked(['spouse-page-1']);
+
+        const spouseFirst = await stored.handle(pageOne, spouse);
+        assert.equal(spouseFirst.status, 200);
+        const earlier = spouseFirst.value.receipt;
+        stored = await reopen();
+        assert.deepEqual((await review('primary', 'case')).value.missingRequired, []);
+        assert.deepEqual((await review('preparer', 'queue')).value.cases, []);
+        const submitted = await handoffRequest();
+        assert.equal(submitted.status, 200);
+        const { handoff } = submitted.value;
+        stored = await reopen();
+        const saved = await stored.read(replacement.requestId);
+        assert.deepEqual([saved.subject, saved.userId, saved.sessionId, saved.part, saved.receipt],
+          ['spouse', primary.userId, primary.sessionId, 'page-2', clearer]);
+        assert.deepEqual(stored.snapshot(spouse).items.find(item => item.owner === 'spouse' && item.part === 'page-1')?.receipt, earlier);
+        assert.equal((await stored.read(original.requestId)).bytes.toString('base64'), original.fileData);
+        for (const [input, receipt] of [[pageOne, earlier], [primaryOne, primaryFirst.value.receipt],
+          [primaryTwo, primarySecond.value.receipt], [support, optional.value.receipt]]) {
+          const exactFile = await stored.read(input.requestId);
+          assert.deepEqual(exactFile.receipt, receipt);
+          assert.equal(exactFile.bytes.toString('base64'), input.fileData);
+        }
+        assert.deepEqual((await handoffRequest()).value.handoff, handoff);
+        assert.deepEqual((await review('preparer', 'queue')).value.cases, [{ caseId, ...exactVersion, handoffId: handoff.id }]);
+        assert.equal((await review('preparer', 'file', { versionId: first.versionId })).status, 403);
+        const exact = await review('preparer', 'file', exactVersion);
+        assert.equal(exact.status, 200);
+        assert.equal(exact.value.fileData, replacement.fileData);
+        return { pageOne: earlier, original: first, replacement: clearer, handoff, revokedRetryStayedDenied: true,
+          missingRequiredBlockedHandoff: true, optionalAttachmentDidNotCount: true, primaryPageTwoRestoredAndRetried: true,
+          exactRequiredReceiptsAfterReopen: true, oneQueueEntryAfterDuplicateHandoff: true };
+      }
+      let jointCase;
+      try {
+        jointCase = await createPracticeJointCase(root, id, { walkthrough: true, identityApproved: false });
+        const client = await openView('primary', 390, 844);
+        const page = client.page;
+        await page.setViewport({ width: 390, height: 844, mobile: true });
+        await client.goto(browserRoute);
+        const originalPath = path.join(root, 'first-copy.jpg');
+        const clearerPath = path.join(root, 'clearer-copy.jpg');
+        const originalBytes = await sampleW2Bytes(page, true);
+        const clearerBytes = await sampleW2Bytes(page, false);
+        await Promise.all([writeFile(originalPath, originalBytes), writeFile(clearerPath, clearerBytes)]);
+        const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+        const before = await clientRead(page, 'case');
+        assert.equal(before.value.idApproved, false);
+        assert.equal((await request(page, practiceJointCasePath, { operation: 'upload', kind: 'w2', owner: 'primary',
+          part: 'whole', formNumber: 1, requestId: randomUUID(), contentType: 'image/jpeg', sizeBytes: originalBytes.length,
+          sha256: digest(originalBytes), fileData: originalBytes.toString('base64') }, 'POST')).status, 403);
+        assert.deepEqual(jointCase.snapshot().items, []);
+        await jointCase.setWalkthroughIdentityApproved(true);
+        await click(page, '[data-joint-walkthrough-refresh]');
+        await enabled(page, jointRequest('primary'));
+        await moveJointStep(page, jointRequest('primary'), 'part', jointPart);
+        await moveJointStep(page, jointContinue, 'file', jointFileInput);
+        const send = async (filename, timing) => {
+          await selectJointNativeFile(page, filename);
+          await moveJointStep(page, jointFileNext, 'confirm', jointSubmit);
+          await timed(timing, async () => {
+            await click(page, jointSubmit);
+            await waitForJointStep(page, 'review');
+          });
+          return jointCase.snapshot().items[0].receipt;
+        };
+        const original = await send(originalPath, 'originalSend');
+        const originalRequest = client.model.calls.findLast(call => call.jointUpload)?.jointUpload.requestId;
+        assert.ok(originalRequest);
+        const retry = async requestId => request(page, practiceJointCasePath, { operation: 'retry-upload', requestId }, 'POST');
+        assert.deepEqual((await retry(originalRequest)).value.receipt, original);
+        assert.equal(jointCase.snapshot().walkthrough.versions.length, 1);
+        async function reopen() {
+          await page.send('Page.bringToFront');
+          await waitForJointStep(page, 'review');
+          await click(page, '.account-back-link');
+          const draft = `[data-dashboard-draft="${id}"]`;
+          await enabled(page, draft);
+          await click(page, draft);
+          await waitForJointStep(page, 'review');
+          assert.equal(await page.eval(() => location.pathname), browserRoute.split('#')[0]);
+        }
+        await reopen();
+        await present(page, `[data-joint-item][data-version-id="${original.versionId}"]`);
+        await captureAccess(page, 'practice-w2-walkthrough-reopened-original');
+
+        const reviewer = await openView('reviewer', 1000, 800);
+        const reviewerPage = reviewer.page;
+        const staffState = (status) => present(reviewerPage, `[data-joint-staff-review][data-status="${status}"]`);
+        await reviewerPage.goto(publicOrigin + staffReview, { settleMs: 100 });
+        await staffState('collecting');
+        assert.equal((await staffRead(reviewerPage, 'file', { versionId: original.versionId })).status, 403);
+        assert.equal((await jointCase.markWalkthroughVersionSafe(original.versionId)).status, 200);
+        await reviewerPage.goto(publicOrigin + staffReview, { settleMs: 100 });
+        await observeW2(reviewerPage, original.versionId, 'unreadable');
+        await enabled(reviewerPage, '[data-joint-staff-request-correction]');
+        await timed('requestCorrection', async () => {
+          await click(reviewerPage, '[data-joint-staff-request-correction]');
+          await staffState('correction-requested');
+        });
+        const firstReview = (await staffRead(reviewerPage, 'case')).value;
+        const correction = firstReview.correction;
+        assert.equal(correction.versionId, original.versionId);
+        const originalObservation = { actor: 'reviewer', boxOne: 'unreadable', boxTen: 'blank' };
+        assert.deepEqual(firstReview.versions.find(version => version.versionId === original.versionId)?.reviewerObservations,
+          originalObservation);
+        await present(reviewerPage, `[data-joint-staff-observation][data-version-id="${original.versionId}"][data-box-one="unreadable"][data-box-ten="blank"]`);
+        await captureAccess(reviewerPage, 'practice-w2-walkthrough-staff-correction');
+
+        await reopen();
+        await present(page, `[data-joint-correction][data-version-id="${original.versionId}"]`);
+        await captureAccess(page, 'practice-w2-walkthrough-client-correction');
+        await click(page, '[data-joint-replace]');
+        await waitForJointStep(page, 'file', jointFileInput);
+        const replacement = await send(clearerPath, 'replacementSend');
+        const replacementRequest = client.model.calls.findLast(call => call.jointUpload)?.jointUpload.requestId;
+        assert.ok(replacementRequest);
+        assert.notEqual(replacement.versionId, original.versionId);
+        assert.equal(replacement.documentId, original.documentId);
+        assert.notEqual(replacement.sha256, original.sha256);
+        for (const [requestId, expected] of [[originalRequest, original], [replacementRequest, replacement]]) {
+          const stored = await jointCase.read(requestId);
+          assert.deepEqual([stored.caseId, stored.subject, stored.userId, stored.formNumber, stored.part],
+            [id, 'primary', 'practice-primary', 1, 'whole']);
+          assert.deepEqual(stored.receipt, expected);
+          assert.equal(stored.boxOne, null);
+          assert.equal(Object.hasOwn(stored, 'boxOneSource'), false);
+        }
+        assert.deepEqual((await retry(replacementRequest)).value.receipt, replacement);
+        assert.equal(jointCase.snapshot().walkthrough.versions.length, 2);
+        const handoffFields = { operation: 'handoff', caseId: id, versionId: replacement.versionId };
+        const submitHandoff = () => request(page, practiceJointWalkthroughPath, handoffFields, 'POST');
+        assert.equal((await submitHandoff()).status, 409);
+        assert.equal((await jointCase.markWalkthroughVersionSafe(replacement.versionId)).status, 200);
+
+        const preparer = await openView('preparer', 1000, 800);
+        await preparer.page.goto(publicOrigin + staffQueue, { settleMs: 100 });
+        await present(preparer.page, '[data-joint-staff-queue]');
+        assert.deepEqual((await staffRead(preparer.page, 'queue')).value.cases, []);
+        assert.equal((await staffRead(preparer.page, 'file', { versionId: replacement.versionId })).status, 403);
+
+        await reviewerPage.send('Page.bringToFront');
+        await reviewerPage.goto(publicOrigin + staffReview, { settleMs: 100 });
+        await staffState('replacement-received');
+        const staffVersions = await reviewerPage.eval(() => [...document.querySelectorAll('[data-joint-staff-version]')]
+          .map(node => node.dataset.versionId));
+        assert.deepEqual(staffVersions.toSorted(), [original.versionId, replacement.versionId].toSorted());
+        for (const [versionId, bytes] of [[original.versionId, originalBytes], [replacement.versionId, clearerBytes]]) {
+          const file = await staffRead(reviewerPage, 'file', { versionId });
+          assert.equal(file.status, 200);
+          assert.equal(file.value.sha256, digest(bytes));
+          assert.ok(Buffer.from(file.value.fileData, 'base64').equals(bytes));
+        }
+        await observeW2(reviewerPage, replacement.versionId, '0.00');
+        await captureAccess(reviewerPage, 'practice-w2-walkthrough-staff-clearer-source');
+        await timed('approveReplacement', async () => {
+          await click(reviewerPage, '[data-joint-staff-approve]');
+          await staffState('approved');
+        });
+        const reviewed = (await staffRead(reviewerPage, 'case')).value;
+        const replacementObservation = { actor: 'reviewer', boxOne: '0.00', boxTen: 'blank' };
+        assert.deepEqual(reviewed.versions.map(({ versionId, reviewerObservations }) => [versionId, reviewerObservations]),
+          [[original.versionId, originalObservation], [replacement.versionId, replacementObservation]]);
+        await present(reviewerPage, `[data-joint-staff-observation][data-version-id="${replacement.versionId}"][data-box-one="0.00"]`);
+        await reopen();
+        const clientVersions = (await clientRead(page, 'case')).value.versions;
+        assert.ok(clientVersions.every(version => !Object.hasOwn(version, 'reviewerObservations')));
+        await timed('submitHandoff', async () => {
+          await click(page, '[data-joint-handoff]');
+          await present(page, '[data-joint-handoff-receipt]');
+        });
+        const handoff = (await clientRead(page, 'case')).value.handoff;
+        assert.deepEqual((await submitHandoff()).value.handoff, handoff);
+        await reopen();
+        await present(page, `[data-joint-handoff-receipt][data-handoff-id="${handoff.id}"]`);
+        await captureAccess(page, 'practice-w2-walkthrough-client-handoff');
+
+        await preparer.page.send('Page.bringToFront');
+        await preparer.page.goto(publicOrigin + staffQueue, { settleMs: 100 });
+        await present(preparer.page, '[data-joint-staff-queue-case]');
+        const queue = await staffRead(preparer.page, 'queue');
+        assert.deepEqual(queue.value.cases, [{ caseId: id, versionId: replacement.versionId, handoffId: handoff.id }]);
+        assert.equal((await staffRead(preparer.page, 'file', { versionId: replacement.versionId })).status, 200);
+        assert.equal((await staffRead(preparer.page, 'file', { versionId: original.versionId })).status, 403);
+        await captureAccess(preparer.page, 'practice-w2-walkthrough-authorized-staff-queue');
+
+        const unrelated = await openView('unrelated', 1000, 800);
+        await unrelated.page.goto(publicOrigin + staffReview, { settleMs: 100 });
+        await present(unrelated.page, '[data-joint-staff-denied]');
+        for (const [operation, fields] of [['case', {}], ['queue', {}], ['file', { versionId: original.versionId }],
+          ['file', { versionId: replacement.versionId }]]) {
+          assert.equal((await staffRead(unrelated.page, operation, fields)).status, 403);
+          assert.equal((await clientRead(unrelated.page, operation, fields)).status, 403);
+        }
+        assert.equal(await unrelated.page.eval(() => Boolean(document.querySelector('[data-joint-staff-review],[data-joint-staff-queue-case]'))), false);
+        const durableSpouseReplacement = await verifyDurableSpouseReplacement(page);
+        receipt.flows.push({ name: 'One practice W-2 through upload, exact-version correction and preparation handoff',
+          caseId: id, identityGateVerified: true, original, correction, replacement, handoff, noDuplicateReceipts: true,
+          originalBytesAndReplacementVerified: true, unrelatedCaseAndFileDenied: true, staffQueueCount: queue.value.cases.length,
+          printedValuesLeftUnreported: true, exactPersonFormAndUploaderVerified: true,
+          reviewerReadings: [{ versionId: original.versionId, ...originalObservation },
+            { versionId: replacement.versionId, ...replacementObservation }],
+          simulatedSafety: true, warmSingleAttemptMs: timings, durableSpouseReplacement });
+      } finally {
+        await Promise.all(views.map(view => view.close()));
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+
+    async function practiceSelfEmploymentReview() {
+      const outcomes = [
+        { answer: 'yes', reviewStatus: 'tax-practice-review' },
+        { answer: 'no', reviewStatus: 'w2-intake' },
+        { answer: 'unsure', reviewStatus: 'tax-practice-review' },
+      ];
+      const saveButton = '[data-self-employment-save]';
+      const radio = answer => `[data-self-employment-answer][value="${answer}"]`;
+
+      for (const locale of ['en', 'sw']) {
+        const root = await mkdtemp(path.join(output, 'self-employment-test-'));
+        let current;
+        try {
+          const selfEmployment = await createPracticeSelfEmployment(root, selfEmploymentCaseId);
+          current = await scenario('light', 390, 844, undefined, undefined, selfEmployment);
+          const { page, model } = current;
+          const route = selfEmploymentRoute(locale);
+          const dashboardPath = `/${locale}/dashboard`;
+          const draftButton = `[data-dashboard-draft="${selfEmploymentCaseId}"]`;
+          const reads = () => model.calls.filter(call => call.path === practiceSelfEmploymentPath && call.method === 'GET').length;
+          const restored = expected => waitFor(page, ({ answer, reviewStatus, revision }) =>
+            document.querySelector('[data-self-employment-review]')?.dataset.status === reviewStatus
+            && document.querySelector('[data-self-employment-answer]:checked')?.value === answer
+            && document.querySelector('[data-self-employment-saved]')?.dataset.revision === String(revision), expected);
+          await current.goto(route);
+          await waitFor(page, () => document.querySelector('[data-self-employment-review]')?.dataset.status === 'unanswered'
+            && !document.querySelector('[data-self-employment-answer]:checked'));
+          assert.deepEqual(await selfEmployment.snapshot(), { answer: null, reviewStatus: 'unanswered', revision: 0 });
+          let revision = 0;
+          async function save(outcome) {
+            await click(page, radio(outcome.answer));
+            revision++;
+            const duration = await page.eval(({ saveButton, revision }) => new Promise((resolve, reject) => {
+              const started = performance.now();
+              const observer = new MutationObserver(() => {
+                const error = document.querySelector('[data-self-employment-error]');
+                const saved = document.querySelector('[data-self-employment-saved]');
+                if (!error && saved?.dataset.revision !== String(revision)) return;
+                observer.disconnect();
+                clearTimeout(timeout);
+                if (error) reject(new Error(error.textContent));
+                else resolve(performance.now() - started);
+              });
+              const timeout = setTimeout(() => { observer.disconnect(); reject(new Error('Practice answer did not save')); }, 5000);
+              observer.observe(document.querySelector('[data-self-employment-case]'), { childList: true, subtree: true, attributes: true });
+              document.querySelector(saveButton).click();
+            }), { saveButton, revision });
+            await restored({ ...outcome, revision });
+            assert.deepEqual(await selfEmployment.snapshot(), { ...outcome, revision });
+            return duration;
+          }
+
+          async function reopen(outcome) {
+            await click(page, `.client-account-navigation a[href="${dashboardPath}"]`);
+            await waitFor(page, ({ pathname, draftButton }) => location.pathname === pathname
+              && !document.querySelector('[data-self-employment-case]')
+              && document.querySelector(draftButton)?.matches(':enabled'), { pathname: dashboardPath, draftButton });
+            const before = reads();
+            const started = process.hrtime.bigint();
+            await click(page, draftButton);
+            await restored({ ...outcome, revision });
+            const duration = Number(process.hrtime.bigint() - started) / 1e6;
+            assert.equal(await page.eval(() => location.pathname), route.split('#')[0]);
+            assert.ok(reads() > before, 'Reopening reads the saved answer from the mock case');
+            return duration;
+          }
+
+          for (const [index, outcome] of outcomes.entries()) {
+            await save(outcome);
+            await click(page, radio(outcomes[(index + 1) % outcomes.length].answer));
+            await reopen(outcome);
+          }
+          assert.equal(await page.eval(() => document.documentElement.scrollWidth), 390);
+          await page.eval(() => document.querySelector('[data-self-employment-case]').scrollIntoView({ block: 'center' }));
+          await captureAccess(page, `practice-self-employment-${locale}`);
+
+          const post = (caseId, expectedRevision) => model.handle({ url: publicOrigin + practiceSelfEmploymentPath,
+            method: 'POST', headers: { origin: publicOrigin },
+            postData: JSON.stringify({ operation: 'save', caseId, answer: 'yes', expectedRevision }) });
+          assert.equal((await post(caseId, revision)).status, 403);
+          assert.equal((await post(selfEmploymentCaseId, revision - 1)).status, 409);
+          assert.deepEqual(await selfEmployment.snapshot(), { ...outcomes[2], revision });
+          const saveSamples = [], reopenSamples = [];
+          for (let run = 0; run < 20; run++) {
+            const outcome = outcomes[run % outcomes.length];
+            saveSamples.push(await save(outcome));
+            reopenSamples.push(await reopen(outcome));
+          }
+          assert.equal(model.saveBodies.length, 0);
+          receipt.flows.push({ name: 'Practice Schedule C answers and review status on return', locale,
+            viewport: [390, 844], restoredAnswers: outcomes, restoredAfterUnsavedChange: true,
+            wrongCaseDenied: true, staleAnswerDenied: true, warmMockSave: measurePracticeTiming(saveSamples),
+            warmMockReopen: measurePracticeTiming(reopenSamples) });
+        } finally {
+          await current?.close();
+          await rm(root, { recursive: true, force: true });
+        }
       }
     }
 
@@ -6316,34 +15787,61 @@ export default function Page(){return <SyntheticDestination destination='public-
     }
 
     try {
-      const startupDeadline = Date.now() + 60_000;
-      for (;;) {
-        try {
-          const response = await fetch(publicOrigin + '/en/account', { signal: AbortSignal.timeout(2000) });
-          if (response.ok) break;
-        } catch { /* Wait only for this owned loopback host. */ }
-        if (Date.now() >= startupDeadline) throw new Error('Owned fixture host did not become ready.');
-        await delay(100);
+      await waitForFixture(publicOrigin);
+      if (practiceRelay) {
+        practiceRelay.setUpstream(publicOrigin);
+        process.stdout.write(`Practice W-2 emulator URL: ${practiceRelay.origin}/en${exactIntakePath(caseId)}?practiceW2=preview\n`);
+        const deadline = Date.now() + 180_000;
+        while (practiceRelay.results.size < 2 && Date.now() < deadline) {
+          await delay(200);
+        }
+        receipt.emulators = Object.fromEntries(practiceRelay.results);
+        receipt.emulatorRequests = practiceRelay.requests;
+        receipt.modelTransfers = practiceRelay.transfers;
+        receipt.modelNetwork = { latencyMs: 150, downloadBitsPerSecondPerResponse: 1_000_000 };
+        for (const device of ['iphone', 'android']) {
+          const result = receipt.emulators[device];
+          assert.equal(result?.status, 'passed', `${device}: ${result?.message ?? 'no test result'}`);
+          assert.equal(result.visible, true);
+          const models = receipt.modelTransfers.filter(entry => entry.device === device && entry.path.endsWith('.ort'));
+          assert.ok(models.some(entry => entry.finished === false && entry.bytes > 0), `${device}: model transfer did not cancel`);
+          assert.ok(models.some(entry => entry.finished === true && entry.bytes > 0), `${device}: model transfer did not complete`);
+          assert.equal(practiceRelay.models.get(device).saveBodies.length, 0);
+        }
+      } else {
+        browser = await Browser.launch();
+        if (selection === 'all' || selection === 'mobile') await renderLayouts();
+        const runFlows = selection === 'all' || selection === '--flows-only';
+        if (runFlows || selection === 'keep-working') await keepWorking();
+        if (runFlows || selection === 'session-retry') await retrySession();
+        if (databaseRun) {
+          if (databaseRun.pageRetry) await nativePageTwoDatabaseReview();
+          else if (databaseRun.questionsOnly) await nativeQuestionsOnlyReview();
+          else await nativeGuidedDatabaseReview();
+        } else if (recoverySignIn) {
+          await guidedIntakeReview(selection === 'guided-loading');
+        }
+        if (selection === 'intake-recovery') {
+          await practiceW2Walkthrough();
+          await caseLinkSignIn();
+          await intakeRecovery();
+          await practiceJointReview();
+          await practiceW2Review();
+          await practiceJointChecklistReview();
+          await practiceSelfEmploymentReview();
+        }
+        if (selection === 'joint-validation') await practiceJointReview();
+        if (runFlows || selection === 'password-reset') await requestPasswordReset();
+        if (runFlows || selection === 'access-layout') {
+          await dashboardAccessLayout();
+          await accountAccessLayout();
+          await mobileFilingQuestions();
+          await conversationSlotLayout();
+        }
+        if (runFlows) await runExistingFlows();
       }
-      browser = await Browser.launch();
-      if (selection === 'all' || selection === 'mobile') await renderLayouts();
-      const runFlows = selection === 'all' || selection === '--flows-only';
-      if (runFlows || selection === 'keep-working') await keepWorking();
-      if (runFlows || selection === 'session-retry') await retrySession();
-      if (recoverySignIn) {
-        await caseLinkSignIn();
-        await intakeRecovery();
-      }
-      if (runFlows || selection === 'password-reset') await requestPasswordReset();
-      if (runFlows || selection === 'access-layout') {
-        await dashboardAccessLayout();
-        await accountAccessLayout();
-        await mobileFilingQuestions();
-        await conversationSlotLayout();
-      }
-      if (runFlows) await runExistingFlows();
       assert.deepEqual(receipt.errors, []); assert.deepEqual(receipt.externalRequests, []);
-      const after = await hashes();
+      const after = await hashes(recoverySignIn);
       receipt.changedSourcePaths = Object.keys(before).filter(name => before[name] !== after[name]);
       assert.deepEqual(receipt.changedSourcePaths, [], 'Consumed source changed during this render window.');
       receipt.status = 'passed';
@@ -6356,16 +15854,329 @@ export default function Page(){return <SyntheticDestination destination='public-
     }
   }
 
+  async function startNormalQuestionsBridge(publicOrigin, context) {
+    const publicLocation = new URL(publicOrigin);
+    assert.ok(publicLocation.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(publicLocation.hostname)
+      && publicLocation.origin === publicOrigin && !publicLocation.username && !publicLocation.password);
+    const capability = randomBytes(32).toString('hex');
+    const model = backend({ recoverySignIn: true, jointCase: context.documents });
+    const allowed = new Map([
+      ['/api/account/profile', 'GET'], ['/api/account/dashboard', 'GET'], ['/api/account/intake', 'POST'],
+      ['/api/account/session/status', 'GET'], ['/api/account/session/activity', 'POST'], ['/api/account/session/lock', 'POST'],
+    ]);
+    const active = new Set();
+    let origin;
+    const server = createServer((request, response) => {
+      const operation = (async () => {
+        const deny = status => response.writeHead(status, { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' }).end();
+        if (request.headers.host !== new URL(origin).host || request.headers['x-jambo-local-capability'] !== capability
+          || request.headers.origin !== undefined && request.headers.origin !== publicOrigin
+          || request.method === 'POST' && request.headers.origin !== publicOrigin
+          || request.headers['sec-fetch-site'] !== undefined && request.headers['sec-fetch-site'] !== 'same-origin') return deny(403);
+        const url = new URL(request.url, publicOrigin);
+        if (url.origin !== publicOrigin || url.search || url.hash || allowed.get(url.pathname) !== request.method) return deny(404);
+        if (request.method === 'POST' && (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
+          || (request.headers['content-encoding'] ?? 'identity') !== 'identity')) return deny(415);
+        let postData = null;
+        try {
+          if (request.method === 'POST') { postData = await readRequest(request, 262_144, true); JSON.parse(postData); }
+        } catch { return deny(400); }
+        const result = await model.handle({ url: url.href, method: request.method, postData, headers: request.headers });
+        const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
+        const cookies = [];
+        for (const { name, value } of result.headers ?? []) {
+          if (name.toLowerCase() === 'set-cookie') cookies.push(value);
+          else headers[name] = value;
+        }
+        if (cookies.length) headers['Set-Cookie'] = cookies;
+        response.writeHead(result.status, headers).end(JSON.stringify(result.value));
+      })().catch(() => {
+        if (!response.headersSent) response.writeHead(503, { 'Cache-Control': 'private, no-store' });
+        response.end();
+      });
+      active.add(operation); void operation.finally(() => active.delete(operation));
+    });
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    origin = 'http://127.0.0.1:' + server.address().port;
+    return { origin, capability, async close() {
+      await Promise.allSettled(active);
+      await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    } };
+  }
+
+  async function runNativeGuidedDatabase(preview = false, questionsOnly = false, pageRetry = false) {
+    assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+    assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+    const { startNativeGuidedIntakeBackend } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    await mkdir(outputRoot, { recursive: true });
+    const automaticReceipts = questionsOnly && pageRetry;
+    const root = await mkdtemp(path.join(outputRoot, automaticReceipts ? 'native-automatic-receipts-'
+      : questionsOnly ? 'native-questions-database-' : pageRetry ? 'native-guided-page-two-database-' : 'native-guided-database-'));
+    const marker = createServer();
+    await new Promise((resolve, reject) => { marker.once('error', reject); marker.listen(0, '127.0.0.1', resolve); });
+    const port = marker.address().port;
+    await new Promise((resolve, reject) => marker.close(error => error ? reject(error) : resolve()));
+    const publicOrigin = 'http://localhost:' + port;
+    const context = { phase: 'before', questionsOnly, pageRetry, automaticReceipts, backend: null, documents: null, files: [], saved: null,
+      requests: [], receiptRequests: [], dropNextSave: false, failNextReceiptRecord: false, hostGenerations: [], fileEvidence: [],
+      checks: { consentAccepted: false, fileChecks: {} } };
+    databaseRun = context;
+    let proof;
+    const projectFiles = () => context.documents.snapshot().items.map(({ versionId, receipt, kind, owner, uploadedBy,
+      formNumber, part, caption, contentType, source }) => ({ versionId, receipt: { ...receipt }, kind, owner,
+      uploadedBy, formNumber, part, caption, contentType, ...(source ? { source: { ...source } } : {}) }));
+    context.projectFiles = projectFiles;
+    try {
+      if (questionsOnly && !automaticReceipts) {
+        context.backend = await startNativeGuidedIntakeBackend({ publicOrigin, questionsOnly: true, startEmpty: true });
+        guidedIntakeCaseId = context.backend.caseId;
+        assert.equal(guidedIntakeCaseId, null);
+        context.documents = { caseId: guidedIntakeCaseId, snapshot: () => ({ items: [], failedUpload: null }) };
+      } else {
+      context.backend = await startNativeGuidedIntakeBackend({
+        publicOrigin,
+        ...(automaticReceipts ? { questionsOnly: true, mockDocuments: true,
+          resolveCompletedUpload: async ({ taxFilingCaseId, userId, uploadRequestId }) => {
+            assert.equal(taxFilingCaseId, guidedIntakeCaseId);
+            assert.equal(userId, context.backend.userId);
+            const binding = { actor: 'primary', userId, sessionId: context.backend.sessionId };
+            const replay = await context.documents.handle({ operation: 'retry-upload', requestId: uploadRequestId }, binding);
+            assert.equal(replay.status, 200, 'The current viewer must still be permitted to retry the completed file.');
+            const completed = (await context.documents.completedUploads(binding))
+              .find(item => item.uploadRequestId === uploadRequestId);
+            assert.ok(completed, 'A receipt must identify a current immutable file with verified bytes.');
+            assert.equal(completed.documentReceipt.versionId, replay.value.receipt.versionId);
+            return completed.documentReceipt;
+          } } : {}),
+        resolveDocuments: async ({ taxFilingCaseId, userId }) => {
+          assert.equal(taxFilingCaseId, guidedIntakeCaseId);
+          assert.equal(userId, context.backend.userId);
+          return projectFiles();
+        },
+        resolveReview: async ({ intake, userId, files }) => {
+          assert.equal(userId, context.backend.userId);
+          return resolveGuidedIntakeReview({ intake, files, checks: { identityApproved: true,
+            consentAccepted: context.checks.consentAccepted, fileChecks: context.checks.fileChecks,
+            failedUpload: hasActiveGuidedUploadFailure(intake.answers, context.documents.snapshot().failedUpload) } });
+        },
+      });
+      let created;
+      if (automaticReceipts) {
+        const result = await context.backend.request('read', { taxFilingCaseId: context.backend.caseId });
+        assert.equal(result.status, 200);
+        created = result.value.data.intake;
+        assert.equal(created.questionnaireMode, 'questions-only');
+        assert.equal(created.revision, 1);
+      }
+      guidedIntakeCaseId = context.backend.caseId;
+      context.documents = await createPracticeJointCase(root, guidedIntakeCaseId, { durable: true });
+      const employer = { id: randomUUID(), name: 'Synthetic Market' };
+      const business = { id: randomUUID(), name: 'Synthetic Bakery', activity: 'Baking bread', payment: 'cash',
+        has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes', expenseRecords: 'yes' };
+      const forms1099 = [
+        { id: randomUUID(), type: '1099-nec', payer: 'Synthetic NEC payer', businessId: business.id },
+        { id: randomUUID(), type: '1099-k', payer: 'Synthetic K payer', businessId: business.id, purpose: 'business' },
+      ];
+      const dependent = (name, relationship) => ({ id: randomUUID(), name, relationship,
+        birthDate: relationship === 'child' ? '2015-06-20' : '1960-03-15', monthsAtHome: 12,
+        fullTimeStudent: 'no', disabled: 'no', selfSupport: 'no', filerSupport: 'yes',
+        jointReturn: 'no', otherClaimant: 'no' });
+      const answers = { filingStatus: 'headOfHousehold', residenceState: 'CA', dependentCount: 2,
+        guided: { ...(automaticReceipts ? { questionnaireVersion: 2 } : {}),
+          hasDependents: 'yes', dependents: [dependent('Synthetic Child', 'child'), dependent('Synthetic Parent', 'parent')],
+          qualifyingPerson: 'child', homeCosts: 'yes', wages: 'yes', employers: [employer],
+          business: 'yes', businesses: [{ ...business, ...(automaticReceipts ? { vehicleUse: 'no' } : {}) }],
+          has1099Forms: 'yes', forms1099 } };
+      if (automaticReceipts) {
+        const saved = await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+          expectedRevision: created.revision, requestId: randomUUID(), answers });
+        assert.equal(saved.status, 200);
+        assert.deepEqual(saved.value.data.intake.answers, answers);
+        assert.deepEqual(saved.value.data.intake.documentReceipts, []);
+        context.saved = structuredClone(saved.value.data.intake);
+        context.receiptRevision = context.saved.revision;
+      }
+      const sources = [
+        { type: 'employer', id: employer.id, record: 'w2' },
+        { type: 'business', id: business.id, record: 'income' },
+        { type: 'business', id: business.id, record: 'expenses' },
+        ...forms1099.map(form => ({ type: 'form1099', id: form.id, record: '1099' })),
+      ];
+      const binding = { actor: 'primary', userId: context.backend.userId, sessionId: context.backend.sessionId };
+      for (const source of sources.filter(source => !pageRetry || source.type !== 'employer')) {
+        const bytes = Buffer.from('%PDF-1.4\nSYNTHETIC LOCAL FIXTURE ' + source.type + ' ' + source.record + '\n%%EOF');
+        const requestId = randomUUID();
+        const result = await context.documents.handle({ operation: 'upload', requestId,
+          kind: source.type === 'employer' ? 'w2' : 'support', owner: 'primary',
+          caption: source.type === 'employer' ? null : 'Synthetic ' + source.record,
+          formNumber: 1, part: 'whole', contentType: 'application/pdf', sizeBytes: bytes.length,
+          sha256: createHash('sha256').update(bytes).digest('hex'), fileData: bytes.toString('base64'), source }, binding);
+        assert.equal(result.status, 200);
+        const stored = await context.documents.read(requestId);
+        assert.deepEqual(stored.bytes, bytes);
+        assert.deepEqual(stored.source, source);
+        context.fileEvidence.push({ requestId, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+        if (automaticReceipts) {
+          const recorded = await context.backend.request('record-upload', { taxFilingCaseId: guidedIntakeCaseId,
+            uploadRequestId: requestId, requestId });
+          assert.equal(recorded.status, 200);
+          context.receiptRequests.push({ stage: 'seed', uploadRequestId: requestId, status: recorded.status });
+        }
+      }
+      context.files = projectFiles();
+      const saved = automaticReceipts
+        ? await context.backend.request('read', { taxFilingCaseId: guidedIntakeCaseId })
+        : await context.backend.request('save', { taxFilingCaseId: guidedIntakeCaseId,
+          expectedRevision: 0, requestId: randomUUID(), answers });
+      assert.equal(saved.status, 200);
+      assert.deepEqual(saved.value.data.intake.answers, answers);
+      assert.deepEqual(saved.value.data.intake.documentReceipts, context.files);
+      context.saved = globalThis.structuredClone(saved.value.data.intake);
+      }
+      if (preview) {
+        if (questionsOnly && !automaticReceipts) {
+          const bridge = await startNormalQuestionsBridge(publicOrigin, context);
+          try {
+            await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, bridge, nativeAuth: true,
+              prepare: options => prepare(options, true, null, true),
+              onReady: async options => {
+                await waitForFixture(options.publicOrigin);
+                assert.equal((await fetch(bridge.origin + '/api/account/session/status')).status, 403);
+                const status = await fetch(options.publicOrigin + '/api/account/session/status');
+                assert.equal(status.status, 200);
+                assert.equal((await status.json()).state, 'active');
+                const list = await fetch(options.publicOrigin + '/api/account/intake', { method: 'POST',
+                  headers: { Origin: options.publicOrigin, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ operation: 'list', input: {} }) });
+                assert.equal(list.status, 200);
+                assert.equal((await list.json()).data.viewerUserId, context.backend.userId);
+                process.stdout.write(`Local questions-only Intake: ${options.publicOrigin}/en/dashboard\n`);
+                process.stdout.write('The ordinary Intake route uses a disposable local database and an owner-simulated signed-in account. No uploads or Send are enabled.\n');
+              } });
+          } finally { await bridge.close(); }
+          return;
+        }
+        const relay = await startPracticeRelay('guided');
+        try {
+          await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port,
+            prepare: options => prepare(options, true, relay),
+            onReady: async options => {
+              await relay.prepareInteractivePreview();
+              await waitForFixture(options.publicOrigin);
+              relay.setUpstream(options.publicOrigin);
+              process.stdout.write(`${automaticReceipts ? 'Local automatic-receipt Intake' : 'Local PostgreSQL guided Intake'}: ${relay.origin}/en/dashboard\n`);
+              process.stdout.write('Synthetic answers and sample files are retained until this launcher stops.\n');
+            } });
+        } finally { await relay.close(); }
+        return;
+      }
+      for (const phase of ['before', 'after']) {
+        context.phase = phase;
+        if (phase === 'after') {
+          if (!questionsOnly || automaticReceipts) {
+          const original = context.documents.snapshot();
+          context.documents = await createPracticeJointCase(root, guidedIntakeCaseId, { durable: true });
+          assert.deepEqual(context.documents.snapshot(), original);
+          }
+          await context.backend.restart();
+          assert.equal(context.backend.generations.length, 2);
+          assert.notEqual(context.backend.generations[0].pid, context.backend.generations[1].pid);
+        }
+        await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port,
+          prepare: options => prepare(options, true, null),
+          onReady: async options => {
+            assert.equal(options.publicOrigin, publicOrigin);
+            context.hostGenerations.push({ phase, pid: options.child.pid, temporaryDirectory: options.temporaryDirectory });
+            await run(options, 'guided-intake', null);
+          } });
+        await assert.rejects(access(context.hostGenerations.at(-1).temporaryDirectory), { code: 'ENOENT' });
+      }
+      assert.notEqual(context.hostGenerations[0].pid, context.hostGenerations[1].pid);
+      const finalCounts = await context.backend.counts();
+      await context.backend.close();
+      assert.ok(context.backend.generations.every(generation => generation.exitedAt && generation.exitCode === 0));
+      proof = {
+        caseId: guidedIntakeCaseId, actualNextRestart: true, actualNativeBackendRestart: true,
+        ...(questionsOnly ? { questionnaireMode: 'questions-only' } : {}), automaticReceipts,
+        sameBrowserOrigin: publicOrigin, sameNativeSession: true, sameDurableMockRoot: true,
+        ...(pageRetry ? { seededDocuments: 4, pageTwoRetry: context.pageRetrySummary }
+          : { beforeAndAfterDocuments: context.files.length }), counts: finalCounts,
+        lostResponse: context.lostResponse, staleSaveRejected: context.staleSaveRejected,
+        backendGenerations: context.backend.generations, hostGenerations: context.hostGenerations.map(({ phase, pid }) => ({ phase, pid })),
+      };
+    } finally {
+      try { await context.backend?.close(); } finally {
+        // Keep the small result; published synthetic files have completed their proof.
+        for (const entry of await readdir(root)) if (entry !== 'restart-proof.json') {
+          await rm(path.join(root, entry), { recursive: true, force: true });
+        }
+        if (proof) {
+          proof.cleanup = { nativeBackendStopped: true, nextHostsStopped: true, mockFilesRemoved: true };
+          await writeFile(path.join(root, 'restart-proof.json'), JSON.stringify(proof, null, 2) + '\n');
+        }
+        databaseRun = null;
+      }
+    }
+  }
+
   const [mode, selection = 'all', ...extra] = args;
-  const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-password-reset | browser-access-layout | browser-mobile]';
+  const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-joint-validation | browser-guided-intake | browser-intake-loading | browser-password-reset | browser-access-layout | browser-mobile]';
   if (!mode || mode === '--help') {
     process.stdout.write(`${usage}\n`);
-  } else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'intake-recovery', 'password-reset', 'access-layout', 'mobile', '--flows-only'].includes(selection)) {
+  } else if (mode !== '--run' || extra.length || !['all', 'keep-working', 'session-retry', 'intake-recovery', 'joint-validation', 'guided-intake', 'guided-loading', 'password-reset', 'access-layout', 'mobile', '--flows-only'].includes(selection)) {
     process.stderr.write(`${usage}\n`);
     process.exitCode = 2;
   } else {
-    await startWorkspaceHost({ fixtureFile, hostname: 'localhost',
-      prepare: options => prepare(options, selection === 'intake-recovery'), onReady: options => run(options, selection) });
+    const intakeRecoverySelected = selection === 'intake-recovery';
+    const jointValidationSelected = selection === 'joint-validation';
+    const guidedIntakeSelected = selection === 'guided-intake';
+    const guidedLoadingSelected = selection === 'guided-loading';
+    if (process.env.JAMBO_ACCOUNT_QUESTIONS_ONLY === '1') {
+      assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for questions-only checks.');
+      await runNativeGuidedDatabase(process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1', true,
+        process.env.JAMBO_ACCOUNT_AUTOMATIC_RECEIPTS === '1');
+      return;
+    }
+    if (process.env.JAMBO_ACCOUNT_GUIDED_DATABASE === '1') {
+      const preview = intakeRecoverySelected && process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1';
+      assert.ok(guidedIntakeSelected || preview, 'Use the existing guided check or Intake preview.');
+      await runNativeGuidedDatabase(preview);
+      if (!preview) await runNativeGuidedDatabase(false, false, true);
+      return;
+    }
+    const interactivePreview = !intakeRecoverySelected ? null
+      : process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1' ? 'guided'
+        : process.env.JAMBO_ACCOUNT_JOINT_CORRECTION_PREVIEW === '1' ? 'joint-correction'
+        : process.env.JAMBO_ACCOUNT_SELF_EMPLOYMENT_PREVIEW === '1' ? 'self-employment'
+      : process.env.JAMBO_ACCOUNT_JOINT_PREVIEW === '1' ? 'joint' : null;
+    const nativeScannerCheck = intakeRecoverySelected && process.env.JAMBO_ACCOUNT_PRACTICE_EMULATORS === '1';
+    const practiceRelay = interactivePreview || nativeScannerCheck ? await startPracticeRelay(interactivePreview) : null;
+    try {
+      await startWorkspaceHost({ fixtureFile, hostname: 'localhost',
+        prepare: options => prepare(options, intakeRecoverySelected || jointValidationSelected || guidedIntakeSelected || guidedLoadingSelected, practiceRelay),
+        onReady: async options => {
+          if (!interactivePreview) return run(options, selection, practiceRelay);
+          await practiceRelay.prepareInteractivePreview();
+          await waitForFixture(options.publicOrigin);
+          practiceRelay.setUpstream(options.publicOrigin);
+          if (interactivePreview === 'joint-correction') {
+            for (const role of Object.keys(jointCorrectionRoleDestinations)) {
+              process.stdout.write(`Joint correction ${role} URL: ${practiceRelay.origin}${jointCorrectionRolePath}${role}\n`);
+            }
+            return;
+          }
+          if (interactivePreview === 'guided') {
+            process.stdout.write(`Guided intake test URL: ${practiceRelay.origin}/en/dashboard\n`);
+            return;
+          }
+          const joint = interactivePreview === 'joint';
+          const route = joint ? `/en${exactIntakePath(jointChecklistCaseId)}` : selfEmploymentRoute('en');
+          const name = joint ? 'Joint case' : 'Schedule C intake';
+          process.stdout.write(`${name} test URL: ${practiceRelay.origin}${route}\n`);
+        } });
+    } finally {
+      await practiceRelay?.close();
+    }
   }
 }
 

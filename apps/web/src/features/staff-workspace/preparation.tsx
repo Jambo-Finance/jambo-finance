@@ -88,24 +88,30 @@ function PreparationCase({ caseId, taxYear, caseReferenceLabel, taxYearLabel, ch
   </li>;
 }
 
-function RequestDetails({ row, copy, locale, showRequester, pickupConfirmation }: {
+function RequestDetails({ row, copy, locale, showRequester, pickupConfirmation, nameUnavailable }: {
   row: RequestRow;
   copy: PreparationLabels;
   locale: string;
   showRequester?: boolean;
   pickupConfirmation?: string;
+  nameUnavailable: string;
 }) {
+  const reassignment = row.sourceAssignmentId !== null;
+  const status = row.state === 'pending' ? copy.awaitingApproval
+    : reassignment && row.state === 'expired' ? copy.reassignmentExpired : copy[row.state];
   return <div className='space-y-1'>
-    <strong>{pickupConfirmation ?? (row.state === 'pending' ? copy.awaitingApproval : copy[row.state])}</strong>
+    {reassignment && <strong>{copy.reassignmentRequest}</strong>}
+    <div><strong>{pickupConfirmation ?? status}</strong></div>
     <dl className='workspace-muted space-y-1'>
-      {showRequester && row.requesterName && <div className='flex flex-wrap gap-x-2'>
-        <dt>{copy.requestedBy}</dt><dd>{row.requesterName}</dd>
+      {showRequester && (row.requesterName || reassignment) && <div className='flex flex-wrap gap-x-2'>
+        <dt>{reassignment ? copy.proposedPreparer : copy.requestedBy}</dt>
+        <dd className='[overflow-wrap:anywhere]'>{row.requesterName?.trim() || nameUnavailable}</dd>
       </div>}
       {showRequester && row.requestedAt && <div className='flex flex-wrap gap-x-2'>
         <dt>{copy.requestedAt}</dt><dd><Timestamp value={row.requestedAt} locale={locale} /></dd>
       </div>}
       {row.state === 'pending' && row.expiresAt && <div className='flex flex-wrap gap-x-2'>
-        <dt>{copy.holdExpires}</dt><dd><Timestamp value={row.expiresAt} locale={locale} /></dd>
+        <dt>{reassignment ? copy.approvalDeadline : copy.holdExpires}</dt><dd><Timestamp value={row.expiresAt} locale={locale} /></dd>
       </div>}
     </dl>
     {row.flaggedForOperations && <strong className='workspace-preparation-follow-up'>{copy.followUpNeeded}</strong>}
@@ -193,6 +199,7 @@ export function WorkspacePreparationPage() {
   const acknowledgedAction = feedback === 'joined' ? copy.joinedPreparation
     : feedback === 'takenOver' ? copy.preparationTakenOver
     : feedback === 'reassigned' ? copy.preparationReassigned
+    : feedback === 'reassignmentPending' ? copy.reassignmentPending
     : pickup || feedback === 'updated' ? copy.updated : '';
   const status = loading ? labels.common.loading : busy ? copy.saving : pickupConfirmation ?? (data ? acknowledgedAction : '');
   const caseProps = { caseReferenceLabel: copy.caseReference, taxYearLabel: conversationListLabels[locale].taxYear, busy, perform };
@@ -202,7 +209,8 @@ export function WorkspacePreparationPage() {
       focusTarget={row === confirmedPickup ? resultRow : undefined} actions={row.state === 'pending' ? [
         { input: { operation: 'withdraw', id: row.id }, label: copy.withdraw },
       ] : []}>
-      <RequestDetails row={row} copy={copy} locale={locale} pickupConfirmation={row === confirmedPickup ? pickupConfirmation : undefined} />
+      <RequestDetails row={row} copy={copy} locale={locale} nameUnavailable={labels.common.nameUnavailable}
+        pickupConfirmation={row === confirmedPickup ? pickupConfirmation : undefined} />
     </PreparationCase>)} />;
   const assignments = data && admin && <PreparationQueue key='assigned' name='assigned' title={copy.assignedCases}
     empty={copy.assignedCasesEmpty} rows={assigned.map(row => {
@@ -224,6 +232,18 @@ export function WorkspacePreparationPage() {
             <dt>{copy.preparationContributor}</dt><dd className='[overflow-wrap:anywhere]'>{person.fullName.trim() || labels.common.nameUnavailable}</dd>
           </div>)}
         </dl>
+        {row.pendingTransfer && <div className='space-y-1'>
+          <strong>{copy.reassignmentPending}</strong>
+          <dl className='workspace-muted space-y-1'>
+            <div className='flex flex-wrap gap-x-2'>
+              <dt>{copy.proposedPreparer}</dt>
+              <dd className='[overflow-wrap:anywhere]'>{row.pendingTransfer.fullName.trim() || labels.common.nameUnavailable}</dd>
+            </div>
+            <div className='flex flex-wrap gap-x-2'>
+              <dt>{copy.approvalDeadline}</dt><dd><Timestamp value={row.pendingTransfer.expiresAt} locale={locale} /></dd>
+            </div>
+          </dl>
+        </div>}
         {justPickedUp && <strong>{copy.assignedToYou}</strong>}
       </PreparationCase>;
     })} />;
@@ -259,7 +279,7 @@ export function WorkspacePreparationPage() {
             { input: { operation: 'decline', id: row.id }, label: copy.decline },
           ] : []} backupAction={row.state === 'pending' && canRouteToBackup
             ? { input: { operation: 'activateBackup', id: row.id }, label: copy.activateBackup } : undefined}>
-          <RequestDetails row={row} copy={copy} locale={locale} showRequester />
+          <RequestDetails row={row} copy={copy} locale={locale} nameUnavailable={labels.common.nameUnavailable} showRequester />
         </PreparationCase>)} />}
       {activeWork ? [myWork, assignments, available] : [available, myWork, assignments]}
     </div>}

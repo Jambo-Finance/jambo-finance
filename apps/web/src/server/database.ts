@@ -15,6 +15,7 @@ function createDatabase() {
     connectionString,
     enableChannelBinding: true,
     max: 10,
+    idleTimeoutMillis: 180_000,
     connectionTimeoutMillis: 5_000,
   });
 

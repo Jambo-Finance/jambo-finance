@@ -36,12 +36,12 @@ function safeStatus(value: unknown, acceptClient: boolean): SessionPolicyStatus 
   return Object.freeze({ ...value }) as SessionPolicyStatus;
 }
 
-export function readStaffSessionStatus(value: unknown): SessionPolicyStatus {
-  return safeStatus(value, false);
-}
-
 export function readAccountSessionStatus(value: unknown): SessionPolicyStatus {
   return safeStatus(value, true);
+}
+
+export function readStaffSessionStatus(value: unknown): SessionPolicyStatus {
+  return safeStatus(value, false);
 }
 
 /** Same-origin browser transport. The cookie is the caller identity. */

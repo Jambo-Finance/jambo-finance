@@ -340,6 +340,39 @@ and profiles closed. Redundant preimage copies and empty success logs were
 removed after exact comparison; the scoped patch and unique failure evidence remain.
 [Current code, checks, timings and cleanup](../../../../../docs/output/.tmp/challenge-retry-2026-11-20/review.json).
 
+### Recovering from an interrupted Auth request
+
+`authentication-client.ts` gives each maintained-client HTTP request a 15-second
+deadline, including response-body consumption. The installed fetch library's
+header-only timeout leaves a stalled body pending, so `onRequest` creates a child
+abort signal and `onSuccess`/`onError` release its timer after parsing. The final
+cleanup removes any remaining timers/listeners. An absolute deadline also rejects
+a late response when the browser delays a timer callback.
+
+Passkey options and verification each receive their own HTTP deadline. The device
+chooser runs between them without this timer. A genuine device cancellation keeps
+its existing message; an unsettled verification request stays uncertain even if
+the passkey SDK labels its exception as cancellation. Interrupted requests discard
+partial status/retry metadata, make no automatic retry and do not claim rollback
+or completed logout. Existing store revisions and server admission remain intact.
+Sign-in uses the scoped EN/SW `native.signInUnconfirmed` message; other operations
+retain their existing recovery guidance. No extra API or SQL call is added.
+
+Run from the repository root with the installed Node 24.22.1: `pnpm test
+authentication-client network-recovery`. The existing `flow-store`, `route-provider`,
+`reauthentication-dialog` and `browser-recovery-code` selections cover consumers.
+November 20, 2026 — 132 focused checks passed, including nine installed-SDK tests
+for headers/bodies, independent requests, native errors, cleanup and a simulated
+60-second device chooser. Four synthetic EN/SW browser profiles (1280/360 pixels)
+passed the real 15-second cutoff (15,013–15,036 ms), manual recovery, no automatic
+retry/extra status reads, and passkey HTTP-failure fallback. Visual wrapping,
+scoped lint/types and selected language checks passed. Whole-Web types were blocked
+by concurrent Intake errors; the broad Auth default had ten existing portable-mail
+fixture import failures. Neither result is reported as green. Public/Neon p95,
+physical-device, native Swahili and assistive-technology acceptance are unverified.
+The owned browser/profile/temporary app closed; duplicate preimage and empty success
+logs were removed after comparison. [Scoped patch, inputs, checks and cleanup](../../../../../docs/output/.tmp/auth-network-recovery-2026-11-20/review.json).
+
 ### Follow a sign-in through the code
 
 `server.ts` composes the maintained library with the transaction/guard modules.
@@ -539,6 +572,42 @@ service is exercised in the disposable fixture and has no mounted route.
 
 #### Manual recovery after losing every sign-in method
 
+November 14 design proposal for [Q-011](../../../../../docs/JAMBO_FINANCE_REQUIREMENTS.md#152-open-decisions-required-to-finalize-implementation).
+The owner selected manual review with access kept closed for the claimant.
+Existing password reset preserves factors. Existing authenticator replacement
+requires strong proof from a current session. Manual recovery needs its own
+approved ownership and enrollment rules.
+
+1. **Request.** Sign-in and the routed challenge use the existing fixed,
+   localized General Support entry. A signed-out email code proves access to
+   one ticket. An alternate reachable inbox can receive Support replies. Opening
+   a ticket neither confirms an account exists nor changes sessions or factors.
+   Support can triage and escalate. It should keep credentials, tax records and
+   identity documents out of the ticket. [Support boundary](../general-support/README.md#identity-and-authority).
+2. **Review.** Start with clients. A designated Admin needs a dedicated recovery
+   grant, a current session and recent passkey or password plus authenticator
+   proof. The request must be bound to the exact original account through an
+   approved, independently verified ownership process. An inbox, ticket proof,
+   tax answers or self-supplied documents alone are insufficient. An unresolved
+   proof or handoff channel leaves the request pending. Prohibit self-approval.
+   For any future privileged-target rollout, require two distinct authorized
+   approvers other than the target. Keep that lane held if staffing cannot meet
+   the rule. The private review belongs in Staff Workspace account administration
+   with a permission-checked entry from an escalated ticket.
+3. **Authorize and enroll.** On final approval, bind the decision and one-use,
+   expiring setup handoff to the exact account and review revision. Use an
+   approved channel verified through that recovery review. In one transaction,
+   put the account into recovery setup, retire existing sessions, factors and
+   stale sign-in/reset challenges, and record the audit and durable delivery
+   intent. Recheck current reviewer permission, proof and approval revision on
+   the writer connection after lock waits. Notify previously verified contacts
+   with a way to report an unwanted recovery. The notice carries no setup link.
+   Keep approval and provider delivery status distinct. The restricted
+   setup flow lets the owner set a new password, verify a new authenticator and
+   acknowledge the exact new batch of recovery codes. A fresh normal sign-in is
+   required for protected access. Roles, identity and business records stay
+   bound to the same account. [NIST recovery guidance](https://pages.nist.gov/800-63-4/sp800-63b/events/#account-recovery).
+
 **Selected entry.** Normal routed sign-in groups **Forgot your password?**,
 **Create an account**, and **Get help signing in** under the primary actions.
 The row wraps by the Auth panel's width and stacks in narrow panels. The
@@ -547,6 +616,29 @@ metadata. It keeps the existing shell and ingress policy without mounting
 the onboarding flow. Its links use fixed localized `/support` and `/sign-in`
 destinations. The in-progress challenge and restricted recovery result retain
 their direct Support links.
+
+November 14 comparison of the direct, inline and dedicated early designs:
+Chromium passed English desktop at 1024 px and
+Swahili at 390 px in light mode and 320 px in dark mode. The cases exercised
+disclosure keyboard activation, the Support and pending-request previews,
+the Admin evidence/second-approval gates and Escape focus return. Outfit loaded
+and Vale had zero findings on the scoped English strings. Swahili product
+wording still needs qualified review before release.
+
+The follow-up inline study uses the routed sign-in UI in the isolated Auth
+fixture. It replaces only the Support row below **Create an account**. The
+collapsed disclosure opens to the help text and the existing localized link.
+Chromium preserved action order and form width at 1440, 390 and 360 px. The
+desktop fits in 960 px. The 390 px phone page grows from 887 to 1010 px when
+opened, with page scrolling only. Keyboard opening makes no additional Auth
+request. English Vale passed. [Desktop preview](../../../../../docs/output/authentication-inline-recovery-2026-11-14/desktop-expanded.png) ·
+[Phone preview](../../../../../docs/output/authentication-inline-recovery-2026-11-14/phone-expanded.png).
+
+**Open before enabling resets.** Approve the account-bound ownership evidence,
+who may validate it and which channel may deliver setup if the old inbox is
+lost. Confirm the authorized reviewers, independent privileged coverage and
+who handles contested notices. Without an approved method for an account,
+keep Support available and leave credential recovery unavailable.
 
 **Acceptance.** Use `pnpm test authentication-client browser-sign-in-help`
 from the repository root with installed dependencies and local Chromium. It
@@ -560,6 +652,14 @@ and wrapped in SW. Each sign-in visit used one Auth status read. The explainer
 made zero Auth requests. The full mounted Next.js page also rendered both
 locales at the admitted origin and returned a private no-store 404 for an
 unconfigured origin. Native-language acceptance of the new SW copy is pending.
+
+Before enabling resets, use disposable PostgreSQL to check no mutation at
+intake, revoked/stale reviewers, self-approval, privileged dual control,
+concurrent decisions, expiry/replay and stale sessions, factors and reset
+links. Test rollback, exact-account redemption, delivery retry and controlled
+reissue that makes the previous handoff unusable. Verify exact new recovery-code
+acknowledgement and access denial until a fresh full sign-in. Keep the existing
+named Auth menu and use the owning Support/Staff suites for their integration.
 
 ### Why passkeys have a transaction wrapper
 
@@ -956,20 +1056,111 @@ Offline reference tests simulate rollback/creation contracts; they do not prove
 PostgreSQL concurrency. Final aggregate/browser results and remaining production
 gates belong in the current learning checkpoint, not in an undated claim here.
 
-The policy/status/activity functions accept a server-selected staff/client value
-or trusted selector callback; their default is staff. The callback runs inside the
-same user lock as the read/write. Client callers use the approved15-minute idle/
-one-minute warning profile; staff use five minutes/one minute. The existing staff
-HTTP facade stays staff-only. Neither a function argument nor a status DTO grants
-staff or case authority.
+The policy/status/activity functions accept a server-selected admin/staff/client
+value or trusted selector callback. Their default selects current application
+timing under the user lock: 30 minutes for founders/Workspace Admins, five for
+ordinary Staff and fifteen for clients, with the selected warning and eight-hour maximum. Timing is
+separate from admission; neither a selector argument nor a status DTO grants a role.
 
-`own-account.ts` supplies a safe read-only own-account projection and neutral
-session services. `account-session-policy.ts` adds retained Staff Workspace
-membership to the legacy staff-profile timing check for these new consumers only.
-Revoked membership still selects stricter timing; it grants no admission or role.
-This composition requires schema0009 and runtime SELECT on its membership table;
-missing schema or permissions fail closed. Existing Case/General Support selectors
-keep their original dependency graph.
+`own-account.ts` supplies the safe own-account projection and session services.
+`account-session-policy.ts` delegates to the canonical application selector.
+Retained Staff/membership presence keeps stricter timing after revocation; Admin
+timing requires current authority plus controlled provenance. Schema0009 and the
+existing runtime SELECT rights remain mandatory; missing setup fails closed.
+
+#### Account initial admission query batching — November 20
+
+The exact `selectAccountSessionPolicy` compatibility
+entry and canonical `selectApplicationSessionPolicy` reference select this path
+in `lockResourceSessionAccess`. The read-batching implementation retains the caller's
+user lock as a separate first statement. Its next statement uses the owning
+native-session query to lock and check the exact session before a dependent
+policy/facts projection can lock `sign_in_policy`. A materialized clock follows
+the policy lock. Every native expiry/factor fact comes from the actual locked
+native row, including an updated row returned after a lock wait; it is not
+re-read from the statement's older ordinary session snapshot. User waits precede
+this statement's snapshot. A single statement is not treated as a new snapshot
+after any later wait. Native expiry is compared at PostgreSQL
+precision and keeps the existing 401 denial. Passkeys still lock the exact owned
+credential and read a fresh current-session clock afterward.
+
+The shared fact selection is serialized inside this one query; the installed
+timestamp decoder restores its six date fields. `initialStatus` is a distinct
+immediate result consumed by `lockDashboardSessionAccess`. A selected reader may
+also use an active/warning result with no denial only at its first callback point,
+before membership work or any await; all other results still use
+`assertCurrent`. It never replaces later `readStatus` or `assertCurrent`: every
+post-wait call checks the exact token, retained sign-in and time anew. Custom
+selectors, wrappers and strings keep their existing order and acquire no eager
+clock. This dispatch also serves existing canonical-selector consumers such as
+General Support ticket writes; their mutations and later assertions are unchanged.
+The Account heartbeat retains its separate dispatch and stronger policy lock.
+The same guard's `lockAndAssertCurrent` accepts a trusted read-only resource
+query and its owning synchronous decoder and admission check. It exhausts locked rows
+before sampling the native clock in that statement. The domain decoder runs
+first, preserving domain-absence denial before the post-lock native check;
+then native and policy checks must pass before the mapped row returns. An
+asynchronous decoder is rejected. The caller receives no unchecked clock, and
+Intake still reads grants/packages in a new statement and checks its final
+native/domain predicate after projecting the package. The new native checks
+passed 61/61 on disposable PostgreSQL 17.11; General Support passed 53/53.
+The [batch receipt](../../../../../docs/output/.tmp/staff-repair-2026-11-24/read-batching/check/private-final-results.json)
+records actual results, preserved failures and fixture cleanup.
+The November 24 private canonical-selector checks passed 61/61, and the unchanged
+General Support signed-in profile passed 53/53. The
+[prepared-batch receipt](../../../../../docs/output/.tmp/staff-repair-2026-11-24/query-reuse/check/private-final-results.json)
+retains source, logs and cleanup. The dated counts below describe the earlier
+Account-only implementation; no browser speedup is inferred.
+
+The checked read-batching path uses one initial statement after the
+user lock for TOTP and three for passkeys. Its existing native test also keeps
+an independent policy lock held while an invalid native session is denied,
+proving that the dependent policy lock does not win that denial. The same case
+also extends native expiry and changes native factor generation during actual
+waits, then checks the locked row's new proof. Those checks passed. The November
+20 measured initial counts fell from four to two
+for TOTP and five to four for passkeys. These counts exclude identity resolution and subsequent resource checks.
+The existing `pnpm test authentication-client resource-policy` run passed 53/53
+checks (52 cases plus their parent) on restricted disposable PostgreSQL 18.6.
+Checks cover actual optimized Dashboard admission, statement counts, role/factor/
+recovery restrictions, native/policy/key/domain waits, both Lock-now orderings
+and unchanged custom selectors. Scoped types/lint and independent code review
+passed. Mac SysV setup failures and the corrected warning-state fixture assertion
+remain recorded; no system IPC cleanup was attempted. The isolated container,
+relay and fixture closed. Public p95 is pending Journey's matched ngrok cohort;
+these database checks do not establish the two-second target.
+[Scoped patch, inputs, checks and cleanup](../../../../../docs/output/.tmp/auth-account-initial-guard-2026-11-20/review.json).
+
+#### Account heartbeat query batching — November 21
+
+Only `recordAccountSessionActivity`'s exact Account selector/user SHARE path uses
+the shorter writer. `lockAccountSessionAccessFacts` retains native SHARE, policy
+NO KEY UPDATE and exact-key SHARE in the same order; passkeys still get a fresh
+clock after the key lock. Generic/Staff/custom writers keep their existing path.
+The CAS UPDATE keeps every sign-in/user/revision, locked/idle/absolute predicate,
+its own database clock and zero-row 409. Its RETURNING now supplies actual policy
+fields for this Account path.
+
+Raw proof facts stay private and retain PostgreSQL microseconds. Completion uses
+the existing `readLockedSessionClockAndCheck` for a fresh exact token, retained
+sign-in and native expiry check, plus a read-only comparison of all current facts
+and exact passkey ownership against the original raw proof merged with RETURNING.
+If they match, the unchanged evaluator uses that fresh clock. If they differ,
+the full current inspection runs again. This detects same-transaction trigger
+changes to proof, acknowledgement, generations, keys or policy despite held locks.
+Any denial rolls back the heartbeat and trigger writes together. Exported proof
+and status shapes stay unchanged; there is no activity suppression or new API.
+
+The existing `pnpm test authentication-client resource-policy` run passed 61/61
+results (60 cases plus parent) on restricted disposable PostgreSQL 18.6. Healthy
+TOTP/passkey activity requires four/six statements after the user lock, down from
+seven/nine, with one completion query and no second key lock. Explicit 321 µs
+proof values use the fast path. Five trigger-mutation cases prove fallback,
+correct denial and full rollback. The original CAS, competing heartbeat, role,
+native/policy/key/domain expiry and both manual-lock ordering cases remain.
+Scoped types/lint and independent source review passed. The owned fixture,
+relay/container/volumes closed; public p95 awaits Journey's matched cohort.
+[Scoped patch, native proof and cleanup](../../../../../docs/output/.tmp/auth-account-activity-2026-11-21/review.json).
 
 The four ordinary App Router entries are `app/api/account/profile/route.ts` and
 `app/api/account/session/{status,activity,lock}/route.ts`. Each validates configured
@@ -1029,12 +1220,96 @@ receipts go to `docs/output/.tmp/authentication/`; preserve useful accepted
 results before overwriting/clearing them. Reports are evidence for their exact source,
 not a certificate for later renamed/changed files.
 
-### Password reset email
+### Private database request timing
 
-Run `pnpm test password-reset email` from the repository root or choose
-**Password reset email** in the test menu. It checks the selected template,
-locale and recipient. Native Staff reset and its bridge have separate
-source and acceptance work.
+Run `pnpm test authentication-client database-trace` from the repository root,
+or select it through the existing menu. The named profile registers only the
+trace checks; it does not arm the running app. Offline timing/privacy checks
+run without a database. The preserved native case is opt-in through the existing
+`JAMBO_FINANCE_AUTH_TRACE_FIXTURE_DATABASE`, `_PORT` and `_PASSWORD` test settings.
+Its operator must supply a new empty loopback PostgreSQL 18 database, exact
+fixture role and random database name; the case verifies these before writes.
+It closes pools, while the operator owns dropping the database/role and stopping
+its relays/server. Never point this empty-baseline case at retained development data.
+
+`database-trace.ts` accepts trusted server operations `intake`, `dashboard`,
+`staff_workspace`, `staff_intake`, `staff_activity` and `staff_conversation` alongside the existing
+heartbeat/passkey labels. Staff transport wrappers run only after existing origin
+admission; Intake tracing covers only the validated selected-read branch.
+Conversation tracing covers only the validated `read` dispatch after existing
+ingress, body and resource checks. Session status/lock, Intake lists, spouse
+permissions and other conversation operations are not added to this capture scope.
+Services, guards and public APIs stay unchanged.
+Production bypasses tracing
+before file/database access. Development still requires the existing private,
+unexpired local capture file. No new header, environment setting or activation
+mechanism is added. New output files request mode `0600`; existing permissions are not
+changed. Records retain bounded timings, pool counts, phase labels and random
+correlation IDs, never SQL text/parameters, request bodies, headers or user/file IDs.
+
+Explicit FOR…OF relations take precedence over nested FROM clauses. Multiple
+targets use `combined_row_locks`; unknown aliases or ambiguous unqualified queries
+remain generic rather than being guessed as user locks. Named prepared SQL stays
+untouched. Concurrent traces keep their own checkout/query context, and hooks are
+restored on success or failure. The returned Response and its unread body remain
+unchanged.
+
+An admitted server route may pass optional third argument
+`{ enteredAt: performance.now() }`, captured at its own entry before imports.
+Never derive it from request headers/body. When armed, the trace adds only
+`routeTiming: { enteredAt: <derived UTC ISO>, preludeMs: <number> }`. Prelude ends
+immediately before the existing database capture, including arm/pool setup.
+It excludes Next work before route entry and does not replace database duration.
+Only finite nonnegative monotonic entries within the past 30 minutes are accepted;
+missing, future, malformed or throwing contexts omit this optional data. Disabled
+tracing never reads the context. Application work still executes exactly once.
+
+November 21 — All four original cases now live in the canonical Auth suite;
+the superseded standalone trace file was removed only after equivalent native
+coverage and reference checks. Offline checks passed three cases and skipped the
+native case; all four checks passed on owned PostgreSQL 18.6, including queued
+checkout and a tagged lock
+confirmed by pg_blocking_pids. New assertions cover Intake gates/privacy, explicit
+and combined lock labels, original parameters/prepared SQL, and error cleanup.
+Scoped types/lint passed. The owned database/role, relays, fixture and container
+closed. No app trace was armed or live Intake timing measured in this Auth window.
+[Source, commands, equivalence and cleanup](../../../../../docs/output/.tmp/auth-intake-trace-2026-11-21/review.json).
+
+The subsequent route-entry extension passed five offline cases with the unchanged
+native case explicitly skipped; scoped types/lint passed. No pool/locking code
+changed, so native PostgreSQL proof above was not rerun or relabelled. No fixture,
+server, browser, database or capture arm was used in this extension.
+[Route timing inputs, checks and release](../../../../../docs/output/.tmp/auth-route-entry-trace-2026-11-21/review.json).
+
+November 24, 2026 — Case's frozen private Staff-read assembly passed 61 Auth
+policy checks and five offline tracing checks; the unchanged native trace case
+was explicitly skipped. Its 49 HTTP checks passed, with strict Web types passing
+after installed Next CLI type generation and scoped lint passing. The initial
+type-generation failure and two mounted-fixture failures remain retained;
+fixture-only tracer forwarding preceded the final HTTP pass. Independent readback
+verified the settlement-linked logs and all four pre-update Auth input hashes
+against the executed manifest and canonical Auth files. The settlement records
+four runner groups and two disposable PostgreSQL clusters removed, with no
+resources remaining. These results cover the private assembly, not a fresh
+canonical or browser p95 run; Case/Account materialization has a separate receipt.
+[Executed inputs](../../../../../docs/output/.tmp/staff-repair-2026-11-24/case-read/combined-input-manifest-r3.json)
+and [results and cleanup](../../../../../docs/output/.tmp/staff-repair-2026-11-24/case-read/final-settlement.json)
+retain the qualified evidence.
+
+### Password reset email and Staff bridge
+
+Run these sections from the repository root after installing workspace dependencies.
+Both are also available through `pnpm test --menu`.
+
+```sh
+pnpm test password-reset email
+pnpm test password-reset staff-bridge
+```
+
+The email section checks the selected template, locale and recipient. The Staff
+bridge uses Better Auth's memory adapter and a simulated transaction to check
+link capture, delivery after commit, replay and rate limiting. The native Staff
+reset suite covers PostgreSQL rollback.
 
 ### What the layers establish
 

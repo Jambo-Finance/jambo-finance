@@ -4,11 +4,12 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Button } from '@/components/controls/button';
 import { Dialog, DialogContent, DialogTitle, type DialogFocusReturn } from '@/components/controls/dialog';
 import { useWorkspace, workspaceError } from './context';
-import { WorkspaceRequestError } from './http-client';
+import { WorkspaceRequestError, type WorkspaceClient } from './http-client';
 
-export function MutationDialog({ title, operation, input, submitLabel, busyLabel, children, destructive = false,
+export function MutationDialog({ title, operation, input, submitLabel, busyLabel, children, destructive = false, requestClient,
   returnFocus, onSuccess, onClose, onRefresh }: {
   title: string; operation: string; input: () => object; submitLabel: string; busyLabel: string;
+  requestClient?: WorkspaceClient;
   children: ReactNode; destructive?: boolean; returnFocus: DialogFocusReturn; onSuccess: (result: unknown) => boolean;
   onClose: () => void; onRefresh: () => void;
 }) {
@@ -40,7 +41,7 @@ export function MutationDialog({ title, operation, input, submitLabel, busyLabel
     };
     let result: unknown;
     try {
-      result = await controller.client.request(operation, body.current, abort.signal, locale);
+      result = await (requestClient ?? controller.client).request(operation, body.current, abort.signal, locale);
     } catch (failure) {
       if (!current()) return;
       if (failure instanceof WorkspaceRequestError && failure.status === 401) { void controller.recheckSession(); return; }

@@ -113,7 +113,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       return result;
     };
   }
-  pool.on('connect', instrument);
+  // Reopened runtimes reuse idle clients, so observe every checkout.
+  pool.on('acquire', instrument);
   const first = await pool.connect();
   instrument(first);
   first.release();
@@ -132,7 +133,7 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
   let closed = false;
   function close() {
     if (closed) return;
-    pool.off('connect', instrument);
+    pool.off('acquire', instrument);
     for (const [client, realQuery] of originals) client.query = realQuery;
     originals.clear();
     globalThis.fetch = savedNetwork.fetch;
@@ -331,6 +332,8 @@ export async function createRuntime(pool, { fixtureOwnerPool = pool, caseNotific
       readTaxFilingCaseSupportTeam, listAssignableSupportStaff,
       readWorkspaceEntry: loadNamed('server/staff-workspace/access').readWorkspaceEntry,
       withWorkspaceActor: loadNamed('server/staff-workspace/access').withWorkspaceActor,
+      withWorkspaceSessionRead: loadNamed('server/staff-workspace/access').withWorkspaceSessionRead,
+      lockActiveMembershipForRead: loadNamed('server/staff-workspace/access').lockActiveMembershipForRead,
       lockWorkspaceCaseEligibility: loadNamed('server/staff-workspace/access').lockWorkspaceCaseEligibility,
       createCaseConversationOperations,
       recheckTaxFilingCaseSessionAccess,

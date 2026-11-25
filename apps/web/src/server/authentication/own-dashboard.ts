@@ -8,6 +8,7 @@ import type { DashboardAdmission } from '../../features/client-dashboard/dashboa
 import { getDatabase } from '../database';
 import { lockWorkspaceMembershipForAdmittedDashboard } from '../staff-workspace/access';
 import { listOwnDashboardDrafts } from '../tax-filing-cases/intake';
+import { createQuestionsOnlyGuidedIntakeAdapter } from '../tax-filing-cases/intake-guided';
 import { resolveCurrentSession, type CurrentSessionBinding } from './current-session';
 import { readAccountSessionStatus, readOwnAccountProfileInTransaction } from './own-account';
 import { lockDashboardSessionAccess } from './session-access';
@@ -44,7 +45,8 @@ async function readDashboard(binding: CurrentSessionBinding, projections: Dashbo
         throw new DashboardProjectionError('staffAccess', error);
       });
     const drafts = projections.drafts
-      ? await listOwnDashboardDrafts(transaction, binding, assertCurrent).catch(error => {
+      ? await listOwnDashboardDrafts(transaction, binding, assertCurrent,
+        createQuestionsOnlyGuidedIntakeAdapter(process.env)).catch(error => {
         throw new DashboardProjectionError('drafts', error);
       })
       : null;

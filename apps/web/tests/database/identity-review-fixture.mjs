@@ -164,6 +164,7 @@ export async function createIdentityReviewRuntime(pool, options) {
       [file('server/authentication/session-access'), {
         recheckSessionAccess: runtime.recheckSessionAccess,
         lockResourceSessionAccess: runtime.lockResourceSessionAccess,
+        lockDashboardSessionAccess: runtime.lockDashboardSessionAccess,
         readSessionPolicyStatus: runtime.readSessionPolicyStatus,
         lockCurrentSignIn: runtime.lockCurrentSignIn, recordSessionActivity: runtime.recordSessionActivity,
       }],

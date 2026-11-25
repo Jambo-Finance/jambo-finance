@@ -1,0 +1,153 @@
+{
+  "purpose": "Contextual stock photography for the Window Chapters intake; not actual Jambo Finance clients or staff.",
+  "selectedOn": "2026-11-18",
+  "license": {
+    "name": "Pexels License",
+    "url": "https://www.pexels.com/license/",
+    "terms": "https://www.pexels.com/terms-of-service/",
+    "checked": "2026-11-18",
+    "commercialUse": true,
+    "attributionRequired": false,
+    "modificationAllowed": true,
+    "conditions": "Contextual stock use; no implied customer/staff endorsement, standalone resale, stock redistribution or trademark use. Third-party/model rights not independently verified."
+  },
+  "photos": [
+    {
+      "role": "family",
+      "provider": "Pexels",
+      "sourceId": "36812790",
+      "creator": "Vitaly Gariev",
+      "sourcePage": "https://www.pexels.com/photo/mother-and-daughter-studying-together-at-home-36812790/",
+      "masterKind": "provider-resized JPEG; not the full camera original",
+      "masterSha256": "692c4e1942d736a15cb3afa3102d942f42165b13ee1e59f6edee4cee3c47474c"
+    },
+    {
+      "role": "work",
+      "provider": "Pexels",
+      "sourceId": "7857532",
+      "creator": "Kampus Production",
+      "sourcePage": "https://www.pexels.com/photo/woman-sitting-at-the-table-and-packing-orders-7857532/",
+      "masterKind": "provider-resized JPEG; not the full camera original",
+      "masterSha256": "9e02e6d3fe3ba66387eb3251f45bc2e697d1891c82e9fe669099c574944f0240"
+    },
+    {
+      "role": "records",
+      "provider": "Pexels",
+      "sourceId": "4792285",
+      "creator": "Anete Lusina",
+      "sourcePage": "https://www.pexels.com/photo/person-choosing-document-in-folder-4792285/",
+      "masterKind": "provider-resized JPEG; not the full camera original",
+      "masterSha256": "c12f53e8cb9b38274aa2de451aebf58fef2d0bd3165dde63dee051973c6a642d"
+    }
+  ],
+  "derivatives": [
+    {
+      "role": "family",
+      "device": "desktop",
+      "crop": {
+        "x": 500,
+        "y": 0,
+        "width": 590,
+        "height": 788
+      },
+      "width": 640,
+      "height": 855,
+      "quality": 82,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 36880,
+      "sha256": "1e8a501de53af72c9d0b5ab5cf8dff8399e1bd898cac8e93dc9faf3ae4a800dc",
+      "path": "/images/intake-chapters/family-desktop.webp"
+    },
+    {
+      "role": "family",
+      "device": "phone",
+      "crop": {
+        "x": 610,
+        "y": 80,
+        "width": 448,
+        "height": 708
+      },
+      "width": 480,
+      "height": 759,
+      "quality": 78,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 22254,
+      "sha256": "3603badac14bc83191625a90fc9239346357af92382fff0229ce5582148ab8a5",
+      "path": "/images/intake-chapters/family-phone.webp"
+    },
+    {
+      "role": "work",
+      "device": "desktop",
+      "crop": {
+        "x": 350,
+        "y": 0,
+        "width": 700,
+        "height": 934
+      },
+      "width": 640,
+      "height": 854,
+      "quality": 82,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 29624,
+      "sha256": "f41da1227c02f1e6ae4c44b2e15830416557480457e12948956aef6a0ff543f7",
+      "path": "/images/intake-chapters/work-desktop.webp"
+    },
+    {
+      "role": "work",
+      "device": "phone",
+      "crop": {
+        "x": 450,
+        "y": 180,
+        "width": 476,
+        "height": 754
+      },
+      "width": 480,
+      "height": 761,
+      "quality": 78,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 16194,
+      "sha256": "8699792f38030a7852ac5660c52ce1fcb9b4ce6195a20a3632c53c355d764077",
+      "path": "/images/intake-chapters/work-phone.webp"
+    },
+    {
+      "role": "records",
+      "device": "desktop",
+      "crop": {
+        "x": 300,
+        "y": 0,
+        "width": 700,
+        "height": 934
+      },
+      "width": 640,
+      "height": 854,
+      "quality": 82,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 27776,
+      "sha256": "65c7a26c01d381cb23ce183cedf719caba4a59dcc4cce138aa14b5b7acf7fca7",
+      "path": "/images/intake-chapters/records-desktop.webp"
+    },
+    {
+      "role": "records",
+      "device": "phone",
+      "crop": {
+        "x": 280,
+        "y": 250,
+        "width": 432,
+        "height": 684
+      },
+      "width": 480,
+      "height": 760,
+      "quality": 78,
+      "format": "WebP",
+      "encoding": "lossy; cwebp1.6.0 method6; metadata none",
+      "bytes": 15280,
+      "sha256": "40be9820f9b294ac87fb33a74ca152d78f179e799d5651bc0f13649c3c4169b8",
+      "path": "/images/intake-chapters/records-phone.webp"
+    }
+  ]
+}

@@ -4,6 +4,7 @@ import {
   isPasskeyId, maximumPasskeyNameLength,
   type PasskeyMutationReceipt, type PasskeyPage,
 } from '../../features/authentication/passkey-management-contract';
+import { traceAuthRequest } from './database-trace';
 import { privateJson, isSameOriginRequest } from './session-policy-handler';
 import { PasskeyManagementError, readSavedPasskeys, renameSavedPasskey, removeSavedPasskey } from './passkey-management';
 
@@ -132,5 +133,8 @@ export function createPasskeyManagementRequestHandler(options: { origin: string;
 export function handlePasskeyManagementRequest(request: Request, options: { origin: string }): Promise<Response> {
   const handle = createPasskeyManagementRequestHandler({ origin: options.origin,
     services: { list: readSavedPasskeys, rename: renameSavedPasskey, remove: removeSavedPasskey } });
+  if (request.method === 'GET') return traceAuthRequest('passkey_list', () => handle(request));
+  if (request.method === 'PATCH') return traceAuthRequest('passkey_rename', () => handle(request));
+  if (request.method === 'DELETE') return traceAuthRequest('passkey_remove', () => handle(request));
   return handle(request);
 }

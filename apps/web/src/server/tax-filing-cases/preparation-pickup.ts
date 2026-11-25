@@ -1,12 +1,15 @@
 import 'server-only';
 
 import { randomUUID } from 'node:crypto';
-import { and, desc, eq, exists, gt, inArray, isNull, ne, notExists, or, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, gt, inArray, isNotNull, isNull, ne, notExists, or, sql, type SQL } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { user } from '../../database/authentication';
 import { workspaceMembership } from '../../database/staff-workspace';
-import { preparationAction, preparationCase, preparationContributor, preparationPickup, preparationWorker } from '../../database/tax-filing-case-preparation';
+import { preparationAccessReview, preparationAction, preparationCase, preparationContributor, preparationPickup, preparationWorker } from '../../database/tax-filing-case-preparation';
 import { taxFilingCase } from '../../database/tax-filing-cases';
-import { databaseNow, hasRetainedFounderEvidence, withWorkspaceActor, type WorkspaceContext, type WorkspaceTransaction } from '../staff-workspace/access';
+import { readGeneralSupportCapabilities } from '../general-support/capabilities';
+import { databaseNow, hasRetainedFounderEvidence, withWorkspaceActor, type Membership, type WorkspaceContext, type WorkspaceTransaction } from '../staff-workspace/access';
+import { fail } from '../staff-workspace/validation';
 import { accessDenied, accountId, changed, inputObject, lockTaxFilingCase, uuid } from './transactions';
 
 export const preparationOperations = ['pickup', 'approve', 'decline', 'withdraw', 'activateBackup', 'join', 'takeOver', 'reassign'] as const;
@@ -18,6 +21,9 @@ const hour = 60 * 60 * 1000;
 const pageSize = 25;
 const assignedWorkflowStates = ['READY_FOR_STAFF', 'STAFF_REVIEW', 'READY_FOR_MANUAL_PREP', 'PREP_IN_PROGRESS'] as const;
 const preparationLock = sql`select pg_advisory_xact_lock(hashtextextended('jambo-finance.preparation-pickup.v1', 0))`;
+const sourceAssignment = alias(preparationPickup, 'source_assignment');
+const sourcePreparer = alias(user, 'source_preparer');
+const transferApprover = alias(user, 'transfer_approver');
 
 function activeAssignment() {
   return and(eq(preparationPickup.state, 'assigned'), isNull(preparationPickup.endedAt))!;
@@ -34,6 +40,8 @@ function assignedCase() {
 }
 
 function eligibleRequester(transaction: WorkspaceTransaction) {
+  // The held request retains its original approval requirement if its recipient
+  // becomes a senior. Active same-scope eligibility still has to hold.
   return exists(transaction.select({ id: preparationWorker.userId }).from(preparationWorker)
     .innerJoin(workspaceMembership, eq(workspaceMembership.userId, preparationWorker.userId))
     .where(and(eq(preparationWorker.userId, preparationPickup.workerId),
@@ -43,16 +51,118 @@ function eligibleRequester(transaction: WorkspaceTransaction) {
       eq(workspaceMembership.state, 'active'))));
 }
 
-function pending(transaction: WorkspaceTransaction, now: Date) {
+function pending(transaction: WorkspaceTransaction, now: Date | SQL) {
+  const activeSource = exists(transaction.select({ id: sourceAssignment.id }).from(sourceAssignment)
+    .where(and(eq(sourceAssignment.id, preparationPickup.sourceAssignmentId), eq(sourceAssignment.caseId, preparationPickup.caseId),
+      eq(sourceAssignment.state, 'assigned'), isNull(sourceAssignment.endedAt))));
   return and(eq(preparationPickup.state, 'pending'), gt(preparationPickup.expiresAt, now),
-    availableCase(), eligibleRequester(transaction))!;
+    or(and(isNull(preparationPickup.sourceAssignmentId), availableCase()), and(activeSource, assignedCase())),
+    eligibleRequester(transaction))!;
 }
 
-function workerCommitment(transaction: WorkspaceTransaction, workerId: string | typeof preparationWorker.userId, now: Date) {
+type Enrollment = Pick<typeof preparationWorker.$inferSelect, 'level' | 'scopeKey'>;
+
+function memberAccessInput(value: unknown, approve: boolean) {
+  const input = inputObject(value, ['targetUserId', 'expectedViewerUserId', 'expectedViewerSessionId',
+    ...(approve ? ['reviewId', 'requestId'] : [])]);
+  const targetUserId = accountId(input.targetUserId);
+  const expectedViewer = { userId: accountId(input.expectedViewerUserId), sessionId: accountId(input.expectedViewerSessionId) };
+  return { input, targetUserId, options: { admin: true, expectedViewer, discoverUsers: async () => [targetUserId] } };
+}
+
+async function memberEnrollment(transaction: WorkspaceTransaction, targetUserId: string, update = false) {
+  const [member] = await transaction.select().from(workspaceMembership)
+    .where(eq(workspaceMembership.userId, targetUserId)).for('share');
+  if (!member) fail('WORKSPACE_CHANGED', 'CONFLICT');
+  const query = transaction.select({ level: preparationWorker.level, scopeKey: preparationWorker.scopeKey }).from(preparationWorker)
+    .where(and(eq(preparationWorker.userId, targetUserId), eq(preparationWorker.membershipRevision, member.revision),
+      isNull(preparationWorker.revokedAt)));
+  const [enrollment] = member.state === 'active' ? await (update ? query.for('update') : query.for('share')) : [];
+  return { member, enrollment: enrollment ?? null };
+}
+
+async function projectMemberAccess(context: WorkspaceContext, member: Membership, preparation: Enrollment | null) {
+  const { transaction, binding: { userId, sessionId } } = context;
+  const targetUserId = member.userId;
+  const admin = member.role === 'admin';
+  const adminEligible = admin && member.state === 'active' && await hasRetainedFounderEvidence(transaction, targetUserId);
+  const generalSupport = admin ? adminEligible : (await readGeneralSupportCapabilities(transaction, member)).generalSupport;
+  const effectivePreparation = admin ? adminEligible ? { level: 'senior' as const, scopeKey: null } : null : preparation;
+  const [review] = preparation && member.role === 'staff' ? await transaction.select({ id: preparationAccessReview.id,
+    reference: preparationAccessReview.reference, worksite: preparationAccessReview.worksite,
+    expiresAt: preparationAccessReview.expiresAt, approvedAt: preparationAccessReview.approvedAt }).from(preparationAccessReview)
+    .where(and(eq(preparationAccessReview.userId, targetUserId), eq(preparationAccessReview.membershipRevision, member.revision),
+      eq(preparationAccessReview.scopeKey, preparation.scopeKey), preparation.level === 'junior'
+        ? and(isNull(preparationAccessReview.approvedAt), gt(preparationAccessReview.expiresAt, sql`clock_timestamp()`))
+        : isNotNull(preparationAccessReview.approvedAt))) : [];
+  // Preserve the preparation queue's visibility: only the case's Operations
+  // Admin and the designated approver can see another person's pending transfer.
+  const [transfer] = effectivePreparation ? await transaction.select({ caseId: preparationPickup.caseId, taxYear: taxFilingCase.taxYear,
+    responsiblePreparerName: sourcePreparer.name, approverName: transferApprover.name, expiresAt: preparationPickup.expiresAt })
+    .from(preparationPickup).innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
+    .innerJoin(taxFilingCase, eq(taxFilingCase.id, preparationPickup.caseId))
+    .innerJoin(sourceAssignment, eq(sourceAssignment.id, preparationPickup.sourceAssignmentId))
+    .innerJoin(sourcePreparer, eq(sourcePreparer.id, sourceAssignment.workerId))
+    .innerJoin(transferApprover, eq(transferApprover.id, preparationPickup.approverId))
+    .where(and(eq(preparationPickup.workerId, targetUserId), pending(transaction, sql`clock_timestamp()`),
+      or(eq(preparationCase.operationsUserId, userId), eq(preparationPickup.approverId, userId)))).limit(1) : [];
+  await context.assertLive();
+  return { viewer: { userId, sessionId }, targetUserId, generalSupport, preparation: effectivePreparation,
+    review: review ? { ...review, expiresAt: review.expiresAt.toISOString(), approvedAt: review.approvedAt?.toISOString() ?? null } : null,
+    pendingTransfer: transfer?.expiresAt ? { ...transfer, expiresAt: transfer.expiresAt.toISOString() } : null };
+}
+
+export function readPreparationMemberAccess(headers: Headers, value: unknown) {
+  const { targetUserId, options } = memberAccessInput(value, false);
+  return withWorkspaceActor(headers, options, async context => {
+    const { member, enrollment } = await memberEnrollment(context.transaction, targetUserId);
+    return projectMemberAccess(context, member, enrollment);
+  });
+}
+
+export function approvePreparationMemberAccess(headers: Headers, value: unknown) {
+  const { input, targetUserId, options } = memberAccessInput(value, true);
+  const reviewId = uuid(input.reviewId), requestId = uuid(input.requestId);
+  return withWorkspaceActor(headers, options, async context => {
+    const { transaction, binding: { userId, sessionId } } = context;
+    await transaction.execute(preparationLock);
+    const { member, enrollment } = await memberEnrollment(transaction, targetUserId, true);
+    if (targetUserId === userId || member.role !== 'staff' || !enrollment) fail('WORKSPACE_CHANGED', 'CONFLICT');
+    const [previous] = await transaction.select().from(preparationAccessReview).where(and(
+      eq(preparationAccessReview.approvedByUserId, userId), eq(preparationAccessReview.approvalRequestId, requestId)));
+    if (previous) {
+      if (previous.id !== reviewId || previous.userId !== targetUserId || previous.approvedBySessionId !== sessionId) {
+        fail('REQUEST_KEY_REUSED', 'CONFLICT');
+      }
+      if (previous.membershipRevision !== member.revision || previous.scopeKey !== enrollment.scopeKey
+        || enrollment.level !== 'senior') fail('WORKSPACE_CHANGED', 'CONFLICT');
+      return projectMemberAccess(context, member, enrollment);
+    }
+    if (enrollment.level !== 'junior') fail('WORKSPACE_CHANGED', 'CONFLICT');
+    await context.assertLive();
+    const now = await databaseNow(transaction);
+    const [review] = await transaction.update(preparationAccessReview).set({
+      approvedAt: now, approvedByUserId: userId, approvedBySessionId: sessionId, approvalRequestId: requestId,
+    }).where(and(eq(preparationAccessReview.id, reviewId), eq(preparationAccessReview.userId, targetUserId),
+      eq(preparationAccessReview.membershipRevision, member.revision), eq(preparationAccessReview.scopeKey, enrollment.scopeKey),
+      isNull(preparationAccessReview.approvedAt), gt(preparationAccessReview.expiresAt, sql`clock_timestamp()`)))
+      .returning({ id: preparationAccessReview.id });
+    if (!review) fail('WORKSPACE_CHANGED', 'CONFLICT');
+    const [preparation] = await transaction.update(preparationWorker).set({ level: 'senior' }).where(and(
+      eq(preparationWorker.userId, targetUserId), eq(preparationWorker.membershipRevision, member.revision),
+      eq(preparationWorker.scopeKey, enrollment.scopeKey), eq(preparationWorker.level, 'junior'), isNull(preparationWorker.revokedAt)))
+      .returning({ level: preparationWorker.level, scopeKey: preparationWorker.scopeKey });
+    if (!preparation) fail('WORKSPACE_CHANGED', 'CONFLICT');
+    return projectMemberAccess(context, member, preparation);
+  });
+}
+
+function workerCommitment(transaction: WorkspaceTransaction, workerId: string | typeof preparationWorker.userId, now: Date, exceptPickupId?: string) {
   return transaction.select({ id: preparationPickup.id }).from(preparationPickup)
     .innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
     .innerJoin(taxFilingCase, eq(taxFilingCase.id, preparationPickup.caseId))
-    .where(and(eq(preparationPickup.workerId, workerId), or(activeAssignment(), pending(transaction, now))));
+    .where(and(eq(preparationPickup.workerId, workerId), exceptPickupId ? ne(preparationPickup.id, exceptPickupId) : undefined,
+      or(activeAssignment(), pending(transaction, now))));
 }
 
 function preparationEnrollments(transaction: WorkspaceTransaction) {
@@ -63,8 +173,18 @@ function preparationEnrollments(transaction: WorkspaceTransaction) {
       eq(workspaceMembership.state, 'active'), eq(workspaceMembership.revision, preparationWorker.membershipRevision)));
 }
 
-function currentSenior() {
-  return and(eq(preparationWorker.level, 'senior'), isNull(preparationWorker.revokedAt))!;
+function transfersForAssignment(transaction: WorkspaceTransaction, assignmentId: string, now: Date) {
+  return transaction.select({ id: preparationPickup.id }).from(preparationPickup)
+    .innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
+    .innerJoin(taxFilingCase, eq(taxFilingCase.id, preparationPickup.caseId))
+    .where(and(eq(preparationPickup.sourceAssignmentId, assignmentId), pending(transaction, now)));
+}
+
+async function endAssignment(transaction: WorkspaceTransaction, assignmentId: string, caseId: string, now: Date) {
+  const [ended] = await transaction.update(preparationPickup).set({ endedAt: now }).where(and(
+    eq(preparationPickup.id, assignmentId), eq(preparationPickup.caseId, caseId), activeAssignment()))
+    .returning({ id: preparationPickup.id });
+  if (!ended) changed();
 }
 
 async function readAssignedPreparation(transaction: WorkspaceTransaction, userId: string, now: Date) {
@@ -81,6 +201,13 @@ async function readAssignedPreparation(transaction: WorkspaceTransaction, userId
     .orderBy(preparationPickup.caseId).limit(pageSize);
   if (!rows.length) return [];
   const occupied = ownEnrollment?.level === 'senior' ? (await workerCommitment(transaction, userId, now).limit(1)).length > 0 : true;
+  const pendingTransfers = await transaction.select({ sourceAssignmentId: preparationPickup.sourceAssignmentId,
+    id: preparationPickup.id, fullName: user.name, expiresAt: preparationPickup.expiresAt,
+    approverId: preparationPickup.approverId }).from(preparationPickup)
+    .innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
+    .innerJoin(taxFilingCase, eq(taxFilingCase.id, preparationPickup.caseId))
+    .innerJoin(user, eq(user.id, preparationPickup.workerId))
+    .where(and(inArray(preparationPickup.sourceAssignmentId, rows.map(row => row.assignmentId)), pending(transaction, now)));
   const people = await transaction.select({ caseId: preparationContributor.caseId, userId: user.id, fullName: user.name })
     .from(preparationContributor).innerJoin(user, eq(user.id, preparationContributor.userId))
     .innerJoin(preparationCase, eq(preparationCase.caseId, preparationContributor.caseId))
@@ -95,10 +222,13 @@ async function readAssignedPreparation(transaction: WorkspaceTransaction, userId
   return rows.map(({ scopeKey, operationsUserId, ...row }) => {
     const ownAssignment = row.responsiblePreparer.userId === userId;
     const inScope = ownEnrollment?.scopeKey === scopeKey;
+    const transfer = pendingTransfers.find(item => item.sourceAssignmentId === row.assignmentId);
+    const pendingTransfer = transfer?.expiresAt && (operationsUserId === userId || transfer.approverId === userId)
+      ? { id: transfer.id, fullName: transfer.fullName, expiresAt: transfer.expiresAt.toISOString() } : null;
     const contributors = people.filter(person => person.caseId === row.caseId && person.userId !== row.responsiblePreparer.userId)
       .map(({ userId, fullName }) => ({ userId, fullName }));
-    return { ...row, contributors, canJoin: inScope && !ownAssignment && !contributors.some(person => person.userId === userId),
-      canTakeOver: inScope && !ownAssignment && !occupied, canReassign: operationsUserId === userId };
+    return { ...row, contributors, pendingTransfer, canJoin: inScope && !ownAssignment && !contributors.some(person => person.userId === userId),
+      canTakeOver: inScope && !ownAssignment && !occupied && !transfer, canReassign: operationsUserId === userId && !transfer };
   });
 }
 
@@ -140,7 +270,7 @@ export function readPreparationQueue(headers: Headers) {
     const queue = transaction.select({
       id: preparationPickup.id, caseId: preparationPickup.caseId, taxYear: taxFilingCase.taxYear,
       requesterName: user.name, state: preparationPickup.state, endedAt: preparationPickup.endedAt, requestedAt: preparationPickup.requestedAt,
-      expiresAt: preparationPickup.expiresAt, approverId: preparationPickup.approverId,
+      expiresAt: preparationPickup.expiresAt, sourceAssignmentId: preparationPickup.sourceAssignmentId, approverId: preparationPickup.approverId,
       primaryApproverId: preparationCase.primaryApproverId, backupApproverId: preparationCase.backupApproverId,
       workerId: preparationPickup.workerId, live: sql<boolean>`coalesce(${currentHold},false)`,
     }).from(preparationPickup).innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
@@ -209,6 +339,7 @@ export async function readPreparationTransferCandidates(headers: Headers, value:
   return withWorkspaceActor(headers, { admin: true, expectedViewer }, async context => {
     const { transaction, binding: { userId, sessionId } } = context;
     const [assignment] = await transaction.select({ workerId: preparationPickup.workerId, scopeKey: preparationCase.scopeKey,
+      primaryApproverId: preparationCase.primaryApproverId,
       current: sql<boolean>`(${activeAssignment()} AND ${assignedCase()})` })
       .from(preparationPickup).innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId))
       .innerJoin(taxFilingCase, eq(taxFilingCase.id, preparationPickup.caseId))
@@ -216,14 +347,17 @@ export async function readPreparationTransferCandidates(headers: Headers, value:
     if (!assignment) accessDenied();
     if (!assignment.current) changed();
     const now = await databaseNow(transaction);
-    const rows = await preparationEnrollments(transaction).where(and(currentSenior(), eq(preparationWorker.scopeKey, assignment.scopeKey),
+    if ((await transfersForAssignment(transaction, assignmentId, now).limit(1)).length) changed();
+    const rows = await preparationEnrollments(transaction).where(and(isNull(preparationWorker.revokedAt),
+      eq(preparationWorker.scopeKey, assignment.scopeKey),
       ne(preparationWorker.userId, assignment.workerId), ne(preparationWorker.userId, userId),
+      or(eq(preparationWorker.level, 'senior'), ne(preparationWorker.userId, assignment.primaryApproverId)),
       notExists(workerCommitment(transaction, preparationWorker.userId, now))))
       .orderBy(user.name, user.id).limit(pageSize);
-    const candidates: { userId: string; fullName: string }[] = [];
+    const candidates: { userId: string; fullName: string; level: typeof preparationWorker.$inferSelect.level }[] = [];
     for (const row of rows) {
       if (row.role === 'staff' || await hasRetainedFounderEvidence(transaction, row.userId)) {
-        candidates.push({ userId: row.userId, fullName: row.fullName });
+        candidates.push({ userId: row.userId, fullName: row.fullName, level: row.level });
       }
     }
     await context.assertLive();
@@ -238,13 +372,14 @@ async function mutateAssignedPreparation(headers: Headers, operation: Assignment
   const requestId = uuid(input.requestId);
   const namedTarget = operation === 'reassign' ? accountId(input.targetUserId) : null;
   const expectedViewer = { userId: accountId(input.expectedViewerUserId), sessionId: accountId(input.expectedViewerSessionId) };
-  let source: Pick<Pickup, 'caseId' | 'workerId'> | undefined;
+  let source: Pick<Pickup, 'caseId' | 'workerId'> & Pick<Policy, 'primaryApproverId'> | undefined;
   return withWorkspaceActor(headers, {
     admin: true, expectedViewer,
     async discoverUsers(transaction) {
-      [source] = await transaction.select({ caseId: preparationPickup.caseId, workerId: preparationPickup.workerId })
-        .from(preparationPickup).where(eq(preparationPickup.id, assignmentId));
-      return [...(source ? [source.workerId] : []), ...(namedTarget ? [namedTarget] : [])];
+      [source] = await transaction.select({ caseId: preparationPickup.caseId, workerId: preparationPickup.workerId,
+        primaryApproverId: preparationCase.primaryApproverId }).from(preparationPickup)
+        .innerJoin(preparationCase, eq(preparationCase.caseId, preparationPickup.caseId)).where(eq(preparationPickup.id, assignmentId));
+      return [...(source ? [source.workerId] : []), ...(namedTarget ? [namedTarget, ...(source ? [source.primaryApproverId] : [])] : [])];
     },
   }, async context => {
     if (!source || !context.membership) changed();
@@ -290,16 +425,24 @@ async function mutateAssignedPreparation(headers: Headers, operation: Assignment
       if (!joined) changed();
     } else {
       if (!targetUserId || targetUserId === assignment.workerId || (operation === 'reassign' && targetUserId === userId)
-        || enrollment?.level !== 'senior' || enrollment.scopeKey !== policy.scopeKey
+        || !enrollment || enrollment.scopeKey !== policy.scopeKey || (operation === 'takeOver' && enrollment.level !== 'senior')
         || (enrollment.role === 'admin' && !await hasRetainedFounderEvidence(transaction, targetUserId))) changed();
       await retireClosedHolds(transaction, targetUserId, filing.id, now);
+      if ((await transfersForAssignment(transaction, assignment.id, now).limit(1)).length) changed();
       const [occupied] = await workerCommitment(transaction, targetUserId, now).limit(1);
       if (occupied) changed();
-      const [ended] = await transaction.update(preparationPickup).set({ endedAt: now }).where(and(
-        eq(preparationPickup.id, assignment.id), activeAssignment())).returning({ id: preparationPickup.id });
-      if (!ended) changed();
+      const needsApproval = enrollment.level === 'junior';
+      if (needsApproval) {
+        if (policy.primaryApproverId !== source.primaryApproverId || policy.primaryApproverId === targetUserId
+          || !await validApprover(transaction, policy.primaryApproverId)) changed();
+      } else {
+        await endAssignment(transaction, assignment.id, filing.id, now);
+      }
       [result] = await transaction.insert(preparationPickup).values({ id: randomUUID(), caseId: filing.id,
-        workerId: targetUserId, workerRevision: enrollment.revision, state: 'assigned', requestedAt: now, decidedAt: now }).returning();
+        workerId: targetUserId, workerRevision: enrollment.revision, requestedAt: now,
+        state: needsApproval ? 'pending' : 'assigned', sourceAssignmentId: needsApproval ? assignment.id : null,
+        approverId: needsApproval ? policy.primaryApproverId : null,
+        expiresAt: needsApproval ? new Date(now.getTime() + 24 * hour) : null, decidedAt: needsApproval ? null : now }).returning();
     }
     await transaction.insert(preparationAction).values({ actorUserId: userId, actorSessionId: sessionId,
       requestId, operation, inputId: assignmentId, pickupId: result.id, targetUserId, occurredAt: now });
@@ -317,22 +460,26 @@ export async function mutatePreparationPickup(headers: Headers, operation: Prepa
   const inputId = uuid(pick ? input.caseId : input.id);
   const requestId = uuid(input.requestId);
   const expectedViewer = { userId: accountId(input.expectedViewerUserId), sessionId: accountId(input.expectedViewerSessionId) };
-  let discovered: { caseId: string; users: string[]; workerId?: string } | undefined;
+  let discovered: { caseId: string; users: string[]; workerId?: string; sourceAssignmentId?: string | null } | undefined;
   const outcome = await withWorkspaceActor(headers, {
     expectedViewer,
     async discoverUsers(transaction) {
       let caseId = inputId;
       let workerId: string | undefined;
+      let sourceAssignmentId: string | null | undefined;
+      let sourceWorkerId: string | null | undefined;
       if (!pick) {
-        const [row] = await transaction.select({ caseId: preparationPickup.caseId, workerId: preparationPickup.workerId })
-          .from(preparationPickup).where(eq(preparationPickup.id, inputId));
+        const [row] = await transaction.select({ caseId: preparationPickup.caseId, workerId: preparationPickup.workerId,
+          sourceAssignmentId: preparationPickup.sourceAssignmentId, sourceWorkerId: sourceAssignment.workerId })
+          .from(preparationPickup).leftJoin(sourceAssignment, eq(preparationPickup.sourceAssignmentId, sourceAssignment.id))
+          .where(eq(preparationPickup.id, inputId));
         if (!row) return [];
-        ({ caseId, workerId } = row);
+        ({ caseId, workerId, sourceAssignmentId, sourceWorkerId } = row);
       }
       const [policy] = await transaction.select().from(preparationCase).where(eq(preparationCase.caseId, caseId));
       if (!policy) return [];
-      const users = [...caseParticipants(policy), ...(workerId ? [workerId] : [])];
-      discovered = { caseId, users, workerId };
+      const users = [...caseParticipants(policy), ...(workerId ? [workerId] : []), ...(sourceWorkerId ? [sourceWorkerId] : [])];
+      discovered = { caseId, users, workerId, sourceAssignmentId };
       return users;
     },
   }, async context => {
@@ -356,7 +503,8 @@ export async function mutatePreparationPickup(headers: Headers, operation: Prepa
     if (!policy || caseParticipants(policy).some(id => !discovered!.users.includes(id))) changed();
     const [pickup] = pick ? [] : await transaction.select().from(preparationPickup).where(eq(preparationPickup.id, inputId));
     if (pick ? !worker || (worker.scopeKey !== null && worker.scopeKey !== policy.scopeKey)
-      : !pickup || pickup.caseId !== filing.id || pickup.workerId !== discovered.workerId || (operation === 'withdraw' ? pickup.workerId !== userId
+      : !pickup || pickup.caseId !== filing.id || pickup.workerId !== discovered.workerId
+        || pickup.sourceAssignmentId !== discovered.sourceAssignmentId || (operation === 'withdraw' ? pickup.workerId !== userId
         : membership?.role !== 'admin' || (operation === 'activateBackup' ? policy.operationsUserId !== userId
           : pickup.workerId === userId || pickup.approverId !== userId
             || ![policy.primaryApproverId, policy.backupApproverId].includes(userId)))) accessDenied();
@@ -404,6 +552,11 @@ export async function mutatePreparationPickup(headers: Headers, operation: Prepa
         [result] = await transaction.update(preparationPickup).set({ approverId: policy.backupApproverId })
           .where(stillPending).returning();
       } else {
+        if (operation === 'approve' && pickup.sourceAssignmentId) {
+          const [occupied] = await workerCommitment(transaction, pickup.workerId, now, pickup.id).limit(1);
+          if (occupied) changed();
+          await endAssignment(transaction, pickup.sourceAssignmentId, filing.id, now);
+        }
         [result] = await transaction.update(preparationPickup)
           .set({ state: operation === 'approve' ? 'assigned' : operation === 'decline' ? 'declined' : 'withdrawn',
             decidedAt: sql`clock_timestamp()` }).where(stillPending).returning();

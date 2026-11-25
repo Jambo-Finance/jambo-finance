@@ -9,6 +9,7 @@ type LanguageSelectorProps = {
   label: string;
   className: string;
   preserveSearchParams?: boolean;
+  destination?: string | null;
   beforeChange?: () => boolean;
 };
 
@@ -20,20 +21,23 @@ export const publicLanguageNames = {
 export function useLocaleChange({
   currentLocale,
   preserveSearchParams = false,
+  destination,
   beforeChange,
-}: Pick<LanguageSelectorProps, 'currentLocale' | 'preserveSearchParams' | 'beforeChange'>) {
+}: Pick<LanguageSelectorProps, 'currentLocale' | 'preserveSearchParams' | 'destination' | 'beforeChange'>) {
   const pathname = usePathname();
   const router = useRouter();
 
   return (nextLocale: string) => {
-    if (!hasLocale(routing.locales, nextLocale) || nextLocale === currentLocale) return;
+    if (!hasLocale(routing.locales, nextLocale) || nextLocale === currentLocale || destination === null) return;
     if (beforeChange && !beforeChange()) return;
 
     // next-intl owns locale prefixes and the configured preference cookie.
     // Auth link parameters belong to the current URL; retain duplicates
     // so the receiving page can reject ambiguous token/error values.
-    const destination = preserveSearchParams ? `${pathname}${window.location.search}` : pathname;
-    router.replace(destination, { locale: nextLocale, scroll: false });
+    const nextDestination = destination === undefined
+      ? preserveSearchParams ? `${pathname}${window.location.search}` : pathname
+      : destination;
+    router.replace(nextDestination, { locale: nextLocale, scroll: false });
   };
 }
 
@@ -42,9 +46,10 @@ export function LanguageSelector({
   label,
   className,
   preserveSearchParams = false,
+  destination,
   beforeChange,
 }: LanguageSelectorProps) {
-  const changeLocale = useLocaleChange({ currentLocale, preserveSearchParams, beforeChange });
+  const changeLocale = useLocaleChange({ currentLocale, preserveSearchParams, destination, beforeChange });
 
   return (
     <span className='relative inline-flex shrink-0 text-foreground'>

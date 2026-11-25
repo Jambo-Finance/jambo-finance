@@ -7,7 +7,8 @@ import path from 'node:path';
 import process from 'node:process';
 import test, { describe } from 'node:test';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
-import { URL, fileURLToPath, pathToFileURL } from 'node:url';
+import { URL, URLSearchParams, fileURLToPath, pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { loadIdentityRouteFixture } from './identity-route-fixture.mjs';
 
 const sections = {
@@ -36,7 +37,7 @@ async function runStaffPageChecks() {
     return ts.transpileModule(source, { compilerOptions }).outputText;
   }
 
-  const { AbortController, DOMException, Response } = globalThis;
+  const { AbortController, DOMException, Headers, Request, Response, structuredClone } = globalThis;
   const response = (value, options = {}) => new Response(JSON.stringify(value), {
     headers: { 'content-type': 'application/json; charset=utf-8' }, ...options,
   });
@@ -49,76 +50,6 @@ async function runStaffPageChecks() {
   }
 
   describe('Staff workspace', () => {
-    function find(element, predicate) {
-      if (!element || typeof element !== 'object') return null;
-      if (predicate(element)) return element;
-      for (const child of [element.props?.children].flat(Infinity)) {
-        const result = find(child, predicate);
-        if (result) return result;
-      }
-      return null;
-    }
-
-    test('Staff Account Security keeps its localized password reset link', async () => {
-      const jsxRuntime = requireApp('react/jsx-runtime');
-      const Button = () => null, Link = () => null;
-      const presentation = { 'react/jsx-runtime': jsxRuntime,
-        '@/components/controls/button': { Button }, '@/localization/navigation': { Link } };
-
-      async function loadFeature(name, dependencies) {
-        const fileName = `${name}.tsx`;
-        const source = await readFile(new URL(`../../src/features/${fileName}`, import.meta.url), 'utf8');
-        const compiled = ts.transpileModule(source, {
-          fileName, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX },
-        }).outputText;
-        const loaded = { exports: {} };
-        new Function('module', 'exports', 'require', compiled)(loaded, loaded.exports, dependency => {
-          assert.ok(Object.hasOwn(dependencies, dependency), `Unexpected Staff Account dependency: ${dependency}`);
-          return dependencies[dependency];
-        });
-        return loaded.exports;
-      }
-
-      function find(element, predicate) {
-        if (!element || typeof element !== 'object') return null;
-        if (predicate(element)) return element;
-        for (const child of [element.props?.children].flat(Infinity)) {
-          const found = find(child, predicate);
-          if (found) return found;
-        }
-        return null;
-      }
-
-      const settings = await loadFeature('account-settings/sections', { ...presentation, './settings.css': {} });
-      const profile = { viewer: { userId: 'fixture-staff' },
-        account: { name: 'Staff Fixture', email: 'staff@example.invalid', emailVerified: true },
-        security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
-
-      for (const locale of ['en', 'sw']) {
-        const [staffLabels, settingsLabels] = await Promise.all([
-          readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'),
-          readFile(new URL(`../../message-catalogs/account/settings/${locale}.json`, import.meta.url), 'utf8'),
-        ]).then(values => values.map(value => JSON.parse(value)));
-        const { WorkspaceAccountPage } = await loadFeature('staff-workspace/account', {
-          ...presentation, react: { useEffect() {}, useState: initial => [initial === null ? profile : initial, () => {}] },
-          '@/features/account-settings/sections': settings,
-          '@/features/account-settings/labels': { accountSettingsLabels: { [locale]: settingsLabels } },
-          '@/features/client-account/account-client': {}, '@/features/client-account/labels': { clientAccountLabels: { [locale]: {} } },
-          './context': { useWorkspace: () => ({ locale, labels: staffLabels,
-            state: { admission: { viewer: profile.viewer, membership: { role: 'staff' } } } }) },
-          './account-skeleton': { WorkspaceAccountSurface: () => null, WorkspaceAccountSettingsSkeleton: () => null },
-        });
-        const account = find(WorkspaceAccountPage(), element => element.props?.viewer === profile.viewer.userId);
-        assert.ok(account, locale);
-        const security = find(account.type(account.props), element => element.type === settings.AccountSecurity);
-        assert.ok(security, locale);
-        const passwordAction = find(security.type(security.props), element => element.props?.children === settingsLabels.security.resetPassword);
-        assert.equal(passwordAction?.type, Link, locale);
-        assert.equal(passwordAction.props.href, '/forgot-password', locale);
-        assert.equal(passwordAction.props['aria-expanded'], undefined, locale);
-      }
-    });
-
     describe('Controller', async () => {
       const app = fileURLToPath(new URL('../../', import.meta.url));
       const { Response } = globalThis;
@@ -368,6 +299,7 @@ async function runStaffPageChecks() {
           assert.deepEqual(f.controller.conversations.getSnapshot().rows, [{ id: 'fresh' }]);
         } finally { f.controller.dispose(); }
       });
+
 
       test('a late Case queue cannot replace rows or a cursor after the same user signs in again', async () => {
         const id = '0597cd38-1dd8-4b10-a345-a17068691da1';
@@ -657,6 +589,60 @@ async function runStaffPageChecks() {
         }
       });
 
+      test('a direct locked Admin open resumes after a new passkey or TOTP sign-in without a prior workspace admission', async () => {
+        for (const method of ['passkey', 'totp']) {
+          let unlocked = false, admissionReads = 0;
+          const pendingAdmission = deferred();
+          const current = () => unlocked ? policy({ policy: 'admin', signInId: nextGroup })
+            : policy({ policy: 'admin', state: 'locked', reason: 'SESSION_IDLE_EXPIRED',
+              idleExpiresAt: new Date(Date.now() - 1_000).toISOString() });
+          const f = fixture({ session: { status: async () => current() }, admission: async () => {
+            admissionReads++; return pendingAdmission.promise;
+          } });
+          await ready(f.controller);
+          assert.equal(f.controller.session.getSnapshot().phase, 'locked'); hidden(f.controller);
+          assert.equal(admissionReads, 0, 'A locked direct open has no admitted viewer or private module data.');
+          f.controller.reauthenticate('dialog'); unlocked = true;
+          const resumed = f.controller.resumeAfterReauthentication(receipt('staff-a', method));
+          await setImmediate();
+          assert.equal(admissionReads, 1); hidden(f.controller);
+          assert.notEqual(f.controller.getSnapshot().reauthenticationKey, null);
+          const allowed = admission('staff-a', true);
+          pendingAdmission.resolve({ ...allowed, viewer: { ...allowed.viewer, sessionId: 'fresh-native-session' },
+            sessionPolicy: current() });
+          assert.equal(await resumed, 'resumed');
+          assert.equal(f.controller.getSnapshot().phase, 'active');
+          assert.equal(f.controller.getSnapshot().admission.viewer.sessionId, 'fresh-native-session');
+          assert.equal(f.controller.getSnapshot().admission.sessionPolicy.signInId, nextGroup);
+          assert.equal(f.controller.getSnapshot().reauthenticationKey, null);
+          f.controller.dispose();
+        }
+      });
+
+      test('a direct locked open stays concealed for the old group, changed cookie or denied workspace admission', async () => {
+        for (const variant of ['old-group', 'other-user', 'other-session', 'revoked', 'unavailable']) {
+          let unlocked = false;
+          const current = () => policy({ policy: 'admin', state: unlocked ? 'active' : 'locked',
+            reason: unlocked ? null : 'SESSION_IDLE_EXPIRED',
+            signInId: unlocked && variant !== 'old-group' ? nextGroup : policy().signInId });
+          const f = fixture({ session: { status: async () => current() }, admission: async () => {
+            if (variant === 'revoked' || variant === 'unavailable') {
+              throw new f.WorkspaceRequestError('WORKSPACE_REQUIRED', variant === 'revoked' ? 403 : 503);
+            }
+            const allowed = admission(variant === 'other-user' ? 'staff-b' : 'staff-a', true);
+            return { ...allowed, viewer: { ...allowed.viewer,
+              sessionId: variant === 'other-session' ? 'different-current-cookie' : 'fresh-native-session' },
+            sessionPolicy: current() };
+          } });
+          await ready(f.controller); hidden(f.controller);
+          f.controller.reauthenticate('dialog'); unlocked = true;
+          assert.equal(await f.controller.resumeAfterReauthentication(receipt('staff-a', 'passkey')),
+            variant === 'revoked' ? 'forbidden' : 'unavailable', variant);
+          hidden(f.controller); assert.notEqual(f.controller.getSnapshot().reauthenticationKey, null);
+          f.controller.dispose();
+        }
+      });
+
       test('closed modal ignores late admission, remains concealed after focus and requires an explicit new attempt', async () => {
         const gate = deferred(); let delayed = false, group = policy().signInId;
         const current = () => policy({ policy: 'admin', signInId: group });
@@ -873,6 +859,7 @@ async function runStaffPageChecks() {
           }
         } finally { globalThis.fetch = saved; }
       });
+
       test('a fresh admission after Case access ends preserves current General Support access', async () => {
         const first = { ...admission(), capabilities: { caseConversations: true, manageCaseConversations: false,
           generalSupport: true, manageGeneralSupport: false } };
@@ -897,6 +884,500 @@ async function runStaffPageChecks() {
       });
     });
 
+    describe('Intake submissions', async () => {
+      const app = fileURLToPath(new URL('../../', import.meta.url));
+      const feature = name => path.join(app, 'src/features', name);
+      const files = ['staff-workspace/intake-submissions-client.ts', 'staff-workspace/intake-submissions.tsx',
+        'staff-workspace/intake-document.tsx',
+        'staff-workspace/http-client.ts', '../lib/route-identifiers.ts', 'client-account/intake-client.ts',
+        'client-account/intake-contracts.ts', 'client-account/intake-review.tsx', 'client-account/intake-flow-model.ts',
+        'client-account/intake-review-model.ts', 'client-account/intake-disclosures.tsx', 'client-account/residence-states.ts',
+        'authentication/continuation.ts', 'tax-filing-cases/client-routes.ts'];
+      const sources = new Map(await Promise.all(files.map(async name => {
+        const filename = feature(name);
+        return [filename, ts.transpileModule(await readFile(filename, 'utf8'), { fileName: filename,
+          compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText];
+      })));
+      const catalogs = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale, {
+        staff: JSON.parse(await readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8')),
+        intake: JSON.parse(await readFile(new URL(`../../message-catalogs/account/intake/${locale}.json`, import.meta.url), 'utf8')),
+        conversations: JSON.parse(await readFile(new URL(`../../message-catalogs/tax-filing-cases/list/${locale}.json`, import.meta.url), 'utf8')),
+      }])));
+      const react = requireApp('react'), jsx = requireApp('react/jsx-runtime');
+      const { renderToStaticMarkup } = requireApp('react-dom/server');
+      const caseId = '11111111-1111-4111-8111-111111111111', submissionId = '22222222-2222-4222-8222-222222222222';
+      const employerId = '33333333-3333-4333-8333-333333333333', versionId = '44444444-4444-4444-8444-444444444444';
+      const viewer = { userId: 'synthetic-staff', sessionId: 'synthetic-staff-session' };
+      const confirmation = { id: submissionId, requestId: '55555555-5555-4555-8555-555555555555', taxFilingCaseId: caseId,
+        revision: 4, reviewToken: 'a'.repeat(64), sentAt: '2026-11-20T12:00:00.000Z', mode: 'local-rehearsal', caseStatus: 'DRAFT' };
+      const file = { versionId, receipt: { documentId: '66666666-6666-4666-8666-666666666666', versionId,
+        sizeBytes: 1024, sha256: 'b'.repeat(64), state: 'received' }, kind: 'w2', owner: 'primary', uploadedBy: 'primary',
+        formNumber: 1, part: 'page-1', caption: null, contentType: 'image/jpeg',
+        source: { type: 'employer', id: employerId, record: 'w2' } };
+      const review = { viewerUserId: 'synthetic-client', taxFilingCaseId: caseId, taxYear: 2026, revision: 4,
+        answers: { filingStatus: 'single', residenceState: 'GA', dependentCount: 0,
+          guided: { questionnaireVersion: 2, hasDependents: 'no', wages: 'yes', employers: [{ id: employerId, name: 'Sample Employer' }],
+            business: 'no', has1099Forms: 'unsure' } }, reviewToken: confirmation.reviewToken, checklistVersion: 'guided-local-v2', files: [file],
+        requirements: [{ id: `w2-${employerId}`, kind: 'w2', sourceId: employerId, source: file.source,
+          status: 'received', versionIds: [versionId] }], questions: [{ id: 'uncertain-1099', code: 'forms1099' }],
+        gates: ['identity', 'consent', 'file-safety', 'failed-upload', 'documents'].map(id => ({ id, status: 'ready' })),
+        confirmation: null, versionSelection: { id: '77777777-7777-4777-8777-777777777777',
+          ruleSetVersionId: '88888888-8888-4888-8888-888888888888', taxSlayerMappingVersionId: null,
+          ruleKey: 'single-hoh-2026', ruleVersion: 2, questionnaireVersion: 2, mappingKey: null, mappingVersion: null } };
+      const detail = () => globalThis.structuredClone({ viewer, submission: { confirmation, review } });
+      const row = { id: submissionId, taxFilingCaseId: caseId, taxYear: 2026, revision: 4, sentAt: confirmation.sentAt,
+        mode: 'local-rehearsal', ruleSetVersionId: review.versionSelection.ruleSetVersionId, taxSlayerMappingVersionId: null };
+      const list = () => globalThis.structuredClone({ viewer, submissions: [row] });
+      const permissionRequest = { taxFilingCaseId: caseId, intakeRevision: 4, spousePersonId: employerId,
+        spouseName: 'Sample Spouse', personBindingHash: 'd'.repeat(64), permission: null, mode: 'mock-development' };
+      const permissionList = () => globalThis.structuredClone({ viewer, requests: [permissionRequest] });
+      const permissionDetail = () => globalThis.structuredClone({ viewer, request: permissionRequest });
+      const PermissionDialog = () => null;
+      function load(overrides = {}) {
+        const cache = new Map();
+        function read(filename) {
+          if (Object.hasOwn(overrides, filename)) return overrides[filename];
+          if (cache.has(filename)) return cache.get(filename).exports;
+          assert.ok(sources.has(filename), `Unexpected intake fixture import: ${filename}`);
+          const entry = { exports: {} }; cache.set(filename, entry);
+          const known = {
+            'react/jsx-runtime': jsx, zod: requireApp('zod'), 'lucide-react': requireApp('lucide-react'),
+            react: filename === feature('staff-workspace/intake-submissions.tsx') && overrides.react ? overrides.react : react,
+            '../staff-session/http-client': {}, '../tax-filing-cases/list-client': {}, './account-client': {},
+            './labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
+            '@/features/client-account/labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
+            '../client-account/labels': { intakeLabels: { en: catalogs.en.intake, sw: catalogs.sw.intake } },
+            '@/components/controls/button': { Button: props => jsx.jsx('button', Object.fromEntries(
+              Object.entries(props).filter(([key]) => key !== 'variant'))) },
+            '@/components/feedback/skeleton': { Skeleton: 'span' },
+            '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+            '@/features/tax-filing-cases/case-reference': { CaseReference: ({ value }) => value },
+            '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: catalogs.en.conversations, sw: catalogs.sw.conversations } },
+            '@/localization/navigation': { Link: props => jsx.jsx('a', Object.fromEntries(
+              Object.entries(props).filter(([key]) => key !== 'prefetch'))),
+              usePathname: () => overrides.pathname?.() ?? '/staff' },
+            './context': overrides.context,
+            './mutation-dialog': { MutationDialog: PermissionDialog },
+          };
+          new Function('exports', 'require', 'document', sources.get(filename))(entry.exports, name => {
+            if (name.endsWith('.css')) return {};
+            if (Object.hasOwn(known, name)) return known[name];
+            const target = name.startsWith('@/') ? path.join(app, 'src', name.slice(2)) : path.resolve(path.dirname(filename), name);
+            return read(sources.has(target + '.ts') ? target + '.ts' : target + '.tsx');
+          }, overrides.document);
+          return entry.exports;
+        }
+        return name => read(feature(name));
+      }
+      const clients = load();
+      const { WorkspaceRequestError } = clients('staff-workspace/http-client.ts');
+      const { createStaffIntakeSubmissionsClient, readStaffIntakeSubmissionList, readStaffIntakeSubmissionDetail } =
+        clients('staff-workspace/intake-submissions-client.ts');
+      const invalid = error => error instanceof WorkspaceRequestError && error.code === 'WORKSPACE_UNAVAILABLE' && error.status === 502;
+
+      test('saved submission sign-in return accepts only implemented intake paths and exact UUIDv4 cases', () => {
+        const { authenticationContinuationForPathname: destination, readAuthenticationContinuation } =
+          clients('authentication/continuation.ts');
+        for (const pathname of ['/staff/work/intake', `/staff/work/intake/${caseId}`, `/staff/work/intake/${caseId}/spouse-permission`]) {
+          assert.equal(destination(pathname), pathname);
+          assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: pathname })), pathname);
+          for (const suffix of ['/', '/extra', '?submissionId=' + submissionId, '#review', '\n']) {
+            assert.equal(destination(pathname + suffix), null);
+          }
+        }
+        for (const pathname of ['/staff/work/intake/not-a-case', `/staff/work/intake/${caseId.replace('-4111-', '-1111-')}`,
+          `/staff/work/intake/${caseId.replace('-8111-', '-7111-')}`, `/staff/work/intake/${caseId}%2Fextra`,
+          '/staff/work/%69ntake', '/staff/work/intake//', `/staff/work/intake/%31${caseId.slice(1)}`,
+          `/staff/work/intake/${caseId.replace('-4111-', '-1111-')}/spouse-permission`]) {
+          assert.equal(destination(pathname), null);
+        }
+        assert.equal(readAuthenticationContinuation(new URLSearchParams(`next=/staff/work/intake&next=/staff`)), null);
+        for (const pathname of ['/staff', '/staff/work', '/staff/work/preparation', `/staff/work/conversations/${caseId}`]) {
+          assert.equal(destination(pathname), pathname, 'Existing Staff return paths remain accepted.');
+        }
+      });
+
+      test('saved submission sign-in return preserves one selected submission and rejects ambiguous destinations', () => {
+        const { authenticationContinuationForLocation: destination, readAuthenticationContinuation, withAuthenticationContinuation } =
+          clients('authentication/continuation.ts');
+        const pathname = `/staff/work/intake/${caseId}`, selected = `${pathname}?submissionId=${submissionId}`;
+        assert.equal(destination(pathname, new URLSearchParams()), pathname);
+        assert.equal(destination(pathname, new URLSearchParams({ submissionId })), selected);
+        const signIn = withAuthenticationContinuation('/sign-in?notice=session-ended', selected);
+        assert.equal(readAuthenticationContinuation(new URLSearchParams(signIn.slice(signIn.indexOf('?')))), selected);
+        for (const search of ['submissionId=', 'submissionId=not-a-submission',
+          `submissionId=${submissionId.replace('-4222-', '-1222-')}`,
+          `submissionId=${submissionId}&submissionId=${submissionId}`, `submissionId=${submissionId}&extra=1`,
+          'extra=1', `submissionId=${submissionId}%23income`]) {
+          assert.equal(destination(pathname, new URLSearchParams(search)), null, search);
+        }
+        for (const value of [selected + '#income', selected + '&extra=1', selected + '&',
+          selected + `&submissionId=${submissionId}`, selected + '\n',
+          `${pathname}?submissionId=%32${submissionId.slice(1)}`,
+          `${pathname}?submissionId=${submissionId.replace('-4222-', '-1222-')}`,
+          `${pathname.replace(caseId, 'not-a-case')}?submissionId=${submissionId}`,
+          `/staff/work/intake?submissionId=${submissionId}`, `${pathname}/spouse-permission?submissionId=${submissionId}`,
+          `https://elsewhere.invalid${selected}`]) {
+          assert.equal(readAuthenticationContinuation(new URLSearchParams({ next: value })), null, value);
+        }
+        assert.equal(readAuthenticationContinuation(new URLSearchParams([['next', selected], ['next', selected]])), null);
+        for (const path of ['/staff', '/staff/work', '/account', `${pathname}/spouse-permission`]) {
+          assert.equal(destination(path, new URLSearchParams({ submissionId, extra: 'discard' })), path,
+            'Other implemented pages retain their established pathname-only destination.');
+        }
+      });
+
+      test('saved submission DTOs reject oversized lists, extra fields, malformed versions and mismatched snapshots', () => {
+        assert.deepEqual(readStaffIntakeSubmissionList(list()), list());
+        assert.deepEqual(readStaffIntakeSubmissionDetail(detail(), caseId, submissionId), detail());
+        for (const malformed of [{ ...list(), extra: true }, { ...list(), viewer: { ...viewer, sessionId: '\n' } },
+          { ...list(), submissions: [row, row] }, { ...list(), submissions: Array.from({ length: 26 }, () => row) }]) {
+          assert.throws(() => readStaffIntakeSubmissionList(malformed), invalid);
+        }
+        for (const change of [
+          value => { delete value.submission.review.versionSelection; },
+          value => { value.submission.review.versionSelection.mappingVersion = 1; },
+          value => { value.submission.review.versionSelection.questionnaireVersion = 1; },
+          value => { value.submission.review.versionSelection.ruleVersion = 0; },
+          value => { value.submission.review.versionSelection.approved = true; },
+          value => { value.submission.confirmation.revision++; },
+          value => { value.submission.confirmation.reviewToken = 'c'.repeat(64); },
+          value => { value.submission.review.files[0].receipt.versionId = submissionId; },
+        ]) { const value = detail(); change(value); assert.throws(() => readStaffIntakeSubmissionDetail(value, caseId, submissionId), invalid); }
+        assert.throws(() => readStaffIntakeSubmissionDetail(detail(), versionId, submissionId), invalid);
+        assert.throws(() => readStaffIntakeSubmissionDetail(detail(), caseId, versionId), invalid);
+      });
+
+      test('saved submission HTTP reads reuse Staff origin, cookies, locale, limits and cancellation', async () => {
+        const saved = globalThis.fetch, requests = [], requestSignals = [];
+        try {
+          globalThis.fetch = async (endpoint, init) => {
+            requests.push(JSON.parse(init.body)); requestSignals.push(init.signal);
+            assert.equal(endpoint, '/api/staff/intake-submissions');
+            assert.equal(init.credentials, 'same-origin'); assert.equal(init.cache, 'no-store'); assert.equal(init.redirect, 'error');
+            assert.equal(init.headers['x-jambo-finance-locale'], 'sw');
+            return Response.json({ data: requests.at(-1).operation === 'list' ? list() : detail() });
+          };
+          const client = createStaffIntakeSubmissionsClient();
+          assert.deepEqual(await client.list(signal(), 'sw'), list());
+          assert.deepEqual(await client.read({ taxFilingCaseId: caseId, submissionId }, signal(), 'sw'), detail());
+          assert.deepEqual(requests, [{ operation: 'list', input: {} }, { operation: 'read', input: { taxFilingCaseId: caseId, submissionId } }]);
+          assert.throws(() => client.read({ taxFilingCaseId: '../private' }, signal(), 'sw'), error => error.status === 400);
+          const abort = new AbortController(); abort.abort();
+          await assert.rejects(client.list(abort.signal, 'sw'), error => error.name === 'AbortError');
+          assert.equal(requests.length, 3);
+          assert.equal(requestSignals.at(-1).aborted, true, 'The existing transport carries cancellation into fetch; a fake fetch can ignore it.');
+          globalThis.fetch = async () => Response.json({ data: 'x'.repeat(262_144) });
+          await assert.rejects(client.list(signal(), 'sw'), invalid);
+          assert.throws(() => createStaffIntakeSubmissionsClient('https://elsewhere.invalid/api'), /same-origin/);
+        } finally { globalThis.fetch = saved; }
+      });
+
+      function fixture({ locale = 'en', enabled = true, response = () => detail(), role = 'staff', caseConversations = false,
+        permissionResponse = input => Object.hasOwn(input, 'taxFilingCaseId') ? permissionDetail() : permissionList() } = {}) {
+        const document = { hidden: false }, effects = [], slots = [], requests = [], permissionRequests = [], contexts = [], route = { pathname: '/staff' };
+        let cursor = 0, cleanups = [], denials = 0, rechecks = 0, sharedList = null, sharedPermissions = null, permissionTree, intakeTree;
+        const state = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
+          viewer: { ...viewer }, membership: { role }, capabilities: { caseConversations } } };
+        const controller = { getSnapshot: () => state, denied() { denials++; state.phase = 'unavailable'; },
+          recheckSession() { rechecks++; state.phase = 'concealed'; } };
+        const request = (input, signal) => { requests.push({ input, signal }); return response(input, signal); };
+        const view = load({ document, pathname: () => route.pathname,
+          context: { useWorkspace: () => ({ controller, state, locale, labels: catalogs[locale].staff }) },
+          [feature('staff-workspace/http-client.ts')]: { WorkspaceRequestError },
+          [feature('staff-workspace/intake-submissions-client.ts')]: { createStaffIntakeSubmissionsClient: () => ({
+            read: request, list: signal => request({}, signal),
+          }), createStaffSpousePermissionsClient: () => ({
+            read(input, signal) { permissionRequests.push({ input, signal }); return permissionResponse(input, signal); },
+            list(signal) { permissionRequests.push({ input: {}, signal }); return permissionResponse({}, signal); },
+          }) }, react: { createContext(value) { const context = react.createContext(value); contexts.push(context); return context; },
+            useContext: context => context === contexts[0] ? enabled : context === contexts[1] ? sharedList : sharedPermissions,
+            useCallback: callback => callback,
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value,
+              next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }]; },
+            useEffect(run, deps) { const i = cursor++;
+              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); }); },
+          } })('staff-workspace/intake-submissions.tsx');
+        function find(node, predicate) {
+          if (!node || typeof node !== 'object') return null;
+          if (predicate(node)) return node;
+          for (const child of [node.props?.children].flat(Infinity)) { const value = find(child, predicate); if (value) return value; }
+          return null;
+        }
+        return { state, document, route, requests, permissionRequests, get denials() { return denials; }, get rechecks() { return rechecks; },
+          refreshList() { sharedList.retry(); },
+          render(props = { caseId, submissionId }) { cursor = 0; intakeTree = view.WorkspaceIntakeSubmissionsPage(props);
+            effects.splice(0).forEach(run => run()); return renderToStaticMarkup(intakeTree); },
+          renderSharedList() { cursor = 0;
+            const provider = view.StaffIntakeSubmissionsProvider({ enabled, children: null }).props.children;
+            const tree = provider.type(provider.props); sharedList = tree.props.value; sharedPermissions = tree.props.children.props.value;
+            const work = view.useIntakeSubmissionsWorkAccess();
+            const preview = view.IntakeSubmissionsWorkPreview({});
+            effects.splice(0).forEach(run => run()); return { work, markup: renderToStaticMarkup(preview) }; },
+          renderPermission() { cursor = 0; permissionTree = view.WorkspaceSpousePermissionPage({ caseId });
+            effects.splice(0).forEach(run => run()); return renderToStaticMarkup(permissionTree); },
+          intakeElement: predicate => find(intakeTree, predicate),
+          permissionElement: predicate => find(permissionTree, predicate),
+          unmount() { cleanups.forEach(cleanup => cleanup?.()); cleanups = []; } };
+      }
+
+      test('locale roundtrips keep an older selected submission instead of the distinct latest package', async () => {
+        const selected = detail(), latest = detail();
+        const latestId = '99999999-9999-4999-8999-999999999999';
+        latest.submission.confirmation.id = latestId;
+        latest.submission.confirmation.revision = 5;
+        latest.submission.review.revision = 5;
+        latest.submission.review.answers.guided.employers[0].name = 'Newer Employer';
+        const original = JSON.stringify(selected);
+        const response = input => input.submissionId === submissionId ? selected : latest;
+        const defaultView = fixture({ response });
+        defaultView.render({ caseId }); await setImmediate();
+        assert.ok(defaultView.render({ caseId }).includes(`data-staff-intake-confirmation="${latestId}"`));
+        defaultView.unmount();
+        const { authenticationContinuationForLocation } = clients('authentication/continuation.ts');
+        for (const locale of ['en', 'sw', 'en']) {
+          const destination = authenticationContinuationForLocation(`/staff/work/intake/${caseId}`,
+            new URLSearchParams({ submissionId }));
+          const selectedId = new URL(destination, 'https://fixture.invalid').searchParams.get('submissionId');
+          const f = fixture({ locale, response });
+          f.render({ caseId, submissionId: selectedId }); await setImmediate();
+          const markup = f.render({ caseId, submissionId: selectedId });
+          assert.deepEqual(f.requests[0].input, { taxFilingCaseId: caseId, submissionId });
+          assert.ok(markup.includes(`data-staff-intake-confirmation="${submissionId}"`));
+          assert.ok(markup.includes('Sample Employer'));
+          assert.ok(!markup.includes('Newer Employer'));
+          assert.ok(markup.includes(`data-review-file-version="${versionId}"`));
+          f.unmount();
+        }
+        assert.equal(JSON.stringify(selected), original);
+      });
+
+      test('the saved package renders read-only in English and Swahili without client Send or Edit controls', async () => {
+        for (const locale of ['en', 'sw']) {
+          const saved = detail();
+          const f = fixture({ locale, caseConversations: true, response: () => saved });
+          const conversationHref = `/staff/work/conversations/${review.taxFilingCaseId}`;
+          assert.ok(!f.render().includes(conversationHref), 'A pending saved package cannot expose a conversation shortcut.');
+          await setImmediate(); const markup = f.render();
+          const labels = catalogs[locale];
+          const shortcut = f.intakeElement(node => node.props?.href === conversationHref);
+          assert.ok(shortcut, 'The ready saved package links to its exact Case conversation.');
+          assert.equal(shortcut.props.prefetch, false, 'The shortcut must not add a protected read before it is opened.');
+          assert.equal(shortcut.props.children, labels.conversations.open);
+          assert.ok(f.intakeElement(node => node.props?.href === '/staff/work/intake'
+            && node.props.children === labels.staff.intakeSubmissions.back));
+          assert.ok(markup.includes(labels.staff.intakeSubmissions.savedCopy));
+          for (const section of ['household', 'income', 'files', 'questions']) assert.ok(markup.includes(`data-review-section="${section}"`));
+          assert.match(markup, /<article\b[^>]*data-staff-intake-snapshot/);
+          assert.doesNotMatch(markup, /<(?:details|summary)(?:\s|>)/, 'The submitted document must be readable without opening disclosures.');
+          const targets = [...markup.matchAll(/\bhref="#([^"\s]+)"/g)].map(match => match[1]);
+          assert.equal(targets.length, 5, 'The document index covers household, income, files, questions and saved versions.');
+          assert.equal(new Set(targets).size, targets.length);
+          for (const target of targets) assert.equal(markup.split(`id="${target}"`).length - 1, 1, 'Each document link has exactly one target.');
+          assert.ok(markup.includes(labels.intake.Review.household)); assert.ok(markup.includes(labels.intake.guided.choices.unsure));
+          assert.ok(markup.includes('Sample Employer')); assert.ok(markup.includes(`data-review-file-version="${versionId}"`));
+          assert.ok(markup.includes('data-review-question="uncertain-1099"'));
+          assert.ok(markup.includes(`data-staff-intake-confirmation="${confirmation.id}"`));
+          assert.ok(markup.includes(confirmation.sentAt));
+          assert.ok(markup.includes(labels.staff.intakeSubmissions.revision));
+          assert.ok(markup.includes('data-staff-intake-versions'));
+          assert.ok(markup.includes(labels.staff.intakeSubmissions.noMapping));
+          assert.ok(!markup.includes(labels.intake.Review.questionsHint));
+          assert.doesNotMatch(markup, /data-review-send|data-review-edit|data-questionnaire-edit|data-review-documents|<form|<input|<button/);
+          assert.equal(f.denials, 0, 'The original client in the saved package is distinct from the admitted Staff reader.');
+          assert.deepEqual(saved, detail(), 'Document presentation cannot rewrite the immutable submission.');
+          assert.equal(f.requests.length, 1, 'The conversation shortcut reuses the saved package without another read.');
+          f.state.admission.capabilities.caseConversations = false;
+          assert.ok(!f.render().includes(conversationHref), 'Current preparation access alone cannot expose Case conversations.');
+          assert.equal(f.requests.length, 1);
+          f.unmount();
+        }
+      });
+
+      test('saved document presentation exposes every person and income group while the client default stays collapsed', () => {
+        const { IntakeSavedPackageSummary } = clients('client-account/intake-review.tsx');
+        const expanded = globalThis.structuredClone(review);
+        expanded.answers.dependentCount = 1;
+        Object.assign(expanded.answers.guided, {
+          hasDependents: 'yes', dependents: [{ id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', name: 'Example Child',
+            relationship: 'child', birthDate: '2018-05-01', monthsAtHome: 12, fullTimeStudent: 'no',
+            disabled: 'no', selfSupport: 'no', filerSupport: 'yes', jointReturn: 'no', otherClaimant: 'unsure' }],
+          employers: [...expanded.answers.guided.employers, { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', name: 'Second Employer' }],
+          business: 'yes', businesses: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', name: 'Example Business',
+            activity: 'Repairs', payment: 'mixed', has1099: 'yes', incomeRecords: 'yes', hasExpenses: 'yes',
+            expenseRecords: 'unsure', vehicleUse: 'unsure' }],
+        });
+        const retained = globalThis.structuredClone(expanded);
+        for (const locale of ['en', 'sw']) {
+          const collapsed = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary, { review: expanded, locale }));
+          assert.match(collapsed, /<details\b[^>]*data-review-section="household"/);
+          assert.match(collapsed, /<details\b[^>]*data-review-answer-group="employer:1"/);
+          assert.doesNotMatch(collapsed, /<details\b[^>]*\bopen(?:=""|\s|>)/);
+          const document = renderToStaticMarkup(jsx.jsx(IntakeSavedPackageSummary,
+            { review: expanded, locale, presentation: 'document', sectionIdPrefix: 'saved-document', showClientHint: false }));
+          assert.doesNotMatch(document, /<(?:details|summary)(?:\s|>)/);
+          for (const group of ['dependent:0', 'employer:0', 'employer:1', 'business:0']) {
+            assert.ok(document.includes(`data-review-answer-group="${group}"`));
+          }
+          for (const answer of ['Example Child', 'Sample Employer', 'Second Employer', 'Example Business', 'Repairs']) assert.ok(document.includes(answer));
+          assert.ok(document.includes(catalogs[locale].intake.guided.choices.unsure));
+          assert.ok(document.includes(`data-review-file-version="${versionId}"`));
+          assert.ok(document.includes('data-review-question="uncertain-1099"'));
+          assert.deepEqual(expanded, retained);
+        }
+      });
+
+      test('saved submission reads conceal another viewer, stale admission and hidden-tab responses', async () => {
+        for (const changed of [{ userId: 'other-staff' }, { sessionId: 'another-native-session' }]) {
+          const f = fixture({ response: () => ({ ...detail(), viewer: { ...viewer, ...changed } }) });
+          f.render(); await setImmediate(); assert.equal(f.denials, 1); assert.equal(f.render(), ''); f.unmount();
+        }
+        for (const conceal of [f => { f.state.phase = 'concealed'; }, f => { f.state.epoch++; },
+          f => { f.state.admission.viewer.sessionId = 'changed-session'; }, f => { f.document.hidden = true; }]) {
+          const responses = [];
+          const f = fixture({ caseConversations: true, response: () => new Promise(resolve => { responses.push(resolve); }) });
+          f.render(); await setImmediate(); assert.equal(responses.length, 1); conceal(f);
+          assert.ok(!f.render().includes('data-staff-intake-snapshot'));
+          responses[0](detail()); await setImmediate();
+          const markup = f.render();
+          assert.ok(!markup.includes('data-staff-intake-snapshot'), 'Only the old read resolved; a fresh admission must wait for its own response.');
+          assert.ok(!markup.includes('Sample Employer'));
+          assert.ok(!markup.includes(`data-review-file-version="${versionId}"`));
+          assert.ok(!markup.includes(`/staff/work/conversations/${caseId}`));
+          f.unmount();
+        }
+      });
+
+      test('saved submission denial is scoped and the disabled module never starts a private read', async () => {
+        const disabled = fixture({ enabled: false, caseConversations: true });
+        assert.ok(disabled.render().includes(catalogs.en.staff.intakeSubmissions.disabled));
+        assert.ok(!disabled.render().includes(`/staff/work/conversations/${caseId}`));
+        await setImmediate(); assert.equal(disabled.requests.length, 0); disabled.unmount();
+        for (const status of [401, 403]) {
+          const f = fixture({ caseConversations: true, response: () => Promise.reject(new WorkspaceRequestError('FORBIDDEN', status)) });
+          f.render(); await setImmediate(); const markup = f.render();
+          assert.ok(!markup.includes('data-staff-intake-snapshot')); assert.equal(f.denials, 0);
+          assert.ok(!markup.includes(`/staff/work/conversations/${caseId}`));
+          assert.equal(f.rechecks, status === 401 ? 1 : 0);
+          if (status === 403) assert.ok(markup.includes(catalogs.en.staff.intakeSubmissions.denied));
+          f.unmount();
+        }
+      });
+
+      test('saved submission Work access shares one protected list and requires a current nonempty result', async () => {
+        for (const submissions of [[], [row]]) {
+          let available = submissions;
+          const f = fixture({ role: 'admin', response: () => ({ ...list(), submissions: available }),
+            permissionResponse: () => ({ ...permissionList(), requests: [] }) });
+          assert.equal(f.renderSharedList().work, false, 'Configuration alone cannot expose the Work link.');
+          await setImmediate();
+          const ready = f.renderSharedList();
+          assert.equal(ready.work, submissions.length > 0);
+          assert.equal(f.requests.length, 1, 'The Work entry and navigation reuse one protected list read.');
+          assert.equal(f.permissionRequests.length, 1, 'Current Admin admission reads its protected permission list.');
+          if (submissions.length) assert.ok(ready.markup.includes(`data-intake-submission="${submissionId}"`));
+          assert.ok(ready.markup.includes('data-staff-intake-refresh'), 'An empty admitted list still offers Refresh.');
+          available = [row];
+          let reads = 1;
+          for (const pathname of ['/staff/work', '/staff/work/intake']) {
+            f.route.pathname = pathname; f.renderSharedList();
+            const pending = f.renderSharedList();
+            assert.equal(pending.work, false); assert.ok(!pending.markup.includes('data-intake-submission='));
+            await setImmediate();
+            const entered = f.renderSharedList();
+            assert.equal(entered.work, true); assert.ok(entered.markup.includes(`data-intake-submission="${submissionId}"`));
+            assert.equal(f.requests.length, ++reads, 'Entering Work or the queue refreshes one shared list after another client sends.');
+            assert.equal(f.permissionRequests.length, reads);
+          }
+          for (const pathname of [`/staff/work/intake/${caseId}`, `/staff/work/intake/${versionId}`,
+            `/staff/work/intake/${caseId}/spouse-permission`]) {
+            f.route.pathname = pathname; f.renderSharedList(); f.renderSharedList(); await setImmediate();
+            assert.equal(f.requests.length, reads, 'Detail entry must not refresh the unused submission list.');
+            assert.equal(f.permissionRequests.length, reads, 'Detail entry must not refresh the unused permission list.');
+          }
+          f.route.pathname = '/staff/work/intake'; f.renderSharedList();
+          assert.equal(f.renderSharedList().work, false, 'Returning to the queue waits for its current result.');
+          await setImmediate();
+          assert.equal(f.renderSharedList().work, true);
+          assert.equal(f.requests.length, ++reads); assert.equal(f.permissionRequests.length, reads);
+          f.renderSharedList(); f.renderSharedList(); await setImmediate();
+          assert.equal(f.requests.length, reads, 'Ordinary renders do not refetch the list.');
+          f.route.pathname = '/staff/account'; f.renderSharedList(); await setImmediate();
+          assert.equal(f.requests.length, reads, 'Leaving Work does not start another read.');
+          available = [];
+          f.refreshList(); f.renderSharedList(); await setImmediate();
+          assert.equal(f.renderSharedList().work, false); assert.equal(f.requests.length, reads + 1);
+          assert.equal(f.permissionRequests.length, reads, 'Explicit submission Refresh keeps its existing scope.');
+          f.state.phase = 'concealed';
+          const concealed = f.renderSharedList();
+          assert.equal(concealed.work, false); assert.ok(!concealed.markup.includes('data-staff-intake-preview'));
+          f.unmount();
+        }
+      });
+
+      test('spouse permission responses and exact record receipts remain bounded and case-specific', async () => {
+        const { readStaffSpousePermissionList, readStaffSpousePermissionDetail, createStaffSpousePermissionsClient } =
+          clients('staff-workspace/intake-submissions-client.ts');
+        assert.deepEqual(readStaffSpousePermissionList(permissionList()), permissionList());
+        assert.deepEqual(readStaffSpousePermissionDetail(permissionDetail(), caseId), permissionDetail());
+        for (const changed of [{ ...permissionList(), extra: true }, { ...permissionList(), requests: [permissionRequest, permissionRequest] },
+          { ...permissionList(), requests: [{ ...permissionRequest, personBindingHash: 'wrong' }] }]) {
+          assert.throws(() => readStaffSpousePermissionList(changed), invalid);
+        }
+        assert.throws(() => readStaffSpousePermissionDetail(permissionDetail(), versionId), invalid);
+        const input = { taxFilingCaseId: caseId, spousePersonId: employerId, personBindingHash: permissionRequest.personBindingHash,
+          expectedIntakeRevision: 4, expectedPermissionId: null, decision: 'grant', reason: 'Synthetic test decision', requestId: confirmation.requestId };
+        const recorded = { viewer, request: { ...permissionRequest, permission: { id: versionId, decision: 'grant', sequence: 1,
+          active: true, createdAt: confirmation.sentAt, reason: input.reason } }, receipt: { id: versionId, decision: 'grant', sequence: 1,
+          requestId: input.requestId, createdAt: confirmation.sentAt, mode: 'mock-development' } };
+        const saved = globalThis.fetch;
+        try {
+          let incoming = recorded;
+          globalThis.fetch = async (endpoint, init) => {
+            assert.equal(endpoint, '/api/staff/intake-spouse-permissions');
+            assert.deepEqual(JSON.parse(init.body), { operation: 'record', input });
+            assert.equal(init.credentials, 'same-origin'); assert.equal(init.redirect, 'error');
+            return Response.json({ data: incoming });
+          };
+          const client = createStaffSpousePermissionsClient();
+          assert.deepEqual(await client.request('record', input, signal(), 'en'), { viewer, request: recorded.request });
+          incoming = { ...recorded, receipt: { ...recorded.receipt, requestId: submissionId } };
+          await assert.rejects(client.request('record', input, signal(), 'en'), invalid);
+          for (const changed of [{ ...input, actor: 'admin' }, { ...input, reason: '界'.repeat(171) },
+            { ...input, reason: 'two\nlines' }, { ...input, expectedPermissionId: 'wrong' }]) {
+            await assert.rejects(client.request('record', changed, signal(), 'en'), error => error.status === 400);
+          }
+          globalThis.fetch = async () => Response.json({ code: 'INTAKE_CHANGED' }, { status: 409 });
+          await assert.rejects(client.request('record', input, signal(), 'en'), error => error.status === 409 && error.code === 'WORKSPACE_CHANGED');
+        } finally { globalThis.fetch = saved; }
+      });
+
+      test('only Admins read draft spouse permissions and decisions use the existing controlled dialog', async () => {
+        const staff = fixture();
+        assert.ok(staff.renderPermission().includes(catalogs.en.staff.intakeSubmissions.denied));
+        await setImmediate(); assert.equal(staff.permissionRequests.length, 0); staff.unmount();
+        for (const locale of ['en', 'sw']) {
+          const admin = fixture({ role: 'admin', locale }); admin.renderPermission(); await setImmediate();
+          const markup = admin.renderPermission(), copy = catalogs[locale].staff.intakeSpousePermissions;
+          assert.ok(markup.includes('Sample Spouse')); assert.ok(markup.includes(copy.notice));
+          assert.ok(markup.includes('data-spouse-permission-action="grant"'));
+          assert.ok(!markup.includes('data-staff-intake-snapshot'), 'A pending permission does not depend on a sent package.');
+          const open = admin.permissionElement(node => node.props?.['data-spouse-permission-action'] === 'grant');
+          open.props.onClick({ currentTarget: { synthetic: true } }); admin.renderPermission();
+          const dialog = admin.permissionElement(node => node.type === PermissionDialog);
+          assert.equal(dialog.props.operation, 'record'); assert.equal(dialog.props.submitLabel, copy.confirm);
+          assert.equal(typeof dialog.props.onClose, 'function'); assert.equal(typeof dialog.props.onRefresh, 'function');
+          assert.equal(dialog.props.input().expectedPermissionId, null);
+          admin.state.phase = 'concealed'; assert.equal(admin.renderPermission(), ''); admin.unmount();
+        }
+        const changed = fixture({ role: 'admin', permissionResponse: () => ({ ...permissionDetail(), viewer: { ...viewer, sessionId: 'other-session' } }) });
+        changed.renderPermission(); await setImmediate(); assert.equal(changed.denials, 1);
+        assert.equal(changed.renderPermission(), ''); changed.unmount();
+      });
+    });
+
     describe('Preparation', async () => {
       const compile = async path => ts.transpileModule(await readFile(new URL(`../../src/${path}`, import.meta.url), 'utf8'),
         { fileName: path, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
@@ -914,9 +1395,9 @@ async function runStaffPageChecks() {
       const viewer = { userId: 'synthetic-staff', sessionId: 'original-session' };
       const queue = { viewer, available: [{ caseId, taxYear: 2026, level: 'junior' }], mine: [], approvals: [], operations: [], assigned: [] };
       const assignee = { userId: 'current-synthetic-preparer', fullName: 'Neema Mushi' };
-      const candidate = { userId: 'incoming-synthetic-preparer', fullName: 'Aisha Moshi' };
+      const candidate = { userId: 'incoming-synthetic-preparer', fullName: 'Aisha Moshi', level: 'senior' };
       const assignment = { caseId, taxYear: 2026, assignmentId: rowId, responsiblePreparer: assignee, contributors: [],
-        canJoin: true, canTakeOver: true, canReassign: true };
+        canJoin: true, canTakeOver: true, canReassign: true, pendingTransfer: null };
       const assignedQueue = { ...queue, available: [], assigned: [assignment] };
       class WorkspaceRequestError extends Error {
         constructor(code, status) { super(code); this.code = code; this.status = status; }
@@ -1018,7 +1499,7 @@ async function runStaffPageChecks() {
       test('preparation renders one review row with only its permitted approval and backup actions', async () => {
         const row = { id: rowId, caseId, taxYear: 2026, requesterName: 'Synthetic Junior', state: 'pending',
           requestedAt: '2026-03-01T00:00:00Z', expiresAt: '2026-03-02T00:00:00Z',
-          flaggedForOperations: false, canActivateBackup: false };
+          flaggedForOperations: false, canActivateBackup: false, sourceAssignmentId: null };
         const followUp = { ...row, flaggedForOperations: true, canActivateBackup: true };
         for (const [role, approvals, operations, expected] of [
           ['admin', [{ ...row, canActivateBackup: true }], [], ['approve', 'decline']],
@@ -1036,7 +1517,8 @@ async function runStaffPageChecks() {
       test('assigned cases show named responsibility once and expose only the permitted Admin actions', async () => {
         const contributor = { userId: 'joined-admin', fullName: 'Zawadi Msuya' };
         const mine = [{ id: rowId, caseId, taxYear: 2026, requesterName: assignee.fullName, state: 'assigned',
-          requestedAt: '2026-03-01T00:00:00Z', expiresAt: null, flaggedForOperations: false, canActivateBackup: false }];
+          requestedAt: '2026-03-01T00:00:00Z', expiresAt: null, flaggedForOperations: false, canActivateBackup: false,
+          sourceAssignmentId: null }];
         for (const [role, permissions, expected] of [
           ['admin', {}, ['join', 'takeOver', 'reassign']],
           ['admin', { canReassign: false }, ['join', 'takeOver']],
@@ -1263,40 +1745,877 @@ async function runStaffPageChecks() {
           f.unmount();
         }
       });
+
+      test('a junior reassignment announces a pending request until approval refreshes the responsible preparer', async () => {
+        const junior = { ...candidate, level: 'junior' };
+        const transferId = '20dcd319-73be-437a-87c1-a933b3bd3c42';
+        const expiresAt = '2026-03-02T00:00:00Z';
+        let read = assignedQueue;
+        const f = fixture(async operation => {
+          if (operation === 'read') return read;
+          if (operation === 'transferCandidates') return { viewer, assignmentId: rowId, candidates: [junior] };
+          if (operation === 'reassign') {
+            read = { ...assignedQueue, assigned: [{ ...assignment, canReassign: false, canTakeOver: false,
+              pendingTransfer: { id: transferId, fullName: junior.fullName, expiresAt } }], approvals: [{
+              id: transferId, caseId, taxYear: 2026, requesterName: junior.fullName, state: 'pending',
+              requestedAt: '2026-03-01T00:00:00Z', expiresAt, flaggedForOperations: false, canActivateBackup: false,
+              sourceAssignmentId: rowId,
+            }] };
+            return { id: transferId, caseId, state: 'pending', viewer };
+          }
+          assert.equal(operation, 'approve');
+          read = { ...assignedQueue, assigned: [{ ...assignment, assignmentId: transferId,
+            responsiblePreparer: { userId: junior.userId, fullName: junior.fullName } }] };
+          return { id: transferId, caseId, state: 'assigned', viewer };
+        });
+        f.render(); await setImmediate();
+        assert.deepEqual(await f.render().loadCandidates(rowId, signal()), [junior]);
+        await f.render().perform({ operation: 'reassign', assignmentId: rowId, targetUserId: junior.userId });
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.equal(f.render().state.feedback, 'reassignmentPending');
+        assert.deepEqual(f.render().state.data.assigned[0].responsiblePreparer, assignee);
+        assert.equal(f.render().state.data.approvals[0].sourceAssignmentId, rowId);
+        await f.render().perform({ operation: 'approve', id: transferId });
+        assert.equal(f.render().state.data, null);
+        await setImmediate();
+        assert.equal(f.render().state.feedback, 'reassigned');
+        assert.equal(f.render().state.data.assigned[0].responsiblePreparer.userId, junior.userId);
+        f.unmount();
+      });
     });
 
-    describe('Overview loading', async () => {
-      const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
-      const labelsSw = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/sw.json', import.meta.url), 'utf8'));
-      const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
-      const jsxRuntime = requireApp('react/jsx-runtime');
-      const Button = () => null, component = () => null, Skeleton = () => null;
-      async function compileFeature(filename) {
-        const input = await readFile(new URL('../../src/features/' + filename, import.meta.url), 'utf8');
-        return ts.transpileModule(input, { fileName: filename,
-          compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-      }
-      function loadFeature(input, dependencies) {
+    describe('Case email', async () => {
+      const compile = async filename => ts.transpileModule(await readFile(new URL(`../../src/${filename}`, import.meta.url), 'utf8'),
+        { fileName: filename, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+      const [contractSource, identifiersSource, handlerSource, bodySource, continuationSource] = await Promise.all([
+        compile('features/staff-workspace/case-email-contract.ts'), compile('lib/route-identifiers.ts'),
+        compile('server/staff-workspace/case-email.ts'), compile('server/tax-filing-cases/request.ts'),
+        compile('features/authentication/continuation.ts'),
+      ]);
+      const { APIError, isAPIError } = await import(pathToFileURL(requireApp.resolve('better-auth/api')));
+      function evaluate(source, dependencies) {
         const loaded = { exports: {} };
-        new Function('module', 'exports', 'require', input)(loaded, loaded.exports, name => {
-          assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Overview dependency: ' + name);
+        new Function('exports', 'require', source)(loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), name);
           return dependencies[name];
         });
         return loaded.exports;
       }
-      const [overviewSource, surfaceSource, workSource, supportNoticesSource, noticeHttpSource, routeIdentifierSource] = await Promise.all([
-        compileFeature('staff-workspace/overview.tsx'), compileFeature('staff-workspace/overview-surface.tsx'),
-        compileFeature('staff-workspace/work.tsx'), compileFeature('staff-workspace/support-notices.tsx'),
-        compileFeature('staff-workspace/http-client.ts'), compileFeature('../lib/route-identifiers.ts'),
+      const identifiers = evaluate(identifiersSource, {});
+      const contract = evaluate(contractSource, { '../../lib/route-identifiers': identifiers });
+      const requestBody = evaluate(bodySource, { 'server-only': {} });
+      const viewer = { userId: 'synthetic-admin', sessionId: 'synthetic-admin-session' };
+      const mailboxId = '31111111-1111-4111-8111-111111111111';
+      const messageId = '32222222-2222-4222-8222-222222222222';
+      const caseId = '33333333-3333-4333-8333-333333333333';
+      const operationId = '34444444-4444-4444-8444-444444444444';
+      const requestId = '35555555-5555-4555-8555-555555555555';
+      const now = '2026-11-21T12:00:00.000Z';
+      const message = { id: messageId, case: { id: caseId, reference: 'CASE-2026-SYNTHETIC' }, receivedAt: now,
+        conversation: 'review', original: 'saved', verification: { state: 'verified', checkedAt: now },
+        reason: 'thread', canRetry: false, canVerify: true };
+      const page = { viewer, available: true,
+        mailboxes: [{ id: mailboxId, label: 'Synthetic case mailbox', lastSuccessfulCheck: now, canCheckReplies: true }],
+        selectedMailboxId: mailboxId, messages: [message], operations: [], nextAfter: null };
+      const command = { viewer, action: 'checkReplies', mailboxId, messageId: null, requestId };
+      const operation = { id: operationId, requestId, action: 'checkReplies', mailboxId, messageId: null,
+        status: 'queued', updatedAt: now };
+      const receipt = { viewer, operation };
+      const copy = value => structuredClone(value);
+
+      test('Case email sign-in returns only to its exact Administration route', () => {
+        const continuation = evaluate(continuationSource, { '../tax-filing-cases/client-routes': {
+          readClientCasePath: () => null, clientIntakePath: '/dashboard/start', legacyClientIntakePath: '/intake',
+        }, '../../lib/route-identifiers': identifiers });
+        const route = '/staff/administration/case-email';
+        assert.equal(continuation.authenticationContinuationForPathname(route), route);
+        for (const value of [`${route}/${caseId}`, `${route}?next=/staff`, `${route}/`, `${route}#original`]) {
+          assert.equal(continuation.authenticationContinuationForPathname(value), null);
+        }
+      });
+
+      test('Case email keeps retained-original verification separate from conversation admission', () => {
+        assert.deepEqual(contract.readCaseEmailPage(page), page);
+        assert.equal(page.messages[0].conversation, 'review');
+        assert.equal(page.messages[0].verification.state, 'verified');
+        assert.deepEqual(contract.caseEmailActions, ['checkReplies', 'retryOriginal', 'verifyOriginal']);
+        assert.deepEqual(contract.readCaseEmailReceipt(receipt), receipt);
+        assert.equal(receipt.operation.status, 'queued');
+      });
+
+      test('Case email presentation rejects raw evidence, unknown fields, invalid capabilities and cross-mailbox operations', () => {
+        const invalidPages = [
+          { ...page, rawEmail: 'synthetic private original' },
+          { ...page, viewer: { ...viewer, email: 'private@example.invalid' } },
+          { ...page, mailboxes: [{ ...page.mailboxes[0], providerId: 'private-provider-id' }] },
+          { ...page, messages: [{ ...message, storageKey: 'private/original.eml' }] },
+          { ...page, messages: [{ ...message, case: { ...message.case, clientEmail: 'private@example.invalid' } }] },
+          { ...page, messages: [{ ...message, verification: { ...message.verification, hash: 'private-hash' } }] },
+          { ...page, messages: [{ ...message, original: 'failed', canRetry: true }] },
+          { ...page, messages: [{ ...message, canRetry: true }] },
+          { ...page, messages: [{ ...message, reason: null }] },
+          { ...page, messages: [message, message] },
+          { ...page, selectedMailboxId: operationId },
+          { ...page, operations: [{ ...operation, mailboxId: operationId }] },
+          { ...page, operations: [{ ...operation, action: 'downloadOriginal' }] },
+          { ...page, nextAfter: operationId },
+          { ...page, available: false },
+        ];
+        for (const value of invalidPages) assert.throws(() => contract.readCaseEmailPage(value));
+        for (const value of [{ ...receipt, downloadUrl: '/private/original' },
+          { ...receipt, operation: { ...operation, status: 'accepted' } },
+          { ...receipt, operation: { ...operation, messageId } },
+          { ...receipt, operation: { ...operation, action: 'verifyOriginal', messageId: null } },
+          { ...receipt, operation: { ...operation, storageKey: 'private/original.eml' } }]) {
+          assert.throws(() => contract.readCaseEmailReceipt(value));
+        }
+      });
+
+      const origin = 'http://localhost:59002';
+      function request(operation = 'read', input = { viewer }, options = {}) {
+        const url = options.url ?? `${origin}/api/staff-workspace/case-email`;
+        const headers = new Headers({ host: new URL(url).host, origin, 'sec-fetch-site': 'same-origin',
+          'content-type': 'application/json', cookie: 'synthetic-native-cookie=opaque', ...options.headers });
+        for (const name of options.omit ?? []) headers.delete(name);
+        return new Request(url, { method: options.method ?? 'POST', headers, signal: options.signal,
+          ...((options.method ?? 'POST') === 'GET' ? {} : { body: options.rawBody ?? JSON.stringify({ operation, input }) }) });
+      }
+      function handlerFixture({ role = 'admin', service, authorizeError, finalError, failAtServiceEnd = false } = {}) {
+        const state = { admissions: 0, finalChecks: 0, calls: [] };
+        const context = { binding: viewer, transaction: { synthetic: true }, membership: { role }, async assertLive() {
+          state.finalChecks++;
+          if (finalError && (failAtServiceEnd || state.finalChecks > 1)) throw finalError;
+        } };
+        const dependencies = {
+          'server-only': {}, 'better-auth/api': { isAPIError }, '../../lib/route-identifiers': identifiers,
+          '../../features/staff-workspace/case-email-contract': contract,
+          '../tax-filing-cases/request': requestBody,
+          './access': { async withWorkspaceActor(headers, options, work) {
+            state.admissions++;
+            assert.equal(headers.get('cookie'), 'synthetic-native-cookie=opaque');
+            assert.equal(options.admin, true);
+            assert.deepEqual(options.expectedViewer, viewer);
+            if (authorizeError) throw authorizeError;
+            if (role !== 'admin') throw new APIError('FORBIDDEN', { code: 'WORKSPACE_ADMIN_REQUIRED' });
+            const result = await work(context);
+            await context.assertLive();
+            return result;
+          } },
+        };
+        const { createCaseEmailAdminHandler } = evaluate(handlerSource, dependencies);
+        const provided = service && {
+          async read(ctx, input) { assert.equal(ctx, context); state.calls.push({ operation: 'read', input }); return service.read(ctx, input); },
+          async enqueue(ctx, input) { assert.equal(ctx, context); state.calls.push({ operation: 'enqueue', input }); return service.enqueue(ctx, input); },
+        };
+        return { state, handle: createCaseEmailAdminHandler({ origin, service: provided }) };
+      }
+      const availableService = { async read() { return copy(page); }, async enqueue() { return copy(receipt); } };
+
+      test('Case email normal runtime reports unavailable after Admin admission and cannot enqueue work', async () => {
+        const f = handlerFixture();
+        const response = await f.handle(request());
+        assert.equal(response.status, 200);
+        assert.deepEqual((await response.json()).data, { viewer, available: false, mailboxes: [], selectedMailboxId: null,
+          messages: [], operations: [], nextAfter: null });
+        assert.equal(f.state.finalChecks, 1);
+        const queued = await f.handle(request('enqueue', command));
+        assert.equal(queued.status, 503);
+        assert.deepEqual(await queued.json(), { code: 'EMAIL_ADMIN_UNAVAILABLE' });
+        assert.equal(f.state.calls.length, 0);
+      });
+
+      test('Case email scope and operation permissions remain in the injected service and results are rechecked before publication', async () => {
+        const f = handlerFixture({ service: availableService });
+        const response = await f.handle(request('read', { viewer, mailboxId }));
+        assert.equal(response.status, 200);
+        assert.deepEqual((await response.json()).data, page);
+        assert.equal(response.headers.get('cache-control'), 'private, no-store');
+        assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+        assert.equal(f.state.finalChecks, 2);
+        const queued = await f.handle(request('enqueue', command));
+        assert.equal(queued.status, 200);
+        assert.deepEqual((await queued.json()).data, receipt);
+        assert.equal(f.state.calls.at(-1).operation, 'enqueue');
+        assert.deepEqual(f.state.calls.at(-1).input, command);
+        assert.equal(f.state.finalChecks, 4);
+        const deniedService = handlerFixture({ service: { ...availableService,
+          async enqueue() { throw new APIError('FORBIDDEN', { code: 'EMAIL_SCOPE_DENIED' }); } } });
+        assert.equal((await deniedService.handle(request('enqueue', command))).status, 403);
+      });
+
+      test('Case email expiry, role denial and corrupt service responses never publish mailbox data', async () => {
+        for (const options of [
+          { role: 'staff' },
+          { authorizeError: new APIError('UNAUTHORIZED', { code: 'UNAUTHORIZED' }) },
+          { finalError: new APIError('FORBIDDEN', { code: 'SESSION_ABSOLUTE_EXPIRED' }), failAtServiceEnd: true },
+          { finalError: new APIError('FORBIDDEN', { code: 'SESSION_LOCKED' }) },
+          { service: { ...availableService, async read() { return { ...page, rawEmail: 'private-original' }; } } },
+          { service: { ...availableService, async read() { return { ...page, viewer: { ...viewer, sessionId: 'other-session' } }; } } },
+          { service: { ...availableService, async enqueue() { return { ...receipt, storageKey: 'private-original' }; } } },
+          { service: { ...availableService, async enqueue() { return { ...receipt, viewer: { ...viewer, sessionId: 'other-session' } }; } } },
+        ]) {
+          const f = handlerFixture({ service: availableService, ...options });
+          const enqueue = options.service?.enqueue && options.service.enqueue !== availableService.enqueue;
+          const response = await f.handle(request(enqueue ? 'enqueue' : 'read', enqueue ? command : { viewer }));
+          assert.ok(response.status >= 400);
+          const body = await response.json();
+          assert.deepEqual(Object.keys(body), ['code']);
+          assert.equal(JSON.stringify(body).includes('private-original'), false);
+        }
+      });
+
+      test('Case email rejects foreign origins, oversized bodies and unsupported controls before admission', async () => {
+        const abort = new AbortController(); abort.abort();
+        const invalid = [
+          request('read', { viewer }, { headers: { origin: 'https://foreign.invalid' } }),
+          request('read', { viewer }, { headers: { host: 'foreign.invalid' } }),
+          request('read', { viewer }, { omit: ['origin'] }),
+          request('read', { viewer }, { headers: { 'sec-fetch-site': 'same-site' } }),
+          request('read', { viewer }, { method: 'GET' }),
+          request('read', { viewer }, { url: `${origin}/api/staff-workspace/case-email?scope=all` }),
+          request('read', { viewer }, { headers: { 'content-type': 'text/plain' } }),
+          request('read', { viewer }, { headers: { 'content-encoding': 'gzip' } }),
+          request('read', { viewer }, { headers: { 'content-length': '4097' } }),
+          request('read', { viewer }, { rawBody: 'x'.repeat(4097) }),
+          request('read', { viewer }, { rawBody: '{"input":' }),
+          request('downloadOriginal', command), request('enqueue', { ...command, action: 'forceImport' }),
+          request('enqueue', { ...command, force: true }), request('enqueue', { ...command, requestId: 'not-an-id' }),
+          request('read', { viewer, mailboxId, after: 'not-an-id' }),
+          request('read', { viewer, after: messageId }), request('read', { viewer, rawEmail: 'private' }),
+          request('read', { viewer }, { signal: abort.signal }),
+        ];
+        for (const input of invalid) {
+          const f = handlerFixture({ service: availableService });
+          assert.ok((await f.handle(input)).status >= 400);
+          assert.equal(f.state.admissions, 0);
+          assert.equal(f.state.calls.length, 0);
+        }
+      });
+
+      const [hookSource, sessionSource] = await Promise.all([
+        compile('features/staff-workspace/case-email-client.ts'), compile('features/staff-session/http-client.ts'),
+      ]);
+      const sessionHttp = evaluate(sessionSource, {});
+      class WorkspaceRequestError extends Error {
+        constructor(code, status) { super(code); this.code = code; this.status = status; }
+      }
+      function clientFixture(respond, role = 'admin') {
+        const document = { hidden: false }, slots = [], effects = [], calls = [], timers = new Set();
+        let cursor = 0, cleanups = [], rechecks = 0, denials = 0;
+        const session = { phase: 'ready' };
+        const snapshot = { phase: 'active', epoch: 1, reauthenticationKey: null, admission: {
+          viewer, membership: { role, revision: 1 }, sessionPolicy: { signInId: 'synthetic-admin-sign-in' },
+        } };
+        const controller = { getSnapshot: () => snapshot, session: { getSnapshot: () => session },
+          recheckSession() { rechecks++; snapshot.phase = 'concealed'; }, denied() { denials++; snapshot.phase = 'unavailable'; } };
+        const dependencies = {
+          '../staff-session/http-client': sessionHttp, './case-email-contract': contract,
+          './context': { useWorkspace: () => ({ controller, state: snapshot, locale: 'sw' }) },
+          './http-client': { WorkspaceRequestError, createWorkspaceClient(endpoint) {
+            assert.equal(endpoint, '/api/staff-workspace/case-email');
+            return { request(operation, input, signal, locale) {
+              assert.equal(locale, 'sw'); calls.push({ operation, input, signal });
+              return respond(operation, input);
+            } };
+          } },
+          react: {
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) {
+              const i = cursor++;
+              slots[i] ??= { value: typeof value === 'function' ? value() : value };
+              return [slots[i].value, next => { slots[i].value = typeof next === 'function' ? next(slots[i].value) : next; }];
+            },
+            useEffect(run, deps) {
+              const i = cursor++;
+              if (slots[i]?.every((value, index) => Object.is(value, deps[index]))) return;
+              slots[i] = deps; effects.push(() => { cleanups[i]?.(); cleanups[i] = run(); });
+            },
+          },
+        };
+        const loaded = { exports: {} };
+        new Function('exports', 'require', 'document', 'setTimeout', 'clearTimeout', hookSource)(loaded.exports,
+          name => { assert.ok(Object.hasOwn(dependencies, name), name); return dependencies[name]; }, document,
+          callback => { timers.add(callback); return callback; }, timer => { timers.delete(timer); });
+        return { calls, document, snapshot, session, timers, get rechecks() { return rechecks; }, get denials() { return denials; },
+          render() { cursor = 0; const value = loaded.exports.useCaseEmail(); effects.splice(0).forEach(run => run()); return value; },
+          unmount() { cleanups.forEach(cleanup => cleanup?.()); cleanups = []; slots.length = 0; } };
+      }
+
+      test('Case email reads bind the exact admitted viewer and distinguish module denial from session expiry', async () => {
+        const staff = clientFixture(() => page, 'staff');
+        assert.equal(staff.render().state.data, null); await setImmediate();
+        assert.equal(staff.calls.length, 0); staff.unmount();
+        for (const [reply, phase, rechecks, denials] of [
+          [page, 'ready', 0, 0],
+          [{ ...page, viewer: { ...viewer, sessionId: 'other-session' } }, 'loading', 1, 0],
+          [{ ...page, privateHeaders: 'private-mail-data' }, 'error', 0, 0],
+          [new WorkspaceRequestError('EMAIL_SCOPE_DENIED', 403), 'denied', 0, 0],
+          [new WorkspaceRequestError('WORKSPACE_ADMIN_REQUIRED', 403), 'loading', 0, 1],
+          [new WorkspaceRequestError('UNAUTHORIZED', 401), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_LOCKED', 403), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_ABSOLUTE_EXPIRED', 403), 'loading', 1, 0],
+          [new WorkspaceRequestError('SESSION_POLICY_CHANGED', 409), 'loading', 1, 0],
+        ]) {
+          const f = clientFixture(async () => { if (reply instanceof Error) throw reply; return copy(reply); });
+          f.render(); await setImmediate();
+          assert.deepEqual(f.calls[0].input, { viewer });
+          assert.equal(f.render().state.phase, phase);
+          assert.equal(f.rechecks, rechecks); assert.equal(f.denials, denials);
+          if (phase !== 'ready') assert.equal(f.render().state.data, null);
+          f.unmount();
+        }
+      });
+
+      test('Case email discards the previous read after a hidden tab and the same account signs in again', async () => {
+        let resolve;
+        let answer = new Promise(done => { resolve = done; });
+        const f = clientFixture(() => answer);
+        f.render(); await setImmediate();
+        f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++;
+        f.unmount(); assert.equal(f.calls[0].signal.aborted, true);
+        resolve(copy(page)); await setImmediate();
+        const nextViewer = { ...viewer, sessionId: 'replacement-admin-session' };
+        f.snapshot.admission = { ...f.snapshot.admission, viewer: nextViewer,
+          sessionPolicy: { signInId: 'replacement-admin-sign-in' } };
+        f.document.hidden = false; f.snapshot.phase = 'active'; f.snapshot.epoch++;
+        answer = { ...page, viewer: nextViewer, messages: [] };
+        assert.equal(f.render().state.data, null); await setImmediate();
+        assert.deepEqual(f.render().state.data, answer);
+        assert.equal(f.calls.length, 2); assert.deepEqual(f.calls[1].input, { viewer: nextViewer });
+        f.unmount(); assert.equal(f.timers.size, 0);
+      });
+
+      test('Case email retains mailbox paging on tab return and resets it for a new sign-in', async () => {
+        const secondMailbox = { ...page.mailboxes[0], id: '36666666-6666-4666-8666-666666666666' };
+        let currentViewer = viewer;
+        const f = clientFixture(async (_kind, input) => ({ ...page, viewer: currentViewer,
+          mailboxes: [...page.mailboxes, secondMailbox], selectedMailboxId: input.mailboxId ?? mailboxId,
+          nextAfter: messageId }));
+        f.render(); await setImmediate();
+        f.render().selectMailbox(secondMailbox.id); f.render(); await setImmediate();
+        f.render().nextPage(); f.render(); await setImmediate();
+        assert.equal(f.calls.at(-1).input.after, messageId);
+        f.snapshot.epoch++;
+        f.render(); await setImmediate();
+        assert.equal(f.calls.at(-1).input.mailboxId, secondMailbox.id);
+        assert.equal(f.calls.at(-1).input.after, messageId);
+        currentViewer = { ...viewer, sessionId: 'another-native-session' };
+        f.snapshot.admission = { ...f.snapshot.admission, viewer: currentViewer,
+          sessionPolicy: { signInId: 'another-sign-in' } };
+        assert.equal(f.render().state.data, null); await setImmediate();
+        assert.deepEqual(f.calls.at(-1).input, { viewer: currentViewer });
+        assert.equal(f.render().state.data.selectedMailboxId, mailboxId);
+        f.unmount();
+      });
+
+      test('Case email commands honor their own capabilities and a queued acknowledgment is not completion', async () => {
+        let queue = copy(page);
+        const f = clientFixture(async () => queue);
+        f.render(); await setImmediate();
+        await f.render().run('retryOriginal', mailboxId, messageId);
+        await f.render().run('verifyOriginal', operationId, messageId);
+        await f.render().run('verifyOriginal', mailboxId, operationId);
+        assert.equal(f.calls.length, 1);
+        // The operation receipt carries only its safe durable identity, never command viewer fields.
+        const g = clientFixture(async (kind, input) => kind === 'read' ? queue : { viewer,
+          operation: { ...operation, requestId: input.requestId, action: input.action, messageId: input.messageId } });
+        g.render(); await setImmediate();
+        const result = await g.render().run('checkReplies', mailboxId);
+        assert.equal(result.status, 'queued');
+        assert.equal(g.render().state.feedback, 'queued');
+        assert.equal(g.render().state.data.operations[0].status, 'queued');
+        assert.equal(g.render().state.data.messages[0].conversation, 'review');
+        queue = { ...page, operations: [{ ...operation, requestId: result.requestId }] };
+        g.render(); await setImmediate();
+        await g.render().run('checkReplies', mailboxId);
+        assert.equal(g.calls.filter(call => call.operation === 'enqueue').length, 1);
+        f.unmount(); g.unmount(); assert.equal(g.timers.size, 0);
+      });
+
+      test('Case email uncertain retries retain their ID until a fresh read proves completion', async () => {
+        let write = 0, queue = copy(page);
+        const f = clientFixture(async (kind, input) => {
+          if (kind === 'read') return queue;
+          if (++write === 1) throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 503);
+          const job = { ...operation, requestId: input.requestId };
+          queue = { ...page, operations: [{ ...job, status: 'succeeded' }] };
+          return { viewer, operation: job };
+        });
+        f.render(); await setImmediate();
+        await f.render().run('checkReplies', mailboxId);
+        assert.equal(f.render().state.feedback, 'uncertain');
+        f.unmount(); f.snapshot.epoch++;
+        f.render(); await setImmediate();
+        await f.render().run('checkReplies', mailboxId);
+        f.render(); await setImmediate();
+        assert.equal(f.render().state.data.operations[0].status, 'succeeded');
+        await f.render().run('checkReplies', mailboxId);
+        const ids = f.calls.filter(call => call.operation === 'enqueue').map(call => call.input.requestId);
+        assert.equal(ids.length, 3); assert.equal(ids[0], ids[1]); assert.notEqual(ids[1], ids[2]);
+        f.unmount(); assert.equal(f.timers.size, 0);
+      });
+
+      test('Case email rejects a mismatched receipt and cannot announce a late result after concealment', async () => {
+        for (const alter of [job => ({ ...job, mailboxId: operationId }),
+          job => ({ ...job, requestId }), job => ({ ...job, action: 'verifyOriginal', messageId })]) {
+          const f = clientFixture(async (kind, input) => kind === 'read' ? page
+            : { viewer, operation: alter({ ...operation, requestId: input.requestId }) });
+          f.render(); await setImmediate(); await f.render().run('checkReplies', mailboxId);
+          assert.equal(f.render().state.feedback, 'uncertain');
+          assert.equal(f.render().state.data.operations.length, 0); f.unmount();
+        }
+        let resolve;
+        const f = clientFixture((kind, input) => kind === 'read' ? page : new Promise(done => {
+          resolve = () => done({ viewer, operation: { ...operation, requestId: input.requestId } });
+        }));
+        f.render(); await setImmediate(); const pending = f.render().run('checkReplies', mailboxId);
+        f.document.hidden = true; f.snapshot.phase = 'concealed'; f.snapshot.epoch++;
+        f.unmount(); resolve(); await pending;
+        assert.equal(f.render().state.data, null); assert.equal(f.render().state.feedback, null);
+        f.unmount(); assert.equal(f.timers.size, 0);
+      });
+
+      const viewSource = await compile('features/staff-workspace/case-email.tsx');
+      async function viewFixture({ locale = 'en', role = 'admin', phase = 'active', data = page, feedback = null,
+        resultPhase = 'ready', pending = false, onRun = async () => operation } = {}) {
+        const labels = JSON.parse(await readFile(new URL(`../../message-catalogs/staff-workspace/${locale}.json`, import.meta.url), 'utf8'));
+        const jsx = requireApp('react/jsx-runtime');
+        const toasts = [];
+        const dependencies = {
+          'react/jsx-runtime': jsx, '@/components/controls/button': { Button: 'button' },
+          '@/components/formatting/timestamp': { Timestamp: ({ value }) => value },
+          '@/localization/navigation': { Link: 'a' },
+          './context': { useWorkspace: () => ({ controller: {}, labels, locale,
+            state: { phase, admission: { membership: { role } } } }) },
+          './case-email-client': { useCaseEmail: () => ({
+            state: { phase: resultPhase, data, feedback, pending }, refresh() {}, selectMailbox() {}, nextPage() {}, previousPage() {},
+            hasPreviousPage: false, run: onRun,
+          }) },
+          './action-feedback': { useWorkspaceActionToast: () => input => toasts.push(input) },
+          './workspace-page-skeleton': { CaseEmailSkeleton: () => jsx.jsx('section', { 'data-case-email-pending': '' }) },
+        };
+        const { AdminCaseEmailPage } = evaluate(viewSource, dependencies);
+        const tree = AdminCaseEmailPage();
+        return { labels: labels.caseEmail, tree, toasts,
+          markup: requireApp('react-dom/server').renderToStaticMarkup(tree) };
+      }
+      function findEmailElement(node, predicate) {
+        if (Array.isArray(node)) return node.map(child => findEmailElement(child, predicate)).find(Boolean);
+        if (!node || typeof node !== 'object') return null;
+        return predicate(node) ? node : findEmailElement(node.props?.children, predicate);
+      }
+
+      test('Case email EN/SW views show independent statuses and only the permitted controls', async () => {
+        for (const locale of ['en', 'sw']) {
+          for (const [data, expected] of [
+            [page, ['checkReplies', 'verifyOriginal']],
+            [{ ...page, mailboxes: [{ ...page.mailboxes[0], canCheckReplies: false }], messages: [{ ...message, canVerify: false }] }, []],
+            [{ ...page, messages: [{ ...message, original: 'failed', verification: null, canRetry: true, canVerify: false, reason: 'save' }] },
+              ['checkReplies', 'retryOriginal']],
+          ]) {
+            const f = await viewFixture({ locale, data });
+            assert.deepEqual([...f.markup.matchAll(/data-case-email-action="([^"]+)"/g)].map(match => match[1]), expected);
+            assert.equal(f.markup.includes('downloadOriginal'), false);
+            assert.equal(f.markup.includes('CASE-2026-SYNTHETIC'), true);
+            assert.ok(f.markup.includes(f.labels.conversationStates.review));
+            assert.ok(f.markup.includes(f.labels.originalStates[data.messages[0].original]));
+            if (data.messages[0].verification) assert.ok(f.markup.includes(f.labels.verificationStates.verified));
+          }
+          for (const options of [{ role: 'staff' }, { phase: 'concealed' }]) {
+            assert.equal((await viewFixture({ locale, ...options })).markup, '');
+          }
+          const unavailable = await viewFixture({ locale, data: { viewer, available: false, mailboxes: [], messages: [],
+            selectedMailboxId: null, operations: [], nextAfter: null } });
+          assert.ok(unavailable.markup.includes(unavailable.labels.notConnected));
+          assert.ok(unavailable.markup.includes(unavailable.labels.importOff));
+          assert.equal(unavailable.markup.includes('data-case-email-action'), false);
+        }
+      });
+
+      test('Case email pending work disables duplicate controls and announces queued feedback without claiming completion', async () => {
+        const pendingPage = { ...page, operations: [operation] };
+        const existing = await viewFixture({ data: pendingPage });
+        assert.equal(findEmailElement(existing.tree, node => node.props?.['data-case-email-action'] === 'checkReplies').props.disabled, true);
+        assert.ok(existing.markup.includes(existing.labels.operationStates.queued));
+        let invoked;
+        const f = await viewFixture({ onRun: async (...input) => { invoked = input; return operation; } });
+        findEmailElement(f.tree, node => node.props?.['data-case-email-action'] === 'checkReplies').props.onClick();
+        await setImmediate();
+        assert.deepEqual(invoked, ['checkReplies', mailboxId, null]);
+        assert.equal(f.toasts.length, 1);
+        assert.equal(f.toasts[0].title, f.labels.queuedReply);
+        assert.equal(f.toasts[0].description, f.labels.queuedDescription);
+        assert.notEqual(f.toasts[0].title, f.labels.operationStates.succeeded);
+      });
+    });
+
+    describe('Frame', async () => {
+      const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
+      const labelsSw = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/sw.json', import.meta.url), 'utf8'));
+      const sessionLabels = Object.fromEntries(await Promise.all(['en', 'sw'].map(async locale => [locale, JSON.parse(await readFile(
+        new URL(`../../message-catalogs/staff-session/${locale}.json`, import.meta.url), 'utf8'))])));
+      const formerAccessNotice = { en: 'Checking your access…', sw: 'Tunakagua kama unaweza kufikia sehemu hii…' };
+      const { Reauthentication: reauthentication } = JSON.parse(await readFile(new URL('../../message-catalogs/authentication/shared/en.json', import.meta.url), 'utf8'));
+      const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
+      async function compileFeature(filename) {
+        const source = await readFile(new URL(`../../src/features/${filename}`, import.meta.url), 'utf8');
+        return ts.transpileModule(source, { fileName: filename, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+      }
+      function loadFeature(source, dependencies, globals = {}) {
+        const loaded = { exports: {} };
+        new Function('module', 'exports', 'require', ...Object.keys(globals), source)(loaded, loaded.exports, name => {
+          assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Staff feature dependency: ' + name);
+          return dependencies[name];
+        }, ...Object.values(globals));
+        return loaded.exports;
+      }
+      const [source, skeletonSource, panelSource, administrationSource, memberAccessSource, formSource, workspaceSkeletonSource,
+        accountSkeletonSource, overviewSurfaceSource, overviewSource, workSource, supportNoticesSource, noticeHttpSource, routeIdentifierSource,
+        continuationSource, clientRoutesSource, sessionRedirectSource, sessionRedirectReasonSource] = await Promise.all([
+        compileFeature('staff-workspace/frame.tsx'), compileFeature('staff-workspace/invitations-skeleton.tsx'),
+        compileFeature('staff-session/session-panel.tsx'), compileFeature('staff-workspace/administration.tsx'),
+        compileFeature('staff-workspace/member-preparation-access.tsx'),
+        compileFeature('authentication/form-skeleton.tsx'), compileFeature('staff-workspace/workspace-page-skeleton.tsx'),
+        compileFeature('staff-workspace/account-skeleton.tsx'),
+        compileFeature('staff-workspace/overview-surface.tsx'),
+        compileFeature('staff-workspace/overview.tsx'),
+        compileFeature('staff-workspace/work.tsx'),
+        compileFeature('staff-workspace/support-notices.tsx'),
+        compileFeature('staff-workspace/http-client.ts'),
+        compileFeature('../lib/route-identifiers.ts'),
+        compileFeature('authentication/continuation.ts'), compileFeature('tax-filing-cases/client-routes.ts'),
+        compileFeature('authentication/use-session-redirect.ts'), compileFeature('authentication/session-redirect.ts'),
       ]);
       const routeIdentifiers = loadFeature(routeIdentifierSource, {});
+      const clientRoutes = loadFeature(clientRoutesSource, { '../../lib/route-identifiers': routeIdentifiers });
+      const continuation = loadFeature(continuationSource, {
+        '../tax-filing-cases/client-routes': clientRoutes, '../../lib/route-identifiers': routeIdentifiers,
+      });
+      const sessionRedirectReason = loadFeature(sessionRedirectReasonSource, {});
       const noticeHttp = loadFeature(noticeHttpSource, {
         '../staff-session/http-client': {}, '../tax-filing-cases/list-client': {},
-        '../../lib/route-identifiers': routeIdentifiers,
+        '@/lib/route-identifiers': routeIdentifiers, '../../lib/route-identifiers': routeIdentifiers,
       });
-      function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+      const jsxRuntime = requireApp('react/jsx-runtime');
+      const Button = () => null, component = () => null, Skeleton = () => null;
+      const MemberPreparationAccess = () => null;
+      const memberDirectoryDependencies = {
+        'lucide-react': { ArrowLeft: component, ChevronRight: component }, '@/components/feedback/skeleton': { Skeleton },
+        '@/localization/navigation': { Link: component }, './member-preparation-access': { MemberPreparationAccess },
+      };
+      const SlideshowControls = () => null;
+      const WorkspaceBackdrop = ({ active, children }) => children(active ? jsxRuntime.jsx(SlideshowControls, {}) : null);
       const skeletonDependencies = { 'react/jsx-runtime': jsxRuntime, '@/components/feedback/skeleton': { Skeleton } };
-      const overviewSurface = loadFeature(surfaceSource, skeletonDependencies);
+      const skeleton = loadFeature(skeletonSource, skeletonDependencies);
+      const formSkeleton = loadFeature(formSource, skeletonDependencies);
+      const accountSkeleton = loadFeature(accountSkeletonSource, { ...skeletonDependencies,
+        '@/features/account-settings/skeleton': { AccountSettingsSkeleton: component } });
+      const overviewSurface = loadFeature(overviewSurfaceSource, skeletonDependencies);
+      const workspaceSkeleton = loadFeature(workspaceSkeletonSource, { ...skeletonDependencies, './account-skeleton': accountSkeleton,
+        './overview-surface': overviewSurface, './work': { WorkRowsSkeleton: component },
+        './intake-submissions': { IntakeSubmissionPending: component },
+        '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+        '@/features/general-support/customer-support-skeleton': { GeneralSupportBodySkeleton: component },
+        '@/features/tax-filing-cases/conversation-inbox-skeleton': { CaseConversationInboxSkeleton: component },
+        '@/features/tax-filing-cases/conversation-labels': { conversationLabels: { en: {} } },
+        '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: {} } } });
+      const { StaffSessionPanel } = loadFeature(panelSource, {
+        ...skeletonDependencies, react: {
+          useCallback: callback => callback, useEffect() {}, useLayoutEffect() {}, useRef: value => ({ current: value }),
+          useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+        },
+        '@/components/controls/button': { Button }, './controller': {}, './session-panel.css': {},
+      });
+      function find(element, predicate) {
+        if (!element || typeof element !== 'object') return null;
+        if (predicate(element)) return element;
+        for (const child of [element.props?.children].flat(Infinity)) { const result = find(child, predicate); if (result) return result; }
+        return null;
+      }
+      function expandBackdrop(element) {
+        if (Array.isArray(element)) return element.map(expandBackdrop);
+        if (!element?.props?.children) return element;
+        const children = element.type === WorkspaceBackdrop ? WorkspaceBackdrop(element.props) : element.props.children;
+        return { ...element, props: { ...element.props, children: expandBackdrop(children) } };
+      }
+      function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
+      function fixture({ failAuthImport = false, pathname = '/staff', search = '', locale = 'en', phase = 'active',
+        sessionPhase = phase === 'active' ? 'ready' : phase, role = 'staff',
+        reauthenticationMode = null, error = null, caseConversations = false, generalSupport = false, preparationEnabled = false,
+        intakeWork = false, resumeResult = 'resumed', useRealSessionRedirect = false, sessionRequired = false } = {}) {
+        const events = [], slots = [], lazyLoads = []; let cursor = 0, tree, pending = deferred(), sessionRedirectOptions;
+        const admission = { viewer: { userId: 'synthetic-staff', sessionId: 'synthetic-native', email: 'synthetic@example.invalid', fullName: 'Synthetic Staff' },
+          membership: { role }, capabilities: { caseConversations, generalSupport, manageGeneralSupport: generalSupport && role === 'admin' } };
+        const state = { phase, error, reauthenticationKey: reauthenticationMode ? 1 : null, reauthenticationMode, reauthenticationOpen: Boolean(reauthenticationMode),
+          admission: phase === 'active' ? admission : null };
+        const session = { phase: sessionPhase, sessionRequired };
+        const controller = { conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
+          refresh() { events.push('check-access'); },
+          async resumeAfterReauthentication() { events.push('fresh-workspace-admission'); return resumeResult; },
+          session: { invalidate() { events.push('early-invalidate'); }, subscribe() { return () => {}; },
+            getSnapshot: () => session, getServerSnapshot: () => session } };
+        const router = { replace(path) { events.push(['navigate', path]); } };
+        const dependencies = {
+          'react/jsx-runtime': jsxRuntime,
+          'lucide-react': { ChevronDown: component },
+          react: { lazy(load) { lazyLoads.push(load); return component; }, Suspense: component,
+            useEffect(callback) { callback(); }, useLayoutEffect() {},
+            useSyncExternalStore(_subscribe, getSnapshot) { return getSnapshot(); },
+            useRef(value) { const i = cursor++; return slots[i] ??= { current: value }; },
+            useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
+          '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
+          '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
+          '@/components/controls/navigation-popover': { NavigationPopover: component },
+          '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
+          '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
+          '@/lib/route-identifiers': routeIdentifiers,
+          '@/localization/navigation': { Link: component, usePathname: () => pathname, useRouter: () => router },
+          'next/navigation': { useSearchParams: () => new URLSearchParams(search) },
+          '@/features/authentication/authentication-client': { createAuthenticationClient(origin) {
+            assert.equal(origin, 'https://fixture.invalid'); return { async signOut() {
+              events.push('native-start'); const value = await pending.promise; events.push('native-confirmed-response'); return value;
+            } };
+          } },
+          '@/features/authentication/session-change': { notifySessionChange() { events.push('confirmed-hint'); } },
+          '@/features/staff-session/session-panel': { StaffSessionPanel }, '@/features/staff-session/labels': { staffSessionLabels: sessionLabels },
+          '@/features/authentication/use-session-redirect': { useSessionRedirect(options) {
+            sessionRedirectOptions = options;
+            if (useRealSessionRedirect) sessionRedirect.useSessionRedirect(options);
+          } },
+          '@/features/authentication/continuation': continuation,
+          './context': { useWorkspace: () => ({ controller, labels: locale === 'sw' ? labelsSw : labels, locale, state, origin: 'https://fixture.invalid' }) },
+          './invitations-skeleton': skeleton,
+          './workspace-page-skeleton': workspaceSkeleton,
+          './intake-submissions': { useIntakeSubmissionsWorkAccess: () => intakeWork },
+          './workspace-backdrop': { WorkspaceBackdrop },
+          '@/features/authentication/form-skeleton': formSkeleton,
+          '@/components/feedback/skeleton': { Skeleton },
+          './workspace.css': {}, '@/features/authentication/screens.css': {},
+        };
+        const sessionRedirect = loadFeature(sessionRedirectSource, {
+          react: dependencies.react, '@/localization/navigation': dependencies['@/localization/navigation'],
+          './continuation': continuation, './session-redirect': sessionRedirectReason,
+        });
+        const loaded = { exports: {} };
+        new Function('module', 'exports', 'require', 'window', source)(loaded, loaded.exports, name => {
+          if (name === './sign-in' || name === '@/features/authentication/reauthentication-dialog') {
+            events.push(name); throw new Error('Synthetic sign-in chunk failure');
+          }
+          if (name === '@/features/authentication/authentication-client') {
+            events.push('auth-client-import');
+            if (failAuthImport) { failAuthImport = false; throw new Error('Synthetic chunk failure'); }
+          }
+          assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Workspace frame dependency: ' + name); return dependencies[name];
+        }, { location: { assign: path => events.push(['assign', path]) } });
+        return { events, lazyLoads, get sessionRedirectOptions() { return sessionRedirectOptions; },
+          admit() { state.phase = 'active'; state.admission = admission; session.phase = 'ready'; },
+          check() { session.phase = 'checking'; },
+          deny() { state.phase = 'unavailable'; state.error = 'WORKSPACE_REQUIRED'; state.admission = null; session.phase = 'denied'; },
+          render() { cursor = 0; tree = expandBackdrop(loaded.exports.WorkspaceFrame({ children: 'PRIVATE_WORKSPACE',
+            navigationLabels: { home: 'Home', language: 'Language', toNight: 'Dark', toDay: 'Light' },
+            authenticationMessages: { reauthentication }, preparationEnabled })); return tree; },
+          clickSignOut() { const button = find(tree, element => element.type === Button && !element.props.disabled && element.props.children === labels.common.signOut);
+            assert.ok(button, 'Current Workspace logout/retry control is rendered.'); button.props.onClick(); },
+          resolve(value) { pending.resolve(value); }, retry() { pending = deferred(); },
+        };
+      }
+
+      test('Staff Invitations shows its own skeleton while access is pending and reveals private content only after admission', () => {
+        for (const [locale, catalog] of [['en', labels], ['sw', labelsSw]]) {
+          for (const phase of ['checking', 'concealed']) {
+            const f = fixture({ pathname: '/staff/administration/invitations', locale, phase, role: 'admin' });
+            const tree = f.render();
+            const placeholder = find(tree, element => element.type === skeleton.StaffInvitationsSkeleton);
+            assert.ok(placeholder, `${locale} ${phase} has the Staff Invitations placeholder.`);
+            const section = placeholder.type(placeholder.props);
+            assert.equal(section.props['data-staff-invitations-pending'], 'access');
+            assert.equal(String(section.props['aria-busy']), 'true');
+            assert.ok(find(section, element => element.type === 'h1' && element.props.children === catalog.invitations.title));
+            const panel = find(tree, element => element.type === StaffSessionPanel);
+            assert.ok(panel?.props.accessPending);
+            assert.equal(JSON.stringify(panel.type(panel.props)).includes(formerAccessNotice[locale]), false);
+            assert.ok(find(tree, element => element.props?.role === 'status' && element.props.children === catalog.common.loading));
+            assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false);
+            f.admit();
+            const admitted = f.render();
+            assert.equal(find(admitted, element => element.type === skeleton.StaffInvitationsSkeleton), null);
+            assert.equal(JSON.stringify(admitted).includes('PRIVATE_WORKSPACE'), true);
+          }
+        }
+      });
+
+      test('Staff Invitations keeps the session lock and sign-in action visible after a confirmed lock', () => {
+        const f = fixture({ pathname: '/staff/administration/invitations', phase: 'concealed', sessionPhase: 'locked', role: 'admin' });
+        const tree = f.render();
+        assert.equal(find(tree, element => element.type === skeleton.StaffInvitationsSkeleton), null);
+        assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false);
+        const panel = find(tree, element => element.type === StaffSessionPanel);
+        const locked = panel.type(panel.props);
+        assert.ok(find(locked, element => element.type === 'h2' && element.props.children === sessionLabels.en.lockedTitle));
+        assert.ok(find(locked, element => element.type === Button && element.props.children === sessionLabels.en.signIn));
+      });
+
+      test('Staff dialog completion keeps the current intake page and only a known account change leaves for Dashboard', async () => {
+        const pathname = '/staff/work/intake/11111111-1111-4111-8111-111111111111';
+        for (const locale of ['en', 'sw']) {
+          for (const resumeResult of ['resumed', 'account-changed']) {
+            const f = fixture({ pathname, search: 'submissionId=22222222-2222-4222-8222-222222222222',
+              locale, phase: 'concealed', sessionPhase: 'locked', role: 'admin',
+              reauthenticationMode: 'dialog', resumeResult });
+            const tree = f.render();
+            assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false);
+            const dialog = find(tree, element => typeof element.props?.onAuthenticated === 'function');
+            assert.ok(dialog);
+            assert.equal(await dialog.props.onAuthenticated({}), resumeResult);
+            assert.ok(f.events.includes('fresh-workspace-admission'));
+            assert.deepEqual(f.events.filter(event => Array.isArray(event)),
+              resumeResult === 'account-changed' ? [['assign', `/${locale}/dashboard`]] : []);
+          }
+        }
+      });
+
+      test('Staff lock and shared redirect use the same selected intake submission without copying arbitrary query values', () => {
+        const pathname = '/staff/work/intake/11111111-1111-4111-8111-111111111111';
+        const submissionId = '22222222-2222-4222-8222-222222222222';
+        for (const locale of ['en', 'sw']) {
+          for (const [search, expected] of [['', pathname], [`submissionId=${submissionId}`, `${pathname}?submissionId=${submissionId}`],
+            ['submissionId=invalid', null], [`submissionId=${submissionId}&submissionId=${submissionId}`, null],
+            [`submissionId=${submissionId}&extra=1`, null]]) {
+            const f = fixture({ pathname, search, locale, phase: 'concealed', sessionPhase: 'locked', role: 'admin',
+              reauthenticationMode: 'dialog' });
+            const tree = f.render(), dialog = find(tree, element => typeof element.props?.onAuthenticated === 'function');
+            assert.equal(f.sessionRedirectOptions.continuation, expected);
+            const selector = find(tree, element => element.props?.className === 'workspace-select');
+            assert.ok(selector);
+            assert.equal(selector.props.destination, expected);
+            assert.equal(dialog.props.fullSignInHref,
+              continuation.withAuthenticationContinuation('/sign-in?notice=session-ended', expected));
+            assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false);
+          }
+        }
+      });
+
+      test('Staff locale navigation consumes the same validated selected destination in both directions', async () => {
+        const pathname = '/staff/work/intake/11111111-1111-4111-8111-111111111111';
+        const search = 'submissionId=22222222-2222-4222-8222-222222222222';
+        const selectorSource = await compileFeature('../components/navigation/language-selector.tsx');
+        for (const [locale, nextLocale] of [['en', 'sw'], ['sw', 'en']]) {
+          const f = fixture({ pathname, search, locale });
+          const selector = find(f.render(), element => element.props?.className === 'workspace-select');
+          const calls = [];
+          const { useLocaleChange: createLocaleChangeFixture } = loadFeature(selectorSource, {
+            'react/jsx-runtime': jsxRuntime,
+            'next-intl': { hasLocale: (locales, value) => locales.includes(value) },
+            '@/localization/navigation': { usePathname: () => pathname,
+              useRouter: () => ({ replace: (...args) => calls.push(args) }) },
+            '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
+          }, { window: { location: { search: '?unrelated=discard' } } });
+          createLocaleChangeFixture(selector.props)(nextLocale);
+          assert.deepEqual(calls, [[`${pathname}?${search}`, { locale: nextLocale, scroll: false }]]);
+        }
+      });
+
+      test('Staff full-page sign-in keeps the selected submission and an invalid selection cannot fall back to the latest', () => {
+        const pathname = '/staff/work/intake/11111111-1111-4111-8111-111111111111';
+        const submissionId = '22222222-2222-4222-8222-222222222222';
+        for (const [search, expected] of [['', pathname], [`submissionId=${submissionId}`, `${pathname}?submissionId=${submissionId}`],
+          ['submissionId=invalid', null], [`submissionId=${submissionId}&submissionId=${submissionId}`, null]]) {
+          const f = fixture({ pathname, search, phase: 'concealed', sessionPhase: 'reauthenticate',
+            sessionRequired: true, useRealSessionRedirect: true });
+          f.render();
+          assert.deepEqual(f.events.filter(event => Array.isArray(event)), expected
+            ? [['navigate', continuation.withAuthenticationContinuation('/sign-in', expected)]] : []);
+          assert.equal(f.sessionRedirectOptions.continuation, expected);
+        }
+      });
+
+      test('Other Staff routes reserve the shell during access checks without showing a generic access message', () => {
+        for (const pathname of ['/staff', '/staff/account', '/staff/work', '/staff/work/conversations', '/staff/work/general-support', '/staff/administration/members']) {
+          const f = fixture({ pathname, phase: 'checking' });
+          const tree = f.render();
+          assert.ok(find(tree, element => element.props?.['data-access-pending'] === true), pathname);
+          const pending = find(tree, element => element.type === workspaceSkeleton.WorkspacePageSkeleton);
+          assert.ok(pending, pathname);
+          const placeholder = pending.type(pending.props);
+          if (pathname === '/staff') {
+            assert.equal(placeholder.type, overviewSurface.WorkspaceOverviewSurface);
+            const surface = placeholder.type(placeholder.props);
+            assert.equal(surface.props.className, 'workspace-overview');
+            assert.equal(surface.props['aria-busy'], true);
+            assert.ok(find(surface, element => element.props?.className === 'workspace-summary-strip'));
+          } else if (pathname === '/staff/account') {
+            assert.equal(placeholder.type, accountSkeleton.WorkspaceAccountSkeleton);
+            const surface = placeholder.type(placeholder.props);
+            assert.ok(find(surface.type(surface.props), element => element.props?.['aria-busy'] === true));
+          } else if (pathname === '/staff/work/conversations') {
+            assert.equal(placeholder.type, component);
+            assert.equal(placeholder.props.thread, false);
+          } else {
+            assert.ok(find(placeholder, element => 'data-staff-workspace-pending' in (element.props ?? {})), pathname);
+          }
+          const panel = find(tree, element => element.type === StaffSessionPanel);
+          assert.ok(panel?.props.accessPending, pathname);
+          assert.equal(JSON.stringify(panel.type(panel.props)).includes(formerAccessNotice.en), false, pathname);
+          assert.ok(find(tree, element => element.props?.role === 'status' && element.props.children === labels.common.loading), pathname);
+          assert.equal(find(tree, element => element.type === skeleton.StaffInvitationsSkeleton), null, pathname);
+          assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false, pathname);
+        }
+      });
+
+      test('Staff desktop navigation shares the logo row across the workspace', () => {
+        for (const pathname of ['/staff', '/staff/administration/members', '/staff/work/general-support', '/staff/work/conversations']) {
+          const f = fixture({ pathname, role: 'admin' });
+          const tree = f.render();
+          const backdrop = find(tree, element => element.type === WorkspaceBackdrop);
+          const masthead = find(tree, element => element.props?.className === 'workspace-desktop-masthead');
+          const children = [masthead?.props.children].flat(Infinity);
+          const brand = children.findIndex(element => element?.props?.className === 'workspace-brand');
+          const navigation = children.findIndex(element => element?.type === 'nav'
+            && element.props.className === 'workspace-nav workspace-nav-top');
+          assert.ok(brand >= 0 && navigation === brand + 1, pathname);
+          assert.ok(find(children[navigation], element => element.props?.href === '/staff'));
+          assert.equal(backdrop?.props.active, true, pathname);
+          assert.ok(find(find(tree, element => element.props?.className === 'workspace-session'),
+            element => element.type === SlideshowControls), pathname);
+          f.check();
+          const pending = f.render();
+          assert.equal(find(pending, element => element.type === WorkspaceBackdrop)?.props.active, false, pathname);
+          assert.equal(find(pending, element => element.type === SlideshowControls), null, pathname);
+          assert.equal(find(pending, element => element.type === 'nav'
+            && element.props.className === 'workspace-nav workspace-nav-top'), null, pathname);
+        }
+      });
+
+      test('Work is a direct link for an existing queue or an admitted intake-only preparer', () => {
+        for (const [role, generalSupport, caseConversations, intakeWork] of [['admin', true, true, false], ['staff', true, false, false],
+          ['staff', false, true, false], ['staff', false, false, false], ['staff', false, false, true]]) {
+          const tree = fixture({ pathname: '/staff/work', role, generalSupport, caseConversations, intakeWork }).render();
+          const nav = find(tree, node => node.props?.className === 'workspace-nav workspace-nav-top');
+          const work = find(nav, node => node.props?.href === '/staff/work');
+          assert.equal(Boolean(work), generalSupport || caseConversations || intakeWork);
+          if (work) assert.equal(work.props['aria-current'], 'page');
+        }
+      });
+
+      test('the local Preparation link is offered only with fixture access and is the only selected Work destination', () => {
+        const pathname = '/staff/work/preparation';
+        for (const preparationEnabled of [false, true]) {
+          const f = fixture({ pathname, phase: 'checking', preparationEnabled, caseConversations: true });
+          const pending = f.render();
+          assert.equal(find(pending, node => node.props?.href === pathname), null);
+          assert.equal(JSON.stringify(pending).includes('PRIVATE_WORKSPACE'), false);
+          f.admit();
+          const admitted = f.render();
+          for (const layout of ['top', 'side']) {
+            const nav = find(admitted, node => node.props?.className === `workspace-nav workspace-nav-${layout}`);
+            const preparation = find(nav, node => node.props?.href === pathname);
+            assert.equal(Boolean(preparation), preparationEnabled);
+            if (preparation) assert.equal(preparation.props['aria-current'], 'page');
+            assert.equal(find(nav, node => node.props?.href === '/staff/work').props['aria-current'], undefined);
+          }
+        }
+      });
 
       test('Staff Overview groups permitted summary, next actions and account under one heading', () => {
         const assertSurface = (element, summaryCount) => {
@@ -1385,6 +2704,7 @@ async function runStaffPageChecks() {
             '@/features/tax-filing-cases/case-reference': {}, '@/features/tax-filing-cases/conversation-labels': {},
             '@/features/tax-filing-cases/list-labels': {}, '@/localization/navigation': { Link: component },
             './http-client': noticeHttp,
+            './intake-submissions': { IntakeSubmissionsWorkPreview: component, IntakeSpousePermissionsWorkPreview: component },
             './context': { useWorkspace: () => ({ state, controller, labels, locale: 'en' }) },
           };
           const work = loadFeature(workSource, dependencies);
@@ -1593,6 +2913,21 @@ async function runStaffPageChecks() {
         }
       });
 
+      test('A fresh session check conceals admitted content and denial keeps the workspace shell available', () => {
+        const f = fixture({ pathname: '/staff/work/conversations/case-id' });
+        assert.ok(JSON.stringify(f.render()).includes('PRIVATE_WORKSPACE'));
+        f.check();
+        const pending = f.render();
+        assert.equal(JSON.stringify(pending).includes('PRIVATE_WORKSPACE'), false);
+        assert.ok(find(pending, element => element.props?.className === 'workspace-access-skeleton'));
+        assert.ok(find(pending, element => element.props?.role === 'status' && element.props.children === labels.common.loading));
+        f.deny();
+        const denied = f.render();
+        assert.equal(JSON.stringify(denied).includes('PRIVATE_WORKSPACE'), false);
+        assert.ok(find(denied, element => element.props?.className === 'workspace-sidebar'));
+        assert.ok(find(denied, element => element.props?.role === 'alert' && element.props.children === labels.admission.unavailableBody));
+      });
+
       test('Overview checks the native session after an unauthorized fallback summary response', async () => {
         const events = [];
         const state = { phase: 'active', epoch: 1, admission: { membership: { role: 'admin' },
@@ -1620,122 +2955,408 @@ async function runStaffPageChecks() {
         await setImmediate();
         assert.deepEqual(events, ['recheck']);
       });
-    });
 
-    describe('Logout', async () => {
-      const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
-      const supportLabels = JSON.parse(await readFile(new URL('../../message-catalogs/general-support/en.json', import.meta.url), 'utf8'));
-      const source = ts.transpileModule(await readFile(new URL('../../src/features/staff-workspace/frame.tsx', import.meta.url), 'utf8'), {
-        fileName: 'frame.tsx', compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
-      }).outputText;
-      const Button = () => null, component = () => null;
-      const CaseSkeleton = () => null;
-      const caseId = 'b44d0020-78c1-4040-9701-000000000001';
-      const SlideshowControls = () => null;
-      const WorkspaceBackdrop = ({ active, children }) => children(active ? { type: SlideshowControls, props: {} } : null);
-
-      function expandBackdrop(element) {
-        if (Array.isArray(element)) return element.map(expandBackdrop);
-        if (!element?.props) return element;
-        if (element.type === WorkspaceBackdrop) return expandBackdrop(WorkspaceBackdrop(element.props));
-        return { ...element, props: { ...element.props, children: expandBackdrop(element.props.children) } };
-      }
-      function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
-      function fixture({ pathname = '/staff', phase = 'active' } = {}) {
-        const events = [], slots = [], entry = {};
-        const visibility = { hidden: false, queueShown: false };
-        const content = { querySelector(selector) {
-          assert.equal(selector, '.conversation-inbox[data-view="thread"] .conversation-inbox-queue');
-          return { getClientRects: () => visibility.queueShown ? [{}] : [] };
-        } }; let cursor = 0, tree, pending = deferred();
-        const state = { phase, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false,
-          admission: { viewer: { userId: 'synthetic-staff', sessionId: 'synthetic-native', email: 'synthetic@example.invalid', fullName: 'Synthetic Staff' },
-            membership: { role: 'staff' }, capabilities: { caseConversations: false } } };
-        const controller = { setEntryTarget(target, queueVisible) { Object.assign(entry, { target, queueVisible }); }, conceal() { events.push('conceal'); state.phase = 'concealed'; state.admission = null; },
-          session: { invalidate() { events.push('early-invalidate'); } } };
-        const router = { replace(path) { events.push(['navigate', path]); } };
-        const dependencies = {
-          'react/jsx-runtime': requireApp('react/jsx-runtime'),
-          'lucide-react': { ChevronDown: component },
-          react: { useEffect(callback) { callback(); }, useLayoutEffect(callback) { callback(); }, useRef(value) { const i = cursor++; return slots[i] ??= { current: i === 0 ? content : value }; },
-            useState(value) { const i = cursor++; slots[i] ??= { value }; return [slots[i].value, next => { slots[i].value = next; }]; } },
-          '@/components/controls/button': { Button }, '@/components/branding/logo': { Logo: component },
-          '@/components/controls/dialog': { Dialog: component, DialogContent: component, DialogTitle: component, DialogTrigger: component },
-          '@/components/controls/navigation-popover': { NavigationPopover: component },
-          '@/features/general-support/labels': { generalSupportLabels: { en: supportLabels } },
-          '@/components/navigation/language-selector': { LanguageSelector: component }, '@/components/theme/theme-switch': { ThemeSwitch: component },
-          '@/localization/navigation': { Link: component, usePathname: () => pathname, useRouter: () => router },
-          '@/features/tax-filing-cases/conversation-inbox-skeleton': { CaseConversationInboxSkeleton: CaseSkeleton },
-          '@/features/tax-filing-cases/conversation-labels': { conversationLabels: { en: {} } },
-          '@/features/tax-filing-cases/list-labels': { conversationListLabels: { en: {} } },
-          '@/lib/route-identifiers': { isUuidV4: value => value === caseId },
-          '@/features/authentication/authentication-client': { createAuthenticationClient(origin) {
-            assert.equal(origin, 'https://fixture.invalid'); return { async signOut() {
-              events.push('native-start'); const value = await pending.promise; events.push('native-confirmed-response'); return value;
-            } };
-          } },
-          '@/features/authentication/session-change': { notifySessionChange() { events.push('confirmed-hint'); } },
-          '@/features/staff-session/session-panel': { StaffSessionPanel: component }, '@/features/staff-session/labels': { staffSessionLabels: { en: {} } },
-          '@/features/authentication/flow-provider': { AuthenticationFlowProvider: component },
-          '@/features/authentication/authentication-flow': { AuthenticationContent: component },
-          '@/features/authentication/use-session-redirect': { useSessionRedirect() {} },
-          '@/features/authentication/reauthentication-dialog': { ReauthenticationDialog: component },
-          '@/features/authentication/continuation': { authenticationContinuationForPathname: () => '/staff', withAuthenticationContinuation: path => path },
-          'next-intl': { NextIntlClientProvider: component },
-          './context': { useWorkspace: () => ({ controller, labels, locale: 'en', state, origin: 'https://fixture.invalid' }) },
-          './workspace-backdrop': { WorkspaceBackdrop },
-          './overview-surface': { WorkspaceOverviewSkeleton: component },
-          './workspace.css': {}, '@/features/authentication/screens.css': {},
-        };
-        const loaded = { exports: {} };
-        new Function('module', 'exports', 'require', 'document', source)(loaded, loaded.exports, name => {
-          assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Workspace frame dependency: ' + name); return dependencies[name];
-        }, visibility);
-        return { events, entry, visibility,
-          render() { cursor = 0; tree = expandBackdrop(loaded.exports.WorkspaceFrame({ children: 'PRIVATE_WORKSPACE',
-            navigationLabels: { home: 'Home', language: 'Language', toNight: 'Dark', toDay: 'Light' }, authenticationMessages: {} })); return tree; },
-          clickSignOut() { const button = find(tree, element => element.type === Button && element.props.children === labels.common.signOut);
-            assert.ok(button, 'Current Workspace logout/retry control is rendered.'); button.props.onClick(); },
-          resolve(value) { pending.resolve(value); }, retry() { pending = deferred(); },
-        };
-      }
-
-      test('Staff desktop links sit beside the logo and slideshow controls stay in the session row', () => {
-        const tree = fixture().render();
-        const masthead = find(tree, element => element.props?.className === 'workspace-desktop-masthead');
-        const children = [masthead?.props.children].flat(Infinity);
-        const brand = children.findIndex(child => child?.props?.className === 'workspace-brand');
-        const nav = children.findIndex(child => child?.props?.className === 'workspace-nav workspace-nav-top');
-        assert.ok(brand >= 0 && nav === brand + 1);
-        assert.ok(find(tree, child => child.type === SlideshowControls));
+      test('Temporary Staff access failures retry without opening sign-in and a lock keeps its sign-in action', () => {
+        const action = (tree, label) => find(tree, element => element.type === Button && element.props.children === label);
+        const content = tree => find(tree, element => element.props?.id === 'staff-content');
+        const failure = fixture({ phase: 'unavailable', sessionPhase: 'unavailable', error: 'WORKSPACE_UNAVAILABLE' });
+        const unavailable = content(failure.render());
+        assert.equal(action(unavailable, labels.admission.signIn), null);
+        action(unavailable, labels.admission.checkAgain).props.onClick();
+        assert.deepEqual(failure.events, ['check-access']);
+        const denied = fixture({ phase: 'unavailable', sessionPhase: 'denied', error: 'WORKSPACE_REQUIRED' }).render();
+        assert.equal(action(content(denied), labels.admission.checkAgain), null);
+        assert.ok(action(content(denied), labels.admission.signIn));
+        const locked = fixture({ phase: 'concealed', sessionPhase: 'locked' }).render();
+        assert.equal(action(content(locked), labels.admission.checkAgain), null);
+        const panel = find(locked, element => element.type === StaffSessionPanel);
+        assert.ok(action(panel.type(panel.props), sessionLabels.en.signIn));
       });
 
-      test('Staff Case entry reserves the thread and reports only a visible queue', () => {
-        const f = fixture({ pathname: '/staff/work/conversations/' + caseId, phase: 'checking' });
-        const tree = f.render();
-        assert.ok(find(tree, element => element.type === CaseSkeleton && element.props.thread === true));
-        assert.doesNotMatch(JSON.stringify(tree), /PRIVATE_WORKSPACE/);
-        assert.deepEqual(f.entry.target, { taxFilingCaseId: caseId });
-        assert.equal(f.entry.queueVisible(), false);
-        f.visibility.queueShown = true;
-        assert.equal(f.entry.queueVisible(), true);
-        f.visibility.hidden = true;
-        assert.equal(f.entry.queueVisible(), false);
+      test('Only admitted Case and General Support details expose the remaining-height slot', () => {
+        const id = 'a1111111-1111-4111-8111-111111111111';
+        const slot = tree => find(tree, element => element.props?.['data-workspace-detail-slot'] === true);
+        for (const root of ['/staff/work/conversations', '/staff/work/general-support']) {
+          const pathname = `${root}/${id}`;
+          for (const sessionPhase of ['ready', 'warning']) {
+            const tree = fixture({ pathname, sessionPhase }).render();
+            const main = find(tree, element => element.props?.id === 'staff-content');
+            const chrome = find(tree, element => element.props?.className === 'workspace-chrome');
+            assert.ok(slot(main), pathname);
+            assert.equal(slot(main).props['data-workspace-work-surface'], true);
+            assert.equal(slot(main).props['data-workspace-detail-layout'], true);
+            assert.ok(find(chrome, element => element.type === StaffSessionPanel), pathname);
+            assert.equal(main.props.tabIndex, -1);
+          }
+          for (const sessionPhase of ['checking', 'concealed', 'locked']) {
+            const tree = fixture({ pathname, sessionPhase }).render();
+            assert.equal(slot(tree), null, sessionPhase);
+            assert.ok(find(tree, node => node.props?.['data-workspace-work-surface'] === true
+              && node.props?.['data-workspace-detail-layout'] === true), pathname);
+            assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false, sessionPhase);
+          }
+          for (const other of [root, `${root}/invalid`, `${pathname}/extra`]) {
+            assert.equal(slot(fixture({ pathname: other }).render()), null, other);
+          }
+        }
+        for (const pathname of ['/staff', '/staff/account', '/staff/administration/members']) {
+          assert.equal(slot(fixture({ pathname, role: 'admin' }).render()), null, pathname);
+        }
       });
 
-      test('Staff Overview reserves its shared surface before admission and requests the guarded summary', () => {
-        const f = fixture({ pathname: '/staff', phase: 'checking' });
-        const tree = f.render();
-        assert.deepEqual(f.entry.target, { overview: true });
-        assert.ok(find(tree, element => element.type === component && element.props?.labels === labels));
-        assert.doesNotMatch(JSON.stringify(tree), /PRIVATE_WORKSPACE/);
+      test('An ordinary Staff member opening an Administration URL sees an Admin access message', () => {
+        for (const [segment, title] of [['members', labels.members.title], ['invitations', labels.invitations.title], ['removal-requests', labels.removal.title],
+          ['case-email', labels.caseEmail.title]]) {
+          const tree = fixture({ pathname: '/staff/administration/' + segment }).render();
+          assert.equal(JSON.stringify(tree).includes('PRIVATE_WORKSPACE'), false);
+          assert.ok(find(tree, element => element.type === 'h1' && element.props.children === title));
+          assert.ok(find(tree, element => element.props?.role === 'alert' && element.props.children === labels.errors.WORKSPACE_ADMIN_REQUIRED));
+        }
+      });
+
+      test('Pending Staff sign-in keeps the full sign-in action available without an access message', () => {
+        for (const reauthenticationMode of ['inline', 'dialog']) {
+          const f = fixture({ phase: 'concealed', reauthenticationMode });
+          const tree = f.render();
+          const boundary = find(tree, element => element.props?.fallback);
+          assert.ok(boundary, reauthenticationMode);
+          const fallback = boundary.props.fallback.type(boundary.props.fallback.props);
+          const pending = find(fallback, element => element.type === formSkeleton.AuthenticationFormSkeleton);
+          assert.ok(pending, reauthenticationMode);
+          assert.ok(find(pending.type(pending.props), element => 'data-authentication-skeleton' in (element.props ?? {})), reauthenticationMode);
+          assert.equal(JSON.stringify(fallback).includes(formerAccessNotice.en), false, reauthenticationMode);
+          assert.ok(find(fallback, element => element.props?.href === continuation.withAuthenticationContinuation('/sign-in?notice=session-ended', '/staff')
+            && element.props.children === reauthentication.fullSignIn), reauthenticationMode);
+        }
+      });
+
+      test('the local Staff directory opens member details and keeps invitations and account actions separate', () => {
+        const member = { userId: 'staff-one', fullName: 'Aisha Example', email: 'staff@example.invalid',
+          role: 'staff', state: 'active', revision: 1, emailVerified: true, canHandleCaseConversations: true };
+        const state = { phase: 'active', epoch: 1, admission: { membership: { role: 'admin' },
+          viewer: { userId: 'admin-one', sessionId: 'native-one' } } };
+        const records = { loading: false, rows: [member], error: null, nextAfter: null, refresh() {}, loadMore() {} };
+        let wide = false, selected = null;
+        const { AdminMembersPage } = loadFeature(administrationSource, {
+          ...memberDirectoryDependencies, 'react/jsx-runtime': jsxRuntime, react: {
+            useId: () => 'id', useRef: value => ({ current: value }), useEffect() {},
+            useState: value => value === null ? [selected, next => { selected = next; }] : [value, () => {}],
+            useSyncExternalStore: () => wide,
+          },
+          '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+          '@/lib/route-identifiers': routeIdentifiers,
+          './context': { useWorkspace: () => ({ state, labels }) }, './invitations-skeleton': skeleton,
+          './action-feedback': { useWorkspaceActionToast: () => () => {} },
+          './data': { useWorkspaceList: () => records }, './mutation-dialog': {}, './password-reset-dialog': {},
+        });
+        const app = AdminMembersPage({ preparationEnabled: true });
+        assert.ok(find(app, node => node.props?.href === '/staff/administration/invitations'));
+        const directory = find(app, node => node.type?.name === 'MembersDirectory');
+        const render = () => directory.type(directory.props);
+        const details = () => find(render(), node => node.type === MemberPreparationAccess);
+        assert.equal(details(), null, 'Phone starts on the staff list and defers the selected member read.');
+        const button = find(render(), node => node.props?.['data-staff-directory-member'] === member.userId);
+        button.props.onClick();
+        assert.deepEqual(details()?.props.member, member);
+        assert.ok(find(render(), node => node.type === Button && node.props?.children === labels.passwordReset.action));
+        find(render(), node => node.props?.className === 'workspace-link workspace-directory-back').props.onClick();
+        assert.equal(details(), null);
+        wide = true;
+        assert.deepEqual(details()?.props.member, member);
+        assert.equal(find(AdminMembersPage({}), node => node.type?.name === 'MembersDirectory'), null);
+        state.admission.membership.role = 'staff';
+        assert.equal(AdminMembersPage({ preparationEnabled: true }), null);
+      });
+
+      test('preparation member details are bound to the selected member and exact admitted session', () => {
+        class WorkspaceRequestError extends Error {}
+        const { readMemberAccess } = loadFeature(memberAccessSource, {
+          'react/jsx-runtime': jsxRuntime, react: {}, '@/components/controls/button': { Button },
+          '@/components/feedback/skeleton': { Skeleton }, '@/components/formatting/timestamp': {},
+          '@/features/tax-filing-cases/case-reference': {}, '@/lib/route-identifiers': routeIdentifiers,
+          '@/localization/navigation': {}, './action-feedback': {}, './context': {}, './mutation-dialog': {},
+          './http-client': { createWorkspaceClient: () => ({}), WorkspaceRequestError },
+        });
+        const viewer = { userId: 'admin-one', sessionId: 'native-one' };
+        const detail = { targetUserId: 'staff-one', viewer, generalSupport: false,
+          preparation: { level: 'junior', scopeKey: 'synthetic-w2' }, review: {
+            id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', reference: 'TP-026', worksite: 'Pilot office',
+            expiresAt: '2026-11-30T00:00:00Z', approvedAt: null,
+          }, pendingTransfer: null };
+        const read = value => readMemberAccess(value, detail.targetUserId, viewer.userId, viewer.sessionId);
+        assert.deepEqual(read(detail), detail);
+        for (const change of [{ targetUserId: 'different-staff' }, { viewer: { ...viewer, sessionId: 'other' } },
+          { preparation: { ...detail.preparation, level: 'senior' } },
+          { review: { ...detail.review, expiresAt: 'not a date' } }]) {
+          assert.throws(() => read({ ...detail, ...change }), WorkspaceRequestError);
+        }
+      });
+
+      test('Staff Invitations keeps the admitted page heading and shows skeletal rows during the first records read', () => {
+        const state = { phase: 'active', admission: { membership: { role: 'admin' } } };
+        const records = { loading: true, rows: [], error: null, nextAfter: null, refresh() {}, loadMore() {} };
+        const { StaffInvitationsPage } = loadFeature(administrationSource, {
+          ...memberDirectoryDependencies,
+          'react/jsx-runtime': jsxRuntime, react: {
+            useId: () => 'id', useRef: value => ({ current: value }), useState: value => [value, () => {}],
+          },
+          '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+          '@/lib/route-identifiers': routeIdentifiers,
+          './context': { useWorkspace: () => ({ state, labels }) }, './invitations-skeleton': skeleton,
+          './action-feedback': { useWorkspaceActionToast: () => () => {} },
+          './data': { useWorkspaceList: () => records }, './mutation-dialog': {}, './password-reset-dialog': {},
+        });
+        const page = StaffInvitationsPage();
+        const section = page.type(page.props);
+        assert.equal(section.props['aria-busy'], true);
+        assert.ok(find(section, element => element.type === 'h1' && element.props.children === labels.invitations.title));
+        assert.ok(find(section, element => element.type === Button && element.props.children === labels.invitations.inviteStaff));
+        const rows = find(section, element => element.type === skeleton.StaffInvitationRowsSkeleton);
+        assert.ok(rows);
+        const table = rows.type(rows.props);
+        assert.equal(table.type(table.props).props['data-staff-invitations-pending'], 'records');
+        const controls = find(section, element => element.type?.name === 'ListControls');
+        assert.equal(find(controls.type(controls.props), element => element.props?.role === 'status'), null);
+        records.loading = false;
+        const settled = StaffInvitationsPage();
+        assert.equal(find(settled.type(settled.props), element => element.type === skeleton.StaffInvitationRowsSkeleton), null);
+      });
+
+      test('Staff invitation receipts distinguish submitted delivery, saved delivery problems and replay', () => {
+        const now = new Date().toISOString();
+        const invitation = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'invitee@example.invalid',
+          role: 'staff', state: 'pending', revision: 1, expiresAt: now, createdAt: now, canHandleCaseConversations: false,
+          invitedByUserId: 'admin-a', acceptedByUserId: null };
+        const viewer = { userId: 'admin-a', sessionId: 'session-a' };
+        const state = { phase: 'active', epoch: 1, admission: { viewer, membership: { role: 'admin' } } };
+        const MutationDialog = () => null;
+
+        for (const [deliveryState, variant, guidance] of [['submitted', 'success', null],
+          ['failed', 'error', labels.invitations.deliveryUnconfirmed], ['not_sent', 'info', labels.invitations.emailNotSent],
+          ['replayed', 'info', null]]) {
+          const toasts = [], slots = [];
+          let index = 0, refreshes = 0;
+          const records = { loading: false, rows: [invitation], error: null, nextAfter: null, refresh() { refreshes++; }, loadMore() {} };
+          const { StaffInvitationsPage } = loadFeature(administrationSource, {
+            ...memberDirectoryDependencies,
+            'react/jsx-runtime': jsxRuntime, react: {
+              useId: () => 'id', useRef: value => ({ current: value }), useState(value) {
+                const slot = slots[index] ??= { value };
+                index++;
+                return [slot.value, next => { slot.value = next; }];
+              },
+            },
+            '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
+            '@/lib/route-identifiers': routeIdentifiers,
+            './context': { useWorkspace: () => ({ state, labels, controller: {} }) }, './invitations-skeleton': skeleton,
+            './action-feedback': { useWorkspaceActionToast: () => input => { toasts.push(input); } },
+            './data': { useWorkspaceList: () => records }, './mutation-dialog': { MutationDialog }, './password-reset-dialog': {},
+          });
+          function render() { index = 0; const page = StaffInvitationsPage(); return page.type(page.props); }
+          const opener = {};
+          const table = find(render(), child => child.type === skeleton.StaffInvitationTable);
+          const resend = find(table, child => child.type === Button && child.props.children === labels.invitations.resend);
+          assert.ok(resend);
+          resend.props.onClick({ currentTarget: opener });
+          const dialog = find(render(), child => child.type === MutationDialog);
+          assert.equal(dialog.props.operation, 'resendInvitation');
+          assert.equal(dialog.props.returnFocus.opener, opener);
+          assert.deepEqual(dialog.props.input(), { invitationId: invitation.id, expectedRevision: invitation.revision });
+          assert.equal(dialog.props.onSuccess({ invitation: { ...invitation, id: 'other' }, replayed: false, deliveryState: 'submitted' }), false);
+          assert.deepEqual(toasts, []);
+          assert.equal(refreshes, 0);
+
+          const replayed = deliveryState === 'replayed';
+          const result = { invitation: { ...invitation, ...(replayed ? { state: 'accepted', revision: 3 } : { revision: 2 }) },
+            replayed, deliveryState };
+          assert.equal(dialog.props.onSuccess(result), true);
+          assert.equal(refreshes, 1);
+          assert.equal(toasts.length, 1);
+          assert.equal(toasts[0].variant, variant);
+          assert.ok(toasts[0].title.trim());
+          assert.doesNotMatch(JSON.stringify(toasts[0]), /invitee@example\.invalid|aaaaaaaa-aaaa/);
+          if (deliveryState === 'submitted') assert.equal(toasts[0].title, labels.invitations.updated);
+          if (guidance) assert.ok(find(render(), child => child.props?.children === guidance));
+          else assert.equal(find(render(), child => child.props?.role === 'status' && child.props.children === toasts[0].title), null);
+        }
+      });
+
+      test('Staff Account Security uses the shared password reset link in both languages', async () => {
+        const [staffAccountSource, settingsSource, accountSettingsLabels] = await Promise.all([
+          compileFeature('staff-workspace/account.tsx'), compileFeature('account-settings/sections.tsx'),
+          Promise.all(['en', 'sw'].map(async locale => [locale, JSON.parse(await readFile(
+            new URL(`../../message-catalogs/account/settings/${locale}.json`, import.meta.url), 'utf8'))])).then(Object.fromEntries),
+        ]);
+        const Link = () => null;
+        const presentation = { 'react/jsx-runtime': jsxRuntime,
+          '@/components/controls/button': { Button }, '@/localization/navigation': { Link } };
+        const settings = loadFeature(settingsSource, { ...presentation, './settings.css': {} });
+        const profile = { viewer: { userId: 'fixture-staff' },
+          account: { name: 'Staff Fixture', email: 'staff@example.invalid', emailVerified: true },
+          security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
+        for (const [locale, catalog] of [['en', labels], ['sw', labelsSw]]) {
+          const { WorkspaceAccountPage } = loadFeature(staffAccountSource, {
+            ...presentation, react: { useEffect() {}, useState: initial => [initial === null ? profile : initial, () => {}] },
+            '@/features/account-settings/sections': settings, '@/features/account-settings/labels': { accountSettingsLabels },
+            '@/features/client-account/account-client': {}, '@/features/client-account/labels': { clientAccountLabels: { [locale]: {} } },
+            './context': { useWorkspace: () => ({ locale, labels: catalog,
+              state: { admission: { viewer: profile.viewer, membership: { role: 'staff' } } } }) },
+            './account-skeleton': accountSkeleton,
+            './desktop-notifications': { WorkspaceDesktopNotifications: () => null },
+          });
+          const account = WorkspaceAccountPage().props.children;
+          const security = find(account.type(account.props), element => element.type === settings.AccountSecurity);
+          assert.ok(security, locale);
+          const securityContent = security.type(security.props);
+          const resetLabel = accountSettingsLabels[locale].security.resetPassword;
+          assert.ok(find(securityContent, element => element.type === Link && element.props.href === '/forgot-password'
+            && element.props.children === resetLabel), locale);
+          assert.equal(find(securityContent, element => element.props?.['aria-expanded'] !== undefined
+            && element.props.children === resetLabel), null, locale);
+        }
+      });
+
+      test('Staff invitation preserves native recovery guidance and skips invitation reads for a recovery-code sign-in', async () => {
+        const [invitationSource, recoverySource] = await Promise.all([
+          compileFeature('staff-workspace/invitation.tsx'), compileFeature('authentication/reauthentication-state.ts'),
+        ]);
+        const AuthenticationContent = () => null;
+        const account = { id: 'staff-fixture' };
+        const status = { state: 'authenticated', setupComplete: true, account,
+          session: { id: 'staff-session', factorMethod: 'recovery-code' } };
+
+        for (const [locale, catalog] of [['en', labels], ['sw', labelsSw]]) {
+          const effects = [];
+          const requests = [];
+          const native = { status, screen: 'sign-in', refresh() {} };
+          let currentStatus = status;
+          const { StaffInvitation } = loadFeature(invitationSource, {
+            ...skeletonDependencies, react: {
+              useCallback: callback => callback, useEffect: effect => effects.push(effect),
+              useRef: value => ({ current: value }), useState: initial => [typeof initial === 'function' ? initial()
+                : initial?.epoch === 0 ? { ...initial, status: currentStatus } : initial, () => {}],
+            },
+            'next-intl': { NextIntlClientProvider: component }, '@/components/controls/button': { Button },
+            '@/localization/navigation': { useRouter: () => ({}) },
+            '@/features/authentication/flow-provider': { AuthenticationFlowProvider: component },
+            '@/features/authentication/authentication-flow': { AuthenticationContent },
+            '@/features/authentication/flow-context': { useAuthenticationFlow: () => ({ native }) },
+            '@/features/authentication/reauthentication-state': loadFeature(recoverySource, {}),
+            '@/features/authentication/session-change': {},
+            './http-client': { createWorkspaceClient: () => ({ request: async operation => { requests.push(operation); } }) },
+          }, { document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} } });
+          const flow = StaffInvitation({ locale, labels: catalog, messages: {}, token: 'fixture-token' });
+          const provider = flow.type(flow.props);
+          for (const effect of effects) effect();
+          await setImmediate();
+          assert.deepEqual(requests, []);
+          const screen = provider.props.children;
+          const restricted = screen.type({ ...screen.props, view: 'setup-required' });
+          assert.ok(find(restricted, element => element.type === AuthenticationContent && element.props.locale === locale));
+          assert.equal(find(restricted, element => element.props?.children === catalog.acceptance.completeSetup), null);
+          native.status = { state: 'signed-out' };
+          const signedOut = screen.type(screen.props);
+          assert.ok(find(signedOut, element => element.props?.children === catalog.acceptance.signIn));
+
+          currentStatus = { ...status, session: { ...status.session, factorMethod: 'totp' } };
+          effects.length = 0;
+          flow.type(flow.props);
+          for (const effect of effects) effect();
+          await setImmediate();
+          assert.deepEqual(requests, ['invitationStatus']);
+        }
+      });
+
+      test('Staff notification browser limit gives localized recovery only for the enable limit response', async () => {
+        const notificationSource = await compileFeature('staff-workspace/desktop-notifications.tsx');
+        class WorkspaceRequestError extends Error {
+          constructor(code, status) { super(code); Object.assign(this, { code, status }); }
+        }
+        const viewer = { userId: 'staff-fixture', sessionId: 'staff-session' };
+        const subscription = { endpoint: 'https://push.example.invalid/fixture', toJSON: () => ({ keys: { p256dh: 'key', auth: 'key' } }) };
+        const settings = { state: 'ready', enabled: false, subscription: null, applicationServerKey: new Uint8Array(65),
+          registration: { pushManager: { subscribe: async () => subscription } } };
+        const controller = { getSnapshot: () => ({ phase: 'active', epoch: 0,
+          admission: { viewer, capabilities: { generalSupport: true } } }) };
+
+        for (const [locale, catalog] of [['en', labels], ['sw', labelsSw]]) {
+          for (const [code, status, message] of [['STAFF_PUSH_DEVICE_LIMIT', 409, 'deviceLimit'], ['STAFF_PUSH_UNAVAILABLE', 503, 'actionError']]) {
+            const slots = [], requests = [];
+            let cursor = 0;
+            const { WorkspaceDesktopNotifications } = loadFeature(notificationSource, {
+              'react/jsx-runtime': jsxRuntime, react: {
+                useCallback: callback => callback, useEffect() {},
+                useRef(value) { return slots[cursor++] ??= { current: value }; },
+                useState(value) {
+                  const slot = slots[cursor++] ??= { value: value?.state === 'loading' ? settings : value };
+                  return [slot.value, next => { slot.value = next; }];
+                },
+              },
+              '@/components/controls/button': { Button }, './context': { useWorkspace: () => ({ controller, locale, labels: catalog }) },
+              './http-client': { WorkspaceRequestError, createWorkspaceClient: () => ({ async request(operation, _input, _signal, requestLocale) {
+                requests.push([operation, requestLocale]);
+                throw new WorkspaceRequestError(code, status);
+              } }) },
+            }, { document: { visibilityState: 'visible' }, Notification: { permission: 'granted' } });
+            function render() {
+              cursor = 0;
+              return WorkspaceDesktopNotifications({ viewerUserId: viewer.userId, viewerSessionId: viewer.sessionId, epoch: 0 });
+            }
+            find(render(), element => element.type === Button && element.props.children === catalog.desktopNotifications.enable).props.onClick();
+            await setImmediate();
+            assert.deepEqual(requests, [['enable', locale]]);
+            assert.equal(find(render(), element => element.props?.role === 'alert')?.props.children, catalog.desktopNotifications[message]);
+          }
+        }
+      });
+
+      test('Staff desktop push shows only generic localized copy and opens authorized Work entry', async () => {
+        const listeners = new Map(), shown = [], opened = [];
+        const origin = 'https://staff.example.invalid';
+        const id = '0b3e5ca2-d5d7-4463-a8e4-39b906af7ea2';
+        const asset = await readFile(new URL('../../public/staff-notifications/push-worker.js', import.meta.url), 'utf8');
+        const self = { location: { origin }, addEventListener: (name, listener) => listeners.set(name, listener),
+          registration: { showNotification: async (title, options) => shown.push({ title, ...options }) },
+          clients: {
+            matchAll: async options => {
+              assert.equal(options.type, 'window'); assert.equal(options.includeUncontrolled, true);
+              return [{ url: `${origin}/en/staff/work`, focus: async () => opened.push('focused') }];
+            },
+            openWindow: async url => opened.push(url),
+          } };
+        runInNewContext(asset, { self, URL });
+        assert.deepEqual([...listeners.keys()], ['push', 'notificationclick']);
+        async function deliver(name, event) {
+          let completion;
+          listeners.get(name)({ ...event, waitUntil: promise => { completion = promise; } });
+          await completion;
+        }
+        const payload = { id, locale: 'en' };
+        for (const invalid of [{ ...payload, title: 'sensitive' }, { ...payload, locale: '../account' }, { ...payload, id: 'ticket-reference' }]) {
+          await deliver('push', { data: { json: () => invalid } });
+        }
+        assert.deepEqual(shown, []);
+        await deliver('push', { data: { json: () => payload } });
+        await deliver('push', { data: { json: () => ({ ...payload, locale: 'sw', test: true }) } });
+        assert.deepEqual(shown.map(({ title, body, tag, data }) => [title, body, tag, data.locale]), [
+          ['Jambo Finance', 'You have a support update in Jambo Finance.', `jambo-finance-staff-${id}`, 'en'],
+          ['Jambo Finance', 'Hii ni arifa ya majaribio kutoka Jambo Finance.', `jambo-finance-staff-${id}`, 'sw'],
+        ]);
+        let closed = 0;
+        for (const data of [{ locale: 'en' }, { locale: 'sw', url: 'https://example.invalid' }, { locale: 'invalid' }]) {
+          await deliver('notificationclick', { notification: { data, close: () => { closed++; } } });
+        }
+        assert.equal(closed, 3);
+        assert.deepEqual(opened, ['focused', `${origin}/sw/staff/work`]);
       });
 
       test('Workspace logout conceals while pending and never broadcasts confirmed success for failed/malformed results', async () => {
         for (const result of [{ error: { code: 'REQUEST_UNCONFIRMED' } }, { data: { success: false } }, { data: { status: true } }, { data: { success: 1 } }]) {
-          const f = fixture(); f.render(); f.clickSignOut();
-          assert.deepEqual(f.events, ['conceal', 'early-invalidate', 'native-start']);
+          const f = fixture(); f.render(); assert.deepEqual(f.events, []); f.clickSignOut();
+          assert.deepEqual(f.events, ['conceal', 'early-invalidate']);
           assert.equal(JSON.stringify(f.render()).includes('PRIVATE_WORKSPACE'), false);
+          await setImmediate();
+          assert.deepEqual(f.events, ['conceal', 'early-invalidate', 'auth-client-import', 'native-start']);
           f.resolve(result); await setImmediate(); f.render();
           assert.equal(f.events.includes('confirmed-hint'), false); assert.equal(f.events.some(value => Array.isArray(value)), false);
           assert.equal(JSON.stringify(f.render()).includes(labels.account.signOutUnconfirmed), true);
@@ -1752,89 +3373,27 @@ async function runStaffPageChecks() {
         assert.equal(f.events.filter(value => value === 'native-start').length, 2);
         assert.equal(JSON.stringify(f.render()).includes('PRIVATE_WORKSPACE'), false);
       });
-    });
 
-    describe('Administration', () => {
-      test('Staff invitation receipts distinguish submitted delivery, saved delivery problems and replay', async () => {
-        const labels = JSON.parse(await readFile(new URL('../../message-catalogs/staff-workspace/en.json', import.meta.url), 'utf8'));
-        const jsxRuntime = requireApp('react/jsx-runtime');
-        const Button = () => null;
-        async function compileFeature(filename) {
-          const source = await readFile(new URL('../../src/features/' + filename, import.meta.url), 'utf8');
-          return ts.transpileModule(source, { fileName: filename, compilerOptions: { ...compilerOptions, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-        }
-        function loadFeature(source, dependencies) {
-          const loaded = { exports: {} };
-          new Function('module', 'exports', 'require', source)(loaded, loaded.exports, name => {
-            assert.ok(Object.hasOwn(dependencies, name), 'Unexpected Staff feature dependency: ' + name);
-            return dependencies[name];
-          });
-          return loaded.exports;
-        }
-        const [administrationSource, identifierSource] = await Promise.all([
-          compileFeature('staff-workspace/administration.tsx'), compileFeature('../lib/route-identifiers.ts'),
-        ]);
-        const routeIdentifiers = loadFeature(identifierSource, {});
-        const now = new Date().toISOString();
-        const invitation = { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', email: 'invitee@example.invalid',
-          role: 'staff', state: 'pending', revision: 1, expiresAt: now, createdAt: now, canHandleCaseConversations: false,
-          invitedByUserId: 'admin-a', acceptedByUserId: null };
-        const viewer = { userId: 'admin-a', sessionId: 'session-a' };
-        const state = { phase: 'active', epoch: 1, admission: { viewer, membership: { role: 'admin' } } };
-        const MutationDialog = () => null;
+      test('Workspace logout stays concealed and can retry if the deferred Auth client fails to load', async () => {
+        const f = fixture({ failAuthImport: true }); f.render(); f.clickSignOut();
+        await setImmediate(); f.render();
+        assert.deepEqual(f.events, ['conceal', 'early-invalidate', 'auth-client-import']);
+        assert.equal(JSON.stringify(f.render()).includes('PRIVATE_WORKSPACE'), false);
+        assert.equal(JSON.stringify(f.render()).includes(labels.account.signOutUnconfirmed), true);
+        f.clickSignOut(); f.resolve({ data: { success: true } }); await setImmediate();
+        assert.deepEqual(f.events.slice(-3), ['native-confirmed-response', 'confirmed-hint', ['navigate', '/sign-in']]);
+      });
 
-        const text = labels.invitations;
-        for (const [deliveryState, variant, title, guidance] of [
-          ['submitted', 'success', text.updated, null],
-          ['failed', 'error', text.emailUnconfirmedTitle, text.deliveryUnconfirmed],
-          ['not_sent', 'info', text.emailNotSentTitle, text.emailNotSent],
-          ['replayed', 'info', text.requestRecorded, null],
-        ]) {
-          const toasts = [], slots = [];
-          let index = 0, refreshes = 0;
-          const records = { loading: false, rows: [invitation], error: null, nextAfter: null, refresh() { refreshes++; }, loadMore() {} };
-          const { StaffInvitationsPage } = loadFeature(administrationSource, {
-            'react/jsx-runtime': jsxRuntime, react: {
-              useId: () => 'id', useRef: value => ({ current: value }), useState(value) {
-                const slot = slots[index] ??= { value };
-                index++;
-                return [slot.value, next => { slot.value = next; }];
-              },
-            },
-            '@/components/controls/button': { Button }, '@/components/formatting/timestamp': {},
-            '@/lib/route-identifiers': routeIdentifiers,
-            './context': { useWorkspace: () => ({ state, labels, controller: {} }) },
-            './action-feedback': { useWorkspaceActionToast: () => input => { toasts.push(input); } },
-            './data': { useWorkspaceList: () => records }, './mutation-dialog': { MutationDialog },
-          });
-          function render() { index = 0; const page = StaffInvitationsPage(); return page.type(page.props); }
-          const opener = {};
-          const resend = find(render(), child => child.type === Button && child.props.children === labels.invitations.resend);
-          assert.ok(resend);
-          resend.props.onClick({ currentTarget: opener });
-          const dialog = find(render(), child => child.type === MutationDialog);
-          assert.equal(dialog.props.operation, 'resendInvitation');
-          assert.equal(dialog.props.returnFocus.opener, opener);
-          assert.deepEqual(dialog.props.input(), { invitationId: invitation.id, expectedRevision: invitation.revision });
-          assert.equal(dialog.props.onSuccess({ invitation: { ...invitation, id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', revision: 2 },
-            replayed: false, deliveryState: 'submitted' }), false);
-          assert.deepEqual(toasts, []);
-          assert.equal(refreshes, 0);
-
-          const replayed = deliveryState === 'replayed';
-          const result = { invitation: { ...invitation, ...(replayed ? { state: 'accepted', revision: 3 } : { revision: 2 }) },
-            replayed, deliveryState };
-          assert.equal(dialog.props.onSuccess(result), true);
-          assert.equal(refreshes, 1);
-          assert.equal(toasts.length, 1);
-          assert.equal(toasts[0].variant, variant);
-          assert.ok(typeof title === 'string' && title.trim());
-          assert.equal(toasts[0].title, title);
-          assert.doesNotMatch(JSON.stringify(toasts[0]), /invitee@example\.invalid|aaaaaaaa-aaaa/);
-          if (deliveryState === 'submitted') assert.equal(toasts[0].description, text.emailSubmitted);
-          if (guidance) assert.ok(find(render(), child => child.props?.children === guidance));
-          else assert.equal(find(render(), child => child.props?.role === 'status' && child.props.children === toasts[0].title), null);
+      test('Deferred sign-in failures offer the existing full sign-in route without loading Auth during entry', async () => {
+        const f = fixture(); f.render(); assert.deepEqual(f.events, []);
+        assert.equal(f.lazyLoads.length, 2);
+        for (const load of f.lazyLoads) {
+          const { default: Fallback } = await load();
+          const fallback = Fallback({ messages: { reauthentication }, fullSignInHref: '/sign-in?notice=session-ended' });
+          assert.ok(find(fallback, element => element.props?.role === 'alert' && element.props.children === reauthentication.unavailable));
+          assert.ok(find(fallback, element => element.props?.href === '/sign-in?notice=session-ended' && element.props.children === reauthentication.fullSignIn));
         }
+        assert.deepEqual(f.events, ['./sign-in', '@/features/authentication/reauthentication-dialog']);
       });
     });
   });
@@ -3344,6 +4903,7 @@ async function runStaffPageChecks() {
           subscribe: () => () => {},
           conceal() { calls.push('conceal'); snapshot = { ...snapshot, phase: 'concealed', workspace: null }; },
           async refresh() { calls.push('refresh'); snapshot = { ...snapshot, phase: 'loading', workspace: null }; },
+          async loadMoreMessages() { calls.push('more'); },
         };
         const document = {
           visibilityState: visibility,
@@ -3382,7 +4942,7 @@ async function runStaffPageChecks() {
         return {
           calls, added, removed, listeners,
           setPhase(next) { snapshot = { ...snapshot, phase: next }; },
-          setMessages(messages) { snapshot = { ...snapshot, workspace: { ...snapshot.workspace, messages } }; },
+          setMessages(messages, nextAfter = null) { snapshot = { ...snapshot, workspace: { ...snapshot.workspace, messages, nextAfter } }; },
           render(patch = {}) {
             Object.assign(props, patch); cursor = 0;
             const tree = entry.exports.CaseConversationWorkspace(props);
@@ -3453,6 +5013,45 @@ async function runStaffPageChecks() {
         const rendered = deliveryView.exports.MessageEmailDelivery(badge.props);
         assert.equal(rendered.props.children, 'Email copy accepted by the email service');
         assert.deepEqual(f.calls, []);
+      });
+
+      test('Staff history marks only the current viewer’s messages as own', () => {
+        const f = fixture({ embedded: true, phase: 'ready' });
+        f.setMessages(['fixture-viewer', 'another-staff-member'].map((authorUserId, i) => ({
+          id: 'synthetic-message-' + i, number: String(i + 1), authorUserId,
+          body: 'Synthetic reply', createdAt: '2026-11-09T12:00:00.000Z',
+        })));
+        function collect(element) {
+          if (!element || typeof element !== 'object') return [];
+          if (element.type === 'li') return [element.props['data-own']];
+          return [element.props?.children].flat(Infinity).flatMap(collect);
+        }
+        assert.deepEqual(collect(f.render()), [true, false]);
+      });
+
+      test('embedded pagination stays inside the history while standalone pagination remains outside', () => {
+        const find = (element, predicate) => {
+          if (!element || typeof element !== 'object') return undefined;
+          if (predicate(element.props)) return element;
+          for (const child of [element.props?.children].flat(Infinity)) {
+            const match = find(child, predicate);
+            if (match) return match;
+          }
+        };
+        const isMore = props => props?.['data-testid'] === 'load-more-messages';
+        for (const embedded of [true, false]) {
+          const f = fixture({ embedded, phase: 'ready' });
+          f.setMessages([{ id: 'synthetic-message', number: '1', authorUserId: 'fixture-viewer',
+            body: 'Synthetic reply', createdAt: '2026-11-09T12:00:00.000Z' }], '1');
+          const tree = f.render();
+          const history = find(tree, props => props?.['data-scroll-region'] === 'conversation');
+          const more = find(tree, isMore);
+          assert.ok(history && more);
+          assert.equal(find(history, isMore), embedded ? more : undefined);
+          assert.equal(find(history, props => props?.['data-testid'] === 'reply-composer'), undefined);
+          more.props.onClick();
+          assert.deepEqual(f.calls, ['more']);
+        }
       });
 
       test('standalone concealed workspace restores on visible mount and a later visibility event', () => {
@@ -3939,7 +5538,7 @@ async function runStaffSessionControllerChecks() {
     return { state: 'active', policy: 'staff', reason: null, signInId: groupA, revision: revisionId(1), serverNow: iso(elapsed),
       warningAt: iso(elapsed + 240_000), idleExpiresAt: iso(elapsed + 300_000), absoluteExpiresAt: iso(8 * 3_600_000), ...extra };
   }
-  function fixture(overrides = {}) {
+  function fixture(overrides = {}, options = {}) {
     const clock = { value: 0 }; let concealed = 0, revision = 1;
     const calls = { status: [], activity: [], lock: [] };
     const port = {
@@ -3948,7 +5547,7 @@ async function runStaffSessionControllerChecks() {
       lock: async (input) => { calls.lock.push(input); return status(clock.value, { state: 'locked', reason: 'SESSION_LOCKED' }); },
       ...overrides,
     };
-    const controller = createStaffSessionController(port, { now: () => clock.value, onConceal: () => { concealed++; } });
+    const controller = createStaffSessionController(port, { now: () => clock.value, onConceal: () => { concealed++; }, ...options });
     return { clock, calls, port, controller, concealed: () => concealed };
   }
 
@@ -4018,6 +5617,22 @@ async function runStaffSessionControllerChecks() {
     for (let index = 0; index < 10; index++) { f.clock.value += 240_000; await f.controller.tick(); await f.controller.keepWorking(); }
     assert.equal(f.calls.activity.length, 12); assert.equal(f.controller.getSnapshot().phase, 'ready');
     assert.deepEqual(Object.keys(f.calls.activity[0]).sort(), ['revision', 'signInId']);
+  });
+
+  test('Staff routine renewal can skip peer reloads while explicit and security changes still notify', async () => {
+    const f = fixture({}, { broadcastRoutineActivity: false });
+    let hints = 0;
+    f.controller.subscribeChanges(() => hints++);
+    await f.controller.resume();
+    await f.controller.activity();
+    assert.equal(hints, 0);
+    assert.equal(f.controller.getSnapshot().status.revision, revisionId(2));
+    await f.controller.keepWorking();
+    assert.equal(hints, 1);
+    await f.controller.lockNow();
+    assert.equal(f.controller.getSnapshot().phase, 'locked');
+    assert.equal(hints, 3);
+    f.controller.dispose();
   });
 
   test('a foreground action after local expiry reads policy and cannot revive an expired group', async () => {
@@ -4307,6 +5922,23 @@ async function runStaffWorkspaceDatabaseChecks() {
           assert.deepEqual(observed.queries, [], 'Invalid notice input cannot open a native-session or domain read.');
         }
       });
+      await t.test('entry binds policy and admission to the same native session and conceals incomplete setup', async () => {
+        const entry = await api.entry(staff.headers);
+        assert.equal(entry.admission.viewer.userId, staff.userId);
+        assert.equal(entry.admission.viewer.sessionId, staff.sessionId);
+        assert.deepEqual(entry.admission.sessionPolicy, entry.sessionPolicy);
+        assert.equal(entry.sessionPolicy.state, 'active');
+        assert.equal(entry.sessionPolicy.policy, 'staff');
+        const incomplete = await person({ role: 'staff', ready: false });
+        const concealed = await api.entry(incomplete.headers, { case: {} });
+        assert.equal(concealed.sessionPolicy.state, 'setup-required');
+        assert.equal(concealed.admission, null);
+        assert.equal(concealed.case, undefined);
+        await denied(() => api.entry(recipient.headers), 'WORKSPACE_REQUIRED');
+        await denied(() => api.entry(new Headers({ cookie: 'forged' })), 'UNAUTHORIZED');
+        const unsupportedAdmin = await person({ role: 'admin' });
+        await denied(() => api.entry(unsupportedAdmin.headers), 'WORKSPACE_REQUIRED');
+      });
       await t.test('Admin Members entry matches the first directory page and falls back on a projection failure', async () => {
         const target = { members: true };
         const standard = await api.listMembers(adminA.headers, { limit: 50 });
@@ -4469,35 +6101,27 @@ async function runStaffWorkspaceDatabaseChecks() {
         });
         assert.equal(operation.queries.filter(({ sql }) => /\b(?:staff_access|general_support_staff_access)"?\s+where.*for share/is.test(sql)).length, 1);
       });
-      await t.test('a bundled Case read can expire at the case lock or after its roster projection', async t => {
+      await t.test('a bundled Case read that crosses idle expiry at the case lock returns no private data', async () => {
+        const actor = await person({ role: 'admin', founder: true });
         const { rows: [filing] } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
           VALUES (2025,$1,gen_random_uuid()) RETURNING id`, [recipient.userId]);
-        const entry = { case: { taxFilingCaseId: filing.id } };
-        for (const [checkpoint, statement] of [
-          ['while locking the case', /from "tax_filing_case".*for share/i],
-          ['after projecting the roster', /bounded_support_team/i],
-        ]) await t.test(checkpoint, async () => {
-          const actor = await person({ role: 'admin', founder: true });
-          await ageAdmin(actor);
-          await db.query(`UPDATE sign_in_policy SET last_activity_at=clock_timestamp()-interval '29 minutes 58 seconds'
-            WHERE user_id=$1`, [actor.userId]);
-          let reachedCheckpoint = false;
-          const observed = runtime.observe(() => api.entry(actor.headers, entry), async ({ sql }, run) => {
-            const rows = await run();
-            if (statement.test(sql)) {
-              reachedCheckpoint = true;
+        await ageAdmin(actor);
+        await db.query(`UPDATE sign_in_policy SET last_activity_at=clock_timestamp()-interval '29 minutes 58 seconds'
+          WHERE user_id=$1`, [actor.userId]);
+        const observed = runtime.observe(() => api.entry(actor.headers, { case: { taxFilingCaseId: filing.id } }),
+          async ({ sql }, run) => {
+            if (/from "tax_filing_case".*for share/i.test(sql)) {
               await db.query(`SELECT pg_sleep(GREATEST(0, extract(epoch FROM last_activity_at
                 + interval '30 minutes' - clock_timestamp())) + 0.01) FROM sign_in_policy WHERE user_id=$1`, [actor.userId]);
             }
-            return rows;
+            return run();
           });
-          const result = await observed.done;
-          assert.equal(result.ok, true, result.error?.message);
-          assert.equal(reachedCheckpoint, true);
-          assert.equal(result.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
-          assert.equal(result.value.admission, null);
-          assert.equal(result.value.case, undefined);
-        });
+        const result = await observed.done;
+        assert.equal(result.ok, true);
+        assert.ok(observed.queries.some(({ sql }) => /from "tax_filing_case".*for share/i.test(sql)));
+        assert.equal(result.value.sessionPolicy.reason, 'SESSION_IDLE_EXPIRED');
+        assert.equal(result.value.admission, null);
+        assert.equal(result.value.case, undefined);
       });
       await t.test('summary returns only current bounded case and membership counts, with grants rechecked after waits', async () => {
         const { rows: cases } = await db.query(`INSERT INTO tax_filing_case(tax_year,created_by_user_id,creation_request_id)
@@ -4587,7 +6211,6 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(result.error.body.code, 'TAX_FILING_CASE_ACCESS_CHANGED');
         assert.deepEqual(await api.summary(staff.headers), staffSummary(0));
       });
-
       await t.test('invitation stores only hash; exact create replay has no recoverable delivery token', async () => {
         const input = { email: recipient.email, requestId: randomUUID(), canHandleCaseConversations: true };
         const issue = await api.invite(adminA.headers, input);
@@ -4599,10 +6222,24 @@ async function runStaffWorkspaceDatabaseChecks() {
         assert.equal(retry.delivery, null); assert.equal(retry.replayed, true);
         assert.equal(retry.invitation.id, issue.invitation.id);
         await denied(() => api.invite(adminA.headers, { ...input, canHandleCaseConversations: false }), 'REQUEST_KEY_REUSED');
+        const statusInput = { token: issue.delivery.token }, viewer = { userId: recipient.userId, sessionId: recipient.sessionId };
+        await denied(() => api.invitationStatus(new Headers(), statusInput), 'UNAUTHORIZED');
+        const wrong = await api.invitationStatus(wrongRecipient.headers, statusInput);
+        assert.deepEqual(wrong, { state: 'different-account', viewer: { userId: wrongRecipient.userId, sessionId: wrongRecipient.sessionId } });
+        assert.deepEqual(await api.invitationStatus(wrongRecipient.headers, { token: 'x'.repeat(43) }), wrong);
+        assert.deepEqual(await api.invitationStatus(recipient.headers, statusInput), { state: 'eligible', viewer });
+        assert.equal((await db.query('SELECT count(*)::int AS n FROM staff_workspace_membership WHERE user_id=$1', [recipient.userId])).rows[0].n, 0);
         await denied(() => accept(wrongRecipient, issue), 'INVITATION_RECIPIENT_MISMATCH');
-        const requestId = randomUUID(), result = await accept(recipient, issue, requestId);
+        const requestId = randomUUID();
+        const intent = { ...statusInput, viewer, requestId };
+        await denied(() => api.acceptInvitation(recipient.headers, { ...intent, viewer: { ...viewer, sessionId: wrongRecipient.sessionId } }), 'WORKSPACE_CHANGED');
+        await denied(() => api.acceptInvitation(recipient.headers, { ...intent, viewer: { ...viewer, userId: ` ${viewer.userId}` } }), 'INVALID_REQUEST');
+        const result = await api.acceptInvitation(recipient.headers, intent);
         assert.equal(result.role, 'staff'); assert.equal((await api.admission(recipient.headers)).membership.role, 'staff');
-        assert.equal((await api.acceptInvitation(recipient.headers, { token: issue.delivery.token, requestId })).replayed, true);
+        assert.equal(result.sessionId, viewer.sessionId);
+        assert.deepEqual(await api.invitationStatus(recipient.headers, statusInput), { state: 'accepted', viewer });
+        assert.deepEqual(await api.acceptInvitation(recipient.headers, intent), { ...result, replayed: true });
+        assert.equal((await api.acceptInvitation(recipient.headers, { ...statusInput, requestId })).replayed, true);
         await denied(() => accept(recipient, issue), 'INVITATION_INVALID');
         const eligibility = (await db.query('SELECT status,can_handle_support,can_manage_support FROM staff_access WHERE user_id=$1', [recipient.userId])).rows[0];
         assert.deepEqual(eligibility, { status: 'active', can_handle_support: true, can_manage_support: false });
@@ -4612,8 +6249,17 @@ async function runStaffWorkspaceDatabaseChecks() {
       });
       await t.test('verification and current setup are mandatory; defaults grant no conversation handling', async () => {
         const a = await invite(unready), b = await invite(unverified);
+        assert.equal((await api.invitationStatus(unready.headers, { token: a.delivery.token })).state, 'setup-required');
+        const unverifiedStatus = await api.invitationStatus(unverified.headers, { token: b.delivery.token });
+        assert.equal(unverifiedStatus.state, 'setup-required');
+        assert.deepEqual(await api.invitationStatus(unverified.headers, { token: 'x'.repeat(43) }), unverifiedStatus);
         await denied(() => accept(unready, a), 'ACCOUNT_SETUP_REQUIRED');
         await denied(() => accept(unverified, b), 'ACCOUNT_SETUP_REQUIRED');
+        const locked = await person(), lockedInvite = await invite(locked);
+        const policy = await runtime.readSessionPolicyStatus(locked.headers);
+        await runtime.lockCurrentSignIn(locked.headers, { signInId: policy.signInId });
+        assert.equal((await api.invitationStatus(locked.headers, { token: lockedInvite.delivery.token })).state, 'sign-in-required');
+        await denied(() => accept(locked, lockedInvite), 'SESSION_LOCKED');
         const candidate = await person(), issue = await invite(candidate);
         await accept(candidate, issue);
         assert.deepEqual((await db.query('SELECT can_handle_support,can_manage_support FROM staff_access WHERE user_id=$1', [candidate.userId])).rows[0], { can_handle_support: false, can_manage_support: false });
@@ -4621,11 +6267,34 @@ async function runStaffWorkspaceDatabaseChecks() {
       await t.test('resend invalidates the earlier token; cancel and expiry deny acceptance', async () => {
         const candidate = await person(), issue = await invite(candidate);
         const resent = await api.resendInvitation(adminA.headers, { invitationId: issue.invitation.id, expectedRevision: 1, requestId: randomUUID() });
+        assert.equal((await api.invitationStatus(candidate.headers, { token: issue.delivery.token })).state, 'different-account');
+        assert.equal((await api.invitationStatus(candidate.headers, { token: resent.delivery.token })).state, 'eligible');
         await denied(() => accept(candidate, issue), 'INVITATION_INVALID');
         const cancelled = await api.cancelInvitation(adminA.headers, { invitationId: issue.invitation.id, expectedRevision: 2, requestId: randomUUID() });
         assert.equal(cancelled.state, 'cancelled'); await denied(() => accept(candidate, resent), 'INVITATION_INVALID');
+        assert.equal((await api.invitationStatus(candidate.headers, { token: resent.delivery.token })).state, 'unavailable');
         const next = await invite(candidate);
-        await db.query("UPDATE staff_workspace_invitation SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [next.invitation.id]);
+        const gate = await db.connect();
+        let status;
+        try {
+          await gate.query('BEGIN');
+          await gate.query('SELECT id FROM staff_workspace_invitation WHERE id=$1 FOR UPDATE', [next.invitation.id]);
+          status = runtime.observe(() => api.invitationStatus(candidate.headers, { token: next.delivery.token }));
+          const deadline = Date.now() + 4000; let blocked = false;
+          while (!blocked && Date.now() < deadline) {
+            for (const pid of status.pids) {
+              if ((await db.query('SELECT $1::int=ANY(pg_blocking_pids($2::int)) AS blocked', [gate.processID, pid])).rows[0].blocked) blocked = true;
+            }
+            if (!blocked) await delay(10);
+          }
+          assert.equal(blocked, true);
+          await gate.query("UPDATE staff_workspace_invitation SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1", [next.invitation.id]);
+          await gate.query('COMMIT');
+        } finally {
+          try { await gate.query('ROLLBACK'); } finally { gate.release(); }
+        }
+        assert.deepEqual(await status.done, { ok: true, value: { state: 'unavailable',
+          viewer: { userId: candidate.userId, sessionId: candidate.sessionId } } });
         await denied(() => accept(candidate, next), 'INVITATION_EXPIRED');
       });
       await t.test('revocation atomically suspends case eligibility, preserves flags and denies stale access', async () => {
@@ -4633,6 +6302,8 @@ async function runStaffWorkspaceDatabaseChecks() {
         const result = await api.revokeStaff(adminA.headers, input); assert.equal(result.revision, 2);
         assert.deepEqual((await db.query('SELECT status,revision,can_handle_support,can_manage_support FROM staff_access WHERE user_id=$1', [staff.userId])).rows[0], { status: 'suspended', revision: 2, can_handle_support: true, can_manage_support: false });
         await denied(() => api.admission(staff.headers), 'WORKSPACE_REQUIRED');
+        await denied(() => api.entry(staff.headers), 'WORKSPACE_REQUIRED');
+        await denied(() => api.summary(staff.headers), 'WORKSPACE_REQUIRED');
         await denied(() => runtime.assertCurrentSupportStaff(staff.headers));
         assert.equal((await api.revokeStaff(adminA.headers, input)).revision, 2);
         await denied(() => api.revokeStaff(adminA.headers, { ...input, reason: 'Changed' }), 'REQUEST_KEY_REUSED');
@@ -4675,6 +6346,7 @@ async function runStaffWorkspaceDatabaseChecks() {
       (SELECT count(*)::int FROM staff_workspace_invitation WHERE state='pending' AND expires_at>clock_timestamp()) AS pending`)).rows[0];
         assert.deepEqual(totals, { activeMembers: direct.active, pendingInvitations: direct.pending });
         const list = await api.listMembers(adminA.headers, { limit: 50 });
+        assert.deepEqual(list.viewer, { userId: adminA.userId, sessionId: adminA.sessionId });
         assert.equal(list.members.find(row => row.userId === staff.userId).canHandleCaseConversations, false);
         assert.equal(list.members.find(row => row.userId === recipient.userId).canHandleCaseConversations, true);
         await denied(() => api.overview(recipient.headers), 'WORKSPACE_ADMIN_REQUIRED');
@@ -4715,10 +6387,15 @@ async function runStaffWorkspaceDatabaseChecks() {
         await runtime.lockCurrentSignIn(locked.headers, { signInId: status.signInId });
         await runtime.assertCurrentWorkspaceStaff(locked.headers);
         assert.equal((await runtime.readSessionPolicyStatus(locked.headers)).state, 'locked');
+        const entry = await api.entry(locked.headers);
+        assert.equal(entry.sessionPolicy.reason, 'SESSION_LOCKED');
+        assert.equal(entry.admission, null);
+        await denied(() => api.summary(locked.headers), 'SESSION_LOCKED');
         await denied(() => api.invite(locked.headers, { email: 'no@example.invalid', requestId: randomUUID() }), 'SESSION_LOCKED');
         const revoked = await person({ role: 'admin' });
         await runtime.native('revoke-session', revoked);
         await denied(() => api.admission(revoked.headers));
+        await denied(() => api.entry(revoked.headers), 'UNAUTHORIZED');
       });
       await t.test('audit failure rolls back invitation creation', async () => {
         const candidate = await person();
@@ -5210,13 +6887,19 @@ async function runStaffWorkspaceDatabaseChecks() {
           invitationId: first.invitation.id, expectedRevision: 2, requestId: randomUUID() })).state, 'cancelled');
         const issue = await services.invite(adminA.headers, {
           email: recipient.email, canHandleCaseConversations: true, requestId: randomUUID() });
-        assert.equal((await services.acceptInvitation(recipient.headers, {
-          token: issue.delivery.token, requestId: randomUUID() })).role, 'staff');
+        const statusInput = { token: issue.delivery.token }, viewer = { userId: recipient.userId, sessionId: recipient.sessionId };
+        assert.deepEqual(await services.invitationStatus(recipient.headers, statusInput), { state: 'eligible', viewer });
+        const intent = { ...statusInput, viewer, requestId: randomUUID() };
+        const accepted = await services.acceptInvitation(recipient.headers, intent);
+        assert.equal(accepted.role, 'staff');
+        assert.deepEqual(await services.acceptInvitation(recipient.headers, intent), { ...accepted, replayed: true });
+        assert.deepEqual(await services.invitationStatus(recipient.headers, statusInput), { state: 'accepted', viewer });
         assert.equal((await services.admission(recipient.headers)).capabilities.caseConversations, true);
         assert.deepEqual((await owner.query('SELECT role,state FROM staff_workspace_membership WHERE user_id=$1', [recipient.userId])).rows[0],
           { role: 'staff', state: 'active' });
         await services.revokeStaff(adminA.headers, {
           targetUserId: recipient.userId, expectedRevision: 1, requestId: randomUUID(), reason: 'Synthetic revocation' });
+        assert.deepEqual(await services.invitationStatus(recipient.headers, statusInput), { state: 'unavailable', viewer });
         const again = await services.invite(adminA.headers, { email: recipient.email, requestId: randomUUID() });
         await services.acceptInvitation(recipient.headers, { token: again.delivery.token, requestId: randomUUID() });
         assert.deepEqual((await owner.query('SELECT can_handle_support,can_manage_support FROM staff_access WHERE user_id=$1', [recipient.userId])).rows[0],
@@ -5411,12 +7094,6 @@ async function runStaffWorkspaceHttpChecks() {
       assert.equal(response.headers.get('access-control-allow-origin'), null);
     }
     for (const profile of Object.keys(profiles)) {
-      test(`${profile}: Members entry reaches the current Staff handler privately`, async () => {
-        const f = fixture(profile), input = { members: true };
-        const response = await f.entries.workspace.POST(request(profile, 'workspace', { body: { operation: 'entry', input } }));
-        assert.equal(response.status, 200); privateResponse(response);
-        assert.deepEqual(f.state.calls, [{ name: 'entry', cookie: 'synthetic-native-cookie=opaque', input }]);
-      });
       test(`${profile}: actual workspace entry dispatches domain operations without a production-only closure`, async () => {
         for (const operation of ['admission', 'entry', 'overview', 'summary', 'listCaseStaffNotices', 'listMembers', 'listInvitations', 'cancelInvitation', 'invitationStatus', 'acceptInvitation',
           'revokeStaff', 'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval']) {

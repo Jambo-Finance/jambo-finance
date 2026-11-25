@@ -19,6 +19,24 @@ const caseFile = 'tests/database/tax-filing-case-services.test.mjs';
 const syntheticBrowserFile = 'tests/database/synthetic-browser-run.test.mjs';
 const staffPageProfiles = ['workspace-http', 'session-request', 'session-http'];
 const webSuites = {
+  mail: {
+    label: 'Application mail',
+    file: '../../packages/mail/tests/mail.test.mjs',
+    sections: { transport: 'ZeptoMail transport' },
+  },
+  worker: {
+    label: 'Application mail worker',
+    file: '../worker/tests/delivery.test.mjs',
+    sections: {
+      settings: 'worker validates',
+      'case-delivery': 'Case delivery',
+      'case-references': 'Case outbound references',
+      'case-provider-references': 'Case provider references',
+      'case-reference-capture': 'Case reference capture',
+      'case-reference-jobs': 'Case reference jobs',
+      'case-reference-readiness': 'Case reference readiness',
+    },
+  },
   'authentication-client': {
     label: 'Authentication',
     file: authFile,
@@ -37,15 +55,18 @@ const webSuites = {
       'continuation': 'Auth continuation',
       'route-provider': 'Routed authentication',
       'flow-store': 'Authentication flow state',
+      'network-recovery': 'Auth network recovery',
       'signup-policy': 'Development signup policy',
       'web-email-sender': 'Web email sender',
       'session-redirects': 'Session redirects',
       'reauthentication-dialog': 'Reauthentication dialog',
       'reset-email': 'Reset email callbacks',
+      'staff-reset-bridge': 'Staff reset bridge',
       'resource-admission': 'Resource admission',
       'legacy-setup-redirect': 'Legacy setup redirect',
     },
-    profiles: { 'onboarding-server': 'Account setup server', 'resource-policy': 'Resource session policy' },
+    profiles: { 'onboarding-server': 'Account setup server', 'resource-policy': 'Resource session policy',
+      'database-trace': 'Private request database timing' },
     commands: {
       production: { label: 'Production authentication', args: ['--production'] },
       'group-logout': { label: 'Offline group logout', args: ['--group-logout'] },
@@ -89,11 +110,19 @@ const webSuites = {
       'passkey-management': 'Passkey management handlers',
       'intake-db': 'Account intake in PostgreSQL',
     },
+    profileSections: {
+      'intake-rule-versions': { profile: 'intake-db', pattern: 'versioned intake rules and separate TaxSlayer mappings preserve an older case' },
+      'intake-questions': { profile: 'intake-db', pattern: 'registered0019 questions-only route preserves legacy drafts, upgrades, receipts and restricted grants' },
+      'intake-submissions': { profile: 'intake-db', pattern: 'normal intake submissions preserve versioned packages and staff access' },
+    },
     commands: {
       browser: { label: 'All rendered Account checks', args: ['--browser', 'account', '--run', 'all'] },
       'browser-keep-working': { label: 'Account Keep working in the browser', args: ['--browser', 'account', '--run', 'keep-working'] },
       'browser-session-retry': { label: 'Account session retry in the browser', args: ['--browser', 'account', '--run', 'session-retry'] },
       'browser-intake-recovery': { label: 'Phone Intake recovery after sign-in', args: ['--browser', 'account', '--run', 'intake-recovery'] },
+      'browser-joint-validation': { label: 'Joint document validation in the browser', args: ['--browser', 'account', '--run', 'joint-validation'] },
+      'browser-guided-intake': { label: 'Guided Intake and saved uploads', args: ['--browser', 'account', '--run', 'guided-intake'] },
+      'browser-intake-loading': { label: 'Intake loading and stable panels', args: ['--browser', 'account', '--run', 'guided-loading'] },
       'browser-password-reset': { label: 'Account password reset request in the browser', args: ['--browser', 'account', '--run', 'password-reset'] },
       'browser-access-layout': { label: 'Dashboard and Account access layout in the browser', args: ['--browser', 'account', '--run', 'access-layout'] },
       'browser-auth-access-layout': { label: 'Authenticated setup access layout in the browser', file: authFile, args: ['--browser', '--run', '--access-layout'] },
@@ -113,6 +142,7 @@ const webSuites = {
       'identity-route': 'Staff identity route',
     },
     profileSections: {
+      'workspace-intake': { profile: 'page', pattern: 'Staff workspace Intake submissions' },
       'workspace-grants': { profile: 'workspace-db', pattern: 'Runtime profile' },
       'workspace-provisioning': { profile: 'workspace-db', pattern: 'Provisioning' },
     },
@@ -156,6 +186,7 @@ const webSuites = {
       'client-writes': 'Client writes',
       'staff-writes': 'Staff writes',
       'preparation-pickup': 'Preparation pickup rehearsal',
+      'guided-intake': 'Guided intake persistence',
       inbox: 'Inbox',
       'support-team': 'Support team',
       'conversation-facade': 'Conversation facade',
@@ -203,6 +234,15 @@ const webSuites = {
       preflight: 'Neon founder preflight',
     },
   },
+  'ci-runtime': {
+    label: 'Runtime configuration and release recovery',
+    file: '../../scripts/ci/check-runtime.test.mjs',
+    sections: {
+      'saved-release': 'Saved mail release and rollback',
+      'reference-config': 'actual compiled Case reference settings',
+      'env-presence': 'Owner runtime setting presence',
+    },
+  },
   'runtime-profile': {
     label: 'Database runtime grants',
     file: profileFile,
@@ -239,6 +279,8 @@ const webSuites = {
       'registered-schema': 'registered0011–0014 preserve the frozen prefix',
       'registered-upgrade': 'maintained migrator preserves populated0010',
       'notice-rollback': 'Claim and Staff notice rollback on the registered schema',
+      'case-notice-schema': 'registered0020 Case notices',
+      'case-notice-upgrade': 'Case notice upgrade preserves0019',
       'historical-support': 'Historical General Support draft',
       'historical-mail': 'Historical General mail draft',
     },
@@ -258,10 +300,10 @@ const webSuites = {
     },
   },
   'password-reset': {
-    label: 'Password reset email',
+    label: 'Password reset email and Staff bridge',
     file: authFile,
-    allPattern: 'Reset email callbacks',
-    sections: { email: 'Reset email callbacks' },
+    allPattern: 'Reset email callbacks|Staff reset bridge',
+    sections: { email: 'Reset email callbacks', 'staff-bridge': 'Staff reset bridge' },
   },
   'passkey-permissions': {
     label: 'Passkey permissions',

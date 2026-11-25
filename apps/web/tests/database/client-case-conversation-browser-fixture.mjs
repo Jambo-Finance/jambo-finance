@@ -28,6 +28,8 @@ async function parentHandlers(runtime) {
   ];
   const replacements = new Map([
     [file('server/database'), { getDatabase: () => runtime.database }],
+    // Exercise the real heartbeat handler without reading local trace configuration.
+    [file('server/authentication/database-trace'), { traceAuthRequest: (_operation, work) => work() }],
     [file('server/authentication/current-session'), runtime],
     [file('server/authentication/session-access'), runtime],
     [file('server/tax-filing-cases/case-lists'), runtime],

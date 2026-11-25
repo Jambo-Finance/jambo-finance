@@ -16,12 +16,14 @@ type AvailableRow = CaseRow & { level: 'senior' | 'junior' };
 type RequestRow = CaseRow & {
   id: string; requesterName: string | null; state: PickupState;
   requestedAt: string | null; expiresAt: string | null;
-  flaggedForOperations: boolean; canActivateBackup: boolean;
+  flaggedForOperations: boolean; canActivateBackup: boolean; sourceAssignmentId: string | null;
 };
-export type PreparationCandidate = { userId: string; fullName: string };
+type PreparationPerson = { userId: string; fullName: string };
+export type PreparationCandidate = PreparationPerson & { level: 'senior' | 'junior' };
 export type PreparationAssignment = CaseRow & {
-  assignmentId: string; responsiblePreparer: PreparationCandidate; contributors: PreparationCandidate[];
+  assignmentId: string; responsiblePreparer: PreparationPerson; contributors: PreparationPerson[];
   canJoin: boolean; canTakeOver: boolean; canReassign: boolean;
+  pendingTransfer: { id: string; fullName: string; expiresAt: string } | null;
 };
 export type PreparationData = {
   viewer: Viewer; available: AvailableRow[]; mine: RequestRow[]; approvals: RequestRow[]; operations: RequestRow[];
@@ -33,7 +35,7 @@ export type PreparationAction = { operation: 'pickup'; caseId: string }
   | { operation: 'reassign'; assignmentId: string; targetUserId: string };
 type ActionOutcome = 'updated' | 'conflict' | 'unavailable' | undefined;
 const assignmentUpdates = { join: 'joined', takeOver: 'takenOver', reassign: 'reassigned' } as const;
-type Feedback = 'conflict' | 'unavailable' | 'updated' | typeof assignmentUpdates[keyof typeof assignmentUpdates]
+type Feedback = 'conflict' | 'unavailable' | 'updated' | 'reassignmentPending' | typeof assignmentUpdates[keyof typeof assignmentUpdates]
   | Pick<RequestRow, 'id' | 'caseId'> | null;
 type Result = { phase: 'loading' | 'error' | 'denied' | 'ready'; data: PreparationData | null; pending: PreparationAction | null; feedback: Feedback };
 const loading: Result = { phase: 'loading', data: null, pending: null, feedback: null };
@@ -47,13 +49,18 @@ const caseRow = (value: unknown): value is CaseRow & Record<string, unknown> => 
 const availableRow = (value: unknown): value is AvailableRow => caseRow(value) && (value.level === 'senior' || value.level === 'junior');
 const requestRow = (value: unknown): value is RequestRow => caseRow(value) && uuid(value.id) && pickupState(value.state)
   && (value.requesterName === null || typeof value.requesterName === 'string') && instant(value.requestedAt) && instant(value.expiresAt)
+  && (value.sourceAssignmentId === null || uuid(value.sourceAssignmentId))
   && typeof value.flaggedForOperations === 'boolean' && typeof value.canActivateBackup === 'boolean';
-const preparer = (value: unknown): value is PreparationCandidate => record(value)
+const preparer = (value: unknown): value is PreparationPerson & Record<string, unknown> => record(value)
   && typeof value.userId === 'string' && Boolean(value.userId)
   && typeof value.fullName === 'string';
+const candidate = (value: unknown): value is PreparationCandidate => preparer(value) && (value.level === 'senior' || value.level === 'junior');
+const pendingTransfer = (value: unknown): boolean => value === null || record(value) && uuid(value.id)
+  && typeof value.fullName === 'string' && typeof value.expiresAt === 'string' && instant(value.expiresAt);
 const assignmentRow = (value: unknown): value is PreparationAssignment => caseRow(value) && uuid(value.assignmentId)
   && preparer(value.responsiblePreparer) && Array.isArray(value.contributors) && value.contributors.every(preparer)
-  && typeof value.canJoin === 'boolean' && typeof value.canTakeOver === 'boolean' && typeof value.canReassign === 'boolean';
+  && typeof value.canJoin === 'boolean' && typeof value.canTakeOver === 'boolean' && typeof value.canReassign === 'boolean'
+  && pendingTransfer(value.pendingTransfer);
 
 function readData(value: unknown): PreparationData {
   if (!record(value) || !record(value.viewer) || typeof value.viewer.userId !== 'string' || typeof value.viewer.sessionId !== 'string'
@@ -131,7 +138,7 @@ export function usePreparation() {
         { assignmentId, expectedViewerUserId: userId, expectedViewerSessionId: sessionId }, signal, locale);
       if (!current(controller, scope, epoch, signal)) return;
       if (!record(data) || data.assignmentId !== assignmentId || !record(data.viewer)
-        || !Array.isArray(data.candidates) || !data.candidates.every(preparer)) {
+        || !Array.isArray(data.candidates) || !data.candidates.every(candidate)) {
         throw new WorkspaceRequestError('WORKSPACE_UNAVAILABLE', 502);
       }
       if (data.viewer.userId !== userId || data.viewer.sessionId !== sessionId) {
@@ -187,8 +194,12 @@ export function usePreparation() {
         return;
       }
       attempt.ids.delete(key);
-      reload(operation === 'pickup' ? { id: receipt.id, caseId: receipt.caseId }
-        : 'assignmentId' in action ? assignmentUpdates[action.operation] : 'updated');
+      const approvingTransfer = operation === 'approve' && state.data?.approvals.some(row => row.id === existingId && row.sourceAssignmentId);
+      const feedback = operation === 'pickup' ? { id: receipt.id, caseId: receipt.caseId }
+        : operation === 'reassign' && receipt.state === 'pending' ? 'reassignmentPending'
+        : approvingTransfer && receipt.state === 'assigned' ? 'reassigned'
+        : 'assignmentId' in action && receipt.state === 'assigned' ? assignmentUpdates[action.operation] : 'updated';
+      reload(feedback);
       return 'updated';
     } catch (error) {
       if (!current(controller, scope, epoch, signal)) return;

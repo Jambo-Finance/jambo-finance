@@ -1,8 +1,12 @@
 import { readAccountSessionStatus } from '../staff-session/http-client';
 import { readAccountProfile } from './account-client';
+import { guidedIntakeMaximumBytes, guidedQuestionnaireVersion, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isIntakeDocumentSnapshot } from './intake-contracts';
 import type {
   IntakeAdmission, IntakeAdmissionDraft, IntakeAdmissionInput, IntakeAnswers, IntakeListInput, IntakeListResult,
   IntakeOpenInput, IntakeOpenResult, IntakeOperation, IntakeResult,
+  IntakeReview, IntakeReviewConfirmation, IntakeReviewSendInput, IntakeReviewSendResult,
+  IntakeUploadReceiptResult,
+  IntakeReviewVersionSelection,
 } from './intake-contracts';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -10,7 +14,7 @@ const filingStatuses = new Set(['single', 'marriedFilingJointly', 'marriedFiling
 const residenceStates = new Set('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY'.split(' '));
 const codes = new Set(['INVALID_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN',
   'INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED', 'INTAKE_UNAVAILABLE']);
-const maximumResponseBytes = 65_536;
+const legacyMaximumResponseBytes = 65_536;
 
 export class IntakeRequestError extends Error {
   readonly code: string;
@@ -31,6 +35,17 @@ export type IntakeClient = {
   save(input: { taxFilingCaseId: string; expectedRevision: number; requestId: string; answers: IntakeAnswers }, signal: AbortSignal): Promise<IntakeResult>;
 };
 
+export type IntakeReviewClient = {
+  read(input: { taxFilingCaseId: string }, signal: AbortSignal): Promise<IntakeReview>;
+  send(input: IntakeReviewSendInput, signal: AbortSignal): Promise<IntakeReviewSendResult>;
+  upgradeConfiguredVersions?: IntakeConfiguredVersionsUpgrade;
+};
+export type IntakeConfiguredVersionsUpgrade = (input: {
+  taxFilingCaseId: string; expectedRevision: number; expectedSelectionId: string | null; requestId: string;
+}, signal: AbortSignal) => Promise<IntakeResult & { selectionId: string }>;
+type IntakeTransportOptions = { timeoutMilliseconds?: number; allowGuidedAnswers?: true; requireVersionSelection?: true };
+type IntakeTransportOperation = IntakeOperation | 'review' | 'send-review' | 'upgrade-configured-versions';
+
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, unknown> => record(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -39,42 +54,72 @@ const viewerId = (value: unknown): value is string => typeof value === 'string' 
 const revision = (value: unknown) => Number.isInteger(value) && typeof value === 'number' && value >= 0 && value <= 2_147_483_647;
 const instant = (value: unknown) => typeof value === 'string' && value.length <= 40
   && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
-function answers(value: unknown): value is IntakeAnswers {
-  return exact(value, ['filingStatus', 'residenceState', 'dependentCount'])
+
+export function isIntakeUploadReceiptResult(value: unknown): value is IntakeUploadReceiptResult {
+  return exact(value, ['viewerUserId', 'taxFilingCaseId', 'documentReceipt'])
+    && viewerId(value.viewerUserId) && identifier(value.taxFilingCaseId)
+    && isGuidedDocumentReceipts([value.documentReceipt]);
+}
+
+function answers(value: unknown, allowGuided: boolean): value is IntakeAnswers {
+  const keys = ['filingStatus', 'residenceState', 'dependentCount'];
+  if (allowGuided && record(value) && Object.hasOwn(value, 'guided')) {
+    if (!isGuidedIntakeAnswers(value.guided)) return false;
+    keys.push('guided');
+  }
+  return exact(value, keys)
     && (value.filingStatus === null || typeof value.filingStatus === 'string' && filingStatuses.has(value.filingStatus))
     && (value.residenceState === null || typeof value.residenceState === 'string' && residenceStates.has(value.residenceState))
     && (value.dependentCount === null || typeof value.dependentCount === 'number'
       && Number.isInteger(value.dependentCount) && value.dependentCount >= 0 && value.dependentCount <= 99);
 }
-function validResult(value: unknown, list: boolean, includeProgress: boolean): boolean {
-  if (!exact(value, list ? ['viewerUserId', 'drafts'] : ['viewerUserId', 'intake'])
+function validResult(value: unknown, list: boolean, includeProgress: boolean, allowGuided = false): boolean {
+  const resultKeys = list ? ['viewerUserId', 'drafts'] : ['viewerUserId', 'intake'];
+  const documents = !list && allowGuided && record(value) && Object.hasOwn(value, 'documents');
+  if (documents) resultKeys.push('documents');
+  if (!exact(value, resultKeys)
     || !viewerId(value.viewerUserId)) return false;
   const keys = ['taxFilingCaseId', 'taxYear', 'revision', 'updatedAt'];
   if (!list) keys.push('answers');
   if (includeProgress) keys.push('answeredCount');
-  const row = (entry: unknown) => exact(entry, keys)
+  const row = (entry: unknown) => {
+    const rowKeys = [...keys];
+    if (record(entry) && Object.hasOwn(entry, 'questionnaireMode')) {
+      if ((!list && !allowGuided) || entry.questionnaireMode !== 'questions-only') return false;
+      if (!list && (!record(entry.answers) || ![null, 'single', 'headOfHousehold'].includes(entry.answers.filingStatus as string | null)
+        && !(entry.answers.filingStatus === 'marriedFilingJointly' && record(entry.answers.guided)
+          && entry.answers.guided.questionnaireVersion === 3))) return false;
+      rowKeys.push('questionnaireMode');
+    }
+    if (!list && allowGuided && record(entry) && Object.hasOwn(entry, 'documentReceipts')) {
+      if (!isGuidedDocumentReceipts(entry.documentReceipts)) return false;
+      rowKeys.push('documentReceipts');
+    }
+    return exact(entry, rowKeys)
     && identifier(entry.taxFilingCaseId) && entry.taxYear === 2026 && revision(entry.revision)
-    && instant(entry.updatedAt) && (list || answers(entry.answers))
+    && instant(entry.updatedAt) && (list || answers(entry.answers, allowGuided))
     && (!includeProgress || typeof entry.answeredCount === 'number'
       && Number.isInteger(entry.answeredCount) && entry.answeredCount >= 0 && entry.answeredCount <= 3);
-  if (!list) return row(value.intake);
+  };
+  if (!list) return row(value.intake) && (!documents || isIntakeDocumentSnapshot(value.documents,
+    value as IntakeResult));
   return Array.isArray(value.drafts) && value.drafts.length <= 50 && value.drafts.every(row)
     && new Set(value.drafts.map(entry => entry.taxFilingCaseId)).size === value.drafts.length;
 }
 export function isIntakeListResult(value: unknown, includeProgress: boolean): value is IntakeListResult {
   return validResult(value, true, includeProgress);
 }
-function validOpenResult(value: unknown): value is IntakeOpenResult {
+function validOpenResult(value: unknown, allowGuided: boolean): value is IntakeOpenResult {
   if (!record(value)) return false;
   const { kind, ...projection } = value;
   if (kind === 'chooser') return validResult(projection, true, false);
-  return kind === 'selected' && validResult(projection, false, false);
+  return kind === 'selected' && validResult(projection, false, false, allowGuided);
 }
 function unavailableDraft(value: unknown): value is Extract<IntakeAdmissionDraft, { kind: 'unavailable' }> {
   return exact(value, ['kind', 'code']) && value.kind === 'unavailable'
     && (value.code === 'FORBIDDEN' || value.code === 'INTAKE_CHANGED' || value.code === 'INTAKE_UNAVAILABLE');
 }
-function readAdmission(value: unknown): IntakeAdmission {
+function readAdmission(value: unknown, allowGuided: boolean): IntakeAdmission {
   try {
     if (exact(value, ['session', 'profile', 'draft'])) {
       const session = readAccountSessionStatus(value.session);
@@ -85,7 +130,7 @@ function readAdmission(value: unknown): IntakeAdmission {
         const keys = Object.keys(session) as (keyof typeof session)[];
         const { draft } = value;
         if (keys.every(key => session[key] === profile.session[key])
-          && (draft === null || unavailableDraft(draft) || validOpenResult(draft) && draft.viewerUserId === profile.viewer.userId)) {
+          && (draft === null || unavailableDraft(draft) || validOpenResult(draft, allowGuided) && draft.viewerUserId === profile.viewer.userId)) {
           return { session, profile, draft };
         }
       }
@@ -123,20 +168,26 @@ async function during<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-/** Same-origin transport only. Native cookies identify the account. */
-export function createIntakeClient(endpoint = '/api/account/intake', options: { timeoutMilliseconds?: number } = {}): IntakeClient {
+/** Both local adapters retain the same native cookies, bounds and cancellation. */
+function createIntakeTransport(endpoint: string, options: IntakeTransportOptions) {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) throw new Error('A same-origin absolute intake path is required.');
   const timeout = options.timeoutMilliseconds ?? 15_000;
+  const allowGuided = options.allowGuidedAnswers === true;
+  const maximumResponseBytes = allowGuided ? guidedIntakeMaximumBytes : legacyMaximumResponseBytes;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30_000) throw new Error('A bounded intake deadline is required.');
-  async function request<T>(operation: IntakeOperation, input: object, parent: AbortSignal): Promise<T> {
+  async function request(operation: IntakeTransportOperation, input: object, parent: AbortSignal): Promise<unknown> {
     if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    const body = JSON.stringify({ operation, input });
+    if (allowGuided && new TextEncoder().encode(body).byteLength > guidedIntakeMaximumBytes) {
+      throw new IntakeRequestError('INVALID_REQUEST', 400);
+    }
     const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
     let response: Response;
     let outgoing: Promise<Response> | undefined;
     try {
       outgoing = fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
         headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify({ operation, input }), signal });
+        body, signal });
       response = await during(outgoing, signal);
     } catch {
       // An ignoring test/proxy transport may finish after cancellation. Release
@@ -181,16 +232,27 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
       const code = record(value) && typeof value.code === 'string' && codes.has(value.code) ? value.code : fallback(response.status);
       throw new IntakeRequestError(code, response.status);
     }
+    if (!exact(value, ['data'])) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    return value.data;
+  }
+  return { request, allowGuided };
+}
+function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
+
+/** Same-origin transport only. Native cookies identify the account. */
+export function createIntakeClient(endpoint = '/api/account/intake', options: IntakeTransportOptions = {}): IntakeClient {
+  const transport = createIntakeTransport(endpoint, options);
+  const { allowGuided } = transport;
+  async function request<T>(operation: IntakeOperation, input: object, signal: AbortSignal): Promise<T> {
+    const data = await transport.request(operation, input, signal);
+    if (operation === 'admit') return readAdmission(data, allowGuided) as T;
     const list = operation === 'list';
     const includeProgress = list && 'includeProgress' in input;
-    if (!exact(value, ['data'])) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
-    if (operation === 'admit') return readAdmission(value.data) as T;
-    if (!(operation === 'open' ? validOpenResult(value.data) : validResult(value.data, list, includeProgress))) {
+    if (!(operation === 'open' ? validOpenResult(data, allowGuided) : validResult(data, list, includeProgress, allowGuided))) {
       throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
     }
-    return value.data as T;
+    return data as T;
   }
-  function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
   return {
     list: (input, signal) => {
       requireInput(input.includeProgress === undefined || input.includeProgress === true);
@@ -206,9 +268,114 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: { 
     createOrResume: (input, signal) => { requireInput(input.taxYear === 2026 && identifier(input.requestId));
       return request('create-or-resume', { taxYear: 2026, requestId: input.requestId }, signal); },
     save: (input, signal) => { requireInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
-      && revision(input.expectedRevision) && answers(input.answers));
+      && revision(input.expectedRevision) && answers(input.answers, allowGuided));
       return request('save', { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
         requestId: input.requestId, answers: { filingStatus: input.answers.filingStatus,
-          residenceState: input.answers.residenceState, dependentCount: input.answers.dependentCount } }, signal); },
+          residenceState: input.answers.residenceState, dependentCount: input.answers.dependentCount,
+          ...(allowGuided && input.answers.guided ? { guided: input.answers.guided } : {}) } }, signal); },
+  };
+}
+
+const reviewText = (value: unknown): value is string => typeof value === 'string'
+  && value.length > 0 && value.length <= 256 && !/\p{Cc}/u.test(value);
+
+function validConfirmation(value: unknown): value is IntakeReviewConfirmation {
+  return exact(value, ['id', 'requestId', 'taxFilingCaseId', 'revision', 'reviewToken', 'sentAt', 'mode', 'caseStatus'])
+    && identifier(value.id) && identifier(value.requestId) && identifier(value.taxFilingCaseId)
+    && revision(value.revision) && reviewText(value.reviewToken) && instant(value.sentAt)
+    && value.mode === 'local-rehearsal' && value.caseStatus === 'DRAFT';
+}
+
+export function isIntakeReviewVersionSelection(value: unknown): value is IntakeReviewVersionSelection {
+  if (!exact(value, ['id', 'ruleSetVersionId', 'taxSlayerMappingVersionId', 'ruleKey', 'ruleVersion',
+    'questionnaireVersion', 'mappingKey', 'mappingVersion']) || !identifier(value.id) || !identifier(value.ruleSetVersionId)
+    || !reviewText(value.ruleKey) || !revision(value.ruleVersion) || value.ruleVersion === 0
+    || ![1, 2, 3].includes(value.questionnaireVersion as number)) return false;
+  return value.taxSlayerMappingVersionId === null
+    ? value.mappingKey === null && value.mappingVersion === null
+    : identifier(value.taxSlayerMappingVersionId) && reviewText(value.mappingKey)
+      && revision(value.mappingVersion) && value.mappingVersion !== 0;
+}
+
+function validReview(value: unknown): value is IntakeReview {
+  const keys = ['viewerUserId', 'taxFilingCaseId', 'taxYear', 'revision', 'answers', 'reviewToken',
+    'checklistVersion', 'files', 'requirements', 'questions', 'gates', 'confirmation'];
+  if (record(value) && Object.hasOwn(value, 'versionSelection')) {
+    if (!isIntakeReviewVersionSelection(value.versionSelection)) return false;
+    keys.push('versionSelection');
+  }
+  if (!exact(value, keys)
+    || !viewerId(value.viewerUserId) || !identifier(value.taxFilingCaseId) || value.taxYear !== 2026
+    || !revision(value.revision) || !answers(value.answers, true) || !reviewText(value.reviewToken)
+    || !isGuidedDocumentReceipts(value.files)) return false;
+  if (value.checklistVersion !== `guided-local-v${guidedQuestionnaireVersion(value.answers.guided)}`) return false;
+  if (value.versionSelection && (value.versionSelection as IntakeReviewVersionSelection).questionnaireVersion
+    !== guidedQuestionnaireVersion(value.answers.guided)) return false;
+  if (!isGuidedIntakeReviewFacts({ checklistVersion: value.checklistVersion, requirements: value.requirements,
+    questions: value.questions, gates: value.gates }, value.files)) return false;
+  return value.confirmation === null || validConfirmation(value.confirmation)
+    && value.confirmation.taxFilingCaseId === value.taxFilingCaseId
+    && value.confirmation.revision <= (value.revision as number);
+}
+
+/** Reused by the read-only Staff consumer; native Staff admission remains independent. */
+export function isIntakeReview(value: unknown): value is IntakeReview { return validReview(value); }
+
+/** The fixture explicitly opts in. The ordinary account transport stays bounded to its current contract. */
+export function createIntakeReviewClient(endpoint = '/api/account/intake', options: IntakeTransportOptions = {}): IntakeReviewClient {
+  const transport = createIntakeTransport(endpoint, options);
+  function requireLocalInput(valid: boolean) { requireInput(transport.allowGuided && valid); }
+  return {
+    ...(options.requireVersionSelection === true ? { upgradeConfiguredVersions: (input: Parameters<IntakeConfiguredVersionsUpgrade>[0], signal: AbortSignal) => {
+      requireLocalInput(identifier(input.taxFilingCaseId) && revision(input.expectedRevision)
+        && (input.expectedSelectionId === null || identifier(input.expectedSelectionId)) && identifier(input.requestId));
+      const intent = { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
+        expectedSelectionId: input.expectedSelectionId, requestId: input.requestId };
+      return transport.request('upgrade-configured-versions', intent, signal).then(value => {
+        if (!exact(value, ['viewerUserId', 'intake', 'selection'])
+          || !validResult({ viewerUserId: value.viewerUserId, intake: value.intake }, false, false, true)
+          || !record(value.intake) || value.intake.taxFilingCaseId !== intent.taxFilingCaseId
+          || !exact(value.selection, ['id', 'taxFilingCaseId', 'sequence', 'previousSelectionId', 'ruleSetVersionId',
+            'taxSlayerMappingVersionId', 'answerRevision', 'snapshot', 'createdAt', 'mode'])
+          || !identifier(value.selection.id) || value.selection.taxFilingCaseId !== intent.taxFilingCaseId
+          || !revision(value.selection.sequence) || value.selection.sequence === 0
+          || value.selection.previousSelectionId !== null && !identifier(value.selection.previousSelectionId)
+          || !identifier(value.selection.ruleSetVersionId)
+          || value.selection.taxSlayerMappingVersionId !== null && !identifier(value.selection.taxSlayerMappingVersionId)
+          || !revision(value.selection.answerRevision) || (value.selection.answerRevision as number) > (value.intake.revision as number)
+          || !instant(value.selection.createdAt) || value.selection.mode !== 'local-rehearsal'
+          || !exact(value.selection.snapshot, ['intake', 'ruleSetVersion', 'taxSlayerMappingVersion'])) {
+          throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+        }
+        // Definitions are server-owned. This consumer keeps only the selected
+        // reference and the acknowledged intake, never executes a rule payload.
+        return { viewerUserId: value.viewerUserId as string, intake: value.intake as unknown as IntakeResult['intake'],
+          selectionId: value.selection.id };
+      });
+    } } : {}),
+    read(input, signal) {
+      requireLocalInput(identifier(input.taxFilingCaseId));
+      const taxFilingCaseId = input.taxFilingCaseId;
+      return transport.request('review', { taxFilingCaseId }, signal).then(value => {
+        if (!validReview(value) || value.taxFilingCaseId !== taxFilingCaseId
+          || options.requireVersionSelection === true && !value.versionSelection) {
+          throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+        }
+        return value;
+      });
+    },
+    send(input, signal) {
+      requireLocalInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
+        && revision(input.expectedRevision) && reviewText(input.reviewToken) && input.confirmed === true);
+      const intent = { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
+        reviewToken: input.reviewToken, requestId: input.requestId, confirmed: true as const };
+      return transport.request('send-review', intent, signal).then(value => {
+        if (!exact(value, ['viewerUserId', 'confirmation']) || !viewerId(value.viewerUserId)
+          || !validConfirmation(value.confirmation) || value.confirmation.taxFilingCaseId !== intent.taxFilingCaseId
+          || value.confirmation.revision !== intent.expectedRevision || value.confirmation.reviewToken !== intent.reviewToken
+          || value.confirmation.requestId !== intent.requestId) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+        return value as IntakeReviewSendResult;
+      });
+    },
   };
 }

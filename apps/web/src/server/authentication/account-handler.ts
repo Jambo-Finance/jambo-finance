@@ -1,6 +1,7 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
+import { traceAuthRequest } from './database-trace';
 import { lockAccountSession, readAccountSessionStatus, readOwnAccountProfile, recordAccountSessionActivity } from './own-account';
 import { createSessionPolicyRequestHandler, isSameOriginRequest, privateJson } from './session-policy-handler';
 
@@ -12,6 +13,9 @@ export async function handleAccountRequest(request: Request, options: { origin: 
     services: { status: readAccountSessionStatus, activity: recordAccountSessionActivity, lock: lockAccountSession },
   });
   const url = new URL(request.url);
+  if (url.pathname === '/api/account/session/activity' && request.method === 'POST') {
+    return traceAuthRequest('heartbeat', () => sessionHandler(request));
+  }
   if (url.pathname !== '/api/account/profile') return sessionHandler(request);
   if (!isSameOriginRequest(request, new URL(options.origin))) return privateJson({ code: 'FORBIDDEN' }, 403);
   if (url.search || url.hash) return privateJson({ code: 'INVALID_REQUEST' }, 400);

@@ -25,8 +25,8 @@ export function useWorkspaceList<T>(operation: ListOperation, field: 'members' |
       && controller.getSnapshot().phase === 'active' && controller.getSnapshot().epoch === epoch;
     async function read() {
       try {
-        const bundled = operation === 'listMembers' && query.version === 0 ? controller.readEntryMembersPage() : undefined;
-        const page = bundled ?? await controller.client.request<Record<string, unknown> & { viewer?: { userId: string; sessionId: string } }>(operation,
+        const entryPage = operation === 'listMembers' && query.version === 0 ? controller.readEntryMembersPage() : undefined;
+        const page = entryPage ?? await controller.client.request<Record<string, unknown> & { viewer?: { userId: string; sessionId: string } }>(operation,
           { limit: 50, ...(query.after ? { after: query.after } : {}) }, abort.signal, locale);
         if (!current()) return;
         if (operation === 'listMembers' && (page.viewer?.userId !== userId || page.viewer?.sessionId !== sessionId)) {
@@ -47,8 +47,8 @@ export function useWorkspaceList<T>(operation: ListOperation, field: 'members' |
         setResult(previous => ({ ...previous, loading: false, error: workspaceError(labels, error), epoch }));
       }
     }
-    if (operation === 'listMembers') queueMicrotask(() => { if (current()) void read(); });
-    else void read();
+    // A replayed mount is canceled before it dispatches a directory request.
+    queueMicrotask(() => { if (current()) void read(); });
     return () => abort.abort();
   }, [admitted, controller, epoch, field, labels, locale, operation, query, sessionId, userId]);
 

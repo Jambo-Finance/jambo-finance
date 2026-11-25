@@ -18,6 +18,7 @@ import { authenticationOptions } from './options';
 import { guardPasskeyCredentialWrites } from './passkey-credentials';
 import { guardPasskeyOperations } from './passkey-operations';
 import { guardPasswordOperations } from './password-operations';
+import { createPasswordResetBridge, type PasswordResetWork } from './password-reset-bridge';
 import { requirePasskeyUserVerificationOptions } from './passkey-user-verification';
 import { createAuthenticationRateLimitStorage } from './rate-limit-storage';
 import { recoveryCodeTracking } from './recovery-codes';
@@ -37,6 +38,13 @@ function createAuthentication() {
   const database = getDatabase();
   const { databaseWithTransactionScope, runAuthenticationTransaction, withFreshSignInAccount, readFreshSignInAccountClock } =
     createAuthenticationTransactionScope(database);
+  const resetBridge = createPasswordResetBridge({
+    runTransaction: runAuthenticationTransaction,
+    handler: request => getAuthentication().handler(request),
+    deliver: sendPasswordResetEmail,
+    backgroundTask: promise => after(promise),
+  });
+  passwordResetBridge = resetBridge;
   const references = createSessionReferences(runAuthenticationTransaction, readFreshSignInAccountClock);
   const { guardAuthenticatorOperations, bindSignInChallenge } =
     serializeAuthenticatorOperations(
@@ -65,7 +73,7 @@ function createAuthentication() {
 
     emailAndPassword: {
       ...authenticationOptions.emailAndPassword,
-      sendResetPassword: sendPasswordResetEmail,
+      sendResetPassword: resetBridge.sendResetPassword,
     },
 
     emailVerification: {
@@ -122,7 +130,7 @@ function createAuthentication() {
       // adapters without relational metadata retain Better Auth's separate reads.
       database: { joins: Boolean(database.query?.user && database.query?.session && database.query?.account) },
       backgroundTasks: {
-        handler: (promise) => after(promise),
+        handler: resetBridge.backgroundTask,
       },
     },
 
@@ -130,6 +138,7 @@ function createAuthentication() {
       references.sessionReferenceTracking(),
       authenticatorReplacementPlugin(),
       guardPasswordOperations(runAuthenticationTransaction, withFreshSignInAccount),
+      resetBridge.plugin,
       createEmailVerificationOTP(runAuthenticationTransaction),
       ...authenticationOptions.plugins.map((plugin) =>
         plugin.id === 'two-factor' ? guardAuthenticatorOperations(plugin)
@@ -153,9 +162,18 @@ function createAuthentication() {
 type Authentication = ReturnType<typeof createAuthentication>;
 
 let authentication: Authentication | undefined;
+let passwordResetBridge: ReturnType<typeof createPasswordResetBridge> | undefined;
 
 export function getAuthentication(): Authentication {
   authentication ??= createAuthentication();
 
   return authentication;
+}
+
+/** Only the authorized Workspace service supplies work; native writes and its
+ * audit share the configured Auth adapter's connection. */
+export async function runPasswordResetTransaction<Result>(work: PasswordResetWork<Result>) {
+  getAuthentication();
+  if (!passwordResetBridge) throw new APIError('SERVICE_UNAVAILABLE', { code: 'WORKSPACE_UNAVAILABLE' });
+  return passwordResetBridge.run(work);
 }

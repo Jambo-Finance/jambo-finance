@@ -8,13 +8,21 @@ function closeRequest(): Response {
 }
 
 async function handleRequest(request: Request): Promise<Response> {
+  const timing = process.env.NODE_ENV === 'development' ? { enteredAt: performance.now() } : undefined;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.pathname !== '/api/account/dashboard' || url.search || url.hash) return closeRequest();
   try {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeRequest();
-    const { handleDashboardRequest } = await import('@/server/authentication/dashboard-handler');
-    return await handleDashboardRequest(admitted, { origin: new URL(admitted.url).origin });
+    const respond = async () => {
+      const { handleDashboardRequest } = await import('@/server/authentication/dashboard-handler');
+      return await handleDashboardRequest(admitted, { origin: new URL(admitted.url).origin });
+    };
+    if (process.env.NODE_ENV === 'development') {
+      const { traceAuthRequest } = await import('@/server/authentication/database-trace');
+      return await traceAuthRequest('dashboard', respond, timing);
+    }
+    return await respond();
   } catch {
     return Response.json({ code: 'ACCOUNT_UNAVAILABLE' }, { status: 503, headers: {
       'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',

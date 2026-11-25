@@ -424,6 +424,32 @@ separate PostgreSQL and Node images. The full host still needs Linux-native
 workspace dependencies and Chromium in the same disposable environment.
 The serial four-view run and physical phone keyboard checks are pending.
 
+##### Accepted rollout `5f17bf3` — November 13, 2026
+
+The owner reported acceptance of `release-20261113t15171794583049z-2301`
+for source pin `5f17bf3c3c680bc7576d297c6b6c6f04dd9c85eb`. The deployed
+in-app browser showed the signed-in English Dashboard masthead, Dashboard
+and Account links, and Lock now at 391×987. Public HTTPS returned 200 for
+Home and Help in both locales. Credential-free protected page requests
+returned initial shells, and the Account profile and Account and Staff
+session-status endpoints returned empty 404 responses.
+
+On the exact pin, the existing Account `browser-access-layout` section
+passed all eight cases and `browser-intake-recovery` passed both cases in
+isolated Chromium. Access layout covered desktop and mobile admission,
+concealment on tab return, denial and retry, and the synthetic conversation
+slot in desktop English light mode and mobile Swahili dark mode. The slot
+kept one history scroller and a reachable composer at the simulated phone
+viewport. Intake recovery reopened the saved case for the same viewer and
+returned a changed viewer to Dashboard with the old case concealed. The
+runner recorded zero external requests or browser errors. All 161 input
+hashes in each run matched the source pin.
+
+The signed-in observation covered the Dashboard shell. The four actual
+conversation views, a physical phone keyboard and inbox delivery remain
+pending in this combined record. The disposable Account copy and its
+generated receipts were removed after these results were recorded.
+
 ### Shared notifications
 
 The locale layout mounts one shadcn Sonner host through the shared

@@ -14,6 +14,7 @@ import './dashboard.css';
 
 const intakeTaxYear = 2026;
 const draftDates: Partial<Record<keyof typeof dashboardLabels, Intl.DateTimeFormat>> = {};
+type DraftAction = 'primary' | 'summary' | 'retry';
 
 function formatDraftDate(locale: keyof typeof dashboardLabels, value: string) {
   const formatter = draftDates[locale] ??= new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
@@ -94,7 +95,7 @@ export function ClientDashboard() {
   const { access, drafts: draftLabels, filing } = labels;
   const router = useRouter();
   const [navigating, startNavigation] = useTransition();
-  const [openingAction, setOpeningAction] = useState<{ taxFilingCaseId?: string; retry: boolean } | null>(null);
+  const [openingAction, setOpeningAction] = useState<{ taxFilingCaseId?: string; source: DraftAction } | null>(null);
   const period = useDashboardGreeting();
   const heading = useRef<HTMLHeadingElement>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -104,7 +105,7 @@ export function ClientDashboard() {
   const ready = currentViewer && intake.phase === 'summary';
   const busy = intake.busy || navigating;
   const retryCreate = intake.saveState === 'unconfirmed' && intake.pendingOperation === 'create';
-  const pendingSave = intake.saveState === 'unconfirmed' && intake.pendingOperation === 'save';
+  const pendingSave = intake.saveState === 'unconfirmed' && (intake.pendingOperation === 'save' || intake.pendingOperation === 'upgrade');
 
   useLayoutEffect(() => {
     if (!ready || busy) return;
@@ -120,14 +121,21 @@ export function ClientDashboard() {
     (action ?? heading.current)?.focus();
   }, [busy, controller, ready, retryCreate]);
 
-  async function openIntake(taxFilingCaseId?: string, isRetry = false) {
-    if (busy || controller.intake.getSnapshot().busy) return;
-    const action = { taxFilingCaseId, retry: isRetry };
+  async function openIntake(taxFilingCaseId?: string, source: DraftAction = 'primary') {
+    if (busy || controller.intake.getSnapshot().busy) {
+      if (taxFilingCaseId) controller.cancelDashboardResumeActivity(taxFilingCaseId);
+      return;
+    }
+    const action = { taxFilingCaseId, source };
     setOpeningAction(action);
-    const admittedCaseId = await controller.openDashboardIntake(taxFilingCaseId);
-    if (admittedCaseId) {
+    let routeStarted = false;
+    const admittedCaseId = await controller.openDashboardIntake(taxFilingCaseId, caseId => {
+      routeStarted = true;
+      startNavigation(() => router.push(clientCaseIntakePath(caseId)));
+    });
+    if (admittedCaseId && !routeStarted) {
       startNavigation(() => router.push(clientCaseIntakePath(admittedCaseId)));
-    } else {
+    } else if (!admittedCaseId && !routeStarted) {
       setOpeningAction(current => current === action ? null : current);
     }
   }
@@ -148,7 +156,7 @@ export function ClientDashboard() {
   const drafts = intake.drafts;
   const draft = drafts.length === 1 ? drafts[0] : undefined;
   const taxYear = drafts[0]?.taxYear ?? intakeTaxYear;
-  const count = draft?.answeredCount;
+  const count = draft?.questionnaireMode === 'questions-only' ? undefined : draft?.answeredCount;
   const returning = draft !== undefined && (count === undefined ? draft.revision > 0 : count > 0);
   const scene = (count ?? 0) > 0 ? 'saved-answers' : 'welcome';
   const progressLabels = [filing.progress.zero, filing.progress.one, filing.progress.two, filing.progress.three];
@@ -156,10 +164,24 @@ export function ClientDashboard() {
     Date.parse(second.updatedAt) - Date.parse(first.updatedAt)) : drafts;
   const pendingSaveCase = pendingSave ? controller.dashboardPendingSaveCaseId() : null;
   const actionDisabled = (id?: string) => busy || retryCreate || pendingSave && id !== pendingSaveCase;
-  const openingMessage = (id?: string, isRetry = false) => busy && openingAction?.retry === isRetry
+  const openingMessage = (id?: string, source: DraftAction = 'primary') => busy && openingAction?.source === source
     && openingAction.taxFilingCaseId === id ? access.opening : '';
-  const retryOpeningMessage = openingMessage(undefined, true);
+  const retryOpeningMessage = openingMessage(undefined, 'retry');
   const arrow = <span aria-hidden='true' className='dashboard-arrow'>→</span>;
+  const summaryOpening = draft ? openingMessage(draft.taxFilingCaseId, 'summary') : '';
+  const caseSummary = <>
+    <dl>
+      <dt className='dashboard-caption'>{filing.taxYear}</dt>
+      <dd><strong>{taxYear}</strong></dd>
+    </dl>
+    <p className='dashboard-draft-status' data-in-progress={Boolean(draft) || undefined}>
+      {summaryOpening || (draft ? filing.inProgress : filing.notStarted)}
+    </p>
+    {draft && <p className='dashboard-caption dashboard-case-meta-updated'>
+      <span>{draftLabels.updated} <time dateTime={draft.updatedAt}>{formatDraftDate(locale, draft.updatedAt)}</time></span>
+      {arrow}
+    </p>}
+  </>;
 
   return <div className='client-dashboard' ref={surface}>
     {pendingSave && <div className='dashboard-save-notice'>
@@ -184,7 +206,8 @@ export function ClientDashboard() {
               <h2 id={draftHeadingId} aria-label={draftLabels.number.replace('{reference}', id)}>
                 {draftLabels.number.replace('{reference}', shortCaseReference(id))}
               </h2>
-              {item.answeredCount !== undefined && <p className='dashboard-draft-progress'>{progressLabels[item.answeredCount]}</p>}
+              {item.questionnaireMode !== 'questions-only' && item.answeredCount !== undefined
+                && <p className='dashboard-draft-progress'>{progressLabels[item.answeredCount]}</p>}
               <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={item.updatedAt}>{formatDraftDate(locale, item.updatedAt)}</time></p>
             </div>
             <div className='dashboard-draft-actions'>
@@ -229,22 +252,26 @@ export function ClientDashboard() {
           <FilingArtwork stage='tax-questions' />
         </div>
       </section>
-      <div className='dashboard-case-meta'>
-        <dl>
-          <dt className='dashboard-caption'>{filing.taxYear}</dt>
-          <dd><strong>{taxYear}</strong></dd>
-        </dl>
-        <p className='dashboard-draft-status' data-in-progress={Boolean(draft) || undefined}>
-          {draft ? filing.inProgress : filing.notStarted}
-        </p>
-        {draft && <p className='dashboard-caption'>{draftLabels.updated} <time dateTime={draft.updatedAt}>{formatDraftDate(locale, draft.updatedAt)}</time></p>}
-      </div>
+      {draft ? <>
+        <Link className='dashboard-case-meta' href={clientCaseIntakePath(draft.taxFilingCaseId)} prefetch={false}
+          data-dashboard-draft={draft.taxFilingCaseId}
+          aria-disabled={actionDisabled(draft.taxFilingCaseId) || undefined}
+          onNavigate={event => {
+            event.preventDefault();
+            if (!actionDisabled(draft.taxFilingCaseId)) void openIntake(draft.taxFilingCaseId, 'summary');
+            else controller.cancelDashboardResumeActivity(draft.taxFilingCaseId);
+          }}>
+          <span className='sr-only'>{draftLabels.resume}</span>
+          {caseSummary}
+        </Link>
+        <p className='sr-only' role='status'>{summaryOpening}</p>
+      </> : <div className='dashboard-case-meta'>{caseSummary}</div>}
     </>}
     <div className='dashboard-feedback'>
       {(!busy && retryCreate || retryOpeningMessage) && <>
         {!busy && <p role='alert'>{access.openUnconfirmed}</p>}
         <div className='dashboard-action-group'>
-          <Button ref={retry} variant='secondary' disabled={busy} onClick={() => void openIntake(undefined, true)}>{access.retry}</Button>
+          <Button ref={retry} variant='secondary' disabled={busy} onClick={() => void openIntake(undefined, 'retry')}>{access.retry}</Button>
           <p className='dashboard-action-status' role='status'>{retryOpeningMessage}</p>
         </div>
       </>}

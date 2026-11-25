@@ -1,6 +1,7 @@
 import { hasLocale } from 'next-intl';
 import { getTranslations } from 'next-intl/server';
 import { notFound } from 'next/navigation';
+import { ToastProvider } from '@/components/feedback/toast';
 import { routing } from '@/localization/routing';
 import { requireOnboardingOrigin } from '@/features/authentication/page-origin';
 import { AuthenticationHeader } from '@/features/authentication/header';
@@ -34,11 +35,17 @@ export default async function OnboardingRouteLayout({ children, params }: Layout
     ...passwordResetIntroductions,
     'replace-authenticator': replacementIntroduction,
   } as Parameters<typeof OnboardingIntroduction>[0]['introductions'];
-  return <AuthenticationRouteProvider origin={origin} locale={locale} sessionEndedNotice={notifications.sessionEnded}><AuthenticationLayout
-      header={<AuthenticationHeader locale={locale} labels={{home:navigation('home'),language:navigation('label'),toNight:theme('toNight'),toDay:theme('toDay')}} />}
-      introductionHeading={<OnboardingIntroduction introductions={introductions} part='heading' />}
-      introductionDescription={<OnboardingIntroduction introductions={introductions} part='description' />}
-      skipToContentLabel={shared('skipToContent')}
-      contentLabel={shared('Onboarding.contentLabel')}
-    >{children}</AuthenticationLayout></AuthenticationRouteProvider>;
+  return (
+    <ToastProvider dismissLabel={notifications.dismissLabel} viewportLabel={notifications.viewportLabel}>
+      <AuthenticationRouteProvider origin={origin} locale={locale} sessionEndedNotice={notifications.sessionEnded}>
+        <AuthenticationLayout
+          header={<AuthenticationHeader locale={locale} labels={{home:navigation('home'),language:navigation('label'),toNight:theme('toNight'),toDay:theme('toDay')}} />}
+          introductionHeading={<OnboardingIntroduction introductions={introductions} part='heading' />}
+          introductionDescription={<OnboardingIntroduction introductions={introductions} part='description' />}
+          skipToContentLabel={shared('skipToContent')}
+          contentLabel={shared('Onboarding.contentLabel')}
+        >{children}</AuthenticationLayout>
+      </AuthenticationRouteProvider>
+    </ToastProvider>
+  );
 }

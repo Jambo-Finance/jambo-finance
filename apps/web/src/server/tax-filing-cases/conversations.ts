@@ -159,9 +159,10 @@ async function readConversationPage(context: TaxFilingCaseContext, after: bigint
       eq(taxFilingCaseClientAccess.userId, context.actor.userId), isNull(taxFilingCaseClientAccess.revokedAt))).limit(1);
   const rosterLimit = 25;
   const rosterAllowed = manageSupport ? sql`TRUE` : grant ? sql`EXISTS (${grant})` : sql`FALSE`;
-  // The guarded Workspace projection only reads roster rows if the same
-  // post-lock snapshot admits the viewer to the internal conversation.
-  const roster = workspaceScope ? sql<NonNullable<Parameters<typeof formatSupportTeamPage>[0]>>`
+  // Client-only hosts need no roster subquery. The guarded projection reads
+  // roster rows only when the post-lock snapshot admits an internal viewer.
+  const roster = workspaceScope !== undefined || manageSupport || grant !== undefined
+    ? sql<NonNullable<Parameters<typeof formatSupportTeamPage>[0]>>`
     CASE WHEN ${rosterAllowed} THEN ${supportTeamProjection(context, rosterLimit)} ELSE '[]'::jsonb END`
     : sql<null>`NULL`;
   // These are independent facts on the same post-lock snapshot. Read them
@@ -180,9 +181,9 @@ async function readConversationPage(context: TaxFilingCaseContext, after: bigint
   else if (grantId) access = { kind: 'staff', grantId };
   else if (membershipRevision !== null) access = { kind: 'client', membershipRevision };
   else accessDenied();
-  const page = workspaceScope
+  const page = access.kind !== 'client'
     ? await readWorkspaceMessagePage(context, after, limit)
-    : await readMessagePage(context, after, limit, access.kind === 'client' ? context.actor.userId : undefined);
+    : await readMessagePage(context, after, limit, context.actor.userId);
   // Reading/management and each reply mode are independent. These are current
   // UI hints, not credentials; every subsequent mutation rechecks its own grant.
   const internal = access.kind !== 'client';

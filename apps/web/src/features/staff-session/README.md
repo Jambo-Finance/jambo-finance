@@ -53,6 +53,10 @@ The controller and callbacks are client-side objects, not Server Component props
 - A BroadcastChannel carries only an empty `changed` hint. Peers perform their own
   server read; the hint cannot select a session, renew activity or grant access.
   The change is published synchronously before Auth-driven panel cleanup.
+- Staff Workspace opts out of window-focus-only reads and routine activity
+  broadcasts. Hidden-tab return, local expiry, explicit Keep working, lock and
+  Auth changes still reconcile through the server. Other hosts retain their
+  configured focus and activity behavior.
 - `labels.ts` supplies the isolated paired catalogs. No global provider or existing
   Auth catalog is changed. Swahili remains a draft pending native review.
 

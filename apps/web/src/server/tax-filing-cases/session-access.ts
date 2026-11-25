@@ -15,7 +15,11 @@ export const recheckTaxFilingCaseSessionAccess: TaxFilingCaseResourceAccess = as
 
 /** Keeps Auth's proof locked for one read; each checkpoint uses a fresh
  * database clock and rechecks the exact token and retained sign-in. */
-export const lockTaxFilingCaseStaffReadAccess: TaxFilingCaseStaffReadAccess = async (transaction, binding) => {
+export const lockTaxFilingCaseStaffReadAccess: TaxFilingCaseStaffReadAccess = async (transaction, binding, onInitialStatus) => {
   const guard = await lockResourceSessionAccess(transaction, binding, selectApplicationSessionPolicy);
-  return async () => { await guard.assertCurrent(); };
+  const assertCurrent = async () => { await guard.assertCurrent(); };
+  const initial = guard.initialStatus;
+  // Emit only at acquisition, never on the first later invocation of the guard.
+  if (initial?.reason === null && (initial.state === 'active' || initial.state === 'warning')) onInitialStatus?.(initial);
+  return assertCurrent;
 };

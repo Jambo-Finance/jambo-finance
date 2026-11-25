@@ -17,18 +17,20 @@ export async function handleCaseRequest(request: Request): Promise<Response> {
   try {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeCaseRequest();
-    const [{ assertCurrentSupportStaff }, { recheckTaxFilingCaseSessionAccess, lockTaxFilingCaseStaffReadAccess }] = await Promise.all([
-      import('../staff-session/support-eligibility'), import('./session-access'),
+    const origin = new URL(admitted.url).origin;
+    const session = await import('./session-access');
+    const lockStaffReadAccess = session.lockTaxFilingCaseStaffReadAccess;
+    if (url.pathname === listPath) {
+      const { createCaseListRequestHandler } = await import('./list-handler');
+      return await createCaseListRequestHandler({ origin, lockStaffReadAccess })(admitted);
+    }
+    const [{ createCaseConversationRequestHandler }, { assertCurrentSupportStaff }] = await Promise.all([
+      import('./conversation-handler'), import('../staff-session/support-eligibility'),
     ]);
-    const options = {
-      origin: new URL(admitted.url).origin,
-      assertResourceAccess: assertCurrentSupportStaff,
-      recheckResourceAccess: recheckTaxFilingCaseSessionAccess,
-    };
-    const handle = url.pathname === conversationPath
-      ? (await import('./conversation-handler')).createCaseConversationRequestHandler({ ...options, lockStaffReadAccess: lockTaxFilingCaseStaffReadAccess })
-      : (await import('./list-handler')).createCaseListRequestHandler(options);
-    return await handle(admitted);
+    return await createCaseConversationRequestHandler({
+      origin, lockStaffReadAccess, assertResourceAccess: assertCurrentSupportStaff,
+      recheckResourceAccess: session.recheckTaxFilingCaseSessionAccess,
+    })(admitted);
   } catch {
     return Response.json({ code: 'UNAVAILABLE' }, { status: 503, headers: {
       'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',

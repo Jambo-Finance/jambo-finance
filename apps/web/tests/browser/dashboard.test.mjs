@@ -315,8 +315,7 @@ describe('Dashboard session recovery', () => {
       '@/localization/navigation': navigation, '../authentication/flow-provider': {}, '../authentication/authentication-flow': {},
       '../authentication/use-session-redirect': { useSessionRedirect() {} }, '../authentication/reauthentication-dialog': {},
       '../authentication/continuation': { authenticationContinuationForPathname: () => '/dashboard',
-        defaultAuthenticationContinuation: '/dashboard', sessionRecoveryContinuation: href => href,
-        withAuthenticationContinuation: href => href, withClientRecovery: href => href },
+        defaultAuthenticationContinuation: '/dashboard', withAuthenticationContinuation: href => href, withClientRecovery: href => href },
       '../authentication/client-session-recovery': {},
       '../client-dashboard/dashboard': { ClientDashboardSkeleton: () => null }, '../client-dashboard/labels': { dashboardLabels },
       '../client-dashboard/navigation': { ...workspace, ClientAccountNavigation: () => null },
@@ -470,6 +469,7 @@ function dashboardServerFixture(admitted, { initialLock, finalLock, finalStatus 
       if (draftFailure) { aborted = true; throw new Error('Draft query failed.'); }
       return admitted.drafts;
     } },
+    '../tax-filing-cases/intake-guided': { createQuestionsOnlyGuidedIntakeAdapter: () => undefined },
     './current-session': { resolveCurrentSession: async () => admitted.profile.viewer },
     './own-account': loadAccountService({
       'server-only': {}, 'better-auth/api': { APIError, isAPIError }, 'drizzle-orm': require('drizzle-orm'),
@@ -530,6 +530,7 @@ async function dashboardFixtures() {
     'client-account/account-client',
     'client-account/intake-client',
     'client-account/intake-controller',
+    'client-account/intake-contracts',
     'client-dashboard/dashboard-client',
     'staff-session/controller',
     'staff-session/http-client',
@@ -579,34 +580,42 @@ async function dashboardFixtures() {
     return { taxFilingCaseId, taxYear: 2026, revision: 2, updatedAt: timestamp(),
       answers: { filingStatus: 'single', residenceState: null, dependentCount: 0 } };
   }
-  function confirmed(drafts) {
-    const profile = { viewer, session: sessionPolicy,
-      account: { id: userId, name: 'Synthetic dashboard user', email: 'dashboard@example.invalid', emailVerified: true },
+  function confirmed(drafts, binding = { viewer, session: sessionPolicy }) {
+    const currentViewer = { ...binding.viewer }, currentSession = { ...binding.session };
+    const profile = { viewer: currentViewer, session: currentSession,
+      account: { id: currentViewer.userId, name: 'Synthetic dashboard user', email: 'dashboard@example.invalid', emailVerified: true },
       security: { authenticator: 'verified', recoveryCodesSaved: true, hasPasskey: false } };
-    return { session: sessionPolicy, profile, drafts: { viewerUserId: userId, drafts: globalThis.structuredClone(drafts) }, staffAccess: false };
+    return { session: currentSession, profile,
+      drafts: { viewerUserId: currentViewer.userId, drafts: globalThis.structuredClone(drafts) }, staffAccess: false };
   }
   function fixture(t, options = {}) {
     const get = load();
     const { createClientAccountController } = get('client-account/controller');
     const { IntakeRequestError } = get('client-account/intake-client');
     const calls = { list: [], read: [], create: [], save: [] };
-    const requests = { dashboard: [], profile: [], status: [], lock: [] };
+    const requests = { dashboard: [], profile: [], status: [], activity: [], lock: [], admit: [] };
     const server = { drafts: options.drafts ?? [draft(caseA, 1), draft(caseB, 2)],
-      confirmed: () => confirmed(server.drafts),
+      viewer: { ...viewer }, session: { ...sessionPolicy }, staffAccess: false, records: new Map(),
     };
+    server.confirmed = () => ({ ...confirmed(server.drafts, server), staffAccess: server.staffAccess });
+    const selected = taxFilingCaseId => ({ viewerUserId: server.viewer.userId,
+      intake: globalThis.structuredClone(server.records.get(taxFilingCaseId) ?? intake(taxFilingCaseId)) });
     const controller = createClientAccountController({
       origin: 'https://dashboard.example.invalid',
       account: { async profile(signal) {
         requests.profile.push(signal);
-        return server.confirmed().profile;
+        return options.profile ? options.profile(signal, server, requests.profile.length) : server.confirmed().profile;
       } },
       ...(options.dashboard && { dashboard: { async read(signal) {
         requests.dashboard.push(signal);
         return options.dashboard({ requestNumber: requests.dashboard.length, signal, confirmed: server.confirmed });
       } } }),
       session: {
-        async status(signal) { requests.status.push(signal); return options.status ? options.status(signal) : sessionPolicy; },
-        async activity() { return sessionPolicy; },
+        async status(signal) { requests.status.push(signal); return options.status ? options.status(signal) : server.session; },
+        async activity(input, signal) {
+          requests.activity.push({ input, signal });
+          return options.activity ? options.activity(input, signal, server) : server.session;
+        },
         async lock(input, signal) {
           requests.lock.push({ input, signal });
           assert.ok(options.lock, 'Unexpected session lock');
@@ -615,24 +624,41 @@ async function dashboardFixtures() {
       },
       async signOut() { assert.fail('Unexpected sign-out'); },
       intake: {
+        async admit(input, signal) {
+          requests.admit.push({ input: globalThis.structuredClone(input), signal });
+          const admitted = server.confirmed();
+          const exact = input.open.exactTaxFilingCaseId;
+          const chosen = exact ?? input.open.preferredTaxFilingCaseId
+            ?? (server.drafts.length === 1 ? server.drafts[0].taxFilingCaseId : null);
+          const found = chosen && server.drafts.some(row => row.taxFilingCaseId === chosen);
+          const draft = found ? { kind: 'selected', ...selected(chosen) }
+            : exact ? { kind: 'unavailable', code: 'FORBIDDEN' }
+              : { kind: 'chooser', viewerUserId: server.viewer.userId, drafts: globalThis.structuredClone(server.drafts) };
+          const result = { session: admitted.session, profile: admitted.profile, draft };
+          return options.admit ? options.admit(input, signal, result, server) : result;
+        },
         async list(input) {
           calls.list.push(input);
-          return { viewerUserId: userId, drafts: globalThis.structuredClone(server.drafts) };
+          return { viewerUserId: server.viewer.userId, drafts: globalThis.structuredClone(server.drafts) };
         },
         async read(input, signal) {
           calls.read.push({ input, signal });
-          if (options.read) return options.read(input, signal);
-          return { viewerUserId: userId, intake: intake(input.taxFilingCaseId) };
+          if (options.read) return options.read(input, signal, server);
+          return selected(input.taxFilingCaseId);
         },
         async createOrResume(input) {
           calls.create.push(input);
           assert.ok(options.create, 'Dashboard opening must not create a draft');
-          return options.create(input, server, IntakeRequestError);
+          const result = await options.create(input, server, IntakeRequestError);
+          if (result?.intake) server.records.set(result.intake.taxFilingCaseId, globalThis.structuredClone(result.intake));
+          return result;
         },
         async save(input) {
           calls.save.push(input);
           assert.ok(options.save, 'Unexpected save');
-          return options.save(input, IntakeRequestError);
+          const result = await options.save(input, IntakeRequestError);
+          if (result?.intake) server.records.set(result.intake.taxFilingCaseId, globalThis.structuredClone(result.intake));
+          return result;
         },
       },
     });
@@ -646,11 +672,11 @@ async function dashboardFixtures() {
     assert.equal(controller.getSnapshot().phase, 'active');
   }
   function loadClient(fetch) { return load(fetch)('client-dashboard/dashboard-client').createDashboardClient(); }
-  return { load, loadClient, confirmed, draft, caseA, caseB, userId, fixture, ready, intake, sessionPolicy };
+  return { load, loadClient, confirmed, draft, caseA, caseB, userId, fixture, ready, intake, sessionPolicy, timestamp };
 }
 
 describe('Dashboard draft actions', () => {
-  const { load, draft, caseA, caseB, userId, fixture, ready, intake } = fixtures;
+  const { load, draft, caseA, caseB, userId, fixture, ready, intake, timestamp } = fixtures;
 
   test('the Resume service checks access after both row locks and again before returning the draft', async () => {
     const require = createRequire(import.meta.url);
@@ -692,7 +718,14 @@ describe('Dashboard draft actions', () => {
         'server-only': {}, 'node:crypto': require('node:crypto'), 'better-auth/api': { APIError, isAPIError },
         'drizzle-orm': require('drizzle-orm'), '../../database/audit-events': {},
         '../../database/authentication': { user: accountTable }, '../../database/tax-filing-case-intake': { taxFilingCaseIntake: intakeTable },
+        '../../database/tax-filing-case-guided-intake': {}, '../../database/tax-filing-case-intake-versions': {},
+        '../../database/tax-filing-case-intake-submissions': {},
         '../../database/tax-filing-cases': { taxFilingCase: caseTable, taxFilingCaseClientAccess: membershipTable },
+        '../../features/client-account/intake-contracts': load()('client-account/intake-contracts'),
+        '../../features/client-account/intake-review-model': {},
+        './intake-guided': { isQuestionsOnlyGuidedIntakeAdapter: () => false,
+          mockIntakeReview: guided => { assert.equal(guided, undefined); return undefined; } },
+        './intake-versions': {},
         '../authentication/account-session-policy': { selectAccountSessionPolicy: async () => 'client' },
         '../authentication/current-session': { resolveCurrentSession: async () => binding },
         '../authentication/session-access': { async lockDashboardSessionAccess() {
@@ -707,7 +740,7 @@ describe('Dashboard draft actions', () => {
       else await assert.rejects(read, { statusCode: 403 });
       const throughCase = ['access', 'case lock', 'access and ownership'];
       const throughIntake = [...throughCase, 'intake lock', 'access and ownership'];
-      const expected = denyAt === 2 ? throughCase : denyAt === 3 ? throughIntake : [...throughIntake, 'access'];
+      const expected = denyAt === 2 ? throughCase : denyAt === 3 ? throughIntake : [...throughIntake, 'access and ownership'];
       assert.deepEqual(events, expected);
     }
   });
@@ -761,42 +794,174 @@ describe('Dashboard draft actions', () => {
   });
 
   test('Resume reads the chosen case once and restores focus to the same row on return', async t => {
-    const { controller, calls } = fixture(t);
-    await ready(controller);
-    assert.equal(await controller.openDashboardIntake(caseB), caseB);
-    assert.deepEqual(calls.read.map(call => call.input), [{ taxFilingCaseId: caseB }]);
-    assert.equal(controller.intake.getSnapshot().phase, 'summary');
-    assert.equal(controller.intake.getSnapshot().intake, null);
-    controller.setIntakeView('intake', caseB);
-    assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, caseB);
-    assert.equal(controller.intake.getSnapshot().answers.dependentCount, 0);
-    assert.equal(calls.list.length, 1);
-    assert.equal(calls.read.length, 1);
-    assert.equal(calls.create.length, 0);
-    assert.equal(controller.takeDashboardIntakeEntry(), true);
-    assert.equal(controller.takeDashboardIntakeEntry(), false);
-
-    controller.intake.edit({ dependentCount: 3 });
-    controller.intake.discardUnsavedAnswers();
-    assert.equal(controller.intake.getSnapshot().answers.dependentCount, 0);
-    assert.equal(controller.intake.getSnapshot().hasUnsavedWork, false);
-    controller.setIntakeView('dashboard');
-    await setImmediate();
-    assert.equal(controller.takeDashboardIntakeReturn(), caseB);
-    assert.equal(controller.takeDashboardIntakeReturn(), null);
-    assert.deepEqual(calls.list, [{ includeProgress: true }, { includeProgress: true }]);
-    assert.equal(calls.save.length, 0);
+    for (const routeFirst of [false, true]) for (const trusted of [false, true]) {
+      const gate = Promise.withResolvers(), routes = [];
+      const { controller, calls, requests } = fixture(t, { read: () => gate.promise });
+      await ready(controller);
+      const result = { viewerUserId: userId, intake: { ...intake(caseB), questionnaireMode: 'questions-only',
+        documentReceipts: [], answers: { ...intake(caseB).answers, guided: { questionnaireVersion: 2 } } },
+        documents: { viewerUserId: userId, taxFilingCaseId: caseB, revision: 2,
+          actor: 'primary', onBehalfAllowed: false, items: [], failedUpload: null } };
+      const gesture = trusted ? controller.recordActivity(false, caseB) : null;
+      assert.equal(typeof gesture, trusted ? 'number' : 'object');
+      const opening = controller.openDashboardIntake(caseB, id => routes.push(id));
+      if (trusted) controller.cancelDashboardResumeActivity(gesture);
+      if (trusted) {
+        controller.recordActivity(false); // A second press can target the now-disabled Resume action.
+        controller.recordActivity(true); // Ordinary input cannot restart the same overlap.
+      }
+      assert.equal(requests.activity.length, 0, 'An actual read retains its genuine renewal until it settles.');
+      assert.deepEqual(routes, [caseB]);
+      assert.deepEqual(calls.read.map(call => call.input), [{ taxFilingCaseId: caseB }]);
+      assert.equal(controller.intake.getSnapshot().busy, true);
+      assert.deepEqual([controller.intake.getSnapshot().intake, controller.intake.getSnapshot().answers,
+        controller.intake.getSnapshot().documents], [null, null, null]);
+      if (routeFirst) {
+        controller.setIntakeView('intake', caseB);
+        assert.equal(calls.read[0].signal.aborted, false);
+        assert.equal(controller.takeDashboardIntakeEntry(), false);
+      }
+      gate.resolve(result);
+      assert.equal(await opening, caseB);
+      if (!routeFirst) {
+        assert.equal(controller.intake.getSnapshot().phase, 'summary');
+        assert.deepEqual([controller.intake.getSnapshot().answers, controller.intake.getSnapshot().documents], [null, null]);
+        controller.setIntakeView('intake', caseB);
+      }
+      assert.equal(controller.intake.getSnapshot().phase, 'editing');
+      assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, caseB);
+      assert.equal(controller.intake.getSnapshot().answers.dependentCount, 0);
+      assert.deepEqual(controller.intake.getSnapshot().documents, result.documents);
+      assert.equal(calls.read.length, 1);
+      assert.equal(requests.admit.length, 0, 'A matching pending or completed handoff needs no second admission.');
+      assert.equal(calls.create.length, 0);
+      assert.equal(requests.activity.length, trusted ? 1 : 0, 'Programmatic Resume creates no activity; a genuine activation renews once.');
+      assert.equal(controller.takeDashboardIntakeEntry(), true);
+      assert.equal(controller.takeDashboardIntakeEntry(), false);
+      controller.setIntakeView('intake', caseB);
+      assert.equal(controller.takeDashboardIntakeEntry(), false);
+      controller.intake.edit({ dependentCount: 3 });
+      controller.intake.discardUnsavedAnswers();
+      assert.equal(controller.intake.getSnapshot().answers.dependentCount, 0);
+      assert.equal(controller.intake.getSnapshot().hasUnsavedWork, false);
+      controller.setIntakeView('dashboard');
+      await setImmediate();
+      assert.equal(controller.takeDashboardIntakeReturn(), caseB);
+      assert.equal(controller.takeDashboardIntakeReturn(), null);
+      assert.deepEqual(calls.list, [{ includeProgress: true }, { includeProgress: true }]);
+      assert.equal(calls.save.length, 0);
+    }
   });
 
-  test('opening feedback stays beside the selected draft during its read and route transition', async t => {
+  test('a failed known-case handoff offers explicit retry before or after route entry', async t => {
+    for (const routeFirst of [false, true]) {
+      const gate = Promise.withResolvers();
+      const { controller, calls, requests } = fixture(t, { read: () => gate.promise });
+      await ready(controller);
+      controller.recordActivity(false, caseB);
+      const opening = controller.openDashboardIntake(caseB, () => {});
+      if (routeFirst) controller.setIntakeView('intake', caseB);
+      gate.reject(new Error('Synthetic read failure'));
+      assert.equal(await opening, null);
+      if (!routeFirst) controller.setIntakeView('intake', caseB);
+      const failed = controller.intake.getSnapshot();
+      assert.equal(failed.phase, 'unavailable');
+      assert.equal(failed.error, 'INTAKE_UNAVAILABLE');
+      assert.equal(failed.busy, false);
+      assert.deepEqual([failed.intake, failed.answers, failed.documents], [null, null, null]);
+      assert.equal(controller.takeDashboardIntakeEntry(), false);
+      assert.equal(calls.read.length, 1);
+      assert.equal(requests.activity.length, 1, 'A failed read still settles its genuine renewal once for the admitted viewer.');
+      assert.equal(requests.admit.length, 0, 'Failure must not silently restart the request.');
+      await controller.retryIntake();
+      await setImmediate();
+      assert.equal(requests.admit.length, 1);
+      assert.deepEqual(requests.admit[0].input, { open: { exactTaxFilingCaseId: caseB }, expectedViewerUserId: userId });
+      assert.equal(controller.intake.getSnapshot().phase, 'editing');
+      assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, caseB);
+      assert.equal(calls.read.length, 1);
+    }
+  });
+
+  test('the next explicit Resume replaces an unentered settled choice after canceled navigation', async t => {
+    for (const failed of [false, true]) {
+      const first = Promise.withResolvers(), second = Promise.withResolvers(), routes = [];
+      let reads = 0;
+      const { controller, calls, requests } = fixture(t, { read: () => ++reads === 1 ? first.promise : second.promise });
+      await ready(controller);
+      const old = controller.openDashboardIntake(caseA, id => routes.push(id));
+      if (failed) first.reject(new Error('Synthetic canceled-route failure'));
+      else first.resolve({ viewerUserId: userId, intake: intake(caseA) });
+      assert.equal(await old, failed ? null : caseA);
+      assert.equal(controller.intake.getSnapshot().phase, 'summary');
+      assert.equal(controller.intake.getSnapshot().intake, null);
+      const next = controller.openDashboardIntake(caseB, id => {
+        routes.push(id); controller.setIntakeView('intake', id);
+      });
+      assert.deepEqual(routes, [caseA, caseB]);
+      assert.equal(calls.read.length, 2);
+      assert.equal(controller.intake.getSnapshot().answers, null);
+      second.resolve({ viewerUserId: userId, intake: intake(caseB) });
+      assert.equal(await next, caseB);
+      assert.equal(controller.intake.getSnapshot().intake.taxFilingCaseId, caseB);
+      assert.equal(requests.admit.length, 0);
+      assert.equal(controller.takeDashboardIntakeEntry(), true);
+      assert.equal(controller.takeDashboardIntakeEntry(), false);
+    }
+  });
+
+  test('an older Resume cannot cross a changed epoch, sign-in group, policy or native session', async t => {
+    for (const change of ['epoch', 'group', 'policy', 'native-session', 'heartbeat-revision']) {
+      const gate = Promise.withResolvers();
+      const { controller, calls, requests, server } = fixture(t, { read: () => gate.promise });
+      await ready(controller);
+      controller.recordActivity(false, caseB);
+      const opening = controller.openDashboardIntake(caseB, id => controller.setIntakeView('intake', id));
+      if (change === 'epoch') await controller.refreshProfile();
+      else if (change === 'native-session') {
+        server.viewer = { ...server.viewer, sessionId: 'replacement-native-session' };
+        await controller.refreshProfile();
+      } else {
+        server.session = { ...server.session,
+          ...(change === 'group' ? { signInId: '33333333-3333-4333-8333-333333333333' } : {}),
+          ...(change === 'policy' ? { policy: 'staff', warningAt: timestamp(240_000), idleExpiresAt: timestamp(300_000) } : {}),
+          ...(change === 'heartbeat-revision' ? { revision: '44444444-4444-4444-8444-444444444444' } : {}) };
+        await controller.session.activity(true);
+      }
+      gate.resolve({ viewerUserId: userId, intake: { ...intake(caseB), answers: {
+        ...intake(caseB).answers, dependentCount: 9 } } });
+      const accepted = await opening;
+      await setImmediate();
+      assert.equal(calls.read.length, 1);
+      assert.equal(requests.activity.length, ['group', 'policy', 'heartbeat-revision'].includes(change) ? 1 : 0,
+        'An obsolete activation cannot renew a changed binding; a heartbeat revision keeps the ordinary throttle.');
+      if (change === 'native-session') {
+        assert.equal(accepted, null);
+        assertDashboardHidden(controller);
+        assert.equal(requests.admit.length, 0);
+        assert.equal(controller.takeDashboardIntakeEntry(), false);
+      } else if (change === 'heartbeat-revision') {
+        assert.equal(accepted, caseB);
+        assert.equal(controller.intake.getSnapshot().answers.dependentCount, 9);
+        assert.equal(requests.admit.length, 0);
+        assert.equal(controller.takeDashboardIntakeEntry(), true);
+        assert.equal(controller.takeDashboardIntakeEntry(), false);
+      } else {
+        assert.equal(accepted, null);
+        assert.equal(requests.admit.length, 1, 'The entered exact page needs a fresh bound admission.');
+        assert.equal(controller.intake.getSnapshot().phase, 'editing');
+        assert.equal(controller.intake.getSnapshot().answers.dependentCount, 0, 'Old answers cannot replace the fresh admission.');
+        assert.equal(controller.takeDashboardIntakeEntry(), false);
+      }
+    }
+  });
+
+  async function dashboardView(controller, initialLocale = 'sw') {
     const require = createRequire(import.meta.url);
-    let result = Promise.withResolvers();
-    const { controller, calls } = fixture(t, { read: () => result.promise });
-    await ready(controller);
     const dashboardLabels = Object.fromEntries(['en', 'sw'].map(locale => [locale,
       require(`../../message-catalogs/dashboard/${locale}.json`)]));
     const loadDashboard = await compileSource('features/client-dashboard/dashboard.tsx');
-    let selectedAction = null, navigating = false, locale = 'sw';
+    let selectedAction = null, navigating = false, locale = initialLocale;
     const paths = [];
     const { ClientDashboard } = loadDashboard({
       'react/jsx-runtime': require('react/jsx-runtime'),
@@ -806,7 +971,7 @@ describe('Dashboard draft actions', () => {
         useTransition: () => [navigating, work => { navigating = true; work(); }],
       },
       './filing-artwork': { FilingArtwork: 'filing-artwork' }, '@/components/controls/button': { Button: 'button' },
-      '@/localization/navigation': { useRouter: () => ({ push: path => paths.push(path) }) },
+      '@/localization/navigation': { Link: 'a', useRouter: () => ({ push: path => paths.push(path) }) },
       '../client-account/context': { useClientAccount: () => ({ controller, locale, state: controller.getSnapshot() }) },
       '../tax-filing-cases/case-reference': { shortCaseReference: id => id.slice(0, 8) },
       '../tax-filing-cases/client-conversation-link': { ClientConversationLink: 'filing-conversation-link' },
@@ -818,6 +983,16 @@ describe('Dashboard draft actions', () => {
       if (!node?.props) return [];
       return [...(match(node) ? [node] : []), ...elements(node.props.children, match)];
     }
+    return { ClientDashboard, elements, paths, dashboardLabels, setLocale: next => { locale = next; },
+      finishNavigation() { navigating = false; } };
+  }
+
+  test('opening feedback stays beside the selected draft during its read and route transition', async t => {
+    let result = Promise.withResolvers();
+    const { controller, calls } = fixture(t, { read: () => result.promise });
+    await ready(controller);
+    const { ClientDashboard, elements, paths, dashboardLabels, setLocale, finishNavigation } = await dashboardView(controller);
+
     function row(page, id) {
       const ownsCase = node => node.props['data-dashboard-draft'] === id;
       const [item] = elements(page, node => node.type === 'li' && elements(node, ownsCase).length === 1);
@@ -835,26 +1010,69 @@ describe('Dashboard draft actions', () => {
     assert.equal(row(pending, caseB).status, dashboardLabels.sw.access.opening);
     assert.equal(row(pending, caseB).button.disabled, true);
     assert.deepEqual(calls.read.map(call => call.input), [{ taxFilingCaseId: caseB }]);
+    assert.deepEqual(paths, ['/dashboard/tax-filing-cases/' + caseB + '/intake']);
 
     result.reject(new Error('Synthetic request failure'));
     await setImmediate();
+    finishNavigation(); // The transition was canceled; the user is still on Dashboard.
     const failed = ClientDashboard();
     assert.equal(row(failed, caseB).status, '');
     assert.equal(row(failed, caseB).button.disabled, false);
     assert.deepEqual(elements(failed, node => node.props.role === 'alert').map(node => node.props.children),
       [dashboardLabels.sw.access.openFailed]);
 
-    locale = 'en';
+    setLocale('en');
     result = Promise.withResolvers();
     row(ClientDashboard(), caseA).button.onClick();
     result.resolve({ viewerUserId: userId, intake: intake(caseA) });
     await setImmediate();
-    assert.deepEqual(paths, [`/dashboard/tax-filing-cases/${caseA}/intake`]);
+    assert.deepEqual(paths, ['/dashboard/tax-filing-cases/' + caseB + '/intake',
+      '/dashboard/tax-filing-cases/' + caseA + '/intake']);
     assert.equal(row(ClientDashboard(), caseA).status, dashboardLabels.en.access.opening);
     assert.equal(row(ClientDashboard(), caseB).status, '');
     controller.session.conceal();
     assert.equal(elements(ClientDashboard(), node => node.type === 'li').length, 0);
     assert.equal(elements(ClientDashboard(), node => node.type === 'filing-artwork').length, 0);
+  });
+
+  test('the filing summary links to its exact draft and opens it only after admission', async t => {
+    const result = Promise.withResolvers();
+    const { controller, calls, server } = fixture(t, { drafts: [], read: () => result.promise });
+    await ready(controller);
+    const { ClientDashboard, elements, paths, dashboardLabels } = await dashboardView(controller, 'en');
+    const summaryLink = () => elements(ClientDashboard(), node => node.type === 'a'
+      && node.props.className === 'dashboard-case-meta')[0];
+    assert.equal(summaryLink(), undefined);
+
+    server.drafts = [draft(caseA, 1)];
+    assert.equal(await controller.retryDashboardIntake(), true);
+    const link = summaryLink();
+    assert.equal(link.props.href, `/dashboard/tax-filing-cases/${caseA}/intake`);
+    assert.equal(link.props.prefetch, false);
+    assert.equal(link.props['data-dashboard-draft'], caseA);
+    assert.equal(link.props['aria-disabled'], undefined);
+    assert.equal(elements(link, node => node.props.className === 'sr-only')[0].props.children, dashboardLabels.en.drafts.resume);
+    assert.deepEqual(calls.read, []);
+
+    let prevented = 0;
+    const event = { preventDefault() { prevented++; } };
+    link.props.onNavigate(event);
+    assert.equal(prevented, 1);
+    assert.equal(summaryLink().props['aria-disabled'], true);
+    summaryLink().props.onNavigate(event);
+    assert.equal(prevented, 2);
+    const statuses = elements(ClientDashboard(), node => node.props.role === 'status');
+    assert.equal(statuses.filter(node => node.props.children === dashboardLabels.en.access.opening).length, 1);
+    assert.equal(statuses.find(node => node.props.children === dashboardLabels.en.access.opening).props.className, 'sr-only');
+    assert.deepEqual(calls.read.map(call => call.input), [{ taxFilingCaseId: caseA }]);
+    assert.deepEqual(paths, [link.props.href], 'The known route starts before its read completes.');
+
+    result.resolve({ viewerUserId: userId, intake: intake(caseA) });
+    await setImmediate();
+    assert.deepEqual(paths, [link.props.href]);
+    assert.equal(calls.create.length, 0);
+    controller.session.conceal();
+    assert.equal(summaryLink(), undefined);
   });
 
   test('filing artwork uses distinct prepared responsive sources and does not compete with the draft', async () => {
@@ -916,7 +1134,9 @@ describe('Dashboard draft actions', () => {
     });
     await ready(controller);
     assert.deepEqual(calls.create, []);
-    assert.equal(await controller.openDashboardIntake(), null);
+    const destinations = [];
+    assert.equal(await controller.openDashboardIntake(undefined, id => destinations.push(id)), null);
+    assert.deepEqual(destinations, [], 'Start does not guess its case route before acknowledgement.');
     const pending = controller.intake.getSnapshot();
     assert.equal(pending.phase, 'summary');
     assert.equal(pending.saveState, 'unconfirmed');
@@ -926,7 +1146,8 @@ describe('Dashboard draft actions', () => {
     assert.equal(controller.intake.getSnapshot().drafts[0].taxFilingCaseId, caseA);
     assert.equal(calls.create.length, 1);
     assert.equal(await controller.openDashboardIntake(caseA), null);
-    assert.equal(await controller.openDashboardIntake(), caseA);
+    assert.equal(await controller.openDashboardIntake(undefined, id => destinations.push(id)), caseA);
+    assert.deepEqual(destinations, [], 'The overlap hook does not change Start acknowledgement behavior.');
     assert.equal(calls.create.length, 2);
     assert.deepEqual(calls.create[0], calls.create[1]);
     controller.setIntakeView('intake', caseA);
@@ -944,7 +1165,9 @@ describe('Dashboard draft actions', () => {
       },
     });
     await ready(controller);
-    assert.equal(await controller.openDashboardIntake(), null);
+    const destinations = [];
+    assert.equal(await controller.openDashboardIntake(undefined, id => destinations.push(id)), null);
+    assert.deepEqual(destinations, []);
     assert.equal(controller.intake.getSnapshot().phase, 'summary');
     assert.equal(controller.intake.getSnapshot().pendingOperation, null);
     assert.equal(controller.intake.getSnapshot().drafts.length, 2);
@@ -954,21 +1177,44 @@ describe('Dashboard draft actions', () => {
   });
 
   test('concealment aborts a selected read and suppresses a late result and focus intent', async t => {
-    const gate = Promise.withResolvers();
-    const { controller, calls } = fixture(t, { read: () => gate.promise });
-    await ready(controller);
-    const opening = controller.openDashboardIntake(caseB);
-    assert.equal(controller.intake.getSnapshot().busy, true);
-    assert.equal(controller.intake.getSnapshot().drafts.length, 2);
-    controller.session.conceal();
-    assert.equal(calls.read[0].signal.aborted, true);
-    gate.resolve({ viewerUserId: userId, intake: intake(caseB) });
-    assert.equal(await opening, null);
-    assert.equal(controller.intake.getSnapshot().phase, 'concealed');
-    assert.equal(controller.intake.getSnapshot().intake, null);
-    assert.deepEqual(controller.intake.getSnapshot().drafts, []);
-    assert.equal(controller.takeDashboardIntakeEntry(), false);
-    assert.equal(controller.takeDashboardIntakeReturn(), null);
+    for (const back of [false, true]) for (const rejection of [false, true]) {
+      const gate = Promise.withResolvers();
+      const { controller, calls, requests } = fixture(t, {
+        read: () => gate.promise, dashboard: ({ confirmed }) => confirmed(),
+      });
+      await ready(controller);
+      controller.recordActivity(false, caseB);
+      const opening = controller.openDashboardIntake(caseB, id => controller.setIntakeView('intake', id));
+      assert.equal(controller.intake.getSnapshot().busy, true);
+      assert.equal(controller.intake.getSnapshot().answers, null);
+      if (back) controller.setIntakeView('dashboard');
+      else controller.session.conceal();
+      assert.equal(calls.read[0].signal.aborted, true);
+      await setImmediate();
+      const afterAction = controller.intake.getSnapshot();
+      if (back) {
+        assert.equal(afterAction.phase, 'summary');
+        assert.equal(requests.dashboard.length, 2);
+      }
+      if (rejection) gate.reject(new Error('Synthetic late failure after abort'));
+      else gate.resolve({ viewerUserId: userId, intake: intake(caseB) });
+      assert.equal(await opening, null);
+      assert.equal(controller.intake.getSnapshot(), afterAction,
+        'An ignored abort cannot erase the newer page or restore private content.');
+      assert.equal(requests.activity.length, 0, 'Back and concealment discard the prior activation before its read settles.');
+      assert.deepEqual([afterAction.intake, afterAction.answers, afterAction.documents], [null, null, null]);
+      assert.equal(controller.takeDashboardIntakeEntry(), false);
+      if (back) {
+        assert.equal(controller.takeDashboardIntakeReturn(), caseB);
+        assert.equal(controller.takeDashboardIntakeReturn(), null);
+      } else {
+        assert.equal(afterAction.phase, 'concealed');
+        assert.deepEqual(afterAction.drafts, []);
+        assert.equal(controller.takeDashboardIntakeReturn(), null);
+      }
+      assert.equal(calls.read.length, 1);
+      assert.equal(requests.admit.length, 0);
+    }
   });
 
   test('ordinary discard and Dashboard foreground confirmation preserve an unconfirmed save for its case', async t => {
@@ -997,6 +1243,12 @@ describe('Dashboard draft actions', () => {
     assert.equal(calls.save.length, 1);
     assert.equal(controller.dashboardPendingSaveCaseId(), caseB);
     assert.equal(await controller.openDashboardIntake(caseA), null);
+    assert.equal(await controller.openDashboardIntake(caseB, () => {}), caseB);
+    // Canceling presentation and choosing another case must preserve the exact uncertain write.
+    assert.equal(await controller.openDashboardIntake(caseA), null);
+    assert.equal(controller.dashboardPendingSaveCaseId(), caseB);
+    assert.equal(controller.intake.getSnapshot().pendingOperation, 'save');
+    assert.equal(calls.save.length, 1);
     assert.equal(await controller.openDashboardIntake(caseB), caseB);
     controller.setIntakeView('intake', caseB);
     assert.equal(controller.intake.getSnapshot().answers.dependentCount, 3);

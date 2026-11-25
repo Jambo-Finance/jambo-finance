@@ -1,13 +1,18 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
 import { Skeleton } from '@/components/feedback/skeleton';
 import type { StaffQueue, Ticket, TicketList } from '@/features/general-support/contracts';
 import { createGeneralSupportClient, GeneralSupportRequestError } from '@/features/general-support/http-client';
 import { generalSupportLabels } from '@/features/general-support/labels';
+import { CaseReference } from '@/features/tax-filing-cases/case-reference';
+import type { ConversationLabels } from '@/features/tax-filing-cases/conversation-contracts';
+import { conversationLabels } from '@/features/tax-filing-cases/conversation-labels';
+import { conversationListLabels } from '@/features/tax-filing-cases/list-labels';
 import { Link } from '@/localization/navigation';
 import { useWorkspace } from './context';
+import { IntakeSpousePermissionsWorkPreview, IntakeSubmissionsWorkPreview } from './intake-submissions';
 
 const previewLimit = 3;
 const supportPath = '/staff/work/general-support';
@@ -82,5 +87,47 @@ export function GeneralSupportQueuePreview({ queue, showLoadingSkeleton = true }
         <Link className='workspace-link' href={`${supportPath}/${ticket.id}?queue=${queue}`}>{ticket.subject}</Link>
       </li>)}
     </ul> : <p className='workspace-muted'>{support.queue.empty}</p>}
+  </section>;
+}
+
+function CaseConversationsPreview() {
+  const { controller, locale, state, labels } = useWorkspace();
+  const { conversations } = controller;
+  const list = useSyncExternalStore(conversations.subscribe, conversations.getSnapshot, conversations.getSnapshot);
+  const admission = state.admission;
+  const allowed = state.phase === 'active' && state.reauthenticationKey === null && admission?.capabilities.caseConversations;
+  useEffect(() => { if (allowed) void controller.loadConversations(); }, [allowed, controller, state.epoch]);
+  if (!allowed) return null;
+  const caseLabels: ConversationLabels = conversationLabels[locale];
+  const listLabels = conversationListLabels[locale];
+  const ready = list.phase === 'ready' && list.viewerUserId === admission?.viewer.userId
+    && list.scope === (admission?.capabilities.manageCaseConversations ? 'manager' : 'staff');
+  const loading = list.phase === 'loading' || list.phase === 'idle' || list.phase === 'concealed';
+  return <section className='workspace-work-section' aria-busy={loading}>
+    <div className='workspace-work-section-heading'><h2>{labels.nav.caseConversations}</h2>
+      <Link className='workspace-link' href='/staff/work/conversations'>{labels.overview.viewConversations}</Link></div>
+    {loading ? <WorkRowsSkeleton /> : list.notice ? <p role='alert' className='workspace-error'>{listLabels.notices[list.notice]}</p>
+      : ready && (list.rows.length ? <ul className='workspace-work-rows'>{list.rows.slice(0, previewLimit).map(row =>
+        <li key={row.id} className='workspace-task'>
+          <Link className='workspace-link' href={`/staff/work/conversations/${encodeURIComponent(row.id)}`}>
+            {listLabels.taxYear} {row.taxYear} · <CaseReference value={row.id} />
+          </Link><span className='workspace-muted'>{caseLabels.workflowStates[row.workflowState] ?? caseLabels.unknownStatus}</span>
+        </li>)}</ul> : <p className='workspace-muted'>{listLabels.empty}</p>)}
+  </section>;
+}
+
+export function WorkspaceWorkPage() {
+  const { state, labels, locale } = useWorkspace();
+  const capabilities = state.admission?.capabilities;
+  return <section className='workspace-work' aria-labelledby='staff-work-title'>
+    <header className='workspace-work-heading'><h1 id='staff-work-title'>{labels.work.activeQueue}</h1></header>
+    {capabilities?.generalSupport && <section className='workspace-work-domain'>
+      <h2>{generalSupportLabels[locale].title}</h2>
+      <GeneralSupportQueuePreview queue={capabilities.manageGeneralSupport ? 'needsApproval' : 'myRequests'} />
+      <GeneralSupportQueuePreview queue='active' />
+    </section>}
+    {capabilities?.caseConversations && <CaseConversationsPreview />}
+    <IntakeSubmissionsWorkPreview noOtherQueues={!capabilities?.caseConversations && !capabilities?.generalSupport} />
+    <IntakeSpousePermissionsWorkPreview />
   </section>;
 }

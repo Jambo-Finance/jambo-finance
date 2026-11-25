@@ -7,14 +7,32 @@ function closeRequest(): Response {
   return new Response(null, { status: 404, headers: { 'Cache-Control': 'private, no-store' } });
 }
 
+async function createIntakeResponse(admitted: Request): Promise<Response> {
+  const { createIntakeRequestHandler } = await import('@/server/tax-filing-cases/intake-handler');
+  const fallbackGuided = process.env.JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED === 'true'
+    ? (await import('@/server/tax-filing-cases/intake-guided')).createQuestionsOnlyGuidedIntakeAdapter(process.env) : undefined;
+  const mockRuntime = process.env.JAMBO_INTAKE_MOCK_ENABLED === 'true' || process.env.JAMBO_INTAKE_MOCK_CASE_IDS !== undefined
+    ? await import('@/server/tax-filing-cases/intake-mock-runtime') : undefined;
+  const mock = process.env.JAMBO_INTAKE_MOCK_ENABLED === 'true'
+    ? await mockRuntime?.getIntakeMockRuntime() : undefined;
+  const guided = mock?.guided ?? fallbackGuided;
+  return await createIntakeRequestHandler({ origin: new URL(admitted.url).origin, ...(guided ? { guided } : {}),
+    ...(mock ? { mockCaseIds: mock.configuration.caseIds, fallbackGuided }
+      : { suspendedGuidedCaseIds: mockRuntime?.getConfiguredIntakeMockCaseIds() }) })(admitted);
+}
+
 async function handleRequest(request: Request): Promise<Response> {
+  const timing = process.env.NODE_ENV === 'development' ? { enteredAt: performance.now() } : undefined;
   const url = new URL(request.url);
   if (request.method !== 'POST' || url.pathname !== '/api/account/intake' || url.search || url.hash) return closeRequest();
   try {
     const admitted = validateResourceRequest(request);
     if (!admitted) return closeRequest();
-    const { createIntakeRequestHandler } = await import('@/server/tax-filing-cases/intake-handler');
-    return await createIntakeRequestHandler({ origin: new URL(admitted.url).origin })(admitted);
+    if (process.env.NODE_ENV === 'development') {
+      const { traceAuthRequest } = await import('@/server/authentication/database-trace');
+      return await traceAuthRequest('intake', () => createIntakeResponse(admitted), timing);
+    }
+    return await createIntakeResponse(admitted);
   } catch {
     return Response.json({ code: 'INTAKE_UNAVAILABLE' }, { status: 503, headers: {
       'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',

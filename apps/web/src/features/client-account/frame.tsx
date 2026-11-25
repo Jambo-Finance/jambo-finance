@@ -8,7 +8,8 @@ import { AuthenticationFlowProvider } from '../authentication/flow-provider';
 import { AuthenticationContent } from '../authentication/authentication-flow';
 import { useSessionRedirect } from '../authentication/use-session-redirect';
 import { ReauthenticationDialog } from '../authentication/reauthentication-dialog';
-import { authenticationContinuationForPathname, defaultAuthenticationContinuation, sessionRecoveryContinuation, withAuthenticationContinuation, withClientRecovery } from '../authentication/continuation';
+import { authenticationContinuationForPathname, defaultAuthenticationContinuation,
+  withAuthenticationContinuation, withClientRecovery } from '../authentication/continuation';
 import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { ClientDashboardSkeleton } from '../client-dashboard/dashboard';
 import { dashboardLabels } from '../client-dashboard/labels';
@@ -19,12 +20,12 @@ import { ClientSessionLockButton, StaffSessionPanel } from '../staff-session/ses
 import { ClientConversationSkeleton } from '../tax-filing-cases/client-conversation-skeleton';
 import { clientIntakePath, readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
 import { useClientAccount } from './context';
-import { AccountOverviewSkeleton, IntakePageSkeleton } from './page-skeletons';
+import { AccountOverviewSkeleton, IntakePageLoading } from './page-skeletons';
 import './account.css';
 import '../client-dashboard/shell.css';
 import '../authentication/screens.css';
 
-export function ClientAccountFrame({ children }: { children: ReactNode }) {
+export function ClientAccountFrame({ children, intakePresentation }: { children: ReactNode; intakePresentation?: 'guided' | 'questions-only' }) {
   const { controller, state, labels, locale, navigationLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
   const router = useRouter(), pathname = usePathname();
   const shell = useRef<HTMLDivElement>(null);
@@ -34,12 +35,65 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const content = useRef<HTMLDivElement>(null);
   const lastPathname = useRef(pathname);
   const [lastDashboardRows, setLastDashboardRows] = useState(0);
-  const [lastIntakeRows, setLastIntakeRows] = useState<number | null>(null);
+  const [lastIntakeWorkspace, setLastIntakeWorkspace] = useState(false);
   const reauthenticationKey = state.reauthenticationKey;
   const intake = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
   const session = useSyncExternalStore(controller.session.subscribe, controller.session.getSnapshot, controller.session.getServerSnapshot);
+  const resumeGesture = useRef<{ id: number; element: Element; pointerId?: number; key?: string } | null>(null);
+  const resumeGestureCleanup = useRef<{ timer: number; id: number } | undefined>(undefined);
   const recordActivity = useCallback((event: Event) => {
-    controller.recordActivity(event.target instanceof Element && Boolean(event.target.closest('[data-intake-activity]')));
+    if (!event.isTrusted) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const resume = target?.closest('[data-dashboard-draft]');
+    const input = event as PointerEvent | KeyboardEvent;
+    const modified = input.metaKey || input.ctrlKey || input.altKey || input.shiftKey;
+    const pointer = event.type === 'pointerdown' && !modified
+      && (event as PointerEvent).button === 0 && (event as PointerEvent).isPrimary !== false;
+    const key = event.type === 'keydown' ? (event as KeyboardEvent).key : undefined;
+    const activating = pointer || !modified && (key === 'Enter' || key === ' ' && resume?.tagName === 'BUTTON');
+    const caseId = activating && resume && !resume.matches(':disabled,[aria-disabled="true"]')
+      ? resume.getAttribute('data-dashboard-draft') ?? undefined : undefined;
+    const id = controller.recordActivity(Boolean(target?.closest('[data-intake-activity]')), caseId);
+    if (id !== null && resume) {
+      window.clearTimeout(resumeGestureCleanup.current?.timer);
+      resumeGestureCleanup.current = undefined;
+      resumeGesture.current = { id, element: resume,
+        ...(pointer ? { pointerId: (event as PointerEvent).pointerId } : { key }) };
+    }
+  }, [controller]);
+  useEffect(() => {
+    const complete = (event: Event) => {
+      const gesture = resumeGesture.current;
+      if (!gesture || !event.isTrusted) return;
+      const pointerEnd = (event.type === 'pointerup' || event.type === 'pointercancel')
+        && gesture.pointerId === (event as PointerEvent).pointerId;
+      const keyEnd = event.type === 'keyup' && gesture.key === (event as KeyboardEvent).key;
+      const focusEnd = event.type === 'focusout' && event.target === gesture.element;
+      const hidden = event.type === 'visibilitychange' && document.visibilityState !== 'visible';
+      if (!pointerEnd && !keyEnd && !focusEnd && event.type !== 'click' && !hidden) return;
+      resumeGesture.current = null;
+      window.clearTimeout(resumeGestureCleanup.current?.timer);
+      if (hidden) { controller.cancelDashboardResumeActivity(gesture.id, true); return; }
+      // Native click/Space activation finishes in this task. A declined or
+      // cancelled gesture releases next task; an actual read already owns it.
+      const cleanup = { id: gesture.id, timer: window.setTimeout(() => {
+        if (resumeGestureCleanup.current === cleanup) resumeGestureCleanup.current = undefined;
+        controller.cancelDashboardResumeActivity(gesture.id);
+      }, 0) };
+      resumeGestureCleanup.current = cleanup;
+    };
+    const events = ['pointerup', 'pointercancel', 'keyup', 'click', 'focusout', 'visibilitychange'];
+    for (const name of events) document.addEventListener(name, complete, { capture: true });
+    return () => {
+      for (const name of events) document.removeEventListener(name, complete, { capture: true });
+      const cleanup = resumeGestureCleanup.current;
+      window.clearTimeout(cleanup?.timer);
+      resumeGestureCleanup.current = undefined;
+      const gesture = resumeGesture.current;
+      resumeGesture.current = null;
+      if (gesture) controller.cancelDashboardResumeActivity(gesture.id, true);
+      if (cleanup) controller.cancelDashboardResumeActivity(cleanup.id, true);
+    };
   }, [controller]);
   const dashboardPage = pathname === '/dashboard';
   const dashboard = dashboardLabels[locale];
@@ -65,14 +119,12 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const loadingDashboard = dashboardPage && (checkingAccess || active && (intake.phase === 'concealed' || intake.phase === 'checking'));
   const dashboardProfile = active && dashboardPage && !loadingDashboard ? state.profile : null;
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
+  const guidedIntake = intakePage && (intakePresentation === 'guided' || intakePresentation === 'questions-only'
+    || intake.intake?.questionnaireMode === 'questions-only');
   // Keep structural row counts for skeleton geometry. Concealment removes
   // protected fields and actions from the document during readmission.
   if (dashboardProfile && intake.phase === 'summary' && lastDashboardRows !== intake.drafts.length) {
     setLastDashboardRows(intake.drafts.length);
-  }
-  if (active && intakePage && (intake.phase === 'editing' || intake.phase === 'selecting' && !intake.busy)) {
-    const rows = intake.phase === 'selecting' ? intake.drafts.length : null;
-    if (rows !== lastIntakeRows) setLastIntakeRows(rows);
   }
   const sessionProblem = session.phase === 'unavailable' ? labels.session.unavailable
     : session.phase === 'denied' ? labels.session.deniedBody : null;
@@ -82,9 +134,8 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   const showPageHeading = (active || checkingAccess || Boolean(accessProblem)) && (overviewPage || intakePage);
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
   const signInPath = '/sign-in?notice=session-ended';
-  const continuation = authenticationContinuationForPathname(pathname);
-  const fullSignInHref = intakePage || conversationPage ? withClientRecovery(signInPath)
-    : withAuthenticationContinuation(signInPath, continuation ? sessionRecoveryContinuation(continuation) : null);
+  const fullSignInHref = dashboardPage ? withAuthenticationContinuation(signInPath, defaultAuthenticationContinuation)
+    : withClientRecovery(signInPath);
   const rememberRecovery = useCallback(() => controller.rememberRecovery(pathname), [controller, pathname]);
   const newCaseSignInHref = useCallback(() => {
     // A fresh protected link has no earlier viewer to recover. The Case still
@@ -142,7 +193,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
   useLayoutEffect(() => {
     const frame = shell.current, page = main.current, toolbar = sessionToolbar.current;
     const masthead = frame?.querySelector('.account-masthead');
-    if (!conversationDetail || !frame || !page || !masthead) return;
+    if ((!conversationDetail && !intakePage) || !frame || !page || !masthead) return;
     const viewport = window.visualViewport;
     const phone = window.matchMedia('(max-width: 35rem)');
     let fullHeight = viewport?.height ?? window.innerHeight;
@@ -159,11 +210,12 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
         fullHeight = height;
         keyboard = false;
       }
-      const editing = conversationPage && document.activeElement?.matches('.client-conversation-composer textarea') === true;
+      const editing = document.activeElement?.matches(conversationPage ? '.client-conversation-composer textarea'
+        : '.guided-intake :is(textarea,input:not([type=checkbox],[type=radio],[type=file]))') === true;
       if (!zoomed && !keyboard && !editing) fullHeight = height;
-      keyboard = conversationPage && phone.matches && !zoomed && (keyboard || editing)
+      keyboard = (conversationPage || intakePage) && phone.matches && !zoomed && (keyboard || editing)
         && fullHeight - height >= 80;
-      frame.toggleAttribute('data-case-keyboard', keyboard);
+      frame.toggleAttribute('data-case-keyboard', conversationPage && keyboard);
       if (keyboard) frame.style.setProperty('--account-viewport-top', `${viewport?.offsetTop ?? 0}px`);
       else frame.style.removeProperty('--account-viewport-top');
       frame.style.setProperty('--account-viewport-height', `${height}px`);
@@ -173,26 +225,55 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
       const toolbarHeight = toolbar?.getClientRects().length ? toolbar.getBoundingClientRect().height
         + Number.parseFloat(getComputedStyle(toolbar).marginBlockEnd) : 0;
       const room = height - masthead.getBoundingClientRect().height - toolbarHeight - padding;
-      frame.toggleAttribute('data-conversation-in-flow', zoomed || room < (keyboard ? 18 : 16) * rem);
+      const scene = page.querySelector('.guided-intake-scene');
+      if (scene) frame.style.setProperty('--intake-scene-room', `${Math.max(0,
+        height - (scene.getBoundingClientRect().top + window.scrollY) - Number.parseFloat(pageStyle.paddingBlockEnd))}px`);
+      frame.toggleAttribute('data-conversation-in-flow', conversationDetail && (zoomed || room < (keyboard ? 18 : 16) * rem));
+      const workspace = frame.querySelector('[data-guided-workspace]');
+      const heightOf = (selector: string) => workspace?.querySelector(selector)?.getBoundingClientRect().height ?? 0;
+      const backHeight = page.querySelector('.account-back-link')?.getBoundingClientRect().height ?? 0;
+      const backRoom = pageStyle.display === 'grid' ? Math.max(0, backHeight - toolbarHeight) : backHeight;
+      const readingRoom = room - backRoom
+        - heightOf('.guided-intake-meta') - heightOf('.intake-review-heading, .guided-intake-card > .guided-intake-heading')
+        - heightOf('.intake-review-actions, .guided-intake-actions') - rem;
+      frame.toggleAttribute('data-intake-in-flow', Boolean(workspace) && (zoomed || keyboard || readingRoom < 10 * rem));
     };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(masthead);
+    observer.observe(frame);
     if (toolbar) observer.observe(toolbar);
+    // The step and review controls can mount after account admission. Measure
+    // their actual translated content, without creating a second viewport owner.
+    const watched = new Set<Element>();
+    const observeIntake = () => {
+      const question = page.querySelector('.guided-intake[data-guided-intake-step]');
+      if (question) setLastIntakeWorkspace(question.hasAttribute('data-guided-workspace'));
+      for (const element of watched) if (!element.isConnected) { observer.unobserve(element); watched.delete(element); }
+      for (const element of page.querySelectorAll('.guided-intake-heading,.intake-review-heading,.intake-review-actions,.guided-intake-actions')) {
+        if (!watched.has(element)) { watched.add(element); observer.observe(element); }
+      }
+      measure();
+    };
+    const contents = new MutationObserver(observeIntake);
+    if (intakePage) { observeIntake(); contents.observe(page, { childList: true, subtree: true }); }
     window.addEventListener('resize', measure);
     viewport?.addEventListener('resize', measure);
-    if (conversationPage) viewport?.addEventListener('scroll', measure);
+    if (conversationPage || intakePage) viewport?.addEventListener('scroll', measure);
     return () => {
       observer.disconnect();
+      contents.disconnect();
       window.removeEventListener('resize', measure);
       viewport?.removeEventListener('resize', measure);
       viewport?.removeEventListener('scroll', measure);
       frame.removeAttribute('data-case-keyboard');
       frame.removeAttribute('data-conversation-in-flow');
+      frame.removeAttribute('data-intake-in-flow');
       frame.style.removeProperty('--account-viewport-height');
       frame.style.removeProperty('--account-viewport-top');
+      frame.style.removeProperty('--intake-scene-room');
     };
-  }, [conversationDetail, conversationPage, showSessionToolbar]);
+  }, [conversationDetail, conversationPage, intakePage, showSessionToolbar]);
 
   useEffect(() => {
     const protectFocus = () => {
@@ -214,6 +295,13 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
       const shape = surface?.getBoundingClientRect();
       const meta = dashboardPage ? slot.querySelector('.client-dashboard .dashboard-case-meta')?.getBoundingClientRect() : null;
       slot.style.setProperty('--account-content-height', `${box.height}px`);
+      const question = slot.querySelector('.guided-intake[data-guided-intake-step]');
+      if (question) {
+        for (const [name, selector] of [['scene', '.guided-intake-scene'], ['card', '.guided-intake-card'], ['meta', '.guided-intake-meta']]) {
+          const shape = question.querySelector(selector)?.getBoundingClientRect();
+          if (shape) slot.style.setProperty(`--intake-${name}-height`, `${shape.height}px`);
+        }
+      }
       const passkeys = slot.querySelector('.passkey-manager');
       if (passkeys) slot.style.setProperty('--account-passkeys-height', `${passkeys.getBoundingClientRect().height}px`);
       if (shape) {
@@ -249,6 +337,7 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
     : supportPage ? 'support' : conversationPage ? 'conversation' : 'overview';
 
   return <div ref={shell} className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}
+    data-guided-intake={guidedIntake || undefined} data-intake-placeholder={guidedIntake && reserveContentHeight || undefined}
     data-conversation-detail={conversationDetail || undefined} data-case-conversation={conversationPage || undefined}>
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
     <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
@@ -307,9 +396,12 @@ export function ClientAccountFrame({ children }: { children: ReactNode }) {
             dashboardProfile.session.signInId, dashboardProfile.session.policy, state.staffAccess])}
           label={dashboard.navigation.staff} viewer={dashboardProfile.viewer} signInId={dashboardProfile.session.signInId}
           policy={dashboardProfile.session.policy} admittedStaff={state.staffAccess} beforeNavigate={confirmLeaving} />}
-        {reserveContentHeight && <div className='account-page-skeleton' data-account-skeleton={skeletonPage}>
+        {reserveContentHeight && <div className={intakePage && guidedIntake ? 'account-page-loading' : 'account-page-skeleton'}
+          data-account-loading={intakePage && guidedIntake ? 'intake' : undefined}
+          data-account-skeleton={intakePage && guidedIntake ? undefined : skeletonPage}>
           {dashboardPage ? <ClientDashboardSkeleton title={dashboard.title} description={dashboard.filing.firstBody} draftRows={lastDashboardRows} />
-            : intakePage ? <IntakePageSkeleton draftRows={lastIntakeRows} />
+            : intakePage ? <IntakePageLoading guided={guidedIntake}
+              workspace={lastIntakeWorkspace} label={intakeLabels.loading} />
             : supportPage ? <CustomerSupportSkeleton locale={locale} ticket={supportTicketPage} />
             : conversationPage ? <ClientConversationSkeleton locale={locale}
               lock={<ClientSessionLockButton label={labels.session.lockNow} disabled reserved />} />

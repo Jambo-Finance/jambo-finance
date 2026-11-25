@@ -26,7 +26,7 @@ const admitted = (phase: StaffSessionPhase) => phase === 'ready' || phase === 'w
 // It carries no account facts; each receiver reads its own server policy.
 export const sessionChangeChannel = 'jambo-finance.staff-session.changed';
 
-type SessionControllerOptions = { now?: () => number; onConceal?: () => void };
+type SessionControllerOptions = { now?: () => number; onConceal?: () => void; broadcastRoutineActivity?: boolean };
 
 /** Presentation only. Every protected request still needs current server policy. */
 function createSessionController(port: AccountSessionPort, options: SessionControllerOptions, acceptClient: boolean) {
@@ -134,8 +134,11 @@ function createSessionController(port: AccountSessionPort, options: SessionContr
     update({ busy: true });
     try {
       const value = await port.activity({ signInId: status.signInId, revision: status.revision }, signal);
-      if (started === epoch && !disposed) apply(value, requestedAt);
-      changed();
+      if (started === epoch && !disposed) {
+        apply(value, requestedAt);
+        if (force || options.broadcastRoutineActivity !== false || !admitted(state.phase)
+          || value.signInId !== status.signInId || value.policy !== status.policy) changed();
+      }
     } catch (error) {
       if (started !== epoch || disposed) return;
       const code = (error as { statusCode?: number })?.statusCode;

@@ -1,10 +1,10 @@
 'use client';
 
-import { useEffect, useRef, useSyncExternalStore, type FormEvent } from 'react';
+import { Fragment, useEffect, useRef, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { Button } from '@/components/controls/button';
 import { formatTimestamp } from '@/components/formatting/format-timestamp';
 import { usePathname } from '@/localization/navigation';
-import type { FilingStatus } from './intake-contracts';
+import { intakeFilingStatuses, type FilingStatus } from './intake-contracts';
 import { useClientAccount } from './context';
 import { residenceStates } from './residence-states';
 import { ClientIdentityPanel } from '../client-identity/panel';
@@ -12,10 +12,17 @@ import { FilingArtwork } from '../client-dashboard/filing-artwork';
 import { ClientConversationLink } from '../tax-filing-cases/client-conversation-link';
 import { clientConversationLabels } from '../tax-filing-cases/client-conversation-labels';
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
+import { GuidedIntake } from './guided-intake';
+import { IntakeDisclosure, IntakeDisclosureAction } from './intake-disclosures';
+import type { IntakeReviewClient } from './intake-client';
 
-const filingStatuses: FilingStatus[] = ['single', 'marriedFilingJointly', 'marriedFilingSeparately', 'headOfHousehold', 'qualifyingSurvivingSpouse'];
-
-export function ClientIntakePage({ showIdentityReview = false }: { showIdentityReview?: boolean }) {
+export function ClientIntakePage({ showIdentityReview = false, documentStep, guidedCaseId, reviewClient, practiceChecks }: {
+  showIdentityReview?: boolean;
+  documentStep?: ReactNode;
+  guidedCaseId?: string;
+  reviewClient?: IntakeReviewClient;
+  practiceChecks?: { complete(signal: AbortSignal): Promise<void> };
+}) {
   const { controller, state: account, intakeLabels: labels, locale } = useClientAccount();
   const pathname = usePathname();
   const state = useSyncExternalStore(controller.intake.subscribe, controller.intake.getSnapshot, controller.intake.getServerSnapshot);
@@ -41,6 +48,16 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
   if (account.phase !== 'active' || !account.profile) return null;
   if (state.phase === 'concealed' || state.phase === 'summary' || state.phase === 'checking'
     || state.phase === 'selecting' && state.busy) return null;
+  const questionsOnly = state.intake?.questionnaireMode === 'questions-only';
+  const guidedId = guidedCaseId ?? (questionsOnly ? state.intake?.taxFilingCaseId : undefined);
+  if (guidedId && state.phase === 'editing') {
+    const viewer = account.profile.viewer;
+    if (state.viewerUserId !== viewer.userId || state.intake?.taxFilingCaseId !== guidedId || !state.answers) return null;
+    return <GuidedIntake key={`${viewer.userId}:${viewer.sessionId}:${guidedId}`}
+      state={{ ...state, intake: state.intake, answers: state.answers }} documents={documentStep}
+      questionnaireMode={questionsOnly ? 'questions-only' : undefined}
+      reviewClient={reviewClient} practiceChecks={practiceChecks} />;
+  }
   const uncertain = state.saveState === 'unconfirmed';
   const saving = state.saveState === 'saving';
   const conflict = state.saveState === 'conflict';
@@ -86,6 +103,15 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
         <p id='intake-conversation-hint'>{clientConversationLabels[locale].openConversationHint}</p>
       </div>}
       {state.phase === 'editing' && state.intake && state.answers && <form className='account-intake-form' data-intake-activity onSubmit={submit}>
+        {reviewClient?.upgradeConfiguredVersions && <IntakeDisclosure className='guided-intake-notes' data-guided-upgrade open>
+          <summary><span>{labels.Questions.updateAvailable}</span><IntakeDisclosureAction locale={locale} /></summary>
+          <p>{labels.Questions.updateHint}</p>
+          <Button type='button' data-guided-upgrade-action disabled={state.busy || conflict || state.dirty
+            || uncertain && state.pendingOperation !== 'upgrade' || !state.answers.filingStatus || !state.answers.residenceState}
+            onClick={() => void current.upgradeConfiguredVersions(reviewClient.upgradeConfiguredVersions!)}>
+            {uncertain ? labels.retry : labels.Questions.updateAction}
+          </Button>
+        </IntakeDisclosure>}
         <p>{labels.draftOnly}</p>
         <fieldset disabled={disabled}>
           <div className='account-intake-field'><label htmlFor='intake-tax-year'>{labels.fields.taxYear}</label>
@@ -94,7 +120,7 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
             <select id='intake-filing-status' ref={firstAnswer} value={state.answers.filingStatus ?? ''}
               onChange={event => current.edit({ filingStatus: event.target.value === '' ? null : event.target.value as FilingStatus })}>
               <option value=''>{labels.unanswered}</option>
-              {filingStatuses.map(status => <option key={status} value={status}>{labels.filingStatuses[status]}</option>)}
+              {intakeFilingStatuses.map(status => <option key={status} value={status}>{labels.filingStatuses[status]}</option>)}
             </select></div>
           <div className='account-intake-field'><label htmlFor='intake-residence-state'>{labels.fields.residenceState}</label>
             <select id='intake-residence-state' value={state.answers.residenceState ?? ''}
@@ -119,11 +145,15 @@ export function ClientIntakePage({ showIdentityReview = false }: { showIdentityR
             if (window.confirm(labels.leaveWarning)) { focusRequested.current = true; void current.reload(); }
           }}>{labels.reload}</Button>}
         </div>
-        <div className='intake-documents-notice'>
+        {!documentStep && <div className='intake-documents-notice'>
           <p>{labels.documentsUnavailable}</p>
           <FilingArtwork stage='documents' />
-        </div>
+        </div>}
       </form>}
+      {state.phase === 'editing' && state.intake && documentStep
+        && <Fragment key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}>
+          {documentStep}
+        </Fragment>}
       {state.phase === 'editing' && state.intake && showIdentityReview
         && <ClientIdentityPanel key={`${account.profile.viewer.userId}:${account.profile.viewer.sessionId}:${state.intake.taxFilingCaseId}`}
           viewerUserId={account.profile.viewer.userId} taxFilingCaseId={state.intake.taxFilingCaseId}

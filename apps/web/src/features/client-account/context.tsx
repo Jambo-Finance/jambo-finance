@@ -6,6 +6,7 @@ import type { AccountSettingsLabels } from '../account-settings/sections';
 import type { AuthenticationMessages } from '../authentication/messages';
 import { createDashboardClient } from '../client-dashboard/dashboard-client';
 import { createClientAccountController, type ClientAccountController } from './controller';
+import { createIntakeClient, type IntakeClient } from './intake-client';
 import type { ClientAccountLabels, IntakeLabels } from './labels';
 
 type AccountContext = {
@@ -20,8 +21,12 @@ type AccountContext = {
 };
 const Context = createContext<AccountContext | null>(null);
 
-export function ClientAccountProvider({ children, ...options }: Omit<AccountContext, 'controller'> & { children: ReactNode }) {
-  const [controller] = useState(() => createClientAccountController({ origin: options.origin, dashboard: createDashboardClient() }));
+export function ClientAccountProvider({ children, intake, ...options }: Omit<AccountContext, 'controller'> & {
+  children: ReactNode;
+  intake?: IntakeClient;
+}) {
+  const [controller] = useState(() => createClientAccountController({ origin: options.origin, dashboard: createDashboardClient(),
+    intake: intake ?? createIntakeClient('/api/account/intake', { allowGuidedAnswers: true }) }));
   useEffect(() => () => {
     // Conceal rather than permanently disposing a retained Strict Mode instance.
     // Browser listeners belong to the session panel and are removed by it.

@@ -35,6 +35,32 @@
   .client-account-navigation {
     order: 1;
     flex-basis: 100%;
+    flex-wrap: nowrap;
+    max-inline-size: 100%;
+    gap: clamp(.25rem, 1.5vw, .75rem);
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: thin;
+    scroll-padding-inline: .25rem;
+    padding: .25rem;
+  }
+
+  .client-account-navigation a {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    font-size: .875rem;
+    justify-content: center;
+  }
+
+  .client-account .client-account-navigation a:focus-visible { outline-offset: 1px; }
+}
+
+@media (max-width: 42rem) {
+  .client-account-navigation {
+    flex-basis: calc(100% + 1.5rem);
+    max-inline-size: calc(100% + 1.5rem);
+    margin-inline: -.75rem;
+    gap: .25rem;
   }
 }
 

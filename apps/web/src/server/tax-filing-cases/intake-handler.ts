@@ -1,23 +1,30 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
-import type { IntakeErrorCode, IntakeOperation } from '../../features/client-account/intake-contracts';
+import type { IntakeErrorCode } from '../../features/client-account/intake-contracts';
+import { guidedIntakeMaximumBytes } from '../../features/client-account/intake-contracts';
 import { isSameOriginRequest, privateJson } from '../authentication/session-policy-handler';
 import { admitOwnIntake } from './intake-admission';
-import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnIntake, saveOwnIntake } from './intake';
+import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnIntake, recordOwnIntakeUpload, reviewOwnGuidedIntake, saveOwnIntake, sendOwnGuidedIntake, upgradeOwnConfiguredIntakeVersions } from './intake';
+import { isQuestionsOnlyGuidedIntakeAdapter, mockIntakeDocuments, mockIntakeReview, type GuidedIntakeAdapter } from './intake-guided';
 import { readRequestBody } from './request';
+import type { LocalIntakeVersionsAdapter } from './intake-versions';
 
-const maximumBodyBytes = 2_048;
 const operations = { list: listOwnIntakeDrafts, admit: admitOwnIntake, open: openOwnIntake, read: readOwnIntake,
-  'create-or-resume': createOrResumeOwnIntake, save: saveOwnIntake };
+  'create-or-resume': createOrResumeOwnIntake, 'upgrade-configured-versions': upgradeOwnConfiguredIntakeVersions, save: saveOwnIntake };
 const conflictCodes: readonly IntakeErrorCode[] = ['INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED'];
 const failure = (code: IntakeErrorCode, status: number) => privateJson({ code }, status);
 
 /** The mounted route admits the configured public origin before importing this
  * private transport. Services own every native-identity and resource decision. */
-export function createIntakeRequestHandler(options: { origin: string }) {
+export function createIntakeRequestHandler(options: { origin: string; guided?: GuidedIntakeAdapter; intakeVersions?: LocalIntakeVersionsAdapter;
+  mockCaseIds?: readonly string[]; fallbackGuided?: GuidedIntakeAdapter; suspendedGuidedCaseIds?: readonly string[] }) {
   const location = new URL(options.origin);
   if (location.origin !== options.origin || !['http:', 'https:'].includes(location.protocol)) throw new Error('An exact origin is required.');
+  const maximumBodyBytes = options.guided || options.suspendedGuidedCaseIds?.length ? guidedIntakeMaximumBytes : 2_048;
+  const reviewOperations = options.guided && (!isQuestionsOnlyGuidedIntakeAdapter(options.guided) || mockIntakeReview(options.guided))
+    ? { review: reviewOwnGuidedIntake, 'send-review': sendOwnGuidedIntake } : {};
+  const uploadOperations = mockIntakeDocuments(options.guided) ? { 'record-upload': recordOwnIntakeUpload } : {};
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (!isSameOriginRequest(request, location)) return failure('FORBIDDEN', 403);
@@ -33,13 +40,32 @@ export function createIntakeRequestHandler(options: { origin: string }) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return failure('INVALID_REQUEST', 400);
     const payload = value as Record<string, unknown>;
     if (Object.keys(payload).length !== 2 || !Object.hasOwn(payload, 'operation') || !Object.hasOwn(payload, 'input')
-      || typeof payload.operation !== 'string' || !Object.hasOwn(operations, payload.operation)) return failure('INVALID_REQUEST', 400);
+      || typeof payload.operation !== 'string') return failure('INVALID_REQUEST', 400);
     try {
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
+      const caseId = payload.input && typeof payload.input === 'object' && 'taxFilingCaseId' in payload.input
+        ? (payload.input as { taxFilingCaseId?: unknown }).taxFilingCaseId : undefined;
+      if (typeof caseId === 'string' && options.suspendedGuidedCaseIds?.includes(caseId)) {
+        await readOwnIntake(headers, { taxFilingCaseId: caseId }, {
+          ...(options.guided ? { guided: options.guided } : {}), suspendedGuidedCaseIds: options.suspendedGuidedCaseIds,
+        });
+        return failure('INTAKE_UNAVAILABLE', 503);
+      }
+      if (!Object.hasOwn(operations, payload.operation) && !Object.hasOwn(reviewOperations, payload.operation)
+        && !Object.hasOwn(uploadOperations, payload.operation)) return failure('INVALID_REQUEST', 400);
+      const guided = options.mockCaseIds && (typeof caseId !== 'string' || !options.mockCaseIds.includes(caseId))
+        ? options.fallbackGuided : options.guided;
+      const policy = { ...(guided ? { guided } : {}),
+        ...(options.suspendedGuidedCaseIds ? { suspendedGuidedCaseIds: options.suspendedGuidedCaseIds } : {}),
+        ...(options.intakeVersions ? { intakeVersions: options.intakeVersions } : {}) };
       const result = payload.operation === 'admit'
-        ? await admitOwnIntake(headers, payload.input, request.signal)
-        : await operations[payload.operation as IntakeOperation](headers, payload.input);
+        ? await admitOwnIntake(headers, payload.input, request.signal, options.guided, options.suspendedGuidedCaseIds)
+        : payload.operation === 'review' || payload.operation === 'send-review'
+          ? await reviewOperations[payload.operation]!(headers, payload.input, policy)
+          : payload.operation === 'record-upload'
+            ? await uploadOperations[payload.operation]!(headers, payload.input, policy)
+            : await operations[payload.operation as Exclude<keyof typeof operations, 'admit'>](headers, payload.input, policy);
       request.signal.throwIfAborted();
       return privateJson({ data: result });
     } catch (error) {

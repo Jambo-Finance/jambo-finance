@@ -1,0 +1,183 @@
+import 'server-only';
+
+import { createHash, randomUUID } from 'node:crypto';
+import { APIError } from 'better-auth/api';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
+import { user } from '../../database/authentication';
+import { taxFilingCase } from '../../database/tax-filing-cases';
+import { taxFilingCaseIntake } from '../../database/tax-filing-case-intake';
+import { taxFilingCaseIntakeReviewGrant } from '../../database/tax-filing-case-intake-submissions';
+import { taxFilingCaseIntakeSpousePermission as permission } from '../../database/tax-filing-case-intake-spouse-permissions';
+import type { IntakeRecord } from '../../features/client-account/intake-contracts';
+import { getGuidedDocumentRequirements, getJointSpouseBinding } from '../../features/client-account/intake-review-model';
+import { withWorkspaceActor, type WorkspaceContext } from '../staff-workspace/access';
+import { object, revision, text, uuid } from '../staff-workspace/validation';
+import { withOwnIntakeRead, type IntakePolicy } from './intake';
+import { readGuidedIntake } from './intake-guided';
+import { assertIntakeReviewGrant } from './intake-submissions';
+import { lockTaxFilingCase, type TaxFilingCaseTransaction } from './transactions';
+
+export type MockSpousePermissionPolicy = Readonly<{ mockCaseIds: readonly string[] }>;
+type PermissionRow = typeof permission.$inferSelect;
+export type MockSpousePermission = Readonly<{ id: string; decision: 'grant' | 'revoke'; sequence: number;
+  active: boolean; createdAt: string; reason: string }>;
+export type MockSpousePermissionRequest = Readonly<{ taxFilingCaseId: string; intakeRevision: number;
+  spousePersonId: string; spouseName: string; personBindingHash: string;
+  permission: MockSpousePermission | null; mode: 'mock-development' }>;
+const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+function forbidden(): never { throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' }); }
+function changed(): never { throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' }); }
+function invalid(): never { throw new APIError('BAD_REQUEST', { code: 'INVALID_REQUEST' }); }
+
+export function mockSpousePersonBinding(intake: IntakeRecord) {
+  const current = getJointSpouseBinding(intake);
+  return current ? { spousePersonId: current.spousePersonId, personBindingHash: digest(current.personBindingValue) } : null;
+}
+function primaryChannel(intake: IntakeRecord): boolean {
+  const joint = intake.answers.guided?.joint;
+  return intake.answers.filingStatus === 'marriedFilingJointly' && joint?.agreement === 'yes' && joint.uploadChoice === 'primary';
+}
+function chain(taxFilingCaseId: string, spousePersonId: string, granteeUserId: string) {
+  return and(eq(permission.taxFilingCaseId, taxFilingCaseId), eq(permission.spousePersonId, spousePersonId),
+    eq(permission.granteeUserId, granteeUserId));
+}
+async function latest(transaction: TaxFilingCaseTransaction, taxFilingCaseId: string, spousePersonId: string, granteeUserId: string) {
+  const [row] = await transaction.select().from(permission).where(chain(taxFilingCaseId, spousePersonId, granteeUserId))
+    .orderBy(desc(permission.sequence)).limit(1);
+  return row;
+}
+function project(row: PermissionRow | undefined, binding: NonNullable<ReturnType<typeof mockSpousePersonBinding>>, channel: boolean): MockSpousePermission | null {
+  return row ? { id: row.id, decision: row.decision, sequence: row.sequence,
+    active: channel && row.decision === 'grant' && row.personBindingHash === binding.personBindingHash,
+    createdAt: row.createdAt.toISOString(), reason: row.reason } : null;
+}
+
+/** Call only with the owning case row locked. Append/revoke writers take its
+ * UPDATE lock, so a current SHARE/UPDATE read remains valid through completion. */
+export async function hasMockSpouseUploadPermission(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string): Promise<boolean> {
+  const binding = mockSpousePersonBinding(intake);
+  if (!binding || !primaryChannel(intake)) return false; // v1/v2 never need the new table.
+  return project(await latest(transaction, intake.taxFilingCaseId, binding.spousePersonId, userId), binding, true)?.active === true;
+}
+export async function assertMockSpouseUploadPermission(transaction: TaxFilingCaseTransaction, intake: IntakeRecord, userId: string,
+  stored: { spousePersonId: string; personBindingHash?: string }): Promise<void> {
+  const binding = mockSpousePersonBinding(intake);
+  if (!binding || stored.spousePersonId !== binding.spousePersonId
+    || stored.personBindingHash !== undefined && stored.personBindingHash !== binding.personBindingHash
+    || !await hasMockSpouseUploadPermission(transaction, intake, userId)) forbidden();
+}
+export function readOwnMockSpousePermission(headers: Headers, taxFilingCaseId: string, policy: IntakePolicy) {
+  return withOwnIntakeRead(headers, taxFilingCaseId, policy, async ({ transaction, intake, userId }) => {
+    const binding = mockSpousePersonBinding(intake);
+    return { viewerUserId: userId, intake, binding,
+      onBehalfAllowed: binding ? await hasMockSpouseUploadPermission(transaction, intake, userId) : false };
+  });
+}
+
+function configured(policy: MockSpousePermissionPolicy): readonly string[] {
+  if (!policy || !Array.isArray(policy.mockCaseIds) || policy.mockCaseIds.length < 1 || policy.mockCaseIds.length > 10) forbidden();
+  const ids = policy.mockCaseIds.map(uuid);
+  if (new Set(ids).size !== ids.length) forbidden();
+  return ids;
+}
+async function readLockedRequest(context: WorkspaceContext, taxFilingCaseId: string) {
+  const [row] = await context.transaction.select({ ownerId: taxFilingCase.createdByUserId,
+    ownerEmail: user.email, ownerVerified: user.emailVerified, intake: taxFilingCaseIntake })
+    .from(taxFilingCase).innerJoin(taxFilingCaseIntake, eq(taxFilingCaseIntake.taxFilingCaseId, taxFilingCase.id))
+    .innerJoin(user, eq(user.id, taxFilingCase.createdByUserId)).where(eq(taxFilingCase.id, taxFilingCaseId));
+  if (!row || !row.ownerVerified || row.ownerEmail.toLowerCase() !== 'codex+user1@placeq.com') forbidden();
+  const intake = await readGuidedIntake(context.transaction, { taxFilingCaseId, taxYear: 2026,
+    revision: row.intake.revision, updatedAt: row.intake.updatedAt.toISOString(), answers: {
+      filingStatus: row.intake.filingStatus, residenceState: row.intake.residenceState, dependentCount: row.intake.dependentCount,
+    } });
+  const binding = mockSpousePersonBinding(intake);
+  if (!binding || !primaryChannel(intake)
+    || !getGuidedDocumentRequirements(intake.answers).some(requirement => requirement.source.personId !== undefined)) forbidden();
+  const last = await latest(context.transaction, taxFilingCaseId, binding.spousePersonId, row.ownerId);
+  const request: MockSpousePermissionRequest = { taxFilingCaseId, intakeRevision: intake.revision,
+    ...binding, spouseName: intake.answers.guided!.joint!.spouseName!.trim(),
+    permission: project(last, binding, true), mode: 'mock-development' };
+  return { intake, binding, ownerId: row.ownerId, last, request };
+}
+const viewer = (context: WorkspaceContext) => ({ userId: context.binding.userId, sessionId: context.binding.sessionId });
+
+export function listMockSpousePermissionRequests(headers: Headers, value: unknown, policy: MockSpousePermissionPolicy) {
+  const input = object(value, []);
+  if (Object.keys(input).length) invalid();
+  const caseIds = configured(policy);
+  return withWorkspaceActor(headers, { admin: true }, async context => {
+    const candidates = await context.transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+      .innerJoin(taxFilingCaseIntakeReviewGrant, and(eq(taxFilingCaseIntakeReviewGrant.taxFilingCaseId, taxFilingCase.id),
+        eq(taxFilingCaseIntakeReviewGrant.reviewerUserId, context.binding.userId),
+        eq(taxFilingCaseIntakeReviewGrant.membershipRevision, context.membership!.revision),
+        isNull(taxFilingCaseIntakeReviewGrant.revokedAt)))
+      .where(and(inArray(taxFilingCase.id, [...caseIds]), eq(taxFilingCase.taxYear, 2026), eq(taxFilingCase.workflowState, 'DRAFT')))
+      .orderBy(asc(taxFilingCase.id)).limit(10);
+    const requests: MockSpousePermissionRequest[] = [];
+    for (const candidate of candidates) {
+      const filing = await lockTaxFilingCase(context.transaction, candidate.id, false);
+      if (filing.taxYear !== 2026 || filing.workflowState !== 'DRAFT') continue;
+      await context.assertLive();
+      await assertIntakeReviewGrant(context, [candidate.id]);
+      try { requests.push((await readLockedRequest(context, candidate.id)).request); }
+      catch (error) { if (!(error instanceof APIError) || error.statusCode !== 403) throw error; }
+    }
+    await context.assertLive();
+    if (candidates.length) await assertIntakeReviewGrant(context, candidates.map(row => row.id));
+    return { viewer: viewer(context), requests };
+  });
+}
+export function readMockSpousePermissionRequest(headers: Headers, value: unknown, policy: MockSpousePermissionPolicy) {
+  const input = object(value, ['taxFilingCaseId']), taxFilingCaseId = uuid(input.taxFilingCaseId);
+  if (Object.keys(input).length !== 1 || !configured(policy).includes(taxFilingCaseId)) forbidden();
+  return withWorkspaceActor(headers, { admin: true }, async context => {
+    const filing = await lockTaxFilingCase(context.transaction, taxFilingCaseId, false);
+    if (filing.taxYear !== 2026 || filing.workflowState !== 'DRAFT') forbidden();
+    await context.assertLive(); await assertIntakeReviewGrant(context, [taxFilingCaseId]);
+    const current = await readLockedRequest(context, taxFilingCaseId);
+    await context.assertLive(); await assertIntakeReviewGrant(context, [taxFilingCaseId]);
+    return { viewer: viewer(context), request: current.request };
+  });
+}
+export function recordMockSpousePermission(headers: Headers, value: unknown, policy: MockSpousePermissionPolicy) {
+  const keys = ['taxFilingCaseId', 'spousePersonId', 'personBindingHash', 'expectedIntakeRevision', 'expectedPermissionId', 'decision', 'reason', 'requestId'];
+  const input = object(value, keys);
+  if (Object.keys(input).length !== keys.length) invalid();
+  const taxFilingCaseId = uuid(input.taxFilingCaseId), spousePersonId = uuid(input.spousePersonId), requestId = uuid(input.requestId);
+  if (!configured(policy).includes(taxFilingCaseId) || !['grant', 'revoke'].includes(input.decision as string)) forbidden();
+  if (typeof input.personBindingHash !== 'string' || !/^[0-9a-f]{64}$/.test(input.personBindingHash)) invalid();
+  const personBindingHash = input.personBindingHash, expectedRevision = revision(input.expectedIntakeRevision);
+  const expectedPermissionId = input.expectedPermissionId === null ? null : uuid(input.expectedPermissionId);
+  const decision = input.decision as 'grant' | 'revoke', reason = text(input.reason, 512);
+  if (/\p{Cc}/u.test(reason)) invalid();
+  const payloadHash = digest(JSON.stringify([taxFilingCaseId, spousePersonId, personBindingHash, expectedRevision,
+    expectedPermissionId, decision, reason, 'mock-development']));
+  return withWorkspaceActor(headers, { admin: true, write: true,
+    discoverUsers: async transaction => (await transaction.select({ id: taxFilingCase.createdByUserId })
+      .from(taxFilingCase).where(eq(taxFilingCase.id, taxFilingCaseId))).map(row => row.id),
+  }, async context => {
+    const filing = await lockTaxFilingCase(context.transaction, taxFilingCaseId, true);
+    if (filing.taxYear !== 2026 || filing.workflowState !== 'DRAFT') forbidden();
+    await context.assertLive(); await assertIntakeReviewGrant(context, [taxFilingCaseId]);
+    const current = await readLockedRequest(context, taxFilingCaseId);
+    if (current.binding.spousePersonId !== spousePersonId || current.binding.personBindingHash !== personBindingHash) changed();
+    const [replayed] = await context.transaction.select().from(permission)
+      .where(and(eq(permission.actorUserId, context.binding.userId), eq(permission.requestId, requestId)));
+    let saved = replayed;
+    if (replayed) {
+      if (replayed.taxFilingCaseId !== taxFilingCaseId || replayed.payloadHash !== payloadHash) changed();
+    } else {
+      if (current.intake.revision !== expectedRevision || (current.last?.id ?? null) !== expectedPermissionId
+        || current.last?.sequence === 2147483647) changed();
+      [saved] = await context.transaction.insert(permission).values({ id: randomUUID(), taxFilingCaseId, spousePersonId,
+        granteeUserId: current.ownerId, personBindingHash, decision, sequence: (current.last?.sequence ?? 0) + 1,
+        previousId: current.last?.id ?? null, intakeRevision: expectedRevision, actorUserId: context.binding.userId,
+        actorSessionId: context.binding.sessionId, requestId, payloadHash, mode: 'mock-development', reason }).returning();
+    }
+    if (!saved) changed();
+    await context.assertLive(); await assertIntakeReviewGrant(context, [taxFilingCaseId]);
+    const final = await readLockedRequest(context, taxFilingCaseId);
+    return { viewer: viewer(context), request: final.request, receipt: { id: saved.id, decision: saved.decision,
+      sequence: saved.sequence, requestId: saved.requestId, createdAt: saved.createdAt.toISOString(), mode: 'mock-development' as const } };
+  });
+}

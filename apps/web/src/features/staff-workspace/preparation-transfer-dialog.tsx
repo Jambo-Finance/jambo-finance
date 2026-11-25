@@ -94,15 +94,20 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
 
   const frozen = phase !== 'idle';
   const title = reassign ? copy.reassignPreparation : copy.takeOverPreparation;
+  const juniorSelected = candidates?.some(candidate => candidate.userId === targetUserId && candidate.level === 'junior');
+  const submitLabel = juniorSelected ? copy.requestReassignment : title;
+  const description = reassign
+    ? juniorSelected ? copy.juniorReassignmentDescription : copy.reassignDescription
+    : copy.takeOverDescription;
   const nameCounts = new Map<string, number>();
   const referenceCounts = new Map<string, number>();
-  const options = candidates?.map(({ userId, fullName }) => {
+  const options = candidates?.map(({ userId, fullName, level }) => {
     const name = fullName.trim() || labels.common.nameUnavailable;
     const suffix = Array.from(userId).slice(-10).join('');
     const reference = JSON.stringify([name, suffix]);
     nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
     referenceCounts.set(reference, (referenceCounts.get(reference) ?? 0) + 1);
-    return { userId, name, suffix, reference };
+    return { userId, name, suffix, reference, level };
   });
 
   return <Dialog open onOpenChange={open => { if (!open && !frozen) onClose(); }}>
@@ -118,7 +123,7 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
       }}>
       <form className='workspace-form' onSubmit={submit}>
         <DialogTitle>{title}</DialogTitle>
-        <DialogDescription>{reassign ? copy.reassignDescription : copy.takeOverDescription}</DialogDescription>
+        <DialogDescription>{description}</DialogDescription>
         <dl className='workspace-definition-list'>
           <div><dt>{copy.caseReference}</dt><dd><CaseReference value={row.caseId} /></dd></div>
           <div><dt>{copy.responsiblePreparer}</dt><dd>{row.responsiblePreparer.fullName.trim() || labels.common.nameUnavailable}</dd></div>
@@ -128,9 +133,10 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
           <select id={selectId} className='workspace-select' ref={select} value={targetUserId} required data-preparation-transfer-target=''
             disabled={frozen || !candidates?.length} onChange={event => setTargetUserId(event.target.value)}>
             <option value='' disabled>{copy.choosePreparer}</option>
-            {options?.map(({ userId, name, suffix, reference }) => {
+            {options?.map(({ userId, name, suffix, reference, level }) => {
               const identifier = suffix === userId || referenceCounts.get(reference) !== 1 ? userId : `…${suffix}`;
-              return <option key={userId} value={userId}>{name}{nameCounts.get(name) !== 1 ? ` · ${identifier}` : ''}</option>;
+              return <option key={userId} value={userId}>{name}{nameCounts.get(name) !== 1 ? ` · ${identifier}` : ''}
+                {` · ${level === 'junior' ? copy.juniorPreparerLevel : copy.seniorPreparerLevel}`}</option>;
             })}
           </select>
           {candidateFailure ? <>
@@ -147,7 +153,7 @@ export function PreparationTransferDialog({ mode, row, labels, locale, returnFoc
           </div>
         </> : <div className='workspace-actions'>
           <Button type='submit' data-preparation-transfer-confirm='' disabled={frozen || (reassign && (!candidates?.length || !targetUserId))}>
-            {phase === 'saving' ? copy.saving : title}
+            {phase === 'saving' ? copy.saving : submitLabel}
           </Button>
           <Button ref={cancel} variant='secondary' disabled={frozen} onClick={onClose}>{labels.common.cancel}</Button>
         </div>}

@@ -26,13 +26,13 @@ import { createSyntheticSignupPlan, installSyntheticSignupPolicy } from './synth
 const authReports = fileURLToPath(new URL('../../../../docs/output/.tmp/authentication', import.meta.url));
 
 async function registerClientChecks() {
-  // Compile the saved browser seam in memory. Maintained-client imports are
-  // replaced only here; these tests make no network, cookie, database or device
-  // requests. Full type checking separately checks the installed native APIs.
+  // Compile the saved browser seam in memory. Most cases replace its library
+  // imports; the named network group uses the installed client with controlled
+  // fetch and device inputs. Neither path contacts a network, database or device.
   const app = fileURLToPath(new URL('../../', import.meta.url));
   const require = createRequire(path.join(app, 'package.json'));
   const typescript = require('typescript');
-  const { Response, DOMException } = globalThis;
+  const { Response, DOMException, AbortSignal, TextEncoder } = globalThis;
   const capability = typescript.transpileModule(await readFile(path.join(app,
     'src/features/authentication/passkey-capability.ts'), 'utf8'), {
     compilerOptions: { module: typescript.ModuleKind.CommonJS, target: typescript.ScriptTarget.ES2022 },
@@ -224,7 +224,7 @@ async function registerClientChecks() {
     assert.equal(map({ error: { code: 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY', status: 400 } }, 'passkey'), 'native.passkeyCancelled');
     assert.equal(map({ error: { code: 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY', status: 503 } }, 'passkey'), 'native.requestUnconfirmed');
     assert.equal(map({ error: { code: 'UNKNOWN_ERROR', status: 500 } }, 'passkey'), 'native.requestUnconfirmed');
-    assert.equal(map({ error: { code: 'REQUEST_UNCONFIRMED' } }, 'passkey'), 'native.requestUnconfirmed');
+    assert.equal(map({ error: { code: 'REQUEST_UNCONFIRMED' } }, 'passkey'), 'native.passkeyRequestUnconfirmed');
   });
 
   describe('Passkey capability', () => {
@@ -322,6 +322,25 @@ async function registerClientChecks() {
     for (const [name, code] of [['AbortError', 'AUTH_CANCELLED'], ['NotAllowedError', 'AUTH_CANCELLED'], ['NotSupportedError', 'PASSKEY_UNAVAILABLE']]) {
       f.setHandler(async () => { throw new DOMException('private detail', name); });
       assert.deepEqual(await client.signInWithPasskey(), { error: { code } });
+    }
+  });
+
+  test('raw HTTP aborts and ceremony cancellation codes do not claim a password or TOTP cancellation', async () => {
+    const f = fixture();
+    f.setHandler(async () => { throw new DOMException('synthetic HTTP abort', 'AbortError'); });
+    for (const run of [() => f.createAuthenticationClient('https://example.invalid').signIn({ email: 'fixture@example.invalid', password: 'synthetic' }),
+      () => f.createAuthenticationClient('https://example.invalid').verifyTotp('123456')]) {
+      const result = await run();
+      assert.deepEqual(result, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      assert.equal(f.mapNativeAuthenticationError(result, 'credentials'), 'native.signInUnconfirmed');
+    }
+    for (const code of ['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED']) {
+      for (const operation of ['credentials', 'password', 'code', 'challenge', undefined]) {
+        assert.equal(f.mapNativeAuthenticationError({ error: { code } }, operation), 'native.requestUnconfirmed');
+      }
+      for (const operation of ['passkey', 'passkey-sign-in']) {
+        assert.equal(f.mapNativeAuthenticationError({ error: { code } }, operation), 'native.passkeyCancelled');
+      }
     }
   });
 
@@ -437,7 +456,6 @@ async function registerClientChecks() {
       'native.codeInvalid': ['INVALID_CODE', 'INVALID_BACKUP_CODE'],
       'native.signInRequired': ['UNAUTHORIZED', 'SESSION_EXPIRED', 'SESSION_REQUIRED', 'FRESH_SIGN_IN_REQUIRED', 'AUTHENTICATOR_SESSION_CHANGED'],
       'native.setupChanged': ['AUTHENTICATOR_STATE_CHANGED', 'RECOVERY_CODES_CHANGED', 'TOTP_ALREADY_ENABLED', 'TOTP_NOT_ENABLED'],
-      'native.passkeyCancelled': ['AUTH_CANCELLED', 'REGISTRATION_CANCELLED', 'ERROR_CEREMONY_ABORTED'],
       'native.passkeyDuplicate': ['PASSKEY_ALREADY_REGISTERED', 'PREVIOUSLY_REGISTERED', 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'],
       'native.requestUnconfirmed': ['REQUEST_UNCONFIRMED', 'LOGOUT_NOT_CONFIRMED', 'RECOVERY_CODES_NOT_SAVED', 'AUTHENTICATOR_VERIFICATION_NOT_SAVED', 'PASSKEY_REGISTRATION_NOT_SAVED'],
       'native.unavailable': ['UNAVAILABLE'],
@@ -445,7 +463,8 @@ async function registerClientChecks() {
     for (const [message, codes] of Object.entries(unchanged)) {
       for (const code of codes) {
         for (const status of [undefined, 500, 503, 599]) {
-          assert.equal(map({ error: { code, status } }, 'challenge'), message, `${code}:${status}`);
+          assert.equal(map({ error: { code, status } }, 'challenge'),
+            code === 'REQUEST_UNCONFIRMED' ? 'native.signInUnconfirmed' : message, `${code}:${status}`);
         }
       }
     }
@@ -530,6 +549,243 @@ async function registerClientChecks() {
       assert(messages.Onboarding.native.registrationRestricted.length > 0);
       assert(!messages.Onboarding.native.registrationRestricted.includes('@'));
     }
+  });
+
+  describe('Auth network recovery', { concurrency: false }, async () => {
+    // These cases run the installed Better Auth, passkey and better-fetch code.
+    // Only fetch and the browser's credential device are controlled. No socket,
+    // account, cookie, provider or cryptographic-authentication proof is created.
+    let nativeAuth, nativePlugins, nativePasskeys;
+    before(async () => {
+      nativeAuth = await import(require.resolve('better-auth/react'));
+      nativePlugins = await import(require.resolve('better-auth/client/plugins'));
+      nativePasskeys = await import(require.resolve('@better-auth/passkey/client'));
+    });
+    const origin = 'https://auth-network.example.invalid';
+    const credentials = { email: 'synthetic@example.invalid', password: 'synthetic-password' };
+    const assertionOptions = { challenge: 'c3ludGhldGljLWNoYWxsZW5nZQ', rpId: 'auth-network.example.invalid',
+      allowCredentials: [], userVerification: 'required' };
+    const registrationOptions = { ...assertionOptions, rp: { id: 'auth-network.example.invalid', name: 'Synthetic Auth' },
+      user: { id: 'c3ludGhldGlj', name: credentials.email, displayName: 'Synthetic Auth' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }] };
+    function credential() {
+      const bytes = new Uint8Array([1, 2, 3]).buffer;
+      return { id: 'synthetic-credential', rawId: bytes, type: 'public-key', authenticatorAttachment: 'platform',
+        response: { authenticatorData: bytes, clientDataJSON: bytes, signature: bytes, userHandle: null,
+          attestationObject: bytes, getTransports: () => ['internal'] }, getClientExtensionResults: () => ({}) };
+    }
+    function deferred() {
+      let resolve;
+      const promise = new Promise(accept => { resolve = accept; });
+      return { promise, resolve };
+    }
+    const flush = async () => { await setImmediate(); };
+    const jsonResponse = (value, status = 200, headers = {}) => Response.json(value, { status, headers });
+    function heldHeaders(signal) {
+      return new Promise((_, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    }
+    function heldBody(signal, status = 200, headers = {}) {
+      const stream = new globalThis.ReadableStream({ start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"status":'));
+        if (signal.aborted) { controller.error(signal.reason); return; }
+        signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+      } });
+      return new Response(stream, { status, headers: { 'content-type': 'application/json', ...headers } });
+    }
+    function nativeFixture(context, handle, { get = async () => credential(), create = async () => credential() } = {}) {
+      const descriptors = new Map(['fetch', 'navigator', 'PublicKeyCredential'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
+      const calls = [];
+      Object.defineProperty(globalThis, 'fetch', { configurable: true, writable: true, value: async (url, request) => {
+        assert.equal(new URL(url).origin, origin, 'The controlled transport must never contact an external origin.');
+        assert(request.signal instanceof AbortSignal);
+        assert.equal(request.credentials, 'include');
+        const call = { pathname: new URL(url).pathname, request };
+        calls.push(call);
+        return handle(call, calls.length);
+      } });
+      Object.defineProperty(globalThis, 'PublicKeyCredential', { configurable: true, writable: true, value: function SyntheticPublicKeyCredential() {} });
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { credentials: { get, create } } });
+      context.after(() => {
+        for (const [name, descriptor] of descriptors) {
+          if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+          else delete globalThis[name];
+        }
+      });
+      const loaded = { exports: {} };
+      const imports = { './passkey-enrollment-contract': contract.exports,
+        './contracts': { onboardingStatusRequestHeader: 'x-jambo-finance-onboarding-status' },
+        'better-auth/react': nativeAuth, 'better-auth/client/plugins': nativePlugins,
+        '@better-auth/passkey/client': nativePasskeys };
+      new Function('exports', 'module', 'require', compiled.outputText)(loaded.exports, loaded, name => {
+        assert(Object.hasOwn(imports, name), 'Unexpected maintained-transport test dependency: ' + name);
+        return imports[name];
+      });
+      return { ...loaded.exports, calls, client: loaded.exports.createAuthenticationClient(origin),
+        reset: loaded.exports.createPasswordResetClient(origin) };
+    }
+    function fakeClock(context) {
+      context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.parse('2026-11-20T12:00:00Z') });
+    }
+
+    test('installed client bounds stalled request headers once for credentials, factors, logout and password reset', async context => {
+      fakeClock(context);
+      const f = nativeFixture(context, call => heldHeaders(call.request.signal));
+      const cases = [
+        () => f.client.signIn(credentials), () => f.client.verifyTotp('123456'),
+        () => f.client.verifyRecoveryCode('synthetic-recovery-code'), () => f.client.signOut(),
+        () => f.reset.requestPasswordReset({ email: credentials.email, redirectTo: origin + '/en/reset-password' }),
+        () => f.reset.resetPassword({ newPassword: 'synthetic-new-password', token: 'synthetic-reset-token' }),
+      ];
+      for (const run of cases) {
+        const before = f.calls.length;
+        let finished = false;
+        const pending = run().then(value => { finished = true; return value; });
+        await flush();
+        assert.equal(f.calls.length, before + 1);
+        context.mock.timers.tick(14_999); await flush();
+        assert.equal(finished, false);
+        context.mock.timers.tick(1); await flush();
+        assert.deepEqual(await pending, { error: { code: 'REQUEST_UNCONFIRMED' } });
+        assert.equal(f.calls.length, before + 1, 'A timed-out Auth write must never retry automatically.');
+      }
+    });
+
+    test('installed client keeps the HTTP deadline through success and error response bodies', async context => {
+      fakeClock(context);
+      let responseStatus = 200;
+      const f = nativeFixture(context, call => heldBody(call.request.signal, responseStatus, { 'X-Retry-After': '27' }));
+      for (const status of [200, 429]) {
+        responseStatus = status;
+        let finished = false;
+        const pending = f.client.verifyTotp('123456').then(value => { finished = true; return value; });
+        await flush();
+        context.mock.timers.tick(14_999); await flush();
+        assert.equal(finished, false, 'Receiving headers alone cannot clear the deadline.');
+        context.mock.timers.tick(1); await flush();
+        const result = await pending;
+        assert.deepEqual(result, { error: { code: 'REQUEST_UNCONFIRMED' } });
+        assert.equal(f.mapNativeAuthenticationError(result, 'challenge'), 'native.signInUnconfirmed',
+          'An unread429 body cannot turn interrupted verification into a confirmed temporary limit.');
+      }
+      assert.equal(f.calls.length, 2);
+    });
+
+    test('installed client preserves completed native responses and clears their request timers', async context => {
+      fakeClock(context);
+      const responses = [jsonResponse({ user: { id: 'synthetic-account' } }),
+        jsonResponse({ code: 'INVALID_EMAIL_OR_PASSWORD' }, 401),
+        jsonResponse({ code: 'TOO_MANY_REQUESTS' }, 429, { 'X-Retry-After': '9' }),
+        new Response('not-json', { status: 400, headers: { 'content-type': 'application/json' } })];
+      const f = nativeFixture(context, () => responses.shift());
+      assert.deepEqual(await f.client.signIn(credentials), { data: { user: { id: 'synthetic-account' } } });
+      assert.deepEqual(await f.client.signIn(credentials), { error: { code: 'INVALID_EMAIL_OR_PASSWORD', status: 401 } });
+      assert.deepEqual(await f.client.signIn(credentials), { error: { code: 'TOO_MANY_REQUESTS', status: 429 }, retryAfterSeconds: 9 });
+      assert.deepEqual(await f.client.signIn(credentials), { error: { code: 'REQUEST_UNCONFIRMED', status: 400 } });
+      context.mock.timers.tick(60_000); await flush();
+      assert(f.calls.every(call => !call.request.signal.aborted), 'Completed HTTP requests must not retain an abort timer.');
+      assert.equal(f.calls.length, 4, 'Neither failed nor successful native responses cause automatic retries.');
+    });
+
+    test('a response completed after the absolute deadline stays uncertain even before its timer callback runs', async context => {
+      fakeClock(context);
+      const responses = [];
+      const f = nativeFixture(context, () => {
+        const response = deferred(); responses.push(response); return response.promise;
+      });
+      for (const status of [200, 429]) {
+        const pending = f.client.verifyTotp('123456');
+        await flush();
+        const request = f.calls.at(-1).request;
+        context.mock.timers.setTime(Date.now() + 15_001);
+        assert.equal(request.signal.aborted, false, 'The callback has deliberately not run in this suspended-timer simulation.');
+        responses.at(-1).resolve(jsonResponse(status === 200 ? { status: true } : { code: 'TOO_MANY_REQUESTS' },
+          status, { 'X-Retry-After': '8' }));
+        await flush();
+        assert.deepEqual(await pending, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      }
+      assert.equal(f.calls.length, 2);
+    });
+
+    test('installed transport rejection and raw HTTP abort remain uncertainty outside a device ceremony', async context => {
+      const failures = [new TypeError('synthetic transport failure'), new DOMException('synthetic HTTP abort', 'AbortError')];
+      const f = nativeFixture(context, () => { throw failures.shift(); });
+      for (const run of [() => f.client.signIn(credentials), () => f.client.verifyTotp('123456')]) {
+        const result = await run();
+        assert.deepEqual(result, { error: { code: 'REQUEST_UNCONFIRMED' } });
+        assert.equal(f.mapNativeAuthenticationError(result, 'challenge'), 'native.signInUnconfirmed');
+        assert(!JSON.stringify(result).includes('synthetic transport'));
+      }
+      assert.equal(f.calls.length, 2);
+    });
+
+    test('overlapping installed requests own independent deadlines and abort signals', async context => {
+      fakeClock(context);
+      const f = nativeFixture(context, call => heldHeaders(call.request.signal));
+      let firstFinished = false, secondFinished = false;
+      const first = f.client.signIn(credentials).then(value => { firstFinished = true; return value; });
+      await flush(); context.mock.timers.tick(5_000);
+      const second = f.client.verifyTotp('123456').then(value => { secondFinished = true; return value; });
+      await flush();
+      assert.notEqual(f.calls[0].request.signal, f.calls[1].request.signal);
+      context.mock.timers.tick(10_000); await flush();
+      assert.equal(firstFinished, true); assert.equal(secondFinished, false);
+      assert.equal(f.calls[0].request.signal.aborted, true); assert.equal(f.calls[1].request.signal.aborted, false);
+      assert.deepEqual(await first, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      context.mock.timers.tick(5_000); await flush();
+      assert.deepEqual(await second, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      assert.equal(f.calls.length, 2);
+    });
+
+    test('installed passkey prompt can outlast HTTP cutoff and verification gets its own full deadline', async context => {
+      fakeClock(context);
+      const device = deferred(); let prompt;
+      const f = nativeFixture(context, call => call.pathname.endsWith('/generate-authenticate-options')
+        ? jsonResponse(assertionOptions) : heldHeaders(call.request.signal), {
+        get(options) { prompt = options; return device.promise; },
+      });
+      const logged = context.mock.method(console, 'error', () => {});
+      let finished = false;
+      const pending = f.client.signInWithPasskey().then(value => { finished = true; return value; });
+      context.after(() => device.resolve(credential()));
+      await flush();
+      assert(prompt); assert.equal(f.calls.length, 1);
+      context.mock.timers.tick(60_000); await flush();
+      assert.equal(finished, false); assert.equal(prompt.signal.aborted, false);
+      assert.equal(f.calls[0].request.signal.aborted, false, 'The completed options GET must be settled during device choice.');
+      device.resolve(credential()); await flush();
+      assert.equal(f.calls.length, 2); assert(f.calls[1].pathname.endsWith('/verify-authentication'));
+      context.mock.timers.tick(14_999); await flush(); assert.equal(finished, false);
+      context.mock.timers.tick(1); await flush();
+      const result = await pending;
+      assert.deepEqual(result, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      assert.equal(f.mapNativeAuthenticationError(result, 'passkey-sign-in'), 'native.passkeyRequestUnconfirmed');
+      assert.equal(logged.mock.callCount(), 1, 'The installed plugin catches and reports its verification transport exception.');
+      assert.equal(f.calls.length, 2);
+    });
+
+    test('installed passkey device cancellation stays neutral without issuing a verification POST', async context => {
+      const f = nativeFixture(context, () => jsonResponse(assertionOptions), {
+        get() { throw new DOMException('synthetic device refusal', 'NotAllowedError'); },
+      });
+      const result = await f.client.signInWithPasskey();
+      assert.equal(result.error.code, 'ERROR_PASSTHROUGH_SEE_CAUSE_PROPERTY');
+      assert.equal(f.mapNativeAuthenticationError(result, 'passkey-sign-in'), 'native.passkeyCancelled');
+      assert.equal(f.calls.length, 1); assert(f.calls[0].pathname.endsWith('/generate-authenticate-options'));
+    });
+
+    test('installed passkey registration response-body failure is not reported as device cancellation', async context => {
+      fakeClock(context);
+      const f = nativeFixture(context, call => call.pathname.endsWith('/generate-register-options')
+        ? jsonResponse(registrationOptions) : heldBody(call.request.signal));
+      const pending = f.client.addPasskey('Synthetic network test');
+      await flush(); assert.equal(f.calls.length, 2); assert(f.calls[1].pathname.endsWith('/verify-registration'));
+      context.mock.timers.tick(15_000); await flush();
+      assert.deepEqual(await pending, { error: { code: 'REQUEST_UNCONFIRMED' } });
+      assert.equal(f.calls.length, 2);
+    });
   });
 
   describe('Account setup progression', async () => {
@@ -898,7 +1154,8 @@ async function registerClientChecks() {
     });
 
     const selectorSource = await compiled('src/components/navigation/language-selector.tsx');
-    function selectorFixture({ preserveSearchParams, search = '?token=synthetic&token=duplicate&error=INVALID_TOKEN', pathname = '/reset-password' } = {}) {
+    function selectorFixture({ preserveSearchParams, destination, beforeChange,
+      search = '?token=synthetic&token=duplicate&error=INVALID_TOKEN', pathname = '/reset-password' } = {}) {
       const calls = [];
       const { LanguageSelector } = evaluate(selectorSource, {
         'react/jsx-runtime': jsxRuntime,
@@ -906,7 +1163,8 @@ async function registerClientChecks() {
         '@/localization/navigation': { usePathname: () => pathname, useRouter: () => ({ replace(...args) { calls.push(args); } }) },
         '@/localization/routing': { routing: { locales: ['en', 'sw'] } },
       }, { location: { search } });
-      const element = LanguageSelector({ currentLocale: 'en', label: 'Language', className: 'existing', preserveSearchParams });
+      const element = LanguageSelector({ currentLocale: 'en', label: 'Language', className: 'existing',
+        preserveSearchParams, destination, beforeChange });
       const select = element.props.children[0];
       return { calls, choose(value) { select.props.onChange({ target: { value } }); } };
     }
@@ -925,6 +1183,45 @@ async function registerClientChecks() {
       assert.deepEqual(f.calls, []);
       f.choose('sw');
       assert.deepEqual(f.calls, [['/register', { locale: 'sw', scroll: false }]]);
+    });
+
+    test('an explicit locale destination preserves the selected Staff submission instead of the raw query', () => {
+      const pathname = '/staff/work/intake/11111111-1111-4111-8111-111111111111';
+      const destination = `${pathname}?submissionId=22222222-2222-4222-8222-222222222222`;
+      for (const preserveSearchParams of [false, true]) {
+        let beforeChanges = 0;
+        const f = selectorFixture({ pathname, destination, preserveSearchParams,
+          search: '?submissionId=other&submissionId=duplicate&token=unrelated',
+          beforeChange: () => { beforeChanges++; assert.deepEqual(f.calls, []); return true; } });
+        f.choose('sw');
+        assert.equal(beforeChanges, 1);
+        assert.deepEqual(f.calls, [[destination, { locale: 'sw', scroll: false }]]);
+      }
+    });
+
+    test('a refused locale destination stays in place without preparation or a pathname/query fallback', () => {
+      for (const preserveSearchParams of [false, true]) {
+        let beforeChanges = 0;
+        const f = selectorFixture({ destination: null, preserveSearchParams,
+          beforeChange: () => { beforeChanges++; return true; } });
+        f.choose('sw');
+        assert.equal(beforeChanges, 0);
+        assert.deepEqual(f.calls, []);
+      }
+    });
+
+    test('locale preparation can cancel a change while same and unsupported choices stay inert', () => {
+      for (const destination of [undefined, '/staff/account']) {
+        let beforeChanges = 0;
+        const f = selectorFixture({ destination, preserveSearchParams: true,
+          beforeChange: () => { beforeChanges++; return false; } });
+        f.choose('en'); f.choose('fr');
+        assert.equal(beforeChanges, 0);
+        assert.deepEqual(f.calls, []);
+        f.choose('sw');
+        assert.equal(beforeChanges, 1);
+        assert.deepEqual(f.calls, []);
+      }
     });
   });
 
@@ -3042,7 +3339,8 @@ async function registerClientChecks() {
     const kitRequire = createRequire(await realpath(path.join(app, 'node_modules/drizzle-kit/bin.cjs')));
     const { build } = kitRequire('esbuild');
     const demoEmails = ['codex+founder1@placeq.com', 'codex+founder2@placeq.com',
-      'codex+user@placeq.com', 'codex+staff@placeq.com'];
+      'codex+user@placeq.com', 'codex+user1@placeq.com', 'codex+user2@placeq.com',
+      'codex+user3@placeq.com', 'codex+staff@placeq.com'];
 
     test('synthetic fixture plans require exact unique reserved addresses and cannot admit real demo aliases', () => {
       for (const values of [undefined, [], new Array(1), ['one@example.invalid', 'one@example.invalid'],
@@ -3184,7 +3482,7 @@ async function registerClientChecks() {
       test('one exact implemented client or staff destination is accepted', () => {
         for (const destination of ['/dashboard', '/dashboard/intake', '/account', '/account/support', '/staff', '/staff/account',
           '/staff/administration/members', '/staff/administration/invitations',
-          '/staff/administration/removal-requests', '/staff/work/conversations', '/staff/work/general-support',
+          '/staff/administration/removal-requests', '/staff/work', '/staff/work/conversations', '/staff/work/general-support',
           '/staff/work/conversations/11111111-1111-4111-8111-111111111111',
           '/staff/work/general-support/11111111-1111-4111-8111-111111111111',
           '/account/support/11111111-1111-4111-8111-111111111111']) {
@@ -5423,7 +5721,7 @@ async function registerClientChecks() {
         client[method === 'totp' ? 'verifyTotp' : 'verifyRecoveryCode'] = async () => ({
           error: { code: 'REQUEST_UNCONFIRMED', status: 503 }, retryAfterSeconds: 30,
         });
-        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.requestUnconfirmed');
+        assert.equal((await store.verifyChallenge('123456', method)).message, 'native.signInUnconfirmed');
         assert.equal(store.getSnapshot().challengePending, true);
         assert.equal(store.getSnapshot().challengeRetryAvailableAt, 0);
       }
@@ -5703,8 +6001,10 @@ async function registerClientChecks() {
     ]);
     const origin = 'http://localhost:3496';
     const permittedEmails = ['codex+founder1@placeq.com', 'codex+founder2@placeq.com',
-      'codex+user@placeq.com', 'codex+staff@placeq.com'];
+      'codex+user@placeq.com', 'codex+user1@placeq.com', 'codex+user2@placeq.com',
+      'codex+user3@placeq.com', 'codex+staff@placeq.com'];
     const deniedEmails = ['codex@placeq.com', 'codex+anyone@placeq.com', 'codex+staff@other.example',
+      'codex+user0@placeq.com', 'codex+user4@placeq.com', 'codex+user01@placeq.com',
       'codex+staff@placeq.com.evil.example', 'someonecodex+staff@placeq.com',
       'codex+staff+extra@placeq.com', ' codex+staff@placeq.com', 'codex+staff@placeq.com '];
     const malformedBodies = [undefined, null, {}, [], { email: undefined }, { email: null },
@@ -5723,6 +6023,7 @@ async function registerClientChecks() {
     }
     const policySource = await compile('src/server/authentication/development-signup-policy.ts');
     const serverSource = await compile('src/server/authentication/server.ts');
+    const resetBridgeSource = await compile('src/server/authentication/password-reset-bridge.ts');
     const policy = evaluate(policySource, name => {
       if (name === 'server-only') return {};
       assert.equal(name, 'better-auth/api'); return nativeApi;
@@ -5763,6 +6064,12 @@ async function registerClientChecks() {
           async consume() { assert.fail('The isolated signup policy fixture disables rate limiting'); },
         }) };
         if (name === './development-signup-policy') return policy;
+        if (name === './password-reset-bridge') return evaluate(resetBridgeSource, dependency => {
+          if (dependency === 'server-only') return {};
+          if (dependency === 'node:async_hooks') return require(dependency);
+          if (dependency === 'better-auth/api') return nativeApi;
+          assert.fail(`Unexpected reset bridge dependency: ${dependency}`);
+        });
         // This memory fixture isolates signup admission and retained link behavior;
         // the real OTP transaction/hooks run in the disposable PostgreSQL suite.
         if (name === './email-verification-otp') return {
@@ -5823,7 +6130,7 @@ async function registerClientChecks() {
       };
     }
 
-    test('the four complete signup addresses accept mixed case without removing plus aliases', () => {
+    test('exact signup addresses accept mixed case without removing plus aliases', () => {
       for (const email of permittedEmails) {
         assert.doesNotThrow(() => policy.requireDevelopmentSignupEmail('/sign-up/email', { email }));
         assert.doesNotThrow(() => policy.requireDevelopmentSignupEmail('/sign-up/email', { email: email.toUpperCase() }));
@@ -5846,7 +6153,7 @@ async function registerClientChecks() {
       }
     });
 
-    test('the saved server hook lets native registration create only the four normalized test accounts', async () => {
+    test('the saved server hook lets native registration create only the approved test accounts', async () => {
       const f = await fixture();
       assert.equal(typeof f.state.options.hooks.before, 'function');
       for (const email of permittedEmails) {
@@ -5855,8 +6162,8 @@ async function registerClientChecks() {
         assert.equal(response.status, 200); assert.equal(data.user.email, email); assert.equal(data.token, null);
       }
       assert.deepEqual(f.rows.user.map(user => user.email).sort(), [...permittedEmails].sort());
-      assert.equal(f.rows.account.length, 4); assert.equal(f.rows.session.length, 0);
-      assert.equal(f.state.userCreations, 4); assert.equal(f.state.passwordHashes, 4);
+      assert.equal(f.rows.account.length, permittedEmails.length); assert.equal(f.rows.session.length, 0);
+      assert.equal(f.state.userCreations, permittedEmails.length); assert.equal(f.state.passwordHashes, permittedEmails.length);
       assert.deepEqual(f.state.mailRecipients.sort(), [...permittedEmails].sort());
       assert(f.rows.user.every(user => !Object.hasOwn(user, 'role')));
     });
@@ -6165,7 +6472,9 @@ async function registerClientChecks() {
     const policy = load(await compile('authentication/session-redirect.ts'));
     const identifiers = load(await compile('../lib/route-identifiers.ts'));
     const clientRoutes = load(await compile('tax-filing-cases/client-routes.ts'), { '../../lib/route-identifiers': identifiers });
-    const continuation = load(await compile('authentication/continuation.ts'), { '../tax-filing-cases/client-routes': clientRoutes });
+    const continuation = load(await compile('authentication/continuation.ts'), {
+      '../tax-filing-cases/client-routes': clientRoutes, '../../lib/route-identifiers': identifiers,
+    });
     const controllers = load(await compile('staff-session/controller.ts'));
     const hook = await compile('authentication/use-session-redirect.ts');
     const base = Date.parse('2026-11-09T12:00:00.000Z');
@@ -6621,7 +6930,7 @@ async function registerClientChecks() {
 async function registerPasswordResetChecks() {
   const require = createRequire(import.meta.url);
   const ts = require('typescript');
-  const { Request, URL } = globalThis;
+  const { Headers, Request, URL } = globalThis;
 
   async function compileAuthModule(name) {
     const source = await readFile(new URL('../../src/server/authentication/' + name + '.ts', import.meta.url), 'utf8');
@@ -6707,6 +7016,177 @@ async function registerPasswordResetChecks() {
       assert.equal(render.calls.some(call => call.type === 'send'), false);
       const send = fixture({ failSend: true });
       await assert.rejects(send.sendPasswordResetEmail(input, undefined), /synthetic-send-failure/);
+    });
+  });
+
+  describe('Staff reset bridge', () => {
+    const origin = 'https://staff-reset-bridge.example.test';
+    let runtime;
+    before(async () => {
+      const [nativeAuth, memory, nativeApi, passkey, twoFactor] = await Promise.all([
+        import(require.resolve('better-auth/minimal')), import(require.resolve('better-auth/adapters/memory')),
+        import(require.resolve('better-auth/api')), import(require.resolve('@better-auth/passkey')),
+        import(require.resolve('better-auth/plugins/two-factor')),
+      ]);
+      const compiled = new Map();
+      for (const name of ['password-reset-bridge', 'options', 'session-policy']) {
+        compiled.set('./' + name, await compileAuthModule(name));
+      }
+      const modules = new Map();
+      function load(name) {
+        if (name === 'server-only') return {};
+        if (name === 'better-auth/api') return nativeApi;
+        if (name === '@better-auth/passkey') return passkey;
+        if (name === 'better-auth/plugins/two-factor') return twoFactor;
+        if (name.startsWith('node:')) return require(name);
+        if (modules.has(name)) return modules.get(name).exports;
+        assert.ok(compiled.has(name), 'Unexpected bridge fixture dependency: ' + name);
+        const entry = { exports: {} }; modules.set(name, entry);
+        new Function('require', 'module', 'exports', compiled.get(name))(load, entry, entry.exports);
+        return entry.exports;
+      }
+      runtime = {
+        nativeAuth,
+        memory,
+        createPasswordResetBridge: load('./password-reset-bridge').createPasswordResetBridge,
+        authenticationOptions: load('./options').authenticationOptions,
+      };
+    });
+
+    function fixture({ failMail = false, failCommit = false } = {}) {
+      const { nativeAuth, memory, createPasswordResetBridge, authenticationOptions } = runtime;
+      const now = new Date(), events = [], deliveries = [], requests = [], outsideTasks = [];
+      const rows = { user: [{ id: 'synthetic-staff', name: 'Synthetic Staff', email: 'staff@example.invalid',
+        emailVerified: true, createdAt: now, updatedAt: now }], account: [], session: [], verification: [],
+      rateLimit: [], twoFactor: [], passkey: [] };
+      let open = false, auth;
+      const transaction = { syntheticTransaction: true };
+      const bridge = createPasswordResetBridge({
+        async runTransaction(work, options) {
+          assert.equal(options.requireOutermostTransaction, true);
+          events.push('begin'); open = true;
+          let result;
+          try { result = await work(transaction); }
+          catch (error) { open = false; events.push('rollback'); throw error; }
+          open = false;
+          if (failCommit) { events.push('commit-unconfirmed'); throw new Error('Synthetic commit response lost'); }
+          events.push('commit'); return result;
+        },
+        async handler(request) {
+          requests.push({ url: request.url, method: request.method, headers: new Headers(request.headers),
+            body: await request.clone().json() });
+          return auth.handler(request);
+        },
+        async deliver(data, request) {
+          assert.equal(open, false, 'Mail must leave the bridge only after its transaction commits.');
+          events.push('mail'); deliveries.push({ data, request });
+          if (failMail) throw new Error('Synthetic private provider failure');
+        },
+        backgroundTask(promise) { outsideTasks.push(promise); },
+      });
+      auth = nativeAuth.betterAuth({ ...authenticationOptions, baseURL: origin,
+        secret: 'Synthetic-Staff-Reset-Bridge-Secret-Only-83!', database: memory.memoryAdapter(rows),
+        emailAndPassword: { ...authenticationOptions.emailAndPassword, sendResetPassword: bridge.sendResetPassword },
+        advanced: { backgroundTasks: { handler: bridge.backgroundTask } },
+        plugins: [bridge.plugin, ...authenticationOptions.plugins], logger: { disabled: true },
+      });
+      const headers = new Headers({ origin, 'x-forwarded-for': '192.0.2.83',
+        'content-length': '999999', 'content-encoding': 'gzip', 'transfer-encoding': 'chunked' });
+      const input = { targetUserId: 'synthetic-staff', email: 'staff@example.invalid', headers, origin, locale: 'sw' };
+      return { bridge, auth, input, rows, events, deliveries, requests, outsideTasks, transaction };
+    }
+
+    test('bridge uses the native request route and releases its captured link only after commit', async () => {
+      const f = fixture();
+      const result = await f.bridge.run(async (transaction, issue) => {
+        assert.equal(transaction, f.transaction); await issue(f.input);
+        assert.equal(f.deliveries.length, 0); return { requestId: 'synthetic-request' };
+      });
+      assert.deepEqual(f.events, ['begin', 'commit', 'mail']);
+      assert.deepEqual(result, { result: { requestId: 'synthetic-request' }, deliveryState: 'submitted' });
+      assert.equal(f.deliveries.length, 1); assert.equal(f.rows.verification.length, 1);
+      const request = f.requests[0];
+      assert.equal(request.url, origin + '/api/auth/request-password-reset');
+      assert.equal(request.method, 'POST');
+      assert.deepEqual(request.body, { email: f.input.email, redirectTo: origin + '/sw/reset-password' });
+      assert.equal(request.headers.get('host'), new URL(origin).host);
+      assert.equal(request.headers.get('origin'), origin);
+      assert.equal(request.headers.get('sec-fetch-site'), 'same-origin');
+      assert.equal(request.headers.get('x-jambo-finance-locale'), 'sw');
+      for (const key of ['content-length', 'content-encoding', 'transfer-encoding']) assert.equal(request.headers.get(key), null);
+      assert.ok(f.deliveries[0].data.token);
+      assert.ok(!JSON.stringify(result).includes(f.deliveries[0].data.token));
+    });
+
+    test('bridge suppresses mail on rollback and performs no native issue for an explicit replay', async () => {
+      const f = fixture();
+      await assert.rejects(f.bridge.run(async (_transaction, issue) => {
+        await issue(f.input); throw new Error('Synthetic audit rollback');
+      }), /Synthetic audit rollback/);
+      assert.deepEqual(f.events, ['begin', 'rollback']); assert.equal(f.deliveries.length, 0);
+      // This memory harness tests ordering only; PostgreSQL tests prove token rollback.
+      const replay = fixture();
+      assert.deepEqual(await replay.bridge.run(async () => ({ requestId: 'existing-request' })),
+        { result: { requestId: 'existing-request' }, deliveryState: 'replayed' });
+      assert.equal(replay.requests.length, 0); assert.equal(replay.deliveries.length, 0);
+    });
+
+    test('bridge with an unconfirmed transaction completion never releases captured mail', async () => {
+      const f = fixture({ failCommit: true });
+      await assert.rejects(f.bridge.run(async (_transaction, issue) => {
+        await issue(f.input); return { requestId: 'unconfirmed-request' };
+      }), /Synthetic commit response lost/);
+      assert.deepEqual(f.events, ['begin', 'commit-unconfirmed']);
+      assert.equal(f.requests.length, 1); assert.equal(f.deliveries.length, 0);
+      // Native issuance ran, but this memory adapter does not model a PostgreSQL
+      // commit or rollback. Only mail containment is established by this case.
+      assert.equal(f.rows.verification.length, 1);
+    });
+
+    test('mail failure reports only failed submission after the native issue commits', async () => {
+      const f = fixture({ failMail: true });
+      const result = await f.bridge.run(async (_transaction, issue) => { await issue(f.input); return 'recorded'; });
+      assert.deepEqual(result, { result: 'recorded', deliveryState: 'failed' });
+      assert.deepEqual(f.events, ['begin', 'commit', 'mail']);
+      assert.equal(f.rows.verification.length, 1);
+      assert.doesNotMatch(JSON.stringify(result), /provider|token|staff@example/);
+    });
+
+    test('bridge refuses mismatched recipient capture, repeated issue and nested bridge runs', async () => {
+      const mismatch = fixture();
+      await assert.rejects(mismatch.bridge.run(async (_transaction, issue) => {
+        await issue({ ...mismatch.input, targetUserId: 'different-account' });
+      }), error => error.body?.code === 'WORKSPACE_UNAVAILABLE');
+      assert.equal(mismatch.deliveries.length, 0);
+      const twice = fixture();
+      await assert.rejects(twice.bridge.run(async (_transaction, issue) => {
+        await issue(twice.input); await issue(twice.input);
+      }), error => error.body?.code === 'WORKSPACE_UNAVAILABLE');
+      assert.equal(twice.requests.length, 1); assert.equal(twice.deliveries.length, 0);
+      const nested = fixture();
+      await assert.rejects(nested.bridge.run(() => nested.bridge.run(async () => null)),
+        error => error.body?.code === 'WORKSPACE_UNAVAILABLE');
+    });
+
+    test('native HTTP rate limit remains three per sixty seconds through the bridge', async () => {
+      const f = fixture();
+      for (let i = 0; i < 3; i++) {
+        assert.equal((await f.bridge.run(async (_transaction, issue) => { await issue(f.input); return i; })).deliveryState, 'submitted');
+      }
+      await assert.rejects(f.bridge.run(async (_transaction, issue) => { await issue(f.input); }),
+        error => error.statusCode === 429 && error.body.code === 'STAFF_PASSWORD_RESET_RATE_LIMITED');
+      assert.equal(f.deliveries.length, 3); assert.equal(f.rows.verification.length, 3);
+    });
+
+    test('ordinary native password reset outside the Staff bridge retains its existing mail callback', async () => {
+      const f = fixture();
+      const response = await f.auth.handler(new Request(origin + '/api/auth/request-password-reset', {
+        method: 'POST', headers: { origin, 'content-type': 'application/json', 'x-forwarded-for': '192.0.2.84' },
+        body: JSON.stringify({ email: f.input.email, redirectTo: origin + '/en/reset-password' }),
+      }));
+      assert.equal(response.status, 200);
+      await Promise.all(f.outsideTasks);
+      assert.equal(f.deliveries.length, 1); assert.deepEqual(f.events, ['mail']);
     });
   });
 }
@@ -7189,6 +7669,434 @@ async function registerOnboardingServer() {
   });
 }
 
+async function registerDatabaseTrace() {
+  const { EventEmitter } = await import('node:events');
+  const { performance } = await import('node:perf_hooks');
+  const require = createRequire(import.meta.url);
+  const { Response, queueMicrotask } = globalThis;
+  const ts = require('typescript');
+  const { Pool } = require('pg');
+  const traceSource = new URL('../../src/server/authentication/database-trace.ts', import.meta.url);
+  const runId = '0112233445566778';
+  const firstTrace = '1223344556677889';
+  const secondTrace = '2334455667788990';
+  const lockUser = 'select "id" from "user" where "id" = $1 for no key update';
+  const renameKey = 'update "passkey" set "name" = $1 where "id" = $2';
+  const readUser = 'select "id" from "user" where "id" = $1';
+  const privateParameter = 'private-fixture-value';
+  const requestTraceOperations = ['passkey_rename', 'intake', 'dashboard',
+    'staff_workspace', 'staff_intake', 'staff_activity', 'staff_conversation'];
+
+  const compiled = ts.transpileModule(await readFile(traceSource, 'utf8'), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+
+  function loadTrace(overrides = {}, runtimeProcess = process, runtimePerformance = performance) {
+    const entry = { exports: {} };
+    new Function('require', 'module', 'exports', 'process', 'performance', compiled)(specifier => {
+      if (Object.hasOwn(overrides, specifier)) return overrides[specifier];
+      if (specifier === 'server-only') return {};
+      if (specifier === '../database') return { getDatabase: () => assert.fail('A timing fixture must never load the application database.') };
+      return require(specifier);
+    }, entry, entry.exports, runtimeProcess, runtimePerformance);
+    return entry.exports;
+  }
+
+  const { captureAuthDatabaseTiming } = loadTrace();
+
+  function marker(traceId) {
+    return `/* jambo-auth-trace:${runId}:${traceId}:`;
+  }
+
+  class FixtureClient {
+    calls = [];
+    result = Object.freeze({ rows: [{ id: 'fixture-row' }] });
+
+    query(config, ...args) {
+      const callback = typeof args.at(-1) === 'function' ? args.at(-1) : undefined;
+      const sql = typeof config === 'string' ? config : config.text;
+      this.calls.push({ config, sql, args });
+      const failure = sql.includes('fixture_error') ? new Error(privateParameter) : null;
+      if (callback) {
+        queueMicrotask(() => callback(failure, failure ? undefined : this.result));
+        return undefined;
+      }
+      return failure ? Promise.reject(failure) : Promise.resolve(this.result);
+    }
+  }
+
+  class FixturePool extends EventEmitter {
+    client = new FixtureClient();
+    waiters = [];
+    connected = false;
+    borrowed = false;
+
+    get totalCount() { return Number(this.connected); }
+    get idleCount() { return Number(this.connected && !this.borrowed); }
+    get waitingCount() { return this.waiters.length; }
+
+    connect(callback) {
+      if (!callback) return new Promise((resolve, reject) => {
+        this.#checkout((error, client) => error ? reject(error) : resolve(client));
+      });
+      this.#checkout(callback);
+    }
+
+    #checkout(callback) {
+      if (this.borrowed) {
+        this.waiters.push(callback);
+        return;
+      }
+      this.borrowed = true;
+      if (!this.connected) {
+        this.connected = true;
+        this.emit('connect', this.client);
+      }
+      this.emit('acquire', this.client);
+      const release = () => {
+        this.borrowed = false;
+        const next = this.waiters.shift();
+        if (next) this.#checkout(next);
+      };
+      this.client.release = release;
+      callback(undefined, this.client, release);
+    }
+
+    query(sql, values, callback) {
+      if (!callback) return new Promise((resolve, reject) => {
+        this.query(sql, values, (error, result) => error ? reject(error) : resolve(result));
+      });
+      this.connect((error, client, release) => {
+        if (error) return callback(error);
+        client.query(sql, values, (queryError, result) => {
+          release();
+          callback(queryError, result);
+        });
+      });
+    }
+  }
+
+  function checkout(pool) {
+    return new Promise((resolve, reject) => {
+      assert.equal(pool.connect((error, client, release) => error ? reject(error) : resolve({ client, release })), undefined);
+    });
+  }
+
+  function callbackQuery(client, sql, values) {
+    return new Promise((resolve, reject) => {
+      assert.equal(client.query(sql, values, (error, result) => error ? reject(error) : resolve(result)), undefined);
+    });
+  }
+
+  function assertDuration(value) {
+    assert(Number.isFinite(value) && value >= 0);
+  }
+
+  function assertTiming(timing, checkouts, statements) {
+    assertDuration(timing.durationMs);
+    assert.equal(timing.checkouts.length, checkouts);
+    assert.equal(timing.statements.length, statements);
+    assert.equal(timing.omitted, 0);
+    for (const record of [...timing.checkouts, ...timing.statements]) assertDuration(record.durationMs);
+    const serialized = JSON.stringify(timing);
+    for (const value of [privateParameter, lockUser, renameKey, readUser, 'fixture_error', 'private-fixture-query']) {
+      assert(!serialized.includes(value), 'Timing must retain only bounded labels and metrics.');
+    }
+  }
+
+  test('Auth database timing preserves both checkout and query forms and tags only unnamed lock and write SQL', async () => {
+    const pool = new FixturePool();
+    const originalConnect = pool.connect;
+    const originalQuery = pool.client.query;
+    const named = { name: 'private-fixture-query', text: lockUser, values: [privateParameter] };
+    const lockPhases = [
+      ['WITH authority AS (select "id" from "user" where "id"=$1) select "sign_in_id" from "sign_in_policy" where "user_id"=$1 for share of "sign_in_policy"', 'policy_row_lock'],
+      ['WITH authority AS (select "id" from "user" where "id"=$1) select "id" from "session" where "user_id"=$1 for share of "session"', 'session_row_lock'],
+      ['select "session"."id" from "session" inner join "user" on "user"."id"="session"."user_id" where "user"."id"=$1 for share of "session", "user"', 'combined_row_locks'],
+      ['WITH authority AS (select "id" from "user" where "id"=$1 for share of "user") select "id" from "session" where "user_id"=$1 for share of "session"', 'combined_row_locks'],
+      ['select "id" from "private_unknown" where "id" in (select "id" from "user" where "id"=$1) for share of "private_unknown"', 'row_lock'],
+    ];
+    const result = await captureAuthDatabaseTiming(pool, firstTrace, runId, async () => {
+      const client = await pool.connect();
+      try {
+        assert.equal(await client.query(lockUser, [privateParameter]), client.result);
+        assert.equal(await client.query(named), client.result);
+        assert.equal(await client.query(readUser, [privateParameter]), client.result);
+      } finally { client.release(); }
+      const borrowed = await checkout(pool);
+      try {
+        assert.equal(await callbackQuery(borrowed.client, renameKey, [privateParameter, 'disposable-key']), client.result);
+        await assert.rejects(borrowed.client.query('select fixture_error', []), { message: privateParameter });
+        for (const [sql] of lockPhases) assert.equal(await borrowed.client.query(sql, [privateParameter]), client.result);
+      } finally { borrowed.release(); }
+      return client.result;
+    });
+
+    assert.equal(result.result, pool.client.result);
+    assertTiming(result.timing, 2, 5 + lockPhases.length);
+    assert.deepEqual(result.timing.checkouts.map(({ connection, failed }) => [connection, failed]), [['new', false], ['reused', false]]);
+    assert.deepEqual(result.timing.statements.map(({ failed }) => failed), [false, false, false, false, true, ...lockPhases.map(() => false)]);
+    assert.deepEqual(result.timing.statements.slice(5).map(({ phase }) => phase), lockPhases.map(([, phase]) => phase));
+    for (const [index, [sql]] of lockPhases.entries()) {
+      const call = pool.client.calls[index + 5];
+      assert(call.sql.startsWith(marker(firstTrace)) && call.sql.endsWith(sql));
+      assert.deepEqual(call.args[0], [privateParameter]);
+    }
+    const [lock, prepared, read, write] = pool.client.calls;
+    assert(lock.sql.startsWith(marker(firstTrace)) && lock.sql.endsWith(lockUser));
+    assert.equal(prepared.sql, lockUser);
+    assert.equal(prepared.config.name, named.name);
+    assert.deepEqual(prepared.config.values, named.values);
+    assert.equal(read.sql, readUser);
+    assert(write.sql.startsWith(marker(firstTrace)) && write.sql.endsWith(renameKey));
+    assert.deepEqual(write.args[0], [privateParameter, 'disposable-key']);
+    assert.equal(pool.connect, originalConnect);
+    assert.equal(pool.client.query, originalQuery);
+    const workFailure = new Error('fixture-work-failed');
+    await assert.rejects(captureAuthDatabaseTiming(pool, secondTrace, runId, async () => {
+      const client = await pool.connect();
+      try {
+        await client.query(lockUser, [privateParameter]);
+        throw workFailure;
+      } finally { client.release(); }
+    }), error => error === workFailure);
+    assert.equal(pool.connect, originalConnect);
+    assert.equal(pool.client.query, originalQuery);
+  });
+
+  test('Auth database timing binds a queued callback to its originating trace and ignores ambient queries', async () => {
+    const pool = new FixturePool();
+    const started = Promise.withResolvers();
+    const releaseFirst = Promise.withResolvers();
+    const first = captureAuthDatabaseTiming(pool, firstTrace, runId, async () => {
+      const client = await pool.connect();
+      started.resolve();
+      try { await releaseFirst.promise; }
+      finally { client.release(); }
+    });
+    await started.promise;
+    const second = captureAuthDatabaseTiming(pool, secondTrace, runId, () => pool.query(lockUser, [privateParameter]));
+    const ambient = pool.query(renameKey, [privateParameter, 'disposable-key']);
+    try {
+      assert.equal(pool.waitingCount, 2);
+    } finally { releaseFirst.resolve(); }
+    const [firstResult, secondResult] = await Promise.all([first, second, ambient]);
+    assertTiming(firstResult.timing, 1, 0);
+    assertTiming(secondResult.timing, 1, 1);
+    assert.equal(secondResult.result, pool.client.result);
+    assert.equal(secondResult.timing.checkouts[0].idle, 0);
+    assert.equal(secondResult.timing.checkouts[0].connection, 'reused');
+    assert.deepEqual(pool.client.calls.map(({ sql }) => [sql.startsWith(marker(secondTrace)), sql.endsWith(renameKey)]), [[true, false], [false, true]]);
+  });
+
+  function requestTraceFixture({ environment = 'development', flag = { runId, expiresAt: Date.now() + 60_000 },
+    fileMode = 0o600, clock = performance } = {}) {
+    const pool = new FixturePool();
+    const output = [];
+    let opened = 0;
+    let pools = 0;
+    const runtimeProcess = { env: { NODE_ENV: environment }, cwd: () => '/tmp/jambo-finance-fixture/apps/web' };
+    const { traceAuthRequest } = loadTrace({
+      '../database': { getDatabase: () => { pools++; return { $client: pool }; } },
+      'node:fs/promises': {
+        open: async filename => {
+          opened++;
+          assert(filename.endsWith('/.local/auth-trace/active.json'));
+          if (!flag) throw new Error('Fixture has no activation file.');
+          const contents = JSON.stringify(flag);
+          return {
+            stat: async () => ({ isFile: () => true, mode: fileMode, size: contents.length }),
+            readFile: async () => contents,
+            close: async () => {},
+          };
+        },
+        appendFile: async (filename, data, options) => output.push({ filename, data, options }),
+      },
+    }, runtimeProcess, clock);
+    return { pool, output, traceAuthRequest, get opened() { return opened; }, get pools() { return pools; } };
+  }
+
+  test('Auth database timing activates only with a current private development capture', async () => {
+    for (const operation of requestTraceOperations) for (const [environment, flag, fileMode, active] of [
+      ['production', { runId, expiresAt: Date.now() + 60_000 }, 0o600, false],
+      ['development', null, 0o600, false],
+      ['development', { runId, expiresAt: Date.now() - 60_000 }, 0o600, false],
+      ['development', { runId, expiresAt: Date.now() + 60_000 }, 0o644, false],
+      ['development', { runId, expiresAt: Date.now() + 60_000 }, 0o600, true],
+    ]) {
+      const fixture = requestTraceFixture({ environment, flag, fileMode });
+      const { pool, output, traceAuthRequest } = fixture;
+      let contextReads = 0;
+      const unreadContext = { get enteredAt() { contextReads++; throw new Error(privateParameter); } };
+      let workCalls = 0;
+      const expected = new Response(privateParameter, { status: 200, headers: { 'x-private-fixture': privateParameter } });
+      const result = await traceAuthRequest(operation, async () => {
+        workCalls++;
+        await pool.query(renameKey, [privateParameter, 'disposable-key']);
+        return expected;
+      }, active ? undefined : unreadContext);
+      assert.equal(result, expected);
+      assert.equal(workCalls, 1);
+      assert.equal(contextReads, 0, 'Production and unarmed requests never inspect optional route context.');
+      assert.equal(result.bodyUsed, false);
+      assert.equal(result.headers.get('x-private-fixture'), privateParameter);
+      assert.equal(fixture.opened, environment === 'development' ? 1 : 0);
+      assert.equal(fixture.pools, Number(active));
+      assert.equal(output.length, Number(active));
+      if (active) {
+        assert(output[0].filename.endsWith(`/.local/auth-trace/${runId}-requests.ndjson`));
+        assert.equal(output[0].options.mode, 0o600);
+        const record = JSON.parse(output[0].data);
+        assert.equal(record.operation, operation);
+        assert.deepEqual(Object.keys(record).sort(),
+          ['traceId', 'operation', 'startedAt', 'status', 'durationMs', 'checkouts', 'statements', 'omitted'].sort());
+        assert(!output[0].data.includes('x-private-fixture'));
+        assert.equal(record.status, 200);
+        assert.equal(record.statements.length, 1);
+        assert(!output[0].data.includes(privateParameter));
+        assert(pool.client.calls[0].sql.startsWith(marker(record.traceId)));
+      } else {
+        assert.equal(pool.client.calls[0].sql, renameKey);
+      }
+    }
+  });
+
+  test('Auth database timing accepts only bounded monotonic route entry and retains no caller context', async () => {
+    const captureStart = 2_000_000;
+    const clock = { now: () => captureStart };
+    let getterReads = 0;
+    const cases = [
+      ['missing', undefined], ['null', null], ['scalar', captureStart - 1], ['empty', {}],
+      ['string', { enteredAt: String(captureStart - 1) }], ['negative', { enteredAt: -1 }],
+      ['NaN', { enteredAt: NaN }], ['infinite', { enteredAt: Infinity }],
+      ['future', { enteredAt: captureStart + 1 }], ['too old', { enteredAt: captureStart - 1_800_001 }],
+      ['throwing getter', { get enteredAt() { getterReads++; throw new Error(privateParameter); } }],
+      ['valid', { enteredAt: captureStart - 125.12345, email: privateParameter, enteredAtUtc: privateParameter }, 125.123],
+      ['current', { enteredAt: captureStart }, 0],
+      ['limit', { enteredAt: captureStart - 1_800_000 }, 1_800_000],
+    ];
+    for (const operation of requestTraceOperations) for (const [name, context, preludeMs] of cases) {
+      const { pool, output, traceAuthRequest } = requestTraceFixture({ clock });
+      const originalConnect = pool.connect;
+      const originalQuery = pool.client.query;
+      const expected = new Response(privateParameter, { status: 202, headers: { 'x-private-fixture': privateParameter } });
+      let calls = 0;
+      const response = await traceAuthRequest(operation, async () => {
+        calls++;
+        await pool.query(readUser, [privateParameter]);
+        return expected;
+      }, context);
+      assert.equal(response, expected, name);
+      assert.equal(response.bodyUsed, false, name);
+      assert.equal(response.headers.get('x-private-fixture'), privateParameter, name);
+      assert.equal(calls, 1, name);
+      assert.equal(output.length, 1, name);
+      const record = JSON.parse(output[0].data);
+      const keys = ['traceId', 'operation', 'startedAt', 'status', 'durationMs', 'checkouts', 'statements', 'omitted'];
+      if (preludeMs !== undefined) {
+        keys.push('routeTiming');
+        assert.deepEqual(Object.keys(record.routeTiming).sort(), ['enteredAt', 'preludeMs']);
+        assert.equal(record.routeTiming.preludeMs, preludeMs, name);
+        assert.match(record.routeTiming.enteredAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+        assert(Math.abs(Date.parse(record.startedAt) - Date.parse(record.routeTiming.enteredAt) - preludeMs) < 10, name);
+      } else assert.equal(Object.hasOwn(record, 'routeTiming'), false, name);
+      assert.deepEqual(Object.keys(record).sort(), keys.sort(), name);
+      assert.equal(record.operation, operation);
+      assert.equal(record.status, 202);
+      assert(!output[0].data.includes(privateParameter), name);
+      assert(!output[0].data.includes('x-private-fixture'), name);
+      assert.equal(pool.connect, originalConnect, name);
+      assert.equal(pool.client.query, originalQuery, name);
+    }
+    assert.equal(getterReads, requestTraceOperations.length, 'An invalid context cannot escape or rerun any request.');
+  });
+
+  test('Auth database request timing preserves a thrown work error and restores its pool hooks', async () => {
+    for (const operation of requestTraceOperations) {
+      const { pool, output, traceAuthRequest } = requestTraceFixture();
+      const originalConnect = pool.connect;
+      const originalQuery = pool.client.query;
+      const failure = new Error(privateParameter);
+      let calls = 0;
+      await assert.rejects(traceAuthRequest(operation, async () => {
+        calls++;
+        await pool.query(lockUser, [privateParameter]);
+        throw failure;
+      }, { enteredAt: performance.now() }), error => error === failure);
+      assert.equal(calls, 1);
+      assert.equal(output.length, 0);
+      assert.equal(pool.connect, originalConnect);
+      assert.equal(pool.client.query, originalQuery);
+    }
+  });
+
+  async function waitUntil(check, message) {
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      const observed = await check();
+      if (observed) return observed;
+      await delay(10);
+    }
+    assert.fail(message);
+  }
+
+  // Opt-in only. A random fixture database name and matching owner are verified
+  // before writing. The fixture address is always loopback.
+  const fixtureDatabase = process.env.JAMBO_FINANCE_AUTH_TRACE_FIXTURE_DATABASE;
+  test('Auth database timing observes a real queued checkout and marks a real PostgreSQL row lock', {
+    skip: fixtureDatabase === undefined ? 'requires a private loopback PostgreSQL 18 fixture' : false,
+    timeout: 20_000,
+  }, async t => {
+    const port = Number(process.env.JAMBO_FINANCE_AUTH_TRACE_FIXTURE_PORT);
+    const password = process.env.JAMBO_FINANCE_AUTH_TRACE_FIXTURE_PASSWORD;
+    assert.match(fixtureDatabase, /^auth_trace_fixture_[a-f0-9]{16}$/);
+    assert(Number.isInteger(port) && port > 1024 && port <= 65535);
+    assert.match(password, /^[a-f0-9]{48}$/);
+    const settings = { host: '127.0.0.1', port, database: fixtureDatabase, user: 'auth_trace_fixture', password,
+      ssl: false, connectionTimeoutMillis: 3000, statement_timeout: 6000 };
+    const pool = new Pool({ ...settings, max: 1 });
+    const fixture = new Pool({ ...settings, max: 2 });
+    t.after(async () => { await Promise.all([pool.end(), fixture.end()]); });
+    const { rows: [identity] } = await fixture.query(`select current_database() as database, current_user as role,
+      current_setting('server_version_num')::int as version,
+      not exists(select 1 from pg_tables where schemaname = 'public') as empty`);
+    assert.equal(identity.database, fixtureDatabase);
+    assert.equal(identity.role, settings.user);
+    assert(identity.version >= 180000 && identity.version < 190000 && identity.empty, 'Expected an empty PostgreSQL 18 fixture.');
+    await fixture.query('create table "user" (id text primary key); insert into "user" values (\'disposable-row\')');
+
+    const reserved = await pool.connect();
+    const checkoutTrace = captureAuthDatabaseTiming(pool, firstTrace, runId, () => pool.query('select 1'));
+    try { await waitUntil(() => pool.waitingCount === 1, 'The real pg pool did not queue checkout.'); }
+    finally { reserved.release(); }
+    const checkoutResult = await checkoutTrace;
+    assertTiming(checkoutResult.timing, 1, 1);
+    assert.equal(checkoutResult.timing.checkouts[0].idle, 0);
+    assert.equal(checkoutResult.timing.checkouts[0].connection, 'reused');
+
+    const blocker = await fixture.connect();
+    let lockTrace;
+    try {
+      await blocker.query('begin');
+      const { rows: [{ pid }] } = await blocker.query('select pg_backend_pid() as pid');
+      await blocker.query(lockUser, ['disposable-row']);
+      lockTrace = captureAuthDatabaseTiming(pool, secondTrace, runId, () => pool.query(lockUser, ['disposable-row']));
+      await waitUntil(async () => {
+        const { rows: [{ blocked }] } = await fixture.query(`select exists (
+          select 1 from pg_stat_activity where wait_event_type = 'Lock'
+          and query like $1 and $2 = any(pg_blocking_pids(pid))) as blocked`, [`${marker(secondTrace)}%`, pid]);
+        return blocked;
+      }, 'PostgreSQL never reported the marked statement waiting on the fixture blocker.');
+    } finally {
+      try { await blocker.query('rollback'); }
+      finally { blocker.release(); }
+    }
+    const lockResult = await lockTrace;
+    assert.equal(lockResult.result.rowCount, 1);
+    assertTiming(lockResult.timing, 1, 1);
+  });
+}
+
 async function registerResourcePolicy() {
   const { createFixture } = await import('../database/fixture.mjs');
 
@@ -7272,6 +8180,7 @@ async function registerResourcePolicy() {
     }
     return { database, auth, person, hashes,
       ...named('server/staff-session/policy-selection'),
+      ...named('server/authentication/account-session-policy'),
       ...named('server/authentication/current-session'),
       ...named('server/authentication/session-access') };
   }
@@ -7386,6 +8295,35 @@ async function registerResourcePolicy() {
         return work ? work(transaction, binding, status) : status;
       }, { isolationLevel: 'read committed' });
     }
+    async function lockedAccountOperation(person, work, createGuard = runtime.lockDashboardSessionAccess) {
+      const binding = await runtime.resolveCurrentSession(person.headers);
+      return runtime.database.transaction(async transaction => {
+        await transaction.execute(require('drizzle-orm').sql`SET LOCAL lock_timeout = '5s'`);
+        await transaction.execute(require('drizzle-orm').sql`SELECT id FROM "user" WHERE id=${binding.userId} FOR SHARE`);
+        const guard = await createGuard(transaction, binding);
+        return work ? work(transaction, binding, guard) : guard.status;
+      }, { isolationLevel: 'read committed' });
+    }
+    async function lockedApplicationOperation(person, work) {
+      return lockedAccountOperation(person, work, async (transaction, binding) => {
+        const guard = await runtime.lockResourceSessionAccess(transaction, binding, runtime.selectApplicationSessionPolicy);
+        const status = guard.initialStatus ?? await guard.readStatus();
+        return { ...guard, status, assertCurrent: status.reason === null ? guard.assertCurrent : null };
+      });
+    }
+    const defaultResourceReads = [lockedAccountOperation, lockedApplicationOperation];
+    async function accountDenied(person, reason, readOperation) {
+      for (const read of readOperation ? [readOperation] : defaultResourceReads) await read(person, async (transaction, binding, guard) => {
+        assert.equal(guard.status.reason, reason);
+        assert.equal(guard.assertCurrent, null, 'a denied initial status cannot authorize resource writes');
+      });
+    }
+    function protectedAccountOperation(person, work, read = lockedAccountOperation) {
+      return read(person, async (transaction, binding, guard) => {
+        if (guard.status.reason === null) await work(transaction, binding, guard.assertCurrent);
+        return guard.status;
+      });
+    }
     async function times(person, { signedInAgo = 600, activityAgo = 1, absoluteAfter = 28_200, factorAgo = 30 } = {}) {
       await owner.query(`WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now)
       UPDATE sign_in_policy SET signed_in_at=clock.now-$2*interval '1 second',
@@ -7401,6 +8339,31 @@ async function registerResourcePolicy() {
     async function waitForNativeExpiry(expiresAt) {
       await owner.query(`SELECT pg_sleep(GREATEST(0,
       extract(epoch FROM $1::timestamptz - clock_timestamp()) + 0.01))`, [expiresAt]);
+    }
+    async function withActivityMutation(person, body, after, work) {
+      // Only this synthetic account is affected. Depth prevents the deliberate
+      // after-trigger policy update from recursively firing itself forever.
+      await owner.query(`CREATE FUNCTION mutate_activity_facts() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN IF NEW.sign_in_id=TG_ARGV[0]::uuid AND pg_trigger_depth()=1 THEN ${body} END IF; RETURN NEW; END; $$`);
+      try {
+        await owner.query(`CREATE TRIGGER mutate_activity_facts ${after ? 'AFTER' : 'BEFORE'} UPDATE ON sign_in_policy
+        FOR EACH ROW EXECUTE FUNCTION mutate_activity_facts('${person.signInId}')`);
+        await work();
+      } finally {
+        await owner.query('DROP TRIGGER IF EXISTS mutate_activity_facts ON sign_in_policy');
+        await owner.query('DROP FUNCTION IF EXISTS mutate_activity_facts()');
+      }
+    }
+    async function activitySnapshot(person) {
+      return (await owner.query(`SELECT
+      (SELECT to_jsonb(p) FROM sign_in_policy p WHERE sign_in_id=$1) AS policy,
+      (SELECT jsonb_build_array(email_verified,two_factor_enabled,authenticator_version,recovery_codes_version,recovery_codes_acknowledged_version)
+        FROM "user" WHERE id=$2) AS account_proof,
+      (SELECT jsonb_build_array(factor_method,factor_verified_at,factor_authenticator_version,factor_recovery_codes_version,factor_passkey_id)
+        FROM session WHERE id=$3) AS session_proof,
+      (SELECT jsonb_agg(jsonb_build_array(id,verified) ORDER BY id) FROM two_factor WHERE user_id=$2) AS factors,
+      (SELECT jsonb_agg(id ORDER BY id) FROM passkey WHERE user_id=$2) AS passkey_ids`,
+      [person.signInId, person.id, person.session.id])).rows[0];
     }
     const selectedResource = { policy: (transaction, userId) => runtime.selectApplicationSessionPolicy(transaction, userId), action: 'resource' };
     async function privileged({ founder = true, admin = true } = {}) {
@@ -7423,6 +8386,12 @@ async function registerResourcePolicy() {
       assert.deepEqual(Object.keys(status).sort(), ['absoluteExpiresAt','idleExpiresAt','policy','reason','revision','serverNow','signInId','state','warningAt'].sort());
       assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 60_000);
       assert(!JSON.stringify(status).includes(person.session.token)); assert(!JSON.stringify(status).includes('SYNTHETIC_POLICY_'));
+      await lockedOperation(person, staffResource, async (transaction, binding) => {
+        const inspection = await runtime.inspectSessionAccessWithProof(transaction, binding, staffResource);
+        assert.deepEqual(Object.keys(inspection).sort(), ['proof', 'status']);
+        assert.deepEqual(Object.keys(inspection.proof).sort(),
+          ['authenticatorVersion', 'checkedAt', 'method', 'passkeyId', 'recoveryVersion', 'signedInAt', 'verifiedAt'].sort());
+      });
     });
     await check('caller resource checks preserve user then session locks on one transaction and never run native cleanup', async () => {
       const person = await ready(), operation = observe(() => lockedOperation(person));
@@ -7441,15 +8410,22 @@ async function registerResourcePolicy() {
         'the later clock check remains a separate statement');
     });
     await check('the exact native-session lock rejects expiry, token changes and revocation during its wait', async () => {
-      for (const change of ['expire', 'replace-token', 'revoke']) {
+      for (const read of [lockedOperation, ...defaultResourceReads]) for (const change of ['expire', 'replace-token', 'revoke',
+        ...(read === lockedOperation ? [] : ['extend-expiry', 'factor-generation'])]) {
         const person = await ready();
-        const expiresAt = change === 'expire' ? await shortenNativeSession(person) : undefined;
+        const expiresAt = ['expire', 'extend-expiry'].includes(change) ? await shortenNativeSession(person) : undefined;
         const gate = await owner.connect();
+        const policyGate = read !== lockedOperation && ['expire', 'replace-token', 'revoke'].includes(change)
+          ? await owner.connect() : null;
         let operation;
         try {
           await gate.query('BEGIN');
           await gate.query('SELECT id FROM session WHERE id=$1 FOR UPDATE', [person.session.id]);
-          operation = observe(() => lockedOperation(person));
+          if (policyGate) {
+            await policyGate.query('BEGIN');
+            await policyGate.query('SELECT sign_in_id FROM sign_in_policy WHERE sign_in_id=$1 FOR UPDATE', [person.signInId]);
+          }
+          operation = observe(() => read(person));
           await waitForBlock(operation, gate.processID);
           assert.match(operation.queries.at(-1).sql, /WITH locked_session/i);
           if (expiresAt) await waitForNativeExpiry(expiresAt);
@@ -7457,14 +8433,133 @@ async function registerResourcePolicy() {
             await gate.query('UPDATE session SET token=$2 WHERE id=$1', [person.session.id, randomUUID()]);
           }
           if (change === 'revoke') await gate.query('DELETE FROM session WHERE id=$1', [person.session.id]);
+          if (change === 'extend-expiry') await gate.query("UPDATE session SET expires_at=clock_timestamp()+interval '1 hour' WHERE id=$1", [person.session.id]);
+          if (change === 'factor-generation') await gate.query('UPDATE session SET factor_authenticator_version=$2 WHERE id=$1', [person.session.id, randomUUID()]);
           await gate.query('COMMIT');
-          expectDenied(await operation.done, 'UNAUTHORIZED', 401);
-          assert(!operation.queries.some(({sql}) => /for share of "sign_in_policy"/i.test(sql)), change);
+          // Native proof must come from the actual locked row, including an
+          // EvalPlanQual update that this statement's original snapshot lacks.
+          const outcome = await operation.done;
+          if (change === 'extend-expiry') {
+            assert.equal(outcome.ok, true, outcome.error?.message);
+            assert.equal(outcome.value.state, 'active'); assert.equal(outcome.value.reason, null);
+          } else if (change === 'factor-generation') {
+            assert.equal(outcome.ok, true, outcome.error?.message);
+            assert.equal(outcome.value.state, 'reauthentication-required');
+            assert.equal(outcome.value.reason, 'SESSION_FACTOR_CHANGED');
+          }
+          else expectDenied(outcome, 'UNAUTHORIZED', 401);
+          // An independent policy lock stays held until invalid-native denial
+          // settles. The dependent statement must not acquire that later lock.
+          if (policyGate) assert(operation.queries.some(({sql}) => /resource_native_session AS MATERIALIZED/i.test(sql)), change);
+          else if (read === lockedOperation) assert(!operation.queries.some(({sql}) => /for share of "sign_in_policy"/i.test(sql)), change);
         } finally {
           await gate.query('ROLLBACK');
           gate.release();
+          if (policyGate) { await policyGate.query('ROLLBACK'); policyGate.release(); }
           await operation?.done;
         }
+      }
+    });
+    for (const method of ['totp', 'passkey']) await check(`default Account and application ${method} admission combine policy facts and use only required initial reads`, async () => {
+      for (const read of defaultResourceReads) {
+        const person = await ready(method), operation = observe(() => read(person));
+        const outcome = await operation.done;
+        if (!outcome.ok) throw outcome.error;
+        assert.equal(outcome.value.state, 'active'); assert.equal(outcome.value.policy, 'staff');
+        const userLock = operation.queries.findIndex(({ sql }) => /from "user".*for share/i.test(sql));
+        const commit = operation.queries.findIndex(({ sql }, index) => index > userLock && /^commit/i.test(sql));
+        const initialReads = operation.queries.slice(userLock + 1, commit);
+        assert.equal(initialReads.length, method === 'totp' ? 1 : 3);
+        assert.match(initialReads[0].sql, /for share of "session"/i);
+        assert.match(initialReads[0].sql, /resource_native_session AS MATERIALIZED/i);
+        assert.match(initialReads[0].sql, /for share of "sign_in_policy"/i);
+        assert.match(initialReads[0].sql, /staff_access/i);
+        assert.match(initialReads[0].sql, /staff_workspace_membership/i);
+        assert.match(initialReads[0].sql, /audit_event/i);
+        if (method === 'passkey') {
+          assert.match(initialReads[1].sql, /from "passkey"[\s\S]*for share/i);
+          assert.match(initialReads[2].sql, /session_clock/i);
+        }
+        assert(initialReads.every(query => query.processId === initialReads[0].processId));
+        assert(!initialReads.some(({ sql }) => /^delete/i.test(sql)));
+      }
+    });
+    await check('default Account and application initial status never cache later resource clock checks', async () => {
+      for (const selection of [runtime.selectAccountSessionPolicy, runtime.selectApplicationSessionPolicy]) {
+        const person = await ready(), gate = await owner.connect(); let operation;
+        const marker = randomUUID();
+        await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)', [marker]);
+        await times(person, { activityAgo: 298.5 });
+        try {
+          await gate.query('BEGIN'); await gate.query('SELECT id FROM rate_limit WHERE id=$1 FOR UPDATE', [marker]);
+          operation = observe(() => lockedAccountOperation(person, async (transaction, binding, guard) => {
+            assert.equal(guard.initialStatus.reason, null);
+            const initial = { ...guard.initialStatus }, before = operation.queries.length;
+            assert.equal((await guard.readStatus()).reason, null);
+            assert.equal(operation.queries.length, before + 1);
+            assert.equal((await guard.assertCurrent()).reason, null);
+            assert.equal(operation.queries.length, before + 2);
+            await transaction.execute(require('drizzle-orm').sql`SELECT id FROM rate_limit WHERE id=${marker} FOR UPDATE`);
+            const afterWait = operation.queries.length;
+            assert.equal((await guard.readStatus()).reason, 'SESSION_IDLE_EXPIRED');
+            assert.equal(operation.queries.length, afterWait + 1);
+            await assert.rejects(guard.assertCurrent(), error => error.body?.code === 'SESSION_IDLE_EXPIRED');
+            assert.equal(operation.queries.length, afterWait + 2);
+            assert.deepEqual(guard.initialStatus, initial);
+          }, (transaction, binding) => runtime.lockResourceSessionAccess(transaction, binding, selection)));
+          await waitForBlock(operation, gate.processID); await delay(1600); await gate.query('COMMIT');
+          const outcome = await operation.done; if (!outcome.ok) throw outcome.error;
+        } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
+        for (const removeResource of [false, true]) {
+          const lockedPerson = await ready(), resourceId = randomUUID(), resourceGate = await owner.connect();
+          let lockedRead, admitted = 0, admittedIds;
+          await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)', [resourceId]);
+          const nativeExpiry = await shortenNativeSession(lockedPerson);
+          try {
+            await resourceGate.query('BEGIN');
+            await resourceGate.query('SELECT id FROM rate_limit WHERE id=$1 FOR UPDATE', [resourceId]);
+            lockedRead = observe(() => lockedAccountOperation(lockedPerson, (transaction, binding, guard) =>
+              guard.lockAndAssertCurrent(require('drizzle-orm').sql`SELECT id FROM rate_limit WHERE id=${resourceId} FOR UPDATE`, rows => {
+                admitted++; admittedIds = rows.map(row => row.id);
+                if (rows.length !== 1) throw new (require('better-auth/api').APIError)('FORBIDDEN', { code: 'SYNTHETIC_RESOURCE_REQUIRED' });
+                return rows[0].id;
+              }), (transaction, binding) => runtime.lockResourceSessionAccess(transaction, binding, selection)));
+            await waitForBlock(lockedRead, resourceGate.processID);
+            await waitForNativeExpiry(nativeExpiry);
+            if (removeResource) await resourceGate.query('DELETE FROM rate_limit WHERE id=$1', [resourceId]);
+            await resourceGate.query('COMMIT');
+            expectDenied(await lockedRead.done, removeResource ? 'SYNTHETIC_RESOURCE_REQUIRED' : 'UNAUTHORIZED', removeResource ? 403 : 401);
+            assert.equal(admitted, 1);
+            assert.deepEqual(admittedIds, removeResource ? [] : [resourceId]);
+            assert.equal(lockedRead.queries.filter(({ sql }) => /locked_resource_rows AS MATERIALIZED/i.test(sql)).length, 1);
+          } finally { await resourceGate.query('ROLLBACK'); resourceGate.release(); await lockedRead?.done; }
+        }
+      }
+    });
+    await check('custom resource selectors retain their order and do not acquire an eager initial clock', async () => {
+      for (const selection of [runtime.selectAccountSessionPolicy, runtime.selectApplicationSessionPolicy, 'staff']) {
+        const person = await ready(); let selections = 0;
+        const custom = typeof selection === 'function' ? async (transaction, userId) => {
+          selections++;
+          assert(!operation.queries.some(({ sql }) => /for share of "session"/i.test(sql)));
+          return selection(transaction, userId);
+        } : selection;
+        const expectedSelections = typeof selection === 'function' ? 1 : 0;
+        const operation = observe(() => lockedAccountOperation(person, async (transaction, binding, guard) => {
+          assert.equal(guard.initialStatus, undefined); assert.equal(selections, expectedSelections);
+          const statements = operation.queries.map(({ sql }) => sql);
+          const role = statements.findIndex(sql => /left join "staff_access"/i.test(sql));
+          const native = statements.findIndex(sql => /for share of "session"/i.test(sql));
+          const facts = statements.findIndex(sql => /for share of "sign_in_policy"/i.test(sql));
+          if (typeof selection === 'function') assert(role >= 0 && native > role && facts > native);
+          else assert(role === -1 && native >= 0 && facts > native);
+          assert(!statements.some(sql => /session_clock/i.test(sql)));
+          const before = operation.queries.length;
+          assert.equal((await guard.readStatus()).state, 'active');
+          assert.equal((await guard.assertCurrent()).state, 'active');
+          assert.equal(operation.queries.length, before + 2); assert.equal(selections, expectedSelections);
+        }, (transaction, binding) => runtime.lockResourceSessionAccess(transaction, binding, custom)));
+        const outcome = await operation.done; if (!outcome.ok) throw outcome.error;
       }
     });
     await check('missing or forged cookies return the fixed signed-out policy DTO', async () => {
@@ -7483,34 +8578,42 @@ async function registerResourcePolicy() {
         const person = await ready(); await owner.query(`DELETE FROM ${table} WHERE sign_in_id=$1`,[person.signInId]);
         const status = await runtime.readSessionPolicyStatus(person.headers); assert.equal(status.reason,'SESSION_POLICY_REQUIRED');
         expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_POLICY_REQUIRED');
+        await accountDenied(person, 'SESSION_POLICY_REQUIRED');
       }
     });
     await check('unacknowledged or unverified setup stays outside protected resources', async () => {
       const person = await ready(); await owner.query('UPDATE "user" SET recovery_codes_acknowledged_version=null WHERE id=$1',[person.id]);
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).reason,'ACCOUNT_SETUP_REQUIRED');
       expectDenied(await observe(() => lockedOperation(person)).done,'ACCOUNT_SETUP_REQUIRED');
+      await accountDenied(person, 'ACCOUNT_SETUP_REQUIRED');
       await owner.query('UPDATE "user" SET recovery_codes_acknowledged_version=recovery_codes_version,email_verified=false WHERE id=$1',[person.id]);
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).reason,'ACCOUNT_SETUP_REQUIRED');
+      await accountDenied(person, 'ACCOUNT_SETUP_REQUIRED');
     });
     await check('missing proof and old authenticator generation are denied', async () => {
       const missing = await ready(); await owner.query('UPDATE session SET factor_method=null,factor_verified_at=null,factor_authenticator_version=null WHERE id=$1',[missing.session.id]);
       expectDenied(await observe(() => lockedOperation(missing)).done,'SESSION_FACTOR_REQUIRED');
+      await accountDenied(missing, 'SESSION_FACTOR_REQUIRED');
       const old = await ready(); await owner.query('UPDATE "user" SET authenticator_version=$2 WHERE id=$1',[old.id,randomUUID()]);
       expectDenied(await observe(() => lockedOperation(old)).done,'SESSION_FACTOR_CHANGED');
+      await accountDenied(old, 'SESSION_FACTOR_CHANGED');
     });
     await check('future or pre-sign-in factor evidence never establishes current assurance', async () => {
       const person = await ready();
       for (const expression of ["clock_timestamp()+interval '1 minute'","clock_timestamp()-interval '2 minutes'"]) {
         await owner.query(`UPDATE session SET factor_verified_at=${expression} WHERE id=$1`,[person.session.id]);
         expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_FACTOR_CHANGED');
+        await accountDenied(person, 'SESSION_FACTOR_CHANGED');
       }
     });
     await check('recovery sessions are restricted and replacement invalidates their exact batch proof', async () => {
       const person = await ready('recovery-code');
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).state,'recovery-restricted');
       expectDenied(await observe(() => lockedOperation(person)).done,'RECOVERY_SESSION_RESTRICTED');
+      await accountDenied(person, 'RECOVERY_SESSION_RESTRICTED');
       const replacement = randomUUID(); await owner.query('UPDATE "user" SET recovery_codes_version=$2,recovery_codes_acknowledged_version=$2 WHERE id=$1',[person.id,replacement]);
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_FACTOR_CHANGED');
+      await accountDenied(person, 'SESSION_FACTOR_CHANGED');
     });
     await check('passkey proof requires its exact currently owned credential, not another key presence', async () => {
       const person = await ready('passkey'); assert.equal((await lockedOperation(person)).state,'active');
@@ -7518,14 +8621,17 @@ async function registerResourcePolicy() {
       VALUES($1,$2,'SYNTHETIC_OTHER_KEY',$3,0,'singleDevice',false)`,[randomUUID(),person.id,randomUUID()]);
       await owner.query('DELETE FROM passkey WHERE id=$1',[person.passkeyId]);
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_FACTOR_CHANGED');
+      await accountDenied(person, 'SESSION_FACTOR_CHANGED');
     });
     await check('four-minute warning and five-minute idle expiry use server time', async () => {
       const person = await ready(); await times(person,{activityAgo:241});
       const warning = await runtime.readSessionPolicyStatus(person.headers); assert.equal(warning.state,'warning'); assert.equal(warning.reason,null);
       assert.equal((await lockedOperation(person)).state,'warning');
+      for (const read of defaultResourceReads) assert.equal((await read(person)).state, 'warning');
       await times(person,{activityAgo:301}); const locked = await runtime.readSessionPolicyStatus(person.headers);
       assert.equal(locked.state,'locked'); assert.equal(locked.reason,'SESSION_IDLE_EXPIRED');
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_IDLE_EXPIRED');
+      await accountDenied(person, 'SESSION_IDLE_EXPIRED');
     });
     await check('client resource timing permits fifteen minutes with a fourteen-minute warning independently of staff timing', async () => {
       const person = await ready(), clientResource = {policy:'client',action:'resource'};
@@ -7556,9 +8662,23 @@ async function registerResourcePolicy() {
         const status = await runtime.readSessionPolicyStatus(person.headers);
         assert.equal(status.policy, 'admin'); assert.equal(status.state, 'active');
         assert.equal((await lockedOperation(person, selectedResource)).policy, 'admin');
+        for (const read of defaultResourceReads) assert.equal((await read(person)).policy, 'admin');
         const activity = (await owner.query('SELECT last_activity_at FROM sign_in_policy WHERE sign_in_id=$1', [person.signInId])).rows[0].last_activity_at;
         assert.equal(Date.parse(status.idleExpiresAt) - activity.getTime(), 1_800_000);
         assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 60_000);
+      }
+    });
+    await check('default Account and application policies distinguish retained staff, unproven Admin and no staff records', async () => {
+      for (const read of defaultResourceReads) {
+        const person = await ready();
+        await owner.query("INSERT INTO staff_workspace_membership(user_id,role,state,revision) VALUES($1,'admin','active',1)", [person.id]);
+        assert.equal((await read(person)).policy, 'staff', 'an Admin row alone is not controlled provenance');
+        await owner.query("UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1", [person.id]);
+        assert.equal((await read(person)).policy, 'staff', 'revoked membership still preserves staff timing');
+        await owner.query('DELETE FROM staff_workspace_membership WHERE user_id=$1', [person.id]);
+        assert.equal((await read(person)).policy, 'staff', 'suspended staff presence still selects staff timing');
+        await owner.query('DELETE FROM staff_access WHERE user_id=$1', [person.id]);
+        assert.equal((await read(person)).policy, 'client');
       }
     });
     await check('Admin warning starts at29minutes and expiry at30minutes cannot be revived by activity', async () => {
@@ -7598,23 +8718,25 @@ async function registerResourcePolicy() {
       expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,
         { signInId: person.signInId, revision: person.revision })).done, 'SESSION_IDLE_EXPIRED');
     });
-    for (const operationKind of ['status', 'activity', 'resource']) await check(`role removal winning the user-lock wait selects current staff timing for ${operationKind}`, async () => {
-      const person = await privileged(), gate = await owner.connect(); let operation;
-      await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
-      try {
-        await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [person.id]);
-        operation = observe(() => operationKind === 'status' ? runtime.readSessionPolicyStatus(person.headers)
-          : operationKind === 'activity' ? runtime.recordAccountSessionActivity(person.headers, { signInId: person.signInId, revision: person.revision })
-            : lockedOperation(person, selectedResource));
-        await waitForBlock(operation, gate.processID);
-        await gate.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
-        await gate.query(`UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1`, [person.id]);
-        await gate.query('COMMIT');
-        const result = await operation.done;
-        if (operationKind === 'status') {
-          assert.equal(result.ok, true); assert.equal(result.value.policy, 'staff'); assert.equal(result.value.reason, 'SESSION_IDLE_EXPIRED');
-        } else expectDenied(result, 'SESSION_IDLE_EXPIRED');
-      } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
+    for (const operationKind of ['status', 'activity', 'resource', 'default-account']) await check(`role removal winning the user-lock wait selects current staff timing for ${operationKind}`, async () => {
+      for (const read of operationKind === 'default-account' ? defaultResourceReads : [null]) {
+        const person = await privileged(), gate = await owner.connect(); let operation;
+        await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+        try {
+          await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [person.id]);
+          operation = observe(() => operationKind === 'status' ? runtime.readSessionPolicyStatus(person.headers)
+            : operationKind === 'activity' ? runtime.recordAccountSessionActivity(person.headers, { signInId: person.signInId, revision: person.revision })
+              : read ? read(person) : lockedOperation(person, selectedResource));
+          await waitForBlock(operation, gate.processID);
+          await gate.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
+          await gate.query(`UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1`, [person.id]);
+          await gate.query('COMMIT');
+          const result = await operation.done;
+          if (operationKind === 'status' || operationKind === 'default-account') {
+            assert.equal(result.ok, true); assert.equal(result.value.policy, 'staff'); assert.equal(result.value.reason, 'SESSION_IDLE_EXPIRED');
+          } else expectDenied(result, 'SESSION_IDLE_EXPIRED');
+        } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
+      }
     });
     await check('Admin idle policy preserves five-minute founder-export assurance and the eight-hour maximum', async () => {
       const person = await privileged();
@@ -7632,11 +8754,17 @@ async function registerResourcePolicy() {
       const before = await read(); await runtime.readSessionPolicyStatus(person.headers); await runtime.readSessionPolicyStatus(person.headers);
       assert.deepEqual(await read(),before);
     });
-    await check('explicit foreground activity uses current revision and cannot extend absolute lifetime', async () => {
+    for (const custom of [false, true]) await check(`${custom ? 'custom selector: ' : ''}explicit foreground activity uses current revision and cannot extend absolute lifetime`, async () => {
       const person = await ready(); await times(person,{activityAgo:245});
       const before = await runtime.readSessionPolicyStatus(person.headers);
+      let selections = 0;
+      const selection = custom ? async (transaction, userId) => {
+        selections++;
+        assert(!activity.queries.some(({ sql }) => /for share of "session"/i.test(sql)));
+        return runtime.selectAccountSessionPolicy(transaction, userId);
+      } : undefined;
       const activity = observe(() => runtime.recordSessionActivity(
-        person.headers, { signInId: person.signInId, revision: before.revision },
+        person.headers, { signInId: person.signInId, revision: before.revision }, selection,
       ));
       const result = await activity.done;
       if (!result.ok) throw result.error;
@@ -7650,10 +8778,60 @@ async function registerResourcePolicy() {
       assert.equal(completion.length, 2);
       assert.match(completion[0], /for share of "sign_in_policy"/i);
       assert.match(completion[1], /session_clock\.checked_at/i);
+      if (custom) assert.equal(selections, 1);
       assert.equal(after.state,'active'); assert.notEqual(after.revision,before.revision); assert.equal(after.absoluteExpiresAt,before.absoluteExpiresAt);
       assert(Date.parse(after.idleExpiresAt)>Date.parse(before.idleExpiresAt));
       expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:person.signInId,revision:before.revision})).done,'SESSION_POLICY_CHANGED',409);
       expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:randomUUID(),revision:after.revision})).done,'SESSION_POLICY_CHANGED',409);
+    });
+    for (const method of ['totp', 'passkey']) await check(`Account ${method} heartbeat reuses full-precision proof with one fresh completion query`, async () => {
+      const person = await ready(method); await times(person, { activityAgo: 245 });
+      await owner.query(`UPDATE session SET factor_verified_at=date_trunc('milliseconds',clock_timestamp()-interval '30 seconds')
+      +interval '321 microseconds' WHERE id=$1`, [person.session.id]);
+      const precision = (await owner.query("SELECT to_char(factor_verified_at,'US') AS fraction FROM session WHERE id=$1", [person.session.id])).rows[0].fraction;
+      assert.equal(precision.slice(-3), '321');
+      const before = await runtime.readSessionPolicyStatus(person.headers);
+      const activity = observe(() => runtime.recordAccountSessionActivity(person.headers,
+        { signInId: person.signInId, revision: before.revision }));
+      const outcome = await activity.done; if (!outcome.ok) throw outcome.error;
+      const statements = activity.queries.map(({ sql }) => sql);
+      const userLock = statements.findIndex(sql => /from "user".*for share/i.test(sql));
+      const update = statements.findIndex(sql => /UPDATE "sign_in_policy"\s+SET last_activity_at/i.test(sql));
+      const completion = statements.slice(update + 1, -1);
+      assert(userLock >= 0 && update > userLock); assert.match(statements.at(-1), /^commit/i);
+      assert.equal(statements.slice(userLock + 1, -1).length, method === 'totp' ? 4 : 6);
+      assert.equal(completion.length, 1, 'microsecond proof values must not force the full-inspection fallback');
+      assert.match(completion[0], /session_clock/);
+      assert.equal(statements.filter(sql => /from "passkey"[\s\S]*for share/i.test(sql)).length, method === 'passkey' ? 1 : 0);
+      assert.equal(outcome.value.state, 'active'); assert.notEqual(outcome.value.revision, before.revision);
+      assert.equal(outcome.value.absoluteExpiresAt, before.absoluteExpiresAt);
+      expectDenied(await observe(() => runtime.recordAccountSessionActivity(person.headers,
+        { signInId: person.signInId, revision: before.revision })).done, 'SESSION_POLICY_CHANGED', 409);
+    });
+    for (const mutation of [
+      { name: 'TOTP proof', method: 'totp', code: 'SESSION_FACTOR_CHANGED',
+        body: 'UPDATE session SET factor_authenticator_version=gen_random_uuid() WHERE user_id=NEW.user_id;' },
+      { name: 'saved-code acknowledgement', method: 'totp', code: 'ACCOUNT_SETUP_REQUIRED',
+        body: 'UPDATE "user" SET recovery_codes_acknowledged_version=null WHERE id=NEW.user_id;' },
+      { name: 'authenticator generation', method: 'totp', code: 'SESSION_FACTOR_CHANGED',
+        body: 'UPDATE "user" SET authenticator_version=gen_random_uuid() WHERE id=NEW.user_id;' },
+      { name: 'exact passkey', method: 'passkey', code: 'SESSION_FACTOR_CHANGED',
+        body: 'DELETE FROM passkey WHERE id IN (SELECT factor_passkey_id FROM session WHERE user_id=NEW.user_id);' },
+      { name: 'policy after RETURNING', method: 'totp', code: 'SESSION_LOCKED', after: true,
+        body: 'UPDATE sign_in_policy SET locked_at=clock_timestamp() WHERE sign_in_id=NEW.sign_in_id;' },
+    ]) await check(`Account activity detects trigger-mutated ${mutation.name} and rolls back every mutation`, async () => {
+      const person = await ready(mutation.method), before = await activitySnapshot(person);
+      await withActivityMutation(person, mutation.body, mutation.after === true, async () => {
+        const activity = observe(() => runtime.recordAccountSessionActivity(person.headers,
+          { signInId: person.signInId, revision: person.revision }));
+        expectDenied(await activity.done, mutation.code);
+        const update = activity.queries.findIndex(({ sql }) => /UPDATE "sign_in_policy"\s+SET last_activity_at/i.test(sql));
+        assert(update >= 0);
+        assert(activity.queries.slice(update + 1).some(({ sql }) => /for no key update of "sign_in_policy"/i.test(sql)),
+          'a failed completion predicate must use the full current inspection');
+        assert.match(activity.queries.at(-1).sql, /^rollback/i);
+      });
+      assert.deepEqual(await activitySnapshot(person), before);
     });
     await check('native expiry during an observed activity UPDATE wait rolls back the timestamp and revision', async () => {
       const person = await ready();
@@ -7749,6 +8927,7 @@ async function registerResourcePolicy() {
       assert(new Date(person.session.expires_at)>new Date());
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).reason,'SESSION_ABSOLUTE_EXPIRED');
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_ABSOLUTE_EXPIRED');
+      await accountDenied(person, 'SESSION_ABSOLUTE_EXPIRED');
     });
     await check('Lock now on a shorter expired policy returns expiry without an invalid lock write or unavailable response', async () => {
       const person=await ready();await times(person,{signedInAgo:600,activityAgo:2,absoluteAfter:-1,factorAgo:5});
@@ -7776,33 +8955,57 @@ async function registerResourcePolicy() {
 
     for (const deadline of ['idle','absolute']) {
       await check(`${deadline} expiry during an observed user-lock wait is rejected after the wait`, async () => {
-        const person = await ready(), gate = await owner.connect(); let operation;
-        if (deadline==='idle') await times(person,{activityAgo:299.4});
-        else await times(person,{signedInAgo:28_799,activityAgo:1,absoluteAfter:0.6,factorAgo:2});
-        try {
-          await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
-          operation=observe(()=>lockedOperation(person)); await waitForBlock(operation,gate.processID); await delay(750); await gate.query('COMMIT');
-          expectDenied(await operation.done,deadline==='idle'?'SESSION_IDLE_EXPIRED':'SESSION_ABSOLUTE_EXPIRED');
-        } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
+        for (const read of [lockedOperation, ...defaultResourceReads]) {
+          const person = await ready(), gate = await owner.connect(); let operation;
+          if (deadline==='idle') await times(person,{activityAgo:299.4});
+          else await times(person,{signedInAgo:28_799,activityAgo:1,absoluteAfter:0.6,factorAgo:2});
+          try {
+            await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
+            operation=observe(()=>read(person)); await waitForBlock(operation,gate.processID); await delay(750); await gate.query('COMMIT');
+            const reason = deadline==='idle'?'SESSION_IDLE_EXPIRED':'SESSION_ABSOLUTE_EXPIRED';
+            if (read === lockedOperation) expectDenied(await operation.done, reason);
+            else {
+              const outcome = await operation.done;
+              assert.equal(outcome.ok, true); assert.equal(outcome.value.reason, reason);
+            }
+          } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
+        }
       });
     }
-    await check('native expiry while waiting for the exact passkey proof row denies resource access', async () => {
-      const person = await ready('passkey');
-      const gate = await owner.connect();
-      let operation;
-      try {
-        await gate.query('BEGIN');
-        await gate.query('SELECT id FROM passkey WHERE id=$1 FOR UPDATE', [person.passkeyId]);
-        const expiresAt = await shortenNativeSession(person);
-        operation = observe(() => lockedOperation(person));
-        await waitForBlock(operation, gate.processID);
-        await waitForNativeExpiry(expiresAt);
-        await gate.query('COMMIT');
-        expectDenied(await operation.done, 'UNAUTHORIZED', 401);
-      } finally {
-        await gate.query('ROLLBACK');
-        gate.release();
-        await operation?.done;
+    await check('default Account and application native expiry during a policy-lock wait is rejected after acquiring the policy', async () => {
+      for (const read of defaultResourceReads) {
+        const person = await ready(), gate = await owner.connect(); let operation;
+        try {
+          await gate.query('BEGIN');
+          await gate.query('SELECT sign_in_id FROM sign_in_policy WHERE sign_in_id=$1 FOR UPDATE', [person.signInId]);
+          const expiresAt = await shortenNativeSession(person);
+          operation = observe(() => read(person));
+          await waitForBlock(operation, gate.processID);
+          assert.match(operation.queries.at(-1).sql, /for share of "sign_in_policy"/i);
+          await waitForNativeExpiry(expiresAt); await gate.query('COMMIT');
+          expectDenied(await operation.done, 'UNAUTHORIZED', 401);
+        } finally { await gate.query('ROLLBACK'); gate.release(); await operation?.done; }
+      }
+    });
+    for (const account of [false, true]) await check(`native expiry while waiting for the exact passkey proof row denies ${account ? 'default Account and application' : 'resource'} access`, async () => {
+      for (const read of account ? defaultResourceReads : [lockedOperation]) {
+        const person = await ready('passkey');
+        const gate = await owner.connect();
+        let operation;
+        try {
+          await gate.query('BEGIN');
+          await gate.query('SELECT id FROM passkey WHERE id=$1 FOR UPDATE', [person.passkeyId]);
+          const expiresAt = await shortenNativeSession(person);
+          operation = observe(() => read(person));
+          await waitForBlock(operation, gate.processID);
+          await waitForNativeExpiry(expiresAt);
+          await gate.query('COMMIT');
+          expectDenied(await operation.done, 'UNAUTHORIZED', 401);
+        } finally {
+          await gate.query('ROLLBACK');
+          gate.release();
+          await operation?.done;
+        }
       }
     });
     await check('idle expiry after domain-lock waiting is rechecked before a protected write', async () => {
@@ -7836,45 +9039,58 @@ async function registerResourcePolicy() {
       } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
     });
     await check('native revocation after initial resolution defeats a resource operation waiting on the user', async () => {
-      const person=await ready(),gate=await owner.connect();let operation;
-      try {
-        await gate.query('BEGIN');await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
-        operation=observe(()=>lockedOperation(person));await waitForBlock(operation,gate.processID);
-        assert.equal((await runtime.auth.api.signOut({headers:person.headers,body:{},asResponse:true})).status,200);
-        await gate.query('COMMIT');expectDenied(await operation.done,'UNAUTHORIZED',401);
-      } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
+      for (const read of [lockedOperation, ...defaultResourceReads]) {
+        const person=await ready(),gate=await owner.connect();let operation;
+        try {
+          await gate.query('BEGIN');await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
+          operation=observe(()=>read(person));await waitForBlock(operation,gate.processID);
+          assert.equal((await runtime.auth.api.signOut({headers:person.headers,body:{},asResponse:true})).status,200);
+          await gate.query('COMMIT');expectDenied(await operation.done,'UNAUTHORIZED',401);
+        } finally {await gate.query('ROLLBACK');gate.release();await operation?.done;}
+      }
     });
-    await check('lock queued first wins over a later resource write without committing its marker', async () => {
-      const person=await ready(),gate=await owner.connect();let locking,operation;
-      const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
-      try {
-        await gate.query('BEGIN');await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
-        locking=observe(()=>runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId}));
-        const lockingPid=await waitForBlock(locking,gate.processID);
-        operation=observe(()=>lockedOperation(person,staffResource,async transaction=>{
+    for (const account of [false, true]) await check(`${account ? 'default Account: ' : ''}lock queued first wins over a later resource write without committing its marker`, async () => {
+      for (const read of account ? defaultResourceReads : [null]) {
+        const person=await ready(),gate=await owner.connect();let locking,operation;
+        const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
+        try {
+          await gate.query('BEGIN');await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
+          locking=observe(()=>runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId}));
+          const lockingPid=await waitForBlock(locking,gate.processID);
+          const write = async transaction => {
+            const {sql}=require('drizzle-orm');await transaction.execute(sql`UPDATE rate_limit SET count=count+1 WHERE id=${marker}`);
+          };
+          operation=observe(()=>read ? protectedAccountOperation(person, write, read) : lockedOperation(person,staffResource,write));
+          await waitForBlock(operation,lockingPid);await gate.query('COMMIT');
+          assert.equal((await locking.done).value.reason,'SESSION_LOCKED');
+          if (account) assert.equal((await operation.done).value.reason, 'SESSION_LOCKED');
+          else expectDenied(await operation.done,'SESSION_LOCKED');
+          assert.equal((await owner.query('SELECT count FROM rate_limit WHERE id=$1',[marker])).rows[0].count,0);
+        } finally {await gate.query('ROLLBACK');gate.release();await locking?.done;await operation?.done;}
+      }
+    });
+    for (const account of [false, true]) await check(`${account ? 'default Account: ' : ''}resource write already holding policy locks commits before a later lock and later requests are denied`, async () => {
+      for (const read of account ? defaultResourceReads : [null]) {
+        const person=await ready();let release,reached;
+        const barrier=new Promise(resolve=>{release=resolve;}),held=new Promise(resolve=>{reached=resolve;});
+        const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
+        const write = async (transaction, binding, assertCurrent) => {
+          reached();await barrier;
+          if (account) await assertCurrent();
+          else await runtime.recheckSessionAccess(transaction,binding,staffResource);
           const {sql}=require('drizzle-orm');await transaction.execute(sql`UPDATE rate_limit SET count=count+1 WHERE id=${marker}`);
-        }));
-        await waitForBlock(operation,lockingPid);await gate.query('COMMIT');
-        assert.equal((await locking.done).value.reason,'SESSION_LOCKED');expectDenied(await operation.done,'SESSION_LOCKED');
-        assert.equal((await owner.query('SELECT count FROM rate_limit WHERE id=$1',[marker])).rows[0].count,0);
-      } finally {await gate.query('ROLLBACK');gate.release();await locking?.done;await operation?.done;}
-    });
-    await check('resource write already holding policy locks commits before a later lock and later requests are denied', async () => {
-      const person=await ready();let release,reached;
-      const barrier=new Promise(resolve=>{release=resolve;}),held=new Promise(resolve=>{reached=resolve;});
-      const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
-      const operation=observe(()=>lockedOperation(person,staffResource,async(transaction,binding)=>{
-        reached();await barrier;await runtime.recheckSessionAccess(transaction,binding,staffResource);
-        const {sql}=require('drizzle-orm');await transaction.execute(sql`UPDATE rate_limit SET count=count+1 WHERE id=${marker}`);
-      }));
-      await held;
-      const locking=observe(()=>runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId}));
-      try {
-        const operationPid=[...operation.pids].at(-1);await waitForBlock(locking,operationPid);release();
-        assert.equal((await operation.done).ok,true);assert.equal((await locking.done).value.reason,'SESSION_LOCKED');
-        assert.equal((await owner.query('SELECT count FROM rate_limit WHERE id=$1',[marker])).rows[0].count,1);
-        expectDenied(await observe(()=>lockedOperation(person)).done,'SESSION_LOCKED');
-      } finally {release();await operation.done;await locking.done;}
+        };
+        const operation=observe(()=>read ? protectedAccountOperation(person, write, read) : lockedOperation(person,staffResource,write));
+        await held;
+        const locking=observe(()=>runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId}));
+        try {
+          const operationPid=[...operation.pids].at(-1);await waitForBlock(locking,operationPid);release();
+          assert.equal((await operation.done).ok,true);assert.equal((await locking.done).value.reason,'SESSION_LOCKED');
+          assert.equal((await owner.query('SELECT count FROM rate_limit WHERE id=$1',[marker])).rows[0].count,1);
+          if (account) await accountDenied(person, 'SESSION_LOCKED', read);
+          else expectDenied(await observe(()=>lockedOperation(person)).done,'SESSION_LOCKED');
+        } finally {release();await operation.done;await locking.done;}
+      }
     });
     assert.equal(cases.length,expectedCases);complete=true;
   });
@@ -17015,6 +18231,7 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
         && state.challengeResponses.length > 0) {
         assert(state.pendingChallenge); assert.equal(input.trustDevice, false);
         const response = state.challengeResponses.shift();
+        if (response.hold) return { hold: true };
         if (response.endsChallenge) state.pendingChallenge = false;
         return reply(response.value, response.status, response.headers);
       }
@@ -17043,7 +18260,11 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
         return reply({ status: true });
       }
       if (pathname === '/api/auth/sign-out') { state.native = 'signed-out'; return reply({ success: true }); }
-      if (pathname === '/api/auth/passkey/generate-authenticate-options') return reply({ code: 'PASSKEY_NOT_FOUND' }, 401);
+      if (pathname === '/api/auth/passkey/generate-authenticate-options') {
+        const response = state.passkeyResponse;
+        state.passkeyResponse = null;
+        return response ? reply(response.value, response.status) : reply({ code: 'PASSKEY_NOT_FOUND' }, 401);
+      }
       if (pathname === '/api/auth/get-session') return reply(state.native === 'signed-out' ? null : { user: setup().account, session: setup().session });
       if (authOnly) assert.fail('Unexpected Auth fixture request: ' + pathname);
       const session = sessionPolicy();
@@ -17124,11 +18345,13 @@ window.__authSessionToastMounts=[];new MutationObserver(records=>{for(const reco
 if(node instanceof Element){const values=[...(node.matches('[data-sonner-toast]')?[node]:[]),...node.querySelectorAll('[data-sonner-toast]')];
 for(const value of values)window.__authSessionToastMounts.push(value.dataset.testid);}}}).observe(document,{childList:true,subtree:true});` });
       await page.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      const heldRequests = [];
       const stop = browser.on(page.sessionId, 'Fetch.requestPaused', event => { void (async () => {
         const url = new URL(event.request.url);
         if (url.origin !== publicOrigin) { receipt.externalRequests.push(url.origin); await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' }); return; }
         if (!url.pathname.startsWith('/api/')) { await page.send('Fetch.continueRequest', { requestId: event.requestId }); return; }
         const result = await model.handle(event.request);
+        if (result.hold) { heldRequests.push(event.requestId); return; }
         if (result.fail) { await page.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' }); return; }
         await page.send('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: result.status,
           responseHeaders: [{ name: 'content-type', value: 'application/json' }, { name: 'cache-control', value: 'private, no-store' }, ...(result.headers ?? [])],
@@ -17136,6 +18359,17 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
       })().catch(error => receipt.errors.push({ kind: 'fixture', message: error.message })); });
       return { page, model, locale, theme, width, height, reducedMotion, navigations,
         async goto(pathname) { await page.goto(publicOrigin + pathname, { settleMs: 50 }); await page.send('Page.bringToFront'); },
+        async releaseHeldRequests() {
+          const count = heldRequests.length;
+          for (const requestId of heldRequests.splice(0)) {
+            try { await page.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }); }
+            catch (error) {
+              // Chromium may already have removed interception after signal abort.
+              if (!/Invalid InterceptionId|Invalid interception|not found/i.test(error.message)) throw error;
+            }
+          }
+          return count;
+        },
         async close() { receipt.errors.push(...page.consoleErrors.map(message => ({ kind: 'page', message }))); stop(); stopDocument(); stopWithinDocument(); await page.close(); } };
     }
     async function recordScreenshot(current, label) {
@@ -17668,7 +18902,7 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
               if (method === 'recovery-code') await clickText(page, form + ' button', challenge.useRecovery);
               challengeResponse('REQUEST_UNCONFIRMED', 503);
               const uncertainBefore = verificationPosts();
-              await submitCode(value, common.requestUnconfirmed);
+              await submitCode(value, common.signInUnconfirmed);
               assert.equal(verificationPosts(), uncertainBefore + 1);
               assert.equal(model.state.pendingChallenge, true);
               assert.equal(await page.eval(selector => document.querySelector(selector).getAttribute('aria-invalid'), code), null);
@@ -17701,6 +18935,53 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             assert(p95Ms < 2000, 'Synthetic local invalid-code feedback should remain under two seconds.');
             return { outcomes, feedback: { samples: samples.length, failures: 0, p95Ms,
               timingScope: 'Synthetic local HTTP, trusted submit to focused described error; not native/public sign-in.' } };
+          }
+          async function checkNetworkRecovery() {
+            await freshChallenge();
+            const before = verificationPosts(), statusReads = callsTo('/api/onboarding/status');
+            model.state.challengeResponses.push({ hold: true });
+            await replaceInput(code, model.state.capturedCode);
+            await page.eval(form => document.querySelector(form).addEventListener('submit', () => {
+              window.__authNetworkRequestStartedAt = window.performance.now();
+            }, { once: true }), form);
+            await click(page, form + ' button[type="submit"]');
+            await waitFor(page, selector => !!document.querySelector(selector), form + ' button[type="submit"]:disabled');
+            assert.equal(verificationPosts(), before + 1);
+            // Deliberately exercise the production15s cutoff, not a test override.
+            await waitFor(page, ({ form, message }) => document.querySelector('#authentication-content [role="alert"]')?.textContent === message
+              && !!document.querySelector(form + ' button[type="submit"]:not(:disabled)'), { form, message: common.signInUnconfirmed }, 22_000);
+            const cutoffMs = await page.eval(() => window.performance.now() - window.__authNetworkRequestStartedAt);
+            assert(cutoffMs >= 14_500 && cutoffMs < 22_000, 'Real HTTP cutoff should settle near its15s failure deadline.');
+            assert.equal(model.state.pendingChallenge, true, 'Transport uncertainty is not native expiry.');
+            assert.equal(await page.eval(selector => document.querySelector(selector).getAttribute('aria-invalid'), code), null);
+            assert.equal(verificationPosts(), before + 1);
+            assert.equal(callsTo('/api/onboarding/status'), statusReads, 'The failure path does not poll status.');
+            await recordScreenshot(current, 'auth-network-request-unconfirmed');
+            assert.equal(verificationPosts(), before + 1, 'A timeout must not automatically resubmit.');
+            assert.equal(await current.releaseHeldRequests(), 1);
+            await submitCode(model.state.capturedCode);
+            await waitFor(page, locale => location.pathname === '/' + locale + '/dashboard'
+              && !!document.querySelector('[data-fixture-destination="dashboard"]'), locale);
+            assert.equal(verificationPosts(), before + 2, 'One explicit manual retry may complete.');
+            assert.equal(callsTo('/api/onboarding/status'), statusReads);
+
+            model.state.native = 'signed-out'; model.state.pendingChallenge = false;
+            await current.goto('/' + locale + '/sign-in?next=%2Fdashboard');
+            const passkey = '[data-sign-in-method]:not(:disabled)';
+            await waitFor(page, selector => !!document.querySelector(selector), passkey);
+            const passkeyReads = callsTo('/api/auth/passkey/generate-authenticate-options');
+            model.state.passkeyResponse = { status: 503, value: { code: 'REQUEST_UNCONFIRMED' } };
+            await click(page, passkey);
+            await waitFor(page, message => document.querySelector('#authentication-content [role="alert"]')?.textContent === message,
+              common.passkeyRequestUnconfirmed);
+            assert.equal(callsTo('/api/auth/passkey/generate-authenticate-options'), passkeyReads + 1);
+            assert.equal(callsTo('/api/auth/passkey/verify-authentication'), 0);
+            assert.equal(await page.eval(selector => !!document.querySelector(selector), form + ' input[name="currentPassword"]:not(:disabled)'), true);
+            await recordScreenshot(current, 'auth-network-passkey-unconfirmed');
+            return { realHttpCutoffMs: Math.round(cutoffMs), cutoffProfile: 'Production15_000ms; intercepted response headers intentionally withheld.',
+              timedOutPosts: 1, automaticRetries: 0, extraStatusReads: 0, manualRecoveryPosts: 1,
+              passkeyHttpFailureIsUncertain: true, passwordFallbackAvailable: true,
+              devicePromptProof: 'Actual installed-SDK unit fixture separately holds the chooser60s; no physical-device claim.' };
           }
           try {
             await current.goto('/' + locale + '/challenge?next=%2Fdashboard');
@@ -17790,8 +19071,9 @@ for(const value of values)window.__authSessionToastMounts.push(value.dataset.tes
             assert.equal(callsTo('/api/auth/two-factor/verify-totp'), 1);
             assert.equal(callsTo('/api/onboarding/status'), statusReads, 'The TOTP receipt must avoid an extra status read.');
             const challengeRetry = await checkChallengeRetryAndExpiry();
+            const networkRecovery = await checkNetworkRecovery();
             receipt.flows.push({ name: 'Recovery-code guidance, no-write exits, invalid/one-use/restricted result and normal TOTP continuation',
-              locale, width, recoveryLayout, recoveryVerificationPosts: 3, totpVerificationPosts: 1, extraTotpStatusReads: 0, challengeRetry });
+              locale, width, recoveryLayout, recoveryVerificationPosts: 3, totpVerificationPosts: 1, extraTotpStatusReads: 0, challengeRetry, networkRecovery });
           } finally { await current.close(); }
         }
       } else if (accessLayout) {
@@ -18229,6 +19511,7 @@ export function GET(request:Request){
 // The existing runner starts modes that change globals or own fixtures in separate processes.
 const [mode, ...arguments_] = process.argv.slice(2);
 const testSections = {
+  'database-trace': registerDatabaseTrace,
   'onboarding-server': registerOnboardingServer,
   'resource-policy': registerResourcePolicy,
 };

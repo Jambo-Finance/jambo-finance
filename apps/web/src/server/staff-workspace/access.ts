@@ -8,7 +8,7 @@ import { generalSupportStaffAccess } from '../../database/general-support';
 import { workspaceMembership } from '../../database/staff-workspace';
 import { staffAccess } from '../../database/staff-access';
 import { recheckCurrentSession, resolveCurrentSession, type CurrentSessionBinding } from '../authentication/current-session';
-import { lockResourceSessionAccess, recheckSessionAccess } from '../authentication/session-access';
+import { lockResourceSessionAccess, recheckSessionAccess, type SessionResourceReadLockExecutor } from '../authentication/session-access';
 import { selectApplicationSessionPolicy } from '../staff-session/policy-selection';
 import { hasRetainedFounderEvidence, retainedFounderEvidencePredicate } from '../staff-session/founder-evidence';
 import { readGeneralSupportCapabilities, type GeneralSupportApproval } from '../general-support/capabilities';
@@ -48,11 +48,37 @@ async function lockActiveMembership(transaction: WorkspaceTransaction, userId: s
   return membership;
 }
 
-export async function lockActiveMembershipForRead(transaction: WorkspaceTransaction, userId: string): Promise<Membership> {
-  const [result] = await transaction.select({ membership: getTableColumns(workspaceMembership),
-    allowed: activeMembershipAuthority(userId),
+export async function lockActiveMembershipForRead(transaction: WorkspaceTransaction, userId: string,
+  executeReadLock?: SessionResourceReadLockExecutor): Promise<Membership> {
+  const query = transaction.select({ membership: getTableColumns(workspaceMembership),
+    allowed: activeMembershipAuthority(userId).as('allowed'),
   }).from(workspaceMembership)
     .where(and(eq(workspaceMembership.userId, userId), eq(workspaceMembership.state, 'active'))).for('share');
+  if (executeReadLock) return executeReadLock(query, rows => {
+    const row = rows[0];
+    // Admit the domain row first, preserving WORKSPACE_REQUIRED before the
+    // post-membership native/policy denial. Credentials stay in Auth's guard.
+    if (rows.length !== 1 || row?.allowed !== true) fail('WORKSPACE_REQUIRED');
+    if (typeof row.user_id !== 'string' || (row.role !== 'admin' && row.role !== 'staff')
+      || row.state !== 'active' || typeof row.revision !== 'number'
+      || typeof row.created_at !== 'string' || typeof row.updated_at !== 'string') {
+      fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+    }
+    const decodedUserId = workspaceMembership.userId.mapFromDriverValue(row.user_id);
+    const role = workspaceMembership.role.mapFromDriverValue(row.role);
+    const state = workspaceMembership.state.mapFromDriverValue(row.state);
+    const revision = workspaceMembership.revision.mapFromDriverValue(row.revision);
+    const createdAt = workspaceMembership.createdAt.mapFromDriverValue(row.created_at);
+    const updatedAt = workspaceMembership.updatedAt.mapFromDriverValue(row.updated_at);
+    if (typeof decodedUserId !== 'string' || (role !== 'admin' && role !== 'staff')
+      || state !== 'active' || typeof revision !== 'number' || !Number.isSafeInteger(revision)
+      || !(createdAt instanceof Date) || !Number.isFinite(createdAt.getTime())
+      || !(updatedAt instanceof Date) || !Number.isFinite(updatedAt.getTime())) {
+      return fail('WORKSPACE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+    }
+    return { userId: decodedUserId, role, state, revision, createdAt, updatedAt };
+  });
+  const [result] = await query;
   if (result?.allowed !== true) fail('WORKSPACE_REQUIRED');
   return result.membership;
 }

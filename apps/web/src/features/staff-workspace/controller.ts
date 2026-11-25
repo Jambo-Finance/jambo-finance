@@ -44,6 +44,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   let overviewSummary: WorkspaceEntry['overviewSummary'];
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
+  let reauthenticationSignInId: string | null = null;
   let announcedSession: string | null = null;
   let reauthenticationSequence = 0;
   let sessionRecheck: Promise<void> | undefined;
@@ -126,6 +127,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       return entry.sessionPolicy;
     },
   }, {
+    broadcastRoutineActivity: false,
     onConceal() { conceal(); reflectSessionFailure(); },
   });
   function admit(admission: WorkspaceAdmission, signInId: string, entry: WorkspaceEntry | undefined) {
@@ -158,7 +160,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
   });
   function exitReauthentication() {
     conceal(); conversations.invalidate(); conversation.invalidate();
-    currentViewer = null; lastAdmission = null; reauthenticationBinding = null;
+    currentViewer = null; lastAdmission = null; reauthenticationBinding = null; reauthenticationSignInId = null;
     session.conceal();
     update({ reauthenticationOpen: false });
   }
@@ -168,7 +170,9 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     const previous = reauthenticationBinding;
     if (previous?.userId === proof.userId && proof.sessionId === previous.sessionId) return 'unavailable';
     if (announcedSession !== proof.sessionId) { announcedSession = proof.sessionId; notifySessionChange(); }
-    if (!previous || proof.userId !== previous.userId) { exitReauthentication(); return 'account-changed'; }
+    // A locked direct open has no previous Workspace admission. It must earn
+    // current access below; only a known different account leaves this context.
+    if (previous && proof.userId !== previous.userId) { exitReauthentication(); return 'account-changed'; }
     await session.resume();
     if (disposed || snapshot.reauthenticationKey !== key || !snapshot.reauthenticationOpen) return 'ignored';
     const current = session.getSnapshot();
@@ -181,11 +185,12 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
       // Native rotation stays inside the retained sign-in group. A fresh full
       // sign-in creates another group; current Workspace admission is separate.
       if (!['ready', 'warning'].includes(policy.phase) || admission.viewer.userId !== proof.userId || admission.viewer.sessionId !== proof.sessionId
-        || admission.sessionPolicy.signInId === previous.signInId || admission.sessionPolicy.signInId !== policy.status?.signInId
+        || admission.sessionPolicy.signInId === reauthenticationSignInId || admission.sessionPolicy.signInId !== policy.status?.signInId
         || admission.sessionPolicy.policy !== policy.status?.policy) return 'unavailable';
       currentViewer = proof.userId;
       lastAdmission = { userId: proof.userId, sessionId: proof.sessionId, signInId: admission.sessionPolicy.signInId! };
       reauthenticationBinding = null;
+      reauthenticationSignInId = null;
       update({ phase: 'active', admission, error: null, epoch, reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false });
       return 'resumed';
     } catch (error) {
@@ -228,6 +233,7 @@ export function createWorkspaceController(client: WorkspaceClient = createWorksp
     reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
       if (disposed) return;
       reauthenticationBinding = lastAdmission;
+      reauthenticationSignInId = lastAdmission?.signInId ?? session.getSnapshot().status?.signInId ?? null;
       conceal(); session.invalidate();
       update({ reauthenticationKey: ++reauthenticationSequence, reauthenticationMode: mode, reauthenticationOpen: mode === 'dialog' });
     },

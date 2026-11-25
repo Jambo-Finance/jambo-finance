@@ -3,11 +3,12 @@
 Codex chat `01a1609a-22ff-7db1-92f5-34267909a435`. This is the maintained guide
 for Case support UI, services, verification and dated Case decisions.
 
-Scope: this is the **case-conversation** UI slice. Its assignment picker grants
-support participation; it is not the preparation/reviewer work-assignment queue
-or general customer/account/technical helpdesk. Compose its content within the
-tax filing workspace and shared parent dashboard under the recorded module
-contract; do not infer a standalone dashboard from this component's test host.
+Scope: Case conversations, filing-case administration and the owning server-side
+client intake services. Conversation assignment grants support participation;
+preparation has its separate pickup and approval rules. General customer,
+account and technical tickets belong to their own workstream. Compose these
+modules within the shared dashboards under the recorded module contract;
+the isolated test hosts do not define a standalone dashboard.
 The full local scope matrix is
 `docs/architecture/ARCHITECTURE.md#shared-admin-dashboard-module-boundary`.
 
@@ -134,6 +135,137 @@ account setup or an unlocked view still grants no case/document permission.
 
 The real services remain in `src/server/tax-filing-cases`. This feature
 does not replace them with browser permissions or synthetic storage.
+
+### Local guided intake persistence
+
+The November 17 Journey/Account/Case batch extends `intake.ts` through the
+explicit local `intake-guided.ts` adapter. Household, dependent, employer,
+business and 1099 answers keep their stable source IDs, including incomplete
+answers and retained hidden branches. Three additive tables in
+`database/tax-filing-case-guided-intake.ts` store the current extension, each
+command's frozen result, and immutable local Review and send handoffs. The SQL
+draft remains outside registered migration history. The existing native
+session, own-DRAFT scope, lock order, revision, audit and request-key rules
+still govern the transaction. Omitted guided answers retain the saved extension;
+an explicit empty object replaces it. The legacy three-answer hash is unchanged.
+
+Receipt metadata comes from the trusted same-case mock file resolver. The
+browser cannot submit receipt or safety claims with Save. Draft answers and
+receipt snapshots commit with the core intake command and audit. Exact retries
+return that command's frozen result after checking current access, even after
+later saves. The normal application route retains its three-answer contract;
+only the fixture supplies the guided adapter and its 256 KiB transport bound.
+The JSONB storage checks allow 512 KiB for PostgreSQL's added formatting;
+the client transport limit remains unchanged.
+The adapter requires a private owned local PostgreSQL socket, a loopback origin,
+both local feature switches and both queue-alert switches explicitly off.
+
+Journey's shared pure checklist owns completion. The Case service validates its
+facts using Account's shared predicate and binds a review token to the saved
+revision, current file versions and simulated gates. A new Send requires all
+five gates ready and all active document requirements complete. It records the
+admitted user/session and exact reviewed snapshot while keeping the case DRAFT.
+An explicit Not sure dependent answer can retain a null count and a question
+for the tax team; Yes still requires a count. Uncertainty is never changed to zero.
+Changed answers, files or gates invalidate an earlier token. Send changes needs
+a fresh review and request key; an exact old retry returns its original
+confirmation after fresh access checks. These are practice handoffs, not tax
+software submission or proof of real identity, consent or file safety.
+
+The November 23 repair initializes pristine local guided state before recording
+its first guided command, including explicit adoption of an ordinary draft.
+It retains basic answers and revisions. A missing current record after guided
+history exists still refuses reads, new saves and fresh resume requests; it is
+never rebuilt from an empty default. The factory test loads the actual schema
+and review-model dependencies through its existing explicit source list.
+The private repair passed all 16 guided checks: the original 14 scenarios, one
+adoption/history scenario and their parent. The composed private W-2 candidate
+also passed guided16, reviewed-facts31, preparation18, Account version1 and
+submission4, and Staff workspace48 checks, with no failures, cancellations or
+skips. Canonical and composed focused strict types, scoped lint, syntax and the
+existing menu passed using Node24.22.1 and PostgreSQL17.11. The initial lint
+failure exposed an existing missing native timer import in the Case suite; that
+import was added and the affected lint and syntax checks passed. All four owned
+process groups and nine disposable clusters were removed. These are local
+service checks; browser timing and the below-two-second p95 target are unverified.
+The [repair evidence](../../../../../docs/output/.tmp/guided-intake-repair-2026-11-23/verification.json)
+records exact inputs, results and cleanup. The reviewed three-file repair is
+uncommitted in the canonical source; the W-2 feature remains private. Live import and
+both alerts remain off, with no real B2, retained database, push or deploy changes.
+
+Run `pnpm test cases guided-intake` from the repository root. It requires the
+existing Node 24.22.1 and PostgreSQL server tools and creates/removes only its
+socket fixture. The existing menu selects `Guided intake persistence` in the
+maintained Case suite. `createGuidedIntakeFixture()` installs the unchanged
+0000–0010 migration prefix, then the additive draft and restricted runtime
+grants. Its close method stops both pools and removes the cluster. The ordinary
+fixture still checks current-source drift; the guided fixture keeps the full
+historical assertions without treating later unregistered Staff schema changes
+as part of historical 0010.
+
+On November 17–18, all 15 native checks passed (14 scenarios and their parent),
+using Node 24.22.1 and PostgreSQL 17. They cover persistence, partial answers,
+frozen retries, competing revisions, malformed/forged/oversized inputs, closed
+default routes, native revocation, all five gate denials, stale review tokens,
+Send changes, dependent uncertainty and failed audit/command/handoff rollback. A 255,500-byte compact
+review also saved successfully when PostgreSQL's representation exceeded
+256 KiB. The fixture was removed
+afterward. An initial restricted-runner attempt could not allocate PostgreSQL
+shared memory. The approved local-process rerun passed. A later normal pnpm
+invocation restored cached dependencies but found a missing root Node shim;
+the passing named run used the already-installed pinned Node executable
+directly. Case made no package or lockfile source changes. Account's separate
+[native backend restart smoke](../../../../../docs/output/.tmp/account-native-guided-bridge.FxnyRoZe/smoke-result.json)
+restored the same case, expanded answers and four exact mock receipts, rejected
+a stale edit, and replayed a lost response without changing the revision. Both
+child processes exited cleanly and its storage was removed. The shared Web
+typecheck and scoped source lint passed.
+
+The final combined Account browser run passed on November 18 after Journey's
+inactive-source checklist correction. Failed uploads block the current document
+requests; removing and restoring a request preserves its exact references and
+restores its unresolved check. The default eight English/Swahili flows and the
+native browser run cover that boundary. Restarting both the Next host and native
+backend restored the same case, expanded answers and all five exact mock receipt
+references. A lost response replayed one command and revision; a stale save was
+rejected. Both hosts, backend generations and test files were cleaned up. The
+refreshed interactive preview belongs to Account and Journey and may remain
+while the owner reviews it.
+[Final eight-flow receipt](../../../../../docs/output/.tmp/account-browser/run-nnE3yJ/review.json) ·
+[Final restart and cleanup proof](../../../../../docs/output/.tmp/account-browser/native-guided-database-hxtq9k/restart-proof.json).
+
+Warm local Chromium at 390 × 844 used Node 24.22.1, socket PostgreSQL 17.11
+and a seeded native Auth session. Twenty attempts per flow had zero failures:
+Save p95 20.9 ms, reopen 701.7 ms, Review 39.9 ms and Send 26.5 ms. Each
+measurement ends at its visible usable result. These 80 samples meet the
+two-second target for this local fixture; they do not measure Neon, a full
+native sign-in ceremony or production traffic.
+[Final Save samples](../../../../../docs/output/.tmp/account-browser/run-erRrvi/review.json) ·
+[Final reopen, Review and Send samples](../../../../../docs/output/.tmp/account-browser/run-gZVqtO/review.json).
+All consumed source hashes matched in the final runs. Journey also reported
+49 unit checks, Web types, scoped lint and 71 English copy segments passing.
+The unchanged Case service retains its 15-check native result. Earlier pinned
+receipts remain as unique evidence for the source before this checklist fix:
+[Save](../../../../../docs/output/.tmp/account-browser/run-POhOtI/review.json),
+[reopen/Review/Send](../../../../../docs/output/.tmp/account-browser/run-aXkaD6/review.json)
+and [restart proof](../../../../../docs/output/.tmp/account-browser/native-guided-database-HImB7D/restart-proof.json).
+
+Journey's later fixture-only session bridge sends status, activity and lock
+through the existing native session request handler, retaining private cookies
+and the UI's sign-in IDs/revisions. Its browser run verified that real activity
+advances the idle deadline without extending the absolute deadline; stale
+activity returns 409. Lock now reaches the native lock and denies Intake and
+mock file access while preserving all five references. This adds no new
+revocation claim; the existing service and revocation coverage are unchanged.
+The 80 warm samples again had zero failures: p95 Save 23.3 ms, reopen 704.2 ms,
+Review 35.4 ms and Send 38.2 ms. Both native children exited cleanly and the
+test hosts, socket database and mock files closed. Journey owns the separately
+retained owner preview and returned the helper writer after syntax and scoped
+lint passed. [Session-renewal/Save receipt](../../../../../docs/output/.tmp/account-browser/run-bgAFjd/review.json) ·
+[Reopen/lock receipt](../../../../../docs/output/.tmp/account-browser/run-MrqGmC/review.json) ·
+[Restart cleanup](../../../../../docs/output/.tmp/account-browser/native-guided-database-4TvF45/restart-proof.json).
+No retained Neon, live mail, provider or deployment change follows from these
+local checks.
 
 ### Server transaction and lock order
 
@@ -265,9 +397,18 @@ listing now accepts the same third argument, for example
 approved policy; optional service arguments do not silently strengthen existing
 callers. Case membership, current staff eligibility, exact support grants,
 preparation, document custody and signing authority remain independent checks.
-The mounted transports always supply the callback. Assignment/revocation also
+Mounted writes always supply the callback. Assignment/revocation also
 check retained founder provenance in the transaction, including before a stale
 lock-target snapshot can disclose a conflict. UI visibility is not authority.
+
+The mounted Staff inbox and workspace `read` instead use
+`lockTaxFilingCaseStaffReadAccess` on the Case transaction. Auth locks the
+current native session, retained policy and exact factor proof once. At entry,
+after Case locks and before returning data, the guard checks the bound session,
+retained sign-in and current PostgreSQL clock. The same transaction locks
+Staff eligibility and checks the list scope or case grant. Its viewer identifies
+the response. Direct client reads, the team and picker reads, and writes use
+their existing policy paths.
 
 ## Conversation list and shared shell contract
 
@@ -320,19 +461,721 @@ see their own email progress. Authorized staff see aggregate progress without
 addresses or provider IDs. Accepted and in-flight sends cannot be recalled.
 The worker submits eligible notices through ZeptoMail using the configured Lark
 Reply-To when set. Service acceptance is recorded separately from inbox delivery.
-Live Case inbox receipt, headers, the protected link and a reply reaching Lark
-remain pending. [Case acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-notice-and-reply-to-lark).
+The owner confirmed the historical `CASE-0513699-K7M4` inbox receipt, protected
+sign-in return and reply reaching Lark. That send remains held; its original
+threading and full sender-verification headers are unrecorded, so it does not
+establish trusted automatic import. [Case acceptance](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#case-notice-and-reply-to-lark).
 
 Mail includes the full reply and a permission-checked link based on
 `PUBLIC_APP_ORIGIN`, independent of the request's host. It keeps the
 Account URL required by the delivery validator. That URL redirects to the same
-Dashboard conversation on the moved build. Human email replies stay in Lark.
+Dashboard conversation on the moved build. Live email import is not active, so
+incoming replies currently remain in Lark. The agreed automatic-import direction
+is described below.
 Migrations `0013` and `0014` register the preference and delivery changes.
-The existing web, worker and operator roles consume scoped grants. The local
-Case import slice has separate production requirements. Attachments, document
-links, preparation, custody, export and signing retain their own permissions.
-Whole-host normal RAM remains a measurement target.
-[Case reply import](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/validator.md#local-case-reply-slice).
+The existing web, worker and operator roles consume scoped grants. Attachments, document links, preparation, custody, export and signing retain
+their own permissions. Whole-host normal RAM remains a measurement target.
+
+### Incoming email replies — local preparation
+
+#### Original email preservation and Admin controls
+
+**Owner direction — November 21, planning only.** Automatically save each exact
+incoming original `.eml` once when the scoped worker first reads it. Add an
+eligible reply to its Case conversation automatically after sender, thread and
+current-access checks. Repeated reads and retries reuse the original and import
+receipt; they do not repeatedly export a growing thread. Create archives/packages
+only off-season. Retained originals must remain available for immediate download
+under the existing access rules; that is a requirement, not verified readiness.
+
+The selected flow is: **Lark → bounded read-only capture → recheck current source
+scope, epoch and lease → preserve and verify the original → verify sender, thread and
+current Case access → commit the reply
+and receipt → advance the checkpoint.** Off-season archive work later indexes
+the retained evidence. Preservation is separate from archive creation. This is
+capture when the worker reads Lark, not a guarantee of saving at SMTP arrival;
+mail lost before that read remains an exception. Portal messages stay immediate.
+
+| Consideration | Save the original on first capture — selected | Collect the original later — compared alternative |
+| --- | --- | --- |
+| Conversation | Automatic after successful preservation and admission. A storage failure waits for recovery. | Automatic admission would require a replacement evidence/recovery contract; current code does not support deferring the first durable original. |
+| Evidence | Keep exact bytes and the verified version/hash receipt before the Case write. | Still read the full email now for signature checks and retain exact sender/thread/source evidence. A hash, UID or parsed body cannot recreate a later missing original. |
+| Recovery | Retained bytes support authorized integrity checks/recovery after later mailbox loss. Any admission retry still needs current source/epoch checks. | Deletion, moves, epoch changes or provider retention can make later collection incomplete. Missing originals require a visible exception, never invented custody proof. |
+| Cost and work | Store each original once; no per-reply archive or whole-thread copy. | Defers some storage charges, but eventual retained bytes are similar and a second collection/reconciliation workflow is needed. No measured cost or latency saving is claimed. |
+
+**Admin backlog.** Staff Workspace & Navigation owns the shared Admin
+presentation. Provide a permission-checked status view with the last successful
+check, pending/failed/review items, and whether each permitted original is saved
+and verified. Keep Case status, archive verification and retention holds separate.
+Proposed actions are **Check for missing emails**, **Retry failed preservation**
+and **Verify preserved original**. The owner approved Staff's local view labels
+and permission proposal; domain endpoints, grants and action bounds remain
+pending. New capture or retry of a reply not yet admitted uses
+the same source lease, sender, thread, current-membership, expiry and duplicate
+checks as automatic admission. Checking the integrity of an already admitted
+original instead requires current access to that retained record and its pinned
+receipt, version and hash. It must work without Lark availability, current DNS
+signature keys or an unexpired old email parent; it does not verify a new reply.
+Historical recovery is evidence review, not permission to publish an old reply.
+
+**Manual operation proposal.** After current authorization, acknowledge a durable
+operation ID promptly and show its progress. Bounded, resumable background work
+owns mailbox reads, storage and signature checks; the browser request must not
+run the collection or wait for it to finish. Repeated clicks reuse the same
+operation where appropriate. Concurrent manual and automatic work must preserve
+the source fence and checkpoint, without resetting its epoch or skipping an
+earlier pending UID. Neither path may duplicate messages, resend mail, renew
+expired reply authority, reopen a Case or move/delete Lark mail.
+Do not expose credentials or infer unrestricted original exports from Admin
+status; client own-record access, assigned previews and separate custodian
+export/recent-verification rules remain.
+
+**Incomplete capture.** A storage outage leaves work pending for bounded automatic
+retry after recovery, with no Case write or checkpoint advance without verified
+custody and a committed receipt. Exact retry limits remain to be chosen. Oversized
+or incomplete messages park or fail visibly. Unmatched, unsupported and rejected
+messages need restricted review and their own retention decision: current code
+can preserve raw bytes before sender/content review, which does not associate
+them with a client Case or make attachments accepted tax documents.
+
+**Ownership and remaining work.** Case owns admission, receipts and review;
+Staff owns the status/actions UI in the existing shell; Monorepo owns approved
+storage/runtime integration and restricted roles; Mail owns outbound RFC proof.
+General tickets remain separate. The raw-email provider/profile, retention and
+hold/disposal policy remain open; this decision does not select S3 or B2 or
+change the standing tax-original baseline. The current importer already requires
+verified raw custody before the Case write. Actual store readiness, automatic
+sender verification, schema/grants, runtime composition and Admin endpoints/UI
+still need their separate acceptance before activation.
+This incoming-original decision does not establish automatic storage of outgoing
+Zoho originals. Provider RFC metadata cannot recreate an outgoing `.eml`, and no
+automatic raw-download API has been accepted. Outgoing-original scope and
+acquisition remain open for the future evidence catalogue.
+
+**Staged acceptance, not tests run by this planning change.** First use synthetic
+fixtures to prove exact-byte restore, duplicate/conflicting messages, concurrent
+manual/automatic retries, partial storage/database failure, lost acknowledgment,
+restart/checkpoint recovery, missing/moved/oversized email and epoch changes.
+Verify pending-reference bounds, stale permissions/revocation, expired or
+ambiguous parents, review-only historical recovery and hold/access separation.
+Verify that an authorized integrity check still works after the old email parent
+expires or Lark/DNS becomes unavailable, without admitting a new reply.
+Then test permitted status/actions and concealed states across viewports and
+locales; measure usable controls, status reads and durable operation acknowledgment
+against the ordinary warm UI p95 target below 2 seconds. Measure background
+collection and mailbox-to-conversation delay separately. A later approved one-reply
+pilot must prove actual preservation and restore before broader activation.
+
+Live import and both shared alerts remain **off**. The held original is untouched.
+This plan authorizes no source, schema, real-data, provider or runtime changes.
+[Staff Admin backlog](../staff-workspace/README.md#original-email-status-and-manual-controls--backlog)
+and [Mail's provider, history and cost findings](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#original-email-timing-comparison-november-21)
+support this single plan; their planning entries do not activate the feature.
+
+##### Next implementation batch and proposed operating choices
+
+**Current recommendation — November 21; validation only.** The owner's latest
+cost-first direction and Monorepo's completed comparison make **B2-first
+validation** the leading candidate for new incoming email originals: one private
+B2 primary, one separately administered B2 recovery account using native Cloud
+Replication, and provider-managed SSE-B2 encryption. This supersedes the earlier
+S3/KMS plus B2 copy and intermediate S3 plus AWS-managed-backup recommendations;
+it is not an owner selection, provisioning approval or a tax-original policy
+change. Use the existing worker, Case history and guarded automatic/manual retry
+path. Do not add a second importer or custom copier when the provider can supply
+the required behavior and its acceptance checks pass.
+
+The signed-author/evidence batch is complete on local branch
+`codex/case-sender-evidence`, commit `a5149749`: 105 synthetic checks, isolated
+production build and lint passed. Main and its dependencies were not changed.
+[Actual commit, scope and cleanup](../../../../../docs/output/.tmp/case-sender-evidence-52vbb9gc/verification.json).
+The earlier private 44-adapter rehearsal remains historical evidence, not the
+current result. The next proposed coding batch composes one synthetic Case,
+Mail's exact-one-ID/deferred-send safeguard, and migration/restricted-grant
+rehearsal in a disposable database. It does not require a real store or activate
+import. No new coding approval follows from this reference reconciliation.
+
+**Store once, organize by reference.** The Case catalogue supplies virtual
+year/Case/subfolders over exact approved artifact versions; another view or
+folder does not copy their bytes. Keep one working original per immutable
+artifact version and one independently controlled recovery set. Do not create a
+permanent ZIP at Case closure or rewrite a growing email thread after each reply.
+
+```text
+Tax year / Case reference       (catalogue, not another physical copy)
+  Tax documents               -> approved artifact + exact version/hash
+  Conversation                -> Case messages + original-email references
+  Signing and filing          -> exact reviewed/signed/submission evidence
+```
+
+A replacement, safe preview, reviewed return revision or original MIME message
+can be a distinct required artifact. An EML can itself contain quoted history
+and attachments. Do not discard those bytes, flatten versions, globally dedupe
+across Cases or replace originals with links merely to claim lower storage.
+Reusing an already admitted artifact reference is different from inventing an
+original. The outgoing-original row in the budget assumes a future producer:
+trusted Zoho RFC metadata is not raw MIME, and automated outgoing EML acquisition
+is still missing. Missing required evidence prevents a complete-package claim.
+
+Individual authorized downloads retain the immediate-access requirement;
+actual retrieval and custody readiness must still be proved. In the off-season,
+a separately authorized custodian may request a temporary Case ZIP from a pinned
+export manifest. The worker prepares it in the background and expires it after
+24 hours. A matching unchanged manifest/scope/format may reuse a completed package
+within that original expiry, after current authority is checked again. Archives
+organize retained records; they neither replace recovery nor reset retention.
+The first bundled export remains within the existing original-export authority;
+client own-record access and assigned-Staff previews are separate.
+
+**Optional lossless per-object encoding, not selected.** Evaluate built-in,
+stable [Node gzip](https://nodejs.org/download/release/v24.22.1/docs/api/zlib.html)
+and its [standard format](https://www.rfc-editor.org/rfc/rfc1952) first for text,
+EML, logs and database exports; Node 24.22.1's Zstd API is experimental even
+though the [Zstandard format](https://meta.github.io/zstd/) is stable. This is
+not a dependency or format selection. Compress before provider encryption;
+compression is not encryption. Keep the original byte hash/size, encoded-object
+hash/size and codec/version in the immutable receipt, and prove exact original
+recovery after decrypt/decode, without re-rendering, stripping or normalizing
+signed PDFs or EML. PDFs, JPEGs and already compressed files may gain
+little; claim no saving without representative synthetic measurements. The
+current raw-custody contract has no transparent codec, so this requires a
+separately reviewed change, not an endpoint or filename substitution.
+
+Keep individual objects and current holds/authority; avoid a solid Case/year
+pack that couples random access and different retention schedules. Archive
+limits count decoded original bytes, with bounded decode memory/time; encoding
+cannot bypass existing size guards. On-demand delivery ZIP remains separate.
+A verified compressed replacement does not authorize deleting a retained/locked
+original. Keeping both during transition may add bytes before approved disposal;
+the current cost model assumes no compression saving.
+
+| Choice | Recommended proposal | Alternative or acceptance boundary |
+| --- | --- | --- |
+| Incoming originals | Private B2 with SSE-B2 is the first validation candidate for incoming originals, using opaque keys and exact version/hash receipts. Account, bucket and region profiles still require approval. Existing tax-original S3/KMS policy stays unchanged. | S3/KMS plus AWS-managed protected backup remains an alternative with less connector adaptation, subject to service, protection, restore and cost validation. Cross-provider S3/B2 recovery remains an alternative when provider independence justifies its extra integration. Neither is selected. |
+| Encryption | Validate provider-managed SSE-B2 for both copies, with separate account administration and least-privileged application credentials. No new application key system is proposed. | Provider-managed keys are a product/key-control choice, not equivalent to customer KMS or proof of compliance. Owner acceptance remains open. The current AWS-specific custody adapter is not changed by swapping endpoints. SSE-C requires separate key/recovery handling and cannot use B2 native replication under the reviewed contract. |
+| Recovery | Use B2 native Cloud Replication to a separately controlled B2 account. Preserve independently recoverable originals, Case/catalogue links, destination version receipts and record-policy/hold facts together. | Two B2 accounts retain provider-wide outage risk. Replica IDs differ; later metadata/hold updates must not be assumed to propagate. Restrict capture, recovery and deletion authority separately. Primary credential loss must not remove recovery access. Native replication does not back up the Case database or catalogue. |
+| Recovery targets | Propose a 24-hour independent Case/database loss window with daily portable exports, and recovery of the catalogue, usable access and one priority routine Case within four hours. Monitor actual bytes and catalogue recovery together. | Targets require owner acceptance and measured proof. B2 has no fixed 15-minute replication guarantee. Daily independent exports can lose up to a day after database/account loss; managed PITR does not close that gap. Full-vault elapsed restore time is separate and unproved. |
+| Retention | Classify by content/use. Propose four years from later due/filing only for selected substantive Case evidence, extended to the longest applicable class/hold deadline, with a documented business reason and ERO/counsel approval. Routine covered customer information is disposed of no later than two years after last service-related use absent a documented exception; this is not a minimum. | No blanket three-, four- or seven-year email TTL. Federal authorization, due-diligence, paid-preparer and state clocks differ. Automatic deletion/version expiry stays disabled until approved classification, holds and downstream disposal are implemented. |
+| Review and incomplete mail | Triage restricted unmatched/attachment/unsupported items within two business days; review at 30 days and escalate unresolved items at 90 days. Propose deletion review 30 days after an irrelevant/rejected classification, with no hold or evidence use. | These are proposed business periods, not legal minima or enabled deletion. Partial bytes are not an original; propose seven-day cleanup only for proven disposable partials after review. Minimized logs: 90 days; security/disposal audit: one year, subject to policy approval. Recovery copies/keys follow their protected records. |
+| Admin authority | Propose active Admin status plus an explicit mailbox-scoped status/Check/Retry grant. Current record/custody permission separately governs saved-original verification; per-Case details remain resource-checked. | These operation grants and durable controls are not implemented. Original export remains separately granted to named co-founder custodians with the existing five-minute assurance rule. Any extension to named non-founder Admins needs explicit approval. Hold placement/release/disposal authority and the proposed two-custodian procedure remain separate; no Admin label grants export or disposal. |
+
+The completed [Monorepo comparison and cost receipt](../../../../../docs/output/.tmp/raw-email-operating-choices-2026-11-21/b2-first-validation.json)
+records the reviewed [native replication](https://www.backblaze.com/docs/cloud-storage-cloud-replication),
+[destination permissions](https://www.backblaze.com/docs/cloud-storage-create-a-cloud-replication-rule-with-the-native-api)
+and [encryption](https://www.backblaze.com/docs/cloud-storage-server-side-encryption)
+findings. This reconciliation reuses that review; it performs no new provider
+research, account access or capability test. The record includes the pricing
+assumptions and known gaps, rather than establishing live readiness.
+
+Before choosing B2, prove the existing custody contract through its adapter:
+conditional create-once behavior, concurrent/conflicting writes, lost write
+acknowledgements, bounded cancellation, exact-version/hash readback and refusal
+of ambiguous history. Conditional creation is unverified, not declared
+unsupported. Prove destination file/version mappings, hold changes and recovery
+after primary-account credential loss. Native Object Lock availability does not
+approve a retention schedule or prove that a source hold reaches the replica.
+Case/database catalogue recovery and usable access authority must be tested with
+the bytes; file replication alone is not a complete Case restore.
+
+The [official B2 MCP](https://www.backblaze.com/docs/cloud-storage-connect-ai-clients-to-cloud-storage-operations-using-b2-mcp-server)
+remains optional operator tooling, not an application integration or a trust
+shortcut. No tool, account or storage connection is installed here. Packaging
+remains off-season; encoding and replacement/disposal need separate acceptance.
+
+Retention approvals must use the actual record class and trigger: federal
+authorization/SID evidence uses the later due/IRS-receipt clock; covered
+due-diligence uses the latest applicable instruction trigger; preparer copy/list
+uses the applicable July–June return-period rule; applicable California records
+have their own four-year clock. The [maintained retention baseline](../../../../../docs/JAMBO_MVP_LIVING_GUIDE.md#106-retention)
+and [IRS authorization FAQ](https://www.irs.gov/e-file-providers/frequently-asked-questions-for-irs-efile-signature-authorization),
+[Form 8867 instructions](https://www.irs.gov/instructions/i8867),
+[26 CFR 1.6107-1](https://www.ecfr.gov/current/title-26/section-1.6107-1),
+[FTB retention](https://www.ftb.ca.gov/tax-pros/efile/e-file-calendars.html#retention)
+and [FTC disposal rule](https://www.ecfr.gov/current/title-16/section-314.4)
+separate legal minima/exceptions from the proposed business periods. A hold
+blocks disposal; it does not grant access or renew live reply authority.
+Disabling deletion is a temporary safety boundary, not a justification to retain
+everything indefinitely: every saved unmatched/rejected original still needs
+classification, an assigned reviewer and the review/escalation dates above.
+Propose the named Operations Admin as accountable schedule/disposal owner, with
+Tax Practice/ERO and legal approval: identify the actual person before live
+collection, review the first 30 days after activation and quarterly thereafter,
+and supervise approved disposal. The 90-day log/one-year audit proposal excludes
+custody receipts, signed-verdict/source provenance and hold/disposal evidence
+needed with retained records; those follow the applicable protected-record class.
+
+**Concrete recovery proposal, not a guarantee.** Keep the model's daily
+portable database export with 14 daily and 12 monthly snapshot reserves, stored
+under separately controlled recovery authority. The applicable record schedule
+and holds still need approval; the seven-year cost horizon is not a retention
+rule. File replication must record the destination's own version/hash receipts;
+source IDs, metadata and hold changes are not assumed to propagate. Count a
+recoverable point only after its database/catalogue snapshot, referenced exact
+replica bytes and usable access authority are verified together. Measure age
+from the snapshot's data cutoff, not its later verification/completion time. Existing
+S3 tax originals need their approved recovery path; B2 native replication does
+not copy S3 data by itself. A whole-Case B2 move remains a separate policy choice.
+
+| Proposed recovery rule | Measurable response |
+| --- | --- |
+| Copy/catalogue monitoring | Check after new-copy/export work and every five minutes while pending work exists, using the existing worker/status facilities; add no whole-host keepalive or empty DB polling loop. Surface the first failure. |
+| Warning | Escalate unverified file-copy lag of one hour, or a jointly verified recoverable data point approaching 20 hours old, to the named Operations Admin. |
+| Missed 24-hour target | Mark recovery unhealthy. Pause new email admissions and archive publication at a safe boundary; preserve the earlier UID, originals and pending work. This is a scoped pause, not an automatic stop of all portal work, and cannot repair the prior at-risk interval. |
+| Resume | A permitted operator verifies outstanding bytes, destination receipts, catalogue snapshot and usable recovery access before a recorded resume. A click cannot reset the first failure or conceal a missed target. |
+| Exercise | Monthly sample of 1% of retained files and quarterly restoration of one complete Case plus the catalogue/database evidence needed to use it; repeat relevant proof after key, provider or permission changes. |
+
+Daily exports leave an up-to-one-day interval before transfer/verification
+delay; a newer unverified snapshot does not remove it. A 24-hour target may
+therefore be missed. Validate it or revise frequency, cost and the accepted
+loss window before activation. The four-hour goal concerns the catalogue/access
+path and one priority routine Case after primary-account loss. Bulk-vault time must be measured against actual
+data volume, bandwidth and trusted restore capacity; its provider fees are
+separately modeled. Two B2 accounts share provider-wide failure risk, so this
+plan promises no continuous access during a B2-wide outage. If that independence
+is required, select and price the cross-provider alternative. Ordinary healthy
+primary downloads and disaster recovery are different availability promises.
+
+| Capture/retry proposal | Bound and outcome |
+| --- | --- |
+| Poll and concurrency | Every 30 seconds; one outstanding poll and one worker per selected mailbox. After initial durable-state load, empty IMAP polls keep result hints in memory without acquiring a DB lease. |
+| Work and lease | Existing maximum 25 messages, 4,096-UID search window and 1 MiB/message. Propose 180-second lease and 90-second overall batch budget with cancellation/settlement; a run need not finish all 25. |
+| I/O deadlines | Preserve existing 10-second evidence boundary, 5-second lock and 10-second statement limits, 15/10/30-second Lark connection/greeting/socket limits and 30-second storage-operation bounds. Overall cancellation remains authoritative. |
+| Missing parent reference | Propose explicit 15-minute wait, 30-second retry and at most 31 attempts, then durable private review. The deadline wins; a 31st admission is not guaranteed. This cannot extend the original seven-day admission expiry. |
+| Transient outage | Delays 30, 60, 120, 300 seconds, then 900 seconds, capped at 12 failed attempts or two hours from first failure, whichever comes first; escalate to Admin. Persist attempt/deadline and next-attempt, so restarts/lost acknowledgments cannot reset the budget. |
+| Other outcomes | Empty is not failure; lease contention waits 30 seconds without charging message attempts. Invalid/revoked/expired/ambiguous evidence goes to review/refusal. Oversize/epoch change parks. Preserve the earlier pending UID and never reset epoch, skip, resend or reopen. |
+
+Persist a mailbox/operation `nextEligibleAt` with immutable first-observed,
+first-failure, deadline and source-epoch facts. A blocked checkpoint does not
+authorize reading/uploading the same bytes every 30 seconds: automatic and
+manual entry points honor the later message/scope retry time before another
+capture or DB claim. Startup reloads that schedule; it does not reset it.
+At exhaustion, stop automatic attempts and expose review. Routine manual Retry
+cannot reset the budget. Propose an authorized Admin repair/recheck with a reason
+and one bounded recovery attempt, preserving the original facts and live expiry;
+failure returns to review without a new automatic budget. A successful commit
+or confirmed prior receipt resolves the operation idempotently.
+Manual Check starts only from the existing authorized cursor/epoch and uses the
+same 4,096-UID, 25-message and 90-second ceilings. It cannot initialize a source,
+backfill history or reset an epoch. Failed custody leaves the earlier UID blocked;
+never manufacture a review/import receipt to advance. Later replies in that
+mailbox can consequently pause until authorized recovery resolves the blocker.
+
+The generic outage ledger, batch scheduler, Admin operation API and escalation
+are future composition, not existing features. Staff's separately authorized
+local view must show normal-app controls as unavailable until real contracts
+exist; an isolated synthetic fixture may exercise them without claiming a real
+queued operation or treating mailbox `updatedAt` as a successful check.
+Synthetic clocks should prove
+the proposed budgets without timed sleeps. A controlled one-reply pilot stops
+at its exact terminal receipt; broad scheduling remains off.
+
+**On-demand package execution — proposed first-pilot limits.** Reuse the
+supervised worker/image and durable job infrastructure with a distinct archive
+queue and restricted source-read/temporary-write-cleanup credentials. There is
+no archive consumer, ZIP dependency or streamed archive-output adapter today.
+The current raw-mail adapter buffers at most 1 MiB and is not a large-package
+uploader. The current worker filesystem is read-only, with only its mail-socket
+volume writable and no declared CPU/memory/PID caps or archive scratch mount.
+Do not place archive scratch in that volume or impose archive limits on the
+shared mail process. Prove separately supervised bounded archive execution;
+this proposes no new permanent server or purchase.
+
+The default path is sequential source read -> ZIP STORE -> private multipart
+output with backpressure, followed by exact-version package readback and hash/
+entry verification. Do not hold a whole file or ZIP in memory or silently stage
+a whole ZIP on disk. A reviewed maintained ZIP implementation is still needed;
+Node compression alone is not a complete ZIP writer. Any necessary scratch
+fallback needs its own private bounded mount and host approval before use.
+
+| Planning boundary | Conservative proposal to prove, not current VPS capacity |
+| --- | --- |
+| Admission/concurrency | One outstanding archive job globally, queued or running; one active viewer/Case/manifest/scope/format request. Exact retries return the same operation. Other requests receive a bounded busy outcome rather than an unlimited backlog. |
+| Input/output | At most 500 files, 512 MiB summed exact source bytes, 128 MiB per file and 544 MiB final output. Cap manifest and ZIP-entry metadata at 1 MiB each and sanitized entry paths at 240 UTF-8 bytes. No recursive extraction, traversal, collisions or partial-success ZIP. |
+| Streaming | One source GET and one 8 MiB multipart part in flight at a time; aggregate application-buffer target at most 32 MiB, including upload buffers. Use backpressure and no recompression first. This is not a total-RSS estimate. |
+| Isolation | Proposed total RSS target at most 256 MiB, hard limit 512 MiB, 0.5 CPU and 64 PIDs for the archive execution only. Enable none until constrained-memory synthetic proof and owner-reported host headroom are accepted. |
+| Attempt/lease | Absolute 15-minute monotonic attempt budget, 60 seconds without progress, and a separate archive queue with expiry 900 seconds, heartbeat 60 seconds and attempt-fenced touch every 20 seconds. Heartbeats do not extend the absolute deadline. Do not reuse the mail attempt/heartbeat rules. |
+| Retry | At most two transient retries, after one and five minutes, inside the original 30-minute request deadline including cleanup. Each attempt is capped by remaining time; three full 15-minute attempts are not promised. Cleanup/settlement precedes retry. Auth, missing/corrupt evidence and limit failures require review, not automatic retry. |
+| Temporary retention | Ready output expires after 24 hours without extension on reuse. Propose hourly cleanup of expired exact versions and incomplete uploads, with deletion failure visible and escalated. Deny access immediately at expiry even if physical cleanup is delayed. |
+| UI | A short authorization/job-intent transaction returns a durable operation ID/status; target warm acknowledgement/status p95 below 2 seconds. Archive duration, queue availability and download transfer are measured separately. No DB transaction spans file transfers. |
+
+The routine budget's 251 objects/155 MiB per Case is a test workload; it is not
+measured production usage. The large profile's 1,166 objects/1,250 MiB does not
+fit this first pilot. Reject it before generation and keep the permitted
+individual-download path; splitting or larger execution limits need separate
+acceptance. Neither this table nor a passing small fixture establishes safe VPS
+capacity. Monorepo needs owner-reported RAM/CPU/cgroup limits, available headroom,
+current Web/mail peaks and bandwidth/storage allowances before any host rollout.
+
+Pin the exact manifest revision, source versions/hashes/sizes, export purpose
+and scope. Generate Case-scoped ZIP paths from that approved manifest, not raw
+attachment filenames; reject absolute/traversal paths, symlinks and normalized
+name collisions. Check current original-export authority at enqueue, execution,
+each source acquisition, publication and download/reuse grant; preserve the existing
+recent-verification requirement. Reassignment/revocation, a changed manifest or
+lost attempt fence cannot borrow an earlier grant. Do not include arbitrary
+bucket folders or quarantined/unapproved files. A missing/corrupt required entry
+fails the whole package. Only verified finished output gets a ready receipt.
+Provider snapshots or console downloads do not supply this application contract.
+
+Use a separate private ephemeral bucket by default, or prove equivalent policy
+exclusions. A prefix alone cannot bypass bucket-wide Object Lock or replication.
+Reproducible temporary packages must not enter long-term recovery or locks;
+originals, catalogue and applicable holds remain protected. If the package itself
+is unique held evidence, route it to approved custody instead of deleting it as
+"temporary". Abort multipart work on cancellation and settle network operations;
+clean only the exact owned attempt's output/versions, never originals or another
+ready package. A lost acknowledgement must recover the exact receipt or refuse
+ambiguity, never blindly overwrite. Request cancellation does not erase a prior
+committed operation. Retain the small export manifest, package hash and operation
+audit under their approved record policy after the ZIP expires. Prefer mediated
+downloads with current request-level authorization, accounting for their VPS
+bandwidth. An approved direct grant (propose 60-second validity) has a revocation
+window and an in-progress transfer may outlive it; it is not instant retraction.
+Delivery already made cannot be recalled or made unsavable.
+
+**Current monthly estimate — November 22, no reserves or contingency.** These
+are estimated new B2 storage charges, separate from the VPS and database bills
+already paid. Use the [new calculation](../../../../../docs/output/.tmp/raw-email-operating-choices-2026-11-21/incremental-monthly-estimate-2026-11-22.json),
+[CSV](../../../../../docs/output/.tmp/raw-email-operating-choices-2026-11-21/incremental-monthly-estimate-2026-11-22.csv)
+and [arithmetic source](../../../../../docs/output/.tmp/raw-email-operating-choices-2026-11-21/incremental-monthly-estimate-2026-11-22.py)
+in place of the earlier combined platform/reserve totals.
+
+| Retained routine Cases | Working files | Recovery files and database-export history | New B2 storage per 30 days, before unused free storage | If 10 GB is unused in each account |
+| --- | ---: | ---: | ---: | ---: |
+| 100 | $0.11 | $0.16 | **$0.27** | $0.13 |
+| 400 | $0.45 | $0.59 | **$1.04** | $0.90 |
+| 1,400 | $1.58 | $2.03 | **$3.61** | $3.47 |
+| 5,400 | $6.10 | $8.00 | **$14.10** | $13.96 |
+
+The inputs retain 155 MiB per routine Case and a recovery copy, but remove the
+extra 10% sizing margin. Database-export history uses the proposed 14 daily and
+12 monthly points at their historical sizes, sharing coincident objects. The
+figures are year-end resident-volume run rates, calculated before rounding;
+actual billing follows byte-hours. No server/processing placeholder, 25% uplift,
+minimum rounded budget, disaster allowance or assumed three-attempt archive
+charge is added. Real backups remain data, not a cash reserve. The linked
+[Mail breakdown](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#incoming-original-operating-choices-november-21)
+owns the unit prices, snapshot arithmetic, metered extras and source citations.
+
+Keep existing VPS/Neon invoices separate. Count only additional export traffic,
+compute, catalogue storage or host overages; do not label them all free or charge
+the whole existing bill again. Audit logs, quarantine and temporary packages
+remain protected and are charged by their actual bytes/time. On-demand archives
+have no flat monthly fee in this estimate; pay for actual generation, transfers
+and retries rather than an automatic reserve. Free-storage and transfer
+allowances must still be available, not credited twice.
+
+This table prices a prospective whole-Case B2 inventory, not the current mixed
+estate or approval to move S3 tax originals. Incoming-email-only validation
+contains fewer artifact classes; only stored bytes create B2 storage charges.
+Current tax custody and all existing invoices stay separate. No compression
+saving, provider purchase, retention approval or tested host capacity follows.
+Earlier full-platform and archive stress models are retained as dated evidence;
+their padded totals are superseded for the current monthly estimate.
+
+**Owner choices before live storage or the one-reply pilot:**
+
+- Accept or reject the B2/provider-managed-key and shared-provider-outage model;
+  select approved primary/recovery account and location profiles. Tax-original
+  migration is not included.
+- Approve a measured recovery loss/lag and restore objective, the independent
+  Case/database catalogue recovery method, and failure escalation/pause/resume
+  rules. Native replication does not establish a 15-minute guarantee.
+- Name the accountable Operations Admin and Tax Practice/ERO/legal reviewers;
+  approve record-class triggers/deadlines, holds and supervised disposal. There
+  is no blanket email TTL, approved automatic deletion or final rejected-mail
+  schedule. Required receipts/provenance and recovery copies follow the record.
+- Identify named mailbox operators and original-export custodians. Status,
+  capture retry, retained-original verification, export and hold/disposal powers
+  remain distinct. UI approval or an Admin title is not a custody grant.
+- Approve the proposed capture/retry and first-pilot archive limits, separate
+  archive execution/ephemeral-output profile and measured host headroom before
+  runtime integration. Persistent budgets, current permissions and expiry remain
+  guards. Archive retries and temporary expiry never extend live-email admission.
+- Approve the export manifest scope, off-season request/reuse policy and exact
+  retention treatment of any uniquely held package. Individual downloads and
+  the broader B2 policy remain separate readiness/approval decisions.
+
+A future authorized batch can validate the B2 adapter and exact recovery first,
+then rehearse schema/restricted grants and the one-message operator. This
+reference change applies or activates none of them. Tax-vault migration, archive
+replacement/deletion, automatic outgoing raw EML acquisition and broader import
+remain separate. Live import and both shared alerts remain off.
+
+#### Current local implementation
+
+`packages/case-mailbox` owns the Node importer, capture, source state, Lark,
+MIME inspection, delivered-reference lookup and private raw custody. The three
+Web mail-import paths retain `server-only` reexports; canonical Auth/Drizzle
+schemas stay in Web. No scheduler or browser route activates import. This is
+separate from notification migration `0020`. A bounded read-only capture is matched to
+one accepted Case delivery through trusted RFC reply references and verified
+direct-sender evidence. Subject text, a provider request ID and a MIME From
+field alone grant no Case access. Current verified email, participant revision,
+Case state and reference expiry are checked before the message and provenance
+commit together. Attachments and uncertain matches are retained for review,
+without document acceptance or outbound mail.
+
+The configured opaque mailbox/folder is independent of each capture. A required
+source guard checks the current scope, IMAP epoch, positive fencing generation
+and lease expiry in a short transaction before raw preservation, again before
+any replay/review/write, and before completion after lock waits. Lock order is
+mailbox advisory lock, lease, user, then Case. Completion reuses those locks and
+uses the current database clock. Custody, MIME inspection and provider acquisition
+run outside database transactions. The local reference-index read for provider
+proof runs on the same native transaction connection under the existing mailbox
+fence. Evidence callbacks have a 10-second deadline and propagate cancellation;
+callback query access closes on settlement or cancellation, and already-submitted
+queries settle before the host can release that connection. Stop/abort is rechecked around source admission and
+before writes/completion, so late evidence and cancelled lock waits cannot
+commit a Case message. All outcomes require final admission.
+
+`email-mailbox-state.ts` supplies the actual durable source adapter. Its
+unregistered `tax_filing_case_email_mailbox` schema defaults disabled and requires
+an operator-provided epoch and starting UID. Runtime roles cannot create,
+enable or reset a source. New claims increment the fencing generation; renew,
+release, park and full-tuple checkpoint updates check the exact owner. A cursor
+can advance only for a matching committed import/review/duplicate receipt under
+current authority, and cannot cross an unresolved pending UID in the same
+mailbox/folder/epoch. State connections are short-lived; source admission uses
+the Case transaction. Epoch changes and oversized captures park without skipping
+mail or silently resetting progress.
+
+The isolated worker `case-mailbox.ts` coordinator loads progress once, probes
+before opening the database, and processes at most 25 captured UIDs. Empty
+probes use memory only; an empty-range ceiling is a scheduling hint, never a
+saved disposition. Interrupted reads retain the last committed cursor; lost
+acknowledgments reload it safely. Stop aborts the active read, settles pending
+acknowledgments and closes the supplied mailbox. A waiting-reference result keeps
+the cursor unchanged, releases its lease and exposes only numeric retry/deadline
+hints. The coordinator has no timer, credentials, environment fallback or live
+supervisor assembly, and imports no Web/Auth source. `createCaseMailboxImportPipeline` explicitly composes the real
+adapters with supplied, separately restricted ingress connections. Disabled
+construction performs no I/O. Worker main/settings do not call it. Both image
+builds and CI build the Node package before its consumers.
+
+The Lark adapter fixes `imap.larksuite.com:993`, strict certificate/hostname
+verification and the dedicated `taxfilings@jambofinance.com` address. It uses
+ImapFlow read-only INBOX locks and `BODY.PEEK[]`, never SMTP or mailbox mutations.
+Each search covers at most 4,096 UIDs and returns at most 25; its upper fence is
+searched-through, which may be below captured UIDNEXT minus one. Actual literal
+bytes enforce the 1 MiB limit; RFC822.SIZE is diagnostic. Search failures retry;
+changed epochs and oversized mail park without advancing past it.
+
+MailParser enforces bounded headers/parts and decodes actual plain text without
+HTML conversion. Attachments, embedded/automatic/forwarded or malformed mail
+remain review-only. The sender port requires independent receiver facts bound
+to the exact mailbox/epoch/UID/raw SHA-256 and a reviewed profile. Incoming
+Authentication-Results and From text cannot create those facts. The reference
+port accepts the existing delivered-MIME RFC evidence or the distinct
+`zeptomail-api-rfc` proof, whose profile, full Mail Agent, From, actual RFC
+Message-ID and provider receipt must match the configured producer and exact
+accepted delivery/recipient/expiry. API proof contains no invented MIME hash or
+custody fields. Provider receiving-server acceptance does not attest inbox
+placement. Invalid, mixed-invalid or ambiguous proofs cannot auto-file; only a
+genuine missing mapping can enter the bounded pending path. Incoming receiver
+facts remain a separate live admission requirement.
+
+Private custody uses the maintained S3/KMS clients, explicit Region/account/key
+and a private versioned bucket. It verifies versioning, all public-access blocks,
+BucketOwnerEnforced and the expected customer-managed symmetric KMS key.
+Conditional SHA-256-addressed writes preserve the exact `.eml`; reads verify its
+pinned version, bounded bytes, metadata and SHA-256. The existing Case ledger
+supplies canonical receipts, so a newer version never replaces an earlier pin.
+Unbound history, delete markers and uncertain writes get bounded recovery or
+refusal. There are no delete, hold/retention mutation, public URL, attachment
+promotion or archive APIs. Archives remain separate future work.
+
+Use `pnpm test cases notifications` for the existing native import section.
+Live import acceptance remains pending: owner-side runtime credential integration,
+verified receiver-boundary facts, actual outbound RFC reference recording and
+private store/key readiness; registration of the import/lease/pending schema and
+restricted ingress grants; initial epoch/backfill and retry-policy decisions;
+inbound worker/scheduler integration and owner-approved activation. `accounts@` remains outside import
+scope; General Support's `support@` remains separate. Creating a dedicated
+mailbox does not activate polling or alter Reply-To. The
+[original design and dated evidence](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/validator.md#local-case-reply-slice)
+remain linked; this section owns the current implementation contract.
+
+### Early replies and provider reference proof
+
+An email can arrive before the outbound collector records its RFC reference.
+With an explicitly supplied `referenceWait` policy, a verified direct plain-text
+reply with one syntactically valid parent is preserved privately and entered in
+`tax_filing_case_email_pending_reference`, separate from the append-only terminal
+ledger. Missing evidence grants no Case association or message write. The first
+observation freezes original source/custody pins, deadline, maximum attempts and
+retry delay; a restart or changed caller policy cannot extend those limits.
+`createCaseMailboxImportPipeline` rejects provider-reference configuration
+without this explicit policy before reading adapter settings. No live retry
+values or inbound scheduling are selected by these synthetic checks.
+
+The next eligible attempt rechecks the source lease, sender, delivery receipt,
+exact expiry, verified email generation, membership revision and Case state on
+current locked rows. Invalid/ambiguous/expired/revoked evidence is review-only.
+A successful retry appends one message and provenance atomically; concurrent
+attempts and rollback retain the original custody receipt. Accepted outgoing
+mail is never resent by this mechanism.
+
+If an earlier pending UID disappears from Lark, later receipts still cannot
+advance over it. An exhausted item receives its own restricted review under
+current source authority using its retained pins, without assigning a Case or
+fetching external evidence; at most25 earlier items are resolved per call.
+Copies cannot borrow another source's receipt or poison an admitted original.
+Changed bytes for one UID get distinct review receipts and resolve its pending
+item as a UID conflict. The original-byte replay retains its own review receipt.
+The terminal ledger is not rewritten.
+
+The native host must supply `CaseMailboxTransaction.query` from the **same pg
+client** as its Drizzle transaction. `references.lookupInTransaction` performs
+bounded local index SELECTs only; no provider call, independent transaction or
+borrowed pool client is permitted. Both reference publishers and the importer
+serialize on the existing `case-email:<mailbox>` advisory lock before lease and
+resource locks. The pending table remains an unregistered schema export; fixture
+grants exercise only owned disposable databases and do not authorize runtime
+registration or wider credentials.
+
+**November 20 provider and early-reply checks.** The existing
+`pnpm test cases notifications` menu passed69/69 checks with fake mail and an
+owned, network-disabled PostgreSQL18.6 fixture. The new cases cover profile/
+Agent/From/RFC proof refusal, mixed evidence ambiguity, same-native-connection
+lookup, sealed callback access after success and cancellation, in-flight query
+drain, missing-reference rollback and concurrent recovery, immutable budgets,
+receipt/expiry/membership changes during actual Case lock waits, copied and
+conflicting raw bytes, and a vanished earlier UID blocking later checkpoints.
+Case/worker private compiles, the focused pending-schema typecheck and seven-file
+lint passed. Initial failures from unavailable Mac shared memory and two stale/
+invalid fake fixtures are retained in the
+[dated receipt](../../../../../docs/output/.tmp/case-reference-domain-dbjn4z1h/verification.json).
+The PostgreSQL fixture exercised restricted roles; no real database, grants,
+provider, credentials or mailbox changed. These background checks do not measure
+hosted browser p95, demonstrate inbox placement or authorize live import.
+
+**Earlier November 20 state checks.** The existing `cases notifications` menu
+passed 32 named checks; its native import section now uses the actual source
+adapter and worker coordinator. Restricted PostgreSQL 18.6 tests cover competing
+claims, renewal/expiry, exact-owner control, committed receipt requirements,
+restart/lost acknowledgments, epoch/oversize parking, retry and abort/close.
+Forty empty probes around one real synthetic Case import used zero state SQL
+and left zero cursor/importer sessions. The earlier sender, two-Case matching,
+revocation, atomicity, exact raw restoration and fencing checks remain.
+Private Mail/worker builds, four-file Case types, scoped lint and syntax passed;
+no full Web build or hosted browser/Neon performance is claimed.
+[State-only source and cleanup](../../../../../docs/output/.tmp/case-mailbox-state-ab3xwzzh/verification.json)
+and the [earlier fencing-only receipt](../../../../../docs/output/.tmp/case-import-fencing-jg6xbkfw/verification.json)
+retain the separate source pins, corrections and unique evidence.
+The original held send was not replayed; no real mailbox, credentials, retained
+database, migration, routing, flags, live send, push or deployment changed.
+
+**November 20 adapter checks.** The same `cases notifications` menu passes
+61/61 checks on disposable PostgreSQL 18.6. Real ImapFlow against loopback TLS
+covers certificates, read-only commands, search fences, exact literals, epoch/
+oversize parking and abort. Maintained MailParser and real S3/KMS SDK clients
+with synthetic HTTP responses cover sender/reference refusal, MIME bounds,
+conditional concurrent/uncertain writes, pinned-version restoration and stream
+cleanup. Native Case tests retain permission, revocation, lease, final-admission
+and rollback coverage, add exact counters above JavaScript's safe integer, and
+check cancellation during evidence and user/Case lock waits. The package,
+full worker, production Web build and 14-file scoped lint pass in a private
+source copy. These background/induced-wait checks do not measure browser p95 or
+Neon scale-to-zero. The
+[adapter receipt and cleanup](../../../../../docs/output/.tmp/case-mailbox-adapters-3z7c5yi0/verification.json)
+retains exact inputs and the corrected first attempts. No live connection or
+sender-boundary acceptance is implied; live import and shared notices remain off.
+
+**November 20 private credential and live connection check.** The owner entered
+the password privately; only `apps/worker/.env.development.local` remains on the
+Mac, owner-readable with mode `0600` and excluded from Git/Docker. Its
+`CASE_LARK_IMAP_PASSWORD_BASE64` key was preparation/probe-only at that check.
+One standalone native IMAP check passed verified TLS 1.2,
+authentication, read-only INBOX `EXAMINE`, `STATUS` and logout for
+`taxfilings@jambofinance.com`; no search, fetch, mutation, database or sender ran.
+This proves connectivity, not receiver trust or automatic import readiness.
+[Sanitized result and correction](../../../../../docs/output/.tmp/case-lark-connection-f9zer8wh/verification.json).
+The unnecessary identical local production copy was removed at the owner's
+request; entry/probe helpers use development only. Production belongs in the
+existing owner-controlled `/etc/jambo-finance/runtime/worker.env` workflow, not
+another local production file. At that checkpoint the validator rejected Lark
+keys; the subsequent supported-key batch below owns the corrected contract.
+Follow the
+[existing protected runtime flow](../../../../../scripts/ci/README.md#owner-controlled-application-settings);
+no server edit, restart, import activation, push or deployment occurred.
+
+**Optional Lark credential configuration.** The supported worker-only key is
+`CASE_LARK_IMAP_PASSWORD_BASE64`. Absence preserves older saved releases;
+an explicitly empty value is invalid. `readCaseLarkImapPassword` in the existing
+Lark module requires canonical standard base64 (at most 16,384 characters),
+exact UTF-8 and the adapter's unchanged nonempty/4,096 UTF-16-unit/no-NUL-CR-LF
+password bounds. Literal whitespace and a leading BOM are preserved. Raw
+`CASE_LARK_IMAP_PASSWORD` is rejected rather than used as a fallback. Errors
+contain no values; encoding is not encryption.
+
+Worker settings validate and discard this optional password without returning
+it or creating a mailbox client. The silent `case-mailbox-config` capability
+requires the reviewed reader and a valid present key, with no Staff flag,
+socket, database or provider access. Ordinary worker settings must still validate.
+The key grants no import authority and
+introduces no enable flag. Monorepo owns the exact worker-only file allowlist,
+compatible-image preflight and matching saved-release/rollback behavior.
+Use `pnpm test worker settings` for the existing named configuration checks.
+Source validation is separate from installing a reviewed helper/image on the
+VPS; follow Monorepo's owner-only order before private server entry. Keep the
+already prepared Guided Intake helper packet unchanged. No local production
+secret copy, live import or service restart belongs to credential preparation.
+
+November 20 local verification passed four named worker-settings tests, including
+11 silent capability scenarios with network access blocked; three private package
+compiles and four-file scoped Node lint passed. Monorepo verified 90 runtime/
+rollback checks, 20 named-menu checks and 32 native Linux installer checks.
+[Case inputs and cleanup](../../../../../docs/output/.tmp/case-lark-credential-contract-fnc4acvu/verification.json)
+and the [combined helper receipt](../../../../../docs/output/.tmp/lark-credential-runtime-2f9dbhml/verification.json)
+retain exact pins and source corrections. The owner confirmed the original
+`799352b9…` helper, then the Guided `179f9df6…` and distinct Lark `420b752f…`
+installations with archive/final checksums and protected backups. The Lark backup
+is `lark-credential.w4LyWAMj`; the receipt preserves its full path and reported
+output. The owner passed the protected worker-file metadata/no-key check, then
+reported saving the credential in the existing VPS `worker.env`. The owner then
+reported post-save PASS for protected-file metadata, exactly one encoded key,
+absence of the raw key and canonical Base64. The matching worker's exact decoder
+check remains a later release gate. The owner clarified that the VPS
+file already held the other worker settings; the Mac development file was private
+credential preparation, not a separate production configuration. The value-free
+post-save command passed syntax and 14 synthetic content cases; its receipt
+preserves the exact command and explicit-stop correction. It checks metadata,
+one encoded entry and canonical Base64, not complete worker-file grammar,
+password bounds or Lark authentication. Credential storage preparation is complete
+from owner-supplied evidence; activation remains separate. No agent server access,
+service restart, import activation or deployment occurred.
+
+**Owner-run VPS connection check — prepared, not executed.** Monorepo owns the
+matching worker-image metadata/capability check; an installed helper and saved
+key do not establish that the running image contains the new decoder mode.
+Case's public one-shot packet lives under the existing
+[connection receipt](../../../../../docs/output/.tmp/case-lark-connection-f9zer8wh/verification.json)
+in `owner-vps/`. It contains only a Python script and checksum manifest, with no
+credential. The existing connection protocol core is unchanged; the fixed-path
+reader accepts the other settings in the protected VPS worker file without
+exporting them. It checks the canonical key and password bounds, then permits
+only TLS authentication, read-only INBOX `EXAMINE`, `STATUS` and logout; no search,
+fetch, import, database or sending code runs. Python's
+[IMAP](https://docs.python.org/3/library/imaplib.html) and
+[TLS](https://docs.python.org/3/library/ssl.html#ssl.create_default_context)
+contracts require the explicit verified context; TLS key logging is disabled.
+
+Independent source review, 69 synthetic reader/lock/redaction/deadline checks
+and three reused native loopback TLS scenarios passed. The receipt qualifies
+the modeled Mac ancestor/UID metadata and untested DNS/outer watchdog. Fixtures
+were removed. Only the owner may transfer the public packet, verify its hashes
+and run a fixed system Python with `-I -B`, a minimal environment and the outer
+GNU timeout (60 seconds, five-second kill grace). Actual VPS execution remains
+pending; no worker restart or live import follows from this probe.
+
+The owner subsequently reported image `77561c66…`, revision `e97cd928…` and
+Python 3.12.3. The image matches the earlier accepted release receipt; that Git
+checkpoint lacks the new mode, settings call and mailbox module. This establishes
+a released-source mismatch, not inspection of actual image contents. No reviewed
+matching image or actual capability PASS is established. Monorepo retains that
+gate; the independently approved standalone owner connection check can proceed.
 
 `pnpm test cases conversation-host --preview` describes the bounded
 composition without starting it; `--run` is the explicit disposable native
@@ -355,6 +1198,11 @@ localized Staff Workspace link. The alert carries an opaque reference and link.
 The link requires the recipient's current Jambo Finance sign-in and Case access.
 The first author's current case email preference selects English or Tanzanian
 Swahili, with English fallback. Client copies keep their own delivery state.
+For shared alerts, the sender is also `support@jambofinance.com`. Case and
+General Support use distinct templates and protected links. Commit `4182e63`
+was verified from a synthetic Case message through ZeptoMail to the shared
+Lark inbox. Browser-triggered verification remains pending.
+[Isolated delivery receipt](../../../../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#isolated-shared-alerts-november-15).
 
 [Migration 0018](../../../migrations/0018_case_support_queue_notice.sql) adds
 the Case notice after the two-queue bridge. Verify the matching worker and
@@ -386,7 +1234,7 @@ Dispatch independently rechecks the exact unrevoked grant, active Case handling
 eligibility, exact active Workspace generation, retained source audit and current
 verified email, including immediately after rendering. Regrant/reactivation does
 not revive an old notice. Uncertain provider acceptance is held for review rather
-than automatically resent. Staff's following checkpoint wires Next actions to this
+than automatically resent. Staff's separate Next actions section consumes a
 Case-owned read port under current native session, membership and Case eligibility
 locks; returned grants stay locked through its final session check. Foreign or
 stale cursors are denied. Opening a notice performs ordinary Case authorization.
@@ -397,37 +1245,68 @@ controls email intents. Feature-off reads return an authorized empty page before
 touching the new table. No Case browser-push integration is included. Test these
 flags only inside the disposable fixture for this batch.
 
-The [Case notice SQL draft](../../../migrations/drafts/tax-filing-case-staff-notices.sql)
-and optional `{ staffNotices: true }` supplement in
-`scripts/case-notification-permissions.mjs` prepare source and role review only.
-Before any revised shared worker/producer is released, register and rehearse the
-Case table and the additive `notice_scope` extension plus runtime column grants.
-The portable scope draft contains only its two additive ALTER statements after
-registered 0017. It does not recreate the existing delivery table. Keep registered
-history immutable and do not apply drafts directly to retained development.
+The prepared `0020_tax_filing_case_staff_notices` migration follows
+Account's frozen `0019`. It adds only this notice table, its constraints/indexes
+and the portable `notice_scope` column/check; existing delivery rows default to
+`general-support`. The [migration guide](../../../migrations/README.md#case-assignment-and-client-reply-notices)
+owns registration, disposable upgrade commands and the later activation order.
+Use the registered migration chain; do not replay historical
+CREATE statements from drafts or edit earlier migration bytes.
 
-**November 18 prerequisite verification.** The isolated candidate based on
-`d17c308` passed 28 Case notification, 29 Staff-write and 25 client-write checks.
-Mail/worker builds and their 26/34 tests passed. General compatibility passed
-46 signed-in and four supervised-worker checks, including original-code crash
-recovery, fake email/push and the unchanged idle SQL-count assertion. Historical
-schema and additive scope rehearsal passed. The production Next build, generated
-route types, nonincremental TypeScript and scoped lint passed.
+The pure `scripts/case-notification-permissions.mjs` supplement requires explicit
+`{ staffNotices: true }` for the named Web and worker profiles. Compose it with
+the existing Auth and General mail grants; it is not a standalone role profile.
+Options must be plain objects containing only a boolean `staffNotices`; getters
+are rejected without evaluation. Named-column grants allow the app's generated
+DEFAULT inserts and deny unreviewed future columns. Operator replay authority
+is unchanged. Inspect effective privileges, including inherited rights, before
+any separately approved real grant.
 
-The macOS shared-memory limit required the existing raw Unix-socket Docker
-adapter with an owned network-disabled PostgreSQL 18.6 container. The existing
-fixture exposes a read-only server-log port using genuine pg_ctl status before
-reading. The disposable adapter synchronizes actual log bytes at that barrier;
-no SQL or result is rewritten and no assertion is relaxed. Tests send fake mail.
-The clean prerequisite preserves the committed scalar General delivery API and
-excludes unrelated batching/wake, feedback, Intake, preparation and Staff changes.
+**November 18 migration rehearsal.** The actual registered migrator upgraded a
+populated disposable PostgreSQL 18 database. Injected failure rolled back cleanly,
+rerunning the migration was a no-op, and prior Intake answers, pending/held mail,
+device-test deliveries and jobs stayed unchanged. The actual restricted Web
+queue and worker produced one fake acceptance, deduplicated exact retries and
+skipped a client-reply notice after its grant was revoked. Both the migration
+upgrade and historical worker rollback passed; the existing Case notification
+section passed 31 checks, including strict grant previews and future-column
+denials. The composed recheck used General Support's committed `bd61a4b` queue.
+[Exact candidate, checks and source-integration status](../../../../../docs/output/.tmp/case-notice-migration.2g6n2vbc/verification.json)
+are separate from the earlier source-schema evidence below. Owned database
+fixtures, container and volume were removed. Monorepo integrated the reviewed source after Journey released the shared
+inputs. [Materialized hashes and preserved inputs](../../../../../docs/output/.tmp/case-notice-migration.2g6n2vbc/materialization.json)
+confirm that `0019`, the Intake fixture, Auth runtime profile, Mail source and
+Git index stayed unchanged. The added Case test blocks match the rehearsed
+candidate exactly while preserving other working changes. No retained
+database, real grants, flags, live mail, push or deployment changed. These local
+checks do not establish browser/Neon p95 or real inbox delivery.
 
-[Exact candidate pins, commands and cleanup](../../../../../docs/output/.tmp/case-notice-commit-2026-11-18/commit-receipt.json)
-own this checkpoint. Staff's interface follows in a separate commit; activation
-stays off. The earlier composed working-tree
-[receipt](../../../../../docs/output/.tmp/case-staff-notices-2026-11-18/receipt.json)
-retains its distinct source/counts. Hosted sub-two-second response time, native
-Swahili acceptance and actual inbox delivery remain unverified here.
+**November 18 verification.** `pnpm test cases notifications` passed 29 checks,
+including assignment/client-reply intent, exact retry, queue/wake rollback,
+restricted fake delivery, stale recipient generations, native session loss and
+both grant-read/revocation orderings. `cases staff-writes` passed 29 and
+`cases client-writes` passed 25. Mail/worker builds and their 33/34 checks passed.
+Staff's 148 focused checks and General's 57 compatibility checks passed. The two
+existing migration sections passed while preserving the exact registered prefix
+and rehearsing only the additive scope before current-worker use. A concurrent
+Intake migration suffix was preserved, not adopted into this historical test.
+
+Staff's six fake-response browser profiles passed 120 warm Refresh attempts with
+zero failures and worst p95 81.7 ms. EN/SW links and 320/768/390/1440px layouts,
+both themes, concealment, fresh admission and stale-session results were checked.
+Those timings establish interface behavior with a fixed fake response, not
+native API or Neon p95; hosted sub-two-second acceptance remains unverified.
+Native Swahili acceptance and real inbox delivery remain separate.
+
+[Source pins, exact checks and cleanup](../../../../../docs/output/.tmp/case-staff-notices-2026-11-18/receipt.json)
+link the existing Staff browser receipt. Owned private fixtures closed; owner
+preview :59058, ngrok, held recovery and other owners' source remain. The consumed
+duplicate generated SQL and empty successful check logs were removed after
+verification. The separately isolated prerequisite was then committed locally
+as `626ce4f`; its [exact candidate receipt](../../../../../docs/output/.tmp/case-notice-commit-2026-11-18/commit-receipt.json)
+owns its different scope and counts. Staff's interface follows separately and
+other owners' working changes remain. No retained database, permissions, live
+mail, push or deployment changed in this batch.
 
 ## Verification
 
@@ -449,9 +1328,81 @@ handler behavior with synthetic dependencies. The three native sections need
 existing disposable PostgreSQL tools. They retain separate socket fixtures and
 verify the facade and mounted Staff/Account APIs with actual services, native
 cookies, seeded factor evidence and restricted logins. Race checks observe
-independent connections and PostgreSQL lock waits. The incremental read combines the active assignment with
+independent connections and PostgreSQL lock waits. The mounted Staff read
+checks verify one native session lookup and transaction, and expiry at both
+read checkpoints. The incremental read combines the active assignment with
 the bounded message page, and verifies the session after the Case lock and
 again before returning that page.
+
+The November 24 selected-package read reuses the existing native session
+read guard. It checks the current session before membership admission, after
+membership and Case waits, and jointly with the exact Case/review-grant predicate
+before returning the selected immutable package. The list path, grants, saved
+version/receipt checks and write services keep their existing behavior. An Admin
+title grants no additional review, original-download or signing authority.
+The existing `account intake-submissions` native section owns selected-package,
+current membership/grant and lock-wait coverage. `cases http` owns validated
+conversation dispatch and tracing behavior. The combined private proof passed
+Case HTTP49, Account selected-package5, Staff112 and Auth resource-policy61 checks.
+Tracing passed five checks with its unchanged optional native case skipped. Full
+strict Web types, lint, syntax and the selected English review also passed.
+The [checked source and results](../../../../../docs/output/.tmp/staff-repair-2026-11-24/case-read/verification.json)
+retain the initial type-generation and mounted-fixture failures and corrections.
+These are local service/handler checks; browser p95 and speedup remain unverified.
+
+The November 24 query-reuse changes keep Client conversation
+reads recipient-filtered. Admitted internal reads reuse the existing bounded
+message/delivery projection and the guarded inline team formatter, preserving
+full text, pagination, roster bounds and independent reply permissions. Selected
+Intake combines the exact-one grant test with its immutable package query. Only
+a positive active/warning acquisition proof may be used at callback entry before
+any wait; all later native-clock checks remain fresh and unconditional. The
+exported multi-case grant assertion, list and spouse consumers stay unchanged.
+The existing Support team and Notifications sections own the added query/DTO
+checks. Account owns selected-package cases; Auth and General own their existing
+resource-policy and signed-in compatibility checks. Private validation passed:
+Support team 29, Notifications 69, conversation facade 26, Staff route 12 and
+Account 5, with strict types and scoped lint. The initial Notifications 54/9
+compiled-output failure and corrected pass are retained in the
+[batch receipt](../../../../../docs/output/.tmp/staff-repair-2026-11-24/query-reuse/check/private-final-results.json).
+The preceding November 24 query-reuse cohort reached readiness in 80/80 samples with
+zero failed rows, 20 per flow/viewport cell. All four p95 values missed the
+strict two-second target: Intake desktop 2.236s and phone viewport 2.198s;
+Conversation desktop 2.066s and phone viewport 2.020s. The
+[native result](../../../../../docs/output/.tmp/staff-repair-2026-11-24/query-reuse/native-final-verification.json)
+retains the raw rows, preserved package and cleanup. The observer was corrected
+before the first sample to use the visible current detail; both earlier
+zero-row setup failures remain separate. All six Intake or seven Conversation
+browser calls, including viewport work, stay in the full clock. This is the
+current English/light direct native profile, not a matched causal speedup,
+physical-phone or hidden-return claim. Correctness passed; performance missed.
+Changes remain uncommitted.
+
+The backend read-batching implementation keeps the user lock in its own statement,
+then orders exact native-session and policy acquisition. Session expiry and
+factor proof come from the actual locked native row. Selected Intake uses the
+owning typed resource-lock executor, preserving domain-denial order, mapped rows
+and fresh post-lock native checks; grant/package and final checks remain separate.
+Conversation accepts a positive proof only at the immediate checkpoint through
+a transparent server bridge. The membership-wait incremental wrapper retains a
+fresh check, as do custom ports and all later checkpoints. Existing named suites
+own these boundaries. Private checks passed Auth 61, Staff route 12, Account 5,
+Support team 29, Notifications 69, conversation facade 26, HTTP 49, Staff 112
+and General Support 53. Trace checks passed five with one unchanged optional
+skip; strict types, lint and syntax passed. The
+[batch receipt](../../../../../docs/output/.tmp/staff-repair-2026-11-24/read-batching/check/private-final-results.json)
+retains all failures and corrections. The complete corrected-preparation cohort reached readiness in 80/80 samples,
+20 per flow/viewport cell, with zero failed rows. All four p95 targets passed:
+Intake desktop 1.659s and phone viewport 1.491s; Conversation desktop 1.609s
+and phone viewport 1.612s. The
+[native verification](../../../../../docs/output/.tmp/staff-repair-2026-11-24/read-batching/native-final-verification.json)
+retains the raw data, source/package preservation and cleanup. An earlier
+incomplete attempt with three ready samples and one entry-navigation failure
+remains separate; no row was replaced. Entry preparation was strengthened before
+the complete cohort, outside the unchanged six/seven-call full-clock endpoint.
+This is the current English/light warm direct-open profile with emulated phone
+viewports, not physical-phone, hidden-return, cold-login or isolated speedup
+proof. The preceding 80-sample miss above remains historical evidence.
 
 The Staff refresh pilot uses Chromium and disposable PostgreSQL. It opens one
 synthetic Staff conversation and measures ten committed client replies. It
@@ -556,13 +1507,18 @@ while readiness and consent are current. The QA queue has separate controls.
 Join adds a named, in-scope Admin contributor without occupying
 a preparation slot. Take over requires the Admin's current in-scope senior
 approval and a free slot. Reassign belongs to the case's designated Operations
-Admin and lists eligible seniors with capacity. A junior still uses pickup
-and designated approval. Assignments, contributors, and conversation access
-remain independent.
+Admin and lists eligible preparers with capacity. A junior reassignment opens
+a 24-hour request that reserves the junior's slot and keeps the original
+preparer responsible. The designated Admin sees it in Requests for approval.
+Decline, withdrawal and expiry release the junior's slot and leave the current
+assignment in place. Assignments, contributors, and conversation access remain
+independent.
 
 A transfer names the exact previous assignment and is bound to the current
-native session and recipient. The Preparation transaction ends the old
-assignment, creates its replacement, and saves the action receipt together.
+native session and recipient. A senior transfer or an approved junior transfer
+ends the old assignment, makes the replacement current, and saves the action
+receipt together. Approval rechecks the exact source assignment, the case stage,
+consent and the junior's eligibility and capacity.
 The former assignment stays in history and ceases to occupy the old preparer's
 slot. The single-case and single-worker constraints guard both active pickup
 and transfer. The named rehearsal covers access scope, role, stale targets,
@@ -705,8 +1661,8 @@ logs were removed after extracting the timed evidence. [Shared Neon window](../.
 
 ### November 15, 2026 · Staff Case direct-open follow-up
 
-Both arms pinned `5ebd823` and the existing Case skeleton split. The private
-candidate keeps the Staff eligibility rows in Case-before-General lock order
+Both arms pinned `5ebd823` and the existing Case skeleton split. The combined
+change keeps the Staff eligibility rows in Case-before-General lock order
 and reads them in one statement. The bounded thread read projects delivery
 states for the 25 visible messages in the same statement. Message 26 remains
 the paging sentinel. The final session check, per-client delivery mapping,
@@ -716,8 +1672,7 @@ The matched Turbopack comparison used headless Chromium, cache disabled,
 1440 × 900, and the same synthetic fixture shape on disposable Unix-socket
 PostgreSQL 17.11. Each arm and flow had three warm-ups followed by 20 timed
 attempts and zero failures. The separate delay diagnostic added 84 ms after
-each successful SQL statement. Hosted Neon timing awaits an authorized
-disposable fixture.
+each successful SQL statement.
 
 | Both-pane timing | Baseline p50 / p95 / maximum | Combined p50 / p95 / maximum |
 | --- | --- | --- |
@@ -741,8 +1696,28 @@ ordered-lock wait, both expiry checkpoints, exact delivery states and the
 continuation. TypeScript and scoped source lint passed. Narrow socket runs
 had zero queue requests and reached the thread at 0.262 s direct and 0.060 s
 on real return at p95, with 20 attempts and zero failures each. The app and
-fixture sessions closed. The private patches and sanitized timing receipt
-remain available for the next hosted comparison. [Timed samples and source pins](../../../../../docs/output/.tmp/staff-case-direct-subtwo.Sd5H3TP4/receipt.json).
+fixture sessions closed. [Local samples and source pins](../../../../../docs/output/.tmp/staff-case-direct-subtwo.Sd5H3TP4/receipt.json).
+
+The warm Ohio Neon PostgreSQL 18.7 comparison ran baseline `0b0b4c2` with the
+same skeleton and exact candidate `67c9fb3` in that order. Both used Next.js
+development Turbopack without SQL tracing, separate TLS-verified restricted
+pool connections, and the same headless 1440 × 900 profile with cache off.
+The synthetic ordinary Staff fixture had 26 assigned cases, one unassigned
+control, 26 messages and empty delivery history. Each flow used three warmups
+and 20 timed attempts per build, with zero failures.
+
+| Both panes ready on Ohio Neon | Baseline p50 / p95 / maximum | `67c9fb3` p50 / p95 / maximum |
+| --- | --- | --- |
+| Direct open | 1.786 / 1.954 / 1.970 s | 1.605 / 1.691 / 1.771 s |
+| True tab return | 1.602 / 1.673 / 1.714 s | 1.427 / 1.446 / 1.471 s |
+
+On the candidate, direct dispatch reached p95 at 186 ms and the thread and
+queue requests took 1,424 and 1,341 ms at p95, respectively. On return those
+figures were 0.7 ms, 1,378 ms and 1,294 ms. The thread response was last in
+all 80 timed attempts. Re-exposure required a fresh authorized read after
+the hidden tab cleared private content. Both builds returned the same ordered
+first pages, one continuation row per pane and zero mail jobs.
+[Hosted samples and cleanup receipt](../../../../../docs/output/.tmp/staff-case-hosted.fr0a54/hosted-receipt.json).
 
 Source renames do not rerun those results or select a visual. Physical passkeys,
 assistive technology, native language, live mail, real staff provisioning,

@@ -271,15 +271,20 @@ export function createStaffWorkspaceServices() {
     },
 
     async acceptInvitation(headers: Headers, value: unknown) {
-      const input = object(value, ['token', 'requestId']);
-      const token = text(input.token, 43), requestId = uuid(input.requestId);
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) fail('INVITATION_INVALID');
-      const tokenHash = hash(token), payload = { tokenHash };
+      const input = object(value, ['token', 'requestId', 'viewer']);
+      const requestId = uuid(input.requestId), tokenHash = hash(invitationToken(input.token)), payload = { tokenHash };
+      const expected = input.viewer === undefined ? null : object(input.viewer, ['userId', 'sessionId']);
+      if (expected && (text(expected.userId, 256) !== expected.userId || text(expected.sessionId, 256) !== expected.sessionId)) {
+        fail('INVALID_REQUEST', 'BAD_REQUEST');
+      }
       return withWorkspaceActor(headers, { write: true, allowUnenrolled: true,
         async discoverUsers(transaction) {
           const [invitation] = await transaction.select().from(workspaceInvitation).where(eq(workspaceInvitation.tokenHash, tokenHash));
           return invitation ? [invitation.invitedByUserId] : [];
         } }, async context => {
+        if (expected && (expected.userId !== context.binding.userId || expected.sessionId !== context.binding.sessionId)) {
+          fail('WORKSPACE_CHANGED', 'CONFLICT');
+        }
         const retry = await previous(context, requestId, 'invitation.accepted', payload);
         const [row] = await context.transaction.select().from(workspaceInvitation)
           .where(eq(workspaceInvitation.tokenHash, tokenHash)).for('update');
@@ -287,8 +292,10 @@ export function createStaffWorkspaceServices() {
         const [account] = await context.transaction.select().from(user).where(eq(user.id, context.binding.userId));
         if (!account || account.email.toLowerCase() !== row.email) fail('INVITATION_RECIPIENT_MISMATCH');
         if (retry) {
-          if (row.state !== 'accepted' || row.acceptedByUserId !== account.id || context.membership?.state !== 'active') fail('WORKSPACE_REQUIRED');
-          return { userId: account.id, role: 'staff' as const, state: 'active' as const, revision: context.membership.revision, replayed: true };
+          if (row.state !== 'accepted' || row.acceptedByUserId !== account.id || context.membership?.state !== 'active'
+            || context.membership.role !== 'staff') fail('WORKSPACE_REQUIRED');
+          return { userId: account.id, sessionId: context.binding.sessionId, role: 'staff' as const,
+            state: 'active' as const, revision: context.membership.revision, replayed: true };
         }
         if (row.state !== 'pending') fail('INVITATION_INVALID');
         const now = await databaseNow(context.transaction);
@@ -325,7 +332,8 @@ export function createStaffWorkspaceServices() {
           revision: row.revision + 1, updatedAt: sql`clock_timestamp()` }).where(eq(workspaceInvitation.id, row.id));
         await record(context, { requestId, action: 'invitation.accepted', payload, resourceId: row.id,
           revision: nextRevision, targetUserId: account.id });
-        return { userId: account.id, role: 'staff' as const, state: 'active' as const, revision: nextRevision, replayed: false };
+        return { userId: account.id, sessionId: context.binding.sessionId, role: 'staff' as const,
+          state: 'active' as const, revision: nextRevision, replayed: false };
       });
     },
 

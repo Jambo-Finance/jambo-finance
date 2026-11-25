@@ -8,7 +8,7 @@ import { resolveCurrentSession } from '../authentication/current-session';
 import { getDatabase } from '../database';
 import { accessDenied, changed, taxFilingCaseOperationFailed, handlesSupport,
   inputObject, invalidInput, lockActor, uuid } from './transactions';
-import type { ActorContext, StaffAccess, TaxFilingCaseOperationPolicy, TaxFilingCaseTransaction } from './transactions';
+import type { ActorContext, StaffAccess, TaxFilingCaseOperationPolicy, TaxFilingCaseStaffReadAccess, TaxFilingCaseTransaction } from './transactions';
 import { supportFounderEvidence } from './support-team';
 
 type Scope = 'client' | 'staff' | 'manager';
@@ -77,11 +77,21 @@ function cursorInput(value: unknown): Cursor | undefined {
 }
 
 export async function listTaxFilingCases(headers: Headers, value: unknown = {}, policy: TaxFilingCaseOperationPolicy = {}) {
-  const requestPolicy = Object.freeze({ recheckResourceAccess: policy.recheckResourceAccess });
+  const { taxFilingCases, nextCursor } = await readCasePage(headers, value,
+    { recheckResourceAccess: policy.recheckResourceAccess });
+  return { taxFilingCases, nextCursor };
+}
+
+export function listStaffTaxFilingCases(headers: Headers, value: unknown, lockStaffReadAccess: TaxFilingCaseStaffReadAccess) {
+  return readCasePage(headers, value, { lockStaffReadAccess });
+}
+
+async function readCasePage(headers: Headers, value: unknown, requestPolicy: TaxFilingCaseOperationPolicy) {
   const input = inputObject(value, ['scope', 'cursor', 'limit']);
   const scope = input.scope ?? 'client';
   if (!['client', 'staff', 'manager'].includes(scope as string)) invalidInput();
   const selectedScope = scope as Scope;
+  if (requestPolicy.lockStaffReadAccess && selectedScope === 'client') invalidInput();
   const cursor = cursorInput(input.cursor);
   const limit = input.limit ?? firstPageSize;
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 50) invalidInput();
@@ -101,7 +111,7 @@ export async function listTaxFilingCases(headers: Headers, value: unknown = {}, 
         ? page.taxFilingCases.map(({ id, taxYear, workflowState, revision, createdAt }) => ({
           id, taxYear, workflowState, revision, createdAt,
         })) : page.taxFilingCases;
-      return { taxFilingCases, nextCursor: page.nextCursor };
+      return { ...page, taxFilingCases };
     }, { isolationLevel: 'read committed' });
   } catch (error) {
     taxFilingCaseOperationFailed(error);

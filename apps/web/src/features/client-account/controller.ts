@@ -34,14 +34,31 @@ type PageAdmission = { view: 'dashboard'; data: DashboardAdmission }
 type DashboardIntakeNavigation = {
   viewer: AccountProfile['viewer'];
   sourceCaseId: string | null;
-  admittedCaseId: string;
+  targetCaseId: string;
+  readEpoch: number;
+  signInId: AccountProfile['session']['signInId'];
+  policy: AccountProfile['session']['policy'];
+  pending: Promise<string | null> | null;
+  failed: boolean;
   entered: boolean;
   focusIntake: boolean;
+};
+type DashboardResumeActivity = {
+  id: number;
+  viewer: AccountProfile['viewer'];
+  signInId: AccountProfile['session']['signInId'];
+  policy: AccountProfile['session']['policy'];
+  accountEpoch: number;
+  caseId: string;
+  opening: Promise<string | null> | null;
+  released: boolean;
 };
 const initial: Snapshot = Object.freeze({ phase: 'checking', profile: null, staffAccess: null, error: null, refreshing: false,
   reauthenticationKey: null, reauthenticationMode: null, reauthenticationOpen: false, recoveryFallback: false });
 const allowed = (phase: string) => phase === 'ready' || phase === 'warning';
 const intakeActivityDelayMs = 180;
+// An activation that never opens must not outlive the normal 15s Intake HTTP horizon.
+const dashboardResumeGestureLimitMs = 15_000;
 
 /** In-memory account boundary. Services still authorize every protected action. */
 export function createClientAccountController(options: {
@@ -67,6 +84,9 @@ export function createClientAccountController(options: {
   let applyingIntakeAdmission = false;
   let pendingIntakeActivity = false;
   let intakeActivityTimer: ReturnType<typeof setTimeout> | undefined;
+  let dashboardResumeActivity: DashboardResumeActivity | null = null;
+  let dashboardResumeSequence = 0;
+  let dashboardResumeTimer: ReturnType<typeof setTimeout> | undefined;
   let hasAdmittedProfile = false;
   let lastAdmission: ReauthenticationBinding | null = null;
   let reauthenticationBinding: ReauthenticationBinding | null = null;
@@ -85,6 +105,7 @@ export function createClientAccountController(options: {
   function conceal() {
     epoch++; request?.abort(); request = undefined;
     clearIntakeActivity();
+    clearDashboardResumeActivity();
     dashboardIntakeNavigation = null;
     pageAdmission = null;
     intake.conceal();
@@ -142,7 +163,7 @@ export function createClientAccountController(options: {
       clearIntakeActivity();
       return;
     }
-    if (phase === 'ready' && intake.getSnapshot().saveState === 'saving') return;
+    if (session.getSnapshot().busy || phase === 'ready' && intake.getSnapshot().saveState === 'saving') return;
     clearIntakeActivity();
     void session.activity();
   }
@@ -152,19 +173,92 @@ export function createClientAccountController(options: {
       flushIntakeActivity();
     }, intakeActivityDelayMs);
   }
-  function recordActivity(inIntakeForm: boolean) {
+  function clearDashboardResumeActivity() {
+    clearTimeout(dashboardResumeTimer);
+    dashboardResumeTimer = undefined;
+    dashboardResumeActivity = null;
+  }
+  function currentDashboardResumeActivity(activity: DashboardResumeActivity) {
+    const status = session.getSnapshot().status;
+    return activity.accountEpoch === epoch && currentIntakeViewer(activity.viewer)
+      && snapshot.profile?.session.signInId === activity.signInId && snapshot.profile.session.policy === activity.policy
+      && status?.signInId === activity.signInId && status.policy === activity.policy
+      && (intakeView === 'dashboard' || intakeView === 'intake' && intakeCaseId === activity.caseId);
+  }
+  function flushDashboardResumeActivity() {
+    const activity = dashboardResumeActivity;
+    if (!activity) return;
+    if (!currentDashboardResumeActivity(activity)
+      || typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      clearDashboardResumeActivity();
+      return;
+    }
+    const state = session.getSnapshot(), delay = session.nextCheckDelay();
+    const urgent = state.phase === 'warning' || delay !== null && delay <= 1000;
+    if (!urgent && (!activity.released || activity.opening)) return;
+    // activity() ignores a busy session. Retain the genuine intent until its
+    // current request settles instead of consuming it without dispatch.
+    if (state.busy) return;
+    clearDashboardResumeActivity();
+    void session.activity();
+  }
+  function cancelDashboardResumeActivity(id: number | string, discard = false) {
+    const activity = dashboardResumeActivity;
+    if (!activity || (typeof id === 'number' ? activity.id !== id : activity.caseId !== id)
+      || activity.opening && !discard) return;
+    if (discard) { clearDashboardResumeActivity(); return; }
+    activity.released = true;
+    flushDashboardResumeActivity();
+  }
+  function reserveDashboardResumeActivity(caseId: string): number | null {
+    const current = admittedIntakeViewer(), profile = snapshot.profile, status = session.getSnapshot(), delay = session.nextCheckDelay();
+    if (intakeView !== 'dashboard' || !current || !profile || status.phase !== 'ready' || delay === null || delay <= 1000
+      || profile.session.signInId !== status.status?.signInId
+      || profile.session.policy !== status.status?.policy
+      || !intake.getSnapshot().drafts.some(draft => draft.taxFilingCaseId === caseId)) return null;
+    const existing = dashboardResumeActivity;
+    if (existing && currentDashboardResumeActivity(existing)
+      && (existing.opening || existing.caseId === caseId && !existing.released)) return existing.id;
+    clearDashboardResumeActivity();
+    const activity: DashboardResumeActivity = { id: ++dashboardResumeSequence, viewer: current,
+      signInId: profile.session.signInId, policy: profile.session.policy,
+      accountEpoch: epoch, caseId, opening: null, released: false };
+    dashboardResumeActivity = activity;
+    dashboardResumeTimer = setTimeout(() => {
+      dashboardResumeTimer = undefined;
+      cancelDashboardResumeActivity(activity.id);
+    }, Math.min(dashboardResumeGestureLimitMs, delay));
+    return activity.id;
+  }
+  function recordActivity(inIntakeForm: boolean, dashboardResumeCaseId?: string): number | null {
+    if (dashboardResumeCaseId) {
+      const reserved = reserveDashboardResumeActivity(dashboardResumeCaseId);
+      if (reserved !== null) return reserved;
+    }
+    const resume = dashboardResumeActivity;
+    if (resume) {
+      if (resume.opening && currentDashboardResumeActivity(resume)) {
+        // Repeated presses and ordinary input belong to the already-started
+        // read. Warning/deadline renewal still takes the immediate path.
+        flushDashboardResumeActivity();
+        return null;
+      }
+      // Unrelated input must not wait behind an activation that never opened.
+      clearDashboardResumeActivity();
+    }
     const delay = session.nextCheckDelay();
     if (!inIntakeForm || intakeView !== 'intake' || session.getSnapshot().phase !== 'ready'
       || delay === null || delay <= 1000) {
       clearIntakeActivity();
       void session.activity();
-      return;
+      return null;
     }
-    if (pendingIntakeActivity) return;
+    if (pendingIntakeActivity) return null;
     // The trusted event may be the start of a Save gesture. Keep one normal
     // renewal pending while Save is in flight, with no change to local expiry.
     pendingIntakeActivity = true;
     scheduleIntakeActivity();
+    return null;
   }
   function recheckSession() {
     if (sessionRecheck) return sessionRecheck;
@@ -195,6 +289,30 @@ export function createClientAccountController(options: {
     const current = admittedIntakeViewer();
     return current?.userId === expected.userId && current.sessionId === expected.sessionId;
   }
+  function currentDashboardNavigation(navigation: DashboardIntakeNavigation) {
+    const status = session.getSnapshot().status;
+    return navigation.readEpoch === epoch && currentIntakeViewer(navigation.viewer)
+      && snapshot.profile?.session.signInId === navigation.signInId && snapshot.profile.session.policy === navigation.policy
+      && status?.signInId === navigation.signInId && status.policy === navigation.policy;
+  }
+  function abandonDashboardNavigation(navigation: DashboardIntakeNavigation) {
+    if (dashboardIntakeNavigation !== navigation) return;
+    // A real return to Dashboard owns its fresh admission and return focus.
+    // An older read must not clear that newer state.
+    if (intakeView === 'dashboard' && navigation.entered) return;
+    dashboardIntakeNavigation = null;
+    const current = admittedIntakeViewer();
+    if (intakeView === 'intake' && intakeCaseId === navigation.targetCaseId
+      && current?.userId === navigation.viewer.userId) {
+      void recheckSession();
+    } else if (intakeView === 'dashboard' && current?.userId === navigation.viewer.userId) {
+      intake.cancelDashboardOpen(navigation.viewer.userId, navigation.targetCaseId);
+      const status = session.getSnapshot().status;
+      if (snapshot.profile?.session.signInId !== status?.signInId || snapshot.profile?.session.policy !== status?.policy) {
+        void recheckSession();
+      }
+    }
+  }
   function setIntakeView(view: IntakeView, caseId: string | null = null) {
     if (disposed || intakeView === view && intakeCaseId === caseId) return;
     const previousView = intakeView;
@@ -210,12 +328,32 @@ export function createClientAccountController(options: {
     if (snapshot.recoveryFallback) update({ recoveryFallback: false });
     clearIntakeActivity();
     const navigation = dashboardIntakeNavigation;
+    if (!(previousView === 'dashboard' && view === 'intake' && navigation
+      && navigation.targetCaseId === caseId && dashboardResumeActivity?.caseId === caseId
+      && currentDashboardNavigation(navigation) && currentDashboardResumeActivity(dashboardResumeActivity))) {
+      clearDashboardResumeActivity();
+    }
     if (previousView === 'dashboard' && view === 'intake' && navigation && !navigation.entered
-      && navigation.admittedCaseId === caseId && currentIntakeViewer(navigation.viewer)
-      && intake.usePreparedDashboardIntake(navigation.viewer.userId, navigation.admittedCaseId)) {
-      navigation.entered = true;
-      navigation.focusIntake = true;
-      return;
+      && navigation.targetCaseId === caseId && currentDashboardNavigation(navigation)) {
+      if (navigation.pending) {
+        // The same admitted viewer's exact read is already running. The frame
+        // shows its existing loading panel until that result can be accepted.
+        navigation.entered = true;
+        return;
+      }
+      if (navigation.failed) {
+        intake.usePreparedDashboardIntake(navigation.viewer.userId, navigation.targetCaseId);
+        const failed = intake.getSnapshot();
+        if (failed.phase === 'unavailable' && failed.viewerUserId === navigation.viewer.userId) {
+          navigation.entered = true;
+          return;
+        }
+      }
+      if (intake.usePreparedDashboardIntake(navigation.viewer.userId, navigation.targetCaseId)) {
+        navigation.entered = true;
+        navigation.focusIntake = true;
+        return;
+      }
     }
     const returningFromIntake = previousView === 'intake' && view === 'dashboard' && navigation?.entered;
     if (!returningFromIntake) dashboardIntakeNavigation = null;
@@ -236,13 +374,94 @@ export function createClientAccountController(options: {
       }
     } else if (admitted) void loadIntake(admitted.userId);
   }
-  async function openDashboardIntake(taxFilingCaseId?: string): Promise<string | null> {
+  async function openDashboardIntake(taxFilingCaseId?: string, onOpening?: (caseId: string) => void): Promise<string | null> {
+    const activity = dashboardResumeActivity?.caseId === taxFilingCaseId ? dashboardResumeActivity : null;
+    try { return await startDashboardIntake(taxFilingCaseId, onOpening, activity); }
+    finally { if (activity) cancelDashboardResumeActivity(activity.id); }
+  }
+  async function startDashboardIntake(taxFilingCaseId?: string, onOpening?: (caseId: string) => void,
+    activity: DashboardResumeActivity | null = null): Promise<string | null> {
     const admitted = admittedIntakeViewer();
     if (intakeView !== 'dashboard' || !admitted) return null;
-    const admittedCaseId = await intake.openDashboard(admitted.userId, taxFilingCaseId);
-    if (!admittedCaseId || intakeView !== 'dashboard' || !currentIntakeViewer(admitted)) return null;
+    const status = session.getSnapshot().status;
+    if (snapshot.profile?.session.signInId !== status?.signInId || snapshot.profile?.session.policy !== status?.policy) {
+      void recheckSession();
+      return null;
+    }
+    const previous = dashboardIntakeNavigation;
+    if (previous && !previous.entered && !previous.pending) {
+      dashboardIntakeNavigation = null;
+      intake.cancelDashboardOpen(admitted.userId, previous.targetCaseId);
+    }
+    const started = epoch;
+    const opening = intake.openDashboard(admitted.userId, taxFilingCaseId);
+    if (!opening) return null;
+    if (activity && dashboardResumeActivity === activity && currentDashboardResumeActivity(activity)) {
+      clearTimeout(dashboardResumeTimer); dashboardResumeTimer = undefined;
+      activity.opening = opening;
+      const settled = () => {
+        if (dashboardResumeActivity !== activity || activity.opening !== opening) return;
+        activity.opening = null; activity.released = true;
+        flushDashboardResumeActivity();
+      };
+      void opening.then(settled, settled);
+    }
+    if (started !== epoch || intakeView !== 'dashboard' || !currentIntakeViewer(admitted)) {
+      void opening.catch(() => {});
+      return null;
+    }
+    const navigation: DashboardIntakeNavigation | null = taxFilingCaseId === undefined ? null : {
+      viewer: admitted, sourceCaseId: taxFilingCaseId, targetCaseId: taxFilingCaseId,
+      readEpoch: started, signInId: snapshot.profile!.session.signInId, policy: snapshot.profile!.session.policy,
+      pending: opening, failed: false, entered: false, focusIntake: false,
+    };
+    if (navigation) {
+      // Register before navigation can synchronously mount the destination.
+      dashboardIntakeNavigation = navigation;
+      if (!currentDashboardNavigation(navigation)) {
+        abandonDashboardNavigation(navigation);
+        void opening.catch(() => {});
+        return null;
+      }
+      onOpening?.(navigation.targetCaseId);
+    }
+    const admittedCaseId = await opening;
+    if (started !== epoch || !currentIntakeViewer(admitted)) {
+      if (navigation) abandonDashboardNavigation(navigation);
+      return null;
+    }
+    if (navigation) {
+      if (!currentDashboardNavigation(navigation)) {
+        abandonDashboardNavigation(navigation);
+        return null;
+      }
+      if (dashboardIntakeNavigation !== navigation
+        || (intakeView !== 'dashboard' && (intakeView !== 'intake' || intakeCaseId !== navigation.targetCaseId))) return null;
+      navigation.pending = null;
+      if (!admittedCaseId) {
+        navigation.failed = true;
+        if (navigation.entered) intake.usePreparedDashboardIntake(admitted.userId, navigation.targetCaseId);
+        else if (!onOpening) dashboardIntakeNavigation = null;
+        return null;
+      }
+      if (admittedCaseId !== navigation.targetCaseId) {
+        dashboardIntakeNavigation = null;
+        intake.conceal();
+        return null;
+      }
+      if (navigation.entered) {
+        navigation.focusIntake = true;
+        if (!intake.usePreparedDashboardIntake(admitted.userId, navigation.targetCaseId)) {
+          navigation.focusIntake = false;
+          return null;
+        }
+      }
+      return admittedCaseId;
+    }
+    if (!admittedCaseId || intakeView !== 'dashboard') return null;
     dashboardIntakeNavigation = { viewer: admitted, sourceCaseId: taxFilingCaseId ?? null,
-      admittedCaseId, entered: false, focusIntake: false };
+      targetCaseId: admittedCaseId, readEpoch: started, signInId: snapshot.profile!.session.signInId,
+      policy: snapshot.profile!.session.policy, pending: null, failed: false, entered: false, focusIntake: false };
     return admittedCaseId;
   }
   async function retryDashboardIntake(): Promise<boolean> {
@@ -312,6 +531,7 @@ export function createClientAccountController(options: {
   }
   async function admit(admission?: PageAdmission) {
     if (disposed || logoutPromise || logoutState() || snapshot.reauthenticationKey !== null || !allowed(session.getSnapshot().phase)) return;
+    clearDashboardResumeActivity();
     request?.abort(); const active = request = new AbortController(), started = ++epoch;
     update({ phase: 'checking', profile: null, error: null, refreshing: false });
     try {
@@ -365,7 +585,10 @@ export function createClientAccountController(options: {
       if (admission || !sessionRecheck) void admit(admission ?? undefined);
     }
     else if (!active) wasAllowed = false;
-    if (session.getSnapshot().phase === 'warning') flushIntakeActivity();
+    if (session.getSnapshot().phase === 'warning' || !session.getSnapshot().busy) {
+      flushDashboardResumeActivity();
+      if (pendingIntakeActivity && (session.getSnapshot().phase === 'warning' || intakeActivityTimer === undefined)) flushIntakeActivity();
+    }
   });
   const stopIntake = intake.subscribe(() => {
     const value = intake.getSnapshot();
@@ -381,6 +604,7 @@ export function createClientAccountController(options: {
   async function refreshProfile(): Promise<AccountProfile | null> {
     const previous = snapshot.profile;
     if (disposed || snapshot.phase !== 'active' || !previous || logoutPromise || !allowed(session.getSnapshot().phase)) return null;
+    clearDashboardResumeActivity();
     request?.abort(); const active = request = new AbortController(), started = ++epoch;
     update({ refreshing: true });
     try {
@@ -511,7 +735,7 @@ export function createClientAccountController(options: {
     getSnapshot: () => snapshot,
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
-    conceal, invalidate, deny, refreshProfile, signOut, recordActivity,
+    conceal, invalidate, deny, refreshProfile, signOut, recordActivity, cancelDashboardResumeActivity,
     refreshAccess: recheckSession,
     reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
       if (disposed || logoutPromise || logoutState()) return;

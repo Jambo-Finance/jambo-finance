@@ -6,7 +6,9 @@ import { resolveCurrentSession, type CurrentSessionBinding } from '../authentica
 import { readAccountSessionStatus, readOwnAccountProfileInTransaction } from '../authentication/own-account';
 import { lockDashboardSessionAccess } from '../authentication/session-access';
 import { getDatabase } from '../database';
-import { lockIntakeAccount, openIntakeInTransaction, parseIntakeOpenInput } from './intake';
+import { lockIntakeAccount, openIntakeInTransaction, ownIntakeDraftAccess, parseIntakeOpenInput,
+  needsCompatibleIntakeUpgrade, upgradeCompatibleIntakeInTransaction } from './intake';
+import type { GuidedIntakeAdapter } from './intake-guided';
 
 function invalid(): never {
   throw new APIError('BAD_REQUEST', { code: 'INVALID_REQUEST' });
@@ -31,31 +33,40 @@ class DraftAdmissionError extends Error {
 }
 
 async function readIntakeAdmission(binding: CurrentSessionBinding, input: IntakeOpenInput,
-  failedDraft?: UnavailableDraft): Promise<IntakeAdmission> {
+  failedDraft?: UnavailableDraft, guided?: GuidedIntakeAdapter, suspendedGuidedCaseIds?: readonly string[],
+  upgradeCaseId?: string): Promise<IntakeAdmission> {
   return getDatabase().transaction(async transaction => {
-    await lockIntakeAccount(transaction, binding, false);
+    await lockIntakeAccount(transaction, binding, Boolean(upgradeCaseId));
     const { status, assertCurrent } = await lockDashboardSessionAccess(transaction, binding);
     if (!assertCurrent) return { session: status, profile: null, draft: null };
 
     let draft: IntakeAdmissionDraft;
     try {
-      draft = failedDraft ?? await openIntakeInTransaction({
+      const actor = {
         transaction,
         actor: binding,
+        guided,
+        suspendedGuidedCaseIds,
         assertCurrentDraftAccess: assertCurrent,
         async assertSessionAccess() { await assertCurrent(); },
-      }, input);
+      };
+      draft = failedDraft ?? (upgradeCaseId
+        ? { kind: 'selected', ...await upgradeCompatibleIntakeInTransaction(actor, upgradeCaseId) }
+        : await openIntakeInTransaction(actor, input));
     } catch (error) {
       throw new DraftAdmissionError(draftUnavailable(error));
     }
     // The profile projection performs the final wall-clock and session check after the draft waits.
-    const profile = await readOwnAccountProfileInTransaction(transaction, binding, assertCurrent);
+    const profile = await readOwnAccountProfileInTransaction(transaction, binding, draft.kind === 'selected'
+      ? () => assertCurrent(ownIntakeDraftAccess(binding.userId, draft.intake.taxFilingCaseId, guided))
+      : assertCurrent);
     return { session: profile.session, profile, draft };
   }, { isolationLevel: 'read committed' });
 }
 
 /** Open Intake and project its account shell under one current native session. */
-export async function admitOwnIntake(headers: Headers, value: unknown, signal?: AbortSignal): Promise<IntakeAdmission> {
+export async function admitOwnIntake(headers: Headers, value: unknown, signal?: AbortSignal,
+  guided?: GuidedIntakeAdapter, suspendedGuidedCaseIds?: readonly string[]): Promise<IntakeAdmission> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.hasOwn(value, 'open')
     || Object.keys(value).some(key => key !== 'open' && key !== 'expectedViewerUserId')) invalid();
   const { open, expectedViewerUserId } = value as Record<string, unknown>;
@@ -69,12 +80,17 @@ export async function admitOwnIntake(headers: Headers, value: unknown, signal?: 
     // A changed viewer cannot carry the previous account's exact or preferred case into this read.
     const input = expectedViewerUserId === undefined || expectedViewerUserId === binding.userId ? requested : {};
     try {
-      return await readIntakeAdmission(binding, input);
+      const admitted = await readIntakeAdmission(binding, input, undefined, guided, suspendedGuidedCaseIds);
+      if (admitted.draft?.kind !== 'selected' || !needsCompatibleIntakeUpgrade(admitted.draft.intake, guided)) return admitted;
+      signal?.throwIfAborted();
+      // The opening reader has released every SHARE lock before this fresh
+      // guarded write; preserve the exact selected case and native binding.
+      return await readIntakeAdmission(binding, input, undefined, guided, suspendedGuidedCaseIds, admitted.draft.intake.taxFilingCaseId);
     } catch (error) {
       if (!(error instanceof DraftAdmissionError)) throw error;
       // Re-admit this exact binding after rollback releases the failed draft's locks.
       signal?.throwIfAborted();
-      return await readIntakeAdmission(binding, input, error.draft);
+      return await readIntakeAdmission(binding, input, error.draft, guided, suspendedGuidedCaseIds);
     }
   } catch (error) {
     if (isAPIError(error) && (error.statusCode === 401 || error.statusCode === 403)) {

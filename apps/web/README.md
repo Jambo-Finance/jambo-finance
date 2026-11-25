@@ -106,9 +106,2179 @@ and the authenticator challenge. The conversation checks the signed-in client's
 current Case access before showing messages or the reply form. The existing
 `pnpm test account browser-intake-recovery` section exercises fresh links,
 same-account recovery and account changes with synthetic responses.
+It also opens the practice W-2 step in the isolated case fixture, checks the
+original photo and PDF choice, and verifies local receipts, same-file retry
+and hidden-tab cleanup in both locales. The local review stages the existing
+Scanic 1.7.1, `scanic-ml` 0.2.0 and workers from the
+[W-2 demo asset pack](../../docs/output/.tmp/w2-scan-demo-2026-11-15/site)
+in the same temporary web app. A clean photo uses the standard detector.
+Missing or low-confidence edges can start the corner worker. The user can
+keep the original during the download or choose a clearer view after the scan.
 
-The Case conversation uses the Account conversation slot. When it fits,
-history scrolls inside the slot with the reply controls in view. Very short or zoomed views use page scrolling to reach the controls.
+**November 15 browser results.** The earlier original-only Chromium runs had
+p95 of 15.7–15.8 ms in English and 15.4–15.8 ms in Swahili. With Scanic added,
+the same 390 × 844 test passed in both languages. The time to the warm original
+preview was 25.6 ms p95 in English and 33.0 ms in Swahili, with 20 selections
+per language, zero failed previews and zero browser errors. [Earlier receipt](../../docs/output/.tmp/account-browser/run-AYTrZN/review.json)
+· [Scanner regression receipt](../../docs/output/.tmp/account-browser/run-fAghWq/review.json).
+
+Set `JAMBO_ACCOUNT_PRACTICE_EMULATORS=1` before the same named command for the
+phone test. Boot the iPhone and Android simulators first, use `adb reverse`
+for the printed loopback port on Android, and open the printed URL in iPhone
+Safari and Android Chrome. On November 15, iPhone SE (2nd generation) Safari
+26.5 and Pixel 3a Chrome 133 completed the sequence. With 1 Mbps per model
+response and 150 ms latency, each had zero AI workers on the clean sample.
+Keeping the original closed the active model transfer in both. The second
+difficult photo reached the comparison in 20.9 s and 22.9 s respectively.
+Both switched to the clearer view and back to the unchanged original, and
+all workers stopped. The test used synthetic file selection. Both local apps
+and the disposable devices stopped. Device scratch files and superseded
+attempts were removed. Physical photo capture, an integrated RAM measurement
+and a confirmed provider file save remain open.
+[Emulator receipt](../../docs/output/.tmp/account-browser/run-pur7K1/review.json)
+· [W-2 build order](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#build-order-and-acceptance).
+
+**November 15 local W-2 storage rehearsal.** The same named browser test used
+small synthetic files and private temporary storage on this computer. It
+denied receipt before simulated ID approval, checked the saved bytes against
+the browser's original, and reused one exact receipt after the response was
+lost. An interruption before a write left no file. The test also rejected
+the wrong case or session, a bad checksum and different bytes under the same
+request. After removing the primary test store, it recovered the original
+and the separately versioned replacement from the encrypted copy with the
+recovery key. A wrong key failed. The browser labels a received file as
+awaiting safety review. At 390 × 844, p95 to a visible mock receipt was
+18.1 ms in English and 22.0 ms in Swahili, with 20 warm attempts per locale
+and no failures. The timings cover the local test. Live authorization,
+provider transfer, safety scanning and recovery still need their own proof.
+The server stopped and all temporary files and keys were discarded.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-VNH7eL/review.json).
+
+**November 15 joint-case rehearsal.** The same browser test ran both mock
+paths in English and Swahili at 390 × 844. Each saved one W-2 per spouse and
+one captioned Case Support attachment in one case. Both filed receipts
+recorded whose document it was and who uploaded it. The fixture blocked
+on-behalf W-2 uploads before permission and after withdrawal, and checked
+the exact saved bytes. A receipt leaves the file pending safety review.
+The warm click-to-receipt p95 was 20.7 ms in each language with 20 attempts
+per language and zero failed attempts. [Joint browser receipt](../../docs/output/.tmp/account-browser/run-BDnNGO/review.json).
+
+**November 16 combined checklist rehearsal.** Each case had two primary W-2s,
+a spouse W-2 and a captioned Case Support attachment. In the photo run, the
+first W-2 had two ordered page photos. The second photo failed on purpose.
+The client reopened from Dashboard and retried just that photo. All four
+earlier receipts kept their exact versions and bytes. In the PDF run, a
+two-page original failed, the same file retried successfully, and all three
+earlier receipts were preserved. Repeating either retry returned the same
+receipt. The browser checks ran in English and Swahili at 390 × 844.
+[Combined browser receipt](../../docs/output/.tmp/account-browser/run-QeD3Ro/review.json).
+
+| Local warm action | English p95 | Swahili p95 | Samples per language |
+| --- | ---: | ---: | ---: |
+| Save a sample file | 69.2 ms | 69.3 ms | 25 |
+| Reopen from Dashboard | 141.3 ms | 132.8 ms | 20 |
+| Retry the failed file | 72.5 ms | 70.5 ms | 20 |
+
+Each language had 20 simulated interruptions and zero unexpected failures.
+The three-step version passed the same cases. Back kept the chosen form,
+the next-page shortcut kept it grouped under that W-2, and Dashboard
+reopened directly to Review uploads. Continue to Add file had p95 of
+8.4 ms in English and 6.6 ms in Swahili, 44 samples each. The local save,
+reopen and retry checks all had p95 below 140 ms with zero unexpected
+failures. The automated test server and case records were removed. The
+localhost preview stays open. [Three-step browser receipt](../../docs/output/.tmp/account-browser/run-8MpBoL/review.json).
+
+**November 16 checklist-first revision.** English and Tanzanian Swahili open
+on the two requested W-2s with the practice controls closed. The checks
+selected a fake W-2 through the file input, previewed it and kept it with the
+right person. From Dashboard, the case reopened to the individual page 2
+retry while all earlier receipts stayed intact. Chromium ran at 390 × 844
+with touch emulation. Warm p95 stayed below 132 ms for send (25 samples),
+reopen and retry (20 each), and below 8 ms for document choice to file
+(44 samples), per language, with zero unexpected failures in the final run.
+The iPhone 17e Safari simulator repeated the page 2 retry with generated
+sample photos. The simulator, temporary test page and automated server were
+removed. The refreshed preview remains available on localhost.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-jYM4jV/review.json)
+· [iPhone Safari result](../../docs/output/.tmp/account-browser/run-jYM4jV/joint-upload-iphone-safari.png).
+
+**November 16 short-form revision.** The mock upload has a compact standalone
+screen. The checklist opens the form or page choice, then the file picker,
+then the preview. Additional documents ask one question per screen. Zod
+checks each step, explains the error in either language, and keeps selections
+when the client goes back. In Chromium at 320 × 568 and 390 × 844, the fields
+and their buttons fit without test scrolling in English and Swahili. The
+iPhone SE Safari simulator confirmed the file error, preview controls and
+individual page 2 retry. Warm p95 stayed below 137 ms for send, reopen and
+retry (25, 20 and 20 samples per language), and below 7 ms for Part or Caption
+to File (44 samples per language). The final run had zero unexpected failures.
+The simulator, scratch page and automated server were removed. The local
+preview remains open. [Browser receipt](../../docs/output/.tmp/account-browser/run-AnbPKq/review.json)
+· [iPhone SE Safari result](../../docs/output/.tmp/account-browser/run-AnbPKq/joint-short-form-iphone.png).
+
+**November 16 compact checklist.** Both joint demo routes open directly to
+the same short checklist. W-2 help and practice options start closed. The
+two main actions fit without scrolling at 320 × 568 and 390 × 844 in both
+languages. The same 44/25/20/20 warm checks per language stayed below 136 ms
+p95 with no unexpected failures. The earlier local preview links were
+updated in place. [Browser receipt](../../docs/output/.tmp/account-browser/run-5BIQB3/review.json).
+
+The earlier camera-button check passed in both languages before the dedicated
+camera step. [Browser receipt](../../docs/output/.tmp/account-browser/run-OR1zXg/review.json).
+
+**Upload design handoff.** Build the finished upload screens on the existing
+[Account intake layout](src/features/client-account/frame.tsx), including its
+branded navigation, typography, shared controls and light and dark themes.
+Keep the checklist first, one short step per screen, and separate camera and
+file actions. The local preview is for trying the flow with sample files.
+Review the integrated screens in English and Tanzanian Swahili on phones
+and desktop before release.
+
+**November 16 Account layout check.** The local preview now uses the Account
+heading and panel. Chromium verified full navigation, both themes, and the
+camera button at 1440 × 900 in both languages. The short steps kept their
+controls in view at 320 × 568 and 390 × 844. The local step, send, reopen and
+retry checks had 44, 25, 20 and 20 samples per language, respectively. Each
+was below 76 ms p95 with zero unexpected failures. The automated server
+and its temporary app were removed. The interactive preview stays open.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-JBaVnL/review.json).
+
+**November 16 Photo tips.** The joint rehearsal shows the full shared Account
+navigation on phones. Photo tips opens with a sample W-2 and manual chevrons.
+The checklist uses the approved household photo below the masthead. The
+fixture-only JPEGs are crops of the two generated concept sheets for the
+[upload design study](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#document-intake-and-uploads-plan).
+The backdrop and first tip total 68,617 image bytes. The next two tip images
+are requested as the user reaches them.
+On light desktop screens, the background photo fades into the page at the
+right so the checklist sits against an even surface. At 1280 px and above,
+the two panels expand from 840 to 968 px together. The live fixture kept the
+panels aligned in both themes at 1199, 1280, 1440 and 1920 px.
+[Light desktop preview](../../docs/output/.tmp/account-browser/joint-light-focus-2026-11-16/desktop-xl-light.png)
+· [Layout measurements](../../docs/output/.tmp/account-browser/joint-light-focus-2026-11-16/desktop-layout.json).
+
+With their browser bars visible, the iPhone 17e Safari simulator (390 × 699
+visible CSS pixels) and Pixel 3a Android Chrome emulator (393 × 704) showed
+both Add actions and the expanded first tip at scroll position zero. The
+secondary Add action ended at 456 px on Safari and 455 px on Chrome. Both
+simulators stopped after capturing the page and its visible bars. To repeat,
+start the interactive demo below, open its URL with `?practiceViewport=check`
+in each simulator on a fresh page, and inspect the local result under
+`/practice-joint-photos/viewport-evidence`. For Android, reverse the printed
+loopback port with `adb reverse` before opening the page.
+[Viewport measurements](../../docs/output/.tmp/account-browser/joint-photo-tips-2026-11-16/native-viewport.json)
+· [iPhone Safari](../../docs/output/.tmp/account-browser/joint-photo-tips-2026-11-16/iphone-safari.png)
+· [Android Chrome](../../docs/output/.tmp/account-browser/joint-photo-tips-2026-11-16/android-pixel3a-chrome-checklist.png).
+
+The named Account browser run also passed at 320 × 568 and 390 × 844 in
+both languages. The desktop check verified the aligned panels in both
+themes. Warm p95 stayed below 141 ms for the step, send, reopen and retry
+checks (44, 25, 20 and 20 attempts per language) with zero failures.
+The automated host and scratch app were removed. The interactive demo stays
+open. [Browser receipt](../../docs/output/.tmp/account-browser/run-gPOmB7/review.json).
+The backdrop rerun passed with the same sample counts and p95 under 134 ms.
+[Rerun receipt](../../docs/output/.tmp/account-browser/run-WCwt5l/review.json).
+An earlier attempt timed out during one send. [Earlier receipt](../../docs/output/.tmp/account-browser/run-Tx2fyY/review.json).
+
+**November 16 camera and Review.** The full-height camera step keeps help in
+a Photo tips popover. The usual Account navigation returns on Review. With
+the browser bars visible, iPhone 17e Safari (390 × 699) and Pixel 3a Android
+Chrome (393 × 704) both showed Retake and Send at scroll position zero. A
+synthetic photo replaced in Review produced one mock receipt after Send.
+Android also verified the native picker opens and the receipt survives a
+reload. Physical camera capture remains unverified.
+[iPhone camera and Review results](../../docs/output/.tmp/account-browser/joint-camera-2026-11-16/iphone-camera-flow.json)
+· [Android camera and Review results](../../docs/output/.tmp/account-browser/joint-camera-2026-11-16/android-pixel3a-camera-flow.json).
+The Account browser run passed all 16 flows. Retake and Send fit in both
+languages at 320 × 568 and 390 × 844. Warm p95 for the existing form, mock
+send, reopen and retry checks was below 78 ms, with 44, 25, 20 and 20 samples
+per language and zero unexpected failures. Native camera capture time remains
+unmeasured. Both simulators and the automated test host stopped. The restarted
+local demo stays open. [Browser receipt](../../docs/output/.tmp/account-browser/run-r3YYjU/review.json).
+
+**November 16 joint checklist loading.** The local preview reserves the joint
+checklist layout from first paint and keeps the same placeholder while it loads
+the mock case. Under a cold Chrome load with 150 ms latency and 1.5 Mbps down,
+CLS fell from 0.24049 to 0.00010 at 390 × 699 and from 0.06523 to 0.00012 at
+1440 × 900. Only small font-load movements remained. The check used one page
+load per screen size before and after the fix.
+[Before](../../docs/output/.tmp/account-browser/joint-loading-2026-11-16/before.json)
+· [After](../../docs/output/.tmp/account-browser/joint-loading-2026-11-16/after.json).
+All 16 Account browser flows passed. The held admission and mock-case loads
+recorded zero shift in English and Swahili. Warm p95 for the existing form,
+mock send, reopen and retry checks was below 76 ms (44, 25, 20 and 20 attempts
+per language, zero unexpected failures). The old preview and disposable test
+hosts stopped. The corrected interactive demo stays open.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-QQNaRW/review.json).
+
+**November 16 joint upload layout.** File choices stay on the checklist with
+previous receipts. The desktop preview opens in a dialog. On phones, camera
+and Review each fill the space inside the browser bars. Escape on desktop
+returns focus to the file step and keeps the selected file. The iPhone Safari
+and Pixel 3a Chrome checks used sample photos. Each recovered Page 2 after
+reopening the case, keeping Page 1's exact receipt. Physical camera capture
+remains unverified. [iPhone Review](../../docs/output/.tmp/account-browser/joint-inline-2026-11-16/iphone-review.png)
+· [iPhone receipts after retry](../../docs/output/.tmp/account-browser/joint-inline-2026-11-16/iphone-pages-recovered.png)
+· [Android verification](../../docs/output/.tmp/account-browser/joint-inline-2026-11-16/android-pixel3a-inline-flow.json)
+· [Desktop preview](../../docs/output/.tmp/account-browser/joint-inline-2026-11-16/desktop-preview.png).
+The first layout run passed all 17 browser flows. Its step, send, reopen and retry checks
+stayed under 89 ms p95 with 44, 25, 20 and 20 attempts per language and zero
+failures. On Android, the one warm send, reopen and retry took 415, 853 and
+426 ms respectively. Both simulators and the automated host stopped. The
+updated local demo stays open. [Browser receipt](../../docs/output/.tmp/account-browser/run-k9Nq4T/review.json).
+
+**November 16 roomier Add dialog.** Both buttons open a shared dialog over
+a shaded background. It sits in the center on desktop and above the
+browser bars on phones. Close and Escape return focus to the opening button.
+Outside taps leave the dialog open. The bilingual Account run passed all
+17 flows, including Page 2 retry with the Page 1 receipt intact. Desktop
+Chrome at 1440 × 900 and phone widths of 320 and 390 had zero checklist
+movement. With 20 warm runs per button, width and language in light mode,
+opening p95 stayed under 62 ms with zero failures. Joint form, send, reopen
+and retry p95 stayed under 146 ms with 44, 25, 20 and 20 runs per language.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-Rm0pdE/review.json).
+
+The iPhone 17e Safari simulator (390 × 699 visible CSS pixels) measured zero
+movement in 40 scripted openings per button, with p95 of 65 ms for W-2 and
+31 ms for Add another document. Pixel 3a Chrome (393 × 704) also measured
+zero movement in two touch-input runs per button and 20 scripted openings
+per button. The scripted p95 was 119 and 157 ms. Both simulators ran with
+visible browser bars. The simulators and previous preview stopped, and the
+current local demo stays open with its original viewport check restored.
+[iPhone receipt](../../docs/output/.tmp/account-browser/joint-roomier-iphone-Xpd2m5/iphone-w2-check.json)
+· [Android touch receipt](../../docs/output/.tmp/account-browser/joint-roomier-android-qphrXF/android-roomier-modal.json)
+· [Android timing](../../docs/output/.tmp/account-browser/joint-roomier-android-qphrXF/android-repeat-timing.json)
+· [Earlier popover trial](../../docs/output/.tmp/account-browser/run-8DE4Nm/review.json).
+
+**Joint documents on the exact intake page.** The local Account host mounts
+the checklist through the application's case intake page. That page checks
+the current account, exact draft and saved joint filing status before mounting
+the document step. The browser run uses two separate synthetic accounts on
+one case with private temporary mock storage. Each filer sends a W-2, and
+reopening from Dashboard retries only Page 2 with the earlier receipts intact.
+The same retry returns the same receipt. The rehearsal covers denial for an
+unrelated account, a different case, missing mock identity approval, a locked
+session and withdrawn delegation. Live joint-file authorization and provider
+storage are separate. OCR remains deferred. All 18 Account browser flows passed.
+The separate-filer run took 85 ms to reopen and 71 ms to retry, one warm
+sample each. The existing bilingual form, send, reopen and retry runs kept
+their 44, 25, 20 and 20 samples per language, with p95 under 110 ms and
+zero failures. The automated host and superseded preview stopped.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-xu0iWr/review.json).
+
+**November 17 mock receipt recovery.** The joint-case preview saves the exact
+receipt and file together. It also saves interrupted uploads so the same
+browser can retry them after the preview restarts. The existing Account browser
+flow reopens the mock store before and after the Page 2 retry. An independent
+run stopped both the local server and its relay, then restarted on the same
+URL. Dashboard reopened with the same two earlier receipts and the interrupted
+Page 2 request. The retry button sent only Page 2. Two repeat requests returned
+the same receipt, and all three saved files matched their receipts.
+All 18 Account browser flows passed. The warm durable case reopened in
+83 ms and retried in 72 ms, one sample each. Bilingual form, send, reopen
+and retry p95 stayed under 149 ms across 44, 25, 20 and 20 samples per
+language with zero failures. The automated host and superseded preview
+processes stopped. The restarted preview and its mock files remain available.
+[Restart result](../../docs/output/.tmp/account-browser/joint-restart-2026-11-17/result.json)
+· [Account browser run](../../docs/output/.tmp/account-browser/run-xQNxCk/review.json).
+
+**Spouse upload permission.** In the local two-session rehearsal, the spouse
+can grant or withdraw permission to send their W-2 from **Practice options**.
+The primary filer's checklist offers **Add** for the spouse's W-2 only with
+permission. Mock receipts keep the document owner and uploader separate.
+If the primary filer clicks an old retry after withdrawal, the server blocks
+it and the checklist refreshes. Granting permission again allows a fresh
+upload. Earlier receipts remain intact. All 18 Account browser flows passed.
+The separate-session delegated send took 103 ms in one warm sample. In the
+interactive preview, grant and withdrawal were each at or below 30 ms p95
+across 20 warm samples per action with zero failures. The automated host
+stopped and the local preview remains available.
+[Browser result](../../docs/output/.tmp/account-browser/run-BDTqOP/review.json)
+· [Preview timing](../../docs/output/.tmp/account-browser/spouse-permission-timing-2026-11-17.json).
+
+For the interactive version, run
+`JAMBO_ACCOUNT_JOINT_PREVIEW=1 pnpm test account browser-intake-recovery`
+from the repository root and open the printed localhost URL. Use **Practice
+options** to switch between the sample filers. Use the arrows in
+**Photo tips** to view the examples. Select **Add** on the **Your W-2** row.
+Pick the whole form or a page, then select **Next**. Use the file picker for a
+saved photo or PDF. Earlier receipts stay on the step while you choose.
+**Take a photo** opens the full-height camera step. Open **Photo tips** for
+the two hints, then choose **Use a sample photo** to see Review.
+**Retake photo** returns to the camera step and **Send this W-2** saves a mock
+receipt. **Open camera** uses the phone’s camera picker. The local fixture
+accepts JPEG and PNG up to 256 KB. With a saved file, select **Next** to open
+the preview before sending. To rehearse a retry, send **Page 1**, then choose
+**Add another page to this W-2**. On the page 2 file step, open **Practice
+options**, use a sample file and check **Interrupt this upload once**.
+After sending, reopen from Dashboard and select **Try page 2 again**.
+**Clear sample files and start over** in the checklist's **Practice options**
+resets the fake case. The joint preview keeps each browser's fake case in the
+private local folder `docs/output/.tmp/account-browser/joint-case-preview-57473`.
+Restart with the same command and open the link in the same browser.
+Live spouse identity, authorization,
+malware scanning and provider storage remain separate.
+
+#### Local W-2 walkthrough
+
+Use the practice screens and screenshots as evidence of upload, correction,
+and handoff behavior. Review the final intake design separately in the
+existing Jambo Finance dashboard template. Keep the dashboard navigation,
+short steps, and roomy upload dialog. Show the desktop and phone layouts
+with plain English and natural Swahili before integrating the design.
+
+The November 17 design review in chat `01a1dcd3-1b1e-7d62-8915-ef478023cc44`
+compared **Window Light** and **At the Desk** with the existing navigation.
+The 12 browser profiles covered 320, 390, and 1024 px widths in both themes.
+Both Add buttons fit with Photo tips open in the phone previews. The checks
+also covered sample capture, retake, Escape, focus return, and the language
+switch. Physical phone and production integration checks remain pending.
+[Browser checks](../../docs/output/.tmp/joint-intake-design-review/browser-checks.json)
+· [English wording check](../../docs/output/.tmp/joint-intake-design-review/vale.json).
+The editable preview and current renders were retained. Temporary wrappers,
+the browser check script, and superseded renders were removed.
+
+The owner selected **Window Light** for the local rehearsal. Its header now
+labels the two-form fixture **Joint filing example**. The original navigation
+links stay on one row at phone widths. On a narrow screen, extra width scrolls
+within the row. Both W-2 Add actions and open Photo tips fit at 390 × 699 and
+393 × 704 with spouse permission, in English and Swahili in Chromium. The
+general intake will generate its checklist from applicable household and income
+answers under [INT-003 to INT-009](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#62-engagement-and-eligibility-for-r1).
+[Local preview checks](../../docs/output/.tmp/account-browser/window-light-final-preview-2026-11-17/layout.json)
+· [Example wording check](../../docs/output/.tmp/window-light-joint-example.L2EsTG/vale.json).
+The existing Account run completed 18 flows, including single-row navigation
+at all eight language/viewport combinations. Warm step, send, reopen and
+retry p95 stayed under 138 ms with 44, 25, 20 and 20 samples per language and
+no action failures. The final source guard flagged a concurrent Staff session
+edit, so combined suite sign-off is pending. The owned preview and test hosts
+stopped. The routine log was removed after retaining the detailed receipt.
+[Account run](../../docs/output/.tmp/account-browser/run-NZfqg6/review.json).
+
+##### General intake design review · November 17, 2026
+
+The intake review in chat `01a1dcd3-1b1e-7d62-8915-ef478023cc44`
+starts on the filing-status question. The owner selected Window Chapters for the
+current implementation, following the earlier Window Light studies. Show one applicable question at a time.
+Tie Start and Resume to the exact filing case and keep the tax year on that
+case. Use the active section and next unanswered question to show progress.
+Rebuild **Add your documents** from the answers. Use stable person, employer,
+business and document IDs so editing an answer can change today's requests
+while preserving receipts. Retain explicit save and submission actions under
+the existing draft contract.
+
+Other filing statuses remain in the [broader intake requirements](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#62-engagement-and-eligibility-for-r1) (INT-003/INT-004). The detailed draft below covers Single and Head of Household only.
+
+###### 2026 Single and Head of Household coverage
+
+**Draft for Tax Practice review · November 18, 2026 · `intake-2026-single-hoh-draft-1`.**
+This is the proposed question/document map, not enabled service coverage or an
+eligibility calculator. It covers candidate Single and Head of Household (HOH)
+returns. Other statuses and complex facts receive staff scope review. No state
+profile is enabled by this document; use the [coverage contract](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#41-coverage-control).
+The case keeps tax year 2026. Reconfirm year-end facts after December 31;
+draft answers collected before year-end are not final year-end evidence.
+
+**Source and approval boundary.** The [October 2026 IRS intake sheet][cov26-intake]
+explicitly covers 2026 and is used to check topics, not to impose volunteer-program
+scope on Jambo Finance. [Publication 501][cov26-household] remains the 2025 edition;
+its household tests need final 2026 instruction review. The 2026 qualifying-relative
+gross-income limit is separately confirmed in [Rev. Proc. 2025-32, section 4.23][cov26-relative].
+The inspected [2026 Form 1040 draft][cov26-1040draft] and [Schedule 1-A draft][cov26-s1adraft] are not final instructions. Tax Practice
+must approve the year/state rules, questions and evidence policy before activation.
+ProWeb owns calculations and return preparation; its configured workflow and
+available imports still need practice-case verification.
+
+**How to read the decisions.** These are proposed Jambo Finance controls:
+
+- **Continue:** save the answer and show the next applicable question. Every
+  return still receives normal preparer review.
+- **Review:** keep the draft usable; the client may finish other sections and
+  request intake review with the issue attached, once mandatory access/safety
+  checks pass. Staff must resolve it before marking the intake ready for preparation.
+- **Hold:** save progress and allow help, but block the affected action and
+  intake-complete/preparation handoff until the requirement is resolved. A tax
+  question does not prevent saving unrelated answers. Scope/authority holds
+  never grant document access, service acceptance or a preparation assignment.
+
+Not sure is an answer; blank is unanswered. Waiting for a form, an unreadable
+file and a rejected upload are separate states. No does not mean a missing
+file was received. Preserve prior answers and file history when a branch is
+hidden. The team records each resolution, reason, evidence and rule version.
+
+Upload examples below are targeted requests, not a claim that the IRS requires
+every client to upload each example. Ask only for evidence needed for the
+applicable facts. Use the separate approved identity/TIN/IP PIN process;
+never collect credentials or put identifiers in captions or general support.
+Keep documents relied on for due diligence under the custody/retention policy.
+[IRS due-diligence guidance][cov26-evidence] distinguishes reasonable inquiries
+from a blanket requirement to obtain documents from every taxpayer.
+
+**F — Filing-status and scope checks, for both candidate statuses.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| F01 — Were you married on December 31, 2026? Also record divorce/separation/death dates where relevant. | Review; HOH opens H04. Married/joint/separate/surviving-spouse possibilities leave this automatic path. | Continue Single/HOH assessment; a relevant spouse-death date still triggers surviving-spouse/status review. | Review marital facts; retain the selected status as provisional. | Relevant decree or death record only when needed. Never silently change filing status. [Household][cov26-household] |
+| F02 — Can someone else claim you on their return? | Review who may claim the filer and applicable restrictions. | Continue; do not infer anything about the filer's own dependents. | Review; never convert to No. | Relevant support/household facts if requested. Staff checks whether someone can claim the filer, not just their plans. [Household][cov26-household] |
+| F03 — Were you a U.S. citizen throughout 2026? If married, ask about the spouse separately. | Continue; foreign income/accounts are still screened in I08. | Review residence/visa facts and dates; do not automatically exclude resident aliens. | Review citizenship and tax residence. | Only approved identity/status evidence requested by the team. Review nonresident/dual-status/territory treatment and any nonresident-spouse election or HOH exception. [2026 intake][cov26-intake] |
+| F04 — Did you live, work or have tax withheld in more than one state, or outside the U.S.? | Review dates, locations and each state's entries; hold service acceptance until coverage is approved. | Check the reported residence/work/withholding facts against the approved profile; a single state is not automatically enabled. | Review; hold service acceptance until jurisdictions are established. | Relevant W-2/1099 state pages and residence/work dates; targeted location evidence if needed. Federal-only outcomes must not invent a state return. [Coverage contract](../../docs/JAMBO_FINANCE_REQUIREMENTS.md#41-coverage-control) |
+| F05 — Do you have a prior return, carryovers, IRS/state letters, or a previously denied credit? Ask each separately. | Request the relevant record; review carryovers, notices and any reinstatement requirements. | Record no prior return separately from no notices/carryovers; continue. | Review; ask what records can be found. | Prior return and applicable schedules/notices, through approved custody. A prior return is evidence to check, not proof this year's status is correct. [2026 intake][cov26-intake] |
+| F06 — Are you a full-time student, legally blind, or permanently and totally disabled? Ask each separately; confirm the saved date of birth. | Review the applicable filing, dependent, deduction or credit rules. | Save each No independently and continue. | Review the particular fact; preserve the other answers. | Reuse approved profile facts; request targeted student/disability evidence only if needed. Staff checks age and year-specific definitions. [2026 intake][cov26-intake] |
+
+**D — People and dependency. Repeat only the applicable person's questions.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| D01 — Did a child live with you, or did you support another person, including someone living elsewhere? | Add one person at a time; record relationship and route D02/D03. | Skip detailed person entry; still run H01 for a selected HOH status. | Review; retain any earlier people without assuming zero. | No automatic birth-certificate/address upload. Staff chooses relevant evidence. This broader household question must not reuse the meaning of today's “plan to claim a dependent” answer. |
+| D02 — For a possible qualifying child: did they live with you for more than half of 2026? Collect relationship, filer/child birth dates, student months, disability, own support, joint-return and citizenship/residency facts separately. | Continue the child's fact collection; apply the remaining tests in staff review. | Review dates and exceptions; do not automatically discard the person. | Review the uncertain fact and keep the other answers. | Targeted residence/student/support records if needed. Child self-support differs from the filer paying over half of support. [Child tests][cov26-child] |
+| D03 — For another supported person: did you pay more than half of their support? Also collect relationship/all-year household facts, their income, citizenship/residency, joint-return facts and whether they are anyone's qualifying child. | Review all qualifying-relative tests. | Review possible exceptions or another relationship path; no automatic dependent approval. | Review support and income; offer a breakdown rather than guessing. | Support/income records if needed. Staff applies gross income **below $5,300 for 2026**, with reviewed definitions/exceptions; this limit is not the qualifying-child test. [2026 limit][cov26-relative] |
+| D04 — Could someone else claim this person, or is there a custody/release agreement? Ask separately. | Review nights/custody and any Form 8332 release before approving dependent/credit treatment. | Continue the ordinary checks for that person. | Review competing claims; retain uncertainty. | Form 8332 and relevant custody/residence evidence where applicable. A released dependent claim does not transfer HOH eligibility to the other parent. [Custody/HOH][cov26-custody] |
+
+**H — Extra checks whenever HOH is requested, even with zero claimed dependents.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| H01 — Is there a child, parent or other person who may qualify you for HOH, including a child you will not claim? | Identify that person; reuse their ID if already listed; open H02/H03. | Review the conflict with the selected status; hold HOH approval. | Review possible qualifying people; do not invent one. | Relevant household facts. Zero claimed dependents alone is not an automatic HOH rejection. [Custody/HOH][cov26-custody] |
+| H02 — Was that person's main home with you for more than half of 2026? Ask dates and temporary absences. | Continue H03 and staff eligibility checks. | If a parent lived elsewhere, review the separate-home rule; otherwise review residence dates and exceptions. | Review nights/home arrangements. | Targeted residence evidence. Check birth/death, adoption/foster placement and temporary-absence exceptions, including a parent's separate home. An unrelated dependent does not automatically qualify HOH. [Parent/home rules][cov26-parent]; [HOH rules][cov26-household] |
+| H03 — Did you pay more than half the cost of keeping up that home? Staff confirms the applicable period. | Collect a cost/contribution breakdown; staff verifies eligible costs and the correct home. | Review the status; hold HOH approval unless staff establishes the answer was mistaken. | Review a breakdown; never substitute Yes. | Relevant rent/mortgage interest, taxes, utilities, upkeep and home-food records as needed, plus others' contributions. Distinguish home costs from total personal support; review birth/death exceptions to the usual full-year period. [HOH rules][cov26-household] |
+| H04 — If married: did your spouse live elsewhere throughout the final six months of 2026? | Review all “considered unmarried” conditions, including separate return, eligible child and home-cost facts. | Hold this HOH route pending staff assessment of the correct status. | Review dates and temporary absences. | Targeted separation/residence records. Living apart alone is insufficient; the parent exception cannot replace this route's child test. F03 handles nonresident-spouse exceptions separately. [Married/living apart][cov26-separated] |
+
+Every HOH case requires preparer due diligence, including relevant inquiries
+and retained evidence; [Form 8867 guidance][cov26-diligence] also covers the
+listed dependent/education/earned-income credits. A client answer or complete
+upload checklist does not perform that professional review.
+
+**I — Income. Ask every category independently; several Yes answers are normal.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| I01 — Did you work for an employer? | List each employer and the status of its W-2: received, waiting or correction needed. | Skip employer questions; still ask I02 and I05–I09. | Review jobs/pay records; do not assume no wages. | One relevant W-2/W-2c per employer, including state/local pages. Missing/corrected forms remain open until staff accepts the required source or approved alternative. [Document guide][cov26-documents] |
+| I02 — Did you earn money from side jobs, freelance work or a business, including cash work? | List each business/activity; ask I03/I04 and related forms. | Skip active business follow-ups; retain older business records. | Review the work and payment source; do not force a Schedule C answer. | Income records, invoices/payment summaries and related 1099s; no 1099 is required to trigger this branch. Staff decides the proper tax treatment. [Gig work][cov26-gig] |
+| I03 — Did this business have expenses? Separately: are income records and applicable expense records available? | Request records by business; collect categories needed for review. | No expenses skips the expense request, not the income records. No available records leaves a request unresolved. | Review which records exist and how staff can establish them. | Income/expense summaries and supporting records appropriate to the activity. Hold completion for required missing records unless an approved alternative is recorded. [Gig work][cov26-gig] |
+| I04 — Did you use a vehicle for this business? | Review business/personal use and request relevant mileage/cost records. | Skip vehicle-record follow-up. | Review use and available logs. | Targeted mileage/use/expense records. This is the tested headless version-2 example; it does not itself approve a vehicle deduction or enable a screen. |
+| I05 — Did you receive any 1099 or other income statement? | Record each type/payer and subject; link to an existing business when relevant. | Continue the income questions; a missing form does not mean no income. | Allow “type not sure” with the file for staff identification. | Relevant complete statement; keep consolidated statements together. Reconcile overlaps; a W-9 gives a payer the recipient's tax identification details; it is not an income statement. [Document guide][cov26-documents]; [W-9][cov26-w9] |
+| I06 — For each 1099-K: does it relate to business payments? Also ask separately about personal sales, gifts/reimbursements, mixed transactions and duplicate reporting. | Link business payments to I02; reconcile existing records. | Identify the actual non-business transactions; do not assume every payment is tax-free. | Review transaction history before classification. | 1099-K plus relevant payment/sales records and overlapping forms. Preserve both sources; staff prevents double counting. [1099-K guidance][cov26-k]; [duplicate-reporting FAQ][cov26-kduplicate] |
+| I07 — Ask separately about bank interest/dividends, retirement/disability payments, Social Security/railroad retirement, unemployment and state/local tax refunds. | Open the matching short branch for each category. | Skip only that category's follow-ups. | Review the payer/source. | 1099-INT/DIV/R/G, SSA-1099/RRB-1099 or relevant benefit records. Staff checks tax treatment, rollovers, prior itemization for refunds and exceptions. [Document guide][cov26-documents] |
+| I08 — Ask separately about sales of investments/home, rental/K-1/farm income, digital assets, foreign income/accounts, gambling, alimony and any other money received. | Review service scope and request only the relevant statements/history. | Skip that branch, then run the remaining screens. | Review a description before classifying. | Applicable brokerage/basis, sale, rental/K-1, transaction or payer records. These are detection/escalation paths, not approved full preparation support. [2026 intake][cov26-intake] |
+| I09 — Was any debt cancelled or forgiven, or was property repossessed/foreclosed? | Review debt/property facts and service scope. | Skip this follow-up. | Review lender letters and what happened; no cash receipt is needed to trigger this question. | Relevant 1099-C/1099-A or lender records; staff checks treatment and any exclusions. [2026 intake][cov26-intake] |
+
+**C — Other facts that can change the document list. Ask the listed topics separately.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| C00 — Do the earlier answers show earned income or a possible dependent? Derive this from I01/I02/D01 rather than asking clients to decide credit eligibility. | Staff screens earned-income and dependent credits; a client with no children may still need an EITC check. | Skip only demonstrably inapplicable follow-ups after staff assessment. | Review the underlying income/household facts. | Reuse existing records; ask targeted follow-ups. Complete applicable paid-preparer due diligence; no credit amount is promised. [Due diligence][cov26-diligence] |
+| C01 — Did anyone on the proposed return have Marketplace health insurance? | List covered people/months and all applicable policies/forms; review shared-policy situations. | Skip 1095-A requests unless another record conflicts. | Review insurance source; distinguish Marketplace from employer coverage. | Applicable 1095-A, including corrected/voided versions. Hold affected completion while required missing/incorrect information is unresolved. [Marketplace guidance][cov26-marketplace] |
+| C02 — Did anyone have college/training costs, education distributions or student-loan interest? | Open each relevant education/loan branch. | Skip that topic's follow-ups. | Review student, payer and available records. | Applicable 1098-T, expense/scholarship/distribution records and 1098-E. Staff checks credit/loan treatment and overlaps. [Education guidance][cov26-education] |
+| C03 — Did you pay for care so you could work or look for work? | Identify the person cared for and collect relevant care/payment/provider details. | Skip care-expense follow-up. | Review purpose and arrangements. | Relevant care statements and secure provider identification where required; no automatic credit approval. [Care guidance][cov26-care] |
+| C04 — Ask separately about mortgage/property taxes, medical costs, donations, retirement/HSA activity, educator expenses, alimony paid, adoption, disasters and other credit/deduction situations. | Request the applicable records and staff scope review. | Skip only that topic's follow-up. | Review the situation and available evidence. | Appropriate statements/receipts; staff selects treatment. No blanket “No” for the whole group and no automatic itemization. [2026 intake][cov26-intake] |
+| C05 — Ask separately about tips, overtime and personal vehicle-loan interest; use date of birth to flag possible senior-deduction review. | Review the relevant 2026 conditions and matching income/loan records. | Skip only the inapplicable branch. | Review with payroll/lender records; do not label a deduction qualified. | Relevant W-2/payroll/tip records, lender/purchase/vehicle details; age information through the approved profile. Include the 2026 charitable-contribution review even for possible non-itemizers. Amounts are not calculated here. [2026 changes][cov26-2026changes] |
+| C06 — Did you make estimated tax payments, extension payments, or apply a prior refund to 2026? | Record which year, dates and payment amounts for staff comparison. | Continue without inventing payments. | Review confirmations/records. | Relevant confirmations and prior-return information; staff reconciles credits to the correct year. [2026 payments][cov26-2026changes] |
+
+**U — Upload and review controls, applied to every active request.**
+
+| ID and question | Yes path | No path | Not sure path | Targeted uploads and staff decision |
+| --- | --- | --- | --- | --- |
+| U01 — Is the requested document available and readable, with all applicable pages? Track availability and readability separately. | Attach to the correct person/source; preview and retain its receipt/version. | Mark waiting/unavailable/unreadable as appropriate; retain successful pages and retry only the failed page. | Request intake help; staff checks what can be read. | Original PDF or page photos. Approved typed values may support a fallback, with source/verification status; they do not claim a missing file arrived or passed safety checks. No OCR is assumed. |
+| U02 — Are all required answers, accepted records and independent access/identity/consent/safety checks complete? | Show saved facts, files and open review flags; route according to the decision legend. | Hold the affected action and completion; name the exact outstanding item. | Staff verifies the check; unknown never means approved. | Reuse existing files. Record any authorized alternative/not-applicable decision. An unsafe file or withdrawn permission cannot be overridden by changing a display label. |
+
+The customer need not know which schedule applies. Staff owns the final
+filing-status/eligibility determination and preparation facts. Tax Practice
+owns the approved rule set and supported profile; the authorized owner enables
+coverage separately. Requests for intake help/review are distinct from marking
+the case complete or assigning it for preparation. Jambo Finance's own-record,
+upload, identity, preparation, export and signing grants remain separate.
+
+**Conditional diagram.** Each I/C question is asked independently. Review
+flags can accompany further draft work; holds do not disappear at a merge.
+
+```mermaid
+flowchart TD
+    A["Start or Resume: same case, tax year and question version"] --> F["F01-F06: status facts, profile and service scope"]
+    F --> D{"D01: child or supported person?"}
+    D -->|Yes| DP["D02-D04: one person's applicable facts at a time"]
+    D -->|No| H{"HOH selected?"}
+    D -->|Not sure| DR["Keep uncertainty; request staff review"]
+    DP --> H
+    DR --> H
+    H -->|Yes| HC["H01-H04: qualifying person, residence and home costs"]
+    H -->|No| I["I01-I09: each income category, including cash, no form and debt events"]
+    HC --> HF{"Any conflicting or uncertain HOH facts?"}
+    HF -->|No| I
+    HF -->|Yes| HR["Staff review; hold HOH approval where required"]
+    HF -->|Not sure| HR
+    HR --> I
+    I --> C["C00-C06: applicable credit, insurance, expense and payment topics"]
+    C --> TOPIC{"For each applicable income/event question"}
+    TOPIC -->|Yes| DETAIL["Collect relevant details and request records"]
+    TOPIC -->|No| SKIP["Skip only this follow-up; retain older records"]
+    TOPIC -->|Not sure| UNSURE["Keep uncertainty for staff review"]
+    DETAIL --> NEXT{"More topics?"}
+    SKIP --> NEXT
+    UNSURE --> NEXT
+    NEXT -->|Yes| TOPIC
+    NEXT -->|No| Q["Build requests by person and source; carry all review flags and holds"]
+    Q --> U["U01: add and preview files; keep receipts; retry failed page only"]
+    U --> R["U02: review answers, accepted files and unresolved items"]
+    R --> G{"Any unresolved hold?"}
+    G -->|Yes| HOLD["Save and get help; completion stays blocked"]
+    HOLD -->|After required item is resolved| R
+    G -->|No| T["Request intake review, including any Not sure flags"]
+    T --> S{"Staff resolves scope, eligibility and required evidence?"}
+    S -->|Yes| READY["Eligible for separately authorized preparation handoff"]
+    S -->|No| MORE["Targeted follow-up or out-of-scope decision; preserve history"]
+    S -->|Not sure| MORE
+    MORE --> Q
+```
+
+**Implementation and version boundary.** Existing local models cover parts
+of D/H/I, conditional requests, explicit version upgrades and receipt retention.
+They do not implement this complete table or approved 2026/state coverage.
+The later local version catalog below stores existing policy manifests, separate
+mock TaxSlayer mappings and explicit case selections; it is not a general tax
+rules engine or an approval workflow. New F/C screens and detailed eligibility tests
+remain proposals. Stable table IDs identify rule families; each separately
+answered prompt will need its own stable field ID before implementation.
+In particular, D01's household/support facts must not reinterpret old
+`hasDependents` answers, and a selected status must not become recorded marital
+facts. Allocate the next question version only after review; keep questionnaire
+versions 1/2 unchanged. Pin the approved coverage/rule/checklist versions and
+tax year independently, preserving earlier confirmations and hidden answers.
+TaxSlayer mappings belong to a separate reviewed connection, not saved-answer
+names. Existing 2026/date limitations are not a reusable annual rules engine.
+
+**Tax-team decision checklist — November 18.** All items remain open.
+Record the decision, approver, date, tax year, states and question/rule version.
+Recommendations below are proposals, not approval or enabled coverage.
+
+- [ ] **Choose the first supported cases and states.** Recommend a small, explicit
+  Single/HOH group with wages, cash side work and reviewed common income forms.
+  Detect complex facts and request staff scope review; do not silently accept them.
+- [ ] **Approve household questions and exceptions.** Confirm the 2026 Single,
+  HOH and dependent tests, including a released child claim, a parent elsewhere,
+  competing claims and married/living-apart situations. Recheck final annual
+  instructions; TaxSlayer does not determine the underlying legal requirements.
+- [ ] **Approve evidence and alternatives.** For each active request, name what is
+  required, optional or replaceable. Recommend PDFs or readable page photos,
+  targeted supporting records and staff-verified typed-value fallbacks. Missing
+  files remain missing until an authorized alternative is recorded.
+- [ ] **Approve review and hold decisions.** Recommend saving progress and allowing
+  unrelated answers after Not sure. Block affected completion for unresolved
+  eligibility, required evidence or access/safety checks; staff records resolution.
+- [ ] **Approve each new question before release.** Confirm its meaning, Yes/No/Not
+  sure paths and document effect. Use stable field IDs and a new version without
+  changing old answers. English/Swahili wording also needs owner/native review.
+- [ ] **Rehearse the office's TaxSlayer workflow.** Check exact fields, state forms,
+  preparer permissions, corrected/overlapping documents, manual entry and any
+  available import connection with made-up cases. Keep calculations and return
+  preparation in ProWeb; do not assume external API access or add OCR to intake.
+
+**Build now versus wait.** These are implementation recommendations; the owner
+still controls each implementation, database activation and release.
+
+| When | Recommended work |
+| --- | --- |
+| Now, without TaxSlayer | Continue the approved shared Intake UI, explicit Start/Resume and version upgrades, revision-safe saving, uncertainty tracking and mock upload/receipt/retry checks. Keep live collection unavailable until its own custody/access checks pass. |
+| After tax-team approval; no TaxSlayer dependency | Add the approved question branches, conditional requests, evidence alternatives and staff review/hold behavior. Test older cases and retained receipts. Unapproved coverage rows stay planning only. |
+| After the office is configured and practice cases pass | Finalize ProWeb field mappings, provider-specific follow-ups, transfer/import handling and preparation/review handoff. Keep a verified manual-entry route; approve any connection separately. |
+
+TaxSlayer currently lists FormGenius import for 2026-and-later W-2s and specified
+1099s, with **1099-K import not yet available**. File upload, recognition and field
+import are separate results. Verify the configured office and preparer role;
+this does not establish an external Jambo Finance API connection.
+[Supported imports](https://support.taxslayerpro.com/hc/en-us/articles/11434732865562-What-Taxpayer-Documents-Can-be-Imported-into-a-Tax-Return-Using-FormGenius)
+· [Office permissions](https://support.taxslayerpro.com/hc/en-us/articles/11434557040922-How-Do-I-Enable-FormGenius-for-a-Preparer-in-My-ProWeb-Office).
+Live uploads, operational submission, signing, database activation and deployment
+have independent prerequisites; TaxSlayer configuration alone does not authorize them.
+
+Review examples: Single/no dependents; Single/two possible dependents; HOH
+with a child; HOH with a released child claim and zero claimed dependents;
+parent living elsewhere; married/living apart; unrelated supported adult;
+two possible claimants; W-2 plus cash side work/no 1099; mixed/overlapping
+1099-K; multiple/corrected 1095-A; missing Page 2; Not sure then corrected;
+and a new question on an older saved case. Verify both the decision and the
+preserved answers/receipts before turning an approved row into code.
+
+[cov26-1040draft]: https://www.irs.gov/pub/irs-dft/f1040--dft.pdf "2026 Form 1040 draft; not filing authority"
+[cov26-s1adraft]: https://www.irs.gov/pub/irs-dft/f1040s1a--dft.pdf "2026 Schedule 1-A draft; not filing authority"
+[cov26-parent]: https://www.irs.gov/faqs/irs-procedures/for-caregivers "IRS caregiver/parent home rules; use the separately verified 2026 income limit"
+[cov26-child]: https://www.irs.gov/taxtopics/tc654 "IRS qualifying-child support/residence tests; notice-specific document requests are not a blanket intake policy"
+[cov26-separated]: https://www.irs.gov/instructions/i1040gi "2025 Form 1040 instructions, married persons living apart; final 2026 review required"
+[cov26-w9]: https://www.irs.gov/forms-pubs/about-form-w-9 "IRS Form W-9 purpose"
+[cov26-intake]: https://www.irs.gov/pub/irs-pdf/f13614c.pdf "IRS Form 13614-C, October 2026; explicit 2026 fact inventory"
+[cov26-household]: https://www.irs.gov/publications/p501 "IRS Publication 501, 2025 edition; final 2026 review required"
+[cov26-relative]: https://www.irs.gov/irb/2025-45_IRB "Revenue Procedure 2025-32 section 4.23; 2026 qualifying-relative income limit"
+[cov26-custody]: https://www.irs.gov/faqs/filing-requirements-status-dependents/filing-status/filing-status-3 "IRS custodial-parent HOH and released dependent claim"
+[cov26-diligence]: https://www.irs.gov/tax-professionals/eitc-central/completing-form-8867 "IRS paid-preparer due-diligence obligations"
+[cov26-evidence]: https://www.irs.gov/newsroom/the-abcs-of-due-diligence-youtube-video-text-script "IRS reasonable inquiries and documents relied on"
+[cov26-documents]: https://www.irs.gov/filing/gather-your-documents "IRS document types; not a blanket upload policy"
+[cov26-gig]: https://www.irs.gov/businesses/small-businesses-self-employed/manage-taxes-for-your-gig-work "IRS business income and records, including no 1099"
+[cov26-kduplicate]: https://www.irs.gov/newsroom/form-1099-k-faqs-third-party-filers-of-form-1099-k "IRS duplicate-reporting FAQ, question 11"
+[cov26-k]: https://www.irs.gov/businesses/what-to-do-with-form-1099-k "IRS 1099-K transaction classification"
+[cov26-marketplace]: https://www.irs.gov/affordable-care-act/individuals-and-families/health-insurance-marketplace-statements "IRS 1095-A and corrected statements"
+[cov26-education]: https://www.irs.gov/credits-deductions/individuals/education-credits-aotc-and-llc "IRS education-credit evidence and exceptions"
+[cov26-care]: https://www.irs.gov/credits-deductions/individuals/child-and-dependent-care-credit-information "IRS care-credit facts and records"
+[cov26-2026changes]: https://www.irs.gov/publications/p505 "IRS Publication 505, 2026; current-year screening, changes and payments"
+
+**Planning checks — November 18.** The [draft receipt](../../docs/output/.tmp/intake-2026-coverage-2026-11-18/checks.json) records table/link/diagram-structure checks, source-year limits and English review. It does not record UI or runtime testing.
+
+Chromium passed 12 sample paths, including missing and waiting forms,
+changing an answer after a sample upload, and listing the same 1099-K twice.
+The opening Continue button and single navigation row fit all 12 profiles
+at 320 × 568, 390 × 699, and 1024 × 900 in both languages and themes.
+[Browser checks](../../docs/output/.tmp/tax-intake-steps-review/browser-checks.json)
+· [English wording check](../../docs/output/.tmp/tax-intake-steps-review/vale.json).
+The editable preview and verified renders were retained. The disposable
+browser closed and temporary wrappers, artwork conversion and copy inputs
+were removed.
+
+**Local guided intake.** Run
+`JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW=1 pnpm test account browser-intake-recovery`
+with both queue notice flags off. Open the printed **Guided intake test URL**
+and choose **Start your tax questions**. The actual Dashboard and exact-case
+intake use the existing draft controller with a synthetic server. The guided
+preview supports Single and Head of Household, named employers and businesses,
+repeatable dependents, W-2s and optional supporting files. Dependent Yes opens
+one person's questions at a time. No skips them; Not sure leaves a review item.
+Both keep earlier dependent drafts hidden so Yes can restore them. The tax
+team reviews every listed person. It asks for one employer or business name
+per screen, with a local limit of 20 each. Each business has its own questions
+about the work, payment method, 1099s, and available income and expense records.
+Yes opens those short questions, No skips them, and Not sure keeps a review
+item. Expense records appear when the client reports expenses. A separate
+1099 section covers forms from work and other sources, with one saved entry
+and upload row per form. Continue
+saves each changed answer. Dashboard opens the same case at
+the next applicable question. Changing employer work to No removes the W-2
+request and moves its original receipt to **Sent earlier**. Use sample files.
+Cash work with no 1099 opens separate income and expense requests alongside
+the employer's W-2. Saved source IDs keep files with their employer or business
+through Resume and retry. Changing a count takes effect on Continue; typing
+does not remove saved sources. The tax team reviews which business forms apply. Browser sessions
+have separate mock cases, and stopping the preview clears its temporary
+drafts and files. Live storage and OCR are outside this run.
+
+The initial guided version passed all 20 Account browser flows and 46 intake checks. The two guided
+cases verified four Dashboard resumes each, a blank answer blocked before
+save, and the same receipt ID and sample bytes after changing an answer.
+At 390 × 699 the navigation remained on one row and Continue fit in view
+in both languages. Local p95 was at most 78 ms for changed-answer saves
+(5 English, 6 Swahili) and 75 ms for Resume (4 per language), with zero
+failures. Start and upload each had one observation per language.
+The disposable test host and mock files were removed. The requested
+interactive server remains local for review.
+[Account browser checks](../../docs/output/.tmp/account-browser/run-WfeXOW/review.json)
+· [English wording check](../../docs/output/.tmp/account-guided-intake.jcbFI7/vale.json).
+
+**Integrated side-work questions and Window Light layout.** The November 17
+extension passed all 22 Account browser flows and the 46 intake checks.
+The actual case uses the approved photo scene, radio tiles and panel
+progress. The focused command
+`pnpm test account browser-guided-intake` now runs eight guided
+flows with desktop and phone checks in both languages. After the design
+update, all four passed on unchanged source. Cash work with no 1099 retained
+the saved answers and original W-2 receipt and bytes. Changing side work
+to No cleared its follow-ups, while Not sure retained a review item.
+The final local p95 stayed below 75 ms for changed-answer saves
+(10 per language) and 78 ms for Resume (5 per language), with zero failures.
+The in-app browser also sent and reopened a mock business attachment.
+The first full run completed its behavior checks and flagged a test file
+changed during recording. The subsequent full run and focused run passed.
+Both test hosts and their mock files were removed. The requested loopback
+preview remains available while its process runs.
+[22-flow check](../../docs/output/.tmp/account-browser/run-PHHEdx/review.json)
+· [Design and guided check](../../docs/output/.tmp/account-browser/run-89YJfW/review.json)
+· [Question wording](../../docs/output/.tmp/account-guided-side-work.F16cPz/vale.json)
+· [Attachment wording](../../docs/output/.tmp/account-guided-business-copy.zdYeUx/vale.json).
+
+The later three-file check sent a W-2 and separate synthetic income and
+expense PDFs through the same case. Dashboard Resume and a full page reload
+kept all three receipt IDs, captions, document owners and stored bytes in
+both languages. Exactly three uploads occurred. All four guided flows
+passed. Upload observations were 84–100 ms, with two PDFs per language.
+Warm save p95 stayed below 72 ms (10 per language), and Resume p95 below
+84 ms (6 per language), with zero failures.
+
+On phones the photo now fills the background behind a tinted glass panel.
+The existing reading-glass primitive supplies the solid fallback and reduced
+transparency behavior. Its default filter remains 12 px for other consumers.
+Guided intake selects 8 px on a decorative layer so its full-screen camera
+and review dialogs keep their viewport positioning. Desktop uses the solid
+Window Light panel. Light, dark, one-row navigation, visible Continue and
+reduced-transparency checks passed. The test host, sample PDFs and mock bytes
+were removed. The current preview link appears below.
+[Three receipts and glass checks](../../docs/output/.tmp/account-browser/run-fctRjO/review.json).
+
+**Multiple employers and businesses — November 17.** The bilingual check
+sent two W-2s and separate income and expense PDFs for two businesses. One
+expense upload failed once. Resume kept the first five receipts; retry added
+the sixth without a duplicate. A reload retained the same receipt IDs, source
+IDs and exact sample bytes. Clearing a count, or typing 2 → 3 → 2 before
+Continue, retained the saved names and business answers. Historical receipts
+keep their original source even when its active request is removed. Generated
+captions respect the existing length limit, and the general Add action opens
+supporting documents when named employers already have W-2 buttons.
+All 24 Account recovery flows passed. A final six-flow run also verified
+that employer and business questions highlight Income in the progress row.
+Both runs had no browser errors, unexpected network requests or changed
+consumed source during recording. Final local p95 was at most 76 ms for saves
+(23 per language), 107 ms for Resume (6 per language), and 116 ms for uploads
+(6 per language); retry was 86–90 ms (one per language). These synthetic timings do not verify the public
+site's response target. TypeScript, scoped ESLint and the new English wording
+check passed. Disposable test hosts and their mock files were removed;
+the dated evidence was retained. Ordinary server validation, live storage
+and OCR remain outside this local rehearsal.
+[24-flow recovery check](../../docs/output/.tmp/account-browser/run-faRgAi/review.json)
+· [Final six-flow and count-edit check](../../docs/output/.tmp/account-browser/run-Yx6Utx/review.json)
+· [English wording](../../docs/output/.tmp/account-multiple-income.VzWgEB/vale-counts.json).
+
+**Dependent questions — November 17.** Each person has a stable draft ID,
+name, relationship, birthday or Not sure, months at home or Not sure,
+disability, own support, joint-return and competing-claim answers. Student
+questions apply to the child-like relationships at ages 19–23; unknown ages
+keep the follow-up. Filer-paid support applies to older children and other
+relationships. Disability is asked at every age. Count edits take effect on
+Continue. No and Not sure retain earlier rows while skipping their screens;
+Yes restores their IDs and answers. The native date and number controls,
+existing radio choices, Zod checks, Window Light and mobile glass are reused.
+
+The interview direction follows [IRS Form 13614-C, October 2026](https://www.irs.gov/pub/irs-pdf/f13614c.pdf)
+and [Publication 501, currently the 2025 edition](https://www.irs.gov/publications/p501).
+These mock answers do not establish dependent eligibility. Citizenship and
+residency, income details, secure identifiers and qualified 2026 coverage
+remain before live intake. Native Swahili and qualified tax-language review
+remain separate.
+
+All eight guided flows and 46 intake checks passed, with TypeScript and scoped
+ESLint clean. The two new phone cases verified a child and an adult student,
+mid-question Resume, reload, No → Not sure → Yes, and the same earlier W-2
+receipt and exact bytes without another upload. Unknown birthdays/months
+survived Resume, zero months was accepted and 13 was blocked before save.
+Continue stayed in view without horizontal overflow in 129 observations per
+language at 390 × 699. Warm save p95 was 75.30 ms EN and 72.80 ms SW
+(35 each, zero failures); Resume p95 was 82.67 and 91.14 ms (7 each, zero
+failures). Upload took 93.15 and 94.66 ms, and reload 676.23 and 670.83 ms
+(one each per language). These synthetic timings do not verify the public
+response target or physical phones. The date field's React handler was tested;
+the operating system's date picker was not. Vale flagged only the valid word
+“stepsibling”; it was reviewed and retained. The temporary copy input was
+removed. The [first browser run](../../docs/output/.tmp/account-browser/run-cfNsfS/review.json)
+exposed an invalid test wait on a receipt row;
+the corrected wait and full eight-flow rerun passed on unchanged source.
+
+The disposable dependent test hosts and mock files were removed; unique dated
+evidence is retained. The current combined preview is recorded below.
+[Eight-flow dependent checks](../../docs/output/.tmp/account-browser/run-TuuNa6/review.json)
+· [English question](../../docs/output/.tmp/account-browser/run-TuuNa6/guided-dependent-student-question-en.png)
+· [Swahili question](../../docs/output/.tmp/account-browser/run-TuuNa6/guided-dependent-student-question-sw.png)
+· [English wording](../../docs/output/.tmp/account-dependent-copy-2026-11-17/vale.json).
+
+**1099 uploads — November 17.** The same intake now asks whether the client
+has 1099s to send. Yes collects a count, form type and sender, with a business
+link when named businesses exist and a payment-purpose question for 1099-K.
+Types include NEC, MISC, K, INT, DIV, R, G, SSA-1099, another form and Not sure.
+The form types and [1099-K payment context](https://www.irs.gov/businesses/understanding-your-form-1099-k)
+guide the interview; the tax team reviews the forms alongside other records.
+No amounts are read or totaled. No and Not sure retain draft form IDs and
+received files as history. Hidden forms cannot be uploaded to or retried.
+The existing native controls, Zod, roomy upload dialog and phone camera/review
+are reused. Every file keeps its exact form ID and receipt through retries;
+separate senders do not share an upload identity.
+
+The existing eight guided flows and 46 intake checks passed. The two extended
+dependent cases sent synthetic NEC and K PDFs from different senders, linked
+both to a named business, failed one file once and retried only that file.
+Resume and reload retained both dependent rows, the business answers/link,
+all three receipts and exact stored bytes. Repeating the retry added no
+duplicate. No/Not sure kept receipt history and blocked an inactive retry;
+unchanged answers and transient count edits did not resend saved answers or
+rebuild IDs. The earlier no-business run also passed. TypeScript, scoped lint
+and both English wording checks passed. At 390 × 699, Continue stayed visible
+without horizontal overflow in 288 question observations per language.
+Warm save p95 was 72.47 ms EN / 73.07 ms SW (56 each); Resume p95 95.20 /
+93.79 ms (12 each). The two 1099 upload attempts per language were at most
+99.17 / 95.10 ms, with one planned failure; the one retry took 78.44 / 84.78 ms.
+There were no unexpected failures, browser errors or external requests.
+These local synthetic timings do not verify public performance or physical
+phone/date-picker behavior. Ordinary server persistence and live storage
+remain separate.
+
+The 1099 preview was replaced by the combined Review and send preview below.
+Its older launchers stopped and their disposable apps and mock files were
+removed. Dated evidence is retained.
+[1099s without a named business](../../docs/output/.tmp/account-browser/run-06HLiL/review.json)
+· [Final business-linked 1099 checks](../../docs/output/.tmp/account-browser/run-cllJXD/review.json)
+· [Question wording](../../docs/output/.tmp/1099-upload-copy-2026-11-17/questions-vale.json)
+· [Upload wording](../../docs/output/.tmp/1099-upload-copy-2026-11-17/vale.json).
+
+**Review and send with local saving — November 18.** The same Window Light
+intake now ends with saved answers, received files, missing items and points
+for the tax team to check. Edit answers and Back to documents keep the client
+in the same case. One shared question planner determines applicable answers
+and document requests. Received history remains visible after changing an
+answer. An interrupted upload blocks Send only while its exact source is
+requested; restoring the source restores its retry and blocker.
+
+Send requires a current saved review, complete requested documents, separate
+identity and permission approval, file safety checks and no active interrupted
+upload. The local fixture simulates those checks through tucked-away
+**Practice options**. The confirmation checkbox only confirms the client's
+review. It grants no identity, consent or signing authority. An uncertain Send
+retries the same request, and later edits do not change its saved snapshot.
+Every confirmation is marked `local-rehearsal`; the case stays `DRAFT`.
+No preparer queue, tax filing, live mail, provider storage or OCR is activated.
+
+The connected preview uses the existing native intake handler and a disposable
+local PostgreSQL database for expanded answers and receipt references, with
+mock file storage. Its seeded signed session uses the real session checks;
+sign-in and factor enrollment are simulated. The ordinary application route
+keeps its existing contract. The additive guided tables are an unregistered
+local draft. [Case contract and native checks](src/features/tax-filing-cases/README.md#local-guided-intake-persistence).
+
+From the repository root, keep both queue notice flags `false`. Use the
+existing menu's `account intake` for the 49 unit checks and
+`account browser-guided-intake` for the eight English/Swahili mock flows.
+Set `JAMBO_ACCOUNT_GUIDED_DATABASE=1` on the latter for the connected restart
+check. To open the connected preview, set that flag plus
+`JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW=1` with
+`account browser-intake-recovery`. The direct pinned runner avoids an install:
+
+```sh
+GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false \
+JAMBO_ACCOUNT_GUIDED_DATABASE=1 JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW=1 \
+node_modules/.pnpm/node@runtime+24.22.1/node_modules/node/bin/node \
+apps/web/tests/authentication/run.mjs --web account browser-intake-recovery
+```
+
+**Questionnaire versions · November 18.** Local guided answers can carry
+`questionnaireVersion: 1 | 2`. Missing means version 1 permanently; reading
+an older case neither upgrades it nor rewrites its saved answers. An explicit
+upgrade uses the existing Save with the full saved answer snapshot plus
+version 2. The current case revision, command key, access checks and audit
+write still apply. New saves cannot downgrade version 2, including replacing
+its guided answers with an unversioned object. Exact older retries return
+their original frozen result before that transition check.
+
+Version 2 adds the headless `vehicleUse` question per active business, using
+its existing source ID. An absent answer stays unanswered and blocks a new
+practice confirmation; Yes/No answer it, and Not sure leaves a tax-team
+question. Earlier confirmations remain immutable. The ordinary app and
+version 1 questions are unchanged. No screen or catalog was added for this
+question; rendering waits for the separately owned layout direction. This
+increment uses existing JSONB storage, with no schema or migration change.
+
+The existing `account intake` run passed all 53 checks. The named native
+`intake-db` case, **guided questionnaire versions preserve frozen v1 receipts
+and explicit v2 upgrades across restart**, passed with seven byte-backed files,
+two backend processes, unchanged earlier answers/receipts/confirmation, safe
+old/new command replay, rejected stale/downgrade/unsupported inputs and all
+Yes/No/Not sure answers retained. Twenty local API samples per action had no
+failures: read p95 6.0 ms and save p95 9.0 ms. These are API/IPC timings on
+PostgreSQL 17.11, not browser/public performance; the separate PostgreSQL 18
+migration rehearsal was not rerun. TypeScript, scoped lint and whitespace
+checks passed. [Exact receipt and source hashes](../../docs/output/.tmp/intake-questionnaire-versioning-2026-11-18/checks.json)
+links to the retained [unit output](../../docs/output/.tmp/intake-questionnaire-versioning-2026-11-18/unit.tap)
+and [native output](../../docs/output/.tmp/intake-questionnaire-versioning-2026-11-18/native.tap).
+The disposable database and mock files closed; a superseded passing native
+log was removed after the final run covered the same assertions and recorded
+the database version. The owner preview remains held.
+
+**Rule versions and separate TaxSlayer mappings — November 20, locally verified.**
+Three additive tables now store rule versions, separate mapping versions and
+append-only case selections. Each selection freezes the rule/mapping definitions,
+tax year/scope, exact answers and receipt references. At the November20 checkpoint a legacy case had no
+selection until explicit adoption. The service now supports versions1/2/3; the
+automatic-compatible draft policy below supersedes the old read-only opening policy. Version 1 → 2 leaves
+the new question unanswered. A mapping-only change preserves all customer answers
+and files while advancing the revision and selection together. Existing Save
+cannot silently change the selected questionnaire or jurisdiction scope.
+
+The rule manifest records current question IDs, required document rule IDs and
+review/hold behavior. It activates no new tax coverage, optional evidence or
+alternatives. Future approved behavior still needs reviewed planner/validation
+changes. Only `local-rehearsal` definitions with `mock:` review references and
+`mock.*` target fields are selectable. Real approval and office mappings remain
+pending. That checkpoint preserved the Review/send DTO; the normal mock submission
+increment below now consumes the chosen references. Earlier confirmations remain intact.
+
+The [unregistered SQL draft](migrations/drafts/tax-filing-case-intake-versions.sql)
+matches the [Drizzle schema](src/database/tax-filing-case-intake-versions.ts): 13
+statements, 3 new tables, no changed predecessor table. It is outside the migration
+journal and Drizzle configuration. The populated test applies it only to its
+owned socket database; no retained database, real provider, UI, package or OCR
+change follows. Existing numbered SQL/snapshots/journal and grant recipes remain
+byte-identical. No stage, commit, push or release was made.
+
+Run the new named section through the existing menu:
+
+```sh
+GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false \
+node_modules/.pnpm/node@runtime+24.22.1/node_modules/node/bin/node \
+apps/web/tests/authentication/run.mjs --web account intake-rule-versions
+```
+
+Prerequisites: installed project dependencies and local PostgreSQL tools; no
+provider credentials or environment file. Expected: one passing populated
+migration/upgrade test and confirmed cleanup. It preserves 3 mock files and their
+exact bytes, older answers and confirmation across 3 backend generations; verifies
+an independent mapping update; rejects drafts, unknown policy, wrong scope,
+unsupported versions, stale updates and mismatched mappings; checks readonly
+catalog/append-only history grants and denies locked-session reads/replays.
+Twenty native API samples each measured read p95 **7.27 ms** and exact retry p95
+**5.49 ms**. These are local API/IPC results, not browser/public p95.
+
+All 174 Account unit checks, 16 Account route checks, types and scoped lint passed.
+The full existing `account intake-db` run passed the new case, prior questionnaire
+upgrade and registered0019 route. Two older 0010/C1 checks fail their unchanged
+source-drift guard because separate Staff WIP adds `staff.password_reset_requested`
+to `workspace_event_action_ck`; this work does not change that source or relax the
+guard. [Exact results, source pins and cleanup](../../docs/output/.tmp/intake-rule-versions-2026-11-20/checks.json)
+retain the qualified 3 pass / 2 fail result. All new fixtures/mock roots closed; the
+held upload preview remains untouched.
+
+### Normal intake submissions and staff review
+
+**Compatible question updates — November21.** Editable drafts automatically adopt
+known compatible question updates when opened through Read, Resume or current
+admission. Start preserves its immutable command result; an older acknowledgement
+is followed by an exact-case current read before display. This shared path does
+not depend on a test-account name or grant mock upload/Review authority. Generic
+new drafts start at questionnaire3. An explicitly configured older reviewed mock
+catalogue retains its version until a compatible reviewed replacement exists.
+
+The only automatic schema transition currently implemented is1/2→3. It copies
+all existing answers/source IDs/receipts, leaves new questions unanswered and
+advances the revision/audit/command atomically under current native access and
+case/intake write locks. The opening SHARE transaction ends before that write;
+concurrent opens and lost replies settle on one durable upgrade. A stale Save
+conflicts; an exact old acknowledgement cannot replace a newer admitted draft.
+Dirty local edits remain visible as a conflict for explicit reload. Hidden HOH
+answers survive switching to Single. Old parsers and rule definitions stay frozen:
+future question retirement must remove only new active planner behavior while
+preserving historical answer fields; it is not permission to delete stored data.
+
+A pinned rule requires a reviewed newer same-family/year definition preserving
+its existing question IDs, document rules and review decisions; an existing
+mapping requires the same field semantics/office/provider. Missing or incompatible
+pairs keep the prior selection, not user1's unrelated configuration. Meaning,
+jurisdiction, document requirements and unreviewed TaxSlayer changes never become
+automatic. Catalogue access remains independent of mock custody; retain activation
+configuration through suspension. Questions-on/mock-off retains pin enforcement;
+both-off fails closed for expanded drafts, including outside the mock allowlist.
+Earlier immutable submissions, selected versions and byte-backed receipts stay intact.
+
+Existing checks: `pnpm test account`, `pnpm test account intake-questions`,
+`pnpm test account intake-submissions`, and `pnpm test account browser-guided-intake`
+(from the repository root; installed Node24.22.1 and owned local PostgreSQL18.6,
+no retained database writes by fixtures). Results:181 units,1 questions case and
+4 submission/lock/permission results pass; types/scoped lint pass. Eight EN/SW
+rendered flows/88screenshots pass without errors/external requests/source drift.
+The later test-only additions extend native recovery and do not change render
+code. Twenty current-version local API reads p9514.08ms; this is not public-browser
+or physical-device acceptance. Unique initial fixture/status/join/recovery-input
+failures are retained alongside passing receipts.
+
+Read-only development verification found founder1 automatically advanced49→50,
+questionnaire2→3 while staying Single. Database equality against its49 receipt
+confirms every prior answer and receipt reference; no selected rule or file was
+invented. User1 remains179/MFJ, all three receipt IDs and one immutable submission
+unchanged. No manual record migration, schema/grant/config/provider change, OCR,
+commit, push or deployment. The earlier interrupted10 idle timings remain separate;
+fresh native20 acceptance is pending working controls in this chat.
+[Source, checks, preservation and cleanup](../../docs/output/.tmp/intake-compatible-drafts-2026-11-21/verification.json).
+
+**Single/joint round-trip follow-up — November21, passed.** The existing
+`account intake-questions` case covers Single→MFJ→Single plus exact Read and
+fresh-admission equality:1pass/0fail; scoped lint passes. No product source changed.
+The owner selected Staff's working browser after Journey's supported Browser
+setup remained unavailable. Staff verified founder1 and used exactly two normal
+Saves, reopening the same case after each. Native Review shows Single/California/
+two dependents. Database comparison confirms50→51/MFJ→52/Single, with every
+original answer and receipt reference exact. Founder1 has no uploaded files or
+submissions. The owner then used one normal user1 sign-in; Staff reopened its
+same joint case twice read-only, observed the three receipts (two W-2 pages and
+one supporting file), and confirmed MFJ selected/Save disabled. No user1 Save,
+Send or upload occurred. Final database equality keeps user1 at179, with all
+answers, three IDs, selected rules and immutable submission unchanged.
+
+Two observed Save control round trips1626/1918ms are observations, not p95 or20
+matched samples. Mock storage/noOCR/uncommitted; no new case, account, upload,
+submission, manual data migration, commit/push/deploy. Owned PG container/volume/
+adapter closed; normal8747/ngrok/mockfiles held. Staff released native control,
+leaving the existing tab on user1's saved joint intake.
+[Round-trip evidence and native handoff status](../../docs/output/.tmp/intake-compatible-drafts-2026-11-21/status-switch/verification.json).
+
+
+
+Journey `01a1dcd3-1b1e-7d62-8915-ef478023cc44` owns this increment. The normal
+configured mock case now uses Start → Save → Documents → Review and send. Window
+Chapters, desktop right-hand photography, phone glass and the original navigation
+remain consumed. Uploads use `/api/account/intake/documents`; Review/send uses the
+existing `/api/account/intake`. Both require native Auth, current case ownership
+and exact server-configured case scope. No practice roles, approval controls,
+download operation or OCR are exposed.
+
+A fresh questionnaire-2 case adopts the configured rule/mapping pair atomically
+with its first applicable Save. The original native creation receipt and audit
+prove eligibility. Older/upgraded cases are not silently adopted. Duplicate Save
+and later edits retain that selection. Every Send stores the exact reviewed
+answers/files and an immutable companion containing the selected version IDs and
+full rule/mapping snapshot. Later answers or mapping adoption require a fresh
+review; they do not rewrite earlier submissions. Duplicate requests and repeated
+sends of the same review reuse the saved confirmation. Mock sends leave the case
+in DRAFT and confer no tax filing, signing, identity or custody authority.
+
+File bytes live in a private owned directory outside public assets, with immutable
+request/receipt records. SQL acknowledges each received file before success. GET
+recovers a persisted file whose acknowledgement was interrupted; retrying Page 2
+keeps its original receipt. Inactive-source files remain retained history. A
+currently requested file awaiting acknowledgement blocks Review/send.
+
+Staff use `/staff/work/intake` and `/staff/work/intake/[caseId]` within the existing
+Workspace. A shared protected nonempty list makes Work discoverable to an approved
+reviewer without Support duties. Each read requires current native admission and
+an explicit, unrevoked intake-review grant for that case and membership revision.
+Support permission or an Admin title alone grants no access. This separate review
+permission avoids activating the preparation workflow or requiring a second Admin
+for a mock intake review; it grants no original-file, preparation or signing rights.
+The runtime can only read grants. Private grant/revoke operations take the case
+UPDATE lock first; reads take its SHARE lock and recheck current grants after waits
+and before completion. The summary is read-only. Recovery retains the implemented
+case destination; concealed/stale/wrong-viewer responses cannot restore its data.
+
+Run the existing named checks (installed dependencies/local PostgreSQL tools;
+isolated synthetic database/files only, no provider credentials):
+
+```sh
+GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false \
+node_modules/.pnpm/node@runtime+24.22.1/node_modules/node/bin/node \
+apps/web/tests/authentication/run.mjs --web account intake-submissions
+
+node_modules/.pnpm/node@runtime+24.22.1/node_modules/node/bin/node \
+apps/web/tests/authentication/run.mjs --web staff workspace-intake
+```
+
+Expected: normal HTTP Start/Save/adoption, retained file receipts, interrupted
+Page 2 recovery, three immutable submissions, reopen/retry/edit/mapping isolation,
+and native Staff/request denials. Selected Staff reads also check policy denial
+before membership locking, native expiry after actual membership/case waits and
+after the package query, exact earlier/latest selection, and unchanged saved rows
+and receipts. The active-grant index must reject a duplicate insert. An authorized
+read of malformed stored data must return 503 and leave the saved package exactly
+restored. Query observations distinguish grant reads before the package query
+from nested predicates; they do not impose one statement count on all factors.
+The checked read-batching path observes one combined exact-native/policy
+acquisition and two owning resource-lock statements that exhaust their rows before
+sampling a fresh native clock. The owning membership and Case decoders admit the
+locked domain row before native/policy denial; membership dates keep their schema
+decoders. The grant/package query uses a new statement after the Case wait, and
+its final native/domain guard remains separate and follows projection. Existing
+real membership/Case-wait and final-projection expiry checks remain. One observed
+Case wait also proves the standing lock timeout stays a Workspace 503, with
+unchanged history and a usable connection afterward. These assertions passed
+5/5 on disposable PostgreSQL 17.11. The
+[batch receipt](../../docs/output/.tmp/staff-repair-2026-11-24/read-batching/check/private-final-results.json)
+records the checked source and cleanup; earlier dated results below remain
+historical evidence. The local native test is not browser p95 evidence.
+
+**November 24 verification:** the private native `account intake-submissions` run
+passed 5/5 on disposable PostgreSQL. [Recorded results](../../docs/output/.tmp/staff-repair-2026-11-24/case-read/after-http-correction-1795545159677482000-results.json).
+The later query-reuse candidate also passed 5/5, including the duplicate-grant,
+malformed-package and package-query observations above. Its
+[separate batch receipt](../../docs/output/.tmp/staff-repair-2026-11-24/query-reuse/check/private-final-results.json)
+preserves the earlier result and records disposable-fixture cleanup. Browser
+timing remains unverified by these native service tests.
+Browser timings for this private patch remain unverified.
+
+The Staff section covers EN/SW read-only summary,
+one shared list, navigation/recovery and concealment. The broader Staff Workspace
+section also covers the existing navigation consumers. The existing
+`account browser-guided-intake` checks shared client rendering in Chromium desktop
+and phone viewports using fictional HTTP data; it does not certify Safari or the
+new normal public/Staff browser flow.
+
+**November 20 verification:** the focused native submission test passed with four
+retained files, three immutable reviews, no duplicate sends, atomic initial version
+adoption and grant revocation during an observed case-lock wait. Runtime grant
+writes were denied. Twenty local native API samples each measured staff-read p95
+9.94 ms and exact-Send-retry p95 4.16 ms. Account 174, Account routes 16 and Staff 86
+passed, together with types, scoped lint and whitespace checks. The broader six-case
+native run retained four passes and the two previously documented0010/C1 failures
+from unrelated Staff enum drift; its guard was preserved.
+
+All eight EN/SW guided browser flows and 32 bounded/accessible layout observations
+passed. Desktop Back and Lock now share the existing toolbar grid: at 1440×900,
+Review gains 94 px of reading height; phone rules and the original navbar are
+unchanged. Measured warm browser cohorts with at least 20 samples had maximum p95
+83.91 ms and no failures. These use fictional HTTP data; normal/Staff native
+browser and ngrok performance remain unverified. Both owned browser hosts,
+temporary native databases and mock file roots closed; held previews, the normal
+app and tunnel remain running. Seven superseded logs were removed after keeping
+their corrections in the dated receipt; unique before/after renders remain.
+
+**Development activation completed November20; client browser checks completed, speed target open.**
+The owner approved0022 in Account after reviewing the exact addition. The guarded
+apply now reports23 migration rows/45 public tables and one SELECT/INSERT grant,
+preserving all44 predecessor definitions, row-version aggregates, permissions/
+defaults and queue metadata. Existing0021 had already completed22/44 with six
+limited grants. Do not replay either update or use their strict preservation
+operators as routine checks after native writes.
+[Actual0022 apply](../../docs/output/.tmp/intake-neon-activation-2026-11-20/spouse-permission/neon-apply.log).
+
+Setup added only two source-derived mock catalogs and founder1's current-revision
+case-review grant. User1 has one2026 case across all workflow states; its joint
+status, residence and core case/intake rows stayed unchanged. It created no
+account, case, session, answer, permission decision or native adoption. Native
+user1's native Update questions was verified in that same case. Both accounts retain their earlier
+roles/security setup.
+[Actual setup](../../docs/output/.tmp/intake-neon-activation-2026-11-20/mock-setup-v3.log).
+
+Questionnaire **v3** extends this existing joint case; v1/v2 manifests remain
+unchanged. Native authenticated `upgrade-configured-versions` supplies only
+case/revision/selection/request acknowledgements; the server chooses the configured
+rule/mapping. Missing guided data initializes only within that configured capability,
+with new questions unanswered and the same earlier answers/receipts/case ID. It
+assigns a stable spouse-person ID. Primary and spouse income branches are independent:
+no spouse income means no automatic spouse W-2 request or upload-permission
+prerequisite. Cash work opens income/expense questions even with no 1099. No/Not sure
+joint agreement preserves hidden spouse facts and sends a question to staff rather
+than inventing consent. Upload choice records a plan, not signing authority.
+Final 2026/state eligibility, required evidence and TaxSlayer fields/imports still
+need tax-team/configured-office review. [IRS Publication501](https://www.irs.gov/publications/p501)
+is currently the 2025 edition; do not claim the mock questions are approved 2026 rules.
+
+The mock spouse-upload permission is the **separately approved, registered and
+applied0022 increment**, beyond the earlier six-table approval. It adds one append-only table
+with five statements/four FKs; all 44 predecessor definitions are unchanged. Installed
+runtime rights are exactly SELECT/INSERT on that table, with no UPDATE/DELETE or
+PUBLIC rights. The generated SQL candidate SHA256 is
+`086f5d68538e308c8ba2063e3398742aa4586c813f3d40b7a500bcb82c607012`.
+[Candidate](../../docs/output/.tmp/intake-neon-activation-2026-11-20/permission-registration-proof.json) ·
+[Local official-migrator recovery proof](../../docs/output/.tmp/intake-neon-activation-2026-11-20/spouse-permission/operator-rehearsal.json).
+Its native Admin mutation requires the separate current case-review grant and
+checks revision/person binding; a later name change invalidates old permission.
+The same native case UPDATE transaction spans current permission, byte custody,
+receipt and final admission. Revocation blocks upload/retry/Send while earlier
+indexed receipts remain visible. Admin can see a bounded pending permission
+request before the first Send, avoiding a circular dependency on submission.
+This is explicitly simulated permission; real spouse-account linking/self-upload,
+identity approval, signing, original-file custody and live tax operations remain
+separate. The UI does not enable a fake spouse self-upload action.
+
+**Recovery contract.** Temporarily disabling either guided/mock capability retains
+the configured case-ID allowlist and makes those cases unavailable before read,
+Save/replay, exact/preferred/generic open or create/resume. It must not expose the
+basic editor over retained expanded answers. Re-enable restores access and the
+same pending Save identity. Keep the exact allowlist through that operation;
+removing it or serving an older source version is not certified recovery. Other
+accounts keep their normal default-off behavior. Do not claim restoring old app
+source against a shared upgraded draft is safe without a matching guard.
+
+The normal app now runs with complete guided/mock settings in the existing
+private development file. Database/Auth/origin/tunnel stayed unchanged; both
+shared alerts are false. After the controlled restart, Next dev PID25643 serves localhost3000 with no timer.
+Anonymous Intake/Staff page checks return200; data APIs return401/no private data
+and private no-store. [Source, compiled-route and flag pins](../../docs/output/.tmp/intake-neon-activation-2026-11-20/serving-pins-v3.json)
+record the pre-browser64 source/dependency files and20 compiled routes. Journey
+completed the single supported native user1 browser cohort; the later preview
+fix and its measured source are recorded below. Journey retains the setup/config/
+server writer. Anonymous HTTP alone does not prove signed-in behavior.
+
+[Client test link](https://nondistortive-aleah-unsafely.ngrok-free.dev/en/dashboard) ·
+[Staff Work](https://nondistortive-aleah-unsafely.ngrok-free.dev/en/staff/work).
+Keep active mock receipts/private settings backup and all current recovery inputs.
+Never expose private fixture bridges or fabricate a native account/session.
+Mock files, no OCR, no commit/push/deploy and no Case/VPS contact.
+
+**November 20 MFJ checkpoint:** same-case upgrade/reopen, Page 2 retry, native
+spouse permission and on/off/on recovery passed in the existing named submission
+section (2/2). The owning Account suite passed 179, Staff Workspace 88, API routes 16,
+older-case rule versioning 1 and runtime grant-shape 1. Final Web types and 38-file
+scoped lint passed. Existing EN/SW Chromium guide run passed 8 flows / 80 screenshots /
+34 stable Review layouts, with source unchanged;27 warm cohorts had at least 20
+samples and maximum p95 83.13 ms. This uses fictional HTTP data. Local native API
+20 samples/action measured staff read 30.08 ms and exact Send retry 18.48 ms p95; normal
+public Neon/browser timings remain open. The cold dev first entry and cohorts below
+20 samples are not warm p95 acceptance. Native spouse self-linking, final 2026
+tax-team approval and real TaxSlayer configuration remain open.
+
+[Current proof, cleanup and limits](../../docs/output/.tmp/intake-neon-activation-2026-11-20/verification-v3.json) ·
+[Exact source/dependency pins](../../docs/output/.tmp/intake-neon-activation-2026-11-20/source-pins-v3.json).
+Owned container, temporary test databases/mock roots and browser hosts were closed;
+four redundant logs were removed after retaining their corrections. One unused
+preflight-only frozen copy was removed; all actual/rehearsal baseline-bound
+recovery inputs and unique proofs/checkpoints remain held. Installed case-mailbox
+prerequisite build remains available for normal app/type resolution. Main app,
+ngrok and held previews are preserved. The normal server and active mock storage
+stay running/retained. No commit, push, deployment or live documents/OCR.
+
+**Native client browser and file-preview correction — November20.** Journey
+verified user1 through the ordinary account screen and used the existing joint
+case. This synthetic one-wage-earner return has one W-2 employer, no dependents
+and no spouse income; it does not establish spouse self-upload acceptance.
+Page1 and a support PDF survived the normal-server restart unchanged. The outage
+concealed private content and cleared the unsent selection; choosing Page2 again
+saved exactly one new receipt. This was a failure before custody, not a public
+lost-acknowledgement replay. Double-clicking Send produced one confirmation and
+one database submission. Twenty later native saves left its stored submission
+and rule/mapping snapshot fingerprints unchanged; the fake spouse name was
+restored. All three receipts remained after reopening.
+
+At360×640, the original navbar covered the phone preview's heading and context.
+Both upload dialogs now reuse `DialogContent.container` under the admitted
+`.account-content`, outside the clipped Window Chapters scene. The shared navbar
+is unchanged. Photos show the image and guidance; PDFs show the filename and
+Open PDF link, without an embedded PDF renderer. The existing
+`pnpm test account browser-guided-intake` now checks loaded images, visible
+heading/context/actions, viewport shading, stacking and stable checklist
+geometry before any helper scroll. All8 EN/SW flows passed,80 screenshots,
+zero errors/external requests/source changes. Web types and scoped lint passed.
+[Browser regression](../../docs/output/.tmp/account-browser/run-ko2A63/review.json) ·
+[Native result and limits](../../docs/output/.tmp/journey-ngrok-v3-2026-11-20/browser-verification.json).
+
+Public click-to-observed-readiness timings use in-app Chromium, English/light,
+default cache, no network/CPU throttle, source fixed before the later separately
+approved Auth copy window. Transfers, picker, cold compile and outage are excluded.
+Each row has20 attempts; these **miss the2-second target**.
+
+| Public action/profile | Failures | Median / nearest-rank p95 / max, ms |
+| --- | ---: | ---: |
+| Review refresh,1440×900 | 0 |2050 /2578 /2999 |
+| Review refresh,390×699 | 2 timeouts |2050.5 /15287 /61287 |
+| Resume to usable documents and3 receipts,390×699 | 0 |6646 /7808 /7874 |
+| Confirmed Save,390×699 | 0 |2331.5 /2877 /2885 |
+
+The two phone Review automation waits have no proven cause; they remain failures
+in the reported cohort. Five earlier Resume probes waited for the wrong screen
+and are preserved but excluded; Resume correctly opens Documents. Desktop
+Resume/Save p95, real Safari/Android, slow networks and physical older phones
+remain unverified. Exact Send replay/lost-acknowledgement proof remains in the
+separate native suite. The measured improvement below retains authorization
+checks and this original baseline, including failures.
+[Raw samples](../../docs/output/.tmp/journey-ngrok-v3-2026-11-20/public-timings.json) ·
+[Measured source](../../docs/output/.tmp/journey-ngrok-v3-2026-11-20/serving-pins-preview-fixed.json).
+Completed fixtures closed and their temporary app was removed. Native browser
+work is released; viewport override reset. Keep the normal server, active mock
+files, recovery inputs, synthetic source files and unique screenshots/receipts.
+
+**Resume, Save and Review performance — November20–21; target verified.**
+Normal Resume reuses one complete admitted document projection, bound to the exact
+viewer/case/revision and consumed once. Concealment, changes, oversized responses
+and interrupted receipts invalidate it. Standalone Documents GET uses one admitted
+read; pending receipt recovery runs only after that read releases its SHARE lock.
+Core/guided answers share one locked read. The trusted mock capability composes
+eligibility into fresh access checks; only a successfully checked same-context
+read skips duplicate queries, while custom hooks keep the full path.
+
+Save joins selected rules into its locked read and uses CAS-RETURNING-dependent
+core/guidance/audit/command writes for established pinned drafts. Failed CAS
+creates no companions; schema decoders restore raw timestamps. Initial saves,
+adoption and supplied hooks keep the original path. Basic joint classification
+retains an empty immutable companion for exact replay, preserving saved history.
+Review joins bounded rule/history reads and reuses validated selection. Spouse
+permission reads remain for current requirements or retained spouse files. Send
+and upload custody retain their independent checks. Final guards run after result
+projection. Timeout configuration remains a separate statement: the attempted
+config/user-lock batch could not replace an already armed shorter statement timer.
+Its failed result is retained; the fixture now isolates the actual Intake lock.
+
+The default Account initial guard combines protected facts and a post-policy
+clock. Exact passkey waits retain a later clock; every subsequent `readStatus`
+and `assertCurrent` remains fresh. Generic/custom selectors are unchanged.
+Auth's existing resource-policy run passed52 cases plus parent (53 results), with
+27 observed waits and both Lock-now/protected-write orderings. The later Account
+activity pass retained its fresh completion check and full
+reinspection after proof/policy changes;61 native results passed. No policy
+threshold, client, environment, schema, grant or dependency change was made.
+
+Each row below has20 attempts per flow and zero failures. Median/p95/max and all
+outliers remain in its linked raw evidence. Desktop uses1440×900, phone390×699,
+in-app Chromium/EN/light/default cache, without CPU/network throttle. Endpoints
+remain Resume→usable Documents with3 exact receipts; Save→server-acknowledged
+saved state; Review→current nonbusy review. Typing, picker/transfers, sign-in, cold
+compilation and deliberate outage are separate. Baseline Resume/Save clocks were
+monotonic; baseline Review clock was unrecorded. These are not physical
+Safari/Android or slow-device acceptance; desktop Resume/Save remain unmeasured.
+
+| Measured phase | Desktop Review p95 | Phone Review p95 | Phone Resume p95 | Phone Save p95 |
+| --- | ---: | ---: | ---: | ---: |
+| [First improvement](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings.json) |2353ms |2428ms |2382ms |2560ms |
+| [Domain queries/writes](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-target.json) |1532ms |1717ms |2070ms |2154ms |
+| [Default initial guard](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-guard.json) |1312ms |1438ms |2051ms |2157ms |
+| [Activity queries](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-activity.json) |1924ms |1222ms |2475ms |2151ms |
+
+In the fourth historical cohort Review met its targets, while Resume/Save still
+missed. That run retained its5.186s Resume maximum and all other valid slower
+attempts. No measured attempts were dropped. Five original wrong-screen Resume
+probes remain disclosed with the original baseline. Across these phases the same
+3 receipts and original immutable submission/version fingerprints remain;20
+confirmed saves per phase advanced revisions59→79→99→119→139, restoring the original
+fake spouse name each time. No new Send. The second/third90 source/settings pins
+match; fourth adds seven asset hashes, all unchanged. The first70/71 match has
+one separately recorded non-serving `run.mjs` drift; serving inputs were stable.
+
+Combined final checks for each later phase passed181 Account checks, full Web
+types, scoped lint and8 EN/SW browser flows/80 screenshots with no errors or
+source changes. Native7pass/2known0010/C1 Staff-event enum drift; fast Save
+veto/expiry/retry and actual5s user-lock409 proof pass. The earlier first phase
+had5 native passes with those same2 failures. No schema assertion was relaxed.
+Owned local databases/container volumes/relays and isolated browser apps are
+removed. Historical measured PID25643 is retained in those receipts; keep the
+current normal app/ngrok, active mock files, recovery inputs and unique
+logs/screenshots/manifests. No commit, push or deployment.
+[Checks, source, preservation and cleanup](../../docs/output/.tmp/intake-response-time-2026-11-20/verification.json).
+
+**60-second pool comparison — November21; all four p95 targets met.**
+The existing private trace measured one heartbeat's new checkout708.152ms versus
+reused0.519ms, with SQL phases83–89ms. This identifies reconnection overhead for
+that request, not the full earlier5.186s Resume. The shared pool now explicitly
+uses `idleTimeoutMillis:60_000`; max10,5s connect timeout, TLS/channel binding,
+singleton and error handling remain. Idle sockets may stay50s longer; no minimum,
+keepalive query, provider/autosuspend or environment change. See
+[Neon's long-running app guidance](https://neon.com/blog/using-neons-auto-suspend-with-long-running-applications).
+
+After the interruption, the owner restored Browser and completed native user1
+sign-in. Journey reused the same tab through the supported Browser SDK. A new
+10s control and60s candidate used the same SDK,390×699 phone viewport, full
+monotonic endpoints and default cache. Each cell has20 attempts and zero failures.
+
+| Current measurement | 10s control p50 / p95 / max, ms | 60s candidate p50 / p95 / max, ms |
+| --- | ---: | ---: |
+| Phone Resume |1335 /2150 /6464 |1325 /1541 /5173 |
+| Phone Save |1443 /1967 /1973 |1437.5 /1537 /2067 |
+| Phone Review refresh |No fresh SDK control |1224.5 /1234 /2255 |
+| Desktop Review refresh,1440×900 |No fresh SDK control |1228 /1241 /1337 |
+
+All80 candidate attempts remain, including the5.173s Resume,2.067s Save and2.255s
+phone Review maxima. Nearest-rank p95 is the19th sorted value for20 attempts;
+passing does not mean every request is below2s. Historical CUA observations remain
+separate because controller-overhead equality is unproved. No physical Safari/
+Android, slow-device/network or desktop Resume/Save acceptance is claimed.
+
+Actual Resume idle was67.407s control/67.409s candidate, beyond both idle limits;
+it cannot establish60s retention as the cause of improvement. Save's pause was
+45.002/45.003s, inside the retention window. Its extra after11 pause was an
+inferred32.026s control versus measured42.027s candidate. The inferred gap includes
+intervening typing/preparation, so the schedule is not exactly matched and a
+strict pool-only causal improvement is not claimed. No scheduled outlier was
+excluded. A separate67.410s expiry diagnostic observed pool0/idle0, a new517.535ms
+checkout and native Resume2089ms, confirming idle drain; it is not a cohort row.
+
+The91 critical source paths, seven assets and settings match before/after.
+The reversible control changed only the pool option; the final source is60s.
+Native durable saves advanced the same case139→159→179; original fake spouse name,
+three exact receipt IDs and the sole immutable submission/version fingerprints
+are preserved. No new Send. Current normal next dev PID87754/session64019 remains
+on localhost3000 behind the existing ngrok tunnel, without a timer.
+
+Account181/types/lint pass for the option. Existing `neon-release auth-runtime`
+had1 pass and2 fixture refusals before source execution
+(`DISPOSABLE_CASE_CURRENT_SCHEMA_NOT_MIGRATED`); no assertion was relaxed. Earlier
+native7pass/2known Staff-schema failures, Auth61 and8 EN/SW browser flows remain
+separate checked evidence. The client debounce proposal was not applied. Owned
+fixtures/trace arm are removed, viewport override reset and the timing/source
+lease released. Keep normal app/ngrok, active mock files and unique evidence.
+Mock storage, no OCR, uncommitted; no push or deployment. Neon suspension/cost
+behavior is not certified.
+[Control samples](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-sdk-baseline.json) ·
+[Candidate samples](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-pool.json) ·
+[Statistics and qualifications](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timing-pool-summary.json) ·
+[Final source](../../docs/output/.tmp/intake-response-time-2026-11-20/source-pins-pool-after-timing.json) ·
+[Checks and preservation](../../docs/output/.tmp/intake-response-time-2026-11-20/verification.json).
+
+**Compact slideshow follow-up — separate from the first measured freeze.**
+Play/Pause reuses the existing44×44 icon-button variant and unchanged EN/SW
+accessible labels/native hints. Icons are16/18px;2px gaps replace the former
+spread. Mobile photo-band padding is now60px: previously100px on taller phones and64px
+on shorter phones, returning40px/4px to the form. Desktop right-hand photo and
+original navbar remain.
+In-app Chromium390×844,390×699 and1440×900 checks preserved receipts/confirmation and
+verified Play/Pause/previous/next. All8 EN/SW browser flows/80 screenshots and
+scoped lint passed. No copy, data, permissions or packages changed.
+[Layout and read receipt](../../docs/output/.tmp/intake-response-time-2026-11-20/compact-controls-layout.json).
+
+**Idle Resume follow-up — November22, twenty post-sequencing checks complete; p95 missed.**
+The protected read overlaps known-case route navigation; Start and the chooser
+keep their previous sequence. The current viewer/session/sign-in/policy-kind and
+route epoch bind the one-use result, with guarded recovery and explicit Retry.
+The earlier warm p95 comparison above remains a different measured profile.
+The Desktop update interrupted the older SDK run after ten attempts; its exact
+rows remain in `public-timings-post-idle-handoff.json`, including the
+4981/4632/5697ms opens. It is not a completed twenty-attempt baseline.
+
+After the panel, compatibility and Staff changes, the first completed CUA cohort
+recorded p50 2093.668ms/p95 2318.393ms/max2363.148ms,20 opens/0failures. Its
+78.005–162.969s idle intervals, three excluded preflight observations and exact
+source/data evidence remain in the linked historical summary. It is not the
+interrupted ten-row SDK run.
+
+The next checked change sequences genuinely triggered routine renewal after its
+exact protected Resume read. Repeated input coalesces; warning/deadline renewal,
+Keep working, Lock now, current bindings and server guards retain priority.
+The existing portalled document composer also receives validation focus within
+its mounted scope; the original focus/ARIA assertions remain. Account181,
+Dashboard34, types/seven-path lint, joint3flows and guided8flows/88screenshots pass.
+
+Staff's one working browser then verified user1 through Client My account,
+reloaded Dashboard and ran twenty more individually post-idle Resumes. User1
+received no Staff role or access. The CUA profile remains390×699, English/light,
+default cache and no throttling. Actual idle intervals were79.002–109.099s,
+all above the declared67.409seconds, with one excluded warmup.
+The full host-monotonic clock includes all post-idle browser/actionability work
+through the usable saved checklist and all three exact receipt/version pairs.
+The fixed click/readiness limits were30seconds each; all scheduled attempts remain.
+
+| Last completed locator-based post-idle Resume | Result |
+| --- | ---: |
+| Attempts / failed opens | 20 / 0 |
+| p50 | 2174.510ms |
+| p95, nearest-rank19th of20 | 2337.690ms |
+| Maximum | 2409.146ms |
+| Attempts below2000ms | 4 of20 |
+
+The strict p95 below2000ms target is **missed**. These full-host CUA observations
+include control and AX/DOM checking overhead; they do not isolate server latency,
+prove a cause, represent a physical phone or form a matched comparison with the
+historical SDK. The same eight native calls/full clock/end predicates remain;
+host-only phase timestamps add no browser calls. P95 is19.297ms higher than the
+first CUA cohort, so no measured p95 improvement is claimed.
+
+The separate2206.813ms confirmation capture proves Intake captured work ends
+106.788ms before heartbeat capture begins. Heartbeat has no route-entry context;
+this does not establish exact HTTP dispatch. A new connection checkout took
+662.082ms. Two later Dashboard traces have unverified origin. The earlier
+15408.720ms click-return tail remains unattributed; all diagnostic rows and
+already-ready observations remain separate and are never subtracted.
+
+Current108source/sevenasset/settings/driver/protocol hashes match before/after;
+the old ten-row file is byte-identical. A final read-only Neon comparison keeps
+the same joint case at179 with exact answers, three receipts and the sole prior
+immutable submission/version fingerprints. An initial local comparison rejected
+object key order only; parsed field values match without another database read.
+No source, pool, policy, settings or runtime change occurred during this cohort.
+The private trace is unarmed;
+normal app8747/ngrok/mock files and the existing user1 tab remain. Staff reset its
+viewport and released native calls; no new fixture or proven duplicate was
+created. Unique evidence/canonical drivers remain. Journey's work is uncommitted,
+with no OCR, Save, Send, upload, push or deployment. The speed objective remains
+active. After Monorepo's private checks/explicit CPU return and exact source lease,
+the single existing pool idle option changed60s→180s. Account181/types/lint pass;
+normal app restarted8747→44363 with unchanged settings. The new108+7manifest
+differs only in database.ts. The expiry probe observed a new606.340ms checkout after237.799s idle; full
+15373.707ms remains. The corrected reuse probe observed0.170/0.238ms checkouts
+after91.817s idle and a1238.691ms handler, but its full15397.110ms remains too.
+All15s warmups/profile failure and the earlier expired2016.575ms confirmation
+are preserved. Both private captures are unarmed. A separately declared native-pointer
+diagnostic reached the same endpoint in1599.757ms after92.777s idle, including
+all16AX/DOM/normal-scroll/input/readiness calls; normal post-read renewal is
+observed. This new observation method is not a matched-old8-call/app-speedup
+claim or p95. All old spans remain. The first native-pointer20 retained18opens
+and two preactivation observer failures (viewport mismatch and focused-element
+prose counted as a second AX root); its completion p95/max2540.149ms remains a
+miss. Failed guard durations are not completion timings.
+
+**Corrected post-idle Resume acceptance — November23.** A separately frozen
+temporary controller counts only numbered AX roots and establishes the declared
+viewport inside the full measured clock. All20fresh attempts passed after
+67.419–97.085seconds actual idle: median **1562.510ms**, nearest-rank p95
+**1791.862ms**, maximum **1944.126ms**, **0failures**. Every attempt includes all
+17browser API calls and verifies the saved, visible, nonbusy exact-case view and
+three receipt/version pairs. No warmup, trace arm or extra observation pass was
+added. This current390×699/EN/light native-browser profile meets the below2s
+target; it is not a physical-phone test or a matched-old-controller/app-only
+speedup claim.
+
+Before/after read-only case179, all answers/three receipts/one immutable package,
+108source/seven assets, both settings and actual serverPID46528 match. The older
+44363 launcher qualification remains in the prior receipt. Application guards,
+locks and Window Chapters remain intact; mock storage/no OCR, no Save/Send/upload,
+Journey source uncommitted and no push/deploy. Viewport cleanup and actual resource
+return are complete; the next work slot belongs to the separately approved W-2
+batch. Sockets can remain up to120s longer; billing/suspension remain unmeasured.
+[Current result and preservation](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timing-post-idle-native-pointer-viewport-summary.json) ·
+[All20raw rows](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timings-post-idle-native-pointer-viewport.json) ·
+[After-source proof](../../docs/output/.tmp/intake-response-time-2026-11-20/source-pins-idle-native-pointer-viewport-after.json) ·
+[Retained failed20](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timing-post-idle-native-pointer-summary.json) ·
+[Historical locator cohort](../../docs/output/.tmp/intake-response-time-2026-11-20/public-timing-post-idle-sequenced-summary.json) ·
+[Source checks and retained diagnostics](../../docs/output/.tmp/intake-response-time-2026-11-20/idle-retention-verification.json).
+
+**Question-panel loading correction — November21, locally verified.**
+Questions keep the Window Chapters panel/photo while saving, with a labelled
+in-card progress layer and disabled controls. Access checks remove private
+children and retain only the public scene/neutral panel/progress; no stale answers,
+files or private previews remain exposed. Configured questions-only no longer
+falls back to the old four-field skeleton. Pending width matches active80rem;
+measured scene/card/meta geometry is retained, short question panels use available
+viewport height, and headings/buttons reserve stable positions. The last loaded
+public photo remains until the next chapter image loads. Original navigation,
+desktop right photo/mobile glass, fonts/tokens and reduced-motion behavior remain.
+
+For joint practice-file validation, `pnpm test account browser-joint-validation`
+runs the existing joint upload review alone; `browser-intake-recovery` retains it
+in the full recovery sequence. Both use the same synthetic fixture and current
+focus/validation/receipt assertions, with installed Node/Chromium and a private
+local listener; neither changes retained accounts or files.
+
+The focused existing-menu check is `pnpm test account browser-intake-loading`
+(actual CLI: `node tests/authentication/run.mjs --web account browser-intake-loading`
+from `apps/web`). It needs installed Node/Chromium and a temporary local listener;
+uses synthetic HTTP/mock files, no retained account/Neon/live service. It runs EN/SW
+at1440×900 and390×699, deliberately holding Save and real hidden-tab readmission.
+It checks exact panel geometry, disabled controls, native indeterminate progress,
+private DOM absence and shifts including recent user input. The held request is
+excluded from warm timing samples. Full uploads/receipts/photo controls still use
+`pnpm test account browser-guided-intake`; no maintained suite or fixture was added.
+
+Focused result `account-browser/run-D8zCQx/review.json`:2flows/16screenshots pass,
+no errors/external requests/drift. Readmission shifts are zero; ordinary Save
+shift totals are below0.001 (including recent input). Initial render failures
+exposed the78px phone card growth, heading movement and Swahili saving-button
+width change; their unique logs/screenshots remain in the existing response-time
+record. Full regression `account-browser/run-zBLzAl/review.json` passes8flows/
+88screenshots with no errors/external requests/source drift. Final Account181,
+full types and scoped lint pass. The same native case remains179 with identical
+core and prior submission metadata; no Save or Send occurred in this run.
+Owned temporary apps/fixtures are closed; one duplicate photo-candidate source
+was removed after exact equality, retaining its patch and metadata. Normal
+app/ngrok/mock files remain. [Current verification](../../docs/output/.tmp/intake-response-time-2026-11-20/panel-stability-verification.json)
+records108 current source pins/seven assets, earlier failures and the native
+Browser-service blocker. Its inventory correction adds the edited loading
+component already present in tested changed-path hashes; historical107-path
+receipts remain unchanged.
+No native p95/physical Safari or
+Android acceptance is inferred from these synthetic Chromium checks.
+
+Design read receipt: actual pinned Taste PROJECT/GPT/redesign and language
+instructions reviewed against operational scope. Existing Window Chapters takes
+precedence over marketing randomization, hero/motion quotas or new dependencies.
+Native progress and existing Tailwind positioning/sizing/motion utilities are used;
+selected existing EN/SW loading labels are reused, with two English Vale segments
+passing. Swahili/native-language readiness is not newly certified.
+
+#### Case reuse and file changes
+
+The owner selected one ordinary individual filing case per account/tax year.
+Normal Start serializes creation on the account, resumes its existing draft and
+does not create another case after an earlier same-year case has left DRAFT.
+Existing duplicate records are preserved for explicit selection, not merged or
+deleted. Synthetic fixtures may deliberately contain multiple cases; there is no
+public duplicate-case override. This does not add a uniqueness index to the frozen
+case table or change the separate, currently unmounted Case creation service.
+
+File removal is a core intake flow to implement separately from this migration:
+
+| Situation | Recommended behavior |
+| --- | --- |
+| Wrong choice before uploading | Cancel or choose another file; release the unsent preview. |
+| Duplicate, wrong year/person or wrong page already received | Remove from the current editable draft with confirmation and an attributable record. Offer undo while permitted. |
+| Blurry file or corrected Page 2 | Replace only that file/page with a new immutable version; preserve other receipts and the earlier version history. |
+| Required file removed | Reopen the missing checklist item and block Send until its replacement or an authorized alternative satisfies it. Client removal never marks a requirement not applicable. |
+| File used in an earlier sent review | Preserve that review's exact file references; current draft changes require another review/send. File-byte access still needs current independent authorization. |
+| Permanent disposal or a privacy concern | Use a separately authorized retention/hold and deletion process; do not make a draft Remove button a permanent purge. |
+
+Removal needs a durable withdrawn-file/action record and revision-safe,
+idempotent commands. GET recovery and Page 2 retries must respect that record so
+reopening cannot resurrect a removed upload. Test removal during an upload/retry,
+two tabs, a stale save, undo, replaced pages, changed spouse permission and the
+earlier submitted snapshot. Wrong-person material also needs controlled access
+restriction, not only hiding its card. The existing mock API has no received-file
+removal/purge operation; receipts remain append-only today. DOC-008/010/012 and
+the architecture custody/holds policy own the standing requirements. Exact firm
+retention periods and post-review client editing require the tax/security team's
+approval; [IRS recordkeeping guidance](https://www.irs.gov/businesses/small-businesses-self-employed/how-long-should-i-keep-records)
+does not justify one universal automatic deletion period.
+
+Run the existing unit menu with `account intake`. The named native case can
+be selected without running the separate PostgreSQL 18 rehearsal:
+
+```sh
+GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false \
+JAMBO_TEST_SECTION=intake-db \
+node_modules/.pnpm/node@runtime+24.22.1/node_modules/node/bin/node --test \
+--test-name-pattern='guided questionnaire versions preserve frozen v1 receipts and explicit v2 upgrades across restart' \
+apps/web/tests/browser/account.test.mjs
+```
+
+Prerequisites are the installed project dependencies and local PostgreSQL
+server tools; the check uses only its own socket database and sample files.
+Expected: one passing test and confirmed cleanup. No provider credentials or
+retained database is needed.
+
+The retained preview is **http://localhost:59058/en/dashboard**, launcher PID
+99037, owned by Journey chat `01a1dcd3-1b1e-7d62-8915-ef478023cc44`.
+Choose **Resume draft**, then **Review and send**. It starts with two made-up
+dependents and five sample files: a W-2, business income and expense records,
+and two 1099s. Permissions and file checks start pending. Expand Practice
+options in Review to simulate their completion, then confirm and Send.
+The preview was restarted on November 18. New uploads need
+fresh checks. App/backend restarts retain records while the fixture lives;
+relaunching starts a new sample case. Stopping its launcher removes the
+disposable database and files.
+
+**Local preview session repair · November 18.** Its private bridge now sends
+status, activity and Lock now to the existing native session services. Active
+use renews the real idle deadline; stale activity cannot renew it. The normal
+15-minute inactivity lock and eight-hour absolute limit remain. The launcher
+has no short review timer and remains running at the owner's request.
+Native checks passed [before](../../docs/output/.tmp/account-browser/run-bgAFjd/review.json)
+and [after](../../docs/output/.tmp/account-browser/run-MrqGmC/review.json) a real
+app/backend restart: renewal advanced only the idle deadline, Lock now blocked
+Intake and mock files, and all five receipts remained. Twenty samples per flow
+had zero failures: p95 Save 23.3 ms, reopen 704.2 ms, Review 35.4 ms and Send
+38.2 ms. Syntax and scoped lint passed. The in-app browser opened Documents
+and Review with five files. These are local synthetic results, not public or
+physical-phone verification. Production source and timing were unchanged.
+The [restart proof](../../docs/output/.tmp/account-browser/native-guided-database-4TvF45/restart-proof.json)
+records completed fixture cleanup. Earlier diagnostic runs `run-RzHCGm`,
+`run-rEUdLz` and `run-HajsdS` remain as unique failure evidence; they exposed a
+duplicate JSON response header in the new fixture bridge, corrected before
+the passing run. All their hosts and temporary apps were removed. Previous
+preview launchers 86506/97916 stopped cleanly and their temporary apps were
+removed. Only preview 99037 and its sample records remain intentionally held.
+
+All eight mock browser flows and 49 unit checks passed. Missing income and
+active failed uploads blocked Send; source removal/restoration retained files.
+Reopen, reload and an explicit lost-response retry kept four exact receipts
+and one confirmation per unchanged review in both languages. The connected
+check then restarted both Next and the native backend, retaining the household,
+dependent, employer, business and 1099 answers and all five file references.
+Stale saves were denied, and lost acknowledgements added no duplicate command.
+Its additional source-removal check passed through the real handler and UI.
+Twenty warm samples per flow had zero failures: p95 Save **20.9 ms**,
+reopen **701.7 ms**, Review **39.9 ms**, confirmed Send **26.5 ms**.
+These local Chromium measurements satisfy the local two-second target;
+public performance, physical phones and native-language acceptance remain
+unverified. Web TypeScript, scoped ESLint and 71 English copy segments passed.
+Native Swahili and qualified tax-language review remain separate.
+
+The first mock attempt needed a wait for the remounted upload button; its
+corrected rerun passed. Earlier native attempts corrected test-bridge header
+and reload assumptions. Those unique receipts remain with their owners.
+All completed test hosts and their files were removed. Older preview launchers
+47685 and 72339 stopped; their apps, mock roots and the proven empty root were
+removed. Only the requested preview remains. No packages, index, commit, push,
+deployment or retained Neon data changed in this workstream.
+[Eight mock flows](../../docs/output/.tmp/account-browser/run-nnE3yJ/review.json) ·
+[Native before restart](../../docs/output/.tmp/account-browser/run-erRrvi/review.json) ·
+[Native after restart](../../docs/output/.tmp/account-browser/run-gZVqtO/review.json) ·
+[Process restart and cleanup](../../docs/output/.tmp/account-browser/native-guided-database-hxtq9k/restart-proof.json) ·
+[English wording](../../docs/output/.tmp/intake-review-copy-2026-11-17/vale.json).
+
+**Compact Documents and Review — November 18.** Fully received document
+sets now share one closed **Received files** section; a W-2 requires the whole
+form or both pages. Missing and failed requests remain visible, with the same
+Add and Retry actions. Receipt details and older files remain available inside.
+Review starts with Household, Income, Files and tax-team summaries. Answers
+expand by person or source. Missing files appear above these summaries;
+pending checks and active failures remain visible. Waiting explanations and
+completed checks expand separately. The initial alongside/stacked Send panels
+are superseded by the stable workspace below. The questionnaire retains its
+approved photo/glass, navigation and comfortable 44 px controls. Native disclosures and the existing button wrapper
+supply the interactions; no package, backend or contract change was needed.
+
+The existing eight English/Swahili flows passed at 1440 × 1000 and 390 × 699.
+The four closed summary cards occupied 302–343 px; the initial phone Review,
+including a missing income request, was 968–1080 px. Expanded details can scroll.
+Twenty warm disclosures per language had zero failures and p95 48.6/50.4 ms.
+Keyboard focus, the confirmation checkbox and an uncertain Send intent survived
+expansion without extra reads or saves. Reopen/retry retained the earlier
+receipts and confirmations. The connected run then restarted Next and its
+native backend, preserving five exact references and all answers. Twenty
+samples per flow had zero failures: Save 21.2 ms, reopen 683.9 ms, Review
+34.3 ms and confirmed Send 38.5 ms at p95. These local Chromium results remain
+separate from physical-phone, public-site and native-language acceptance.
+Web types, scoped lint, 84 English catalog segments and the fixture copy check
+passed. Swahili was reviewed in context; qualified/native acceptance is pending.
+
+Earlier keyboard probes used an incomplete Enter event and a platform-specific
+native key code. The corrected check reuses the existing keyboard pattern;
+private-content concealment was preserved. Their unique failure receipts remain.
+All completed hosts and database fixtures closed. The old preview's abandoned
+single-case database, stale app and mock files were removed after exact-case,
+identity and active-client checks; the current preview is retained for the owner.
+The temporary wording input was removed; check receipts remain. No live intake
+activation or OCR follows from this UI pass.
+[Eight compact flows](../../docs/output/.tmp/account-browser/run-Pykq2m/review.json) ·
+[Native before](../../docs/output/.tmp/account-browser/run-e4WUFE/review.json) ·
+[Native after](../../docs/output/.tmp/account-browser/run-G498hd/review.json) ·
+[Restart and cleanup](../../docs/output/.tmp/account-browser/native-guided-database-X3FuAX/restart-proof.json) ·
+[English copy](../../docs/output/.tmp/intake-compact-ui-2026-11-18/review-vale.json) ·
+[Fixture copy](../../docs/output/.tmp/intake-compact-ui-2026-11-18/fixture-vale.json) ·
+[Old fixture cleanup](../../docs/output/.tmp/intake-compact-ui-2026-11-18/cleanup.json).
+
+**Stable Intake workspace — November 18.** Journey owns this Intake UI;
+Case supplied the approved layout implementation and verification, with Account
+owning the next combined versioning/timing check. Documents and Review now use
+one native reading scroller with heading/actions outside it. Desktop shows a
+section rail; smaller widths use inline progress. Short screens, 200% text and
+insufficient keyboard room use natural page flow. The questionnaire keeps its
+Window Light/photo treatment; Documents/Review use the quiet work surface.
+Existing buttons, disclosures, request cancellation, revision checks and exact
+Send retries remain. A presentation-only guided hint gives the private adapter
+a neutral loading skeleton before admission; it grants no access or guessed
+private step. The ordinary application keeps its existing Intake contract.
+
+Run the same `account browser-guided-intake` named section with notices off.
+All eight EN/SW flows passed on unchanged source. The 26 layout records cover
+1440×900, 768×1024, 390×844, 320×740, 844×420, 200% text and simulated keyboard.
+There were 240 warm Refresh attempts, 20 per language/profile, zero unexpected
+failures, and a maximum profile p95 of **87.3 ms**. Heading/footer geometry,
+scroll position, open disclosures and focus survived successful Refresh.
+Delayed 650 ms reads, injected errors/recovery, native Enter/Tab and earlier
+receipt/confirmation retry checks passed. Fresh warm desktop/phone openings
+measured **CLS 0** in both languages; maximum interaction session-window CLS
+was **0.0424**, below 0.1. Raw shifts including recent user input are recorded
+separately; the largest raw narrow-screen sum, 0.1184, is not labelled CLS.
+See the [CLS definition](https://web.dev/articles/cls) for session windows and
+recent-input exclusions. These are local Chromium lab observations, not field
+p75, physical keyboard/phone, public performance or native-language acceptance.
+
+TypeScript, scoped lint and diff checks passed. Vale checked 200 English
+segments; the existing “stepsibling” spelling warning was reviewed and retained.
+No product wording changed. Visual inspection covered desktop EN, tablet SW
+and phone EN. Initial runs exposed inherited panel sizing, keyboard dialog
+positioning and enlarged-text toolbar clipping. Fresh navigation caught phone
+CLS 0.1342 before the neutral placeholder fix. The last stale test assumption
+was corrected by opening nested answer disclosures with native Enter after
+viewport settling; all named behavior/retry coverage remains.
+
+The owned browser/host closed and its temporary app was removed. The obsolete
+integration snippet and unverified candidate source/dependency copies were
+removed; exact recovery hashes remain. The pre-layout baseline and Journey's
+[pre-version recovery index](../../docs/output/.tmp/intake-questionnaire-versioning-2026-11-18/recovery-handoff.json)
+are **held** for the future prerequisite checkpoint; qualified reconstructed
+suite/guide content must receive fresh verification. The owner preview at
+59058 remains. A newer owner instruction in Account keeps the combined Intake
+work **uncommitted**. No index, package, migration, retained DB, live mail,
+push or deployment changes were made by this layout work.
+[Final browser evidence](../../docs/output/.tmp/account-browser/run-kN3mUR/review.json) ·
+[Scope, source pins and cleanup](../../docs/output/.tmp/intake-layout-implementation-2026-11-18/checks.json) ·
+[English wording](../../docs/output/.tmp/intake-layout-implementation-2026-11-18/vale.json).
+
+**Combined versions and layout — November 18.** Account extended the existing
+native `account browser-guided-intake` run with `JAMBO_ACCOUNT_GUIDED_DATABASE=1`.
+The frozen Case layout and Journey versioning passed together. An explicit
+version 1→2 upgrade preserved the complete saved answers, five exact file
+receipts and their byte hashes, source IDs and earlier confirmation across
+real Next/backend restarts. Review blocked a new Send while vehicle use was
+unanswered in English/Swahili at 390×844 and 1440×900, before and after restart.
+The answer was then supplied through the native fixture. Stale Refresh safely
+required reopening the revised case. Both languages/profiles then enabled the
+review checkbox. Replaying the old Send retained its exact confirmation
+without replacing the newer one. The vehicle question remains headless. This
+does not establish a client-completable version 2 questionnaire UI.
+
+All 53 unit checks, browser source pins, syntax, scoped lint and whitespace
+checks passed. Case's passing TypeScript/layout results apply to unchanged
+product/fixture hashes. Native warm timings below use 20 attempts per action,
+zero failures and English at 390×844. Bilingual desktop/phone observations
+establish correctness rather than per-profile p95.
+
+| Local native action | Version | p50 / p95 / max, ms |
+|---|---|---|
+| Save before upgrade | 1 | 17.1 / 24.3 / 30.0 |
+| Save after restart | 2 | 20.1 / 23.1 / 23.1 |
+| Reopen | 2 | 638.5 / 667.2 / 677.6 |
+| Review | 2 | 38.5 / 41.6 / 42.4 |
+| Confirmed Send | 2 | 37.4 / 39.7 / 58.8 |
+
+The existing ngrok app separately passed 20 warm in-app observations per
+ordinary flow, with two excluded warmups each and no failures, in the macOS
+in-app browser at 396×987, English/light and default cache settings.
+
+| Ordinary ngrok action | p50 / p95 / max, ms |
+|---|---|
+| Dashboard | 1605.5 / 1644 / 1699 |
+| My Account, including the saved-passkey list | 1352 / 1842 / 1944 |
+| Resume basic Intake | 1502.5 / 1604 / 1830 |
+| Confirmed basic Save | 1750.5 / 1813 / 1860 |
+
+These are conservative click-to-observed-readiness timings including browser
+control overhead, rather than a browser Performance API or SQL trace. The
+synthetic draft's original answers were restored and verified. Thirteen
+consumed source files stayed unchanged during the cohort. Hard reloads, real
+tab returns, cold compute and physical devices were outside this measurement.
+The ordinary ngrok route has no guided provider. Its result cannot establish
+public version 2/Review performance, which remains unverified. The private
+fixture's origin guards stayed intact. No public bridge was introduced.
+
+Both owned browser/database runs stopped and removed their temporary apps and
+mock files. The redundant pre-edit suite copy was removed after its Case hash
+and the exact extension patch were verified. Unique earlier passing receipts
+remain. Journey's owner preview and held recovery material were preserved.
+All shared Intake changes remain uncommitted, with no push or deployment.
+[Combined checks, pins and cleanup](../../docs/output/.tmp/account-version-layout-2026-11-18/checks.json) ·
+[Warm ngrok samples](../../docs/output/.tmp/account-version-layout-2026-11-18/ngrok-warm.json).
+
+**Window Light and ordinary Start/Resume — November 18.** The owner returned
+all Intake UI and its normal client-flow composition to Journey. The ordinary
+protected Intake route now selects the shared guided screens from the server's
+questions-only marker. It uses the existing controller, admission, saving and
+retry contracts. New cases can choose all five existing filing statuses; only
+Single/HOH opens the expanded questions. Other statuses retain the basic form.
+At that November18 checkpoint new cases started at version2 and older cases
+required explicit adoption; the November21 compatible-opening policy supersedes it. The vehicle-use question is now visible. This
+supersedes the earlier headless-question limitation recorded above.
+
+The consumed guided UI now follows Window Chapters: a solid desktop form beside
+a separate right-hand photograph, with local chapters above the question. Phones
+use their own photo crop behind the glass panel. The original navbar, logo,
+locale and theme controls remain unchanged. The owner-approved fresh crops and
+caption/disclosure treatment are described below. Short phone layouts reduce
+nearby spacing and use 14 px hints while keeping 44 px controls. Save stays on
+the current question; Continue advances. The ordinary Documents default lists
+records to gather and Review shows saved answers. An explicitly configured local
+mock document provider now mounts the shared upload screen and saved receipt
+list in those same normal steps. Sample controls remain opt-in; normal Review
+does not enable simulated approvals or Send. The earlier Window Light takeover
+receipt remains historical evidence.
+
+Private rehearsal Review retains its last admitted display and open details
+through network/server refresh failures, with sending disabled until a matching
+fresh check succeeds. Explicit denial or a changed viewer/case/revision clears
+the previous review. This prevents the natural-flow page from collapsing to a
+short placeholder during recovery. Session warnings, access concealment and
+native idle/absolute limits remain in force.
+
+Use the existing Account menu, with notice flags off:
+
+- Normal route/restart checks: `JAMBO_ACCOUNT_QUESTIONS_ONLY=1 pnpm test account browser-guided-intake`.
+- Automatic mock receipt/restart checks: add `JAMBO_ACCOUNT_AUTOMATIC_RECEIPTS=1` to the normal command.
+- Mock upload/layout checks: `pnpm test account browser-guided-intake`.
+- Private native saved-file restart and Page 2 retry: `JAMBO_ACCOUNT_GUIDED_DATABASE=1 pnpm test account browser-guided-intake`.
+- Persistent normal preview: add `JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW=1` to the normal command; use its printed localhost URL. The launcher owns a disposable local database and stays running until stopped.
+
+The questions-only preview reuses the existing private native-Auth proxy and
+normal dispatcher, with exact loopback/origin checks. The automatic-receipt
+variant uses the existing native mock relay for document transport and a private
+temporary database for receipt records. Neither enables Send. The
+[takeover receipt](../../docs/output/.tmp/intake-window-light-takeover-2026-11-18/checks.json)
+owns source pins, exact cohorts, timings, failures, visual checks and cleanup.
+[Backend/migration evidence](../../docs/output/.tmp/account-questions-only-2026-11-18/backend-checks.json)
+is separate. The historical 0019 fixture now freezes its own migration prefix;
+later journal entries do not enter that rehearsal.
+
+The normal development switch remains off and the retained Neon migration
+has not been applied, following the owner's migration-rehearsal-only instruction. Source
+integration and local proof do not activate the shared development app. Physical
+phones, Safari, public guided performance, native-language/tax acceptance and
+live document custody remain separate. The [tax-team checklist](#2026-single-and-head-of-household-coverage)
+does not enable its additional question families. No OCR, commit, push or
+deployment follows from this pass.
+
+**Three conditional design studies — November 18.** The thread's
+`intake-cinematic-directions.html` compares Window Chapters, Open Folio and
+Quiet Cinema against a projection of the actual version-2 Single/HOH questions,
+conditional document requests and expandable Review. Each offers desktop and
+phone layouts, EN/SW, repeated-record examples and made-up attachment receipts.
+Other filing statuses disclose the study's limit. The original navbar remains;
+desktop panels are solid beside a right-hand photo, while phones use glass.
+Six existing licensed contextual photos include three separately cropped
+desktop/phone pairs. Photos begin still; optional ten-second fades pause on
+interaction, hidden/off-screen views and reduced-motion/data-saving settings.
+The browser checked three layouts, the household branch, sample receipts,
+Review labels, photo controls and narrow EN/SW behavior. Syntax, CSS and four
+sample projections passed. [Study evidence and limits](../../docs/output/.tmp/intake-three-studies-2026-11-18/checks.json)
+record the selected English review's one harmless cross-string repetition flag.
+This is a visual comparison, with in-memory practice data. It changes no app
+flow, database, OCR, provider or canvas. Actual phone RAM, GPU cost, network
+performance and qualified tax/native-language acceptance remain unverified.
+
+**Selected Window Chapters with fresh photography — November 18.** The owner
+selected Window Chapters and requested photographs not previously used in the
+project. The thread's `window-chapters-fresh-photos.html` preserves the selected
+layout, navbar, questions, Documents and Review. It replaces the old set with
+three new Pexels scenes and six independently cropped desktop/phone WebP files.
+Source IDs were absent from the existing photo records; master/crop hashes were
+distinct from all 171 current public bitmaps. The [selection receipt](../../docs/output/.tmp/window-chapters-fresh-photos-2026-11-18/checks.json)
+retains creator/license/source links, provider-resized masters, crop coordinates,
+hashes, browser checks and cleanup. The phone crops bring faces or hands into
+the visible strip. The previous three-design comparison is preserved exactly.
+That selection pass changed only the visualization and its reference. The later
+implementation below is separate from physical-phone performance acceptance.
+
+The owner's caption/disclosure refinement uses an 84% theme-aware backdrop only
+behind the photo words, with no extra blur. Worst-case calculated contrast is
+at least 5.81:1 for the caption body/kicker in either theme; heading contrast is
+higher. This tests the caption colour pairs, not whole-page WCAG or Lighthouse
+conformance. The wrapper stays hidden on phones where its words were already
+hidden, preserving the shallow strip. Documents/Review share one summary helper:
+clear Expand/Collapse text, larger caret, compact accessible counts and a clickable
+row at least 44 pixels high. Native named details keep one section open; a small
+feature-detected fallback covers browsers without the grouping property.
+The existing study receipt includes six photo/theme checks, pointer/Enter/Space
+exclusivity and narrow EN/SW layout checks. Actual older-engine fallback and
+physical-phone acceptance remain unverified. That refinement pass changed no app
+code or dependencies; its approved treatment is now consumed by the implementation
+below.
+
+**Window Chapters implementation — November 18.** `GuidedIntake` now consumes
+`IntakeChapterArtwork`; `FilingArtwork` and the shared Dashboard/navbar remain
+unchanged. The six self-hosted WebPs total 148,008 bytes; a native picture selects
+one phone or desktop source. [Asset provenance](public/licenses/intake-chapters.json)
+retains exact sources, licenses and lossy crop/encoding details. The caption uses
+the selected theme-aware background without extra blur; phones hide the whole
+caption wrapper. Photos start still. Play opts into ten-second opacity fades;
+manual arrows work independently. Form focus/input, dialogs, hidden/off-screen
+views, chapter changes and preference changes stop rotation. At most two image
+nodes remain; old sources are removed after the fade, without a claim that the
+browser releases decoded memory immediately.
+
+The consumed native disclosure wrapper supplies unique named groups and the
+older-browser fallback, full-row Expand/Collapse labels, independent nested
+record groups and 22 px carets. Review freshness/access checks and mounted
+answers remain intact. Guided mock receipts reuse the same wrapper. No new
+package, schema, question or tax rule was added. The existing Account menu above
+owns verification. A persistent mock upload preview uses
+`JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW=1 pnpm test account browser-intake-recovery`
+with both notice flags off; it stays running until its owner stops it. This is
+separate from the normal questions-only preview and its unapplied runtime gate.
+The [implementation receipt](../../docs/output/.tmp/intake-window-chapters-implementation-2026-11-18/checks.json)
+owns current source pins, checks, timing limits and cleanup. The final named
+mock run passed eight flows, 32 standard Documents/Review layout records and
+576 short-question observations, with no console/external-request/source-change
+errors and measured checklist CLS 0. EN/SW desktop/phone Page 2 retries preserved
+earlier receipts, exact bytes and source bindings, with zero duplicate receipts.
+Sixteen Review-refresh cohorts of 20 actions had maximum p95 86.31 ms; photo
+controls had 20 samples per locale and p95 below 75 ms. Other cohorts with fewer
+than 20 samples do not establish their target. Physical older-phone RAM, Safari,
+Android and public/slow-network performance remain unverified. Types, scoped
+lint, CSS parsing, selected English Vale and asset hashes passed. Browser caption
+contrast was at least 5.79:1 after alpha quantization. One explicit-Play automatic
+photo advance and Pause were observed in the in-app browser; precise autoplay
+timing and the data-saving preference were not independently instrumented.
+
+The current **mock preview is held** at **http://localhost:49957/en/dashboard**,
+launcher PID **77038**, session **57583**, with no automatic timeout. In-app
+Start, desktop and 390 × 699 phone composition passed; the first question is
+unanswered and photos are paused. This replaces no earlier held normal preview
+or native admission. Completed verification fixtures stopped and their temporary
+apps were removed. Unique failed/interrupted check evidence and approved photo
+masters remain; duplicate wording input and empty success logs were removed
+after their hashes/results were retained. Source, suite/browser and README check
+writers are released; Journey retains Intake UI and this preview. All changes
+remain local and uncommitted, with no retained database/provider activation.
+
+**Window Chapters normal/native restart follow-up — November 18.** The existing
+normal questions-only menu passed fresh Start, explicit Save, exact-case Resume
+and real Next/backend restart: 11 observations and 320 warm actions, with maximum
+p95 157.07 ms. Its first five-choice filing screen now fits EN/SW desktop and
+390 × 699 phone views. Pristine cases show neither Review nor a premature saved
+message. Phone case/save details share one text block; the existing short
+Review/Kagua label retains the full accessible name. The original navbar,
+artwork, fields and 44 px controls stay intact. This narrowly supersedes the
+implementation receipt's earlier first-screen fit scope.
+
+The same private native menu preserves the original five-file/versioning run,
+then exercises a separate case: four earlier fake records, Page 1 received and
+Page 2 interrupted, real app/backend restart, then UI retry of the original
+pending request. The five earlier receipts and exact file bytes stayed intact;
+retry produced six receipts, and replay added neither files nor native commands.
+Upload/retry CLS was 0. The combined private native runs measured 180 warm
+actions with maximum p95 208.59 ms, including 20 Resume samples in each EN/SW
+desktop/phone profile after the Page 2 restart. Single upload/retry observations
+are not a file-transfer p95 claim. New receipt references were explicitly
+acknowledged through the existing native Save handler with unchanged answers;
+this does not add an automatic production upload-completion hook. Normal
+collection/Send and retained database activation remain off.
+
+[Follow-up evidence](../../docs/output/.tmp/window-chapters-native-restart-2026-11-18/checks.json)
+records exact inputs, source hashes, initial phone-fit failures, the test's
+explicit-Save correction and cleanup. Types, scoped lint, CSS and syntax passed.
+All completed verification apps/backends/databases and mock file roots closed;
+unique failed receipts and recovery evidence remain. No dependency, backend,
+schema, provider, commit or deployment change. Source/check writers released.
+Two requested native previews are held without an automatic server timeout:
+**http://localhost:64539/en/dashboard** for fresh Start/Save/Resume (PID **97220**,
+session **75318**) and **http://localhost:64550/en/dashboard** for fake uploads
+(PID **97222**, session **1830**). Both use separate owned temporary databases
+and simulated sign-in assurance. The in-app browser confirmed fresh Start and
+reopened the five-file seeded upload preview. Its five-file preset is separate
+from the completed six-file Page 2 test case. Earlier mock preview **49957**
+remains untouched; the old normal launcher **19047** was already absent at this
+run's preflight. Physical phones/RAM and public performance remain unverified.
+
+**Automatic normal-intake receipts — November 20, locally verified.** The
+configured local mock intake now records a receipt before upload/retry reports
+success. Reopening also completes a receipt save interrupted after the file was
+stored, using its original request and bytes. Review receives the new reference
+immediately. Receipt saves preserve existing answers and their revision; an older
+answer-save acknowledgement cannot hide a newer file.
+
+The existing named automatic run passed before and after actual Next/backend
+process restarts: four earlier records plus W-2 Pages 1 and 2, six receipts,
+unchanged earlier files, no duplicate after retry/replay, and no answer Save for
+file receipts. EN/SW desktop and phone-size Chromium checks passed. All 80 warm
+Resume samples succeeded; maximum cohort p95 was **215.23 ms**, below two seconds.
+Upload/retry CLS was 0. The eight existing mock flows and all 174 Account unit
+checks passed, as did types, scoped lint, CSS parsing and syntax. A first test
+attempt read its layout observer after navigation; that measurement was corrected
+before the passing rerun. Public/physical-device performance remains unverified.
+
+[Checks, exact source pins and cleanup](../../docs/output/.tmp/automatic-intake-receipts-2026-11-20/checks.json)
+links the browser/restart evidence. Completed fixtures closed and sample roots
+were removed. The requested preview stays running without an automatic timeout
+at **http://localhost:63077/en/dashboard** (launcher **81398**, session **6828**).
+The in-app browser sent Page 1, interrupted Page 2, reloaded and retried it; its
+held case now has six receipts. The former held launcher PIDs were already absent
+at preflight. Window Chapters, the original navbar and mock storage remain; no
+OCR, permanent provider, retained database activation, commit or release follows.
+This is a separate uncommitted delta from the frozen combined alpha above.
+
+**Condensed W-2 Page 2 retry — November 18.** The existing guided run now
+also checks a new two-photo W-2 on desktop (1440 × 1000) and phone (390 × 699)
+in both languages. Each uses a distinct sample employer added through the
+existing saved-answer fixture path, then the real Add/photo/Review controls.
+Page 1 stays visible as an incomplete W-2. Page 2 is selected automatically,
+interrupted once, and retried after both a page reload and Dashboard Resume.
+The failed row and its 44 px Retry control stay outside the closed Received
+files collection. The interrupted request offers Retry before another Add to
+that same W-2. The earlier four files remain unchanged; the desktop cycle ends
+with six receipts and the phone cycle with eight, per language. Receipt IDs,
+source/owner/part metadata and exact JPEG bytes were compared throughout.
+Each UI retry sends only Page 2. Repeating its request returns the same receipt
+without another version, and a completed W-2 moves into Received files.
+
+All eight existing guided flows passed, including these four new cells, with
+zero unexpected failures, browser errors, external requests or source changes.
+There were four deliberate interruptions, four UI retries and four successful
+idempotence replays. New action timings have four local observations each:
+
+| Action | p50 | p95 / maximum |
+| --- | ---: | ---: |
+| Send Page 1 | 116.7 ms | 117.7 ms |
+| Dashboard Resume to visible Retry | 183.2 ms | 187.1 ms |
+| Retry Page 2 | 84.9 ms | 86.6 ms |
+| Full page reload to visible Retry | 667.5 ms | 699.8 ms |
+
+These small-sample, mock-storage Chromium results are below the local two-second
+target; they do not establish physical-device or public-network p95. Application
+source and behavior were unchanged. Suite syntax and scoped lint passed.
+The first probe assumed a second Add remained beside Retry; it was corrected
+to the existing recovery behavior. One early rerun stopped for test lint cleanup.
+Completed hosts, sample files and temporary apps were removed. Unique receipts
+and screenshots remain. The requested interactive preview above is unchanged;
+no UI/backend/provider, live activation or OCR change was made for this check.
+Run the same `account browser-guided-intake` menu command documented above.
+[Final eight-flow receipt](../../docs/output/.tmp/account-browser/run-15xizp/review.json) ·
+[Desktop Page 2 retry](../../docs/output/.tmp/account-browser/run-15xizp/guided-condensed-w2-page2-failed-1440-en.png) ·
+[Phone Page 2 retry](../../docs/output/.tmp/account-browser/run-15xizp/guided-condensed-w2-page2-failed-390-en.png) ·
+[Phone after recovery](../../docs/output/.tmp/account-browser/run-15xizp/guided-condensed-w2-page2-restored-390-en.png).
+
+Before live activation, complete the tax team's year-specific coverage review,
+native language review and real document custody/check adapters. First-visit
+automatic submission remains a separate product decision; this rehearsal uses
+an explicit Send. Supported guided filing statuses remain Single and Head of
+Household; joint-upload permission checks remain in the existing joint fixture.
+
+Run the existing `pnpm test account browser-intake-recovery` check from the
+repository root with Chromium installed. Set
+`GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED=false` and
+`CASE_SUPPORT_QUEUE_NOTICE_ENABLED=false`. The disposable fixture uses one
+synthetic case with separate client, reviewer, preparer and unrelated browser
+views. Account sends the
+sample and reopens its receipt. Case Support binds the clearer-page request to
+the original version. Staff approves the replacement after simulated safety
+clearance, and the client sends the case to the preparer's queue. The check
+verifies both versions' bytes, retries without duplicate receipts or handoff,
+and denies the unrelated viewer both case and file access. It uses a
+fixture-selected identity approval and exact-byte checks for simulated safety.
+
+All 17 browser flows passed on November 16. The walkthrough ran once in
+English. Its five measured actions took 67–74 ms each with zero failures.
+The existing bilingual form, send, reopen and retry checks stayed below 81 ms
+p95, with 44, 25, 20 and 20 attempts per language and zero unexpected failures.
+The run removed its disposable host and mock files.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-22AAak/review.json)
+· [Client correction](../../docs/output/.tmp/account-browser/run-22AAak/practice-w2-walkthrough-client-correction.png)
+· [Preparer queue](../../docs/output/.tmp/account-browser/run-22AAak/practice-w2-walkthrough-authorized-staff-queue.png).
+
+**2026 mock field checklist.** The optional client field check distinguishes
+no entry, a visibly blank Box 1, an unreadable Box 1 and the exact printed
+`0.00`. In the shared case, the reviewer reads the original and the clearer
+copy, saves unreadable Box 1 and blank Box 10 on the original, then saves
+`0.00` for Box 1 and blank Box 10 on the replacement. The two receipts keep
+the same person, uploader and form while retaining both version IDs. Reviewer
+readings stay separate from optional client entries. The check uses mock
+identity approval and file safety. Saving a client amount without an uploaded
+file and native Swahili review remain open.
+The final `pnpm test account browser-intake-recovery` run passed all 17 flows
+with both alert flags off. The one joined English walkthrough took 67–74 ms
+per measured action, with zero failures. Client preview and receipt p95 stayed
+below 27 ms with 20 samples per action and language. The joint upload step,
+send, reopen and retry checks stayed below 133 ms p95 with 44, 25, 20 and 20
+attempts per language and zero failures. The automated host and sample files
+were removed.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-HGR4X0/review.json)
+· [Staff reads the clearer copy](../../docs/output/.tmp/account-browser/run-HGR4X0/practice-w2-walkthrough-staff-clearer-source.png).
+
+**November 17 in-app joint-case rehearsal.** Run the same named check with
+`JAMBO_ACCOUNT_JOINT_CORRECTION_PREVIEW=1` and both queue notice flags off.
+Open the printed loopback role links. The fake spouse sent Pages 1 and 2.
+The reviewer asked for a clearer Page 2. The primary filer could send it
+after the spouse granted permission. Both Page 2 versions, the Page 1
+receipt, and the pending review survived a server restart. The preparation
+queue stayed empty through approval and showed one approved version after
+the primary sent the case. The unrelated account saw no receipts. Six
+single browser actions took 269–279 ms each. This run cannot establish a
+p95. It exposed a missing required-document check. The rehearsal host was
+stopped. Its isolated mock state and
+[in-app browser screenshot](../../docs/output/.tmp/account-browser/joint-correction-in-app-2026-11-17/preparation-queue.jpg)
+were retained.
+
+The named Account suite passed all 18 flows. The durable spouse test also
+confirmed revocation blocked the old retry even after a new grant and the
+preparer could read only the approved bytes. The repeated joint-case step,
+send, reopen and retry checks stayed below 137 ms p95 with 44, 25, 20 and 20
+attempts per language and zero failures. The runner removed its temporary
+host and mock files.
+[Automated receipt](../../docs/output/.tmp/account-browser/run-qCm1oG/review.json).
+
+**November 17 joint-case completeness check.** The same correction preview
+now uses the private `joint-correction-ready-preview-57474` mock store. The
+primary's first W-2 may arrive as a whole form or two pages. The spouse's
+split W-2 needs Page 1 and the approved current Page 2. The local server
+checks the saved receipts before making a new handoff. The checklist showed
+the missing files in English and Swahili. In the desktop in-app browser, a
+two-page primary PDF cleared only its own requirement. Sending the spouse's
+Page 1 cleared the last requirement. All three receipts remained after
+reload, and sending the case produced one preparer entry. The PDF send,
+Page 1 send and case handoff took 283, 267 and 320 ms on a single attempt each.
+The mock queue still shows the approved replacement only. The rehearsal
+host was stopped and both the new and earlier mock states were retained.
+[Missing documents](../../docs/output/.tmp/account-browser/joint-ready-in-app-2026-11-17/missing-documents.jpg) ·
+[Ready to send](../../docs/output/.tmp/account-browser/joint-ready-in-app-2026-11-17/ready-to-send.jpg) ·
+[Preparer queue](../../docs/output/.tmp/account-browser/joint-ready-in-app-2026-11-17/preparation-queue.jpg).
+
+The existing Account suite passed all 18 flows on rerun after a single W-2
+Swahili field timed out. The joint check covered a partial W-2, an interrupted
+Page 2 restored and retried, an optional attachment, and duplicate handoff.
+Warm checklist step, send, reopen and retry p95 stayed below 139 ms with
+44, 25, 20 and 20 attempts per language and zero failures. The temporary
+hosts, routine log, duplicate copy draft and 16 identical renders were removed.
+The receipts and distinct renders were retained.
+[Passing run](../../docs/output/.tmp/account-browser/run-1ZhqxQ/review.json) ·
+[Earlier timeout](../../docs/output/.tmp/account-browser/run-z5zOAF/review.json).
+
+**November 15 Schedule C rehearsal.** In a separate fake case, Yes and Not
+sure showed pending Tax Practice review. No showed the W-2 next step. The saved
+answer and status returned when reopening from Dashboard, including after
+selecting a different answer without saving it. A separate browser session
+started blank. In Chromium at 390 × 844, warm save p95 was 15.3 ms in English
+and 15.5 ms in Swahili. Warm Dashboard reopen p95 was 69.2 and 69.6 ms,
+respectively. Each flow had 20 samples per language and zero failures.
+[Browser receipt](../../docs/output/.tmp/account-browser/run-fQVNSz/review.json).
+An earlier run also verified reopening by loading the direct case URL after
+leaving it. [Direct reopening receipt](../../docs/output/.tmp/account-browser/run-pasJjW/review.json).
+
+Run `JAMBO_ACCOUNT_SELF_EMPLOYMENT_PREVIEW=1 pnpm test account browser-intake-recovery`
+and open the printed localhost URL. Pick an answer, select **Save answer**,
+then return from Dashboard or reopen the URL in the same browser session.
+The preview uses local mock storage and clears it when the server stops.
+The automated test servers and their temporary case records were removed.
+
+Case conversation and signed-in Support detail share the Account conversation
+slot. When it fits, history scrolls inside the slot with the reply controls
+in view. Very short or zoomed views use page scrolling to reach the controls.
 On narrow Case views, long history keeps its own scroll region in that
 fallback. Back to dashboard, Lock now and Refresh share one row. When the
 phone keyboard opens, the Case view makes room for the thread and follows
@@ -128,6 +2298,7 @@ See the [Account route files](src/app/%5Blocale%5D/%28client%29/account),
 - `/staff/administration/invitations`
 - `/staff/administration/members`
 - `/staff/administration/removal-requests`
+- `/staff/work` opens the combined Staff work queues.
 - `/staff/work/conversations` lists case conversations.
 - `/staff/work/conversations/[caseId]` opens a case conversation.
 - `/staff/work/general-support` opens the general support queue.
@@ -204,21 +2375,43 @@ requires current admission. None of these controls grants preparation/document a
 
 ## Rendering and assets
 
-The public header renders its closed language selector with the page. It loads
-the existing Radix Select options on activation, and next-intl handles locale
-changes. The homepage shares a session read across its calls to action and
-dashboard link. Button styling renders on the server, while the client link
-reflects the session result. The homepage renders **Get started** on the server.
+English `/en` and Tanzanian Swahili `/sw` use next-intl navigation and catalogs.
+Public homepage content is prepared on the server; controls and native finite motion
+use small client components. The approved journey is vertical on all screens;
+household content and all five FAQ answers remain visible. The entry action
+uses locale-aware links. Auth destinations require valid instance configuration.
+
+Public pages and normal recovery screens use one `PublicFooter`. Their
+`public-page` wrapper in `components/public/public.css` is a column with a minimum
+viewport height. The footer's automatic top margin uses any remaining space, so
+it meets the bottom of a short page and follows long content without covering it.
+Keep the footer a direct child of that wrapper. About and Help compose
+the shared header, skip link, main landmark and footer through
+[`PublicPageShell`](src/components/public/page-shell.tsx). The header stays
+visible on scroll. The phone flag and the labeled language control in its
+blurred menu use [the same public selector](src/components/public/language-selector.tsx).
+The closed trigger is rendered with the header. On activation it loads
+shadcn's Radix Select, with locale changes handled by next-intl.
+The desktop theme control stays in the header and the phone theme control sits
+inside the menu. The homepage actions and signed-in Dashboard link share one
+account-session read. The homepage renders **Get started** on the server.
 After hydration, a browser that has completed sign-in can show **Sign in** in
 the same CTA slot. A current server result still selects Dashboard, setup or
-reauthentication. The local hint adds no request.
-Tailwind scans application source for utilities.
+reauthentication. The local hint adds no request. The
+[shared wallpaper](src/components/public/wallpaper.css) repeats one tax and
+bookkeeping tile behind the existing tinted sections. Nested
+cards use the section's softened pattern with their own tint. Reduced
+transparency, forced colors and unsupported browsers receive solid surfaces.
+The homepage applies these shared styles only to its FAQ, with the original
+section color and a translucent tint on each answer card. Recovery keeps its
+own layout, including the provider-free root-crash document.
 
-From the repository root with locked dependencies installed, run
-`pnpm test home entry` for both entry links, the returning-browser fallback,
-one shared status read, the FAQ and Journey image readiness,
-and `pnpm test home public-shell` for the localized picker. Both sections
-are available in `pnpm test --menu`. These checks use local fixtures.
+From the repository root, run `pnpm test home public-shell` with the pinned
+dependencies installed. The same check is available in `pnpm test --menu`
+under Public homepage → Shared public page shell. It checks the localized
+skip target, active-page wiring and direct footer for all three routes.
+Run `pnpm test home entry` to check both entry links, the returning-browser
+fallback, one shared status read, the FAQ and Journey image readiness.
 On November 16, disposable Chromium measured zero button movement across
 hydration in EN and SW at 390 and 1440 CSS px. The 20 warm runs from
 navigation start to both localized sign-in links had zero failures, 733 ms
@@ -226,35 +2419,17 @@ pooled p95 and a 760 ms maximum. The fixture intercepted one status request
 per visit with development effect replay disabled. Five attempts per profile
 leave the representative p95 open.
 
-English `/en` and Tanzanian Swahili `/sw` use next-intl navigation and catalogs.
-Public homepage content is prepared on the server; controls and native finite motion
-use small client components. The approved journey is vertical on all screens;
-household content and all five FAQ answers remain visible. The entry action
-uses locale-aware links. Auth destinations require valid instance configuration.
-Footer destinations retain their individual implementation limits.
-
-The Blog index is `/en/blog` or `/sw/blog`. Its Server Component and metadata use
-the route's server-only loader for `message-catalogs/blog/{en,sw}.json`; Blog copy
-is not added to every route's translation request. The visible empty state is
-intentional: no articles, authors, dates or article routes have been invented.
-
-Public pages and normal recovery screens use one `PublicFooter`. Their
-`public-page` wrapper in `components/public/public.css` is a column with a minimum
-viewport height. The footer's automatic top margin uses any remaining space, so
-it meets the bottom of a short page and follows long content without covering it.
-Keep the footer a direct child of that wrapper. Homepage header placement remains
-inside the hero; Blog and recovery pages use the shared surface header. The
-independent root-crash document keeps its minimal, provider-free recovery design.
-
 Outfit supplies UI/brand text and primary actions; original Finger Paint400 is only
 for the bronze greeting. Keep the official logo artwork intact, standard next-themes
 startup, and React-owned theme favicons. See the
 [error-page guide](tests/error-pages/README.md#native-behavior-and-limits) for native fallback limits.
 
-Journey pictures use documented `getImageProps`, responsive optimizer AVIF sources
-and prepared WebP recovery. Selected qualities are Register95, Verify90,
-Situation100 and Documents95. Hero/contact/bronze retain their reviewed prepared
-exceptions. Preserve dimensions, framing, source/license notices and usable stills;
+Journey pictures use `getImageProps` on the server to generate responsive AVIF
+optimizer URLs. The browser picks those sources through native `picture` markup.
+Journey and bronze handle both native image errors and results already available
+at hydration, keeping prepared WebP recovery. Selected Journey qualities are
+Register95, Verify90, Situation100 and Documents95. Hero/contact/bronze use the
+reviewed prepared assets. Preserve dimensions, framing, source/license notices and usable stills;
 measured Chrome selected-theme delivery is not a universal engine/no-JavaScript promise.
 Offline Sharp work never runs here; Next's normal optional Sharp remains with its
 installation script denied. [Public licenses](public/licenses) ship with assets.

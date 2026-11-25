@@ -1,4 +1,5 @@
 import { AccountSettingsSkeleton } from '../account-settings/skeleton';
+import { IntakeChapterArtwork } from './intake-chapter-artwork';
 
 export function AccountOverviewSkeleton() {
   return <div aria-hidden='true'>
@@ -10,32 +11,25 @@ export function AccountOverviewSkeleton() {
   </div>;
 }
 
-export function IntakePageSkeleton({ draftRows }: { draftRows: number | null }) {
-  return <div className='account-sheet flow-root' aria-hidden='true'>
-    {draftRows !== null ? <div className='account-access'>
-      {draftRows > 0 ? <>
-        <div className='h-7 w-3/5 rounded-md bg-border' />
-        <div className='account-draft-list'>
-          {Array.from({ length: draftRows }, (_, row) => <div key={row} className='h-16 rounded-lg bg-border' />)}
-        </div>
-      </> : <>
-        <div className='h-6 w-3/4 rounded-md bg-border' />
-        <div className='h-11 rounded-lg bg-border' />
-      </>}
-    </div> : <>
-      <div className='account-intake-conversation'>
-        <span className='h-11 w-44 max-w-full rounded-lg bg-border' />
-        <span className='h-6 w-44 max-w-full rounded-md bg-border' />
-      </div>
-      <div className='account-intake-form'>
-        <div className='h-6 w-3/4 rounded-md bg-border' />
-        {[0, 1, 2, 3].map(row => <div key={row} className='account-intake-field'>
-          <span className='h-5 w-32 max-w-full rounded-md bg-border' />
-          <span className='h-12 rounded-lg bg-border' />
-        </div>)}
-        <div className='h-11 w-32 max-w-full rounded-lg bg-border' />
-        <div className='h-6 w-4/5 rounded-md bg-border' />
-      </div>
-    </>}
+export function IntakeProgress({ label }: { label: string }) {
+  return <div className='intake-progress grid place-items-center gap-3 text-center'>
+    <progress className='h-1 w-24 appearance-none rounded-full border-0 bg-primary text-primary motion-safe:animate-pulse' aria-label={label} />
+    <span aria-hidden='true'>{label}</span>
   </div>;
+}
+
+export function IntakePageLoading({ guided = false, workspace = false, label }: {
+  guided?: boolean; workspace?: boolean; label: string;
+}) {
+  if (guided) return <section className='guided-intake' data-intake-loading data-guided-workspace={workspace || undefined}>
+    <div className='guided-intake-meta' aria-hidden='true' />
+    <div className='guided-intake-scene'>
+      <IntakeChapterArtwork section='filing' />
+      <div className='guided-intake-card'>
+        <span className='guided-intake-glass support-glass support-glass-reading' aria-hidden='true' />
+        <IntakeProgress label={label} />
+      </div>
+    </div>
+  </section>;
+  return <div className='account-sheet grid min-h-80 place-items-center'><IntakeProgress label={label} /></div>;
 }

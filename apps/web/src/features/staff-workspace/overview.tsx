@@ -62,6 +62,10 @@ export function WorkspaceOverviewPage() {
     actions={<section className='workspace-ledger'><h2>{labels.overview.nextActions}</h2>
       {hasGeneralSupport && <StaffSupportNotices />}
       {hasCaseWork && <StaffCaseNotices />}
+      {(hasGeneralSupport || hasCaseWork) && <div className='workspace-task'>
+        <strong>{labels.work.activeQueue}</strong>
+        <Link href='/staff/work' className='workspace-link'>{labels.work.viewQueue}</Link>
+      </div>}
       {hasGeneralSupport && <GeneralSupportQueuePreview
         queue={state.admission?.capabilities.manageGeneralSupport ? 'needsApproval' : 'myWork'} showLoadingSkeleton={false} />}
       {hasCaseWork && <div className='workspace-task'><strong>{labels.nav.caseConversations}</strong><Link href='/staff/work/conversations' className='workspace-link'>{labels.overview.viewConversations}</Link></div>}

@@ -1,13 +1,14 @@
 import 'server-only';
 
 import { isAPIError } from 'better-auth/api';
+import type { StaffPasswordResetReceipt } from '../../features/staff-workspace/password-reset-contract';
 import type { InvitationIssue } from './contracts';
 import { createStaffWorkspaceServices, type StaffWorkspaceServices } from './services';
 
 const maximumBytes = 8192;
 const operations = ['admission', 'entry', 'overview', 'summary', 'listCaseStaffNotices', 'listMembers', 'listInvitations', 'invite',
   'resendInvitation', 'cancelInvitation', 'invitationStatus', 'acceptInvitation', 'revokeStaff',
-  'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval'] as const;
+  'listAdminRemovalRequests', 'requestAdminRemoval', 'respondToAdminRemoval', 'requestStaffPasswordReset'] as const;
 type Operation = typeof operations[number];
 
 function response(value: unknown, status = 200): Response {
@@ -49,6 +50,9 @@ async function readBody(request: Request): Promise<unknown> {
 export function createStaffWorkspaceRequestHandler(options: {
   origin: string;
   deliverInvitation?: (delivery: NonNullable<InvitationIssue['delivery']>, locale: 'en' | 'sw') => Promise<void>;
+  requestStaffPasswordReset?: (headers: Headers, input: unknown, options: {
+    origin: string; locale: 'en' | 'sw';
+  }) => Promise<StaffPasswordResetReceipt>;
   services?: StaffWorkspaceServices;
 }) {
   const origin = new URL(options.origin);
@@ -77,6 +81,13 @@ export function createStaffWorkspaceRequestHandler(options: {
     try {
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
+      if (operation === 'requestStaffPasswordReset') {
+        const run = options.requestStaffPasswordReset
+          ?? (await import('./password-reset')).requestStaffPasswordReset;
+        return response({ data: await run(headers, fields.input, {
+          origin: origin.origin, locale: headers.get('x-jambo-finance-locale') === 'sw' ? 'sw' : 'en',
+        }) });
+      }
       if (operation === 'invite' || operation === 'resendInvitation') {
         const issue = await services[operation](headers, fields.input);
         let deliveryState: 'not_sent' | 'submitted' | 'failed' | 'replayed' = issue.replayed ? 'replayed' : 'not_sent';

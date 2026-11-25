@@ -157,6 +157,16 @@
   background: var(--filing-workspace-surface);
 }
 
+.dialog-overlay.filing-workspace-details-overlay {
+  backdrop-filter: blur(12px);
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .dialog-overlay.filing-workspace-details-overlay {
+    backdrop-filter: none;
+  }
+}
+
 .filing-workspace-toolbar,
 .filing-workspace-title {
   display: flex;
@@ -449,6 +459,10 @@
   scrollbar-gutter: stable;
 }
 
+.filing-workspace-message-scroll > button {
+  margin-block-start: .625rem;
+}
+
 .filing-workspace-messages > li {
   justify-self: start;
   inline-size: fit-content;
@@ -573,6 +587,7 @@
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] {
   block-size: 100%;
+  grid-template-rows: minmax(0, 1fr);
 }
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] :is(
@@ -586,6 +601,19 @@
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded[data-phase='ready'] .filing-workspace-content {
   block-size: 100%;
+  padding-block: min(.75rem, 2cqi);
+}
+
+[data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-header {
+  flex: none;
+}
+
+@media (44rem < width) and (max-height: 42rem) {
+  [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-embedded .filing-workspace-toolbar > .filing-workspace-title {
+    order: 0;
+    flex: 1 1 auto;
+    inline-size: auto;
+  }
 }
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-conversation > :not(.filing-case-visually-hidden) {
@@ -594,9 +622,9 @@
 
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-conversation > .filing-workspace-message-scroll {
   flex: 1 1 auto;
-  min-block-size: 3rem;
+  min-block-size: 2rem;
   max-block-size: none;
-  margin-block-end: .625rem;
+  margin-block-end: 0;
   overscroll-behavior-y: contain;
 }
 
@@ -612,6 +640,7 @@
 [data-workspace-detail-bounded] [data-workspace-detail-slot] .filing-workspace-composer textarea {
   block-size: 4rem;
   min-block-size: 3rem;
+  max-block-size: clamp(3rem, calc(var(--staff-detail-viewport, 100dvh) / 8), 6rem);
 }
 
 [data-workspace-detail-slot] .filing-workspace-conversation > button {

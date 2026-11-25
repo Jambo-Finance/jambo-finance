@@ -46,6 +46,7 @@ export function createCaseConversationRequestHandler(options: {
   }
 
   return async function handle(request: Request): Promise<Response> {
+    const timing = process.env.NODE_ENV === 'development' ? { enteredAt: performance.now() } : undefined;
     const url = new URL(request.url);
     if (url.origin !== origin || request.headers.get('origin') !== origin
       || (request.headers.has('host') && request.headers.get('host') !== url.host)
@@ -69,13 +70,18 @@ export function createCaseConversationRequestHandler(options: {
       // native session and case permissions on their own transaction connection.
       const headers = new Headers(request.headers);
       if (fields.operation === 'readNewMessages' && !lockStaffReadAccess) return failure(403);
-      const readGuard = fields.operation === 'readNewMessages' ? lockStaffReadAccess : undefined;
+      const readGuard = fields.operation === 'read' || fields.operation === 'readNewMessages' ? lockStaffReadAccess : undefined;
       if (!readGuard) await assertResourceAccess(headers);
       const port = createCaseConversationOperations(headers, readGuard ? { lockStaffReadAccess: readGuard } : resourcePolicy);
       // Input validation remains in the existing service; the operation envelope
       // contains no authority, grant inference or role selection.
       const run = port[fields.operation as Operation] as (input: unknown, signal: AbortSignal) => Promise<unknown>;
-      return response(await run(fields.input, request.signal));
+      const respond = async () => response(await run(fields.input, request.signal));
+      if (process.env.NODE_ENV === 'development' && fields.operation === 'read') {
+        const { traceAuthRequest } = await import('../authentication/database-trace');
+        return await traceAuthRequest('staff_conversation', respond, timing);
+      }
+      return await respond();
     } catch (error) {
       if (isAPIError(error)) return failure([400, 401, 403, 409, 429].includes(error.statusCode) ? error.statusCode : 500);
       return failure(500);

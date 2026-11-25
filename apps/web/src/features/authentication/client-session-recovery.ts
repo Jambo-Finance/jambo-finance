@@ -14,7 +14,8 @@ export type ClientSessionRecovery = Readonly<Target & {
 
 function recoveryPath(pathname: string): AuthenticationContinuation | null {
   const destination = authenticationContinuationForPathname(pathname);
-  return destination && (readClientIntakePath(destination) || readClientCasePath(destination))
+  return destination && (readClientIntakePath(destination) || readClientCasePath(destination)
+    || destination === '/account/support' || destination.startsWith('/account/support/'))
     ? destination : null;
 }
 

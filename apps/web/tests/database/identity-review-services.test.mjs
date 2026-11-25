@@ -98,6 +98,7 @@ test('C2 actual identity services use draft SQL, native sessions and narrowly re
       assert.equal(response.headers.get('cache-control'), 'private, no-store');
       const { data } = await response.json();
       assert.equal(data.viewerUserId, actor.userId);
+      if (operation === 'open') assert.equal(data.kind, 'selected');
       return data.intake;
     }
     const draft = await intake('create-or-resume', { taxYear: 2026, requestId: randomUUID() });
@@ -124,6 +125,7 @@ test('C2 actual identity services use draft SQL, native sessions and narrowly re
     assert.equal(saved.revision, draft.revision + 1);
     assert.deepEqual(saved.answers, answers);
     assert.deepEqual(await intake('read', { taxFilingCaseId }), saved);
+    assert.deepEqual(await intake('open', { preferredTaxFilingCaseId: taxFilingCaseId }), saved);
     assert.deepEqual(await intake('create-or-resume', { taxYear: 2026, requestId: randomUUID() }), saved);
   });
   await applyIdentityReviewFixtureDraft(owner);

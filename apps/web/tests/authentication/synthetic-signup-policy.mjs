@@ -7,14 +7,11 @@ import { URL } from 'node:url';
 
 const requireApp = createRequire(new URL('../../package.json', import.meta.url));
 const syntheticEmail = /^[a-z0-9][a-z0-9._+-]{0,63}@example\.invalid$/;
-const demoEmails = new Set(['codex+founder1@placeq.com', 'codex+founder2@placeq.com',
-  'codex+user@placeq.com', 'codex+staff@placeq.com']);
 
 function fail(code) { const error = new Error(code); error.code = code; throw error; }
 function checkedPlan(values) {
   if (!Array.isArray(values) || values.length < 1 || values.length > 16
-    || !Array.from(values).every(email => typeof email === 'string'
-      && !demoEmails.has(email.toLowerCase()) && syntheticEmail.test(email))
+    || !Array.from(values).every(email => typeof email === 'string' && syntheticEmail.test(email))
     || new Set(values).size !== values.length) fail('EXACT_SYNTHETIC_RECIPIENT_PLAN_REQUIRED');
   return [...values].sort();
 }
@@ -59,13 +56,12 @@ export function installSyntheticSignupPolicy(builder, { appDirectory, stateKey }
   }));
   builder.onLoad({ filter: /^synthetic-signup-policy$/, namespace }, () => ({ loader: 'js', contents: `
     import { APIError } from 'better-auth/api';
-    const demoEmails = new Set(${JSON.stringify([...demoEmails])});
     export function requireDevelopmentSignupEmail(path, body) {
       if (path !== '/sign-up/email') return;
       const value = body && typeof body === 'object' && !Array.isArray(body) ? body.email : undefined;
       const email = typeof value === 'string' ? value.toLowerCase() : '';
       const state = globalThis[${JSON.stringify(stateKey)}];
-      if (state && !state.closed && !demoEmails.has(email) && ${syntheticEmail}.test(email)) {
+      if (state && !state.closed && ${syntheticEmail}.test(email)) {
         try {
           if (typeof state.getPlannedSignupEmails === 'function' && state.getPlannedSignupEmails().has(email)) return;
         } catch { /* A missing or changed fixture plan is a rejection. */ }
