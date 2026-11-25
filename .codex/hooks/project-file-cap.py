@@ -44,6 +44,7 @@ WORKSTREAMS = {
         "apps/web/tests/browser/toast.test.mjs",
         "docs/architecture/DEVELOPMENT_HANDOFF.md",
     ),
+    "application-performance": (None, "docs/architecture/DEVELOPMENT_HANDOFF.md"),
     "case": (
         "apps/web/tests/database/tax-filing-case-services.test.mjs",
         "apps/web/src/features/tax-filing-cases/README.md",
@@ -121,7 +122,12 @@ GUIDANCE = (
     "before adding custom behavior or a dependency, then verify affected consumers. "
     "Use WORKSTREAMS in .codex/hooks/project-file-cap.py to find the owning paths. "
     "For a new workstream, register its paths and record its chat title or ID on "
-    "the execution board. Keep temporary output under docs/output/.tmp."
+    "the execution board. Keep temporary output under docs/output/.tmp. "
+    "At closeout, stop owned fixtures and review this workstream's files. Remove "
+    "its proven unused temporaries and duplicates after checking ownership, "
+    "references and coverage or evidence. Preserve held files, other owners' "
+    "work, unique evidence and recovery material. Record meaningful removals "
+    "and what remains in the owning record."
 )
 TEST_DIRECTORIES = {"tests", "test", "__tests__", "specs", "spec", "__specs__"}
 TEXT_SUFFIXES = {

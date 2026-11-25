@@ -29,6 +29,14 @@ owns standing technical policy. Dated receipts record only what was checked.
 <a id="collaborative-development-and-learning"></a>
 ## Scope and collaboration
 
+- **Project-wide response time.** Every implementation chat and subagent targets
+  **p95 below 2.0 seconds** for each ordinary warm user-facing flow across the
+  public site, sign-in and recovery, Client, Staff and Admin. Apply this to
+  existing and new workflows. For affected flows, use existing named suites and
+  record comparable browser timings, sample counts and failures in the owning
+  workstream. Report missed or unverified targets at handoff. Preserve security,
+  correctness and accessibility. Follow the
+  [interactive measurement contract](docs/JAMBO_FINANCE_REQUIREMENTS.md#interactive-response-time).
 - Before a new implementation step, preview the outcome, files, packages,
   commands and meaningful checks. Establish whether the owner implements, the
   agent implements, or both pair. Complete authorized work and checks without
@@ -180,15 +188,16 @@ Generate an archive only on request. Publication is separate.
 - Index page docs by top-level URL family, with named child sections and links
   to shared guides. Keep active status on the board, standing policy in its
   owning guide and unique historical evidence in its referenced record.
-- Use proportionate, like-for-like checks and report limits. See the
-  [performance and evidence targets](docs/JAMBO_MVP_LIVING_GUIDE.md#86-nonfunctional-acceptance-targets).
-  Keep builds/CI independent of excluded `docs/`; supply the local reference pack
+- Keep builds/CI independent of excluded `docs/`; supply the local reference pack
   separately for fresh clones. Use existing `docs/design`, `docs/scripts`,
   `docs/output` and disposable `docs/output/.tmp` locations.
-- Clean only proven unused material from this run after checking owners and
-  references. Preserve source, approved assets, masters, licenses, useful
-  evidence, migration history and recovery material. The exact former
-  restoration ZIP is unavailable. Keep that qualification and never substitute
-  another archive for it.
-  Refresh source hashes and inspect renders before sharing current exports.
-  Record meaningful cleanup and unresolved items briefly on the board.
+- At the end of each run, review the files and resources created or changed by
+  this workstream. Stop owned fixtures and remove temporary output and redundant
+  artifacts only after checking ownership, references and coverage or evidence.
+  Preserve held files, other owners’ work, source, approved assets, masters,
+  licenses, unique evidence, migration history and recovery material. Record
+  meaningful removals and anything still pending in the owning record, with
+  active blockers on the board.
+- The exact former restoration ZIP is unavailable. Keep that qualification and
+  never substitute another archive for it. Refresh source hashes and inspect
+  renders before sharing current exports.
