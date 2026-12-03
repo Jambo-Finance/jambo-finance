@@ -133,15 +133,11 @@ services. Their test existence does not create those product capabilities.
 
 ## Operator commands are separate
 
-[Migration history](../../migrations/README.md) owns immutable SQL/snapshots/journal
-and release compatibility. These runbooks explain effects and credentials:
+[Migration history](../../migrations/README.md) owns the immutable SQL, snapshots
+and journal. The [Neon operator guide](../../scripts/apply-neon-development.md)
+owns releases, read-only preflight and support-founder provisioning. Other
+operator references:
 
-- [Founder provisioner](../../scripts/provision-founders.md): existing verified
-  accounts, preview first; support handling/management only.
-- [Read-only Neon preflight](../../scripts/preflight-neon-founders.md): offline plan
-  validation by default; explicit connection checks reviewed schema/history/ACLs.
-- [Initial development release](../../scripts/apply-neon-development.md): one-time
-  empty-target setup, already recorded; not a general upgrade/retry command.
 - [Staff Workspace migration 0009](../../scripts/migrate-staff-workspace.mjs):
   owner command for the reviewed 0009 source. The CLI checks the
   [approved hashes](../../scripts/staff-workspace-0009-review.json) before
@@ -157,14 +153,9 @@ validator simply because its old acceptance snapshot no longer fits current work
 
 ## Explicit remote development acceptance
 
-[neon-development-flow.md](neon-development-flow.md) owns the opt-in driver. No
-arguments/help does not connect. `--run-synthetic` with reviewed absolute private
-inputs is a real write to a specifically pinned existing development target, with
-empty-baseline, role/schema/ACL/TLS and exclusive cooperating-lease checks. It is
-not part of default local unit tests and must not touch persistent manual demo data.
-Application-adapter mode verifies the original configured pg/Drizzle singleton;
-injected-fixture mode has a distinct limit. Both capture mail and require exact
-owned cleanup. Neither creates real founder permissions or changes app env files.
+[Synthetic Neon acceptance](../../scripts/apply-neon-development.md#synthetic-acceptance)
+uses an explicitly approved, empty baseline on a pinned development target.
+Use the disposable suites here for ordinary local checks.
 
 The [connected browser guide](../browser/README.md#connected-native-auth-and-cases) covers actual forms
 and native cookies through its separate disposable/explicit Neon modes. Software

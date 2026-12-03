@@ -32,8 +32,8 @@ Overview loads the admitted summary, then shows progress for protected updates
 and queue previews. Lock and hidden-tab return require fresh admission.
 A valid sign-in return preserves the selected route and one valid
 `submissionId`. Staff return through localized sign-in, and Admins use the
-concealed sign-in dialog. The [session guide](../staff-session/README.md)
-covers the controller and inactivity checks.
+concealed sign-in dialog. See [session controls](#staff-session-controls)
+for the browser integration.
 
 <a id="global-support-design"></a>
 <a id="phone-case-conversation"></a>
@@ -59,6 +59,34 @@ Eligible General Support staff can opt in through **My account → Desktop
 notifications**. The registration belongs to the current sign-in. A generic
 notification opens Work, where normal Staff sign-in and admission apply.
 See the [Support notice and device-check guide](../general-support/README.md#staff-email-next-actions-and-desktop-notifications).
+
+## Staff session controls
+
+Create `createStaffSessionHttpPort()` and `createStaffSessionController(port,
+{onConceal})` in the client host. Pass the controller, `staffSessionLabels[locale]`
+and `onReauthenticate` to `StaffSessionPanel`. The callback starts the existing
+native full sign-in flow. Only staff `active` and `warning` states admit protected
+content. Wait for fresh server admission and refreshed data before restoring it.
+
+Conceal the workspace and invalidate pending reads synchronously. Keep the
+panel mounted for eligible staff, set `enabled={false}` for other hosts, call
+`invalidate()` on an account change, and `dispose()` when discarding the host.
+For same-account rotation, conceal and read again. Only a server-confirmed
+new sign-in group supersedes an uncertain lock on the previous group.
+
+The controller orders observations, reads server state on local expiry, and
+reconciles lost lock responses before revealing protected content. Foreground
+activity uses a 30-second debounce. Polling and autosave do not renew the
+deadline. The empty cross-tab `changed` hint prompts a new server read.
+Staff Workspace opts out of focus-only reads and routine activity broadcasts.
+Hidden-tab return, lock, Keep working, and Auth changes still reconcile.
+The reauthentication dialog suspends when hidden without cancelling the native
+challenge. Explicit Close cancels the visible intent. A result received while
+hidden waits for foreground admission.
+
+The HTTP adapter uses same-origin status, activity and lock endpoints with safe
+server-issued group and revision fields. See the [server contract](../../server/staff-workspace/README.md#session-control-transport).
+Use the paired Staff session labels. Swahili is pending native review.
 
 ## Submitted intake review
 
@@ -108,9 +136,14 @@ off. Native and browser prerequisites are in the
 | `pnpm test staff workspace` and `pnpm test staff workspace-http` | Workspace shell, presentation, and mounted API guards. |
 | `pnpm test staff workspace-db` | Native services, provisioning, and runtime profile with disposable PostgreSQL. |
 | `pnpm test staff workspace-intake` | Saved submissions and Staff review presentation. |
-| `pnpm test staff session-controller` | Current session, concealment, and exact return. |
+| `pnpm test staff session-controller` and `pnpm test staff session-http` | Concealment, exact return, group/revision races, and safe transport. |
 | `pnpm test staff case-list` and `pnpm test staff case-detail` | Conversation route integration. |
 | `pnpm test cases preparation-pickup` | Pilot assignment, approval, and expiry checks. |
+
+Run `pnpm --filter @jambo-finance/web typecheck` and scoped ESLint for
+`src/features/staff-session` and `tests/browser/staff.test.mjs` when changing
+session controls. The controller and HTTP checks use local doubles. Use the
+browser and database guides for rendering and native admission evidence.
 
 <a id="native-browser-acceptance--november-24"></a>
 <a id="combined-browser-verification"></a>

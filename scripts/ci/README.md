@@ -37,35 +37,26 @@ bash scripts/ci/smoke-mail-worker.sh WORKER_IMAGE WEB_IMAGE
 | Deploy | Publish and deploy the three verified digests |
 | SSH check | Run only the restricted SSH check |
 
-The owner installs the reviewed helper and provisions private packages and an
-accepted baseline before deployment. Main pushes use the protected host files
-already installed. The helper locks deployment, saves exact images, Compose and
-settings, checks health and retains current and previous releases. Environment-only
-changes create a release. Use the saved images and their matching settings for
-recovery. Keep protected off-host backups for current and previous snapshots.
-`--rehearse-rollback` is for the identical-settings check. Use
-`--rollback-staff-notices CURRENT_RELEASE PREVIOUS_RELEASE` only when the previous
-release is the verified two-queue checkpoint.
-[Owner rollout and recovery](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#staff-notice-two-queue-rollout).
+The protected helper serializes deployment, checks health and retains matching
+image digests, Compose and settings for the current and previous releases.
+Settings-only changes also create releases. Keep protected off-host recovery
+copies. Use the [owner rollout and recovery procedure](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#staff-notice-two-queue-rollout)
+for exact host steps and the compatible two-queue rollback checkpoint.
 
 ## Owner-controlled application settings
 
-Use [Web](../../infrastructure/web.env.example) and
-[worker](../../infrastructure/worker.env.example) templates. The owner enters
-private values in the existing `/etc/jambo-finance/runtime` files, root-owned
-0600 files under a root-owned 0700 directory. Use raw `KEY=value` lines with
-Compose 2.30+ `format: raw`. Preserve the selected development database, compatible
-Auth secret and shared delivery/proof keys. Use reviewed rotation procedures for
-pending proof and mail. `NODE_ENV=production` selects the runtime mode.
+Use the [Web](../../infrastructure/web.env.example) and
+[worker](../../infrastructure/worker.env.example) templates and keep credentials
+in owner-controlled settings. Use raw `KEY=value` with Compose 2.30+
+`format: raw`. Preserve the selected database, compatible Auth secret and shared
+delivery/proof keys, and run the deployed Web in `NODE_ENV=production`.
 
-The helper validates file permissions and settings before replacing services.
-Config checks validate literal settings. Bounded readiness checks verify TLS
-and database identity and role. Post-start checks include running config, public
-EN/SW registration/sign-in and anonymous session API admission. Public health is
-liveness. Verify the actual inbox, recipient and feedback separately.
-Use the saved provider and settings on rollback. An older SES web/proxy baseline
-keeps its worker paused after a failed first ZeptoMail rollout.
-[ZeptoMail release settings](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
+The helper verifies permissions and settings before service replacement.
+Readiness checks cover TLS, database identity and role. Post-start checks cover
+running configuration and public English/Kiswahili entry and session admission.
+Check inbox delivery and feedback separately from public health. Restore the
+saved provider and settings on rollback using the
+[private release procedures](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md).
 
 ## Mail worker deployment
 
@@ -80,145 +71,18 @@ predates the worker, recovery removes the candidate sender and retains durable j
 
 ## Optional Case Lark credential preparation
 
-`CASE_LARK_IMAP_PASSWORD_BASE64` is an optional worker-only key. Use the reviewed
-helper and an image that supports the silent `case-mailbox-config` check. A saved
-release containing this key runs the same check at recovery. The owner enters
-the bounded canonical base64 value in the existing protected `worker.env` under
-the deployment lock. The credential is for later owner-reviewed activation.
-
-Run the read-only pre-entry check before adding a key:
-
-```bash
-sudo -H /bin/bash -p <<'CHECK'
-set -euo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-umask 077
-for path in /etc /etc/jambo-finance /etc/jambo-finance/runtime; do
-  [[ -d $path && ! -L $path ]]
-  [[ $(stat -c '%u:%g' -- "$path") == 0:0 ]]
-  mode=$(stat -c '%a' -- "$path")
-  (( (8#$mode & 0022) == 0 ))
-done
-file=/etc/jambo-finance/runtime/worker.env
-[[ -f $file && ! -L $file ]]
-[[ $(stat -c '%u:%g %a %h' -- "$file") == '0:0 600 1' ]]
-[[ $(stat -c '%a' -- "${file%/*}") == 700 ]]
-key_status=0
-grep -Eq '^CASE_LARK_IMAP_PASSWORD(_BASE64)?=' "$file" || key_status=$?
-if [[ $key_status != 1 ]]; then
-  printf 'STOP: a Lark key exists or the file could not be checked.\n' >&2
-  exit 1
-fi
-printf 'Worker runtime metadata PASS; no Lark password key exists.\n'
-CHECK
-```
-
-Stop if the check fails. Open the existing file under the lock:
-
-```bash
-sudo -H /bin/bash -p -c '
-  export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-  umask 077
-  exec flock -n /run/lock/jambo-finance-deploy.lock \
-    nano --ignorercfiles /etc/jambo-finance/runtime/worker.env
-'
-```
-
-Paste the single unquoted encoded key, preserving the other settings. Keep the
-value out of the command line and accepted release snapshots. Check the saved
-file using the protected, read-only check:
-
-```bash
-sudo -H /usr/bin/env -i /bin/bash -p <<'CHECK'
-#!/bin/bash -p
-set +x
-set -euo pipefail
-stop() { printf 'STOP: saved worker-file check failed; no values displayed.\n' >&2; exit 1; }
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-umask 077
-(( EUID == 0 && $# == 0 )) || stop
-for directory in /etc /etc/jambo-finance /run; do
-  [[ -d $directory && ! -L $directory ]] || stop
-  [[ $(stat -c '%u:%g' -- "$directory" 2>/dev/null) == 0:0 ]] || stop
-  mode=$(stat -c '%a' -- "$directory" 2>/dev/null) || stop
-  [[ $mode =~ ^[0-7]{3,4}$ ]] || stop
-  (( (8#$mode & 0022) == 0 )) || stop
-done
-[[ -d /run/lock && ! -L /run/lock ]] || stop
-[[ $(stat -c '%u' -- /run/lock 2>/dev/null) == 0 ]] || stop
-mode=$(stat -c '%a' -- /run/lock 2>/dev/null) || stop
-[[ $mode =~ ^[0-7]{3,4}$ ]] || stop
-(( (8#$mode & 0022) == 0 || (8#$mode & 01000) != 0 )) || stop
-lock=/run/lock/jambo-finance-deploy.lock
-[[ -f $lock && ! -L $lock ]] || stop
-[[ $(stat -c '%u %h' -- "$lock" 2>/dev/null) == '0 1' ]] || stop
-mode=$(stat -c '%a' -- "$lock" 2>/dev/null) || stop
-[[ $mode =~ ^[0-7]{3,4}$ ]] || stop
-(( (8#$mode & 0022) == 0 )) || stop
-{ exec 9< "$lock"; } 2>/dev/null || stop
-flock -sn 9 2>/dev/null || stop
-file=/etc/jambo-finance/runtime/worker.env
-parent=${file%/*}
-[[ -d $parent && ! -L $parent ]] || stop
-[[ $(stat -c '%u:%g %a' -- "$parent" 2>/dev/null) == '0:0 700' ]] || stop
-[[ -f $file && ! -L $file ]] || stop
-[[ $(stat -c '%u:%g %a %h' -- "$file" 2>/dev/null) == '0:0 600 1' ]] || stop
-file_size=$(stat -c '%s' -- "$file" 2>/dev/null) || stop
-[[ $file_size =~ ^[0-9]+$ ]] || stop
-(( file_size < 65536 )) || stop
-content=
-read_status=0
-{ IFS= read -r -d '' -n 65536 content < "$file"; } 2>/dev/null || read_status=$?
-[[ $read_status == 1 && ${#content} == "$file_size" ]] || stop
-entry_count=0
-encoded=
-while IFS= read -r line || [[ -n $line ]]; do
-  case "$line" in
-    CASE_LARK_IMAP_PASSWORD=*) stop ;;
-    CASE_LARK_IMAP_PASSWORD_BASE64=*)
-      entry_count=$((entry_count + 1))
-      encoded=${line#*=}
-      ;;
-  esac
-done <<< "$content" || stop
-[[ $entry_count == 1 && ${#encoded} -gt 0 && ${#encoded} -le 16384 ]] || stop
-[[ $encoded =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || stop
-canonical=$( { printf '%s' "$encoded" | base64 --decode | base64 | tr -d '\r\n'; } 2>/dev/null) || stop
-[[ $canonical == "$encoded" ]] || stop
-unset content line encoded canonical
-printf 'PASS: worker file protected; one canonical Base64 Lark key saved.\n'
-CHECK
-```
-
-PASS establishes protected storage and exact canonical base64. The candidate
-worker's config check establishes image support and password validity. Saving
-the file does not restart a service. Run `pnpm test worker settings` and the
-saved-release check for synthetic coverage.
-[Verified scope and owner checkpoint](../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board) ·
-[Dated helper verification](../../docs/output/.tmp/lark-credential-runtime-2f9dbhml/verification.json).
+The optional worker-only `CASE_LARK_IMAP_PASSWORD_BASE64` key requires
+the reviewed worker's silent `case-mailbox-config` check. It stays separate
+from owner-approved import activation. For protected entry, saved-file
+verification and recovery, use the
+[owner's credential procedure](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#optional-case-lark-credential-preparation)
+in the private operator reference. The local check is `pnpm test worker settings`.
 
 ### Read-only worker image inventory
 
-The owner can read the installed worker image metadata before selecting a
-reviewed image for a separate, network-disabled config check:
-
-```bash
-sudo -H /usr/bin/env -i /bin/bash -p <<'CHECK'
-set +x
-set -euo pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-docker --config /root/.docker --host unix:///var/run/docker.sock container inspect \
-  --format 'CONTAINER={{.Name}} RUNNING={{.State.Running}} IMAGE_REFERENCE={{.Config.Image}} IMAGE_ID={{.Image}} SOURCE_REVISION={{index .Config.Labels "org.opencontainers.image.revision"}}' \
-  jambo-finance-worker
-docker --config /root/.docker --host unix:///var/run/docker.sock image ls \
-  --digests --no-trunc --format '{{.Repository}} {{.Tag}} {{.Digest}} {{.ID}}' | \
-  awk '$1 == "ghcr.io/jambo-finance/worker" {print "LOCAL_WORKER_IMAGE " $0}'
-CHECK
-```
-
-Match the digest and revision to the release receipt before using the image.
-Image metadata establishes identity. A separate capability check verifies the
-compiled decoder. Neither step activates Case import or notices.
+The [owner's inventory procedure](../../docs/output/ses-cutover-and-archive-review-2026-11-12/zeptomail-runtime-release.md#read-only-worker-image-inventory)
+matches installed image metadata to the release record before a separate
+network-disabled capability check.
 
 ## Optional automatic Case reference capture
 
@@ -248,9 +112,8 @@ plain exit status. A skipped run leaves compiled capability unverified.
 ### Read-only production settings presence
 
 The owner can run this one command on the VPS to report whether the reference
-settings exist, without displaying their values. It reuses the protected-file
-and existing shared-lock checks [above](#optional-case-lark-credential-preparation)
-and creates or changes no file. Do not run it against Mac development files.
+settings exist, without displaying their values. It uses the existing
+deployment lock and reads only the two protected runtime files.
 It needs both existing protected runtime files and the existing deployment lock;
 any metadata, reading or structural error stops the whole report before output.
 

@@ -1,97 +1,146 @@
-# Initial development Neon release
+# Neon development database operations
 
-`apply-neon-development.mjs` is a one-time operator tool for the reviewed empty
-Jambo Finance development target. It is never imported by the application. No
-arguments show help; complete arguments default to a read-only connected preview.
-Only explicit `--apply` creates roles, runs the saved migrations and grants rights.
-It creates no user accounts or real founder permissions, opens no route and does
-not switch the running app's environment.
+Use these operator tools to inspect the selected development database, review
+a release and prepare support-founder access. Application startup runs none of
+these tools. For local code changes start with the
+[disposable database suites](../tests/database/README.md).
 
-The exact project, organization, branch, endpoint, database, PostgreSQL major and
-three role names are pinned. Provider metadata must identify the development
-project and its `development` branch. The owner renamed the original `production`
-branch on November8 without changing its ID, endpoint, data or roles. The private
-reviewed plan pins portable schema, owners, nine migration hashes/timestamps and
-effective runtime permissions. The tool requires fresh role names, no application
-relations and no existing Drizzle schema. It refuses a populated target or an
-already-applied release; it is not a general upgrade or automatic retry command.
+## Inspect without writes
 
-The November8 release applied successfully. Before applying, the database was
-empty. All0000–0008 migrations ran through the installed Drizzle migrator under
-`jambo_migration_owner`; the full read-only preflight matched the reviewed schema,
-owners, history and runtime ACL. A second migration run was a no-op. Runtime
-database CREATE/TEMP and journal access were denied. No existing local database
-or app environment was changed. Current target evidence is owner-local under
-`docs/output/neon-development-cutover-2026-11-08/`; do not rerun initial apply.
-
-## Credentials and invocation
-
-The tool reads only the ignored root `.env.local` bootstrap credential and `.neon`
-context. It rejects alternate database/host/login/TLS overrides, checks direct and
-pooled URL parity, and uses structured `pg` connections with certificate/hostname
-verification and channel binding when offered. Private inputs must be owned
-regular files with no group/other permissions, read through `O_NOFOLLOW`.
-
-Generated32-byte random role passwords are written once, with exclusive creation
-and mode0600, to the fixed ignored root `.env.neon-development-roles.json`.
-They never enter command arguments, stdout, the plan, test logs or Git. The file
-contains credentials for all three service roles; normal application configuration
-must receive only the runtime credential. Neither this file nor the bootstrap env
-is automatically loaded into the web app.
-
-From `apps/web`, the initial preview invocation was:
+Run from `apps/web` with the repository's pinned Node and pnpm.
 
 ```sh
-pnpm exec node scripts/apply-neon-development.mjs \
-  --plan /absolute/private/path/proposed-neon-plan.json \
-  --metadata /absolute/private/path/target-metadata.json \
-  --secrets /absolute/project/root/.env.neon-development-roles.json
+pnpm exec node scripts/check-neon.mjs --help
+pnpm exec node scripts/preflight-neon-founders.mjs --plan /private/reviewed/neon-plan.json
 ```
 
-Adding `--apply` is a remote mutation and requires explicit owner authorization.
-That authorization and execution have already occurred for the recorded initial
-development release. Future migrations use the separately reviewed release plan
-and migrator credential, rather than creating these roles again or using schema
-push. The existing read-only founder preflight remains available for rechecking.
+The preflight validates the private plan and schema files offline by default.
+Its reviewed inputs pin the provider project, branch, direct endpoint, database,
+PostgreSQL major, three distinct roles, portable schema and owners, exact
+migration hashes and effective runtime ACL. Use a known-good rehearsal to
+prepare this baseline and compare provider metadata separately. An observed
+target snapshot does not approve itself.
 
-## Why the stages are separate
+Running `check-neon.mjs` without arguments connects with TLS using the root's
+private env/context files. It checks login and relation metadata and can wake
+compute. `connection: "PASS"` establishes the connection, while
+`applicationReady: false` remains intentional. The full preflight with
+`--connect` uses verified direct TLS and its separately supplied
+`NEON_FOUNDER_PREFLIGHT_PASSWORD` to compare schema, owners, roles, effective
+privileges and history in bounded read-only transactions. Keep private inputs
+owner-only and credentials out of arguments and output.
 
-1. Review private inputs/history and prove the exact target over verified TLS.
-   Preview uses a READ ONLY transaction and records initial database/schema ACLs.
-2. Freeze exact journal/SQL bytes in an owned temporary directory; verify count,
-   tag/order, hashes and times before the first remote write.
-3. In one bootstrap transaction, recheck emptiness under a transaction advisory
-   lock, restrict PUBLIC database privileges, and create fresh non-admin SQL
-   roles. Only the migrator starts with LOGIN. Runtime/operator start NOLOGIN.
-4. Connect directly as the migrator. The standard Drizzle migrator owns its own
-   transaction, creates its journal, applies the saved chain, and reruns no-op.
-   Do not put an outer `BEGIN` around it and claim the entire release is atomic.
-5. Grant table/Drizzle-schema rights as the actual migration owner. Bootstrap
-   grants public-schema USAGE and enables the two restricted logins afterward.
-6. Run full read-only schema/history/ownership/role/ACL acceptance as the founder
-   operator, check runtime CREATE/TEMP separately, and prove no users/staff/cases
-   were created. This preflight grants no founder accounts.
+## Plan an existing target release
 
-The grants reuse `neon-runtime-profile.mjs`, not broad fixture CRUD. The optional
-pending-factor cancellation grant stays off. Role identity/permissions are
-separate from human staff eligibility, support assignments, documents and signing.
+1. Freeze the exact source, journal and intended target. Verify recovery for
+   retained data before applying DDL.
+2. Use the reviewed direct migrator connection, the saved numbered SQL and the
+   [migration guide](../migrations/README.md). Recheck history, ownership,
+   grants and a no-op rerun. Keep the migration login outside the app.
+3. Review the [restricted runtime profile](neon-runtime-profile.md) and any
+   feature-specific supplements. Check effective rights, including PUBLIC,
+   inherited and default grants. New column grants cannot narrow broader rights.
+4. Run the reviewed read-only preflight and approved synthetic acceptance.
+   Qualify readiness, app connection changes, founder grants and route
+   exposure independently. A production data cutover needs separate approval.
+5. Use the restricted pooled runtime login. Keep locks, savepoints and local
+   settings inside their transaction. On an uncertain write, reconcile the same
+   operation key before retrying. Before switching settings, plan how to retain
+   or reconcile writes made after the switch.
 
-## Failure and recovery
+### Initial release tool
 
-Errors report only a stage, bounded code/SQLSTATE and whether restricted logins
-were disabled. No raw query, token, password or driver message is printed.
-After a confirmed role-creation checkpoint, a later failure attempts NOLOGIN on
-runtime/operator and reports whether that succeeded. It never drops data, replays
-an uncertain commit or retries apply automatically. Retain the private credentials
-and inspect the exact remote checkpoint before proceeding.
+`apply-neon-development.mjs` prepared the one-time release for a pinned,
+empty target with fresh role names. It defaults to help or, with complete
+reviewed arguments, a connected read-only preview. `--apply` is a separate
+operator write. The historical initial release is complete. Use the existing
+target procedure above for subsequent migrations.
 
-Drizzle can leave its empty schema/journal if migration setup fails before its
-transaction. An uncertain initial role-transaction COMMIT may require inspection;
-runtime/operator were created NOLOGIN in that transaction. No automatic database
-restore or destructive rollback is provided. The initial empty inventory and
-provider retention metadata are evidence, not a tested Neon restore.
+The initial release wrote generated role passwords once to an ignored,
+owner-only file. It applied the saved chain directly as the migrator and enabled
+restricted logins after grants. A later fault triggers a best-effort login
+disable when the role-creation checkpoint is known. Inspect the stage and
+private checkpoint after a failure. Drizzle setup can leave its schema or
+journal, and an unconfirmed role transaction can require inspection. Blind
+retry or destructive rollback can lose the only recovery state.
 
-The [cutover sequence](neon-cutover.md) and [runtime profile](neon-runtime-profile.md)
-own the wider boundaries. Pooled runtime and native Auth/case acceptance use a
-separate opt-in synthetic test process, captured mail and exact cleanup. No real
-founder bootstrap or running-app configuration switch follows automatically.
+## Founder provisioning
+
+Existing verified Auth accounts qualify only after the owner's onboarding
+approval and the applicable Auth, mail and exposure checks. The dedicated role
+and target-bound manifest are separate from app settings.
+
+```sh
+pnpm exec node scripts/provision-founders.mjs --help
+pnpm exec node scripts/provision-founders.mjs --manifest /private/reviewed/founders.json
+```
+
+The second command is a read-only preview. The manifest schema is enforced by
+[`validateManifest`](provision-founders.mjs). It requires a UUIDv4 request ID, a
+reviewed target with schema fingerprint and migration history, and one of these
+initial-only shapes.
+
+| Version | Required account fields |
+| --- | --- |
+| `1` | `founderUserIds` with exactly two distinct existing Auth user IDs |
+| `2` | `stage: "single-initial"` and one `founderUserId` |
+
+Use an owner-only regular manifest (at most 32 KiB). A verified TLS connection
+uses a dedicated `FOUNDER_PROVISION_PASSWORD` from the private operator secret
+mechanism. The manifest contains no password. Its fingerprint covers the four
+founder-related relations, so use the full preflight for broader acceptance.
+
+`--apply` requires separate authorization for the selected accounts. It
+rechecks the target and history, locks the named users before staff rows and
+commits support handling, management and attributable audit together. An
+exact completed request returns `already_provisioned`. Different or ambiguous
+state stops. Retain the approved request UUID on an uncertain commit. V2
+reports a separate deterministic audit UUID. Neither version adds to an
+existing bootstrap. Preparation, document access, export and signing have
+their own controls.
+
+## Synthetic acceptance
+
+The [connected Neon driver](../tests/database/neon-development-flow.mjs)
+defaults to help and needs separate connectivity and write approval. It
+requires an empty, pinned development baseline and private reviewed paths.
+
+```sh
+pnpm exec node tests/database/neon-development-flow.mjs --help
+```
+
+The explicit `--run-synthetic` run requires `--plan` and `--secrets`. It
+exercises native Auth, restricted founder setup, pooled Case transactions and
+savepoints, exact retry, revocation and denied writes. The optional
+`--use-local-app-database` checks the unmodified configured application
+adapter and requires the authorized connection switch first. Both modes
+capture email, serialize cooperating runs and record a private ownership
+manifest. Cleanup removes only owned synthetic rows and rechecks the empty
+baseline and full preflight. Keep the manifest if cleanup stops for recovery.
+This run cannot establish full browser, hardware, live mail or production
+acceptance.
+
+### Named local checks
+
+From the repository root, use the installed PostgreSQL tools and prerequisites
+in the [database test guide](../tests/database/README.md).
+
+```sh
+pnpm test founders preflight
+pnpm test founders provisioning
+pnpm test neon-release
+pnpm test migrations chain
+pnpm test runtime-profile effective-grants
+pnpm test runtime-profile restricted-auth
+pnpm test synthetic-browser database
+pnpm test cases conversation-facade
+```
+
+Expect passes against synthetic fixtures. Use PostgreSQL 18 for the dedicated
+baseline check. Local results cover test behavior, not the selected Neon target.
+
+If you have the private reference pack, see the
+[initial release and recovery record](../../../docs/output/neon-development-cutover-2026-11-08/checkpoint.md)
+for the target, historical commands and observed results. Use the
+[execution board](../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board)
+for the current selection and holds.

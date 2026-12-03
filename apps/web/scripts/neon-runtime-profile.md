@@ -155,9 +155,9 @@ migration and native-Auth/case testing only; November8 development installation 
 recorded above. Future changes require their own target/scope acceptance. The fixture must install this profile on a fresh
 restricted role, record actual emitted SQL/effective rights, test denied writes,
 and report any justified profile correction. Keep the optional cancellation run
-separate. The [staged cutover plan](neon-cutover.md) records what remains. Before a Neon cutover, freeze reviewed source/history, reconcile actual
+separate. The [staged cutover plan](apply-neon-development.md#plan-an-existing-target-release) records what remains. Before a Neon cutover, freeze reviewed source/history, reconcile actual
 ownership/PUBLIC/default grants and generate the reviewed portable schema/runtime
-ACL inputs for the [read-only preflight](preflight-neon-founders.md). Real role/
+ACL inputs for the [read-only preflight](apply-neon-development.md#inspect-without-writes). Real role/
 grant installation, migrations, account bootstrap and route exposure remain
 separately held; this data module changes none of them.
 

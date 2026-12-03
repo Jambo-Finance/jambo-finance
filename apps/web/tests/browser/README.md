@@ -108,6 +108,64 @@ Run `pnpm test authentication-client browser --toast-only` for the shared
 Sonner notification host, or `pnpm test authentication-client dialog-review`
 for dialog focus. Use the isolated loopback host and installed Chromium.
 
+## Paper Trail recovery pages
+
+### Native behavior and limits
+
+Unmatched document routes use `src/app/global-not-found.tsx`. Matched route
+errors use the nearest error boundary. A missing page returns 404 before
+streaming. An already-started stream can retain 200 with `noindex`. The 404
+keeps its localized heading and Home and footer links usable before scripts.
+Hydration adds menu, theme and language controls. Malformed document IDs and
+the production-disabled slideshow use the same 404. Protected admission and
+JSON API failures use their own handlers.
+
+### Production error-page integration
+
+From the repository root, after a coordinated Web production build:
+
+```sh
+pnpm --filter @jambo-finance/web exec node tests/error-pages/production.mjs http
+```
+
+The runner starts the standalone build on loopback with a credential-free
+fixture. It checks status, locale, malformed record URLs, HTML links and
+localized `noindex` metadata. Add `--no-report` for terminal-only results.
+To reuse an existing credential-free fixture, set
+`ERROR_PAGES_ORIGIN=http://localhost:3100` on the runner and
+`BETTER_AUTH_URL=https://web-fixture.example.invalid` on the fixture process.
+
+### Production 404 before JavaScript
+
+```sh
+pnpm --filter @jambo-finance/web exec node tests/error-pages/production.mjs bootstrap
+```
+
+Use the same build, local reference pack and Chromium. This runs the HTTP
+checks, verifies the 404 markup, links and theme before scripts, and checks
+menu, locale and Home navigation after hydration.
+
+### Slow recovery layout
+
+```sh
+pnpm --filter @jambo-finance/web exec node tests/error-pages/production.mjs layout
+```
+
+The disposable fixture delays navigation and footer by at least 650 ms. It
+checks reflow, focus, scroll, Back and segment Retry in both locales at
+320, 390 and 1440 px. Use `--menu` to select a section. See the
+[Auth configuration checks](../../src/features/authentication/authentication-guide.md#built-server-configuration-profiles)
+for sign-in configuration and social artwork.
+
+<a id="dated-verification"></a>
+
+### Recovery page evidence
+
+- November 8 Paper Trail and root-crash recovery. [Application](../../../../docs/output/error-pages-states/implementation/final-retained/review.json) · [Private fault](../../../../docs/output/error-pages-states/implementation/lazy-candidate-BB6/private-qa/review.json) · [Visual study](../../../../docs/output/error-pages-states/visual-critique.md) · [Language review](../../../../docs/output/language-review/error-pages-states/language-proposals.md).
+- November 8 editable Canvas review. [Checkpoint](../../../../docs/output/error-pages-states/canvas-implementation/checkpoint.json) · [Sync receipt](../../../../docs/output/error-pages-states/canvas-implementation/sync-receipt.json).
+- November 12 standalone 404 with working footer links before scripts. [Release coordination](../../../../docs/architecture/DEVELOPMENT_HANDOFF.md#current-execution-board).
+- November 13 consolidated coverage and 62 equivalent evidence removals. [Public receipt](../../../../docs/output/error-pages-states/implementation/css-global-f6j3/public-qa/review.json) · [Private receipt](../../../../docs/output/error-pages-states/implementation/lazy-candidate-BB6/private-run.json).
+
 <a id="accepted-rollout-5f17bf3--november-13-2026"></a>
 ## Dated evidence
 

@@ -59,7 +59,7 @@ WORKSTREAMS = {
     ),
     "founder-provisioning": (
         "apps/web/tests/database/founder-provisioning.test.mjs",
-        "apps/web/scripts/provision-founders.md",
+        "apps/web/scripts/apply-neon-development.md",
     ),
     "database-privileges": (
         "apps/web/tests/database/neon-runtime-profile.test.mjs",
@@ -75,11 +75,11 @@ WORKSTREAMS = {
     ),
     "neon-acceptance": (
         "apps/web/tests/database/neon-development-flow.mjs",
-        "apps/web/tests/database/neon-development-flow.md",
+        "apps/web/scripts/apply-neon-development.md",
     ),
     "error-pages": (
         "apps/web/tests/error-pages/production.mjs",
-        "apps/web/tests/error-pages/README.md",
+        "apps/web/tests/browser/README.md",
     ),
     "mail": ("packages/mail/tests/mail.test.mjs", "packages/mail/README.md"),
     "worker": ("apps/worker/tests/delivery.test.mjs", "apps/worker/README.md"),

@@ -1,87 +1,60 @@
-# Tax filing case migrations and release history
+# Database migrations
 
-**November20 current development state:** registered0000–0022 is applied,
-23 migration rows and45 public tables.0021 adds six versioned Intake/submission
-tables with six limited Web grants; separately approved0022 adds one mock spouse-
-permission history table and only SELECT/INSERT for the existing app role.
-Guarded applies preserved predecessor definitions, row-version aggregates, ACLs/
-defaults and queue metadata. No migration runs at application startup.
-[Current Intake state and receipts](../README.md#normal-intake-submissions-and-staff-review)
-records source/checks, normal ngrok activation and pending signed-in acceptance.
-Do not replay completed migrations. Earlier dated paragraphs retain their scope.
+The [Drizzle journal](meta/_journal.json), numbered SQL and snapshots register
+schema changes. Preserve applied SQL, snapshots and journal entries. The
+[Drizzle generation config](../drizzle.config.ts) lists managed schema modules.
+Startup does not migrate the database.
 
-Earlier 0004–0010 activation and rehearsal results remain in the
-[local case setup](../scripts/prepare-local-tax-filing-cases.md),
-[Neon cutover guide](../scripts/neon-cutover.md), and local
-[development activation receipt](../../../docs/output/client-account-c1-2026-11-09/development-activation.json).
-Use the current journal and effective grants for each rollout.
+## Review and rehearse
 
-Preserve the committed migration history:
+1. Verify the target journal, tracked source and effective grants. Use the
+   [operator guide](../scripts/apply-neon-development.md#plan-an-existing-target-release)
+   to plan target and recovery checks before a retained-data rollout.
+2. Register additive changes against the current tip, with matching SQL,
+   snapshot and journal. See the [draft index](drafts/README.md) for proposals
+   and source fixtures. Apply only registered changes.
+3. Rehearse the upgrade on populated disposable data through the standard
+   migrator. Verify rollback on an injected failure, retained data/object
+   identity, exact history, no-op rerun and restricted runtime operations.
+4. Coordinate matching application and worker source before an approved
+   rollout. Use a direct connection as the dedicated migrator. The runtime
+   role must not own tables, edit history or inherit release privileges.
+   A configuration rollback must keep additive schema and retained records.
 
-- `0000`–`0003` are Auth-owned history.
-- `0004_case_foundation.sql` creates the six application tables under their original case names.
-- `0005_filing_request_names.sql` renames those objects to filing-request names and converts `case.created` to `filing_request.created`.
-- New `0006_tax_filing_case_names.sql` performs40 statements renaming those same objects to tax-filing-case names and converting only `filing_request.created` to `tax_filing_case.created` under its updated check.
-- `0007` adds passkey credential uniqueness; `0008` adds current session-access policy.
-- `0009_staff_workspace.sql` adds the four independent Workspace tables.
-- `0010_tax_filing_case_intake.sql` adds the two intake tables and extends the audit action check.
+```sh
+pnpm test migrations chain
+pnpm test migrations case-history
+pnpm test migrations staff-upgrade
+```
 
-Both rename migrations operate in place inside the official migrator transaction.
-No table is recreated. Four explicit short foreign-key names avoid PostgreSQL's
-63-byte limit, including the otherwise64-byte message-to-case relationship name.
-All0000–0005 SQL/snapshots and their six journal entries remain byte-identical.
-`meta/0006_snapshot.json` extends0005 and records that rename snapshot. Later
-snapshots preserve the separate 0007 uniqueness and 0008 session-policy changes.
+See [database test setup and limits](../tests/database/README.md). These tests
+run with disposable PostgreSQL. A pass proves the tested upgrade and rights
+under the fixture's conditions.
 
-Current application tables are `staff_access`, `tax_filing_case`,
-`tax_filing_case_client_access`, `tax_filing_case_support_grant`,
-`tax_filing_case_message` and `audit_event`. Their reference column is
-`tax_filing_case_id`. At the 0006 rename snapshot Auth's eight tables were unchanged; 0008 later adds
-`sign_in_policy`, making nine Auth/policy plus six application tables. Current
-Drizzle configuration lists the consumed schema modules; it is a generation input,
-not an application-startup migration runner. No package was added.
+## Historical migration boundaries
 
-The [chain test](../tests/database/migration-chain.test.mjs) covers the historical
-rename/Workspace prefixes and current0000–0010 chain on PostgreSQL18 under a non-superuser migration owner
-in fresh private fixtures. Restricted roles then
-run founder preview/provisioning, creation, assignment, replies, workspace reads
-and scoped lists. The [populated upgrade suite](../tests/database/migration-chain.test.mjs)
-rehearses both0004→0005 and0005→0006 with synthetic retained records. It injects a
-conversion failure to prove complete rollback, then checks successful retry,
-physical identities, grants, constraints and an exact journal/no-op rerun.
-[Test instructions and limits](../tests/database/README.md) own the current checks.
-These fixtures contact no existing application database.
+- `0000`–`0003` are Auth history. `0004` creates Case foundations; `0005` and
+  `0006` rename the same relations in place, including the corresponding
+  creation audit action. `0006` uses explicit short foreign-key names for
+  PostgreSQL's 63-byte identifier limit. Coordinate the old runtime's shutdown
+  and matching replacement for the rename history; there are no compatibility
+  views. Review effective grants after each release.
+- `0007` adds passkey credential uniqueness, `0008` current session policy,
+  `0009` Staff Workspace and `0010` the first two Case Intake tables. The
+  [reviewed Intake changes](../README.md#normal-intake-submissions-and-staff-review)
+  cover later question, version and submission registrations.
+- Web permissions for historical Case foundations stay scoped to the
+  operational columns: `staff_access.updated_at` for row locks, case revision
+  and message-counter updates, and support-grant revocation fields. Apply the
+  [runtime profile](../scripts/neon-runtime-profile.md) for current grants and
+  separate roles. Trusted-server privileges still require current session,
+  eligibility and exact membership or resource grants on every operation.
 
-The web role must not own schema/tables, edit migration history or inherit release
-or provisioning roles. Its unchanged application needs are:
-
-| Table | Web permissions |
-|---|---|
-| staff_access | SELECT; UPDATE(updated_at) for row locks |
-| tax_filing_case | SELECT, INSERT; UPDATE(revision,last_message_number,updated_at) |
-| tax_filing_case_client_access | SELECT, INSERT for initial self-membership |
-| tax_filing_case_support_grant | SELECT, INSERT; UPDATE(revoked_at,revoked_by_user_id,revocation_reason) |
-| tax_filing_case_message, audit_event | SELECT, INSERT |
-
-Drizzle includes defaulted insertable columns, so those five INSERT grants cover
-the full table. Existing grants follow relation/column identities through0006;
-new release grants must use current names. Timestamp UPDATE is a bounded write
-privilege required for row-locking SELECT. These are trusted-server permissions,
-not row-level tenant isolation: services still check current identity, eligibility
-and exact membership/grants. No other application UPDATE, DELETE, TRUNCATE, schema
-or history privilege is selected. Auth lifecycle grants and the narrower founder
-operator remain separately reviewed.
-
-Before an existing-database rollout:
-
-1. Recheck actual journal, source, Auth dependency and the complete release.
-2. Review target ownership, memberships, PUBLIC/default privileges, provider compatibility and credential separation.
-3. Prove backup/restore, then stop old-name workers with routes closed. Use a dedicated release credential, apply reviewed migrations and deploy matching source before restarting. There are no compatibility views or mixed-version promises.
-4. Apply only through a separately authorized release. Preview the real founder pair through controlled provisioning.
-
-Auth action/MFA/idle policy, browser/localization, Origin/CSRF, document/mail gates
-and whole-host RAM acceptance remain separate. This rehearsal grants no real
-permissions, changes no existing database and opens no route.
+For the owner-local record of earlier rollout, see the
+[development Intake activation](../../../docs/output/client-account-c1-2026-11-09/development-activation.json)
+and the operator guide's initial release evidence. [Local case
+setup](../scripts/prepare-local-tax-filing-cases.md) covers the separate synthetic
+operator fixture.
 
 ## General Support Claim and Staff notices
 

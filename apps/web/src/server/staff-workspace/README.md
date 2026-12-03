@@ -130,7 +130,7 @@ The helper reuses the existing founder command's strict private manifest reader.
 Version1 remains exactly `version,requestId,founderUserIds,target` with two targets.
 Version2 is exactly `version,stage,requestId,founderUserId,target`, with `version:2`,
 `stage:'single-initial'` and one singular target. It does not accept a one-item v1
-array or an addition stage. See `scripts/provision-founders.md` for both shapes;
+array or an addition stage. See the [founder guide](../../../scripts/apply-neon-development.md#founder-provisioning) for both shapes;
 the target contains `host,port,transport,database,role,schemaFingerprint,history`.
 `history` is an ordered list of `{hash,createdAt}`. Use an owned regular file with
 mode 0600, outside source control; no password belongs in it. Do not reuse the old
@@ -278,10 +278,56 @@ audit before native issuance, so the old constraint rejects it without issuing
 a link. Source implementation does not apply or register that draft, grant rights
 on a retained target, send live mail, or establish actual-device acceptance.
 
+## Request to protected case operation
+
+Resolve the native cookie through `resolveCurrentSession` before opening the
+case transaction. Take sorted user SHARE locks before the exact native session
+lock. `policy-selection.ts` classifies retained staff rows for staff timing.
+Auth's `recheckSessionAccess` then checks native setup, factor provenance,
+sign-in policy, expiry and recovery restrictions on the transaction. The Case
+service separately locks and checks current staff eligibility, participation and
+grants after waits and before returning data or committing a protected write.
+Replies commit the message and audit together. A new transport must explicitly
+supply the Case operation policy.
+
+Classification acquires no staff row lock before Case's sorted staff-lock
+phase. Eligibility writers, including founder provisioning, take the
+conflicting user NO KEY UPDATE lock before changing staff state. This also
+serializes absent-row promotion with classification. Preserve that order when
+adding eligibility writers.
+
+## Session-control transport
+
+The explicit Node Route Handlers under `/api/session-policy/` are request-time
+only. Shared `staff-session/route-handler.ts` rejects unsupported methods,
+including HEAD and OPTIONS, and uses `validateResourceRequest` before loading
+the current eligibility and policy modules. The transport enforces the configured
+host, same-origin Fetch Metadata for GETs without Origin, and exact Origin on POSTs.
+It preserves cookies, body, headers, and cancellation. Auth/onboarding endpoint
+allowlists remain separate.
+
+| Endpoint | Accepted JSON | Effect |
+| --- | --- | --- |
+| `GET /api/session-policy/status` | None | Read safe status without renewing activity. |
+| `POST /api/session-policy/activity` | `{signInId, revision}` | Extend a still-valid sign-in group after current activity. |
+| `POST /api/session-policy/lock` | `{signInId}` | Lock the current group. |
+
+POSTs reject unknown fields and enforce a 1 KiB body limit and 5-second read
+limit. The adapter returns fixed denial codes and private, no-store responses.
+Module initialization failure returns `SESSION_POLICY_UNAVAILABLE`. Identity,
+factor evidence and deadlines come from the server.
+
+`assertCurrentSupportStaff` takes the user lock, rechecks the native session,
+locks active support eligibility, and rechecks native state again. Workspace
+session control uses its current workspace membership callback. Native Auth
+independently rechecks its policy within the activity or lock transaction.
+Only full sign-in creates a fresh sign-in group for reentry. The old group
+stays locked and each resource still checks its own authority.
+
 ## Verification
 
-From `apps/web`, `pnpm exec node --test --test-concurrency=1 tests/database/staff-workspace-services.test.mjs`
-uses the existing owned socket-only PostgreSQL fixture and maintained native
+From the repository root, `pnpm test staff workspace-db` uses the existing
+owned socket-only PostgreSQL fixture and maintained native
 signed cookies, with explicit synthetic factor-policy facts. It reads no app env,
 contacts no existing target and forbids network/mail. Cases cover invitation
 hash/expiry/single-use/replay and recipient/setup checks, safe HTTP/delivery,
@@ -293,8 +339,14 @@ The operator checks cover read-only preview, exact retained-pair provisioning an
 retry, native setup/evidence requirements, changed-state refusal, target/schema/
 history/privilege drift, transactional rollback, concurrent retry and current
 eligibility after an independently observed Auth user-lock wait.
-Select `Provisioning` for the operator section or `Runtime profile definitions`
-for the offline grant comparison.
+Use `pnpm test staff workspace-provisioning` for the operator cases and
+`pnpm test staff workspace-grants` for the grant comparison. Use
+`pnpm test staff session-policy-routes` and `pnpm test staff session-request`
+for mounted route wiring, bounded cancellation, and origin checks. The
+`Resource admission` section in `authentication-client.test.mjs` covers the
+configured transports, including origin pinning and rejection before private
+runtime settings. Use `pnpm test cases conversation-facade` for observed
+lock-versus-reply orderings and expiry during a Case lock wait.
 From the repository root, `pnpm --filter @jambo-finance/web typecheck` checks
 this backend with the rest of the web app and regenerates Next route types.
 

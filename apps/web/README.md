@@ -147,8 +147,9 @@ Public pages use next-intl and the
 [shared public shell](src/components/public/page-shell.tsx). Preserve the approved
 logo and motion, standard next-themes startup, React-managed theme favicons and
 responsive image delivery. The Blog and Help crop references ship with the
-[asset licenses](public/licenses). See the local
-[Website source guide](../../docs/architecture/DEVELOPMENT_HANDOFF.md#public-website-shared-main).
+[asset licenses](public/licenses). The local
+[design system guide](../../docs/design/DESIGN_SYSTEM_AND_BRAND_ASSETS.md)
+points to current tokens, shared components and the editable canvas.
 
 ## Checks and operational boundaries
 
@@ -162,9 +163,10 @@ pnpm --filter @jambo-finance/web start
 
 Use `pnpm test account intake`, `pnpm test staff workspace` and
 `pnpm test support guest-controller` for focused coverage. Confirm the fixture
-target and prerequisites in the [browser](tests/browser/README.md),
-[database](tests/database/README.md) or [error-page](tests/error-pages/README.md)
-guide. Keep operator previews, migrations and recovery in their named runbooks.
+target and prerequisites in the [browser guide](tests/browser/README.md),
+including [recovery pages](tests/browser/README.md#paper-trail-recovery-pages),
+or the [database fixture guide](tests/database/README.md). See
+[database operations](scripts/apply-neon-development.md) for operator checks.
 
 The owner-supplied local `docs/` pack provides design and architecture references.
 With it installed, `node docs/scripts/check_architecture.mjs` checks the route

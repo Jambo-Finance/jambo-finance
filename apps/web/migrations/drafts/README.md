@@ -78,6 +78,16 @@ The [Identity review SQL](identity-review.sql) is a draft. The Identity review
 service tests apply it to the reviewed 0010 baseline in a disposable database.
 Registration and deployment require a separate decision.
 
+## Initial Case Intake
+
+The saved `tax-filing-case-intake.sql` and snapshot were generated from
+`0009`, preserving its nineteen tables and adding two intake audit actions.
+The draft became [registered 0010](../0010_tax_filing_case_intake.sql) after
+separate review. Its exact-retry command records the original result by actor
+and request UUID. Replay still requires current session and Case admission.
+Keep the saved SQL and snapshot as source history. Use the numbered migration
+and journal for application.
+
 ## Versioned Intake and mock spouse permission
 
 The registered0021/0022 successors are applied to development. The guided Intake,
