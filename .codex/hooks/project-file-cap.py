@@ -100,6 +100,7 @@ WORKSTREAMS = {
     "canvas": (None, "docs/design/PROTOTYPE_CANVAS.md"),
     "brand-assets": (None, "docs/design/DESIGN_SYSTEM_AND_BRAND_ASSETS.md"),
     "test-consolidation": (None, "docs/output/web-test-consolidation-verification.txt"),
+    "project-overview": (None, "README.md"),
 }
 
 OWNERS = {
@@ -109,9 +110,12 @@ OWNERS = {
 
 GUIDANCE = (
     "Use one maintained test file and one lightweight, searchable text reference per "
-    "Jambo Finance workstream. Keep maintained files concise: revise or remove "
-    "superseded guidance in place, link shared material, and preserve unique "
-    "dated evidence. Extend the existing named test sections with new behavior "
+    "Jambo Finance workstream. Keep READMEs brief with purpose, setup, usage, "
+    "and named checks. At closeout, update the existing outcome with the result, "
+    "scope, and limits. Remove superseded notes in the same edit and link the "
+    "owning evidence once. Retain intermediate attempts only for distinct "
+    "findings, decisions, open problems, or recovery. Extend the existing named "
+    "test sections with new behavior "
     "coverage, reuse compatible fixtures, and preserve existing cases and named "
     "runs. Use the existing test menu. "
     "Before implementing, search for the owning function or component and inspect "

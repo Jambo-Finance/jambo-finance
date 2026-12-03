@@ -113,18 +113,10 @@ or automatic recovery administrator is installed.
 
 ## Schema, operator bootstrap and permissions
 
-`migrations/0009_staff_workspace.sql` is the registered additive migration with
-its matching Drizzle snapshot/journal and schema configuration. It creates only
-membership, invitation, removal and event tables. The original draft remains as
-dated evidence;0000–0008 and their snapshots are unchanged. In the owner-led
-November9 walkthrough, the owner reported a successful guarded0009 apply to the
-existing development database: ten journal entries and four empty owner-held
-tables, with no new non-owner grants or account changes. The owner receipt is
-`docs/output/staff-workspace-activation-2026-11-09/owner-migration.json` from the
-repository root. That receipt records the pre-provisioning stage. Subsequent
-operator/account activation is recorded below; the current registered history
-has eleven entries through0010 for the separately owned basic intake. Do not
-rerun the migration or the historical empty-database installer from this guide.
+The [registered migration](../../../migrations/0009_staff_workspace.sql) adds
+membership, invitation, removal, and event tables. The [migrations guide](../../../migrations/README.md)
+owns release order. The earlier owner-led apply is recorded in the local
+[migration receipt](../../../../../docs/output/staff-workspace-activation-2026-11-09/owner-migration.json).
 
 `scripts/provision-workspace-admins.mjs` is the separate controlled operator
 helper. It creates neither accounts nor retained support-founder evidence. Its
@@ -193,38 +185,16 @@ the SELECT subset. Credentials come only from `WORKSPACE_PROVISION_PASSWORD`
 (optional for the explicit owned Unix socket); no app env, DATABASE_URL,
 PGPASSWORD or pgpass-file fallback is read. TLS requires verified peer identity.
 
-The November9 read-only development check found the exact retained0008 history,
-one matching founder1 account with verified email, one verified authenticator and
-acknowledged current recovery codes, no staff eligibility/bootstrap history, and
-no workspace tables. It read no password/factor secrets and wrote nothing.
-That check is a dated pre-migration snapshot. The owner subsequently reported
-successful0009 application and the exact thirteen-statement application runtime
-permission delta; see `owner-migration.json` and `owner-runtime.json` in the
-activation output folder. No SQL role, Auth account or personal founder/Admin
-grant was created by those two steps. Auth then completed the owner-selected
-development activation: the dedicated restricted Workspace operator and v2
-founder1-only support-founder/Admin provisioning, followed by0010 basic intake.
-`docs/output/client-account-c1-2026-11-09/development-activation.json` records
-eleven migration entries, one active Admin and no other Staff/reviewer/signing
-grant. The existing Auth identity, credentials and client records were preserved;
-the same account can use its independently authorized client and Admin views.
-That dated activation does not establish current readiness for a later operation,
-accepted deployment, device ceremonies or live mail. Recheck the selected target,
-schema, history and permissions for each separately authorized operation.
+Review the current effective rights before apply. The optional
+`staffWorkspace:true` runtime profile includes the narrow Workspace grants.
+[Runtime profile](../../../scripts/neon-runtime-profile.md) ·
+[Operator grant renderer](../../../scripts/staff-workspace-permissions.mjs).
 
-`scripts/neon-runtime-profile.mjs` now has the explicit `staffWorkspace:true`
-profile. It emits nineteen-table rights including narrow workspace INSERTs and
-ordinary legacy eligibility writes; omission/false preserves the original
-fifteen-table profile byte for byte. `scripts/staff-workspace-permissions.mjs`
-separately renders the restricted workspace operator or SELECT-only preview
-rights, without connecting, creating roles or applying SQL. The founder operator
-remains separate. Review actual effective privileges: additive narrow grants do
-not remove broader existing or inherited access.
-
-The concrete source/check/readiness/activation plan is in
-`docs/output/staff-workspace-activation-2026-11-09/README.md` from the repository
-root. It selects founder1 only, keeps the same Auth identity/client grants and
-does not select a production target, deployment or second-founder activation.
+The local [development activation receipt](../../../../../docs/output/client-account-c1-2026-11-09/development-activation.json)
+records the single initial founder/Admin and preserved Client access. The
+[migration and grant receipts](../../../../../docs/output/staff-workspace-activation-2026-11-09/README.md)
+record that stage and its limits. Recheck target, schema, history, and rights
+before any separately authorized operation.
 
 Before real invitation rollout, the ingress owner must verify the installed
 logging configuration and actual logs. The committed Nginx source uses structured

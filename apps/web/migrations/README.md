@@ -10,44 +10,11 @@ defaults and queue metadata. No migration runs at application startup.
 records source/checks, normal ngrok activation and pending signed-in acceptance.
 Do not replay completed migrations. Earlier dated paragraphs retain their scope.
 
-**November9 retained development activation:** history now contains0000–0010.
-After the owner's0009 Staff Workspace exercise, Auth completed the selected
-single-initial founder1 client/Admin activation and applied0010 intake with
-three narrow runtime grants. Two private populated PostgreSQL18.6 rehearsals,
-preservation/permission checks and a native migration no-op rerun passed. See
-`docs/output/client-account-c1-2026-11-09/development-activation.json` and the
-current execution board. This does not activate submission/review/signing or
-establish physical-device/mail/deployed acceptance. Earlier dated release
-paragraphs and the original six-table permission description below retain their
-recorded scope; current optional Workspace/intake rights are in the runtime profile.
-
-**November8 development Neon application:** The owner authorized the reviewed
-0000–0008 chain and restricted SQL service roles in project
-`jambo-finance-development`, branch `development` (renamed from `production` with
-the same branch ID/endpoint). Actual schema/history/ownership/effective rights
-match the PostgreSQL18.6 rehearsal; rerun is no-op. Remote native Auth/case tests
-passed and all synthetic records were removed. No real founder account or public
-route was enabled, and the running app's local connection remains unchanged.
-See [the initial release tool](../scripts/apply-neon-development.md) and
-[cutover sequence](../scripts/neon-cutover.md). The following local-database
-paragraphs retain their dated scope; this applies no new SQL migration and
-rewrites no historical SQL/snapshot/journal entry.
-
-**November7 local application:** the owner's existing development database now has
-0004–0007 applied through the guarded Auth cutover, with a private backup/restore
-rehearsal and unchanged Auth grants/data.0007 adds passkey credential uniqueness;
-the earlier0006 review below describes Auth preservation before that intended
-change. The six case tables were ungranted at that cutover. The later local case
-milestone installed the narrow runtime profile below; its preparation, browser
-verification and cleanup are owned separately. See the
-[local case preparation guide](../scripts/prepare-local-tax-filing-cases.md) and
-[Auth test guide](../src/features/authentication/authentication-guide.md#browser-local-and-neon-boundaries)
-for the current prerequisites and historical smoke-runner boundary. Other
-databases are unaffected.
-
-The owner selected **tax filing case** for the tax-year/service record spanning
-intake, documents, conversation, preparation, signatures, filing and follow-up.
-The tax filing workspace is its screen; a tax return is the prepared artifact.
+Earlier 0004–0010 activation and rehearsal results remain in the
+[local case setup](../scripts/prepare-local-tax-filing-cases.md),
+[Neon cutover guide](../scripts/neon-cutover.md), and local
+[development activation receipt](../../../docs/output/client-account-c1-2026-11-09/development-activation.json).
+Use the current journal and effective grants for each rollout.
 
 Preserve the committed migration history:
 

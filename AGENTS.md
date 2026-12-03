@@ -164,13 +164,21 @@ Generate an archive only on request. Publication is separate.
 ## Checks, documentation and cleanup
 
 - Each workstream may maintain one test file and one lightweight, searchable
-  text reference. Chats on the same workstream share those files. Use named
-  sections for documentation, decisions, commands, results and dated text
-  evidence. Record the chat title or ID and the owning paths on the execution
-  board. Put shared material in the existing owners' guides and suites. For a
-  distinct new workstream, register its paths in the project-local
+  text reference. Chats on the same workstream share those files. Record the
+  chat title or ID and owning paths on the execution board. Put shared material
+  in the existing owners' guides and suites. Register distinct new workstreams
+  in the project-local
   [file-cap hook](.codex/hooks/project-file-cap.py) before creating files.
   The hook applies to Codex shell and editor actions.
+- Keep each README a brief guide to purpose, setup, usage, and named checks.
+  Link the owning instructions and evidence. A shared README can serve as the
+  workstream reference without accumulating run journals.
+- At closeout, update one existing outcome with the result, tested scope, and
+  meaningful limits. Remove superseded notes in the same edit. Retain an
+  intermediate attempt only when it records a distinct finding, changes a
+  decision, explains an open problem, or supports recovery. Link the existing
+  evidence once. Keep held files and unique records subject to their owners'
+  retention and recovery requirements.
 - Extend the owning `.test.mjs` with named sections and reuse fixtures where
   setup fits. Keep one page suite per top-level URL family after locale. The
   `/account` suite includes its child routes, locales and record IDs. Keep
