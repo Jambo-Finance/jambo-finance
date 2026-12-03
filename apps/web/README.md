@@ -150,6 +150,9 @@ responsive image delivery. The Blog and Help crop references ship with the
 [asset licenses](public/licenses). The local
 [design system guide](../../docs/design/DESIGN_SYSTEM_AND_BRAND_ASSETS.md)
 points to current tokens, shared components and the editable canvas.
+In the local reference pack, keep one file per distinct evidence render.
+Preserve relative links for names cited in dated receipts and write new
+captures to a fresh run directory.
 
 ## Checks and operational boundaries
 
