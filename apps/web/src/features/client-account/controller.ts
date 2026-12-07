@@ -143,6 +143,12 @@ export function createClientAccountController(options: {
       return sessionPort.status(signal);
     },
   }, {
+    canRenewActivity() {
+      const draft = intake.getSnapshot();
+      if (currentIntakeActivity() && (pendingIntakeActivity || draft.saveState === 'saving')) return false;
+      const activity = dashboardResumeActivity;
+      return !activity || !currentDashboardResumeActivity(activity) || activity.released && !activity.opening;
+    },
     onConceal() {
       conceal();
       // The initial constructor invokes no callback before session is assigned.
@@ -154,6 +160,13 @@ export function createClientAccountController(options: {
     pendingIntakeActivity = false;
     clearTimeout(intakeActivityTimer);
     intakeActivityTimer = undefined;
+  }
+  function currentIntakeActivity() {
+    const draft = intake.getSnapshot(), profile = snapshot.profile, status = session.getSnapshot().status;
+    return intakeView === 'intake' && profile && currentIntakeViewer(profile.viewer)
+      && profile.session.signInId === status?.signInId && profile.session.policy === status?.policy
+      && draft.phase === 'editing' && draft.viewerUserId === profile.viewer.userId && draft.intake
+      && (intakeCaseId === null || draft.intake.taxFilingCaseId === intakeCaseId);
   }
   function flushIntakeActivity() {
     if (!pendingIntakeActivity) return;
@@ -209,6 +222,7 @@ export function createClientAccountController(options: {
     if (discard) { clearDashboardResumeActivity(); return; }
     activity.released = true;
     flushDashboardResumeActivity();
+    void session.flushPendingActivity();
   }
   function reserveDashboardResumeActivity(caseId: string): number | null {
     const current = admittedIntakeViewer(), profile = snapshot.profile, status = session.getSnapshot(), delay = session.nextCheckDelay();
@@ -403,6 +417,7 @@ export function createClientAccountController(options: {
         if (dashboardResumeActivity !== activity || activity.opening !== opening) return;
         activity.opening = null; activity.released = true;
         flushDashboardResumeActivity();
+        void session.flushPendingActivity();
       };
       void opening.then(settled, settled);
     }
@@ -590,8 +605,13 @@ export function createClientAccountController(options: {
       if (pendingIntakeActivity && (session.getSnapshot().phase === 'warning' || intakeActivityTimer === undefined)) flushIntakeActivity();
     }
   });
+  let previousIntakeActivity = intake.getSnapshot();
   const stopIntake = intake.subscribe(() => {
-    const value = intake.getSnapshot();
+    const previous = previousIntakeActivity;
+    const value = previousIntakeActivity = intake.getSnapshot();
+    const saveSettled = previous.busy && previous.saveState === 'saving' && !value.busy && value.saveState !== 'saving'
+      && previous.viewerUserId === value.viewerUserId
+      && previous.intake?.taxFilingCaseId === value.intake?.taxFilingCaseId && currentIntakeActivity();
     if (!applyingIntakeAdmission && snapshot.phase === 'active' && value.phase === 'unavailable'
       && (value.error === 'UNAUTHORIZED' || value.error === 'FORBIDDEN')) {
       // Recheck account access after a private operation loses access. A case
@@ -600,6 +620,7 @@ export function createClientAccountController(options: {
     } else if (pendingIntakeActivity && intakeActivityTimer === undefined && value.saveState !== 'saving') {
       scheduleIntakeActivity();
     }
+    if (saveSettled) void session.flushPendingActivity();
   });
   async function refreshProfile(): Promise<AccountProfile | null> {
     const previous = snapshot.profile;

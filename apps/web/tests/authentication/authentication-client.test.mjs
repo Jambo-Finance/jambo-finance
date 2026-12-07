@@ -6480,9 +6480,10 @@ async function registerClientChecks() {
     const base = Date.parse('2026-11-09T12:00:00.000Z');
     const iso = elapsed => new Date(base + elapsed).toISOString();
     function status(patch = {}) {
+      const idle = patch.policy === 'client' || patch.policy === 'admin' ? 1_800_000 : 900_000;
       return { state: 'active', policy: 'staff', reason: null,
         signInId: '11111111-1111-4111-8111-111111111111', revision: '22222222-2222-4222-8222-222222222222',
-        serverNow: iso(0), warningAt: iso(240_000), idleExpiresAt: iso(300_000), absoluteExpiresAt: iso(28_800_000), ...patch };
+        serverNow: iso(0), warningAt: iso(idle - 120_000), idleExpiresAt: iso(idle), absoluteExpiresAt: iso(28_800_000), ...patch };
     }
     const signedOut = () => status({ state: 'signed-out', reason: 'SESSION_REQUIRED', signInId: null, revision: null,
       serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null });
@@ -8384,7 +8385,7 @@ async function registerResourcePolicy() {
       const person = await ready(), status = await runtime.readSessionPolicyStatus(person.headers);
       assert.equal(status.state, 'active'); assert.equal(status.reason, null); assert.equal(status.signInId, person.signInId);
       assert.deepEqual(Object.keys(status).sort(), ['absoluteExpiresAt','idleExpiresAt','policy','reason','revision','serverNow','signInId','state','warningAt'].sort());
-      assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 60_000);
+      assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 120_000);
       assert(!JSON.stringify(status).includes(person.session.token)); assert(!JSON.stringify(status).includes('SYNTHETIC_POLICY_'));
       await lockedOperation(person, staffResource, async (transaction, binding) => {
         const inspection = await runtime.inspectSessionAccessWithProof(transaction, binding, staffResource);
@@ -8489,7 +8490,7 @@ async function registerResourcePolicy() {
         const person = await ready(), gate = await owner.connect(); let operation;
         const marker = randomUUID();
         await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)', [marker]);
-        await times(person, { activityAgo: 298.5 });
+        await times(person, { signedInAgo: 1200, activityAgo: 898.5, absoluteAfter: 27_600 });
         try {
           await gate.query('BEGIN'); await gate.query('SELECT id FROM rate_limit WHERE id=$1 FOR UPDATE', [marker]);
           operation = observe(() => lockedAccountOperation(person, async (transaction, binding, guard) => {
@@ -8623,35 +8624,39 @@ async function registerResourcePolicy() {
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_FACTOR_CHANGED');
       await accountDenied(person, 'SESSION_FACTOR_CHANGED');
     });
-    await check('four-minute warning and five-minute idle expiry use server time', async () => {
-      const person = await ready(); await times(person,{activityAgo:241});
+    await check('thirteen-minute Staff warning and fifteen-minute idle expiry use server time', async () => {
+      const person = await ready(); await times(person,{signedInAgo:1200,activityAgo:360,absoluteAfter:27_600});
+      const active = await runtime.readSessionPolicyStatus(person.headers);
+      assert.equal(active.state,'active'); assert.equal(active.reason,null);
+      assert.equal((await lockedOperation(person)).state,'active');
+      await times(person,{signedInAgo:1200,activityAgo:781,absoluteAfter:27_600});
       const warning = await runtime.readSessionPolicyStatus(person.headers); assert.equal(warning.state,'warning'); assert.equal(warning.reason,null);
       assert.equal((await lockedOperation(person)).state,'warning');
       for (const read of defaultResourceReads) assert.equal((await read(person)).state, 'warning');
-      await times(person,{activityAgo:301}); const locked = await runtime.readSessionPolicyStatus(person.headers);
+      await times(person,{signedInAgo:1200,activityAgo:901,absoluteAfter:27_600}); const locked = await runtime.readSessionPolicyStatus(person.headers);
       assert.equal(locked.state,'locked'); assert.equal(locked.reason,'SESSION_IDLE_EXPIRED');
       expectDenied(await observe(() => lockedOperation(person)).done,'SESSION_IDLE_EXPIRED');
       await accountDenied(person, 'SESSION_IDLE_EXPIRED');
     });
-    await check('client resource timing permits fifteen minutes with a fourteen-minute warning independently of staff timing', async () => {
+    await check('client resource timing permits thirty minutes with a twenty-eight-minute warning independently of staff timing', async () => {
       const person = await ready(), clientResource = {policy:'client',action:'resource'};
-      await times(person,{activityAgo:360});
+      await times(person,{signedInAgo:1200,activityAgo:960,absoluteAfter:27_600});
       assert.equal((await lockedOperation(person,clientResource)).state,'active');
       expectDenied(await observe(()=>lockedOperation(person)).done,'SESSION_IDLE_EXPIRED');
-      await times(person,{signedInAgo:1200,activityAgo:841,absoluteAfter:27_600});
+      await times(person,{signedInAgo:2400,activityAgo:1681,absoluteAfter:26_400});
       assert.equal((await lockedOperation(person,clientResource)).state,'warning');
-      await times(person,{signedInAgo:1200,activityAgo:901,absoluteAfter:27_600});
+      await times(person,{signedInAgo:2400,activityAgo:1801,absoluteAfter:26_400});
       expectDenied(await observe(()=>lockedOperation(person,clientResource)).done,'SESSION_IDLE_EXPIRED');
     });
-    await check('server-selected client status and foreground activity use the fifteen-minute deadline', async () => {
-      const person=await ready();await times(person,{signedInAgo:1200,activityAgo:841,absoluteAfter:27_600});
+    await check('server-selected client status and foreground activity use the thirty-minute deadline', async () => {
+      const person=await ready();await times(person,{signedInAgo:2400,activityAgo:1681,absoluteAfter:26_400});
       const before=await runtime.readSessionPolicyStatus(person.headers,'client');
       assert.equal(before.policy,'client');assert.equal(before.state,'warning');
       const after=await runtime.recordSessionActivity(person.headers,{signInId:person.signInId,revision:before.revision},'client');
       assert.equal(after.policy,'client');assert.equal(after.state,'active');assert.notEqual(after.revision,before.revision);
       assert.equal(after.absoluteExpiresAt,before.absoluteExpiresAt);
       const idleDuration=Date.parse(after.idleExpiresAt)-Date.parse(after.serverNow);
-      assert(idleDuration>899_000&&idleDuration<=900_000);
+      assert(idleDuration>1_799_000&&idleDuration<=1_800_000);
       const locked=await runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId},'client');
       assert.equal(locked.policy,'client');assert.equal(locked.reason,'SESSION_LOCKED');
     });
@@ -8665,7 +8670,7 @@ async function registerResourcePolicy() {
         for (const read of defaultResourceReads) assert.equal((await read(person)).policy, 'admin');
         const activity = (await owner.query('SELECT last_activity_at FROM sign_in_policy WHERE sign_in_id=$1', [person.signInId])).rows[0].last_activity_at;
         assert.equal(Date.parse(status.idleExpiresAt) - activity.getTime(), 1_800_000);
-        assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 60_000);
+        assert.equal(Date.parse(status.idleExpiresAt) - Date.parse(status.warningAt), 120_000);
       }
     });
     await check('default Account and application policies distinguish retained staff, unproven Admin and no staff records', async () => {
@@ -8681,9 +8686,9 @@ async function registerResourcePolicy() {
         assert.equal((await read(person)).policy, 'client');
       }
     });
-    await check('Admin warning starts at29minutes and expiry at30minutes cannot be revived by activity', async () => {
+    await check('Admin warning starts at twenty-eight minutes and expiry at thirty minutes cannot be revived by activity', async () => {
       const person = await privileged();
-      await times(person, { signedInAgo: 3600, activityAgo: 1741, absoluteAfter: 25_200 });
+      await times(person, { signedInAgo: 3600, activityAgo: 1681, absoluteAfter: 25_200 });
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).state, 'warning');
       assert.equal((await lockedOperation(person, selectedResource)).state, 'warning');
       await times(person, { signedInAgo: 3600, activityAgo: 1801, absoluteAfter: 25_200 });
@@ -8695,7 +8700,7 @@ async function registerResourcePolicy() {
     });
     await check('Admin foreground activity uses the same30-minute SQL predicate without extending absolute lifetime', async () => {
       const person = await privileged();
-      await times(person, { signedInAgo: 3600, activityAgo: 1741, absoluteAfter: 25_200 });
+      await times(person, { signedInAgo: 3600, activityAgo: 1681, absoluteAfter: 25_200 });
       const before = await runtime.readSessionPolicyStatus(person.headers);
       const after = await runtime.recordSessionActivity(person.headers, { signInId: person.signInId, revision: before.revision });
       assert.equal(after.policy, 'admin'); assert.equal(after.state, 'active');
@@ -8708,7 +8713,7 @@ async function registerResourcePolicy() {
     });
     await check('suspended case authority preserves independent active Admin timing but losing both immediately tightens to staff', async () => {
       const person = await privileged();
-      await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+      await times(person, { signedInAgo: 3600, activityAgo: 960, absoluteAfter: 25_200 });
       await owner.query(`UPDATE staff_access SET status='suspended' WHERE user_id=$1`, [person.id]);
       assert.equal((await runtime.readSessionPolicyStatus(person.headers)).policy, 'admin');
       await owner.query(`UPDATE staff_workspace_membership SET state='revoked',revision=2 WHERE user_id=$1`, [person.id]);
@@ -8721,7 +8726,7 @@ async function registerResourcePolicy() {
     for (const operationKind of ['status', 'activity', 'resource', 'default-account']) await check(`role removal winning the user-lock wait selects current staff timing for ${operationKind}`, async () => {
       for (const read of operationKind === 'default-account' ? defaultResourceReads : [null]) {
         const person = await privileged(), gate = await owner.connect(); let operation;
-        await times(person, { signedInAgo: 3600, activityAgo: 600, absoluteAfter: 25_200 });
+        await times(person, { signedInAgo: 3600, activityAgo: 960, absoluteAfter: 25_200 });
         try {
           await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR NO KEY UPDATE', [person.id]);
           operation = observe(() => operationKind === 'status' ? runtime.readSessionPolicyStatus(person.headers)
@@ -8755,7 +8760,7 @@ async function registerResourcePolicy() {
       assert.deepEqual(await read(),before);
     });
     for (const custom of [false, true]) await check(`${custom ? 'custom selector: ' : ''}explicit foreground activity uses current revision and cannot extend absolute lifetime`, async () => {
-      const person = await ready(); await times(person,{activityAgo:245});
+      const person = await ready(); await times(person,{signedInAgo:1200,activityAgo:785,absoluteAfter:27_600});
       const before = await runtime.readSessionPolicyStatus(person.headers);
       let selections = 0;
       const selection = custom ? async (transaction, userId) => {
@@ -8785,7 +8790,7 @@ async function registerResourcePolicy() {
       expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:randomUUID(),revision:after.revision})).done,'SESSION_POLICY_CHANGED',409);
     });
     for (const method of ['totp', 'passkey']) await check(`Account ${method} heartbeat reuses full-precision proof with one fresh completion query`, async () => {
-      const person = await ready(method); await times(person, { activityAgo: 245 });
+      const person = await ready(method); await times(person, { signedInAgo: 1200, activityAgo: 785, absoluteAfter: 27_600 });
       await owner.query(`UPDATE session SET factor_verified_at=date_trunc('milliseconds',clock_timestamp()-interval '30 seconds')
       +interval '321 microseconds' WHERE id=$1`, [person.session.id]);
       const precision = (await owner.query("SELECT to_char(factor_verified_at,'US') AS fraction FROM session WHERE id=$1", [person.session.id])).rows[0].fraction;
@@ -8902,7 +8907,7 @@ async function registerResourcePolicy() {
       }
     });
     await check('activity cannot revive an idle-expired or explicitly locked group', async () => {
-      const person = await ready(); await times(person,{activityAgo:301});
+      const person = await ready(); await times(person,{signedInAgo:1200,activityAgo:901,absoluteAfter:27_600});
       expectDenied(await observe(() => runtime.recordSessionActivity(person.headers,{signInId:person.signInId,revision:person.revision})).done,'SESSION_IDLE_EXPIRED');
       const status = await runtime.lockCurrentSignIn(person.headers,{signInId:person.signInId}); assert.equal(status.reason,'SESSION_LOCKED');
       await times(person,{activityAgo:0});
@@ -8957,7 +8962,7 @@ async function registerResourcePolicy() {
       await check(`${deadline} expiry during an observed user-lock wait is rejected after the wait`, async () => {
         for (const read of [lockedOperation, ...defaultResourceReads]) {
           const person = await ready(), gate = await owner.connect(); let operation;
-          if (deadline==='idle') await times(person,{activityAgo:299.4});
+          if (deadline==='idle') await times(person,{signedInAgo:1200,activityAgo:899.4,absoluteAfter:27_600});
           else await times(person,{signedInAgo:28_799,activityAgo:1,absoluteAfter:0.6,factorAgo:2});
           try {
             await gate.query('BEGIN'); await gate.query('SELECT id FROM "user" WHERE id=$1 FOR UPDATE',[person.id]);
@@ -9011,7 +9016,7 @@ async function registerResourcePolicy() {
     await check('idle expiry after domain-lock waiting is rechecked before a protected write', async () => {
       const person=await ready(),gate=await owner.connect();let operation;
       const marker=randomUUID();await owner.query('INSERT INTO rate_limit(id,key,count,last_request) VALUES($1,$1,0,0)',[marker]);
-      await times(person,{activityAgo:299.3});
+      await times(person,{signedInAgo:1200,activityAgo:899.3,absoluteAfter:27_600});
       try {
         await gate.query('BEGIN');await gate.query('SELECT id FROM rate_limit WHERE id=$1 FOR UPDATE',[marker]);
         operation=observe(()=>lockedOperation(person,staffResource,async(transaction,binding)=>{
@@ -15226,7 +15231,7 @@ async function runNativeChecks(arguments_) {
       }
       assert.equal(await keyCount(person), 0);
     });
-    await check('neutral account timing remains client15/staff5 including suspended and workspace-only revoked members', async () => {
+    await check('neutral account timing uses thirty minutes for clients and fifteen for Staff including suspended and workspace-only revoked members', async () => {
       for (const membership of ['client', 'support-active', 'support-suspended', 'workspace-active', 'workspace-revoked']) {
         const person = await setup();
         if (membership.startsWith('support-')) await client.query('INSERT INTO public.staff_access(user_id,status) VALUES($1,$2)',
@@ -15236,8 +15241,8 @@ async function runNativeChecks(arguments_) {
         const result = await profile(person), current = await policy(person);
         assert.equal(result.status, 200);
         assert.equal(result.data.session.policy, membership === 'client' ? 'client' : 'staff');
-        assert.equal(Date.parse(result.data.session.idleExpiresAt) - current.last_activity_at.getTime(), membership === 'client' ? 900_000 : 300_000);
-        assert.equal(Date.parse(result.data.session.idleExpiresAt) - Date.parse(result.data.session.warningAt), 60_000);
+        assert.equal(Date.parse(result.data.session.idleExpiresAt) - current.last_activity_at.getTime(), membership === 'client' ? 1_800_000 : 900_000);
+        assert.equal(Date.parse(result.data.session.idleExpiresAt) - Date.parse(result.data.session.warningAt), 120_000);
         assert.equal(Object.hasOwn(result.data, 'membership'), false, 'Timing never grants staff navigation or authority.');
       }
     });
@@ -15652,10 +15657,10 @@ async function runNativeChecks(arguments_) {
       const actor = await signInWithSavedPasskey(person, key);
       const intent = await activityIntent(actor);
       const { rows: [{ idle_deadline: idleDeadline }] } = await client.query(`WITH policy_clock AS MATERIALIZED (SELECT clock_timestamp() AS checked_at)
-      UPDATE public.sign_in_policy SET signed_in_at=policy_clock.checked_at-interval '16 minutes',
-        last_activity_at=policy_clock.checked_at-interval '15 minutes'+interval '2 seconds',
+      UPDATE public.sign_in_policy SET signed_in_at=policy_clock.checked_at-interval '31 minutes',
+        last_activity_at=policy_clock.checked_at-interval '30 minutes'+interval '2 seconds',
         absolute_expires_at=policy_clock.checked_at+interval '7 hours'
-      FROM policy_clock WHERE sign_in_id=$1 RETURNING last_activity_at+interval '15 minutes' AS idle_deadline`, [intent.signInId]);
+      FROM policy_clock WHERE sign_in_id=$1 RETURNING last_activity_at+interval '30 minutes' AS idle_deadline`, [intent.signInId]);
       const heartbeat = pauseAfterQuery(() => postHeartbeat(actor, intent), heartbeatWrite, 'Near-deadline heartbeat');
       let list;
       try {
@@ -15851,8 +15856,8 @@ async function runNativeChecks(arguments_) {
       const person = await setup(), key = await register(person), before = await rows(person);
       const result = await underUserLock(person, () => management(person, { method: 'PATCH', id: key.row.id, name: 'Rejected queued edit' }), holder => {
         if (change === 'idle') return holder.query(`UPDATE public.sign_in_policy
-        SET signed_in_at=clock_timestamp()-interval '17 minutes',
-          last_activity_at=clock_timestamp()-interval '16 minutes',
+        SET signed_in_at=clock_timestamp()-interval '32 minutes',
+          last_activity_at=clock_timestamp()-interval '31 minutes',
           absolute_expires_at=clock_timestamp()+interval '7 hours' WHERE user_id=$1`, [person.user.id]);
         if (change === 'lock') return holder.query('UPDATE public.sign_in_policy SET locked_at=clock_timestamp() WHERE user_id=$1', [person.user.id]);
         if (change === 'authenticator-version') return holder.query('UPDATE public."user" SET authenticator_version=$2 WHERE id=$1', [person.user.id, randomUUID()]);
@@ -18171,10 +18176,10 @@ export default async function Page({params}:{params:Promise<{locale:'en'|'sw'}>}
       if (state.native === 'signed-out' || state.native === 'challenge') return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
         signInId: null, revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
       const absolute = state.access === 'absolute', locked = state.access === 'idle' || state.access === 'manual';
-      const now = Date.now(), idle = now + (state.policy === 'admin' ? 1_800_000 : state.policy === 'staff' ? 300_000 : 900_000);
+      const now = Date.now(), idle = now + (state.policy === 'staff' ? 900_000 : 1_800_000);
       return { state: absolute ? 'reauthentication-required' : locked ? 'locked' : 'active', policy: state.policy,
         reason: absolute ? 'SESSION_ABSOLUTE_EXPIRED' : state.access === 'idle' ? 'SESSION_IDLE_EXPIRED' : locked ? 'SESSION_LOCKED' : null,
-        signInId: state.native === 'fresh' ? freshId : id, revision, serverNow: new Date(now).toISOString(), warningAt: new Date(idle - 60_000).toISOString(),
+        signInId: state.native === 'fresh' ? freshId : id, revision, serverNow: new Date(now).toISOString(), warningAt: new Date(idle - 120_000).toISOString(),
         idleExpiresAt: new Date(idle).toISOString(), absoluteExpiresAt: new Date(absolute ? now - 1 : now + 28_800_000).toISOString() };
     }
     async function handle(request) {

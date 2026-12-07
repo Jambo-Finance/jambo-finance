@@ -46,15 +46,14 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     };
     const activity = (event: Event) => {
       if (!visible() || !event.isTrusted) return;
-      // Explicit session controls own their request. Counting a Lock now
-      // pointerdown as routine activity could disable the button before click.
-      if (clientToolbar && event.target instanceof Element
-        && event.target.closest('[data-client-session-toolbar] button,[data-client-session-lock]')) return;
+      // Explicit Lock and Keep working own their request on both surfaces.
+      if (event.target instanceof Element && event.target.closest('[data-session-action],[data-client-session-toolbar] button,[data-client-session-lock]')) return;
       if (onActivity) onActivity(event);
       else void controller.activity();
     };
     document.addEventListener('visibilitychange', visibility);
-    for (const name of ['keydown', 'pointerdown', 'submit']) document.addEventListener(name, activity, { capture: true });
+    const activityEvents = ['keydown', 'pointerdown', 'submit', 'wheel', 'touchmove'];
+    for (const name of activityEvents) document.addEventListener(name, activity, { capture: true, passive: true });
     let stopChanges = () => {};
     if (typeof BroadcastChannel !== 'undefined') {
       try {
@@ -76,7 +75,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     return () => {
       mounted = false;
       document.removeEventListener('visibilitychange', visibility);
-      for (const name of ['keydown', 'pointerdown', 'submit']) document.removeEventListener(name, activity, { capture: true });
+      for (const name of activityEvents) document.removeEventListener(name, activity, { capture: true });
       stopChanges(); channel.current?.close(); channel.current = null; controller.conceal();
     };
   }, [checkOnReturn, clientToolbar, controller, enabled, onActivity]);
@@ -91,7 +90,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     };
   }, [checkOnReturn, checkOnWindowFocus, enabled]);
   useEffect(() => {
-    const delay = controller.nextCheckDelay();
+    const delay = controller.nextTimerDelay();
     if (delay === null) return;
     const timeout = window.setTimeout(() => { void controller.tick(); }, delay);
     return () => window.clearTimeout(timeout);
@@ -123,13 +122,12 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
         <p role='status'>{warn ? labels.warningTitle : ''}</p>
       </div>
       <div className='client-session-actions' aria-busy={warn && state.busy}>
-        <Button ref={renewButton} data-reserved={!warn || undefined} disabled={!warn} aria-disabled={warn && state.busy || undefined}
+        <Button ref={renewButton} data-session-action='' data-reserved={!warn || undefined} disabled={!warn}
           onClick={event => {
-            if (state.busy) return;
             restoreToolbarFocus.current = document.activeElement === event.currentTarget;
             void controller.keepWorking();
           }}>{labels.keepWorking}</Button>
-        {!lockInConversation && <ClientSessionLockButton label={labels.lockNow} disabled={pending || (warn && state.busy)}
+        {!lockInConversation && <ClientSessionLockButton label={labels.lockNow} disabled={pending}
           reserved={pending} onLock={controller.lockNow} />}
       </div>
     </div>;
@@ -138,7 +136,7 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
     <Skeleton className='h-11 w-24 rounded-lg' />
   </div>;
   if (state.phase === 'ready') return <div className='staff-session-toolbar'>
-    <Button variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
+    <Button data-session-action='' variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button>
   </div>;
   const locking = state.phase === 'locking';
   const unconfirmed = state.phase === 'lock-unconfirmed';
@@ -154,8 +152,8 @@ export function StaffSessionPanel({ controller, labels, onReauthenticate, onActi
       {body && <p>{body}</p>}
     </div>
     <div className='staff-session-actions'>
-      {warning && <><Button disabled={state.busy} onClick={() => void controller.keepWorking()}>{labels.keepWorking}</Button>
-        <Button variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button></>}
+      {warning && <><Button data-session-action='' onClick={() => void controller.keepWorking()}>{labels.keepWorking}</Button>
+        <Button data-session-action='' variant='secondary' onClick={() => void controller.lockNow()}>{labels.lockNow}</Button></>}
       {reauthenticate && <Button onClick={onReauthenticate}>{labels.signIn}</Button>}
       {unconfirmed && <Button disabled={state.busy} onClick={() => void controller.lockNow()}>{labels.retryLock}</Button>}
       {!warning && !reauthenticate && !locking && !unconfirmed && <Button variant='secondary' onClick={() => void controller.resume()}>{labels.checkAgain}</Button>}

@@ -7270,12 +7270,12 @@ async function runIntakeDatabaseChecks() {
       await api(actor, 'save', saveInput(id, 1), 401, 'UNAUTHORIZED');
       assert.deepEqual(await state(id), before);
     });
-    await t.test('retained workspace-only membership keeps five-minute staff timing while ordinary clients retain fifteen minutes', async () => {
+    await t.test('retained workspace-only membership keeps fifteen-minute staff timing while ordinary clients retain thirty minutes', async () => {
       for (const workspaceOnly of [false, true]) {
         const actor = await person({ workspaceOnly }), id = await legacyCase(actor);
         await read(actor, id); // Establish the real server policy row.
-        await owner.query(`UPDATE sign_in_policy SET signed_in_at=clock_timestamp()-interval '7 minutes',
-        last_activity_at=clock_timestamp()-interval '6 minutes',absolute_expires_at=clock_timestamp()+interval '7 hours'
+        await owner.query(`UPDATE sign_in_policy SET signed_in_at=clock_timestamp()-interval '17 minutes',
+        last_activity_at=clock_timestamp()-interval '16 minutes',absolute_expires_at=clock_timestamp()+interval '7 hours'
         WHERE user_id=$1`, [actor.userId]);
         await api(actor, 'read', { taxFilingCaseId: id }, workspaceOnly ? 403 : 200, workspaceOnly ? 'FORBIDDEN' : undefined);
         if (workspaceOnly) assert.equal((await owner.query('SELECT count(*)::int AS n FROM staff_access WHERE user_id=$1', [actor.userId])).rows[0].n, 0);
@@ -8041,11 +8041,11 @@ export default function Page(){return <SyntheticDestination destination='public-
       if (state.nativePolicy) return state.nativePolicy;
       if (!state.active) return { state: 'signed-out', policy: state.policy, reason: 'SESSION_REQUIRED',
         signInId: null, revision: null, serverNow: null, warningAt: null, idleExpiresAt: null, absoluteExpiresAt: null };
-      const idle = state.lastActivity + (state.policy === 'staff' ? 300_000 : 900_000);
+      const idle = state.lastActivity + (state.policy === 'staff' ? 900_000 : 1_800_000);
       const status = state.expired === 'SESSION_ABSOLUTE_EXPIRED' ? 'reauthentication-required' : state.locked || state.expired ? 'locked' : 'active';
       return { state: status, policy: state.policy, reason: state.expired ?? (state.locked ? 'SESSION_LOCKED' : null),
         signInId: state.signInId, revision: requestRevision(state.policyRevision), serverNow: new Date().toISOString(),
-        warningAt: new Date(idle - 60_000).toISOString(), idleExpiresAt: new Date(idle).toISOString(),
+        warningAt: new Date(idle - 120_000).toISOString(), idleExpiresAt: new Date(idle).toISOString(),
         absoluteExpiresAt: new Date(started + 28_800_000).toISOString() };
     }
     function profile(session = policy()) {
@@ -15006,7 +15006,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       for (const [locale, width, height] of [['en', 1440, 900], ['sw', 320, 568]]) {
         const warning = await scenario('light', width, height);
         const activity = deferred();
-        warning.model.state.lastActivity = Date.now() - 841_000;
+        warning.model.state.lastActivity = Date.now() - 1_681_000;
         warning.model.state.activityGate = activity;
         const labels = catalog[locale].overview.session;
         try {
@@ -15040,7 +15040,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       }
 
       const lock = await scenario('light', 390, 844);
-      lock.model.state.lastActivity = Date.now() - 841_000;
+      lock.model.state.lastActivity = Date.now() - 1_681_000;
       const labels = catalog.en.overview.session;
       try {
         await lock.goto('/en/account');
@@ -15058,7 +15058,7 @@ export default function Page(){return <SyntheticDestination destination='public-
       const composer = '.client-conversation-composer textarea';
       const caseLock = '.client-conversation-actions [data-client-session-lock]';
       const activity = deferred();
-      conversation.model.state.lastActivity = Date.now() - 841_000;
+      conversation.model.state.lastActivity = Date.now() - 1_681_000;
       conversation.model.state.activityGate = activity;
       try {
         await conversation.goto(`/en${conversationPath}`);
@@ -16275,7 +16275,7 @@ function policy() {
     state: state.factorChanged ? 'reauthentication-required' : state.locked ? 'locked' : 'active',
     policy: 'client', reason: state.factorChanged ? 'SESSION_FACTOR_CHANGED' : state.locked ? 'SESSION_LOCKED' : null,
     signInId, revision: state.revision, serverNow: new Date(now).toISOString(),
-    warningAt: new Date(now + 14 * 60_000).toISOString(), idleExpiresAt: new Date(now + 15 * 60_000).toISOString(),
+    warningAt: new Date(now + 28 * 60_000).toISOString(), idleExpiresAt: new Date(now + 30 * 60_000).toISOString(),
     absoluteExpiresAt: new Date(now + 8 * 60 * 60_000).toISOString(),
   };
 }

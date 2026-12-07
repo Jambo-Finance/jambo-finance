@@ -64,7 +64,7 @@ function AdmittedIntakeDocumentsPage({ caseId, options }: { caseId: string; opti
   const guided = draft.intake.answers.guided;
   const initialSnapshot = !draft.dirty && draft.documents && isIntakeDocumentSnapshot(draft.documents,
     { viewerUserId: viewer.userId, intake: draft.intake }) ? draft.documents : undefined;
-  return <ClientIntakePage reviewClient={options.reviewClient} documentStep={<div data-guided-documents>
+  return <ClientIntakePage reviewClient={options.reviewClient} documentStep={<div data-guided-documents data-intake-activity>
     <IntakeDocuments key={`${viewer.userId}:${viewer.sessionId}:${caseId}`}
       apiPath={`${options.apiPath}?caseId=${encodeURIComponent(caseId)}`} locale={locale} sessionBound
       initialSnapshot={initialSnapshot} onInitialSnapshotUsed={consumeInitialSnapshot}

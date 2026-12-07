@@ -86,8 +86,8 @@ async function runStaffPageChecks() {
       }
       const policy = (extra = {}) => ({ state: 'active', policy: 'staff', reason: null,
         signInId: '0597cd38-1dd8-4b10-a345-a17068691da1', revision: '18399bb4-e9b7-427c-8891-000000000001',
-        serverNow: new Date().toISOString(), warningAt: new Date(Date.now() + 240_000).toISOString(),
-        idleExpiresAt: new Date(Date.now() + 300_000).toISOString(), absoluteExpiresAt: new Date(Date.now() + 28_800_000).toISOString(), ...extra });
+        serverNow: new Date().toISOString(), warningAt: new Date(Date.now() + 780_000).toISOString(),
+        idleExpiresAt: new Date(Date.now() + 900_000).toISOString(), absoluteExpiresAt: new Date(Date.now() + 28_800_000).toISOString(), ...extra });
       const admission = (viewer = 'staff-a', manager = false, work = true) => ({
         viewer: { userId: viewer, sessionId: viewer + '-native-session', fullName: viewer, email: `${viewer}@example.invalid` },
         membership: { role: manager ? 'admin' : 'staff', state: 'active', revision: 1 },
@@ -149,6 +149,47 @@ async function runStaffPageChecks() {
         assert.equal(signal.aborted, true);
         pending.resolve(admission()); await refresh; hidden(f.controller); assert.equal(f.calls.length, 0);
         f.controller.dispose();
+      });
+
+      test('routine session activity keeps the admitted Workspace open and duplicate access rechecks stay covered', async () => {
+        const gate = deferred();
+        const entries = [], renewals = [];
+        let policyReads = 0;
+        const current = admission();
+        const renewed = policy({ revision: '18399bb4-e9b7-427c-8891-000000000002' });
+        const f = fixture({
+          entry: async (_signal, target) => {
+            entries.push(target);
+            return { sessionPolicy: current.sessionPolicy, admission: current };
+          },
+          session: {
+            activity: async input => { renewals.push(input); return renewed; },
+            status: async () => { policyReads++; return gate.promise; },
+          },
+        });
+        try {
+          await ready(f.controller);
+          const admitted = f.controller.getSnapshot();
+          await f.controller.session.activity();
+          assert.equal(f.controller.getSnapshot().admission, admitted.admission);
+          assert.equal(f.controller.getSnapshot().epoch, admitted.epoch);
+          assert.equal(f.controller.session.getSnapshot().status.revision, renewed.revision);
+          assert.equal(entries.length, 1);
+          assert.equal(policyReads, 0);
+          assert.deepEqual(renewals, [{ signInId: current.sessionPolicy.signInId, revision: current.sessionPolicy.revision }]);
+
+          const first = f.controller.recheckSession();
+          const second = f.controller.recheckSession();
+          hidden(f.controller);
+          await setImmediate();
+          assert.equal(policyReads, 1);
+          gate.resolve(policy({ state: 'locked', reason: 'SESSION_LOCKED' }));
+          await Promise.all([first, second]);
+          hidden(f.controller);
+          assert.equal(f.controller.session.getSnapshot().phase, 'locked');
+          assert.equal(entries.length, 1);
+          assert.equal(renewals.length, 1);
+        } finally { f.controller.dispose(); }
       });
 
       test('case entry and tab return consume a fresh response once, after current admission', async () => {
@@ -2454,6 +2495,59 @@ async function runStaffPageChecks() {
         const locked = panel.type(panel.props);
         assert.ok(find(locked, element => element.type === 'h2' && element.props.children === sessionLabels.en.lockedTitle));
         assert.ok(find(locked, element => element.type === Button && element.props.children === sessionLabels.en.signIn));
+      });
+
+      test('Staff session listeners handle visible trusted input and leave explicit session controls in charge', () => {
+        const events = [], listeners = new Map(), dispose = [];
+        const document = {
+          visibilityState: 'visible',
+          addEventListener(name, callback) { listeners.set(name, callback); },
+          removeEventListener(name, callback) {
+            assert.equal(listeners.get(name), callback);
+            listeners.delete(name);
+          },
+        };
+        class FixtureElement {
+          constructor(props = {}) { this.props = props; }
+          closest(selectors) {
+            return selectors.split(',').includes('[data-session-action]') && Object.hasOwn(this.props, 'data-session-action') ? this : null;
+          }
+        }
+        const { StaffSessionPanel: Panel } = loadFeature(panelSource, {
+          ...skeletonDependencies, react: {
+            useCallback: callback => callback, useEffect(effect) { const cleanup = effect(); if (cleanup) dispose.push(cleanup); },
+            useLayoutEffect() {}, useRef: value => ({ current: value }),
+            useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+          },
+          '@/components/controls/button': { Button }, './controller': {}, './session-panel.css': {},
+        }, { document, Element: FixtureElement, BroadcastChannel: undefined, queueMicrotask: callback => callback() });
+        const controller = {
+          getSnapshot: () => ({ phase: 'warning', busy: false }), nextTimerDelay: () => null,
+          resume() { events.push('resume'); }, conceal() { events.push('conceal'); }, activity() { events.push('renew'); },
+          keepWorking() { events.push('keep working'); }, lockNow() { events.push('lock'); },
+        };
+        const rendered = Panel({ controller, labels: sessionLabels.en, checkOnWindowFocus: false });
+        try {
+          assert.deepEqual(events, ['resume']);
+          for (const name of ['keydown', 'wheel', 'touchmove']) {
+            listeners.get(name)({ isTrusted: false, target: new FixtureElement() });
+            assert.notEqual(events.at(-1), 'renew', name);
+            listeners.get(name)({ isTrusted: true, target: new FixtureElement() });
+            assert.equal(events.pop(), 'renew', name);
+          }
+          for (const [label, action] of [[sessionLabels.en.keepWorking, 'keep working'], [sessionLabels.en.lockNow, 'lock']]) {
+            const control = find(rendered, element => element.type === Button && element.props.children === label);
+            listeners.get('pointerdown')({ isTrusted: true, target: new FixtureElement(control.props) });
+            assert.notEqual(events.at(-1), 'renew');
+            control.props.onClick();
+            assert.equal(events.pop(), action);
+          }
+          document.visibilityState = 'hidden';
+          listeners.get('visibilitychange')();
+          listeners.get('wheel')({ isTrusted: true, target: new FixtureElement() });
+          assert.deepEqual(events, ['resume', 'conceal']);
+        } finally { for (const cleanup of dispose) cleanup(); }
+        assert.equal(listeners.size, 0);
       });
 
       test('Staff dialog completion keeps the current intake page and only a known account change leaves for Dashboard', async () => {
@@ -5233,7 +5327,7 @@ async function runSessionPolicyRouteChecks() {
     const state = { runtimeImports: [], requests: [], factories: [], calls: [] };
     const status = { state: 'active', policy: 'staff', reason: null,
       signInId: intent.signInId, revision: intent.revision, serverNow: '2026-11-08T04:00:00.000Z',
-      warningAt: '2026-11-08T04:04:00.000Z', idleExpiresAt: '2026-11-08T04:05:00.000Z',
+      warningAt: '2026-11-08T04:13:00.000Z', idleExpiresAt: '2026-11-08T04:15:00.000Z',
       absoluteExpiresAt: '2026-11-08T12:00:00.000Z' };
     const boundary = evaluate(sources[0], configuration, name => {
       assert.equal(name, 'node:net'); return { isIP };
@@ -5528,6 +5622,10 @@ async function runStaffSessionControllerChecks() {
   new Function('module', 'exports', compiled)(compiledModule, compiledModule.exports);
   const { createStaffSessionController, createAccountSessionController, sessionChangeChannel } = compiledModule.exports;
   const base = Date.parse('2026-11-07T12:00:00.000Z');
+  const staffIdle = 15 * 60_000;
+  const adminAndClientIdle = 30 * 60_000;
+  const warningLead = 2 * 60_000;
+  const absolute = 8 * 3_600_000;
   const groupA = '0597cd38-1dd8-4b10-a345-a17068691da1';
   const groupB = '0597cd38-1dd8-4b10-a345-a17068691da2';
   const revisionId = (number) => `18399bb4-e9b7-427c-8891-${String(number).padStart(12, '0')}`;
@@ -5536,7 +5634,7 @@ async function runStaffSessionControllerChecks() {
   function deferred() { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; }
   function status(elapsed = 0, extra = {}) {
     return { state: 'active', policy: 'staff', reason: null, signInId: groupA, revision: revisionId(1), serverNow: iso(elapsed),
-      warningAt: iso(elapsed + 240_000), idleExpiresAt: iso(elapsed + 300_000), absoluteExpiresAt: iso(8 * 3_600_000), ...extra };
+      warningAt: iso(elapsed + staffIdle - warningLead), idleExpiresAt: iso(elapsed + staffIdle), absoluteExpiresAt: iso(absolute), ...extra };
   }
   function fixture(overrides = {}, options = {}) {
     const clock = { value: 0 }; let concealed = 0, revision = 1;
@@ -5553,25 +5651,27 @@ async function runStaffSessionControllerChecks() {
 
   test('warning comes from the server deadline and never renews activity by itself', async () => {
     const f = fixture(); await f.controller.resume();
-    assert.equal(f.controller.getSnapshot().phase, 'ready'); assert.equal(f.controller.nextCheckDelay(), 240_000);
-    f.clock.value = 240_000; await f.controller.tick();
-    assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), 60_000);
+    assert.equal(f.controller.getSnapshot().phase, 'ready'); assert.equal(f.controller.nextCheckDelay(), staffIdle - warningLead);
+    f.clock.value = staffIdle - warningLead; await f.controller.tick();
+    assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), warningLead);
     assert.equal(f.calls.activity.length, 0); assert.equal(f.calls.lock.length, 0); assert.equal(f.calls.status.length, 1);
   });
 
-  test('Admin warning uses the server-selected29-minute deadline while eight-hour expiry stays separate', async () => {
-    const f = fixture({ status: async () => status(0, { policy: 'admin', warningAt: iso(1_740_000), idleExpiresAt: iso(1_800_000) }) });
-    await f.controller.resume(); assert.equal(f.controller.nextCheckDelay(), 1_740_000);
-    f.clock.value = 1_740_000; await f.controller.tick();
-    assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), 60_000);
-    assert.equal(f.controller.getSnapshot().status.absoluteExpiresAt, iso(28_800_000));
+  test('Admin warning precedes the server-selected idle deadline by two minutes', async () => {
+    const warning = adminAndClientIdle - warningLead;
+    const f = fixture({ status: async () => status(0, { policy: 'admin', warningAt: iso(warning), idleExpiresAt: iso(adminAndClientIdle) }) });
+    await f.controller.resume(); assert.equal(f.controller.nextCheckDelay(), warning);
+    f.clock.value = warning; await f.controller.tick();
+    assert.equal(f.controller.getSnapshot().phase, 'warning'); assert.equal(f.controller.nextCheckDelay(), warningLead);
+    assert.equal(f.controller.getSnapshot().status.absoluteExpiresAt, iso(absolute));
     assert.equal(f.calls.activity.length, 0); f.controller.dispose();
   });
 
   test('a brief Admin background interval preserves timing and waits for current policy before reveal', async () => {
     const gate = deferred(); let reads = 0;
+    const warning = adminAndClientIdle - warningLead;
     const adminStatus = elapsed => status(elapsed, {
-      policy: 'admin', warningAt: iso(1_740_000), idleExpiresAt: iso(1_800_000),
+      policy: 'admin', warningAt: iso(warning), idleExpiresAt: iso(adminAndClientIdle),
     });
     const f = fixture({ status: async () => ++reads === 1 ? adminStatus(0) : gate.promise });
     try {
@@ -5589,10 +5689,10 @@ async function runStaffSessionControllerChecks() {
       assert.equal(reads, 2);
       assert.equal(current.phase, 'ready'); assert.equal(current.status.policy, 'admin');
       assert.equal(current.status.signInId, groupA);
-      assert.equal(current.status.warningAt, iso(1_740_000));
-      assert.equal(current.status.idleExpiresAt, iso(1_800_000));
-      assert.equal(current.status.absoluteExpiresAt, iso(28_800_000));
-      assert.equal(f.controller.nextCheckDelay(), 1_735_000);
+      assert.equal(current.status.warningAt, iso(warning));
+      assert.equal(current.status.idleExpiresAt, iso(adminAndClientIdle));
+      assert.equal(current.status.absoluteExpiresAt, iso(absolute));
+      assert.equal(f.controller.nextCheckDelay(), warning - 5_000);
       assert.equal(f.calls.activity.length, 0); assert.equal(f.calls.lock.length, 0);
     } finally { f.controller.dispose(); }
   });
@@ -5600,23 +5700,111 @@ async function runStaffSessionControllerChecks() {
   test('expiry conceals synchronously and reads shared state instead of locking another active tab', async () => {
     const gate = deferred(); let reads = 0;
     const f = fixture({ status: async () => ++reads === 1 ? status() : gate.promise });
-    await f.controller.resume(); f.clock.value = 300_000;
+    await f.controller.resume(); f.clock.value = staffIdle;
     const checking = f.controller.tick();
     assert.equal(f.controller.getSnapshot().phase, 'checking'); assert.ok(f.concealed() >= 2);
-    gate.resolve(status(300_000, { revision: revisionId(2) })); await checking;
+    gate.resolve(status(staffIdle, { revision: revisionId(2) })); await checking;
     assert.equal(f.controller.getSnapshot().phase, 'ready');
     assert.equal(f.calls.lock.length, 0); assert.equal(f.calls.activity.length, 0); assert.equal(reads, 2);
   });
 
-  test('foreground renewal is debounced while explicit Keep working can extend at least ten times', async () => {
+  test('genuine input during a busy renewal and throttle schedules one trailing touch', async () => {
+    const gate = deferred();
+    const calls = [];
+    const f = fixture({ activity: async input => {
+      calls.push(input);
+      return calls.length === 1 ? gate.promise : status(f.clock.value, { revision: revisionId(calls.length + 1) });
+    } });
+    try {
+      await f.controller.resume();
+      const first = f.controller.activity();
+      assert.equal(f.controller.getSnapshot().busy, true);
+      f.clock.value = 2_000; await f.controller.activity();
+      f.clock.value = 3_000; await f.controller.activity();
+      assert.equal(calls.length, 1);
+      gate.resolve(status(0, { revision: revisionId(2) })); await first;
+      f.clock.value = 29_999; await f.controller.activity();
+      assert.equal(f.controller.nextTimerDelay(), 1);
+      await f.controller.tick();
+      assert.equal(calls.length, 1);
+      f.clock.value = 30_000; await f.controller.tick();
+      assert.deepEqual(calls, [{ signInId: groupA, revision: revisionId(1) }, { signInId: groupA, revision: revisionId(2) }]);
+      f.clock.value += 60_000; await f.controller.tick();
+      assert.equal(calls.length, 2, 'A timer alone cannot record more activity.');
+    } finally { f.controller.dispose(); }
+  });
+
+  test('explicit Keep working can extend the same sign-in through ten warnings', async () => {
     const f = fixture(); await f.controller.resume();
-    await f.controller.activity(); await f.controller.activity();
-    assert.equal(f.calls.activity.length, 1);
-    f.clock.value = 29_999; await f.controller.activity(); assert.equal(f.calls.activity.length, 1);
-    f.clock.value = 30_000; await f.controller.activity(); assert.equal(f.calls.activity.length, 2);
-    for (let index = 0; index < 10; index++) { f.clock.value += 240_000; await f.controller.tick(); await f.controller.keepWorking(); }
-    assert.equal(f.calls.activity.length, 12); assert.equal(f.controller.getSnapshot().phase, 'ready');
-    assert.deepEqual(Object.keys(f.calls.activity[0]).sort(), ['revision', 'signInId']);
+    for (let index = 0; index < 10; index++) {
+      f.clock.value += staffIdle - warningLead; await f.controller.tick();
+      assert.equal(f.controller.getSnapshot().phase, 'warning');
+      assert.equal(f.calls.activity.length, index);
+      await f.controller.keepWorking();
+      assert.deepEqual(f.calls.activity.at(-1), { signInId: groupA, revision: revisionId(index + 1) });
+      assert.equal(f.controller.getSnapshot().phase, 'ready');
+    }
+    assert.equal(f.calls.activity.length, 10);
+    f.controller.dispose();
+  });
+
+  test('activity during a busy access read uses its confirmed revision, and is discarded on a changed sign-in', async () => {
+    for (const signInId of [groupA, groupB]) {
+      const gate = deferred();
+      const f = fixture(); await f.controller.resume();
+      f.port.status = async () => gate.promise;
+      const pending = f.controller.refresh();
+      try {
+        f.clock.value = 1_000;
+        await f.controller.activity();
+        assert.deepEqual(f.calls.activity, []);
+        gate.resolve(status(f.clock.value, { signInId, revision: revisionId(3) })); await pending;
+        await f.controller.tick();
+        assert.deepEqual(f.calls.activity, signInId === groupA ? [{ signInId, revision: revisionId(3) }] : []);
+        assert.equal(f.controller.getSnapshot().status.signInId, signInId);
+      } finally { f.controller.dispose(); }
+    }
+  });
+
+  test('an in-flight renewal and queued activity cannot survive concealment, invalidation, lock or expiry', async () => {
+    for (const stop of ['conceal', 'invalidate', 'lockNow', 'idle', 'absolute']) {
+      const gate = deferred();
+      let writes = 0;
+      const f = fixture({ activity: async () => { writes++; return gate.promise; } });
+      await f.controller.resume();
+      const deadline = stop === 'absolute' ? absolute : staffIdle;
+      if (stop === 'absolute') {
+        f.clock.value = absolute - 3_000;
+        f.port.status = async () => status(f.clock.value);
+        await f.controller.refresh();
+      }
+      f.clock.value = deadline - 2_000;
+      const pending = f.controller.activity();
+      try {
+        assert.equal(f.controller.getSnapshot().busy, true);
+        f.clock.value = deadline - 1_000; await f.controller.activity();
+        if (stop === 'idle' || stop === 'absolute') {
+          f.clock.value = deadline;
+          f.port.status = async () => status(f.clock.value, stop === 'idle'
+            ? { state: 'locked', reason: 'SESSION_IDLE_EXPIRED' }
+            : { state: 'reauthentication-required', reason: 'SESSION_ABSOLUTE_EXPIRED' });
+          await f.controller.tick();
+          assert.equal(f.controller.getSnapshot().phase, stop === 'idle' ? 'locked' : 'reauthenticate');
+        } else {
+          await f.controller[stop]();
+          f.clock.value += 30_000;
+          // Resume with fresh current policy to expose any wrongly retained touch.
+          if (stop !== 'lockNow') await f.controller.resume();
+          else assert.equal(f.controller.getSnapshot().phase, 'locked');
+        }
+        const phase = f.controller.getSnapshot().phase;
+        gate.resolve(status(f.clock.value, { revision: revisionId(2) }));
+        await pending;
+        await f.controller.tick();
+        assert.equal(f.controller.getSnapshot().phase, phase, stop);
+        assert.equal(writes, 1, stop);
+      } finally { f.controller.dispose(); gate.resolve(status()); await pending; }
+    }
   });
 
   test('Staff routine renewal can skip peer reloads while explicit and security changes still notify', async () => {
@@ -5635,16 +5823,60 @@ async function runStaffSessionControllerChecks() {
     f.controller.dispose();
   });
 
+  test('two Staff tabs share the server deadline and reconcile one stale activity revision', async () => {
+    let now = 0, revision = 1, lastActivity = 0, hints = 0;
+    const active = () => status(now, { revision: revisionId(revision), idleExpiresAt: iso(lastActivity + staffIdle),
+      warningAt: iso(lastActivity + staffIdle - warningLead) });
+    function tab() {
+      const reads = [], writes = [];
+      const controller = createStaffSessionController({
+        status: async () => { reads.push(now); return active(); },
+        activity: async input => {
+          writes.push(input);
+          if (now >= lastActivity + staffIdle) throw error(403);
+          if (input.revision !== revisionId(revision)) throw error(409);
+          assert.equal(input.signInId, groupA);
+          lastActivity = now; revision++;
+          return active();
+        },
+        lock: async () => { throw new Error('Reading the shared deadline must not lock the other tab.'); },
+      }, { now: () => now, broadcastRoutineActivity: false });
+      controller.subscribeChanges(() => hints++);
+      return { controller, reads, writes };
+    }
+    const first = tab(), second = tab();
+    try {
+      await Promise.all([first.controller.resume(), second.controller.resume()]);
+      now = staffIdle - warningLead;
+      await first.controller.activity();
+      assert.deepEqual(second.reads, [0]);
+      now = staffIdle;
+      await second.controller.tick();
+      assert.deepEqual(second.reads, [0, staffIdle]);
+      assert.deepEqual(second.writes, []);
+      assert.equal(second.controller.getSnapshot().phase, 'ready');
+      assert.equal(second.controller.getSnapshot().status.idleExpiresAt, active().idleExpiresAt);
+
+      now += 1_000;
+      await first.controller.activity();
+      await second.controller.activity();
+      assert.deepEqual(second.reads, [0, staffIdle, now]);
+      assert.deepEqual(second.writes, [{ signInId: groupA, revision: revisionId(2) }, { signInId: groupA, revision: revisionId(3) }]);
+      assert.equal(second.controller.getSnapshot().status.revision, revisionId(4));
+      assert.equal(hints, 0);
+    } finally { first.controller.dispose(); second.controller.dispose(); }
+  });
+
   test('a foreground action after local expiry reads policy and cannot revive an expired group', async () => {
-    const f = fixture(); await f.controller.resume(); f.clock.value = 300_001;
-    f.port.status = async () => status(300_001, { state: 'locked', reason: 'SESSION_IDLE_EXPIRED' });
+    const f = fixture(); await f.controller.resume(); f.clock.value = staffIdle + 1;
+    f.port.status = async () => status(staffIdle + 1, { state: 'locked', reason: 'SESSION_IDLE_EXPIRED' });
     await f.controller.keepWorking(); assert.equal(f.calls.activity.length, 0);
     assert.equal(f.controller.getSnapshot().phase, 'locked');
   });
 
   test('absolute expiry requests current server state without a lock or activity write', async () => {
     const f = fixture(); await f.controller.resume();
-    f.clock.value = 8 * 3_600_000;
+    f.clock.value = absolute;
     f.port.status = async () => status(f.clock.value, { state: 'reauthentication-required', reason: 'SESSION_ABSOLUTE_EXPIRED' });
     await f.controller.tick(); assert.equal(f.controller.getSnapshot().phase, 'reauthenticate');
     assert.equal(f.calls.lock.length, 0); assert.equal(f.calls.activity.length, 0);
@@ -5689,7 +5921,7 @@ async function runStaffSessionControllerChecks() {
     for (const deny of [false, true]) {
       const gate = deferred(); let reads = 0;
       const f = fixture({ status: async () => ++reads === 1 ? gate.promise : status(0, { signInId: groupB }) });
-      const old = f.controller.resume(); await f.controller.resume();
+      const old = f.controller.resume(); f.controller.invalidate(); await f.controller.resume();
       if (deny) gate.reject(error(401)); else gate.resolve(status()); await old;
       assert.equal(f.controller.getSnapshot().status.signInId, groupB); assert.equal(f.controller.getSnapshot().phase, 'ready');
     }
@@ -5705,19 +5937,20 @@ async function runStaffSessionControllerChecks() {
     }
   });
 
-  test('activity revision conflict conceals and reconciles status without replaying the touch', async () => {
-    const f = fixture({ activity: async () => { throw error(409); } }); await f.controller.resume();
+  test('activity revision conflict conceals and does not replay activity after a locked status', async () => {
+    let writes = 0;
+    const f = fixture({ activity: async () => { writes++; throw error(409); } }); await f.controller.resume();
     f.port.status = async () => status(0, { state: 'locked', reason: 'SESSION_LOCKED' });
     await f.controller.activity(); assert.equal(f.controller.getSnapshot().phase, 'locked');
-    assert.ok(f.concealed() >= 2); assert.equal(f.calls.activity.length, 0);
+    assert.ok(f.concealed() >= 2); assert.equal(writes, 1);
   });
 
   test('Staff checks whether a denied activity belongs to an expired session or revoked access', async () => {
     for (const role of ['admin', 'staff']) {
       for (const revoked of [false, true]) {
         let reads = 0;
-        const expires = role === 'admin' ? 1_800_000 : 300_000;
-        const active = { policy: role, warningAt: iso(expires - 60_000), idleExpiresAt: iso(expires) };
+        const expires = role === 'admin' ? adminAndClientIdle : staffIdle;
+        const active = { policy: role, warningAt: iso(expires - warningLead), idleExpiresAt: iso(expires) };
         const f = fixture({ status: async () => {
           if (++reads === 1) return status(0, active);
           if (revoked) throw error(403);
@@ -5759,14 +5992,14 @@ async function runStaffSessionControllerChecks() {
   });
 
   test('a delayed response cannot restart local deadlines from stale server facts', async () => {
-    for (const elapsed of [240_001, 300_001]) {
+    for (const elapsed of [staffIdle - warningLead + 1, staffIdle + 1]) {
       const gate = deferred(); const f = fixture({ status: async () => gate.promise });
       const pending = f.controller.resume(); f.clock.value = elapsed; gate.resolve(status()); await pending;
-      assert.equal(f.controller.getSnapshot().phase, elapsed < 300_000 ? 'warning' : 'checking');
-      if (elapsed >= 300_000) {
-        assert.equal(f.controller.nextCheckDelay(), 300_000);
-        f.port.status = async () => { f.clock.value += 300_001; return status(0); };
-        f.clock.value += 300_000; await f.controller.tick();
+      assert.equal(f.controller.getSnapshot().phase, elapsed < staffIdle ? 'warning' : 'checking');
+      if (elapsed >= staffIdle) {
+        assert.equal(f.controller.nextCheckDelay(), staffIdle);
+        f.port.status = async () => { f.clock.value += staffIdle + 1; return status(0); };
+        f.clock.value += staffIdle; await f.controller.tick();
         assert.equal(f.controller.getSnapshot().phase, 'unavailable');
       }
     }
@@ -5774,14 +6007,14 @@ async function runStaffSessionControllerChecks() {
 
   test('a pre-expiry server answer keeps Staff covered and schedules exactly one fresh deadline read', async () => {
     for (const settles of [true, false]) {
-      const deadline = 300_000;
-      const responses = [status(), status(deadline - 5, { state: 'warning', warningAt: iso(deadline - 60_000), idleExpiresAt: iso(deadline) })];
+      const deadline = staffIdle;
+      const responses = [status(), status(deadline - 5, { state: 'warning', warningAt: iso(deadline - warningLead), idleExpiresAt: iso(deadline) })];
       const f = fixture({ status: async () => {
         const response = responses.shift();
         if (!response) {
           f.clock.value += 8;
           return settles ? status(deadline + 8, { state: 'locked', reason: 'SESSION_IDLE_EXPIRED' })
-            : status(deadline - 5, { state: 'warning', warningAt: iso(deadline - 60_000), idleExpiresAt: iso(deadline) });
+            : status(deadline - 5, { state: 'warning', warningAt: iso(deadline - warningLead), idleExpiresAt: iso(deadline) });
         }
         if (response.state === 'warning') f.clock.value += 8;
         return response;
@@ -5810,14 +6043,14 @@ async function runStaffSessionControllerChecks() {
   test('own-account controller accepts server-selected client or staff deadlines without changing staff defaults', async () => {
     for (const policy of ['client', 'staff']) {
       let time = 0;
-      const idle = policy === 'client' ? 900_000 : 300_000;
-      const active = () => status(0, { policy, warningAt: iso(idle - 60_000), idleExpiresAt: iso(idle) });
+      const idle = policy === 'client' ? adminAndClientIdle : staffIdle;
+      const active = () => status(0, { policy, warningAt: iso(idle - warningLead), idleExpiresAt: iso(idle) });
       const controller = createAccountSessionController({ status: async () => active(),
         activity: async () => active(), lock: async () => active() }, { now: () => time });
       await controller.resume();
       assert.equal(controller.getSnapshot().phase, 'ready');
-      assert.equal(controller.nextCheckDelay(), idle - 60_000);
-      time = idle - 60_000; await controller.tick();
+      assert.equal(controller.nextCheckDelay(), idle - warningLead);
+      time = idle - warningLead; await controller.tick();
       assert.equal(controller.getSnapshot().phase, 'warning');
       controller.dispose();
     }
@@ -6409,10 +6642,10 @@ async function runStaffWorkspaceDatabaseChecks() {
       async function ageAdmin(person) {
         await db.query(`WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now)
       UPDATE sign_in_policy SET signed_in_at=clock.now-interval '1 hour',
-      absolute_expires_at=clock.now+interval '7 hours',last_activity_at=clock.now-interval '10 minutes'
+      absolute_expires_at=clock.now+interval '7 hours',last_activity_at=clock.now-interval '16 minutes'
       FROM clock WHERE user_id=$1`, [person.userId]);
       }
-      await t.test('authorized self-removal after five minutes commits once and immediately loses Admin timing and access', async () => {
+      await t.test('authorized self-removal after the Staff idle limit commits once and loses Admin timing and access', async () => {
         const target = await person({ role: 'admin', founder: true });
         await ageAdmin(target);
         const before = await runtime.readSessionPolicyStatus(target.headers);
@@ -7265,7 +7498,7 @@ async function runStaffSessionRequestChecks() {
       const calls = [];
       const dto = { state: 'active', policy: 'staff', reason: null, signInId: intent.signInId,
         revision: intent.revision, serverNow: '2026-11-08T04:00:00.000Z',
-        warningAt: '2026-11-08T04:04:00.000Z', idleExpiresAt: '2026-11-08T04:05:00.000Z',
+        warningAt: '2026-11-08T04:13:00.000Z', idleExpiresAt: '2026-11-08T04:15:00.000Z',
         absoluteExpiresAt: '2026-11-08T12:00:00.000Z' };
       const operations = Object.fromEntries(['readSessionPolicyStatus', 'recordSessionActivity', 'lockCurrentSignIn']
         .map(name => [name, async (headers, input) => {
@@ -7400,8 +7633,8 @@ async function runStaffSessionHttpChecks() {
     const group = '0597cd38-1dd8-4b10-a345-a17068691da1';
     const revision = '18399bb4-e9b7-427c-8891-808dcaa29e2f';
     const valid = () => ({ state: 'active', policy: 'staff', reason: null, signInId: group, revision,
-      serverNow: '2026-11-07T12:00:00.000Z', warningAt: '2026-11-07T12:04:00.000Z',
-      idleExpiresAt: '2026-11-07T12:05:00.000Z', absoluteExpiresAt: '2026-11-07T20:00:00.000Z' });
+      serverNow: '2026-11-07T12:00:00.000Z', warningAt: '2026-11-07T12:13:00.000Z',
+      idleExpiresAt: '2026-11-07T12:15:00.000Z', absoluteExpiresAt: '2026-11-07T20:00:00.000Z' });
     const response = (body, options = {}) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' }, ...options });
     const signal = () => new AbortController().signal;
     function factory(fetch, scope = 'staff') { const compiledModule = { exports: {} }; new Function('module', 'exports', 'fetch', 'DOMException', compiled)(compiledModule, compiledModule.exports, fetch, DOMException); return scope === 'account' ? compiledModule.exports.createAccountSessionHttpPort : compiledModule.exports.createStaffSessionHttpPort; }

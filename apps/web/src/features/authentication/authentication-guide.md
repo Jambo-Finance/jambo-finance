@@ -776,9 +776,18 @@ gates belong in the current learning checkpoint, not in an undated claim here.
 
 The policy/status/activity functions accept a server-selected admin/staff/client
 value or trusted selector callback. Their default selects current application
-timing under the user lock: 30 minutes for founders/Workspace Admins, five for
-ordinary Staff and fifteen for clients, with the selected warning and eight-hour maximum. Timing is
-separate from admission; neither a selector argument nor a status DTO grants a role.
+timing under the user lock: 30 minutes for founders, Workspace Admins and
+clients, fifteen for ordinary Staff, with a two-minute warning and eight-hour
+maximum. Timing is separate from admission; neither a selector argument nor a
+status DTO grants a role.
+
+The shared session controller keeps one recent activity intent through a busy
+request or 30-second throttle window. A fresh same-session read can reconcile
+one interrupted or conflicted renewal. Concealment, account or policy change,
+manual lock or confirmed expiry discards pending intent. Trusted visible pointer,
+keyboard, submit, wheel and touch input can renew; automated polling cannot.
+Routine renewals do not reload peer tabs; each reads current policy on return or
+at its deadline. **Keep working** and **Lock now** stay explicit.
 
 `own-account.ts` supplies the safe own-account projection and session services.
 `account-session-policy.ts` delegates to the canonical application selector.

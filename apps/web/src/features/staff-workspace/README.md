@@ -74,12 +74,19 @@ panel mounted for eligible staff, set `enabled={false}` for other hosts, call
 For same-account rotation, conceal and read again. Only a server-confirmed
 new sign-in group supersedes an uncertain lock on the previous group.
 
-The controller orders observations, reads server state on local expiry, and
-reconciles lost lock responses before revealing protected content. Foreground
-activity uses a 30-second debounce. Polling and autosave do not renew the
-deadline. The empty cross-tab `changed` hint prompts a new server read.
-Staff Workspace opts out of focus-only reads and routine activity broadcasts.
-Hidden-tab return, lock, Keep working, and Auth changes still reconcile.
+The server sets a 15-minute Staff idle limit and a 30-minute Admin idle limit.
+The warning opens two minutes before idle lock. The eight-hour maximum starts
+at sign-in. The controller checks the server on local expiry and reconciles lost
+lock responses before revealing protected content.
+
+The session panel listens for trusted input in the visible workspace. The
+controller can retain recent input while a request is busy or a 30-second
+renewal interval is running. A fresh response must confirm the same active
+sign-in before that input can renew it. Polling and autosave do not count as
+activity. Tabs share the server deadline, and a routine renewal does not reload
+the other tabs. The empty cross-tab `changed` hint still prompts a current
+check for an explicit Keep working, lock or Auth change. Staff Workspace also
+rechecks on hidden-tab return and skips focus-only reads.
 The reauthentication dialog suspends when hidden without cancelling the native
 challenge. Explicit Close cancels the visible intent. A result received while
 hidden waits for foreground admission.
@@ -133,10 +140,10 @@ off. Native and browser prerequisites are in the
 
 | Command | Coverage |
 | --- | --- |
-| `pnpm test staff workspace` and `pnpm test staff workspace-http` | Workspace shell, presentation, and mounted API guards. |
+| `pnpm test staff workspace` and `pnpm test staff workspace-http` | Workspace shell, input listeners, and mounted API guards. |
 | `pnpm test staff workspace-db` | Native services, provisioning, and runtime profile with disposable PostgreSQL. |
 | `pnpm test staff workspace-intake` | Saved submissions and Staff review presentation. |
-| `pnpm test staff session-controller` and `pnpm test staff session-http` | Concealment, exact return, group/revision races, and safe transport. |
+| `pnpm test staff session-controller` and `pnpm test staff session-http` | Deferred input, shared deadlines, concealment, lock races, and safe transport. |
 | `pnpm test staff case-list` and `pnpm test staff case-detail` | Conversation route integration. |
 | `pnpm test cases preparation-pickup` | Pilot assignment, approval, and expiry checks. |
 
