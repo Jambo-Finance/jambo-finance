@@ -17,12 +17,17 @@ export const mailDelivery = pgTable(
   {
     id: uuid('id').primaryKey(),
     kind: text('kind', {
+      // Keep the active sender kinds scoped to the existing renderer.
       enum: ['proof-code', 'received', 'staff-reply', 'resolved', 'support-queue', 'case-reply', 'case-support-queue'],
     }).notNull(),
     sourceId: uuid('source_id').notNull(),
     ticketId: uuid('ticket_id'),
     taxFilingCaseId: uuid('tax_filing_case_id'),
     caseMessageId: uuid('case_message_id'),
+    caseReturnReviewEventId: uuid('case_return_review_event_id'),
+    caseReturnVersionId: uuid('case_return_version_id'),
+    caseReturnReviewRevision: integer('case_return_review_revision'),
+    caseReturnClientGrantId: uuid('case_return_client_grant_id'),
     membershipRevision: integer('membership_revision'),
     casePayloadHash: text('case_payload_hash'),
     requesterUserId: text('requester_user_id'),
@@ -75,7 +80,7 @@ export const mailDelivery = pgTable(
       ),
     check(
       'mail_delivery_kind_ck',
-      sql`${t.kind} IN ('proof-code','received','staff-reply','resolved','support-queue','case-reply','case-support-queue')`,
+      sql`${t.kind} IN ('proof-code','received','staff-reply','resolved','support-queue','case-reply','case-support-queue','review-ready')`,
     ),
     check(
       'mail_delivery_domain_ck',
@@ -87,8 +92,20 @@ export const mailDelivery = pgTable(
     OR (${t.kind} = 'case-support-queue' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
       AND ${t.sourceId} = ${t.taxFilingCaseId} AND ${t.caseMessageId} IS NOT NULL
       AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)
-    OR (${t.kind} NOT IN ('case-reply','case-support-queue') AND ${t.ticketId} IS NOT NULL AND ${t.taxFilingCaseId} IS NULL
+    OR (${t.kind} = 'review-ready' AND ${t.ticketId} IS NULL AND ${t.taxFilingCaseId} IS NOT NULL
+      AND ${t.caseMessageId} IS NULL AND ${t.membershipRevision} IS NOT NULL AND ${t.membershipRevision} > 0
+      AND ${t.requesterUserId} IS NOT NULL AND ${t.requesterGuestId} IS NULL AND ${t.casePayloadHash} IS NULL)
+    OR (${t.kind} NOT IN ('case-reply','case-support-queue','review-ready') AND ${t.ticketId} IS NOT NULL AND ${t.taxFilingCaseId} IS NULL
       AND ${t.caseMessageId} IS NULL AND ${t.membershipRevision} IS NULL AND ${t.casePayloadHash} IS NULL)`,
+    ),
+    check(
+      'mail_delivery_return_review_ck',
+      sql`(${t.kind} = 'review-ready' AND ${t.caseReturnReviewEventId} IS NOT NULL
+        AND ${t.caseReturnVersionId} IS NOT NULL AND ${t.caseReturnReviewRevision} IS NOT NULL
+        AND ${t.caseReturnReviewRevision} > 0 AND ${t.caseReturnClientGrantId} IS NOT NULL)
+      OR (${t.kind} <> 'review-ready' AND ${t.caseReturnReviewEventId} IS NULL
+        AND ${t.caseReturnVersionId} IS NULL AND ${t.caseReturnReviewRevision} IS NULL
+        AND ${t.caseReturnClientGrantId} IS NULL)`,
     ),
     check(
       'mail_delivery_recipient_ck',

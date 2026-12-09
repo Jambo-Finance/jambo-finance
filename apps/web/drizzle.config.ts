@@ -25,6 +25,13 @@ export default defineConfig({
     './src/database/tax-filing-case-notifications.ts',
     './src/database/tax-filing-case-staff-notices.ts',
     '../../packages/mail/src/delivery-schema.ts',
+    './src/database/mail-feedback.ts',
+    './src/database/tax-filing-case-preparation.ts',
+    './src/database/tax-filing-case-document-safety.ts',
+    './src/database/tax-filing-case-reviewed-return.ts',
+    './src/database/tax-filing-case-filing.ts',
+    './src/database/identity-review.ts',
+    './src/database/identity-practice-authorizations.ts',
   ],
   out: './migrations',
 });

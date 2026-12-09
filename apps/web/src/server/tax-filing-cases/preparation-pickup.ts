@@ -233,7 +233,7 @@ async function readAssignedPreparation(transaction: WorkspaceTransaction, userId
 }
 
 function caseParticipants(policy: Policy): string[] {
-  return [policy.primaryApproverId, policy.backupApproverId, policy.operationsUserId];
+  return [policy.primaryApproverId, policy.backupApproverId, policy.operationsUserId].filter((id): id is string => id !== null);
 }
 
 async function currentWorker(context: WorkspaceContext) {
@@ -547,7 +547,8 @@ export async function mutatePreparationPickup(headers: Headers, operation: Prepa
       const stillPending = and(eq(preparationPickup.id, pickup.id), eq(preparationPickup.state, 'pending'),
         sql`${preparationPickup.expiresAt} > clock_timestamp()`);
       if (operation === 'activateBackup') {
-        if (pickup.approverId !== policy.primaryApproverId || policy.backupApproverId === pickup.workerId
+        if (policy.reviewMode !== 'delegated' || policy.backupApproverId === null
+          || pickup.approverId !== policy.primaryApproverId || policy.backupApproverId === pickup.workerId
           || !await validApprover(transaction, policy.backupApproverId)) changed();
         [result] = await transaction.update(preparationPickup).set({ approverId: policy.backupApproverId })
           .where(stillPending).returning();

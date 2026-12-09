@@ -1,0 +1,170 @@
+import type { ReturnArtifact, ReturnSourceBinding } from '../tax-filing-cases/reviewed-return-contract';
+
+/** Exact displayed documents and current, separately issued practice permission. */
+export type PracticeAuthorizationExpected = Readonly<{
+  taxFilingCaseId: string;
+  taxYear: number;
+  returnVersionId: string;
+  returnRevision: number;
+  reviewRevision: number;
+  approvalEventId: string;
+  source: ReturnSourceBinding;
+  returnCopy: ReturnArtifact;
+  form8879: ReturnArtifact;
+  taxpayerSubjectId: string;
+  signerGrantId: string;
+  signerGrantRevision: number;
+  identityInputRevision: number;
+  identitySubjectRevision: number;
+  jurisdiction: 'federal';
+}>;
+
+export type PracticeAuthorizationReceipt = Readonly<{
+  id: string;
+  requestId: string;
+  confirmedAt: string;
+  kind: 'practice-only';
+  identityProofing: 'not-performed';
+  signature: 'not-created';
+  expected: PracticeAuthorizationExpected;
+}>;
+
+export type PracticeAuthorizationStatus = Readonly<{
+  viewerUserId: string;
+  taxFilingCaseId: string;
+  taxpayerSubjectId: string;
+  state: 'ready' | 'practice-recorded' | 'return-changed' | 'return-not-ready';
+  expected: PracticeAuthorizationExpected | null;
+  currentReceipt: PracticeAuthorizationReceipt | null;
+  latestReceipt: PracticeAuthorizationReceipt | null;
+}>;
+
+export type ConfirmPracticeAuthorization = Readonly<{
+  taxFilingCaseId: string;
+  taxpayerSubjectId: string;
+  expectedViewer: Readonly<{ userId: string; sessionId: string }>;
+  requestId: string;
+  expected: PracticeAuthorizationExpected;
+  confirmed: true;
+}>;
+
+export type PracticeAuthorizationResult = Readonly<{
+  requestId: string;
+  receipt: PracticeAuthorizationReceipt;
+  status: PracticeAuthorizationStatus;
+}>;
+
+/** Expectations from the current approved-return view; never signer authority. */
+export type PracticeAuthorizationBinding = Readonly<{
+  taxFilingCaseId: string;
+  returnVersionId: string;
+  reviewRevision: number;
+}>;
+
+export type ReadPracticeAuthorization = PracticeAuthorizationBinding & Readonly<{
+  expectedViewer: Readonly<{ userId: string; sessionId: string }>;
+}>;
+
+export type PracticeAuthorizationClient = Readonly<{
+  read(input: ReadPracticeAuthorization, signal: AbortSignal): Promise<PracticeAuthorizationStatus>;
+  confirm(input: ConfirmPracticeAuthorization, signal: AbortSignal): Promise<PracticeAuthorizationResult>;
+}>;
+
+const object = (value: unknown): value is Record<string, unknown> => value !== null
+  && typeof value === 'object' && !Array.isArray(value);
+const exact = (value: unknown, keys: readonly string[]): value is Record<string, unknown> => object(value)
+  && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const uuid = (value: unknown): value is string => typeof value === 'string'
+  && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+const revision = (value: unknown, zero = false): value is number => typeof value === 'number'
+  && Number.isSafeInteger(value) && value >= (zero ? 0 : 1) && value < 2_147_483_647;
+const text = (value: unknown, maximum: number): value is string => typeof value === 'string'
+  && value.length > 0 && value === value.trim() && value === value.toWellFormed()
+  && !value.includes('\u0000') && new TextEncoder().encode(value).length <= maximum;
+const hash = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const instant = (value: unknown): value is string => typeof value === 'string' && value.length <= 40
+  && /^\d{4}-\d{2}-\d{2}T/.test(value) && Number.isFinite(Date.parse(value));
+const viewer = (value: unknown) => exact(value, ['userId', 'sessionId']) && text(value.userId, 256) && text(value.sessionId, 512);
+
+function validArtifact(value: unknown): value is ReturnArtifact {
+  return exact(value, ['artifactId', 'artifactVersionId', 'sha256', 'sizeBytes', 'contentType'])
+    && uuid(value.artifactId) && uuid(value.artifactVersionId) && hash(value.sha256)
+    && typeof value.sizeBytes === 'number' && Number.isSafeInteger(value.sizeBytes) && value.sizeBytes > 0
+    && value.contentType === 'application/pdf';
+}
+function validSource(value: unknown): value is ReturnSourceBinding {
+  return exact(value, ['sourceSubmissionId', 'sourceReviewToken', 'sourceDocumentVersionIds'])
+    && uuid(value.sourceSubmissionId) && hash(value.sourceReviewToken)
+    && Array.isArray(value.sourceDocumentVersionIds) && value.sourceDocumentVersionIds.length > 0
+    && value.sourceDocumentVersionIds.every(uuid)
+    && new Set(value.sourceDocumentVersionIds).size === value.sourceDocumentVersionIds.length;
+}
+
+export function validPracticeAuthorizationBinding(value: unknown): value is PracticeAuthorizationBinding {
+  return exact(value, ['taxFilingCaseId', 'returnVersionId', 'reviewRevision'])
+    && uuid(value.taxFilingCaseId) && uuid(value.returnVersionId) && revision(value.reviewRevision);
+}
+export function validReadPracticeAuthorization(value: unknown): value is ReadPracticeAuthorization {
+  return exact(value, ['taxFilingCaseId', 'returnVersionId', 'reviewRevision', 'expectedViewer'])
+    && uuid(value.taxFilingCaseId) && uuid(value.returnVersionId) && revision(value.reviewRevision) && viewer(value.expectedViewer);
+}
+export function validPracticeAuthorizationExpected(value: unknown): value is PracticeAuthorizationExpected {
+  return exact(value, ['taxFilingCaseId', 'taxYear', 'returnVersionId', 'returnRevision', 'reviewRevision',
+    'approvalEventId', 'source', 'returnCopy', 'form8879', 'taxpayerSubjectId', 'signerGrantId',
+    'signerGrantRevision', 'identityInputRevision', 'identitySubjectRevision', 'jurisdiction'])
+    && uuid(value.taxFilingCaseId) && typeof value.taxYear === 'number' && Number.isInteger(value.taxYear)
+    && value.taxYear >= 1900 && value.taxYear <= 9999 && uuid(value.returnVersionId)
+    && revision(value.returnRevision) && revision(value.reviewRevision) && uuid(value.approvalEventId)
+    && validSource(value.source) && validArtifact(value.returnCopy) && validArtifact(value.form8879)
+    && value.returnCopy.artifactId !== value.form8879.artifactId
+    && value.returnCopy.artifactVersionId !== value.form8879.artifactVersionId
+    && uuid(value.taxpayerSubjectId) && uuid(value.signerGrantId) && revision(value.signerGrantRevision)
+    && revision(value.identityInputRevision, true) && revision(value.identitySubjectRevision) && value.jurisdiction === 'federal';
+}
+
+/** Stable comparison for the complete displayed expectation, including source order. */
+export function practiceAuthorizationExpectedKey(value: PracticeAuthorizationExpected): string {
+  const artifact = (item: ReturnArtifact) => [item.artifactId, item.artifactVersionId, item.sha256, item.sizeBytes, item.contentType];
+  return JSON.stringify([value.taxFilingCaseId, value.taxYear, value.returnVersionId, value.returnRevision,
+    value.reviewRevision, value.approvalEventId, value.source.sourceSubmissionId, value.source.sourceReviewToken,
+    value.source.sourceDocumentVersionIds, artifact(value.returnCopy), artifact(value.form8879), value.taxpayerSubjectId,
+    value.signerGrantId, value.signerGrantRevision, value.identityInputRevision, value.identitySubjectRevision, value.jurisdiction]);
+}
+function validReceipt(value: unknown): value is PracticeAuthorizationReceipt {
+  return exact(value, ['id', 'requestId', 'confirmedAt', 'kind', 'identityProofing', 'signature', 'expected'])
+    && uuid(value.id) && uuid(value.requestId) && instant(value.confirmedAt)
+    && value.kind === 'practice-only' && value.identityProofing === 'not-performed' && value.signature === 'not-created'
+    && validPracticeAuthorizationExpected(value.expected);
+}
+
+export function validPracticeAuthorizationStatus(value: unknown): value is PracticeAuthorizationStatus {
+  if (!exact(value, ['viewerUserId', 'taxFilingCaseId', 'taxpayerSubjectId', 'state', 'expected', 'currentReceipt', 'latestReceipt'])
+    || !text(value.viewerUserId, 256) || !uuid(value.taxFilingCaseId) || !uuid(value.taxpayerSubjectId)
+    || !(value.expected === null || validPracticeAuthorizationExpected(value.expected))
+    || !(value.currentReceipt === null || validReceipt(value.currentReceipt))
+    || !(value.latestReceipt === null || validReceipt(value.latestReceipt))) return false;
+  const scoped = (expected: PracticeAuthorizationExpected) => expected.taxFilingCaseId === value.taxFilingCaseId
+    && expected.taxpayerSubjectId === value.taxpayerSubjectId;
+  if (value.expected && !scoped(value.expected)
+    || value.currentReceipt && !scoped(value.currentReceipt.expected)
+    || value.latestReceipt && !scoped(value.latestReceipt.expected)) return false;
+  if (value.state === 'practice-recorded') return value.expected !== null && value.currentReceipt !== null
+    && value.latestReceipt !== null
+    && practiceAuthorizationExpectedKey(value.expected) === practiceAuthorizationExpectedKey(value.currentReceipt.expected);
+  if (value.currentReceipt !== null) return false;
+  if (value.state === 'ready') return value.expected !== null && value.latestReceipt === null;
+  if (value.state === 'return-changed') return value.latestReceipt !== null;
+  return value.state === 'return-not-ready' && value.expected === null && value.latestReceipt === null;
+}
+export function validConfirmPracticeAuthorization(value: unknown): value is ConfirmPracticeAuthorization {
+  return exact(value, ['taxFilingCaseId', 'taxpayerSubjectId', 'expectedViewer', 'requestId', 'expected', 'confirmed'])
+    && uuid(value.taxFilingCaseId) && uuid(value.taxpayerSubjectId) && viewer(value.expectedViewer)
+    && uuid(value.requestId) && value.confirmed === true && validPracticeAuthorizationExpected(value.expected)
+    && value.expected.taxFilingCaseId === value.taxFilingCaseId && value.expected.taxpayerSubjectId === value.taxpayerSubjectId;
+}
+export function validPracticeAuthorizationResult(value: unknown): value is PracticeAuthorizationResult {
+  return exact(value, ['requestId', 'receipt', 'status']) && uuid(value.requestId) && validReceipt(value.receipt)
+    && validPracticeAuthorizationStatus(value.status)
+    && value.receipt.expected.taxFilingCaseId === value.status.taxFilingCaseId
+    && value.receipt.expected.taxpayerSubjectId === value.status.taxpayerSubjectId;
+}
