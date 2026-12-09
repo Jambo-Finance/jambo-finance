@@ -436,5 +436,15 @@
     "rulesVersion": "Toleo la masharti",
     "mappingVersion": "Toleo la ulinganishaji wa sehemu za TaxSlayer",
     "noMapping": "Hakuna ulinganishaji uliochaguliwa"
+  },
+  "preparationWorksheet": {
+    "fields": {
+      "joint-different-states": "Waliishi au walifanya kazi katika majimbo tofauti mwaka {year}",
+      "dependent-self-support": "Alijilipia zaidi ya nusu ya gharama zake za maisha",
+      "dependent-filer-support": "Mlipakodi alilipia zaidi ya nusu ya gharama za maisha za mtegemezi",
+      "business": "Kazi za pembeni au biashara zilizotajwa",
+      "business-vehicle-use": "Matumizi ya chombo cha usafiri kwa kazi",
+      "form-1099-payer": "Mtumaji wa fomu aliyetajwa"
+    }
   }
 }

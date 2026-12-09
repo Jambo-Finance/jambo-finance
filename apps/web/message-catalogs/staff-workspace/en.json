@@ -436,5 +436,15 @@
     "rulesVersion": "Rules version",
     "mappingVersion": "TaxSlayer mapping version",
     "noMapping": "No mapping selected"
+  },
+  "preparationWorksheet": {
+    "fields": {
+      "joint-different-states": "Lived or worked in different states in {year}",
+      "dependent-self-support": "Paid more than half of their own living costs",
+      "dependent-filer-support": "Taxpayer paid more than half of this person’s living costs",
+      "business": "Side work or business reported",
+      "business-vehicle-use": "Vehicle use for work",
+      "form-1099-payer": "Reported form sender"
+    }
   }
 }
