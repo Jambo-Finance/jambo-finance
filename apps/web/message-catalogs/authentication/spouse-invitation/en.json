@@ -1,0 +1,14 @@
+{
+  "title": "Invitation to complete your part",
+  "introduction": "Answer your own questions for the return you’re preparing together.",
+  "signIn": "Sign in with the account for the email address that received this invitation.",
+  "review": "Accept the invitation to open your part of the questionnaire.",
+  "checking": "Checking your invitation…",
+  "accept": "Accept invitation",
+  "accepting": "Accepting invitation…",
+  "open": "Open my section",
+  "unavailable": "This invitation is unavailable. Check that you’re using the right account or ask your spouse for a new link.",
+  "unconfirmed": "We couldn’t confirm the invitation. Please try again.",
+  "retry": "Try again",
+  "signInAgain": "Sign in again"
+}

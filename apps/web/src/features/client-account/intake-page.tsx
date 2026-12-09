@@ -14,15 +14,19 @@ import { clientConversationLabels } from '../tax-filing-cases/client-conversatio
 import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/client-routes';
 import { GuidedIntake } from './guided-intake';
 import { IntakeDisclosure, IntakeDisclosureAction } from './intake-disclosures';
-import type { IntakeReviewClient } from './intake-client';
+import { requestSpouseIntake, type IntakeReviewClient } from './intake-client';
+import { createPrimarySpouseInvitationClient, IntakeSpouseInvitation } from './intake-spouse-invitation';
 import type { IntakeQuestionUpload } from './controller';
 
-export function ClientIntakePage({ showIdentityReview = false, documentStep, guidedCaseId, initialDocuments, reviewClient, practiceChecks, renderQuestionDocuments, businessRecordVersions }: {
+const spouseInvitationClient = createPrimarySpouseInvitationClient(requestSpouseIntake);
+
+export function ClientIntakePage({ showIdentityReview = false, documentStep, guidedCaseId, initialDocuments, reviewClient, practiceChecks, renderQuestionDocuments, businessRecordVersions, spouseInvitationEnabled }: {
   renderQuestionDocuments?: (upload: IntakeQuestionUpload, close: () => void) => ReactNode;
   businessRecordVersions?: ReadonlySet<string>;
   showIdentityReview?: boolean;
   documentStep?: ReactNode;
   guidedCaseId?: string;
+  spouseInvitationEnabled?: boolean;
   initialDocuments?: boolean;
   reviewClient?: IntakeReviewClient;
   practiceChecks?: { complete(signal: AbortSignal): Promise<void> };
@@ -62,12 +66,19 @@ export function ClientIntakePage({ showIdentityReview = false, documentStep, gui
   if (guidedId && state.phase === 'editing') {
     const viewer = account.profile.viewer;
     if (state.viewerUserId !== viewer.userId || state.intake?.taxFilingCaseId !== guidedId || !state.answers) return null;
-    return <GuidedIntake key={`${viewer.userId}:${viewer.sessionId}:${guidedId}`}
+    const joint = state.intake.answers.guided?.joint;
+    return <><GuidedIntake key={`${viewer.userId}:${viewer.sessionId}:${guidedId}`}
       state={{ ...state, intake: state.intake, answers: state.answers }} documents={documentStep}
       initialDocuments={initialDocuments}
       questionnaireMode={questionsOnly ? 'questions-only' : undefined}
       reviewClient={reviewClient} practiceChecks={practiceChecks} renderQuestionDocuments={renderQuestionDocuments}
-      businessRecordVersions={businessRecordVersions} />;
+      businessRecordVersions={businessRecordVersions} />
+      {spouseInvitationEnabled && state.intake.answers.filingStatus === 'marriedFilingJointly'
+        && joint?.agreement === 'yes' && joint.spouseName?.trim() && <IntakeSpouseInvitation
+          key={JSON.stringify([guidedId, joint.spouseId, viewer.userId, viewer.sessionId, account.profile.session.signInId])}
+          taxFilingCaseId={guidedId} spousePersonId={joint.spouseId} revision={state.intake.revision}
+          enabled={!state.dirty && !state.busy} client={spouseInvitationClient} />}
+    </>;
   }
   const uncertain = state.saveState === 'unconfirmed';
   const saving = state.saveState === 'saving';

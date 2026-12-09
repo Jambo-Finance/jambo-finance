@@ -286,6 +286,47 @@ describe('Intake runtime profile', () => {
       assert.throws(() => normal.tables.push({ table: 'forged' }), TypeError);
     }
   });
+
+  test('optional document and spouse capabilities require explicit compatible runtime profiles', () => {
+    const keys = ['spouseIntakeInvitations'];
+    const omitted = Object.fromEntries(keys.map(key => [key, false]));
+    for (const profile of ['web', 'processor', 'operator']) {
+      assert.deepEqual(getNeonDocumentProfile(profile, omitted), getNeonDocumentProfile(profile));
+      assert.deepEqual(buildNeonDocumentGrantStatements(role, profile, omitted), buildNeonDocumentGrantStatements(role, profile));
+      for (const key of keys) {
+        assert.throws(() => getNeonDocumentProfile(profile, { [key]: 'true' }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+        if (profile !== 'web') {
+          assert.throws(() => buildNeonDocumentGrantStatements(role, profile, { [key]: true }), /INVALID_DOCUMENT_RUNTIME_OPTIONS/);
+        }
+      }
+    }
+  });
+
+  test('spouse invitation grants leave the existing Web profile intact and limit updates to acceptance and revocation', () => {
+    const previousOptions = {};
+    const options = { ...previousOptions, spouseIntakeInvitations: true };
+    const prior = getNeonDocumentProfile('web', previousOptions);
+    const selected = getNeonDocumentProfile('web', options);
+    assert.equal(prior.version, 1);
+    assert.equal(selected.version, 5);
+    assert.deepEqual(selected.tables.slice(0, prior.tables.length), prior.tables);
+    const added = selected.tables.slice(prior.tables.length);
+    assert.deepEqual(added.map(row => row.table), [
+      'tax_filing_case_intake_spouse_invitation', 'tax_filing_case_intake_spouse_invitation_command',
+    ]);
+    const [invitation, command] = added;
+    assert.deepEqual([invitation.select.length, command.select.length], [16, 9]);
+    assert.deepEqual(invitation.insert, invitation.select);
+    assert.deepEqual(command.insert, command.select);
+    assert.deepEqual(invitation.update, ['accepted_by_user_id', 'accepted_at', 'revoked_by_user_id', 'revoked_at']);
+    assert.deepEqual(command.update, []);
+    assert.equal(invitation.delete, false);
+    assert.equal(command.delete, false);
+    const statements = buildNeonDocumentGrantStatements(role, 'web', options)
+      .filter(statement => statement.includes('tax_filing_case_intake_spouse_invitation'));
+    assert.deepEqual(statements.map(statement => statement.split(' (')[0]),
+      ['GRANT SELECT', 'GRANT INSERT', 'GRANT UPDATE', 'GRANT SELECT', 'GRANT INSERT']);
+  });
 });
 
 describe('runtime profile cannot render injected roles or enable unreviewed document permissions', () => {

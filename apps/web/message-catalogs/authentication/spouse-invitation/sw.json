@@ -1,0 +1,14 @@
+{
+  "title": "Mwaliko wa kujaza sehemu yako",
+  "introduction": "Jibu maswali yako kwa ajili ya taarifa ya kodi mnayotayarisha pamoja.",
+  "signIn": "Ingia kwa kutumia akaunti yenye anwani ya barua pepe iliyopokea mwaliko huu.",
+  "review": "Kubali mwaliko ili ufungue sehemu yako ya maswali.",
+  "checking": "Tunakagua mwaliko wako…",
+  "accept": "Kubali mwaliko",
+  "accepting": "Tunakubali mwaliko…",
+  "open": "Fungua sehemu yangu",
+  "unavailable": "Mwaliko huu haupatikani. Hakikisha unatumia akaunti sahihi au mwombe mwenzi wako akutumie kiungo kipya.",
+  "unconfirmed": "Hatukuweza kuthibitisha mwaliko huu. Tafadhali jaribu tena.",
+  "retry": "Jaribu tena",
+  "signInAgain": "Ingia tena"
+}

@@ -1838,6 +1838,47 @@ async function runAccountPageChecks() {
       return loaded.exports;
     }
 
+    test('the spouse editor reads and writes only the exact current participant section', async () => {
+      const caseId = randomUUID(), spousePersonId = randomUUID(), invitationId = randomUUID(), requestId = randomUUID();
+      const viewer = { userId: 'fictional-spouse', sessionId: 'fictional-session' };
+      const section = { viewer, taxFilingCaseId: caseId, spousePersonId, invitationId, revision: 4,
+        updatedAt: '2026-12-08T10:00:00.000Z', spouseIncome: { wages: 'no' } };
+      const calls = [];
+      let respond = () => globalThis.Response.json({ data: section });
+      const { createSpouseIntakeClient } = loadIntakeClient(async (href, options) => {
+        assert.equal(href, '/api/account/intake');
+        assert.equal(options.credentials, 'same-origin');
+        calls.push(JSON.parse(options.body));
+        return respond();
+      });
+      const client = createSpouseIntakeClient(caseId, viewer);
+      const signal = new globalThis.AbortController().signal;
+      const opened = await client.open({ exactTaxFilingCaseId: caseId }, signal);
+      assert.equal(opened.intake.answers.guided.joint.spouseId, spousePersonId);
+      assert.equal(opened.intake.answers.residenceState, null);
+      assert.equal(opened.intake.documentReceipts, undefined);
+      const spouseIncome = { wages: 'no', business: 'no', has1099Forms: 'no' };
+      const answers = { ...opened.intake.answers, residenceState: 'CA',
+        guided: { ...opened.intake.answers.guided, wages: 'yes', joint: { ...opened.intake.answers.guided.joint, spouseIncome } } };
+      const save = () => client.save({ taxFilingCaseId: caseId, expectedRevision: 4, requestId, answers }, signal);
+      respond = () => globalThis.Response.json({ data: { ...section, revision: 5, spouseIncome } });
+      assert.equal((await save()).intake.revision, 5);
+      assert.deepEqual(calls, [
+        { operation: 'read-spouse-intake', input: { taxFilingCaseId: caseId } },
+        { operation: 'save-spouse-intake', input: { taxFilingCaseId: caseId, spousePersonId, expectedInvitationId: invitationId,
+          expectedRevision: 4, requestId, spouseIncome } },
+      ]);
+      const refuses = error => error.statusCode === 403;
+      await assert.rejects(client.open({ exactTaxFilingCaseId: randomUUID() }, signal), refuses);
+      for (const data of [{ ...section, invitationId: randomUUID() }, { ...section, viewer: { ...viewer, sessionId: 'old-session' } },
+        { ...section, ownerAnswers: answers }]) {
+        respond = () => globalThis.Response.json({ data });
+        await assert.rejects(client.open({ exactTaxFilingCaseId: caseId }, signal), refuses);
+      }
+      respond = () => new globalThis.Response(null, { status: 403 });
+      await assert.rejects(save(), refuses);
+    });
+
     const guidedIds = {
       dependent: '11111111-1111-4111-8111-111111111111', employer: '22222222-2222-4222-8222-222222222222',
       business: '33333333-3333-4333-8333-333333333333', form: '44444444-4444-4444-8444-444444444444',
@@ -7675,7 +7716,8 @@ async function runAccountBrowser(args, startWorkspaceHost) {
       createHash('sha256').update(await readFile(path.join(app, name))).digest('hex')])));
   }
 
-  async function prepare({ temporaryDirectory, appDirectory, publicOrigin }, useRecoverySignIn, practiceRelay, publicFilesLinked = false) {
+  async function prepare({ temporaryDirectory, appDirectory, publicOrigin }, useRecoverySignIn, practiceRelay, publicFilesLinked = false,
+    questionsOnly = databaseRun?.questionsOnly || ['guided-intake', 'guided-loading'].includes(selection)) {
     const publicFiles = path.join(temporaryDirectory, 'public');
     const withScannerObserver = practiceRelay && !practiceRelay.interactivePreview;
     const withJointViewportCheck = practiceRelay?.interactivePreview === 'joint';
@@ -7752,7 +7794,7 @@ export default async function Layout({children,params}:{children:ReactNode;param
   return <ClientAccountFixtureLayout locale={locale} origin=${JSON.stringify(publicOrigin)} authenticationMessages={await getAuthenticationMessages(locale)}
     ${useRecoverySignIn ? `${databaseRun?.questionsOnly ? '' : `guidedCasePath=${JSON.stringify(exactIntakePath(guidedIntakeCaseId))}`}
       jointCasePath=${JSON.stringify(exactIntakePath(jointChecklistCaseId))}` : ''}
-    ${databaseRun?.questionsOnly || ['guided-intake','guided-loading'].includes(selection) ? 'questionsOnly' : ''}
+    ${questionsOnly ? 'questionsOnly' : ''}
     ${practiceRelay?.interactivePreview === 'guided' ? 'guidedPreview' : ''}>{children}</ClientAccountFixtureLayout>;
 }
 `);
@@ -16175,6 +16217,273 @@ export default function Page(){return <SyntheticDestination destination='public-
     }
   }
 
+  async function runNativeSpouseInvitation() {
+    assert.equal(process.env.GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+    assert.equal(process.env.CASE_SUPPORT_QUEUE_NOTICE_ENABLED, 'false');
+    const { createSubmissionIntakeFixture, createIntakeRuntime } = await import('../database/tax-filing-case-intake-fixture.mjs');
+    const { buildNeonDocumentGrantStatements } = await import('../../scripts/neon-runtime-profile.mjs');
+    const claim = createServer();
+    await new Promise((resolve, reject) => { claim.once('error', reject); claim.listen(0, '127.0.0.1', resolve); });
+    const port = claim.address().port;
+    await new Promise((resolve, reject) => claim.close(error => error ? reject(error) : resolve()));
+    const origin = 'http://localhost:' + port;
+    const fixture = await createSubmissionIntakeFixture();
+    const { pool: owner, runtimePool: pool } = fixture;
+    let runtime, bridge, browser, proof;
+    try {
+      await owner.query(await readFile(path.join(app, 'migrations/0034_tax_filing_case_intake_spouse_invitations.sql'), 'utf8'));
+      const role = pool.options.user;
+      const baseline = new Set(buildNeonDocumentGrantStatements(role, 'web'));
+      for (const grant of buildNeonDocumentGrantStatements(role, 'web', { spouseIntakeInvitations: true })) {
+        if (!baseline.has(grant)) await owner.query(grant);
+      }
+      runtime = await createIntakeRuntime(pool, { fixtureOwnerPool: owner, nativeBrowserOrigin: origin, questions: true, spouseBrowser: true });
+      const primary = await runtime.prepareBrowserSignIn(await runtime.seed());
+      const spouse = await runtime.prepareBrowserSignIn(await runtime.seed());
+      const headers = new globalThis.Headers(primary.person.headers);
+      headers.set('host', new URL(origin).host);
+      headers.set('origin', origin);
+      headers.set('sec-fetch-site', 'same-origin');
+      headers.set('content-type', 'application/json');
+      const setup = async (operation, input) => {
+        const response = await runtime.guidedIntakeHandler(new globalThis.Request(origin + '/api/account/intake', {
+          method: 'POST', headers, body: JSON.stringify({ operation, input }),
+        }));
+        assert.equal(response.status, 200, 'The owned primary draft must accept ' + operation);
+        return (await response.json()).data.intake;
+      };
+      const initial = await setup('create-or-resume', { taxYear: 2026, requestId: randomUUID() });
+      const caseId = initial.taxFilingCaseId;
+      const primaryAnswers = { filingStatus: 'marriedFilingJointly', residenceState: 'TX', dependentCount: 0,
+        guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'no', business: 'no', has1099Forms: 'no',
+          joint: { spouseId: randomUUID(), spouseName: 'Fictional Spouse', agreement: 'yes', maritalChange: 'no',
+            differentStates: 'no', uploadChoice: 'primary' } } };
+      await setup('save', { taxFilingCaseId: caseId, expectedRevision: initial.revision, answers: primaryAnswers, requestId: randomUUID() });
+      const handleIntake = runtime.createSpouseBrowserIntakeHandler(caseId);
+      const capability = randomBytes(32).toString('base64url');
+      const authPaths = new Set(['/api/auth/sign-in/email', '/api/auth/two-factor/verify-totp', '/api/auth/get-session', '/api/onboarding/status']);
+      const accountPaths = new Set(['/api/account/profile', '/api/account/session/status', '/api/account/session/activity', '/api/account/session/lock']);
+      const intakeOperations = new Set(['admit', 'open', 'read', 'save', 'issue-spouse-invitation', 'spouse-invitation-status',
+        'accept-spouse-invitation', 'revoke-spouse-invitation', 'read-spouse-intake', 'save-spouse-intake']);
+      const outcomes = [];
+      bridge = createServer(async (incoming, response) => {
+        try {
+          const url = new URL(incoming.url, origin), method = incoming.method;
+          if (incoming.headers['x-jambo-local-capability'] !== capability || url.origin !== origin
+            || url.search || url.hash || !['GET', 'POST'].includes(method)) { response.writeHead(403).end(); return; }
+          const forwarded = new globalThis.Headers();
+          for (const key of ['cookie', 'origin', 'sec-fetch-site', 'content-type', 'user-agent']) {
+            const value = incoming.headers[key];
+            if (typeof value === 'string') forwarded.set(key, value);
+          }
+          forwarded.set('host', new URL(origin).host);
+          const body = method === 'POST' ? await readRequest(incoming, 262_144, true) : undefined;
+          let reply;
+          if (authPaths.has(url.pathname)) {
+            const enrolled = url.pathname === '/api/auth/sign-in/email'
+              ? [primary, spouse].find(person => person.email === JSON.parse(body).email) : primary;
+            if (!enrolled) { response.writeHead(403).end(); return; }
+            // The helper uses the planned address for password sign-in only.
+            // TOTP, status and every resource read use the actual browser cookies.
+            reply = await runtime.handleBrowserAuth(enrolled.person, { pathname: url.pathname, method, headers: forwarded, body });
+          } else if (url.pathname === '/api/account/intake' && method === 'POST') {
+            const { operation, input } = JSON.parse(body);
+            if (!intakeOperations.has(operation) || !input) { response.writeHead(404).end(); return; }
+            const selectedCase = input.taxFilingCaseId ?? input.open?.exactTaxFilingCaseId ?? input.exactTaxFilingCaseId;
+            if (selectedCase !== undefined && selectedCase !== caseId) { response.writeHead(403).end(); return; }
+            reply = await handleIntake(new globalThis.Request(url, { method, headers: forwarded, body }));
+            outcomes.push({ operation, status: reply.status });
+          } else if (accountPaths.has(url.pathname)) {
+            const native = new globalThis.Request(url, { method, headers: forwarded, body });
+            reply = await runtime.spouseBrowserAccount(native);
+          } else { response.writeHead(404).end(); return; }
+          const replyHeaders = { 'cache-control': 'private, no-store', 'content-type': reply.headers.get('content-type') ?? 'application/json' };
+          const cookies = reply.headers.getSetCookie();
+          if (cookies.length) replyHeaders['set-cookie'] = cookies;
+          if (reply.headers.has('retry-after')) replyHeaders['retry-after'] = reply.headers.get('retry-after');
+          response.writeHead(reply.status, replyHeaders).end(Buffer.from(await reply.arrayBuffer()));
+        } catch {
+          if (!response.headersSent) response.writeHead(503);
+          response.end();
+        }
+      });
+      await new Promise((resolve, reject) => { bridge.once('error', reject); bridge.listen(0, '127.0.0.1', resolve); });
+      const casePath = '/dashboard/tax-filing-cases/' + caseId + '/intake';
+      const spousePath = casePath + '?participant=spouse';
+      const labels = (await readJson('message-catalogs/account/intake/en.json')).guided.joint.invitation;
+      const invitationLabels = await readJson('message-catalogs/authentication/spouse-invitation/en.json');
+      const source = name => JSON.stringify(path.join(app, 'src', name));
+      await startWorkspaceHost({ fixtureFile, hostname: 'localhost', port, nativeAuth: true,
+        bridge: { origin: 'http://127.0.0.1:' + bridge.address().port, capability },
+        async prepare(options) {
+          await prepare(options, true, null, true, true);
+          const configuration = path.join(options.temporaryDirectory, 'next.config.mjs');
+          const generated = await readFile(configuration, 'utf8');
+          // The invitation query belongs only to this fictional browser and the guarded Case request.
+          await writeFile(configuration, generated.replace('devIndicators: false,',
+            'devIndicators: false, logging: { incomingRequests: { ignore: [/spouse-invitation/] } },'));
+          const root = path.join(options.appDirectory, '[locale]');
+          const exact = path.join(root, '(client)', 'dashboard', 'tax-filing-cases', '[caseId]', 'intake');
+          await writeFile(path.join(exact, 'page.tsx'), [
+            'import { notFound } from "next/navigation";',
+            'import { CaseIntakeContent, NormalIntakeMockProvider } from ' + source('features/client-account/case-intake-content') + ';',
+            'export default async function Page({params}:{params:Promise<{caseId:string}>}) {',
+            'const {caseId}=await params; if (caseId !== ' + JSON.stringify(caseId) + ') notFound();',
+            'return <NormalIntakeMockProvider enabled spouseCaseIds={[caseId]}><CaseIntakeContent caseId={caseId} spouseEnabled /></NormalIntakeMockProvider>;',
+            '}',
+          ].join('\n'));
+          const invite = path.join(root, 'spouse-invitation');
+          await mkdir(invite);
+          await writeFile(path.join(invite, 'page.tsx'), [
+            'import { SpouseInvitation } from ' + source('features/authentication/spouse-invitation') + ';',
+            'import { readSpouseInvitationToken } from ' + source('features/authentication/spouse-invitation-client') + ';',
+            'import { getAuthenticationMessages } from ' + source('features/authentication/messages') + ';',
+            'import ' + source('features/authentication/screens.css') + ';',
+            'export default async function Page({params,searchParams}:{params:Promise<{locale:"en"}>; searchParams:Promise<{token?:string|string[]}>}) {',
+            'const {locale}=await params; const query=await searchParams;',
+            'return <SpouseInvitation locale={locale}',
+            'origin={' + JSON.stringify(origin) + '} labels={' + JSON.stringify(invitationLabels) + '}',
+            'messages={await getAuthenticationMessages(locale)} token={readSpouseInvitationToken(query.token)} />;',
+            '}',
+          ].join('\n'));
+        },
+        async onReady({ child }) {
+          try {
+            browser = await Browser.launch();
+            async function pageFor() {
+              const { browserContextId } = await browser.send('Target.createBrowserContext', { disposeOnDetach: true });
+              const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank', browserContextId });
+              const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+              const page = new Page(browser, targetId, sessionId);
+              await page.send('Page.enable');
+              await page.send('Runtime.enable');
+              await page.setViewport({ width: 390, height: 844 });
+              await page.send('Page.bringToFront');
+              await page.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+              browser.on(sessionId, 'Fetch.requestPaused', event => {
+                const local = new URL(event.request.url).origin === origin;
+                void page.send(local ? 'Fetch.continueRequest' : 'Fetch.failRequest',
+                  { requestId: event.requestId, ...(local ? {} : { errorReason: 'BlockedByClient' }) }).catch(() => {});
+              });
+              return page;
+            }
+            async function type(page, selector, value) {
+              await waitFor(page, query => {
+                const field = document.querySelector(query);
+                if (!field || field.disabled) return false;
+                field.focus(); field.select(); return document.activeElement === field;
+              }, selector);
+              await page.send('Input.insertText', { text: value });
+            }
+            async function signIn(page, credentials) {
+              await type(page, 'input[name="email"]', credentials.email);
+              await type(page, 'input[name="currentPassword"]', credentials.password);
+              await click(page, '.authentication-form button[type="submit"]');
+              await type(page, 'input[name="signInCode"]', await credentials.getTotpCode());
+              await click(page, '.authentication-form button[type="submit"]');
+            }
+            const go = async (page, route) => {
+              await page.send('Page.bringToFront');
+              return page.goto(new URL(route, origin).href);
+            };
+            const step = (page, value) => waitFor(page, value => Boolean(document.querySelector('[data-guided-intake-step="' + value + '"]')?.checkVisibility()), value);
+            const ownerPage = await pageFor();
+            const readyBy = Date.now() + 45_000;
+            for (;;) {
+              try { await go(ownerPage, '/en'); break; }
+              catch (error) { if (Date.now() >= readyBy) throw error; await delay(150); }
+            }
+            await go(ownerPage, '/en/sign-in?' + new URLSearchParams({ next: casePath }));
+            await signIn(ownerPage, primary);
+            // The ordinary editor groups both people's income on one page.
+            // Its existing autosave must persist the same-device spouse answer.
+            const sameDeviceAnswer = '[data-guided-intake-step="wages"] label:has(input[name="spouse-wages"][value="no"])';
+            await waitFor(ownerPage, selector => Boolean(document.querySelector(selector)?.checkVisibility()), sameDeviceAnswer);
+            await click(ownerPage, sameDeviceAnswer);
+            await waitFor(ownerPage, selector => Boolean(document.querySelector(selector + ' input:checked'))
+              && document.querySelector('.guided-intake')?.getAttribute('aria-busy') === 'false', sameDeviceAnswer);
+            assert.ok(!outcomes.some(entry => entry.operation === 'save-spouse-intake'));
+            const disclosure = 'details.guided-intake-notes > summary';
+            await waitFor(ownerPage, title => {
+              const element = [...document.querySelectorAll('summary')].find(node => node.textContent.trim() === title);
+              if (!element) return false;
+              element.setAttribute('data-fixture-invite', ''); return true;
+            }, labels.title);
+            await click(ownerPage, disclosure + '[data-fixture-invite]');
+            await type(ownerPage, '[data-fixture-invite] + div input[type="email"]', spouse.email);
+            assert.ok(outcomes.some(entry => entry.operation === 'save' && entry.status === 200));
+            await clickText(ownerPage, labels.create);
+            await waitFor(ownerPage, () => Boolean(document.querySelector('details input[readonly]')?.value));
+            const inviteUrl = await ownerPage.eval(() => document.querySelector('details input[readonly]').value);
+            const invitation = new URL(inviteUrl);
+            assert.equal(invitation.origin, origin);
+            assert.equal(invitation.pathname, '/en/spouse-invitation');
+            const spousePage = await pageFor();
+            await go(spousePage, inviteUrl);
+            await signIn(spousePage, spouse);
+            await waitFor(spousePage, label => [...document.querySelectorAll('button')].some(button => !button.disabled && button.textContent.trim() === label), invitationLabels.accept);
+            await clickText(spousePage, invitationLabels.accept);
+            await waitFor(spousePage, target => location.pathname + location.search === target, '/en' + spousePath);
+            await step(spousePage, 'spouse-business');
+            await click(spousePage, '[data-guided-intake-step="spouse-business"] label:has(input[value="no"])');
+            await click(spousePage, '[data-guided-continue]');
+            await step(spousePage, 'spouse-forms-1099');
+            const returned = await pageFor();
+            await go(returned, '/en' + spousePath);
+            await waitFor(returned, target => new URLSearchParams(location.search).get('next') === target, spousePath);
+            await signIn(returned, spouse);
+            await waitFor(returned, target => location.pathname + location.search === target, '/en' + spousePath);
+            await step(returned, 'spouse-forms-1099');
+            await go(ownerPage, '/en' + casePath);
+            await waitFor(ownerPage, title => {
+              const element = [...document.querySelectorAll('summary')].find(node => node.textContent.trim() === title);
+              if (!element) return false;
+              element.setAttribute('data-fixture-invite', ''); return true;
+            }, labels.title);
+            await click(ownerPage, disclosure + '[data-fixture-invite]');
+            await waitFor(ownerPage, label => [...document.querySelectorAll('button')].some(button => !button.disabled && button.textContent.trim() === label), labels.remove);
+            await clickText(ownerPage, labels.remove);
+            await waitFor(ownerPage, () => Boolean(document.querySelector('[data-fixture-invite] + div input[type="email"]')));
+            const unauthorized = await returned.eval(async () => {
+              const response = await fetch('/api/onboarding/status', { cache: 'no-store' });
+              return (await response.json()).state;
+            });
+            assert.equal(unauthorized, 'authenticated', 'Revocation must remove case access while native sign-in remains current.');
+            const after = outcomes.length;
+            await go(returned, '/en' + spousePath);
+            await waitFor(returned, () => Boolean(document.querySelector('.account-status[role="alert"]'))
+              && !document.querySelector('[data-guided-intake-step]'));
+            assert.ok(outcomes.slice(after).some(entry => entry.operation === 'read-spouse-intake' && entry.status === 403));
+            proof = { distinctAccounts: true, verifiedAccountsSeeded: true, nativePasswordAndAuthenticator: true,
+              sameDeviceOwnerSave: true, spouseSave: true, exactReturnAfterFreshSignIn: true, revokedWhileSignedIn: true,
+              statuses: outcomes, performance: 'acceptance only' };
+          } catch (error) {
+            const counts = Object.create(null);
+            for (const { operation, status } of outcomes) {
+              const key = `${operation} ${status}`;
+              counts[key] = (counts[key] ?? 0) + 1;
+            }
+            process.stderr.write(JSON.stringify({ spouseBrowserRequests: counts }) + '\n');
+            throw error;
+          } finally { child.kill('SIGTERM'); }
+        } });
+    } finally {
+      try { await browser?.close(); } finally {
+        try {
+          if (bridge?.listening) await new Promise(resolve => { bridge.close(resolve); bridge.closeAllConnections(); });
+        } finally { runtime?.close(); await fixture.close(); }
+      }
+    }
+    if (proof) {
+      await mkdir(outputRoot, { recursive: true });
+      const root = await mkdtemp(path.join(outputRoot, 'native-spouse-invitation-'));
+      await writeFile(path.join(root, 'verification.json'), JSON.stringify({ ...proof,
+        cleanup: { browser: 'closed', bridge: 'closed', disposablePostgres: 'closed' } }, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ event: 'native-spouse-invitation-passed', evidence: path.join(root, 'verification.json') }) + '\n');
+    }
+  }
+
+
   const [mode, selection = 'all', ...extra] = args;
   const usage = 'Usage: pnpm test account [browser | browser-keep-working | browser-session-retry | browser-intake-recovery | browser-joint-validation | browser-guided-intake | browser-intake-loading | browser-password-reset | browser-access-layout | browser-mobile]';
   if (!mode || mode === '--help') {
@@ -16187,6 +16496,11 @@ export default function Page(){return <SyntheticDestination destination='public-
     const jointValidationSelected = selection === 'joint-validation';
     const guidedIntakeSelected = selection === 'guided-intake';
     const guidedLoadingSelected = selection === 'guided-loading';
+    if (process.env.JAMBO_ACCOUNT_SPOUSE_INVITATION === '1') {
+      assert.ok(jointValidationSelected, 'Use the existing joint-validation browser menu for spouse invites.');
+      await runNativeSpouseInvitation();
+      return;
+    }
     if (process.env.JAMBO_ACCOUNT_QUESTIONS_ONLY === '1') {
       assert.ok(guidedIntakeSelected, 'Use the existing guided browser menu for questions-only checks.');
       await runNativeGuidedDatabase(process.env.JAMBO_ACCOUNT_GUIDED_INTAKE_PREVIEW === '1', true,

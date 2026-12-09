@@ -55,6 +55,23 @@
       "reviewNotice": "The tax team will check your joint filing answers.",
       "permissionHint": "This records your plan. Upload permission is handled separately.",
       "selfUploadPending": "Your spouse cannot send files from their own account in this test yet. The tax team will review your request.",
+      "invitation": {
+        "title": "Invite your spouse",
+        "yourIncome": "Your income",
+        "scope": "Your spouse can use this link to answer questions about their income. Share it only with them. They must sign in with the email address you enter and accept within 48 hours.",
+        "email": "Spouse’s email address",
+        "create": "Create invitation link",
+        "link": "Invitation link",
+        "copy": "Copy link",
+        "copied": "Link copied",
+        "pending": "Waiting for your spouse to accept",
+        "accepted": "Invitation accepted",
+        "expired": "Link expired",
+        "revoke": "Withdraw invitation",
+        "remove": "Remove spouse access",
+        "unconfirmed": "We couldn’t confirm this change. Try again to check the same request.",
+        "saveFirst": "Save your joint answers before inviting your spouse."
+      },
       "uploadChoices": {
         "primary": "I plan to send them",
         "spouse": "My spouse plans to send them",

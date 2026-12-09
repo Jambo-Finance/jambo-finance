@@ -4,6 +4,7 @@ import { clientCaseConversationPath, clientCaseIntakePath, clientIntakePath, cli
 import { isUuidV4 } from '../../lib/route-identifiers';
 
 export const defaultAuthenticationContinuation = '/dashboard';
+export type SpouseIntakeContinuation = `${ReturnType<typeof clientCaseIntakePath>}?participant=spouse`;
 const authenticationDestinations = [
   defaultAuthenticationContinuation, clientIntakePath, '/account', '/account/support', '/staff', '/staff/account', '/staff/work',
   '/staff/administration/members', '/staff/administration/invitations', '/staff/administration/case-email',
@@ -15,7 +16,12 @@ export type AuthenticationContinuation = typeof authenticationDestinations[numbe
   | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`
   | `/staff/work/intake/${string}`
   | `/staff/work/intake/${string}/spouse-permission`
-  | ClientCasePath | ClientIntakeReceiptPath | ClientW2IntakePath;
+  | ClientCasePath | ClientIntakeReceiptPath | ClientW2IntakePath | SpouseIntakeContinuation;
+
+export function spouseIntakeContinuation(caseId: string): SpouseIntakeContinuation | null {
+  if (!isUuidV4(caseId)) return null;
+  return `${clientCaseIntakePath(caseId)}?participant=spouse`;
+}
 
 /** Accept only implemented protected pages, with no query, fragment or URL decoding. */
 export function authenticationContinuationForPathname(pathname: string): AuthenticationContinuation | null {
@@ -43,6 +49,11 @@ export function authenticationContinuationForLocation(
   const destination = authenticationContinuationForPathname(pathname);
   const caseRoute = readClientCasePath(pathname);
   if (caseRoute?.page === 'intake') {
+    const participant = parameters.getAll('participant');
+    if (participant.length) {
+      return participant.length === 1 && participant[0] === 'spouse' && [...parameters.keys()].length === 1
+        ? spouseIntakeContinuation(caseRoute.caseId) : null;
+    }
     const receipt = readIntakeReceiptSelection(parameters);
     if (receipt) return receipt.valid ? clientIntakeReceiptPath(caseRoute.caseId, receipt.receiptId) : null;
     const selection = readW2Selection(parameters);
@@ -65,6 +76,8 @@ export function readAuthenticationContinuation(
   const destination = authenticationContinuationForPathname(values[0]);
   if (destination) return destination;
   // Match the canonical form without decoding or carrying any other query/hash.
+  const spouse = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?participant=spouse$/.exec(values[0]);
+  if (spouse?.[0] === values[0]) return spouseIntakeContinuation(spouse[2]);
   const receipt = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?receiptId=([^/?&#]+)$/.exec(values[0]);
   if (receipt?.[0] === values[0]) return clientIntakeReceiptPath(receipt[2], receipt[3]);
   const w2 = values[0].indexOf('?w2=');

@@ -248,6 +248,33 @@ enforces the selected exact development signup list before native account creati
 This access change applies no SQL; the current learning checkpoint owns database
 migration and live-deployment status.
 
+### Spouse invitation
+
+The local spouse invitation page uses the existing sign-in and verification
+forms. The link never supplies an email address or a case role. A signed-in
+viewer can explicitly accept through the Case service. The service confirms
+the intended verified account and current session, then admits that spouse’s
+section of the selected case. Reopening the invitation can recover an accepted
+link. The return after sign-in preserves the exact case and `participant=spouse`
+without the invitation token. The Case service owns the access grant, its
+revocation and the spouse-only read and save. Form 8879 uses its separate
+signer checks.
+
+Run `pnpm test authentication-client continuation` for the invitation transport,
+refused and mismatched responses, and the exact return selection. The named
+`route-provider` and `session-redirects` checks cover the existing sign-in and
+session return. They passed 115 checks with the ingress cases. The Account
+Intake suite passed 82 checks. The existing `account browser-joint-validation`
+section also has an opt-in run with `JAMBO_ACCOUNT_SPOUSE_INVITATION=1`, a
+disposable PostgreSQL database and a local browser. On December 8, it verified
+an ordinary same-device save, explicit acceptance and a spouse-only save by the
+invited account, return to the same section after a fresh password and
+authenticator sign-in, and refusal after withdrawal while the spouse remained
+signed in. The Case database check also passed for wrong-account, expiry,
+revocation and primary-only access. The regular app pilot stays off.
+Physical-device acceptance and warm p95 are still open.
+[Verification](../../../../../docs/output/.tmp/auth-spouse-screen-2026-12-08-puyssn41/verification.json).
+
 ### Signup email verification
 
 `email-verification-otp.ts` consumes Better Auth's email-OTP plugin without

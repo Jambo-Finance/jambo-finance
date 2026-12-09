@@ -17,6 +17,7 @@ export default defineConfig({
     './src/database/tax-filing-case-intake-versions.ts',
     './src/database/tax-filing-case-intake-submissions.ts',
     './src/database/tax-filing-case-intake-spouse-permissions.ts',
+    './src/database/tax-filing-case-intake-spouse-invitations.ts',
     './src/database/general-support.ts',
     './src/database/general-support-claims.ts',
     './src/database/general-support-access.ts',

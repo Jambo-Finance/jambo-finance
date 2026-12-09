@@ -9,20 +9,32 @@ import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnInt
 import { isQuestionsOnlyGuidedIntakeAdapter, mockIntakeDocuments, mockIntakeReview, type GuidedIntakeAdapter } from './intake-guided';
 import { readRequestBody } from './request';
 import type { LocalIntakeVersionsAdapter } from './intake-versions';
+import type { SpouseInvitationPolicy } from './intake-spouse-invitations';
 
 const operations = { list: listOwnIntakeDrafts, admit: admitOwnIntake, open: openOwnIntake, read: readOwnIntake,
   'create-or-resume': createOrResumeOwnIntake, 'upgrade-configured-versions': upgradeOwnConfiguredIntakeVersions,
   'read-submission-receipt': readOwnIntakeSubmissionReceipt, save: saveOwnIntake };
 const conflictCodes: readonly IntakeErrorCode[] = ['INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED'];
 const failure = (code: IntakeErrorCode, status: number) => privateJson({ code }, status);
+const spouseOperations = {
+  'issue-spouse-invitation': 'issueSpouseInvitation',
+  'spouse-invitation-status': 'readSpouseInvitationStatus',
+  'accept-spouse-invitation': 'acceptSpouseInvitation',
+  'revoke-spouse-invitation': 'revokeSpouseInvitation',
+  'read-spouse-intake': 'readSpouseIntake',
+  'save-spouse-intake': 'saveSpouseIntake',
+} as const;
 
 /** The mounted route admits the configured public origin before importing this
  * private transport. Services own every native-identity and resource decision. */
 export function createIntakeRequestHandler(options: { origin: string; guided?: GuidedIntakeAdapter; intakeVersions?: LocalIntakeVersionsAdapter;
-  mockCaseIds?: readonly string[]; fallbackGuided?: GuidedIntakeAdapter; suspendedGuidedCaseIds?: readonly string[] }) {
+  mockCaseIds?: readonly string[]; fallbackGuided?: GuidedIntakeAdapter; suspendedGuidedCaseIds?: readonly string[];
+  spouseInvitations?: SpouseInvitationPolicy }) {
   const location = new URL(options.origin);
   if (location.origin !== options.origin || !['http:', 'https:'].includes(location.protocol)) throw new Error('An exact origin is required.');
-  const maximumBodyBytes = options.guided || options.suspendedGuidedCaseIds?.length ? guidedIntakeMaximumBytes : 2_048;
+  const spouseInvitations = options.spouseInvitations?.caseIds.length
+    ? { caseIds: [...options.spouseInvitations.caseIds] } : undefined;
+  const maximumBodyBytes = options.guided || options.suspendedGuidedCaseIds?.length || spouseInvitations ? guidedIntakeMaximumBytes : 2_048;
   const reviewOperations = options.guided && (!isQuestionsOnlyGuidedIntakeAdapter(options.guided) || mockIntakeReview(options.guided))
     ? { review: reviewOwnGuidedIntake, 'send-review': sendOwnGuidedIntake } : {};
   const uploadOperations = mockIntakeDocuments(options.guided) ? { 'record-upload': recordOwnIntakeUpload } : {};
@@ -45,6 +57,13 @@ export function createIntakeRequestHandler(options: { origin: string; guided?: G
     try {
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
+      if (spouseInvitations && Object.hasOwn(spouseOperations, payload.operation)) {
+        const service = await import('./intake-spouse-invitations');
+        const operation = spouseOperations[payload.operation as keyof typeof spouseOperations];
+        const result = await service[operation](headers, payload.input, spouseInvitations);
+        request.signal.throwIfAborted();
+        return privateJson({ data: result });
+      }
       const caseId = payload.input && typeof payload.input === 'object' && 'taxFilingCaseId' in payload.input
         ? (payload.input as { taxFilingCaseId?: unknown }).taxFilingCaseId : undefined;
       if (payload.operation !== 'read-submission-receipt' && typeof caseId === 'string' && options.suspendedGuidedCaseIds?.includes(caseId)) {

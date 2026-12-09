@@ -32,7 +32,9 @@ const schemaNames = ['authentication', 'session-references', 'sign-in-policy', '
 // its native cookie identity/WeakMap and instrumented restricted connection pool.
 async function loader(names, replacements = new Map(), origin, questions = false, normalMock = false, features, configuredCaseIds = []) {
   const compiled = new Map();
-  for (const name of names) compiled.set(file(name), ts.transpileModule(await readFile(file(name), 'utf8'), {
+  const schemaDependencies = names.includes('database/tax-filing-case-intake-submissions')
+    ? ['database/tax-filing-case-document-safety', 'database/tax-filing-case-preparation'] : [];
+  for (const name of new Set([...names, ...schemaDependencies])) compiled.set(file(name), ts.transpileModule(await readFile(file(name), 'utf8'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true },
     fileName: file(name),
   }).outputText);
@@ -252,7 +254,9 @@ export async function readRegisteredIntakeSubmissionsMigration() {
     'tax-filing-case-intake-submissions'].map(name => `database/${name}`));
   const selected = generateDrizzleJson({
     taxFilingCaseGuidedIntakeHandoff: load('database/tax-filing-case-guided-intake').taxFilingCaseGuidedIntakeHandoff,
-    ...load('database/tax-filing-case-intake-versions'), ...load('database/tax-filing-case-intake-submissions'),
+    ...load('database/tax-filing-case-intake-versions'),
+    taxFilingCaseIntakeSubmissionVersions: load('database/tax-filing-case-intake-submissions').taxFilingCaseIntakeSubmissionVersions,
+    taxFilingCaseIntakeReviewGrant: load('database/tax-filing-case-intake-submissions').taxFilingCaseIntakeReviewGrant,
   });
   assert.deepEqual(Object.keys(selected.tables).sort(), tableNames);
   for (const name of tableNames) assert.deepEqual(current.tables[name], JSON.parse(JSON.stringify(selected.tables[name])));
@@ -476,10 +480,13 @@ export async function createQuestionsIntakeFixture({
 }
 
 export async function createIntakeRuntime(pool, options) {
-  const { guided: guidedOptions, questions = false, mockDocuments: mockDocumentOptions,
+  const { guided: guidedOptions, questions = false, spouseBrowser = false, mockDocuments: mockDocumentOptions,
     versioning: versionOptions, normalMock, normalDocuments, features, ...runtimeOptions } = options ?? {};
   assert.ok(!mockDocumentOptions || questions === true && !guidedOptions,
     'Mock document completion belongs only to the explicit questions-only fixture.');
+  assert.ok(!spouseBrowser || questions && runtimeOptions.nativeBrowserOrigin
+    && !guidedOptions && !normalMock && !normalDocuments && !mockDocumentOptions,
+  'The spouse browser uses only the private native Auth and questions fixture.');
   const runtime = await createRuntime(pool, runtimeOptions);
   try {
     let configuredGuided;
@@ -490,6 +497,7 @@ export async function createIntakeRuntime(pool, options) {
         resolveCurrentSession: runtime.resolveCurrentSession, recheckCurrentSession: runtime.recheckCurrentSession,
       }],
       [file('server/authentication/session-access'), {
+        ...(spouseBrowser ? runtime : {}),
         lockDashboardSessionAccess: runtime.lockDashboardSessionAccess, recheckSessionAccess: runtime.recheckSessionAccess,
         readSessionPolicyStatus: runtime.readSessionPolicyStatus,
       }],
@@ -505,6 +513,7 @@ export async function createIntakeRuntime(pool, options) {
         getIntakeMockConfiguration: () => features && (!features.guided || !features.mock) ? undefined : normalDocuments.configuration,
       }]] : []),
     ]);
+    if (spouseBrowser) replacements.set(file('server/authentication/database-trace'), { traceAuthRequest: (_operation, work) => work() });
     const names = [...schemaNames.map(name => `database/${name}`), 'database/tax-filing-case-guided-intake',
       'database/tax-filing-case-intake-submissions',
       'database/tax-filing-case-intake-versions', 'server/tax-filing-cases/intake-versions',
@@ -516,6 +525,8 @@ export async function createIntakeRuntime(pool, options) {
       'server/staff-session/policy-selection', 'server/tax-filing-cases/transactions',
       'server/tax-filing-cases/session-access', 'server/tax-filing-cases/intake',
       'server/tax-filing-cases/intake-admission', 'server/tax-filing-cases/intake-handler', 'app/api/account/intake/route'];
+    if (spouseBrowser) names.push('database/tax-filing-case-intake-spouse-invitations',
+      'server/tax-filing-cases/intake-spouse-invitations', 'server/staff-workspace/validation', 'server/authentication/account-handler');
     if (normalMock) names.push('server/tax-filing-cases/intake-submissions',
       'server/staff-workspace/validation', 'database/tax-filing-case-intake-spouse-permissions',
       'server/tax-filing-cases/intake-spouse-permissions');
@@ -527,6 +538,7 @@ export async function createIntakeRuntime(pool, options) {
     const adapters = load('server/tax-filing-cases/intake-guided');
     const guided = normalMock ? adapters.createMockQuestionsOnlyGuidedIntakeAdapter(normalMock)
       : mockDocumentOptions ? adapters.createLocalQuestionsOnlyGuidedIntakeAdapter(mockDocumentOptions)
+      : spouseBrowser ? adapters.createQuestionsOnlyGuidedIntakeAdapter({ JAMBO_GUIDED_INTAKE_QUESTIONS_ENABLED: 'true' })
       : guidedOptions && adapters.createLocalGuidedIntakeAdapter(guidedOptions);
     configuredGuided = guided;
     const versionServices = load('server/tax-filing-cases/intake-versions');
@@ -537,6 +549,11 @@ export async function createIntakeRuntime(pool, options) {
       .map(name => [name, (headers, input, policy = {}, ...args) => services[name](headers, input,
         { ...policy, guided, ...(intakeVersions ? { intakeVersions } : {}) }, ...args)])) : {};
     return { ...runtime, ...services, ...methods,
+      ...(spouseBrowser ? {
+        createSpouseBrowserIntakeHandler: caseId => load('server/tax-filing-cases/intake-handler')
+          .createIntakeRequestHandler({ origin: runtime.caseRequestOrigin, guided, spouseInvitations: { caseIds: [caseId] } }),
+        spouseBrowserAccount: request => load('server/authentication/account-handler').handleAccountRequest(request, { origin: runtime.caseRequestOrigin }),
+      } : {}),
       ...(normalDocuments ? {
         intakeDocumentsHandler: load('server/tax-filing-cases/intake-documents-handler').handleIntakeDocuments,
         staffIntakeSubmissionsHandler: load('app/api/staff/intake-submissions/route').POST,

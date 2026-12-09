@@ -9,7 +9,7 @@ import test, { describe } from 'node:test';
 import { clearTimeout, setImmediate, setTimeout } from 'node:timers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
-import { buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
+import { buildNeonDocumentGrantStatements, buildNeonRuntimeGrantStatements } from '../../scripts/neon-runtime-profile.mjs';
 import {
   clientConversationPreferenceStatements,
   createClientCaseConversationRuntime,
@@ -1803,6 +1803,188 @@ describe('Preparation pickup rehearsal', () => {
 });
 
 describe('Guided intake persistence', () => {
+  test('a joint draft admits only its invited spouse and keeps the exact Send receipt', { timeout: 120_000 }, async t => {
+    const { createIntakeRuntime, createSubmissionIntakeFixture } = await import('./tax-filing-case-intake-fixture.mjs');
+    const fixture = await createSubmissionIntakeFixture();
+    const owner = fixture.pool, pool = fixture.runtimePool;
+    let runtime;
+    t.after(async () => { runtime?.close(); await fixture.close(); });
+    const migration = await readFile(new URL('../../migrations/0034_tax_filing_case_intake_spouse_invitations.sql', import.meta.url), 'utf8');
+    await owner.query(migration);
+    const role = pool.options.user;
+    const ordinaryGrants = new Set(buildNeonDocumentGrantStatements(role, 'web'));
+    const spouseGrants = buildNeonDocumentGrantStatements(role, 'web', { spouseIntakeInvitations: true })
+      .filter(statement => !ordinaryGrants.has(statement));
+    assert.ok(spouseGrants.length > 0 && spouseGrants.every(statement => statement.includes('tax_filing_case_intake_spouse_invitation')));
+    for (const statement of spouseGrants) await owner.query(statement);
+
+    const replacements = new Map();
+    const routeModule = 'server/tax-filing-cases/intake-handler';
+    const load = await loadSources([routeModule, 'features/client-account/intake-review-model', 'features/client-account/intake-flow-model',
+      'features/client-account/intake-contracts', 'features/client-account/residence-states',
+      ...['intake-spouse-invitations', 'intake-admission', 'intake-guided', 'intake-versions', 'transactions', 'request']
+        .map(name => `server/tax-filing-cases/${name}`),
+      ...['authentication', 'staff-access', 'tax-filing-cases', 'tax-filing-case-intake', 'tax-filing-case-guided-intake',
+        'tax-filing-case-intake-versions', 'tax-filing-case-intake-spouse-invitations'].map(name => `database/${name}`),
+      'server/staff-workspace/validation', 'server/authentication/own-account', 'server/authentication/account-session-policy',
+      'server/authentication/session-policy-handler'], replacements);
+    const { resolveGuidedIntakeReview } = load('features/client-account/intake-review-model');
+    const environment = { NODE_ENV: 'development', JAMBO_LOCAL_AUTH_ENABLED: 'true',
+      JAMBO_LOCAL_GUIDED_INTAKE_ENABLED: 'true', BETTER_AUTH_URL: 'http://localhost:3000',
+      DATABASE_URL: `postgresql://${role}@localhost:${owner.options.port}/postgres?host=${encodeURIComponent(fixture.directory)}`,
+      CASE_SUPPORT_QUEUE_NOTICE_ENABLED: 'false', GENERAL_SUPPORT_QUEUE_NOTICE_ENABLED: 'false' };
+    runtime = await createIntakeRuntime(pool, { fixtureOwnerPool: owner, guided: { environment,
+      resolveDocuments: async () => [],
+      resolveReview: async ({ intake, files }) => resolveGuidedIntakeReview({ intake, files, checks: {
+        identityApproved: true, consentAccepted: true, failedUpload: false,
+      } }) } });
+    for (const [name, service] of Object.entries({ 'server/database': { getDatabase: () => runtime.database },
+      'server/authentication/current-session': runtime, 'server/authentication/session-access': runtime,
+      'server/staff-session/policy-selection': runtime, 'server/tax-filing-cases/intake': runtime })) {
+      replacements.set(fileURLToPath(new URL(`../../src/${name}.ts`, import.meta.url)), service);
+    }
+
+    async function person() {
+      const actor = await runtime.seed(), authenticator = randomUUID(), recovery = randomUUID();
+      await owner.query(`UPDATE "user" SET two_factor_enabled=true,authenticator_version=$2,recovery_codes_version=$3,
+        recovery_codes_acknowledged_version=$3 WHERE id=$1`, [actor.userId, authenticator, recovery]);
+      await owner.query(`INSERT INTO two_factor(id,user_id,secret,backup_codes,verified)
+        VALUES($1,$2,'SYNTHETIC','SYNTHETIC',true)`, [randomUUID(), actor.userId]);
+      await owner.query(`UPDATE session SET factor_method='totp',factor_verified_at=clock_timestamp(),
+        factor_authenticator_version=$2 WHERE id=$1`, [actor.sessionId, authenticator]);
+      const [identity] = (await owner.query('SELECT email FROM "user" WHERE id=$1', [actor.userId])).rows;
+      return { ...actor, email: identity.email };
+    }
+    let spouseHandler;
+    async function call(actor, operation, input, expected = 200,
+      handler = operation.includes('spouse') ? spouseHandler : runtime.guidedIntakeHandler) {
+      const origin = runtime.caseRequestOrigin, headers = new Headers(actor.headers);
+      headers.set('origin', origin); headers.set('host', new URL(origin).host);
+      headers.set('content-type', 'application/json'); headers.set('sec-fetch-site', 'same-origin');
+      const response = await handler(new globalThis.Request(`${origin}/api/account/intake`, { method: 'POST', headers,
+        body: JSON.stringify({ operation, input }) }));
+      const result = await response.json();
+      assert.equal(response.status, expected, JSON.stringify(result.code ?? {}));
+      assert.equal(response.headers.get('cache-control'), 'private, no-store');
+      return expected === 200 ? result.data : result;
+    }
+    const primary = await person(), spouse = await person(), unrelated = await person();
+    const initial = (await call(primary, 'create-or-resume', { taxYear: 2026, requestId: randomUUID() })).intake;
+    const taxFilingCaseId = initial.taxFilingCaseId, spousePersonId = randomUUID();
+    const target = { taxFilingCaseId };
+    spouseHandler = load(routeModule).createIntakeRequestHandler({ origin: runtime.caseRequestOrigin,
+      spouseInvitations: { caseIds: [taxFilingCaseId] } });
+    await call(spouse, 'read-spouse-intake', target, 400, runtime.guidedIntakeHandler);
+    const joint = { spouseId: spousePersonId, spouseName: 'Fictional spouse', agreement: 'yes', maritalChange: 'no',
+      differentStates: 'no', uploadChoice: 'primary' };
+    const answers = { filingStatus: 'marriedFilingJointly', residenceState: 'CA', dependentCount: 0,
+      guided: { questionnaireVersion: 3, hasDependents: 'no', wages: 'no', business: 'no', has1099Forms: 'no', joint } };
+    let saved = initial;
+    async function savePrimary(next) {
+      saved = (await call(primary, 'save', { ...target, answers: next, expectedRevision: saved.revision, requestId: randomUUID() })).intake;
+      return saved;
+    }
+    async function verifyBlocked() {
+      const review = await call(primary, 'review', target);
+      assert.equal(review.gates.find(gate => gate.id === 'documents').status, 'blocked');
+      assert.deepEqual(await call(primary, 'send-review', { ...target, expectedRevision: review.revision,
+        reviewToken: review.reviewToken, confirmed: true, requestId: randomUUID() }, 409), { code: 'INTAKE_CHANGED' });
+    }
+    for (const agreement of ['no', 'unsure']) {
+      await savePrimary({ ...answers, guided: { ...answers.guided, joint: { ...joint, agreement } } });
+      await verifyBlocked();
+    }
+    await savePrimary(answers);
+    await verifyBlocked();
+    const viewer = { userId: spouse.userId, sessionId: spouse.sessionId };
+    const issue = { ...target, spousePersonId, expectedRevision: saved.revision, recipientEmail: spouse.email, requestId: randomUUID() };
+    const issued = await call(primary, 'issue-spouse-invitation', issue);
+    assert.match(issued.token, /^[A-Za-z0-9_-]{43}$/);
+    assert.deepEqual(await call(primary, 'issue-spouse-invitation', issue), { viewer: issued.viewer,
+      ...target, spousePersonId, requestId: issue.requestId, invitationId: issued.invitationId, expiresAt: issued.expiresAt, replayed: true });
+    assert.deepEqual((await call(primary, 'spouse-invitation-status', target)).invitation,
+      { invitationId: issued.invitationId, expiresAt: issued.expiresAt, state: 'pending' });
+    await call(spouse, 'spouse-invitation-status', target, 403);
+    const tokenInput = { token: issued.token };
+    assert.equal((await call(unrelated, 'spouse-invitation-status', tokenInput)).state, 'unavailable');
+    assert.deepEqual(await call(unrelated, 'accept-spouse-invitation', { ...tokenInput, requestId: randomUUID(),
+      expectedViewer: { userId: unrelated.userId, sessionId: unrelated.sessionId } }, 403), { code: 'FORBIDDEN' });
+    assert.equal((await call(spouse, 'spouse-invitation-status', tokenInput)).state, 'eligible');
+    await call(spouse, 'read-spouse-intake', target, 403);
+    const acceptance = { ...tokenInput, requestId: randomUUID(), expectedViewer: viewer };
+    await call(spouse, 'accept-spouse-invitation', { ...acceptance, expectedViewer: { ...viewer, sessionId: randomUUID() } }, 403);
+    const accepted = await call(spouse, 'accept-spouse-invitation', acceptance);
+    const href = `/dashboard/tax-filing-cases/${taxFilingCaseId}/intake?participant=spouse`;
+    assert.deepEqual(accepted, { viewer, ...target, spousePersonId, invitationId: issued.invitationId, href, replayed: false });
+    assert.deepEqual(await call(spouse, 'accept-spouse-invitation', acceptance), { ...accepted, replayed: true });
+    await call(spouse, 'accept-spouse-invitation', { ...acceptance, requestId: randomUUID() }, 409);
+    const section = await call(spouse, 'read-spouse-intake', target);
+    assert.deepEqual(section, { viewer, ...target, spousePersonId, invitationId: issued.invitationId,
+      revision: saved.revision, updatedAt: saved.updatedAt, spouseIncome: {} });
+    await call(spouse, 'read', target, 403);
+    await call(spouse, 'save', { ...target, answers, expectedRevision: saved.revision, requestId: randomUUID() }, 403);
+    const spouseIncome = { wages: 'no', business: 'no', has1099Forms: 'no' };
+    const spouseSave = { ...target, spousePersonId, expectedInvitationId: issued.invitationId, expectedRevision: section.revision,
+      spouseIncome, requestId: randomUUID() };
+    await call(spouse, 'save-spouse-intake', { ...spouseSave, answers }, 400);
+    await call(spouse, 'save-spouse-intake', { ...spouseSave, expectedRevision: section.revision - 1 }, 409);
+    const spouseSaved = await call(spouse, 'save-spouse-intake', spouseSave);
+    assert.equal(spouseSaved.revision, section.revision + 1);
+    assert.deepEqual(spouseSaved.spouseIncome, spouseIncome);
+    assert.deepEqual(await call(spouse, 'save-spouse-intake', spouseSave), spouseSaved);
+    saved = (await call(primary, 'read', target)).intake;
+    assert.deepEqual(saved.answers, { ...answers, guided: { ...answers.guided, joint: { ...joint, spouseIncome } } });
+    const review = await call(primary, 'review', target);
+    assert.ok(review.gates.every(gate => gate.status === 'ready'));
+    const send = { ...target, expectedRevision: review.revision, reviewToken: review.reviewToken, requestId: randomUUID(), confirmed: true };
+    await call(spouse, 'send-review', send, 403);
+    const sent = await call(primary, 'send-review', send);
+    assert.deepEqual(await call(primary, 'send-review', send), sent);
+    await call(spouse, 'read-submission-receipt', { ...target, submissionId: sent.confirmation.id }, 403);
+    await call(spouse, 'revoke-spouse-invitation', { ...target, invitationId: issued.invitationId, requestId: randomUUID() }, 403);
+
+    assert.deepEqual(await call(spouse, 'read-spouse-intake', target), spouseSaved);
+    const revoke = { ...target, invitationId: issued.invitationId, requestId: randomUUID() };
+    const revoked = await call(primary, 'revoke-spouse-invitation', revoke);
+    assert.deepEqual(await call(primary, 'revoke-spouse-invitation', revoke), { ...revoked, replayed: true });
+    await call(spouse, 'read-spouse-intake', target, 403);
+    await call(spouse, 'save-spouse-intake', spouseSave, 403);
+
+    const reissued = await call(primary, 'issue-spouse-invitation', { ...issue,
+      expectedRevision: saved.revision, requestId: randomUUID() });
+    await call(spouse, 'accept-spouse-invitation', { ...acceptance, token: reissued.token, requestId: randomUUID() });
+    const renamed = { ...saved.answers, guided: { ...saved.answers.guided, joint: { ...saved.answers.guided.joint, spouseName: 'Other spouse' } } };
+    const restore = saved.answers;
+    await savePrimary(renamed);
+    await call(spouse, 'read-spouse-intake', target, 403);
+    await savePrimary(restore);
+    await call(spouse, 'read-spouse-intake', target, 403);
+    await savePrimary(renamed);
+    await call(primary, 'revoke-spouse-invitation', { ...target, invitationId: reissued.invitationId, requestId: randomUUID() });
+    await call(primary, 'issue-spouse-invitation', { ...issue, recipientEmail: unrelated.email,
+      expectedRevision: saved.revision, requestId: randomUUID() }, 409);
+    await savePrimary(restore);
+    await call(spouse, 'save-spouse-intake', spouseSave, 403);
+    assert.deepEqual(await call(primary, 'send-review', send), sent);
+    await savePrimary(answers);
+    const expiring = await call(primary, 'issue-spouse-invitation', { ...issue, recipientEmail: unrelated.email,
+      expectedRevision: saved.revision, requestId: randomUUID() });
+    await owner.query(`UPDATE tax_filing_case_intake_spouse_invitation SET issued_at=clock_timestamp()-interval '49 hours',
+      expires_at=clock_timestamp()-interval '1 hour' WHERE id=$1`, [expiring.invitationId]);
+    assert.equal((await call(primary, 'spouse-invitation-status', target)).invitation.state, 'expired');
+    assert.equal((await call(unrelated, 'spouse-invitation-status', { token: expiring.token })).state, 'unavailable');
+    await call(unrelated, 'accept-spouse-invitation', { token: expiring.token, requestId: randomUUID(),
+      expectedViewer: { userId: unrelated.userId, sessionId: unrelated.sessionId } }, 403);
+    const session = await runtime.readSessionPolicyStatus(spouse.headers);
+    assert.equal((await runtime.lockCurrentSignIn(spouse.headers, { signInId: session.signInId })).state, 'locked');
+    await call(spouse, 'spouse-invitation-status', tokenInput, 401);
+    const history = (await owner.query(`SELECT (SELECT count(*)::int FROM tax_filing_case_guided_intake_handoff
+      WHERE tax_filing_case_id=$1) AS sent, (SELECT count(*)::int FROM tax_filing_case_client_access
+      WHERE tax_filing_case_id=$1) AS clients, (SELECT count(*)::int FROM tax_filing_case_intake_spouse_invitation_command
+      WHERE tax_filing_case_id=$1) AS commands`, [taxFilingCaseId])).rows[0];
+    assert.deepEqual(history, { sent: 1, clients: 1, commands: 8 });
+  });
+
   test('local guided intake persists authorized answers and receipt snapshots', { timeout: 120_000 }, async t => {
     const { createGuidedIntakeFixture, createIntakeRuntime } = await import('./tax-filing-case-intake-fixture.mjs');
     const fixture = await createGuidedIntakeFixture();

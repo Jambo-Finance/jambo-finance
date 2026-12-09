@@ -196,10 +196,29 @@ freeze(preparationReadTables);
 freeze(revocationColumns);
 freeze(documentSetupInserts);
 
+const documentColumns = (table, select, append = false) => ({
+  ...relation(table, [], false, append ? select : false), select,
+});
+const spouseInvitationTables = freeze([
+  { ...documentColumns('tax_filing_case_intake_spouse_invitation', ['id', 'tax_filing_case_id', 'spouse_person_id',
+    'person_binding_hash', 'issued_intake_revision', 'issued_client_access_revision', 'intended_email', 'intended_user_id',
+    'token_hash', 'issued_by_user_id', 'issued_at', 'expires_at', 'accepted_by_user_id', 'accepted_at', 'revoked_by_user_id',
+    'revoked_at'], true), update: ['accepted_by_user_id', 'accepted_at', 'revoked_by_user_id', 'revoked_at'] },
+  documentColumns('tax_filing_case_intake_spouse_invitation_command', ['actor_user_id', 'request_id', 'actor_session_id',
+    'operation', 'tax_filing_case_id', 'invitation_id', 'payload_hash', 'outcome', 'created_at'], true),
+]);
+
 /** Explicit additive capabilities. These are not a replacement for the existing
  * Web/Auth profile and are never selected by an older runtime option. */
-export function getNeonDocumentProfile(profile = 'web') {
+export function getNeonDocumentProfile(profile = 'web', options = {}) {
   if (!['web', 'processor', 'operator'].includes(profile)) throw new Error('INVALID_DOCUMENT_RUNTIME_PROFILE');
+  if (!options || Object.getPrototypeOf(options) !== Object.prototype
+    || Object.keys(options).some(key => key !== 'spouseIntakeInvitations')
+    || Object.values(options).some(value => value !== undefined && typeof value !== 'boolean')
+    || options.spouseIntakeInvitations === true && profile !== 'web') {
+    throw new Error('INVALID_DOCUMENT_RUNTIME_OPTIONS');
+  }
+  const spouseIntakeInvitations = options.spouseIntakeInvitations === true;
   let selected;
   if (profile === 'web') {
     selected = [...documentSafetyTables.map(row => row.table === 'tax_filing_case_document_version'
@@ -228,7 +247,9 @@ export function getNeonDocumentProfile(profile = 'web') {
       { ...relation('staff_workspace_membership', ['updated_at'], false, false), select: ['user_id', 'role', 'state', 'revision'] },
       { ...relation('tax_filing_case', ['updated_at'], false, false), select: ['id', 'tax_year', 'workflow_state'] });
   }
-  return freeze({ version: 1, profile, additive: true, tables: selected,
+  if (spouseIntakeInvitations) selected.push(...spouseInvitationTables);
+  return freeze({ version: spouseIntakeInvitations ? 5 : 1, profile, additive: true,
+    ...(spouseIntakeInvitations ? { spouseIntakeInvitations: true } : {}), tables: selected,
     queue: profile === 'operator' ? null : 'producer',
     boundaries: { ...neonRuntimeBoundaries,
       schemaPrivileges: profile === 'operator' ? { public: ['USAGE'], drizzle: [] }
@@ -236,11 +257,11 @@ export function getNeonDocumentProfile(profile = 'web') {
 }
 
 /** Render only; the caller owns target verification, locks and actual changes. */
-export function buildNeonDocumentGrantStatements(role, profile = 'web') {
+export function buildNeonDocumentGrantStatements(role, profile = 'web', options = {}) {
   if (typeof role !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/.test(role)) {
     throw new Error('INVALID_RUNTIME_ROLE_IDENTIFIER');
   }
-  const selected = getNeonDocumentProfile(profile);
+  const selected = getNeonDocumentProfile(profile, options);
   const target = `"${role}"`;
   const columns = names => names.map(name => `"${name}"`).join(', ');
   const statements = [`GRANT USAGE ON SCHEMA "public" TO ${target}`];

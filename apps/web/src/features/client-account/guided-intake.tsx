@@ -7,7 +7,7 @@ import { IntakeProgress } from './page-skeletons';
 import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from './intake-disclosures';
 import { useClientAccount } from './context';
 import type { GuidedBusiness, GuidedDependent, GuidedForm1099, GuidedIntakeAnswers, GuidedJointAnswers, GuidedDocumentSource, IntakeAnswers } from './intake-contracts';
-import type { IntakeSnapshot } from './intake-controller';
+import type { IntakeController, IntakeSnapshot } from './intake-controller';
 import { residenceStates } from './residence-states';
 import { orderedGuidedW2FormFiles, guidedQuestionnaireVersion, intakeFilingStatuses, isPristineQuestionsIntake } from './intake-contracts';
 import { answered, businessPayment, choice, count, dependentChoice, filing, form1099Purpose, form1099Type, getGuidedIncome,
@@ -33,7 +33,7 @@ function ChoiceField<T extends string>({ name, value, options, labels, onChange 
   </div>;
 }
 
-export function GuidedIntake({ state, documents, initialDocuments, reviewClient, practiceChecks, questionnaireMode, renderQuestionDocuments, businessRecordVersions }: {
+export function GuidedIntake({ state, documents, initialDocuments, reviewClient, practiceChecks, questionnaireMode, renderQuestionDocuments, businessRecordVersions, spouseEditor }: {
   state: IntakeSnapshot & { answers: IntakeAnswers; intake: NonNullable<IntakeSnapshot['intake']> };
   documents?: ReactNode;
   initialDocuments?: boolean;
@@ -41,6 +41,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   renderQuestionDocuments?: (upload: IntakeQuestionUpload, close: () => void) => ReactNode;
   businessRecordVersions?: ReadonlySet<string>;
   reviewClient?: IntakeReviewClient;
+  spouseEditor?: IntakeController;
   practiceChecks?: { complete(signal: AbortSignal): Promise<void> };
 }) {
   const { controller, intakeLabels: labels, locale } = useClientAccount();
@@ -57,18 +58,22 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const [countEditStep, setCountEditStep] = useState<Step | null>(null);
   const countRowsBeforeEdit = useRef<GuidedIntakeAnswers | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
-  const current = controller.intake;
+  const current = spouseEditor ?? controller.intake;
   const sourceAlive = useRef(false);
   const sourceSaving = useRef(false);
   const pendingSource = useRef<(IntakeQuestionUpload & { viewerUserId: string; taxFilingCaseId: string }) | null>(null);
   const [openingSource, setOpeningSource] = useState(false);
   const [sourcePending, setSourcePending] = useState(false);
   useEffect(() => { sourceAlive.current = true; return () => { sourceAlive.current = false; pendingSource.current = null; }; }, []);
-  const rawSteps = intakeSteps(answers, intake.taxYear);
+  const questionSteps = (currentAnswers: IntakeAnswers, year: number) => {
+    const steps = intakeSteps(currentAnswers, year);
+    return spouseEditor ? steps.filter(step => step.startsWith('spouse-')) : steps;
+  };
+  const rawSteps = questionSteps(answers, intake.taxYear);
   const groups = intakePresentationGroups(rawSteps, questionsOnly, earlyDocuments);
   const rawStep = selectedStep && rawSteps.includes(selectedStep)
     ? selectedStep : groups.find(item => earlyDocuments && item.step === 'documents' ? missingDocumentSources(intake).length > 0
-      : item.steps.some(fieldStep => !questionAnswered(fieldStep, intake.answers)))?.step ?? 'documents';
+      : item.steps.some(fieldStep => !questionAnswered(fieldStep, intake.answers)))?.step ?? (spouseEditor ? rawSteps[0] : 'documents');
   const group = groups.find(item => item.steps.includes(rawStep))!;
   const step = group.step;
   const activeQuestionUpload = questionUpload?.step === step
@@ -222,7 +227,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     // An uncertain autosave can contain a valid partial draft. Replay first;
     // keep its incomplete question open for editing when the receipt returns.
     const acknowledged = saved.intake;
-    const savedGroups = intakePresentationGroups(intakeSteps(acknowledged.answers, acknowledged.taxYear), questionsOnly, earlyDocuments);
+    const savedGroups = intakePresentationGroups(questionSteps(acknowledged.answers, acknowledged.taxYear), questionsOnly, earlyDocuments);
     const savedIndex = savedGroups.findIndex(item => item.steps.includes(step));
     const savedGroup = savedGroups[savedIndex];
     if (!(questionsOnly ? basicFallback : basicFilingChoice)
@@ -823,7 +828,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
     if (earlyDocuments && base === 'dependents') return copy.questions['dependent-count'];
     if (questionsOnly && base === 'dependent-count' && group.steps.includes('dependents')) return copy.dependentCountInline;
     return (base === 'home-costs' && income.qualifyingPerson === 'parent' ? copy.parentHome
-      : spouse && base in copy.spouseQuestions ? copy.spouseQuestions[base as keyof typeof copy.spouseQuestions]
+      : spouse && !spouseEditor && base in copy.spouseQuestions ? copy.spouseQuestions[base as keyof typeof copy.spouseQuestions]
         : copy.questions[base]).replace('{year}', String(intake.taxYear));
   }
   function focusQuestion(form: HTMLFormElement, fieldStep: Step) {
@@ -875,7 +880,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
         : questionsOnly && step === 'documents' ? labels.Questions.documentsTitle
     : questionsOnly && step === 'review' ? reviewClient ? labels.Submission.reviewTitle : labels.Questions.reviewTitle
       : step === 'home-costs' && guided.qualifyingPerson === 'parent' ? copy.parentHome
-        : spouseStep && baseStep in copy.spouseQuestions ? copy.spouseQuestions[baseStep as keyof typeof copy.spouseQuestions]
+        : spouseStep && !spouseEditor && baseStep in copy.spouseQuestions ? copy.spouseQuestions[baseStep as keyof typeof copy.spouseQuestions]
           : copy.questions[baseStep])
     .replace('{year}', String(intake.taxYear));
   const sourceLabel = baseStep === 'form-1099-type' ? copy.form1099Number.replace('{number}', String(sourceIndex + 1))
@@ -907,12 +912,12 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
   const currentFormFile = currentFormFiles.length === 1 ? currentFormFiles[0] : formFiles.length === 1 ? formFiles[0] : undefined;
   const workspace = step === 'documents' || step === 'review';
   const questionHeading = <header className='guided-intake-heading'>
-    <ol className='guided-intake-sections' aria-label={copy.sectionsLabel}>
+    {!spouseEditor && <ol className='guided-intake-sections' aria-label={copy.sectionsLabel}>
       {(earlyDocuments ? [['filing', copy.sections.filing], ['household', copy.sections.household], ['income', copy.sections.income],
         ['followups', copy.sections.followups], ['review', copy.sections.review]] : Object.entries(copy.sections).filter(([key]) => key !== 'followups')).map(([key, label]) => <li key={key} aria-current={key === section ? 'step' : undefined}>{label}</li>)}
-    </ol>
+    </ol>}
     <h2 id='guided-intake-question' ref={heading} tabIndex={-1}>{title}</h2>
-    {spouseStep && <p className='account-status'>{copy.joint.spouseIncome}{joint?.spouseName ? ` · ${joint.spouseName}` : ''}</p>}
+    {spouseStep && !spouseEditor && <p className='account-status'>{copy.joint.spouseIncome}{joint?.spouseName ? ` · ${joint.spouseName}` : ''}</p>}
     {sourceLabel && sourceLabel !== title && !(earlyDocuments && group.key.includes('business:'))
       && <p className='account-status'>{sourceLabel}</p>}
     {formFiles.length > 0 && <p className='account-status wrap-anywhere' data-guided-form-receipt>
@@ -928,7 +933,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             : !pristine && (state.saveState === 'saved' || state.saveState === 'idle' && intake.revision > 0) ? labels.saved : ''}
         </span>
       </div>
-      {questionsOnly && !workspace && !pristine && <Button type='button' variant='secondary' data-guided-summary
+      {questionsOnly && !spouseEditor && !workspace && !pristine && <Button type='button' variant='secondary' data-guided-summary
         aria-label={labels.Questions.reviewContinue}
         disabled={blocked || state.dirty || countEdited} onClick={() => move('review')}>
         <span className='guided-intake-summary-full'>{labels.Questions.reviewContinue}</span>
@@ -1042,7 +1047,7 @@ export function GuidedIntake({ state, documents, initialDocuments, reviewClient,
             {conflict ? <Button onClick={() => {
               if (window.confirm(labels.leaveWarning)) void current.reload();
             }}>{labels.reload}</Button> : <Button type='submit' data-guided-continue disabled={navigating}>
-              {uncertain || sourcePending ? labels.retry : copy.continue}
+              {uncertain || sourcePending ? labels.retry : spouseEditor && index === steps.length - 1 ? labels.save : copy.continue}
             </Button>}
           </div>
         </form>}

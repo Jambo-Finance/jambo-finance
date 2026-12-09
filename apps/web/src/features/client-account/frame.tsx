@@ -32,9 +32,10 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const parameters = useSearchParams();
   const selection = authenticationContinuationForLocation(pathname, parameters);
   const caseRoute = readClientCasePath(pathname);
-  const receiptSelection = caseRoute?.page === 'intake' ? readIntakeReceiptSelection(parameters) : null;
+  const participantPage = caseRoute?.page === 'intake' && parameters.has('participant');
+  const receiptSelection = caseRoute?.page === 'intake' && !participantPage ? readIntakeReceiptSelection(parameters) : null;
   const receiptPage = receiptSelection !== null;
-  const dedicatedIntakePage = receiptPage;
+  const dedicatedIntakePage = participantPage || receiptPage;
   const shell = useRef<HTMLDivElement>(null);
   const reopen = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
@@ -184,8 +185,8 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       const abandoned = readAdmittedClientRecovery(previous);
       if (abandoned) clearClientRecovery(abandoned);
     }
-    if (state.recoveryFallback) router.replace(defaultAuthenticationContinuation);
-  }, [pathname, router, state.recoveryFallback]);
+    if (state.recoveryFallback && !participantPage) router.replace(defaultAuthenticationContinuation);
+  }, [participantPage, pathname, router, state.recoveryFallback]);
 
   useLayoutEffect(() => {
     // Requested pages and saved receipts have their own Case admission.
@@ -381,7 +382,8 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
           if (!confirmDashboardNavigation()) event.preventDefault();
         }}>{dashboard.navigation.backToDashboard}</Link>}
         <header className='account-heading'>
-          <h1>{receiptPage ? dashboard.caseView.submissionReceipt : intakePage ? intakeLabels.title : labels.title}</h1>
+          <h1>{receiptPage ? dashboard.caseView.submissionReceipt : participantPage ? intakeLabels.guided.joint.invitation.yourIncome
+            : intakePage ? intakeLabels.title : labels.title}</h1>
           {!dedicatedIntakePage && <p>{intakePage ? intakeLabels.description : labels.description}</p>}
         </header>
       </>}

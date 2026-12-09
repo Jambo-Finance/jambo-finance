@@ -55,6 +55,23 @@
       "reviewNotice": "Timu ya tax itakagua majibu yenu kuhusu kuwasilisha ritani pamoja.",
       "permissionHint": "Hii inarekodi mpango wenu. Ruhusa ya kupakia nyaraka hushughulikiwa kando.",
       "selfUploadPending": "Katika jaribio hili, mwenzi wako bado hawezi kutuma faili kupitia akaunti yake. Timu ya tax itakagua ombi lako.",
+      "invitation": {
+        "title": "Mwalike mwenzi wako",
+        "yourIncome": "Mapato yako",
+        "scope": "Mwenzi wako anaweza kutumia kiungo hiki kujibu maswali kuhusu mapato yake. Mtumie yeye tu. Lazima aingie kwa kutumia anwani ya barua pepe utakayoweka na akubali mwaliko ndani ya saa 48.",
+        "email": "Anwani ya barua pepe ya mwenzi wako",
+        "create": "Unda kiungo cha mwaliko",
+        "link": "Kiungo cha mwaliko",
+        "copy": "Nakili kiungo",
+        "copied": "Kiungo kimenakiliwa",
+        "pending": "Mwaliko bado haujakubaliwa",
+        "accepted": "Mwaliko umekubaliwa",
+        "expired": "Muda wa kiungo umeisha",
+        "revoke": "Ghairi mwaliko",
+        "remove": "Ondoa ruhusa ya mwenzi wako",
+        "unconfirmed": "Hatukuweza kuthibitisha badiliko hili. Jaribu tena ili tukague ombi lilelile.",
+        "saveFirst": "Hifadhi kwanza majibu yenu kuhusu kuwasilisha ritani pamoja."
+      },
       "uploadChoices": {
         "primary": "Ninapanga kuzituma",
         "spouse": "Mwenzi wangu anapanga kuzituma",

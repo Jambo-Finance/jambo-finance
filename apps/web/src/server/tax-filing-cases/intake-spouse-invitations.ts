@@ -1,0 +1,341 @@
+import 'server-only';
+
+import { randomBytes, randomUUID } from 'node:crypto';
+import { APIError, isAPIError } from 'better-auth/api';
+import { and, eq, gt, isNull, sql } from 'drizzle-orm';
+import { user } from '../../database/authentication';
+import { taxFilingCaseClientAccess as client } from '../../database/tax-filing-cases';
+import { taxFilingCaseGuidedIntake as guided, taxFilingCaseGuidedIntakeCommand as guidedSave } from '../../database/tax-filing-case-guided-intake';
+import { taxFilingCaseIntake as draft, taxFilingCaseIntakeCommand as primarySave } from '../../database/tax-filing-case-intake';
+import { taxFilingCaseIntakeSpouseInvitation as invitations,
+  taxFilingCaseIntakeSpouseInvitationCommand as commands } from '../../database/tax-filing-case-intake-spouse-invitations';
+import { guidedIntakeMaximumBytes, type IntakeRecord } from '../../features/client-account/intake-contracts';
+import { getJointSpouseBinding, getStaffReadPrinted1099Choices } from '../../features/client-account/intake-review-model';
+import type { SpouseIntakeSection, SpouseIntakeViewer, SpouseInvitationAcceptance,
+  SpouseInvitationIssue, SpouseInvitationIssuedStatus, SpouseInvitationStatus } from '../../features/client-account/intake-spouse-invitation-contract';
+import { resolveCurrentSession } from '../authentication/current-session';
+import { lockDashboardSessionAccess } from '../authentication/session-access';
+import { getDatabase } from '../database';
+import { email, hash, revision, uuid } from '../staff-workspace/validation';
+import { lockIntakeAccount, ownIntakeDraftAccess, readPreparationIntakeInTransaction } from './intake';
+import { canonicalGuidedJson, parseGuidedIntakeAnswers } from './intake-guided';
+import { assertPinnedIntakeAnswers } from './intake-versions';
+import { lockTaxFilingCase, type TaxFilingCaseTransaction } from './transactions';
+
+type Invitation = typeof invitations.$inferSelect;
+type Command = typeof commands.$inferSelect;
+type Actor = Readonly<{ transaction: TaxFilingCaseTransaction; viewer: SpouseIntakeViewer; assertCurrent: () => Promise<unknown> }>;
+export type SpouseInvitationPolicy = Readonly<{ caseIds: readonly string[] }>;
+const reauthenticate = new Set(['SESSION_REQUIRED', 'SESSION_POLICY_REQUIRED', 'SESSION_LOCKED', 'SESSION_IDLE_EXPIRED',
+  'SESSION_ABSOLUTE_EXPIRED', 'SESSION_FACTOR_REQUIRED', 'SESSION_FACTOR_CHANGED']);
+// Match String.trim() in the owning spouse binding when comparing saved names in SQL.
+const nameWhitespace = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff';
+
+function invalid(): never { throw new APIError('BAD_REQUEST', { code: 'INVALID_REQUEST' }); }
+function denied(): never { throw new APIError('FORBIDDEN', { code: 'FORBIDDEN' }); }
+function changed(): never { throw new APIError('CONFLICT', { code: 'INTAKE_CHANGED' }); }
+function sessionRequired(): never { throw new APIError('UNAUTHORIZED', { code: 'UNAUTHORIZED' }); }
+
+function input(value: unknown, ...keys: string[]): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) invalid();
+  return value as Record<string, unknown>;
+}
+
+function tokenHash(value: unknown): string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)
+    || Buffer.from(value, 'base64url').toString('base64url') !== value) invalid();
+  return hash(value);
+}
+
+async function withActor<T>(headers: Headers, write: boolean, work: (actor: Actor) => Promise<T>) {
+  const binding = await resolveCurrentSession(headers);
+  return getDatabase().transaction(async transaction => {
+    await lockIntakeAccount(transaction, binding, write);
+    const { status, assertCurrent } = await lockDashboardSessionAccess(transaction, binding);
+    if (status.reason && reauthenticate.has(status.reason)) sessionRequired();
+    if (!assertCurrent) denied();
+    const viewer = { userId: binding.userId, sessionId: binding.sessionId };
+    const check = async () => {
+      try { await assertCurrent(); }
+      catch (error) {
+        if (isAPIError(error) && reauthenticate.has(error.body?.code ?? '')) sessionRequired();
+        throw error;
+      }
+    };
+    const result = await work({ transaction, viewer, assertCurrent: check });
+    await check();
+    return result;
+  });
+}
+
+async function lockDraft(actor: Actor, caseId: string, policy: SpouseInvitationPolicy, write: boolean) {
+  if (!policy.caseIds.includes(caseId)) denied();
+  const filing = await lockTaxFilingCase(actor.transaction, caseId, write);
+  if (filing.taxYear !== 2026 || filing.workflowState !== 'DRAFT') denied();
+}
+
+async function issuerAccess(actor: Actor, caseId: string, issuer: string) {
+  const [allowed] = await actor.transaction.select({ revision: client.revision }).from(client)
+    .where(and(eq(client.taxFilingCaseId, caseId), eq(client.userId, issuer), isNull(client.revokedAt), ownIntakeDraftAccess(issuer, caseId)));
+  return allowed?.revision;
+}
+
+async function spouseDraft(actor: Actor, caseId: string) {
+  const intake = await readPreparationIntakeInTransaction(actor.transaction, caseId);
+  const represented = getJointSpouseBinding(intake);
+  const joint = intake.answers.guided?.joint;
+  if (!represented || !joint || joint.agreement !== 'yes') denied();
+  return { intake, joint, represented, personBindingHash: hash(represented.personBindingValue) };
+}
+
+async function assertNoCarriedSpouseAnswers(actor: Actor, scope: Awaited<ReturnType<typeof spouseDraft>>) {
+  if (!Object.keys(scope.joint.spouseIncome ?? {}).length) return;
+  const history = await actor.transaction.execute<{ hasOtherPersonAnswers: boolean }>(sql`
+    SELECT (EXISTS (SELECT 1 FROM ${primarySave} JOIN ${guidedSave} ON
+      ${guidedSave.actorUserId} = ${primarySave.actorUserId} AND ${guidedSave.requestId} = ${primarySave.requestId}
+      WHERE ${primarySave.taxFilingCaseId} = ${scope.intake.taxFilingCaseId}
+        AND COALESCE(${guidedSave.guidedAnswers}#>'{joint,spouseIncome}', '{}'::jsonb) <> '{}'::jsonb
+        AND (lower(${guidedSave.guidedAnswers}#>>'{joint,spouseId}') IS DISTINCT FROM ${scope.represented.spousePersonId.toLowerCase()}
+          OR btrim(${guidedSave.guidedAnswers}#>>'{joint,spouseName}', ${nameWhitespace}) IS DISTINCT FROM ${scope.joint.spouseName?.trim()}))
+    OR EXISTS (SELECT 1 FROM ${invitations} JOIN ${commands} ON ${commands.invitationId} = ${invitations.id}
+      AND ${commands.taxFilingCaseId} = ${invitations.taxFilingCaseId}
+      WHERE ${invitations.taxFilingCaseId} = ${scope.intake.taxFilingCaseId} AND ${commands.operation} = 'save'
+        AND ${invitations.personBindingHash} <> ${scope.personBindingHash}
+        AND ${commands.outcome}->'spouseIncome' <> '{}'::jsonb)) AS "hasOtherPersonAnswers"
+  `);
+  if (history.rows[0]?.hasOtherPersonAnswers !== false) changed();
+}
+
+async function currentSpouse(actor: Actor, invite: Invitation) {
+  if (invite.revokedAt || invite.issuedByUserId === actor.viewer.userId
+    || invite.intendedUserId && invite.intendedUserId !== actor.viewer.userId
+    || invite.acceptedByUserId && invite.acceptedByUserId !== actor.viewer.userId
+    || await issuerAccess(actor, invite.taxFilingCaseId, invite.issuedByUserId) !== invite.issuedClientAccessRevision) denied();
+  const [account] = await actor.transaction.select({ email: user.email }).from(user)
+    .where(and(eq(user.id, actor.viewer.userId), eq(user.emailVerified, true), sql`lower(${user.email}) = ${invite.intendedEmail}`));
+  if (!account) denied();
+  const scope = await spouseDraft(actor, invite.taxFilingCaseId);
+  if (scope.represented.spousePersonId.toLowerCase() !== invite.spousePersonId || scope.personBindingHash !== invite.personBindingHash
+    || scope.intake.revision < invite.issuedIntakeRevision) denied();
+
+  // A saved change of person or agreement invalidates this invitation even
+  // when a later primary save restores the same displayed answers.
+  const [interruption] = await actor.transaction.select({ requestId: primarySave.requestId }).from(primarySave)
+    .leftJoin(guidedSave, and(eq(guidedSave.actorUserId, primarySave.actorUserId), eq(guidedSave.requestId, primarySave.requestId)))
+    .where(and(eq(primarySave.taxFilingCaseId, invite.taxFilingCaseId), gt(primarySave.resultRevision, invite.issuedIntakeRevision), sql`(
+      ${primarySave.resultFilingStatus} IS DISTINCT FROM 'marriedFilingJointly'
+      OR ${guidedSave.guidedAnswers}->>'questionnaireVersion' IS DISTINCT FROM '3'
+      OR lower(${guidedSave.guidedAnswers}#>>'{joint,spouseId}') IS DISTINCT FROM ${invite.spousePersonId}
+      OR btrim(${guidedSave.guidedAnswers}#>>'{joint,spouseName}', ${nameWhitespace}) IS DISTINCT FROM ${scope.joint.spouseName?.trim()}
+      OR ${guidedSave.guidedAnswers}#>>'{joint,agreement}' IS DISTINCT FROM 'yes'
+    )`)).limit(1);
+  if (interruption) denied();
+  return scope;
+}
+
+async function findInvite(actor: Actor, selector: 'token' | 'current', id: string, policy: SpouseInvitationPolicy, write: boolean) {
+  const bind = selector === 'token' ? eq(invitations.tokenHash, id)
+    : and(eq(invitations.taxFilingCaseId, id), eq(invitations.acceptedByUserId, actor.viewer.userId), isNull(invitations.revokedAt));
+  const [candidate] = await actor.transaction.select({ caseId: invitations.taxFilingCaseId }).from(invitations).where(bind);
+  if (!candidate) denied();
+  await lockDraft(actor, candidate.caseId, policy, write);
+  const [invite] = await actor.transaction.select().from(invitations).where(bind);
+  if (!invite || invite.taxFilingCaseId !== candidate.caseId) denied();
+  return invite;
+}
+
+async function previousCommand(actor: Actor, requestId: string, operation: Command['operation'], payloadHash: string) {
+  const [previous] = await actor.transaction.select().from(commands)
+    .where(and(eq(commands.actorUserId, actor.viewer.userId), eq(commands.requestId, requestId)));
+  if (previous && (previous.operation !== operation || previous.payloadHash !== payloadHash)) {
+    throw new APIError('CONFLICT', { code: 'REQUEST_KEY_REUSED' });
+  }
+  return previous;
+}
+
+async function saveCommand(actor: Actor, invite: Invitation, requestId: string, operation: Command['operation'],
+  payloadHash: string, outcome: Command['outcome'] = null) {
+  await actor.transaction.insert(commands).values({ actorUserId: actor.viewer.userId, actorSessionId: actor.viewer.sessionId,
+    requestId, operation, invitationId: invite.id, taxFilingCaseId: invite.taxFilingCaseId, payloadHash, outcome });
+}
+
+function returnPath(caseId: string) { return `/dashboard/tax-filing-cases/${caseId}/intake?participant=spouse`; }
+
+export async function issueSpouseInvitation(headers: Headers, value: unknown, policy: SpouseInvitationPolicy): Promise<SpouseInvitationIssue> {
+  const request = input(value, 'taxFilingCaseId', 'spousePersonId', 'expectedRevision', 'recipientEmail', 'requestId');
+  const caseId = uuid(request.taxFilingCaseId), spousePersonId = uuid(request.spousePersonId), requestId = uuid(request.requestId);
+  const expectedRevision = revision(request.expectedRevision), intendedEmail = email(request.recipientEmail);
+  const payload = hash(canonicalGuidedJson([caseId, spousePersonId, expectedRevision, intendedEmail]));
+  return withActor(headers, true, async actor => {
+    await lockDraft(actor, caseId, policy, true);
+    const issuedClientAccessRevision = await issuerAccess(actor, caseId, actor.viewer.userId);
+    if (!issuedClientAccessRevision) denied();
+    const previous = await previousCommand(actor, requestId, 'issue', payload);
+    if (previous) {
+      const [saved] = await actor.transaction.select({ expiresAt: invitations.expiresAt }).from(invitations)
+        .where(and(eq(invitations.id, previous.invitationId), eq(invitations.taxFilingCaseId, caseId)));
+      if (!saved) changed();
+      return { viewer: actor.viewer, taxFilingCaseId: caseId, spousePersonId, requestId,
+        invitationId: previous.invitationId, expiresAt: saved.expiresAt.toISOString(), replayed: true };
+    }
+    const scope = await spouseDraft(actor, caseId);
+    if (scope.intake.revision !== expectedRevision || scope.represented.spousePersonId.toLowerCase() !== spousePersonId) changed();
+    await assertNoCarriedSpouseAnswers(actor, scope);
+    const [open] = await actor.transaction.select({ id: invitations.id }).from(invitations)
+      .where(and(eq(invitations.taxFilingCaseId, caseId), isNull(invitations.revokedAt)));
+    if (open) changed();
+    const intended = await actor.transaction.select({ id: user.id }).from(user).where(sql`lower(${user.email}) = ${intendedEmail}`).limit(2);
+    if (intended.length > 1 || intended[0]?.id === actor.viewer.userId) invalid();
+    const token = randomBytes(32).toString('base64url');
+    const [saved] = await actor.transaction.insert(invitations).values({ id: randomUUID(), taxFilingCaseId: caseId,
+      spousePersonId, personBindingHash: scope.personBindingHash, issuedIntakeRevision: expectedRevision, issuedClientAccessRevision,
+      intendedEmail, intendedUserId: intended[0]?.id, tokenHash: tokenHash(token), issuedByUserId: actor.viewer.userId,
+      issuedAt: sql`statement_timestamp()`, expiresAt: sql`statement_timestamp() + interval '48 hours'` }).returning();
+    await saveCommand(actor, saved, requestId, 'issue', payload);
+    return { viewer: actor.viewer, taxFilingCaseId: caseId, spousePersonId, requestId,
+      invitationId: saved.id, expiresAt: saved.expiresAt.toISOString(), replayed: false, token };
+  });
+}
+
+async function issuerStatus(headers: Headers, caseId: string, policy: SpouseInvitationPolicy): Promise<SpouseInvitationIssuedStatus> {
+  return withActor(headers, false, async actor => {
+    await lockDraft(actor, caseId, policy, false);
+    if (!await issuerAccess(actor, caseId, actor.viewer.userId)) denied();
+    const [invite] = await actor.transaction.select({ invitationId: invitations.id, expiresAt: invitations.expiresAt,
+      state: sql<'pending' | 'accepted' | 'expired'>`CASE WHEN ${invitations.acceptedAt} IS NOT NULL THEN 'accepted'
+        WHEN ${invitations.expiresAt} <= clock_timestamp() THEN 'expired' ELSE 'pending' END` })
+      .from(invitations).where(and(eq(invitations.taxFilingCaseId, caseId), eq(invitations.issuedByUserId, actor.viewer.userId),
+        isNull(invitations.revokedAt)));
+    return { viewer: actor.viewer, taxFilingCaseId: caseId,
+      invitation: invite ? { ...invite, expiresAt: invite.expiresAt.toISOString() } : null };
+  });
+}
+
+export async function readSpouseInvitationStatus(headers: Headers, value: unknown,
+  policy: SpouseInvitationPolicy): Promise<SpouseInvitationStatus | SpouseInvitationIssuedStatus> {
+  if (value && typeof value === 'object' && Object.hasOwn(value, 'taxFilingCaseId')) {
+    return issuerStatus(headers, uuid(input(value, 'taxFilingCaseId').taxFilingCaseId), policy);
+  }
+  const digest = tokenHash(input(value, 'token').token);
+  return withActor(headers, false, async actor => {
+    try {
+      const invite = await findInvite(actor, 'token', digest, policy, false);
+      await currentSpouse(actor, invite);
+      await actor.assertCurrent();
+      const [eligible] = await actor.transaction.select({ id: invitations.id }).from(invitations)
+        .where(and(eq(invitations.id, invite.id), sql`${invitations.expiresAt} > clock_timestamp()`));
+      if (eligible && invite.acceptedAt) return { viewer: actor.viewer, state: 'accepted', href: returnPath(invite.taxFilingCaseId) };
+      return { viewer: actor.viewer, state: eligible ? 'eligible' : 'unavailable' };
+    } catch (error) {
+      if (isAPIError(error) && error.statusCode === 403) return { viewer: actor.viewer, state: 'unavailable' };
+      throw error;
+    }
+  });
+}
+
+export async function acceptSpouseInvitation(headers: Headers, value: unknown, policy: SpouseInvitationPolicy): Promise<SpouseInvitationAcceptance> {
+  const request = input(value, 'token', 'requestId', 'expectedViewer');
+  const digest = tokenHash(request.token), requestId = uuid(request.requestId);
+  const expected = input(request.expectedViewer, 'userId', 'sessionId');
+  return withActor(headers, true, async actor => {
+    if (expected.userId !== actor.viewer.userId || expected.sessionId !== actor.viewer.sessionId) denied();
+    const invite = await findInvite(actor, 'token', digest, policy, true);
+    await currentSpouse(actor, invite);
+    const payload = hash(canonicalGuidedJson([invite.id, actor.viewer.userId]));
+    const previous = await previousCommand(actor, requestId, 'accept', payload);
+    if (Boolean(previous) !== Boolean(invite.acceptedAt) || previous && previous.invitationId !== invite.id) changed();
+    if (!invite.acceptedAt) {
+      const [saved] = await actor.transaction.update(invitations)
+        .set({ acceptedByUserId: actor.viewer.userId, acceptedAt: sql`statement_timestamp()` })
+        .where(and(eq(invitations.id, invite.id), isNull(invitations.acceptedAt), isNull(invitations.revokedAt),
+          sql`${invitations.expiresAt} > statement_timestamp()`)).returning();
+      if (!saved) denied();
+      await saveCommand(actor, saved, requestId, 'accept', payload);
+    }
+    return { viewer: actor.viewer, taxFilingCaseId: invite.taxFilingCaseId, spousePersonId: invite.spousePersonId,
+      invitationId: invite.id, href: returnPath(invite.taxFilingCaseId), replayed: invite.acceptedAt !== null };
+  });
+}
+
+export async function revokeSpouseInvitation(headers: Headers, value: unknown, policy: SpouseInvitationPolicy) {
+  const request = input(value, 'taxFilingCaseId', 'invitationId', 'requestId');
+  const caseId = uuid(request.taxFilingCaseId), invitationId = uuid(request.invitationId), requestId = uuid(request.requestId);
+  const payload = hash(canonicalGuidedJson([caseId, invitationId]));
+  return withActor(headers, true, async actor => {
+    await lockDraft(actor, caseId, policy, true);
+    if (!await issuerAccess(actor, caseId, actor.viewer.userId)) denied();
+    const previous = await previousCommand(actor, requestId, 'revoke', payload);
+    const [invite] = await actor.transaction.select().from(invitations).where(and(eq(invitations.id, invitationId),
+      eq(invitations.taxFilingCaseId, caseId), eq(invitations.issuedByUserId, actor.viewer.userId)));
+    if (!invite) denied();
+    if (Boolean(previous) !== Boolean(invite.revokedAt)) changed();
+    const [saved] = previous ? [invite] : await actor.transaction.update(invitations)
+      .set({ revokedByUserId: actor.viewer.userId, revokedAt: sql`clock_timestamp()` })
+      .where(and(eq(invitations.id, invitationId), isNull(invitations.revokedAt))).returning();
+    if (!saved?.revokedAt) changed();
+    if (!previous) await saveCommand(actor, saved, requestId, 'revoke', payload);
+    return { viewer: actor.viewer, taxFilingCaseId: caseId, invitationId, requestId,
+      revokedAt: saved.revokedAt.toISOString(), replayed: Boolean(previous) };
+  });
+}
+
+function section(actor: Actor, invite: Invitation, result: NonNullable<Command['outcome']>): SpouseIntakeSection {
+  return { viewer: actor.viewer, invitationId: invite.id, taxFilingCaseId: invite.taxFilingCaseId,
+    spousePersonId: invite.spousePersonId, ...result };
+}
+
+export async function readSpouseIntake(headers: Headers, value: unknown, policy: SpouseInvitationPolicy): Promise<SpouseIntakeSection> {
+  const caseId = uuid(input(value, 'taxFilingCaseId').taxFilingCaseId);
+  return withActor(headers, false, async actor => {
+    const invite = await findInvite(actor, 'current', caseId, policy, false);
+    const { intake, joint } = await currentSpouse(actor, invite);
+    return section(actor, invite, { revision: intake.revision, updatedAt: intake.updatedAt, spouseIncome: joint.spouseIncome ?? {} });
+  });
+}
+
+export async function saveSpouseIntake(headers: Headers, value: unknown, policy: SpouseInvitationPolicy): Promise<SpouseIntakeSection> {
+  const request = input(value, 'taxFilingCaseId', 'spousePersonId', 'expectedInvitationId', 'expectedRevision', 'spouseIncome', 'requestId');
+  const caseId = uuid(request.taxFilingCaseId), spousePersonId = uuid(request.spousePersonId);
+  const expectedInvitationId = uuid(request.expectedInvitationId), requestId = uuid(request.requestId), expectedRevision = revision(request.expectedRevision);
+  if (!request.spouseIncome || typeof request.spouseIncome !== 'object' || Array.isArray(request.spouseIncome)) invalid();
+  return withActor(headers, true, async actor => {
+    const invite = await findInvite(actor, 'current', caseId, policy, true);
+    const { intake, joint } = await currentSpouse(actor, invite);
+    if (invite.id !== expectedInvitationId || invite.spousePersonId !== spousePersonId) changed();
+    const next = parseGuidedIntakeAnswers({ ...intake.answers.guided, joint: { ...joint, spouseIncome: request.spouseIncome } });
+    const spouseIncome = next.joint?.spouseIncome;
+    if (!spouseIncome) invalid();
+    const payload = hash(canonicalGuidedJson([caseId, spousePersonId, expectedInvitationId, expectedRevision, spouseIncome]));
+    const previous = await previousCommand(actor, requestId, 'save', payload);
+    if (previous) {
+      if (previous.invitationId !== invite.id || !previous.outcome) changed();
+      return section(actor, invite, previous.outcome);
+    }
+    if (intake.revision !== expectedRevision) changed();
+    // This editor has no document-write grant. Only the existing file-bound
+    // choice may be retained, for the same form and its existing job match.
+    const beforeForms = new Map(joint.spouseIncome?.forms1099?.map(form => [form.id, form]));
+    for (const form of spouseIncome.forms1099 ?? []) {
+      if (form.staffReadPrintedDetailsVersionId && canonicalGuidedJson(form) !== canonicalGuidedJson(beforeForms.get(form.id) ?? null)) changed();
+    }
+    const nextAnswers: IntakeRecord['answers'] = { ...intake.answers, guided: next };
+    const activeBefore = new Set(getStaffReadPrinted1099Choices(intake.answers)
+      .filter(choice => choice.active).map(choice => canonicalGuidedJson([choice.source, choice.versionId])));
+    if (getStaffReadPrinted1099Choices(nextAnswers).some(choice => choice.source.personId && choice.active
+      && !activeBefore.has(canonicalGuidedJson([choice.source, choice.versionId])))) changed();
+    if (Buffer.byteLength(canonicalGuidedJson({ ...intake, answers: nextAnswers })) > guidedIntakeMaximumBytes - 2048) invalid();
+    await assertPinnedIntakeAnswers(actor.transaction, intake, nextAnswers);
+    await actor.assertCurrent();
+    const [saved] = await actor.transaction.update(draft).set({ revision: expectedRevision + 1, updatedAt: sql`clock_timestamp()` })
+      .where(and(eq(draft.taxFilingCaseId, caseId), eq(draft.revision, expectedRevision)))
+      .returning({ revision: draft.revision, updatedAt: draft.updatedAt });
+    if (!saved) changed();
+    const [companion] = await actor.transaction.update(guided).set({ guidedAnswers: next }).where(eq(guided.taxFilingCaseId, caseId))
+      .returning({ id: guided.taxFilingCaseId });
+    if (!companion) changed();
+    const result = { revision: saved.revision, updatedAt: saved.updatedAt.toISOString(), spouseIncome };
+    await saveCommand(actor, invite, requestId, 'save', payload, result);
+    return section(actor, invite, result);
+  });
+}

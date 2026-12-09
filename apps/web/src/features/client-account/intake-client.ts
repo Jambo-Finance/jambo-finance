@@ -1,8 +1,9 @@
 import { readAccountSessionStatus } from '../staff-session/http-client';
 import { readAccountProfile } from './account-client';
+import type { SpouseIntakeViewer } from './intake-spouse-invitation-contract';
 import { guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts, guidedQuestionnaireVersion, isGuidedDocumentPart, isGuidedW2FormNumber, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isIntakeDocumentSafety, isIntakeDocumentSnapshot } from './intake-contracts';
 import type {
-  GuidedDocumentPart, GuidedDocumentReceipt,
+  GuidedDocumentPart, GuidedDocumentReceipt, GuidedIncomeAnswers,
   IntakeAdmission, IntakeAdmissionDraft, IntakeAdmissionInput, IntakeAnswers, IntakeListInput, IntakeListResult,
   IntakeOpenInput, IntakeOpenResult, IntakeOperation, IntakeResult,
   IntakeReview, IntakeReviewConfirmation, IntakeReviewReadInput, IntakeReviewSendInput, IntakeReviewSendResult,
@@ -45,8 +46,11 @@ export type IntakeConfiguredVersionsUpgrade = (input: {
   taxFilingCaseId: string; expectedRevision: number; expectedSelectionId: string | null; requestId: string;
 }, signal: AbortSignal) => Promise<IntakeResult & { selectionId: string }>;
 type IntakeTransportOptions = { timeoutMilliseconds?: number; allowGuidedAnswers?: true; requireVersionSelection?: true };
+type SpouseIntakeOperation = 'issue-spouse-invitation' | 'spouse-invitation-status' | 'accept-spouse-invitation'
+  | 'revoke-spouse-invitation' | 'read-spouse-intake' | 'save-spouse-intake';
 type IntakeTransportOperation = IntakeOperation | 'review' | 'send-review' | 'upgrade-configured-versions'
-  | 'read-submission-receipt';
+  | 'read-submission-receipt'
+  | SpouseIntakeOperation;
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, unknown> => record(value)
@@ -247,6 +251,60 @@ function createIntakeTransport(endpoint: string, options: IntakeTransportOptions
   }
   return { request, allowGuided };
 }
+const spouseIntakeTransport = createIntakeTransport('/api/account/intake', { allowGuidedAnswers: true });
+
+export function requestSpouseIntake(operation: SpouseIntakeOperation, input: object, signal: AbortSignal): Promise<unknown> {
+  return spouseIntakeTransport.request(operation, input, signal);
+}
+
+/** Adapt only the spouse projection to the existing revision-safe question editor. */
+export function createSpouseIntakeClient(caseId: string, viewer: SpouseIntakeViewer): IntakeClient {
+  let grant: { invitationId: string; spousePersonId: string } | undefined;
+  const denied = () => new IntakeRequestError('FORBIDDEN', 403);
+  const unsupported = async () => { throw denied(); };
+
+  function readSection(data: unknown, expectedRevision?: number): IntakeResult {
+    if (!exact(data, ['viewer', 'taxFilingCaseId', 'spousePersonId', 'invitationId', 'revision', 'updatedAt', 'spouseIncome'])
+      || !exact(data.viewer, ['userId', 'sessionId'])
+      || data.viewer.userId !== viewer.userId || data.viewer.sessionId !== viewer.sessionId
+      || data.taxFilingCaseId !== caseId || !identifier(data.spousePersonId) || !identifier(data.invitationId)) throw denied();
+    if (grant && (grant.invitationId !== data.invitationId || grant.spousePersonId !== data.spousePersonId)) throw denied();
+    const { revision: savedRevision, updatedAt, spouseIncome } = data;
+    if (typeof savedRevision !== 'number' || !revision(savedRevision) || typeof updatedAt !== 'string' || !instant(updatedAt)
+      || expectedRevision !== undefined && savedRevision !== expectedRevision + 1
+      || !isGuidedIntakeAnswers({ questionnaireVersion: 3, joint: { spouseId: data.spousePersonId, spouseIncome } })) {
+      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+    }
+    grant = { invitationId: data.invitationId, spousePersonId: data.spousePersonId };
+    return { viewerUserId: viewer.userId, intake: {
+      taxFilingCaseId: caseId, taxYear: 2026, revision: savedRevision, updatedAt,
+      questionnaireMode: 'questions-only', answers: {
+        filingStatus: 'marriedFilingJointly', residenceState: null, dependentCount: null,
+        guided: { questionnaireVersion: 3, joint: { spouseId: grant.spousePersonId, agreement: 'yes', spouseIncome: spouseIncome as GuidedIncomeAnswers } },
+      },
+    } };
+  }
+
+  const read = async ({ taxFilingCaseId }: { taxFilingCaseId: string }, signal: AbortSignal) => {
+    if (taxFilingCaseId !== caseId) throw denied();
+    return readSection(await requestSpouseIntake('read-spouse-intake', { taxFilingCaseId }, signal));
+  };
+
+  return {
+    list: unsupported, createOrResume: unsupported, admit: unsupported, read,
+    async open(input, signal) {
+      if (!input.exactTaxFilingCaseId) throw denied();
+      return { kind: 'selected', ...await read({ taxFilingCaseId: input.exactTaxFilingCaseId }, signal) };
+    },
+    async save({ taxFilingCaseId, expectedRevision, requestId, answers }, signal) {
+      const joint = answers.guided?.joint;
+      if (taxFilingCaseId !== caseId || !grant || joint?.spouseId !== grant.spousePersonId || !joint.spouseIncome) throw denied();
+      return readSection(await requestSpouseIntake('save-spouse-intake', { taxFilingCaseId, expectedRevision, requestId,
+        spousePersonId: grant.spousePersonId, expectedInvitationId: grant.invitationId, spouseIncome: joint.spouseIncome }, signal), expectedRevision);
+    },
+  };
+}
+
 function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
 
 /** Reads only the current-authorized PNG derivative, never original upload bytes. */

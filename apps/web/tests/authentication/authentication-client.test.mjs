@@ -3525,6 +3525,89 @@ async function registerClientChecks() {
         }
       });
 
+test('spouse return keeps only the exact participant selection and preserves the primary Intake path', () => {
+        const caseId = '11111111-1111-4111-8111-111111111111';
+        const pathname = clientRoutes.clientCaseIntakePath(caseId);
+        const destination = pathname + '?participant=spouse';
+        for (const locale of ['en', 'sw']) {
+          const href = withAuthenticationContinuation('/' + locale + '/sign-in?notice=session-ended', destination);
+          assert.equal(readAuthenticationContinuation(new URL(href, 'https://example.invalid').searchParams), destination);
+        }
+        assert.equal(continuation.authenticationContinuationForLocation(pathname, new URLSearchParams('participant=spouse')), destination);
+        assert.equal(continuation.authenticationContinuationForLocation(pathname, new URLSearchParams()), pathname);
+        for (const query of ['participant=owner', 'participant=', 'participant=spouse&participant=spouse',
+          'participant=spouse&token=private', 'participant=spouse&w2=private', 'participant=spouse%0A']) {
+          assert.equal(continuation.authenticationContinuationForLocation(pathname, new URLSearchParams(query)), null);
+          assert.equal(readAuthenticationContinuation(new URLSearchParams([['next', pathname + '?' + query]])), null);
+        }
+        for (const path of [destination + '\n', destination + '#private', '/en' + destination,
+          'https://example.invalid' + destination, '/dashboard/intake?participant=spouse',
+          '/spouse-invitation?token=private', destination.replace(caseId, 'invalid-id')]) {
+          assert.equal(readAuthenticationContinuation(new URLSearchParams([['next', path]])), null);
+        }
+      });
+
+      test('spouse invitation uses explicit bounded requests and only returns the matching current spouse destination', async t => {
+        const invitation = evaluate(await compile('src/features/authentication/spouse-invitation-client.ts'), {
+          './authentication-response': evaluate(await compile('src/features/authentication/authentication-response.ts'), {}),
+          './continuation': continuation,
+        });
+        const viewer = { userId: 'fictional-spouse', sessionId: 'current-session' };
+        const token = 'A'.repeat(43);
+        const caseId = '11111111-1111-4111-8111-111111111111';
+        const requestId = '22222222-2222-4222-8222-222222222222';
+        const destination = clientRoutes.clientCaseIntakePath(caseId) + '?participant=spouse';
+        const signal = new globalThis.AbortController().signal;
+        assert.equal(invitation.readSpouseInvitationToken(token), token);
+        for (const invalid of [undefined, [token, token], token + '\n', ' '.repeat(43), token.slice(1), token.slice(1) + 'B']) {
+          assert.equal(invitation.readSpouseInvitationToken(invalid), null);
+        }
+        let respond = () => Response.json({ data: { state: 'eligible', viewer } });
+        const requests = [];
+        t.mock.method(globalThis, 'fetch', async (url, init) => {
+          assert.equal(url, '/api/account/intake');
+          assert.equal(init.cache, 'no-store');
+          assert.equal(init.credentials, 'same-origin');
+          assert.equal(init.redirect, 'error');
+          assert.equal(init.referrerPolicy, 'no-referrer');
+          assert.equal(init.signal.aborted, false);
+          requests.push(JSON.parse(init.body));
+          return respond();
+        });
+
+        assert.deepEqual(await invitation.readSpouseInvitation(token, viewer, signal), { state: 'eligible' });
+        assert.deepEqual(requests, [{ operation: 'spouse-invitation-status', input: { token } }]);
+        const accepted = { viewer, taxFilingCaseId: caseId, href: destination };
+        const accept = () => invitation.readSpouseInvitation(token, viewer, signal, requestId);
+        respond = () => Response.json({ data: accepted });
+        assert.deepEqual(await accept(), { state: 'accepted', destination });
+        respond = () => Response.json({ data: { ...accepted, replayed: true } });
+        assert.deepEqual(await accept(), { state: 'accepted', destination });
+        const explicitAcceptance = { operation: 'accept-spouse-invitation', input: { token, requestId, expectedViewer: viewer } };
+        assert.deepEqual(requests.slice(1), [explicitAcceptance, explicitAcceptance]);
+
+        respond = () => Response.json({ data: { state: 'accepted', viewer, href: destination } });
+        assert.deepEqual(await invitation.readSpouseInvitation(token, viewer, signal), { state: 'accepted', destination });
+        respond = () => Response.json({ data: { ...accepted, viewer: { ...viewer, sessionId: 'other-session' } } });
+        assert.deepEqual(await accept(), { state: 'sign-in-required' });
+        respond = () => Response.json({ data: { ...accepted, viewer: { ...viewer, userId: 'other-account' } } });
+        assert.deepEqual(await accept(), { state: 'sign-in-required' });
+        for (const reply of [{ ...accepted, href: clientRoutes.clientCaseIntakePath(caseId) },
+          { ...accepted, href: destination + '&token=private' },
+          { ...accepted, taxFilingCaseId: requestId }]) {
+          respond = () => Response.json({ data: reply });
+          await assert.rejects(accept(), /Unconfirmed invitation destination/);
+        }
+        for (const status of [403, 404]) {
+          respond = () => new Response(null, { status });
+          assert.deepEqual(await accept(), { state: 'unavailable' });
+        }
+        respond = () => new Response(null, { status: 401 });
+        assert.deepEqual(await accept(), { state: 'sign-in-required' });
+        respond = () => new Response('not JSON', { status: 503 });
+        await assert.rejects(accept(), /Unconfirmed invitation response/);
+      });
+
       test('client case continuation rejects invalid identifiers and encoded or partial paths', () => {
         for (const id of ['', 'not-a-case', '11111111-1111-3111-8111-111111111111',
           '11111111-1111-4111-7111-111111111111', '%31%31%31%31%31%31%31%31-1111-4111-8111-111111111111']) {
@@ -4122,6 +4205,42 @@ async function registerClientChecks() {
           assert.deepEqual(f.calls, []);
           assert.deepEqual(f.toasts, []);
         }
+      });
+
+test('spouse invitation keeps the token in its own page and invalidates an in-flight response when the native session changes', async () => {
+        const f = fixture();
+        const Provider = () => null;
+        const AuthenticationContent = () => null;
+        const { SpouseInvitation } = evaluate(await compiled('src/features/authentication/spouse-invitation.tsx'), {
+          ...f.dependencies,
+          react: {
+            ...f.dependencies.react,
+            useState: value => [value, () => {}],
+            useRef: value => ({ current: value }),
+            useCallback: callback => callback,
+          },
+          '@/components/controls/button': { Button: () => null },
+          './authentication-flow': { AuthenticationContent },
+          './flow-provider': { AuthenticationFlowProvider: Provider },
+          './reauthentication-state': reauthenticationState,
+          './session-change': { connectSessionChanges() { throw new Error('No connection on initial render'); } },
+          './spouse-invitation-client': { readSpouseInvitation() { throw new Error('No invitation request on sign-in'); } },
+        });
+        const labels = {};
+        const token = 'A'.repeat(43);
+        const props = { origin: 'https://fixture.example.test', locale: 'sw', labels, messages: f.messages };
+        assert.notEqual(SpouseInvitation({ ...props, token: null }).type, Provider);
+        const invitation = SpouseInvitation({ ...props, token });
+        assert.equal(invitation.type, Provider);
+        assert.equal(invitation.props.initialScreen, 'sign-in');
+        assert.equal(invitation.props.verificationReturnPath, undefined);
+        const content = invitation.props.children.props.children;
+        assert.equal(content.props.token, token);
+        const pendingVersion = content.props.readRequestVersion();
+        invitation.props.onSessionChange(null);
+        assert.notEqual(content.props.readRequestVersion(), pendingVersion, 'Pending responses are invalid before React cleans up.');
+        invitation.props.onComplete(completedSession);
+        assert.deepEqual(f.calls, []);
       });
 
       test('embedded AuthenticationFlow keeps its host completion callback', () => {

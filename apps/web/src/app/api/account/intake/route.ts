@@ -1,4 +1,4 @@
-import { validateResourceRequest } from '@/configuration/authentication-access';
+import { getLocalAuthenticationOrigin, validateResourceRequest } from '@/configuration/authentication-access';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +16,13 @@ async function createIntakeResponse(admitted: Request): Promise<Response> {
   const mock = process.env.JAMBO_INTAKE_MOCK_ENABLED === 'true'
     ? await mockRuntime?.getIntakeMockRuntime() : undefined;
   const guided = mock?.guided ?? fallbackGuided;
-  return await createIntakeRequestHandler({ origin: new URL(admitted.url).origin, ...(guided ? { guided } : {}),
+  const origin = new URL(admitted.url).origin;
+  const spouseCaseIds = process.env.NODE_ENV === 'development' && process.env.JAMBO_INTAKE_SPOUSE_INVITATIONS_ENABLED === 'true'
+    && mock && getLocalAuthenticationOrigin() === origin
+    ? (await import('@/server/tax-filing-cases/intake-spouse-configuration'))
+      .configuredSpouseIntakeCaseIds(process.env, mock.configuration.caseIds) : [];
+  return await createIntakeRequestHandler({ origin, ...(guided ? { guided } : {}),
+    ...(spouseCaseIds.length ? { spouseInvitations: { caseIds: spouseCaseIds } } : {}),
     ...(mock ? { mockCaseIds: mock.configuration.caseIds, fallbackGuided }
       : { suspendedGuidedCaseIds: mockRuntime?.getConfiguredIntakeMockCaseIds() }) })(admitted);
 }
