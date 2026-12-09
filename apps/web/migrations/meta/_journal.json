@@ -162,6 +162,83 @@
       "when": 1795231189329,
       "tag": "0022_tax_filing_case_intake_spouse_permission",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1795644140572,
+      "tag": "0023_tax_filing_document_safety_and_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795661084017,
+      "tag": "0024_admin_preparation_self_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796036597460,
+      "tag": "0025_preparation_w2_form_numbers",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796644254376,
+      "tag": "0026_zeptomail_feedback_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796646877333,
+      "tag": "0027_intake_s3_custody",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796650555683,
+      "tag": "0028_tax_filing_case_page_replacement",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796650555684,
+      "tag": "0029_tax_filing_case_reviewed_returns",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796650555685,
+      "tag": "0030_identity_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796650555686,
+      "tag": "0031_identity_practice_authorizations",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796650555687,
+      "tag": "0032_review_ready_mail",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796782209373,
+      "tag": "0033_tax_filing_case_practice_filing",
+      "breakpoints": true
     }
   ]
 }
