@@ -2552,6 +2552,62 @@ async function runAccountPageChecks() {
         }
       });
 
+      test('autosave coalesces edits and Continue flushes the last edit on the acknowledged revision', async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const gate = deferred();
+        const f = fixture({ save: async (input, _signal, server) => {
+          if (input.expectedRevision === 0) await gate.promise;
+          server.intake = record(caseA, input.expectedRevision + 1, clone(input.answers));
+          return { viewerUserId: server.viewer, intake: clone(server.intake) };
+        } });
+        await f.controller.open('client-a');
+        f.controller.edit({ dependentCount: 1 });
+        const cancel = f.controller.scheduleAutosave();
+        f.controller.edit({ dependentCount: 2 }); cancel();
+        f.controller.scheduleAutosave(); t.mock.timers.tick(650);
+        assert.equal(f.calls.save.length, 1);
+        assert.equal(f.calls.save[0].input.answers.dependentCount, 2);
+        assert.equal(f.controller.getSnapshot().backgroundSaving, true);
+        f.controller.edit({ dependentCount: 3 });
+        const flush = f.controller.save();
+        assert.equal(f.calls.save.length, 1);
+        gate.resolve(); await flush;
+        assert.deepEqual(f.calls.save.map(({ input }) => [input.expectedRevision, input.answers.dependentCount]), [[0, 2], [1, 3]]);
+        assert.equal(f.controller.getSnapshot().saveState, 'saved');
+        assert.equal(f.controller.getSnapshot().hasUnsavedWork, false);
+        assert.equal(f.controller.scheduleAutosave(), undefined);
+        f.controller.edit({ dependentCount: -1 }); assert.equal(f.controller.scheduleAutosave(), undefined);
+        f.controller.edit({ dependentCount: 4 }); f.controller.scheduleAutosave();
+        f.controller.conceal(); t.mock.timers.tick(650);
+        assert.equal(f.calls.save.length, 2); concealed(f.controller); f.controller.dispose();
+      });
+
+      test('a later edit survives concealment and a lost background save until the original receipt is reconciled', async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const gate = deferred(); let first = true;
+        const f = fixture({ save: async (input, _signal, server) => {
+          server.intake = record(caseA, input.expectedRevision + 1, clone(input.answers));
+          if (first) { first = false; await gate.promise; }
+          return { viewerUserId: server.viewer, intake: clone(server.intake) };
+        } });
+        await f.controller.open('client-a');
+        f.controller.edit({ dependentCount: 2 }); f.controller.scheduleAutosave(); t.mock.timers.tick(650);
+        f.controller.edit({ dependentCount: null });
+        f.controller.conceal(); gate.resolve();
+        await f.controller.open('client-a');
+        assert.equal(f.controller.getSnapshot().saveState, 'unconfirmed');
+        assert.equal(f.controller.getSnapshot().answers.dependentCount, null);
+        assert.equal(f.controller.scheduleAutosave(), undefined);
+        await f.controller.retrySave();
+        assert.deepEqual(f.calls.save[0].input, f.calls.save[1].input);
+        assert.equal(f.controller.getSnapshot().dirty, true);
+        assert.equal(f.controller.getSnapshot().saveState, 'idle');
+        await f.controller.save();
+        assert.equal(f.controller.getSnapshot().intake.answers.dependentCount, null);
+        assert.equal(f.controller.getSnapshot().intake.revision, 2);
+        f.controller.dispose();
+      });
+
       test('unsaved-work warning survives concealment without exposing answers and clears after an explicit revert', async () => {
         const f = fixture(); await f.controller.open('client-a');
         assert.equal(f.controller.getSnapshot().hasUnsavedWork, false);

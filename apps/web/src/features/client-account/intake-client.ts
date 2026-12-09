@@ -61,7 +61,7 @@ export function isIntakeUploadReceiptResult(value: unknown): value is IntakeUplo
     && isGuidedDocumentReceipts([value.documentReceipt]);
 }
 
-function answers(value: unknown, allowGuided: boolean): value is IntakeAnswers {
+export function isIntakeAnswers(value: unknown, allowGuided: boolean): value is IntakeAnswers {
   const keys = ['filingStatus', 'residenceState', 'dependentCount'];
   if (allowGuided && record(value) && Object.hasOwn(value, 'guided')) {
     if (!isGuidedIntakeAnswers(value.guided)) return false;
@@ -97,7 +97,7 @@ function validResult(value: unknown, list: boolean, includeProgress: boolean, al
     }
     return exact(entry, rowKeys)
     && identifier(entry.taxFilingCaseId) && entry.taxYear === 2026 && revision(entry.revision)
-    && instant(entry.updatedAt) && (list || answers(entry.answers, allowGuided))
+    && instant(entry.updatedAt) && (list || isIntakeAnswers(entry.answers, allowGuided))
     && (!includeProgress || typeof entry.answeredCount === 'number'
       && Number.isInteger(entry.answeredCount) && entry.answeredCount >= 0 && entry.answeredCount <= 3);
   };
@@ -268,7 +268,7 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: In
     createOrResume: (input, signal) => { requireInput(input.taxYear === 2026 && identifier(input.requestId));
       return request('create-or-resume', { taxYear: 2026, requestId: input.requestId }, signal); },
     save: (input, signal) => { requireInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
-      && revision(input.expectedRevision) && answers(input.answers, allowGuided));
+      && revision(input.expectedRevision) && isIntakeAnswers(input.answers, allowGuided));
       return request('save', { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
         requestId: input.requestId, answers: { filingStatus: input.answers.filingStatus,
           residenceState: input.answers.residenceState, dependentCount: input.answers.dependentCount,
@@ -306,7 +306,7 @@ function validReview(value: unknown): value is IntakeReview {
   }
   if (!exact(value, keys)
     || !viewerId(value.viewerUserId) || !identifier(value.taxFilingCaseId) || value.taxYear !== 2026
-    || !revision(value.revision) || !answers(value.answers, true) || !reviewText(value.reviewToken)
+    || !revision(value.revision) || !isIntakeAnswers(value.answers, true) || !reviewText(value.reviewToken)
     || !isGuidedDocumentReceipts(value.files)) return false;
   if (value.checklistVersion !== `guided-local-v${guidedQuestionnaireVersion(value.answers.guided)}`) return false;
   if (value.versionSelection && (value.versionSelection as IntakeReviewVersionSelection).questionnaireVersion

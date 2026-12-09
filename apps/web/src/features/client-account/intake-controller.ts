@@ -1,6 +1,6 @@
 import type { GuidedDocumentReceipt, GuidedIntakeAnswers, GuidedJointAnswers, IntakeAdmissionDraft, IntakeAnswers, IntakeDocumentSnapshot, IntakeDraftSummary, IntakeListResult, IntakeOpenInput, IntakeRecord, IntakeResult, IntakeUploadReceiptResult } from './intake-contracts';
 import { currentGuidedQuestionnaireVersion, guidedQuestionnaireVersion, isIntakeDocumentSnapshot, isPristineQuestionsIntake } from './intake-contracts';
-import { isIntakeUploadReceiptResult, IntakeRequestError, type IntakeClient, type IntakeConfiguredVersionsUpgrade } from './intake-client';
+import { isIntakeAnswers, isIntakeUploadReceiptResult, IntakeRequestError, type IntakeClient, type IntakeConfiguredVersionsUpgrade } from './intake-client';
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'unconfirmed' | 'conflict' | 'error';
 export type IntakeSnapshot = Readonly<{
@@ -14,12 +14,13 @@ export type IntakeSnapshot = Readonly<{
   /** Navigation warning only; no concealed answers or identity are exposed. */
   hasUnsavedWork: boolean;
   busy: boolean;
+  backgroundSaving: boolean;
   saveState: SaveState;
   pendingOperation: 'create' | 'save' | 'upgrade' | null;
   error: string | null;
 }>;
 const initial: IntakeSnapshot = Object.freeze({ phase: 'concealed', viewerUserId: null, drafts: [],
-  intake: null, documents: null, answers: null, dirty: false, hasUnsavedWork: false, busy: false, saveState: 'idle', pendingOperation: null, error: null });
+  intake: null, documents: null, answers: null, dirty: false, hasUnsavedWork: false, busy: false, backgroundSaving: false, saveState: 'idle', pendingOperation: null, error: null });
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function copyGuided(answers: GuidedIntakeAnswers): GuidedIntakeAnswers {
   return Object.freeze({ ...answers,
@@ -95,6 +96,7 @@ export function createIntakeController(client: IntakeClient, options: {
   let pending: AbortController | undefined;
   let retained: RetainedDraft | null = null;
   let saveIntent: SaveIntent | null = null;
+  let backgroundRequest: Promise<void> | undefined;
   let createIntent: { viewerUserId: string; requestId: string } | null = null;
   let upgradeIntent: { viewerUserId: string; input: Parameters<IntakeConfiguredVersionsUpgrade>[0];
     answers: IntakeAnswers; upgrade: IntakeConfiguredVersionsUpgrade } | null = null;
@@ -107,6 +109,7 @@ export function createIntakeController(client: IntakeClient, options: {
   function update(patch: Partial<IntakeSnapshot>) {
     if (disposed) return;
     const next = { ...state, ...patch };
+    if (!next.busy || next.saveState !== 'saving' || next.pendingOperation !== 'save') next.backgroundSaving = false;
     if (next.phase !== 'editing' || next.busy || next.dirty || next.pendingOperation || !next.intake || !next.viewerUserId
       || next.documents && !isIntakeDocumentSnapshot(next.documents, { viewerUserId: next.viewerUserId, intake: next.intake })) {
       next.documents = null;
@@ -177,7 +180,7 @@ export function createIntakeController(client: IntakeClient, options: {
     value = { ...value, intake: copyRecord(value.intake) };
     const previous = retained?.viewerUserId === actor && retained.taxFilingCaseId === value.intake.taxFilingCaseId ? retained : null;
     const intent = saveIntent?.viewerUserId === actor && saveIntent.taxFilingCaseId === value.intake.taxFilingCaseId ? saveIntent : null;
-    const draft = intent ? copy(intent.answers) : previous?.dirty ? copy(previous.answers) : copy(value.intake.answers);
+    const draft = copy(previous?.dirty ? previous.answers : intent?.answers ?? value.intake.answers);
     const conflict = previous?.dirty && previous.revision !== value.intake.revision;
     update({ phase: 'editing', viewerUserId: actor, intake: value.intake,
       documents: value.documents && isIntakeDocumentSnapshot(value.documents, value) ? copyDocuments(value.documents) : null,
@@ -366,7 +369,8 @@ export function createIntakeController(client: IntakeClient, options: {
     return state.drafts.some(draft => draft.taxFilingCaseId === caseId) ? caseId ?? null : null;
   }
   function edit(patch: Partial<IntakeAnswers>) {
-    if (disposed || state.phase !== 'editing' || state.busy || saveIntent || createIntent || upgradeIntent || !state.answers || !state.intake) return;
+    if (disposed || state.phase !== 'editing' || (state.busy || saveIntent) && !state.backgroundSaving
+      || createIntent || upgradeIntent || !state.answers || !state.intake) return;
     const next = copy(state.answers);
     for (const key of ['filingStatus', 'residenceState', 'dependentCount'] as const) {
       if (Object.hasOwn(patch, key)) Object.assign(next, { [key]: patch[key] });
@@ -379,8 +383,9 @@ export function createIntakeController(client: IntakeClient, options: {
       && Object.keys(next.guided).length === 1) {
       delete next.guided;
     }
-    update({ answers: Object.freeze(next), documents: null, dirty: !same(next, state.intake.answers),
-      saveState: state.saveState === 'conflict' ? 'conflict' : 'idle', error: state.saveState === 'conflict' ? state.error : null });
+    update({ answers: Object.freeze(next), documents: null, dirty: !same(next, state.intake.answers)
+      || Boolean(saveIntent && !same(next, saveIntent.answers)),
+      saveState: state.backgroundSaving ? 'saving' : state.saveState === 'conflict' ? 'conflict' : 'idle', error: state.saveState === 'conflict' ? state.error : null });
     remember();
   }
   function discardUnsavedAnswers() {
@@ -408,12 +413,12 @@ export function createIntakeController(client: IntakeClient, options: {
   function consumeDocumentSnapshot(value: IntakeDocumentSnapshot) {
     if (!disposed && state.documents === value) update({ documents: null });
   }
-  async function sendSave(intent: SaveIntent) {
+  async function sendSave(intent: SaveIntent, inBackground = false) {
     const actor = viewer;
     if (!actor || intent.viewerUserId !== actor || state.phase !== 'editing' || state.busy) return;
     stop(); const epoch = generation;
     pending = new AbortController(); const signal = pending.signal;
-    update({ busy: true, saveState: 'saving', pendingOperation: 'save', error: null });
+    update({ busy: true, backgroundSaving: inBackground, saveState: 'saving', pendingOperation: 'save', error: null });
     if (!current(epoch, actor)) return;
     try {
       const result = await client.save({ taxFilingCaseId: intent.taxFilingCaseId, expectedRevision: intent.expectedRevision,
@@ -423,7 +428,7 @@ export function createIntakeController(client: IntakeClient, options: {
         || result.intake.revision <= intent.expectedRevision || !same(result.intake.answers, intent.answers)) {
         throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
       }
-      saveIntent = null; retained = null;
+      saveIntent = null;
       // An exact answer-save replay may precede a receipt-only commit. Keep
       // acknowledged immutable versions even when that historical ACK arrives later.
       const receipts = new Map((result.intake.documentReceipts ?? []).map(file => [file.versionId, file]));
@@ -431,8 +436,14 @@ export function createIntakeController(client: IntakeClient, options: {
       const accepted = state.intake && state.intake.taxFilingCaseId === intent.taxFilingCaseId
         && state.intake.revision > result.intake.revision ? state.intake : result.intake;
       const intake = receipts.size ? { ...accepted, documentReceipts: [...receipts.values()] } : accepted;
-      update({ intake: copyRecord(intake), answers: Object.freeze(copy(accepted.answers)), dirty: false,
-        busy: false, saveState: 'saved', pendingOperation: null, error: null });
+      // Keep edits made after dispatch, including reverting to the previous saved value.
+      const answers = state.answers && !same(state.answers, intent.answers) ? state.answers : accepted.answers;
+      const dirty = !same(answers, accepted.answers);
+      const conflict = dirty && accepted.revision > result.intake.revision;
+      if (!conflict) retained = null;
+      update({ intake: copyRecord(intake), answers: Object.freeze(copy(answers)), dirty,
+        busy: false, saveState: conflict ? 'conflict' : dirty ? 'idle' : 'saved', pendingOperation: null,
+        error: conflict ? 'INTAKE_CHANGED' : null });
       if (current(epoch, actor)) remember();
     } catch (error) {
       if (!current(epoch, actor)) return;
@@ -444,14 +455,35 @@ export function createIntakeController(client: IntakeClient, options: {
         pendingOperation: uncertain ? 'save' : null, error: safeError(error) });
     }
   }
-  async function save() {
+  async function writeDraft(inBackground: boolean) {
     if (disposed || !viewer || state.phase !== 'editing' || !state.intake || !state.answers || !state.dirty
       || state.busy || saveIntent || createIntent || upgradeIntent || state.saveState === 'conflict') return;
     const requestId = newRequestId();
     if (!uuid.test(requestId)) { update({ saveState: 'error', error: 'INVALID_REQUEST' }); return; }
     saveIntent = Object.freeze({ viewerUserId: viewer, taxFilingCaseId: state.intake.taxFilingCaseId,
       expectedRevision: state.intake.revision, requestId, answers: Object.freeze(copy(state.answers)) });
-    await sendSave(saveIntent);
+    await sendSave(saveIntent, inBackground);
+  }
+  async function save() {
+    if (state.backgroundSaving && backgroundRequest) {
+      const epoch = generation;
+      await backgroundRequest;
+      if (epoch !== generation || state.saveState !== 'idle') return;
+    }
+    await writeDraft(false);
+  }
+  /** The mounted, admitted form owns one trailing timer. Inactive tabs never dispatch. */
+  function scheduleAutosave() {
+    const edited = state;
+    if (edited.phase !== 'editing' || !edited.dirty || edited.busy || edited.saveState !== 'idle'
+      || !isIntakeAnswers(edited.answers, true)) return;
+    const timer = setTimeout(() => {
+      if (state !== edited || disposed || typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      const request = writeDraft(true);
+      backgroundRequest = request;
+      void request.finally(() => { if (backgroundRequest === request) backgroundRequest = undefined; });
+    }, 650);
+    return () => clearTimeout(timer);
   }
   async function retrySave() {
     if (upgradeIntent && state.saveState === 'unconfirmed') { await upgradeConfiguredVersions(upgradeIntent.upgrade); return; }
@@ -540,7 +572,7 @@ export function createIntakeController(client: IntakeClient, options: {
     loadSummary: (expectedViewerUserId: string) => loadDrafts(expectedViewerUserId, 'summary'),
     loadDashboard: (expectedViewerUserId: string, admission?: IntakeListResult | null) => loadDrafts(expectedViewerUserId, 'dashboard', admission),
     openDashboard, usePreparedDashboardIntake, cancelDashboardOpen, canOpenExactCase, dashboardPendingSaveCaseId,
-    open, openInput, select, createOrResume, edit, discardUnsavedAnswers, acknowledgeDocumentReceipt, consumeDocumentSnapshot, save, retrySave, upgradeConfiguredVersions,
+    open, openInput, select, createOrResume, edit, discardUnsavedAnswers, acknowledgeDocumentReceipt, consumeDocumentSnapshot, scheduleAutosave, save, retrySave, upgradeConfiguredVersions,
     reload, conceal, invalidate, dispose };
 }
 export type IntakeController = ReturnType<typeof createIntakeController>;
