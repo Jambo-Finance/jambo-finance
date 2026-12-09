@@ -34,5 +34,19 @@
 [data-intake-disclosure] > summary::-webkit-details-marker { display:none; }
 .intake-review-person > summary,.intake-review-completed > summary { padding-block:.375rem; }
 
+@media (max-width:42rem) {
+  .guided-intake .intake-review-missing { gap:.375rem; }
+  .guided-intake .intake-review-missing > li {
+    grid-template-columns:minmax(0,1fr) fit-content(40%);
+    align-items:baseline;
+    gap:.5rem;
+    padding:.375rem .625rem;
+  }
+  .guided-intake .intake-review-missing > li > span { text-align:end; }
+  .guided-intake .intake-review-card > summary { gap:.5rem; padding:.375rem .625rem; }
+  .guided-intake .intake-review-detail { gap:.5rem; padding:.625rem; }
+  .guided-intake .intake-review-answers { gap:.5rem; }
+}
+
 .staff-intake-submission { --guided-panel:var(--background); }
 .staff-intake-submission :is(summary,button):focus-visible { outline:2px solid var(--ring); outline-offset:3px; border-radius:.375rem; }

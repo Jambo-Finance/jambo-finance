@@ -1,6 +1,6 @@
 'use client';
 
-import { ChevronLeft, ChevronRight, Pause, Play } from 'lucide-react';
+import { Images, Pause, Play, SkipBack, SkipForward } from 'lucide-react';
 import { getImageProps } from 'next/image';
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { Button } from '@/components/controls/button';
@@ -63,6 +63,8 @@ function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
   const copy = labels.Chapters;
   const figure = useRef<HTMLElement>(null);
   const noteId = useId();
+  const controlsId = useId();
+  const [controlsOpen, setControlsOpen] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [photo, setPhoto] = useState<PhotoState>({ section, index: 0, previous: null, ready: false });
   const photos = photoOrder[section];
@@ -73,6 +75,7 @@ function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
     const first = photos[0];
     setPhoto({ section, index: 0, previous: displayed === first ? null : displayed, ready: displayed === first });
     if (playing) setPlaying(false);
+    if (controlsOpen) setControlsOpen(false);
   }
   const subscribePreferences = useCallback((listener: () => void) => subscribeToPreferences(() => {
     setPlaying(false);
@@ -112,7 +115,10 @@ function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
     const intake = element?.closest('.guided-intake');
     if (!element || !intake) return;
     const stopForForm = (event: Event) => {
-      if (event.target instanceof Node && !element.contains(event.target)) setPlaying(false);
+      if (event.target instanceof Node && !element.contains(event.target)) {
+        setPlaying(false);
+        setControlsOpen(false);
+      }
     };
     intake.addEventListener('focusin', stopForForm);
     intake.addEventListener('input', stopForForm);
@@ -167,17 +173,22 @@ function IntakeChapterPhotos({ section }: { section: IntakeChapterSection }) {
         <p className='intake-chapter-photo-title'>{copy.titles[section]}</p>
         <p className='intake-chapter-photo-copy'>{copy.descriptions[section]}</p>
       </div>
-      <div className='intake-chapter-photo-controls' role='group' aria-label={copy.controls}>
-        <Button variant='secondary' size='icon' data-photo-toggle disabled={restricted} aria-pressed={rotating}
-          aria-label={rotating ? copy.pause : copy.play} title={rotating ? copy.pause : copy.play}
-          aria-describedby={noteId} onClick={() => setPlaying(value => !value)}>
-          {rotating ? <Pause aria-hidden='true' size={16} /> : <Play aria-hidden='true' size={16} />}
+      <div className='intake-chapter-photo-controls'>
+        <Button variant='secondary' data-photo-options aria-expanded={controlsOpen} aria-controls={controlsId}
+          onClick={() => { setPlaying(false); setControlsOpen(!controlsOpen); }}>
+          <Images aria-hidden='true' size={16} />{copy.controls}
         </Button>
-        <Button variant='secondary' size='icon' data-photo-previous aria-label={copy.previous}
-          title={copy.previous} onClick={() => move(-1)}><ChevronLeft aria-hidden='true' size={18} /></Button>
-        <span className='intake-chapter-photo-count' aria-hidden='true'>{photo.index + 1} / {photos.length}</span>
-        <Button variant='secondary' size='icon' data-photo-next aria-label={copy.next}
-          title={copy.next} onClick={() => move(1)}><ChevronRight aria-hidden='true' size={18} /></Button>
+        <div id={controlsId} role='group' aria-label={copy.controls} hidden={!controlsOpen}>
+          <Button variant='secondary' size='icon' data-photo-previous aria-label={copy.previous}
+            title={copy.previous} onClick={() => move(-1)}><SkipBack aria-hidden='true' size={16} /></Button>
+          <Button variant='secondary' size='icon' data-photo-toggle disabled={restricted} aria-pressed={rotating}
+            aria-label={rotating ? copy.pause : copy.play} title={rotating ? copy.pause : copy.play}
+            aria-describedby={noteId} onClick={() => setPlaying(value => !value)}>
+            {rotating ? <Pause aria-hidden='true' size={16} /> : <Play aria-hidden='true' size={16} />}
+          </Button>
+          <Button variant='secondary' size='icon' data-photo-next aria-label={copy.next}
+            title={copy.next} onClick={() => move(1)}><SkipForward aria-hidden='true' size={16} /></Button>
+        </div>
       </div>
       <p className='intake-chapter-photo-note' id={noteId}>{restricted ? copy.reduced : copy.still}</p>
     </figcaption>

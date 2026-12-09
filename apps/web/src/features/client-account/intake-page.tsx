@@ -15,11 +15,15 @@ import { clientCaseIntakePath, clientIntakePath } from '../tax-filing-cases/clie
 import { GuidedIntake } from './guided-intake';
 import { IntakeDisclosure, IntakeDisclosureAction } from './intake-disclosures';
 import type { IntakeReviewClient } from './intake-client';
+import type { IntakeQuestionUpload } from './controller';
 
-export function ClientIntakePage({ showIdentityReview = false, documentStep, guidedCaseId, reviewClient, practiceChecks }: {
+export function ClientIntakePage({ showIdentityReview = false, documentStep, guidedCaseId, initialDocuments, reviewClient, practiceChecks, renderQuestionDocuments, businessRecordVersions }: {
+  renderQuestionDocuments?: (upload: IntakeQuestionUpload, close: () => void) => ReactNode;
+  businessRecordVersions?: ReadonlySet<string>;
   showIdentityReview?: boolean;
   documentStep?: ReactNode;
   guidedCaseId?: string;
+  initialDocuments?: boolean;
   reviewClient?: IntakeReviewClient;
   practiceChecks?: { complete(signal: AbortSignal): Promise<void> };
 }) {
@@ -45,6 +49,11 @@ export function ClientIntakePage({ showIdentityReview = false, documentStep, gui
     const { search, hash } = window.location;
     window.history.replaceState(null, '', `/${locale}${clientCaseIntakePath(state.intake.taxFilingCaseId)}${search}${hash}`);
   }, [account.phase, account.profile?.viewer.userId, locale, pathname, state.intake, state.pendingOperation, state.phase, state.viewerUserId]);
+  useEffect(() => {
+    if (account.phase === 'active' && account.profile?.viewer.userId === state.viewerUserId) {
+      return current.scheduleAutosave();
+    }
+  }, [account.phase, account.profile?.viewer.userId, account.profile?.viewer.sessionId, current, state]);
   if (account.phase !== 'active' || !account.profile) return null;
   if (state.phase === 'concealed' || state.phase === 'summary' || state.phase === 'checking'
     || state.phase === 'selecting' && state.busy) return null;
@@ -55,13 +64,15 @@ export function ClientIntakePage({ showIdentityReview = false, documentStep, gui
     if (state.viewerUserId !== viewer.userId || state.intake?.taxFilingCaseId !== guidedId || !state.answers) return null;
     return <GuidedIntake key={`${viewer.userId}:${viewer.sessionId}:${guidedId}`}
       state={{ ...state, intake: state.intake, answers: state.answers }} documents={documentStep}
+      initialDocuments={initialDocuments}
       questionnaireMode={questionsOnly ? 'questions-only' : undefined}
-      reviewClient={reviewClient} practiceChecks={practiceChecks} />;
+      reviewClient={reviewClient} practiceChecks={practiceChecks} renderQuestionDocuments={renderQuestionDocuments}
+      businessRecordVersions={businessRecordVersions} />;
   }
   const uncertain = state.saveState === 'unconfirmed';
   const saving = state.saveState === 'saving';
   const conflict = state.saveState === 'conflict';
-  const disabled = state.busy || uncertain || conflict;
+  const disabled = state.busy && !state.backgroundSaving || uncertain || conflict;
   const dateLocale = locale === 'sw' ? 'sw-TZ' : 'en-US';
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -140,7 +151,7 @@ export function ClientIntakePage({ showIdentityReview = false, documentStep, gui
           {uncertain ? <Button type='button' disabled={state.busy} onClick={() => {
             if (state.pendingOperation === 'create') createDraft(); else void current.retrySave();
           }}>{labels.retry}</Button>
-            : <Button type='submit' disabled={state.busy || !state.dirty || conflict}>{saving ? labels.saving : labels.save}</Button>}
+            : state.saveState === 'error' && <Button type='submit'>{labels.retry}</Button>}
           {conflict && <Button type='button' variant='secondary' onClick={() => {
             if (window.confirm(labels.leaveWarning)) { focusRequested.current = true; void current.reload(); }
           }}>{labels.reload}</Button>}

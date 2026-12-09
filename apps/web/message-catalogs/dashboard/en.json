@@ -52,6 +52,9 @@
     "updated": "Last updated",
     "count": "{count, plural, =0 {No drafts} one {# draft} other {# drafts}}"
   },
+  "caseView": {
+    "submissionReceipt": "Send confirmation"
+  },
   "access": {
     "opening": "Opening your tax questions…",
     "openFailed": "We could not open your tax questions.",

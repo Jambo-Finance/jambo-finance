@@ -52,6 +52,9 @@
     "updated": "Ilisasishwa mara ya mwisho",
     "count": "{count, plural, =0 {Hakuna rasimu} one {Rasimu moja} other {Rasimu #}}"
   },
+  "caseView": {
+    "submissionReceipt": "Uthibitisho wa kutuma"
+  },
   "access": {
     "opening": "Tunafungua maswali kuhusu tax yako…",
     "openFailed": "Hatukuweza kufungua maswali kuhusu tax yako.",

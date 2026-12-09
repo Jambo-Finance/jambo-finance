@@ -24,7 +24,8 @@ export type IntakeMockReceiveInput = IntakeMockStorageContext & Readonly<{
   fileData: string;
   source?: GuidedDocumentSource;
 }>;
-export type IntakeMockUploadReference = Readonly<{ uploadRequestId: string; documentReceipt: GuidedDocumentReceipt;
+type MockDocumentReceipt = GuidedDocumentReceipt & Readonly<{ formNumber: 1 | 2; part: 'whole' | 'page-1' | 'page-2' }>;
+export type IntakeMockUploadReference = Readonly<{ uploadRequestId: string; documentReceipt: MockDocumentReceipt;
   spousePersonBindingHash?: string }>;
 export type IntakeMockStoredUpload = IntakeMockUploadReference & IntakeMockStorageContext & Readonly<{
   originalSessionId: string;
@@ -84,7 +85,7 @@ function reference(file: Awaited<ReturnType<Awaited<ReturnType<typeof createDocu
     contentType: file.contentType, ...(file.source ? { source: { ...file.source } } : {}) };
   if (!isGuidedDocumentReceipts([documentReceipt])) fail(503, 'MOCK_DOCUMENT_RECEIPT_UNAVAILABLE');
   return { uploadRequestId: file.requestId, taxFilingCaseId: file.caseId, userId: file.userId,
-    originalSessionId: file.sessionId, documentReceipt: documentReceipt as GuidedDocumentReceipt, bytes: Buffer.from(file.bytes),
+    originalSessionId: file.sessionId, documentReceipt: documentReceipt as MockDocumentReceipt, bytes: Buffer.from(file.bytes),
     ...(file.spousePersonBindingHash !== undefined ? { spousePersonBindingHash: file.spousePersonBindingHash } : {}) };
 }
 const publicDirectory = (directory: string) => directory.split(sep).some(part => ['public', 'assets', 'static'].includes(part));

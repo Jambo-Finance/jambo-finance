@@ -27,6 +27,31 @@
   text-decoration: underline;
 }
 
+.client-account-navigation-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-inline-size: 0;
+  gap: .5rem;
+}
+
+.client-account-navigation-session .account-session { margin: 0; }
+
+.client-account-navigation-session:has([data-client-session-warning], .staff-session-panel) {
+  flex-basis: 100%;
+  min-inline-size: 0;
+}
+
+.client-account-navigation-session [data-client-session-toolbar]:not([data-client-session-warning]) {
+  display: flex;
+  padding: 0;
+}
+
+.client-account-navigation-session [data-client-session-toolbar]:not([data-client-session-warning]) .client-session-warning-copy,
+.client-account-navigation-session [data-client-session-toolbar]:not([data-client-session-warning]) button[data-reserved]:not([data-client-session-lock]) {
+  display: none;
+}
+
 @media (max-width: 54rem) {
   .client-account .client-account-masthead-inner {
     row-gap: 0;
@@ -53,6 +78,19 @@
   }
 
   .client-account .client-account-navigation a:focus-visible { outline-offset: 1px; }
+
+  .client-account-navigation-row {
+    order: 1;
+    flex-basis: 100%;
+    max-inline-size: 100%;
+  }
+
+  .client-account-navigation-row .client-account-navigation {
+    order: 0;
+    flex: 1 1 0;
+    max-inline-size: 100%;
+    margin-inline: 0;
+  }
 }
 
 @media (max-width: 42rem) {
@@ -61,6 +99,13 @@
     max-inline-size: calc(100% + 1.5rem);
     margin-inline: -.75rem;
     gap: .25rem;
+  }
+
+  .client-account-navigation-row {
+    flex-basis: calc(100% + 1.5rem);
+    max-inline-size: calc(100% + 1.5rem);
+    margin-inline: -.75rem;
+    padding-inline-end: .25rem;
   }
 }
 

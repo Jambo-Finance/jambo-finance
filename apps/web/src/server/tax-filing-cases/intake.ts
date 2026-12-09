@@ -2,7 +2,7 @@ import 'server-only';
 
 import { createHash, randomUUID } from 'node:crypto';
 import { APIError, isAPIError } from 'better-auth/api';
-import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from 'drizzle-orm';
 import { auditEvent } from '../../database/audit-events';
 import { user } from '../../database/authentication';
 import { taxFilingCaseIntake, taxFilingCaseIntakeCommand } from '../../database/tax-filing-case-intake';
@@ -10,10 +10,11 @@ import { taxFilingCaseGuidedIntake, taxFilingCaseGuidedIntakeCommand, taxFilingC
 import { taxFilingCaseIntakeRuleSelection } from '../../database/tax-filing-case-intake-versions';
 import { taxFilingCaseIntakeSubmissionVersions } from '../../database/tax-filing-case-intake-submissions';
 import { taxFilingCase, taxFilingCaseClientAccess } from '../../database/tax-filing-cases';
-import { currentGuidedQuestionnaireVersion, guidedIntakeMaximumBytes, guidedQuestionnaireVersion, isGuidedDocumentReceipts, isPristineQuestionsIntake } from '../../features/client-account/intake-contracts';
+import { currentGuidedQuestionnaireVersion, guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts, guidedQuestionnaireVersion, isGuidedDocumentReceipts, isPristineQuestionsIntake } from '../../features/client-account/intake-contracts';
 import type { FilingStatus, GuidedDocumentReceipt, IntakeAnswers, IntakeDraftSummary, IntakeErrorCode, IntakeListResult, IntakeOpenInput, IntakeOpenResult,
   IntakeRecord, IntakeResult, IntakeReview, IntakeReviewSendResult, IntakeUploadReceiptResult } from '../../features/client-account/intake-contracts';
-import { getGuidedDocumentRequirements } from '../../features/client-account/intake-review-model';
+import { isJointIntake } from '../../features/client-account/intake-flow-model';
+import { getGuidedDocumentRequirements, getJointSpouseBinding } from '../../features/client-account/intake-review-model';
 import { canonicalGuidedJson, parseGuidedIntakeAnswers, readGuidedIntake, resolveGuidedDocuments, resolveGuidedReview,
   saveGuidedCommand, saveGuidedIntake, clearInitialGuidedIntake, isQuestionsOnlyGuidedIntakeAdapter, questionsOnlyIntakeEligible,
   projectQuestionsOnlyIntake, mockIntakeDocuments, mockIntakeReview, resolveMockGuidedReview,
@@ -86,6 +87,22 @@ function record(filing: FilingRow, intake: IntakeRow | undefined): IntakeRecord 
       filingStatus: intake.filingStatus, residenceState: intake.residenceState, dependentCount: intake.dependentCount,
     } : { ...emptyAnswers } };
 }
+/** Read current saved answers and exact receipts on the caller's transaction.
+ * The preparation service holds the Case lock and separately checks its Staff
+ * authority; this projection grants no client access and requires no DRAFT. */
+export async function readPreparationIntakeInTransaction(transaction: TaxFilingCaseTransaction,
+  taxFilingCaseId: string): Promise<IntakeRecord> {
+  const [row] = await transaction.select({
+    filing: { id: taxFilingCase.id, updatedAt: taxFilingCase.updatedAt, taxYear: taxFilingCase.taxYear },
+    intake: taxFilingCaseIntake,
+  }).from(taxFilingCase).innerJoin(taxFilingCaseIntake,
+    eq(taxFilingCaseIntake.taxFilingCaseId, taxFilingCase.id))
+    .where(eq(taxFilingCase.id, taxFilingCaseId));
+  if (!row || row.filing.taxYear !== taxYear || !Number.isSafeInteger(row.intake.revision)
+    || row.intake.revision < 1) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  return readGuidedIntake(transaction, record(row.filing, row.intake), undefined, { required: true });
+}
+
 function frozenRecord(command: CommandRow): IntakeRecord {
   return { taxFilingCaseId: command.taxFilingCaseId, taxYear, revision: command.resultRevision,
     updatedAt: instant(command.resultUpdatedAt), answers: { filingStatus: command.resultFilingStatus,
@@ -565,6 +582,122 @@ export async function readOwnIntake(headers: Headers, value: unknown,
     } else await actor.assertSessionAccess();
   });
   return upgradeOpenedIntake(headers, opened, policy);
+}
+
+type SubmissionReceipt = Readonly<{
+  viewerUserId: string;
+  confirmation: Readonly<{ id: string; taxFilingCaseId: string; revision: number; sentAt: string }>;
+  receivedFileCount: number;
+}>;
+
+function submissionOwner(userId: string) {
+  return and(eq(taxFilingCase.createdByUserId, userId), eq(taxFilingCase.taxYear, taxYear),
+    eq(taxFilingCase.serviceCode, 'individual_return'));
+}
+
+function activeSubmissionMembership(userId: string) {
+  return and(eq(taxFilingCaseClientAccess.taxFilingCaseId, taxFilingCase.id), eq(taxFilingCaseClientAccess.userId, userId),
+    isNull(taxFilingCaseClientAccess.revokedAt));
+}
+
+async function lockSubmissionOwner(transaction: TaxFilingCaseTransaction, userId: string, caseId: string) {
+  const [filing] = await transaction.select({ taxYear: taxFilingCase.taxYear }).from(taxFilingCase)
+    .where(and(eq(taxFilingCase.id, caseId), submissionOwner(userId))).for('share');
+  if (!filing) forbidden();
+  // Membership writes take the Case lock. Read its revision after the wait.
+  const [membership] = await transaction.select({ revision: taxFilingCaseClientAccess.revision }).from(taxFilingCaseClientAccess)
+    .where(and(eq(taxFilingCaseClientAccess.taxFilingCaseId, caseId), eq(taxFilingCaseClientAccess.userId, userId),
+      isNull(taxFilingCaseClientAccess.revokedAt)));
+  if (!membership) forbidden();
+  return { taxYear: filing.taxYear, accessRevision: membership.revision };
+}
+
+function joinedSubmissionVersion() {
+  return and(eq(taxFilingCaseIntakeSubmissionVersions.handoffId, taxFilingCaseGuidedIntakeHandoff.id),
+    eq(taxFilingCaseIntakeSubmissionVersions.taxFilingCaseId, taxFilingCaseGuidedIntakeHandoff.taxFilingCaseId));
+}
+
+function selectSubmissionReceipt(transaction: TaxFilingCaseTransaction, userId: string, caseId: string, submissionId?: string) {
+  const handoff = taxFilingCaseGuidedIntakeHandoff, versions = taxFilingCaseIntakeSubmissionVersions;
+  const snapshot = handoff.snapshot;
+  // Read only the file count and bound receipt fields, never the saved answers
+  // or file IDs. A malformed latest snapshot cannot fall back to an older one.
+  return transaction.select({ id: handoff.id, taxFilingCaseId: handoff.taxFilingCaseId, revision: handoff.revision,
+    createdAt: handoff.createdAt,
+    receivedFileCount: sql<number | null>`CASE WHEN jsonb_typeof(${snapshot}->'files') = 'array'
+      AND ${snapshot}->>'taxFilingCaseId' = ${handoff.taxFilingCaseId}::text
+      AND ${snapshot}->'taxYear' = to_jsonb(${taxYear}::int)
+      AND ${snapshot}->'revision' = to_jsonb(${handoff.revision})
+      AND ${snapshot}->>'reviewToken' = ${handoff.reviewToken}
+      AND ${snapshot}->'versionSelection'->>'id' = ${versions.ruleSelectionId}::text
+      THEN jsonb_array_length(${snapshot}->'files') ELSE NULL END`,
+  }).from(handoff).innerJoin(versions, joinedSubmissionVersion())
+    .where(and(eq(handoff.taxFilingCaseId, caseId), eq(handoff.actorUserId, userId),
+      submissionId === undefined ? undefined : eq(handoff.id, submissionId)))
+    .orderBy(desc(handoff.createdAt), desc(handoff.id)).limit(1);
+}
+
+function currentSubmissionReceiptAccess(userId: string, receipt: Pick<SubmissionReceipt['confirmation'], 'id' | 'taxFilingCaseId'>,
+  accessRevision: number, dashboard: boolean): SQL<boolean> {
+  const handoff = taxFilingCaseGuidedIntakeHandoff;
+  return sql<boolean>`EXISTS (SELECT 1 FROM ${taxFilingCase}
+    JOIN ${taxFilingCaseClientAccess} ON ${activeSubmissionMembership(userId)}
+    JOIN ${handoff} ON ${handoff.taxFilingCaseId} = ${taxFilingCase.id}
+    JOIN ${taxFilingCaseIntakeSubmissionVersions} ON ${joinedSubmissionVersion()}
+    WHERE ${and(eq(taxFilingCase.id, receipt.taxFilingCaseId), submissionOwner(userId),
+      eq(taxFilingCaseClientAccess.revision, accessRevision), eq(handoff.actorUserId, userId), eq(handoff.id, receipt.id),
+      dashboard ? ne(taxFilingCase.workflowState, 'DRAFT') : undefined)})`;
+}
+
+function submissionReceipt(userId: string, row: Awaited<ReturnType<typeof selectSubmissionReceipt>>[number]): SubmissionReceipt {
+  const { id, taxFilingCaseId, revision, createdAt, receivedFileCount } = row;
+  if (receivedFileCount === null || !Number.isSafeInteger(receivedFileCount) || receivedFileCount < 0
+    || receivedFileCount > guidedIntakeMaximumReceipts) fail('INTAKE_UNAVAILABLE', 'SERVICE_UNAVAILABLE');
+  return { viewerUserId: userId, confirmation: { id, taxFilingCaseId, revision, sentAt: instant(createdAt) }, receivedFileCount };
+}
+
+/** Read the one exact immutable Send receipt under the current Client's native
+ * session. The Case can already be with Staff; this path never admits editing. */
+export function readOwnIntakeSubmissionReceipt(headers: Headers, value: unknown): Promise<SubmissionReceipt> {
+  const input = fields(value, ['taxFilingCaseId', 'submissionId']);
+  const taxFilingCaseId = identifier(input.taxFilingCaseId), submissionId = identifier(input.submissionId);
+  let completion: SQL<boolean> | undefined;
+  return run(headers, false, {}, async actor => {
+    const userId = actor.actor.userId, tx = actor.transaction;
+    const { accessRevision } = await lockSubmissionOwner(tx, userId, taxFilingCaseId);
+    const [row] = await selectSubmissionReceipt(tx, userId, taxFilingCaseId, submissionId);
+    if (!row) forbidden();
+    completion = currentSubmissionReceiptAccess(userId, row, accessRevision, false);
+    return submissionReceipt(userId, row);
+  }, async actor => {
+    if (!completion || !actor.assertCurrentDraftAccess) forbidden();
+    await actor.assertCurrentDraftAccess(completion);
+  });
+}
+
+/** Dashboard runs this only after an admitted, empty draft listing. Decline
+ * ambiguous cases instead of choosing one. Case writes serialize new Sends. */
+export async function readDashboardSubmissionReceiptInTransaction(transaction: TaxFilingCaseTransaction,
+  binding: CurrentSessionBinding, assertCurrent: (check?: SQL<boolean>) => Promise<unknown>):
+  Promise<(SubmissionReceipt & { taxYear: number }) | null> {
+  const handoff = taxFilingCaseGuidedIntakeHandoff, userId = binding.userId;
+  const candidates = await transaction.select({ id: taxFilingCase.id }).from(taxFilingCase)
+    .innerJoin(taxFilingCaseClientAccess, activeSubmissionMembership(userId))
+    .where(and(submissionOwner(userId), ne(taxFilingCase.workflowState, 'DRAFT'), sql`EXISTS (
+      SELECT 1 FROM ${handoff} JOIN ${taxFilingCaseIntakeSubmissionVersions} ON ${joinedSubmissionVersion()}
+      WHERE ${handoff.taxFilingCaseId} = ${taxFilingCase.id} AND ${handoff.actorUserId} = ${userId})`)).limit(2);
+  if (candidates.length !== 1) return null;
+  const caseId = candidates[0].id;
+  try {
+    const locked = await lockSubmissionOwner(transaction, userId, caseId);
+    const [row] = await selectSubmissionReceipt(transaction, userId, caseId);
+    if (!row) return null;
+    await assertCurrent(currentSubmissionReceiptAccess(userId, row, locked.accessRevision, true));
+    return { ...submissionReceipt(userId, row), taxYear: locked.taxYear };
+  } catch (error) {
+    if (isAPIError(error) && error.statusCode === 403 && error.body?.code === 'FORBIDDEN') return null;
+    throw error;
+  }
 }
 
 /** Reuses native owner/session admission for server-owned read consumers. */
@@ -1168,6 +1301,8 @@ export async function sendOwnGuidedIntake(headers: Headers, value: unknown,
     }
     const intake = await readIntake(context, true);
     if (intake.revision !== expectedRevision) changed();
+    if (isJointIntake(intake.answers)
+      && (intake.answers.guided?.joint?.agreement !== 'yes' || !getJointSpouseBinding(intake))) changed();
     const { review, selection } = await currentGuidedReview(context, intake);
     if (review.reviewToken !== reviewToken || review.gates.some(gate => gate.status !== 'ready')
       || review.requirements.some(item => item.status !== 'complete')

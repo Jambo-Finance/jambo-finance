@@ -47,8 +47,16 @@ function copyReceipt(file: GuidedDocumentReceipt): GuidedDocumentReceipt {
   return Object.freeze({ ...file, receipt: Object.freeze({ ...file.receipt }),
     ...(file.source ? { source: Object.freeze({ ...file.source }) } : {}) });
 }
+function sameReceipt(first: GuidedDocumentReceipt, second: GuidedDocumentReceipt) {
+  const { receipt: firstReceipt, source: firstSource, ...firstFile } = first;
+  const { receipt: secondReceipt, source: secondSource, ...secondFile } = second;
+  return sameSources([firstFile], [secondFile]) && sameSources([firstReceipt], [secondReceipt])
+    && sameSources(firstSource ? [firstSource] : undefined, secondSource ? [secondSource] : undefined);
+}
 function copyDocuments(documents: IntakeDocumentSnapshot): IntakeDocumentSnapshot {
-  return Object.freeze({ ...documents, items: Object.freeze(documents.items.map(copyReceipt)) });
+  return Object.freeze({ ...documents, items: Object.freeze(documents.items.map(copyReceipt)),
+    ...(documents.safety ? { safety: Object.freeze(documents.safety.map(check => Object.freeze({ ...check,
+      preview: check.preview ? Object.freeze({ ...check.preview }) : null }))) } : {}) });
 }
 function copyRecord(intake: IntakeRecord): IntakeRecord {
   return Object.freeze({ ...intake, answers: Object.freeze(copy(intake.answers)),
@@ -402,9 +410,10 @@ export function createIntakeController(client: IntakeClient, options: {
       || value.viewerUserId !== viewer || state.viewerUserId !== viewer
       || value.taxFilingCaseId !== state.intake.taxFilingCaseId) return false;
     const receipts = state.intake.documentReceipts ?? [];
-    if (receipts.some(file => file.versionId === value.documentReceipt.versionId)) {
+    const retainedReceipt = receipts.find(file => file.versionId === value.documentReceipt.versionId);
+    if (retainedReceipt) {
       if (state.documents) update({ documents: null });
-      return true;
+      return sameReceipt(retainedReceipt, value.documentReceipt);
     }
     update({ documents: null, intake: copyRecord({ ...state.intake, documentReceipts: [...receipts, value.documentReceipt] }) });
     return true;

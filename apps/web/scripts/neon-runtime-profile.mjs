@@ -1,5 +1,7 @@
 // Reviewed candidate data and a pure SQL renderer. No CLI, connection, environment,
 // filesystem, application runtime or migration side effect is imported here.
+import { buildPgBossQueueGrantStatements } from './general-support-mail-permissions.mjs';
+
 const relation = (table, update = [], deletes = false, insert = true) => ({
   schema: 'public', table, select: true, insert, update, delete: deletes,
 });
@@ -156,5 +158,104 @@ export function buildNeonRuntimeGrantStatements(role, options = {}) {
       statements.push(`GRANT UPDATE (${row.update.map(column => `"${column}"`).join(', ')}) ON TABLE ${name} TO ${quotedRole}`);
     }
   }
+  return Object.freeze(statements);
+}
+
+const documentSafetyTables = [
+  relation('tax_filing_case_document_version', [], false, false),
+  relation('tax_filing_case_document_current', [], false, false),
+  relation('tax_filing_case_document_processing_attempt', [], false, false),
+  relation('tax_filing_case_document_processing_result', [], false, false),
+  relation('tax_filing_case_document_preview_grant', [], false, false),
+];
+const preparationReadTables = ['tax_filing_preparation_worker', 'tax_filing_preparation_case',
+  'tax_filing_preparation_pickup', 'tax_filing_preparation_contributor', 'tax_filing_preparation_action',
+  'tax_filing_preparation_access_review', 'tax_filing_preparation_fact_review_grant', 'tax_filing_preparation_fact_review']
+  .map(table => relation(table, [], false, false));
+const revocationColumns = ['revoked_at', 'revoked_by_user_id', 'revocation_reason'];
+const documentSetupInserts = {
+  tax_filing_preparation_worker: ['user_id', 'membership_revision', 'scope_key', 'level', 'revoked_at'],
+  tax_filing_preparation_access_review: ['id', 'user_id', 'membership_revision', 'scope_key', 'reference', 'worksite',
+    'expires_at', 'approved_at', 'approved_by_user_id', 'approved_by_session_id', 'approval_request_id'],
+  tax_filing_preparation_case: ['case_id', 'scope_key', 'consent_current', 'readiness_current',
+    'primary_approver_id', 'backup_approver_id', 'operations_user_id'],
+  tax_filing_preparation_pickup: ['id', 'case_id', 'worker_id', 'worker_revision', 'state', 'approver_id',
+    'requested_at', 'expires_at', 'decided_at', 'ended_at', 'source_assignment_id'],
+  tax_filing_preparation_contributor: ['case_id', 'user_id', 'membership_revision', 'joined_at'],
+  tax_filing_preparation_fact_review_grant: ['id', 'case_id', 'reviewer_user_id', 'membership_revision', 'person',
+    'source_id', 'form_number', 'can_record', 'can_correct', 'can_approve', 'granted_by_user_id', 'grant_reason',
+    'granted_at', 'expires_at', 'revoked_at', 'revoked_by_user_id', 'revocation_reason'],
+  tax_filing_case_document_preview_grant: ['id', 'tax_filing_case_id', 'version_id', 'user_id', 'membership_revision',
+    'purpose', 'granted_by_user_id', 'grant_reason', 'granted_at', 'expires_at', 'revoked_at', 'revoked_by_user_id',
+    'revocation_reason'],
+  tax_filing_case_intake_review_grant: ['id', 'tax_filing_case_id', 'reviewer_user_id', 'membership_revision',
+    'granted_by_user_id', 'grant_reason', 'granted_at', 'revoked_at', 'revoked_by_user_id', 'revocation_reason'],
+};
+freeze(documentSafetyTables);
+freeze(preparationReadTables);
+freeze(revocationColumns);
+freeze(documentSetupInserts);
+
+/** Explicit additive capabilities. These are not a replacement for the existing
+ * Web/Auth profile and are never selected by an older runtime option. */
+export function getNeonDocumentProfile(profile = 'web') {
+  if (!['web', 'processor', 'operator'].includes(profile)) throw new Error('INVALID_DOCUMENT_RUNTIME_PROFILE');
+  let selected;
+  if (profile === 'web') {
+    selected = [...documentSafetyTables.map(row => row.table === 'tax_filing_case_document_version'
+      ? { ...row, insert: true } : row.table === 'tax_filing_case_document_current'
+        ? { ...row, insert: true, update: ['version_id', 'revision', 'updated_at'] } : row),
+    ...preparationReadTables.map(row => row.table === 'tax_filing_preparation_fact_review'
+      ? { ...row, insert: true } : row),
+    relation('tax_filing_case', ['updated_at'], false, false),
+    relation('general_support_staff_access', ['updated_at'], false, false)];
+  } else if (profile === 'processor') {
+    selected = [relation('tax_filing_case', ['updated_at'], false, false),
+      ...documentSafetyTables.filter(row => row.table !== 'tax_filing_case_document_preview_grant')
+        .map(row => ['tax_filing_case_document_processing_attempt', 'tax_filing_case_document_processing_result'].includes(row.table)
+          ? { ...row, insert: true } : row)];
+  } else {
+    // Setup is separately operated. Identities, generations, capabilities and
+    // expiry are INSERT-only; subsequent grant changes are revocations only.
+    selected = [...documentSafetyTables, ...preparationReadTables,
+      relation('tax_filing_case_intake_review_grant', [], false, false)]
+      .map(row => ({ ...row, insert: documentSetupInserts[row.table] ?? false,
+        update: ['tax_filing_preparation_fact_review_grant', 'tax_filing_case_document_preview_grant',
+          'tax_filing_case_intake_review_grant'].includes(row.table) ? revocationColumns
+          : row.table === 'tax_filing_preparation_worker' ? ['revoked_at']
+            : row.table === 'tax_filing_preparation_pickup' ? ['ended_at'] : [] }));
+    selected.push({ ...relation('user', ['updated_at'], false, false), select: ['id', 'email_verified'] },
+      { ...relation('staff_workspace_membership', ['updated_at'], false, false), select: ['user_id', 'role', 'state', 'revision'] },
+      { ...relation('tax_filing_case', ['updated_at'], false, false), select: ['id', 'tax_year', 'workflow_state'] });
+  }
+  return freeze({ version: 1, profile, additive: true, tables: selected,
+    queue: profile === 'operator' ? null : 'producer',
+    boundaries: { ...neonRuntimeBoundaries,
+      schemaPrivileges: profile === 'operator' ? { public: ['USAGE'], drizzle: [] }
+        : { public: ['USAGE'], application_jobs: ['USAGE'], drizzle: [] } } });
+}
+
+/** Render only; the caller owns target verification, locks and actual changes. */
+export function buildNeonDocumentGrantStatements(role, profile = 'web') {
+  if (typeof role !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/.test(role)) {
+    throw new Error('INVALID_RUNTIME_ROLE_IDENTIFIER');
+  }
+  const selected = getNeonDocumentProfile(profile);
+  const target = `"${role}"`;
+  const columns = names => names.map(name => `"${name}"`).join(', ');
+  const statements = [`GRANT USAGE ON SCHEMA "public" TO ${target}`];
+  for (const row of selected.tables) {
+    const table = `"${row.schema}"."${row.table}"`;
+    if (row.select === true) {
+      statements.push(`GRANT SELECT${row.insert === true ? ', INSERT' : ''} ON TABLE ${table} TO ${target}`);
+    } else {
+      statements.push(`GRANT SELECT (${columns(row.select)}) ON TABLE ${table} TO ${target}`);
+    }
+    if (Array.isArray(row.insert) && row.insert.length) {
+      statements.push(`GRANT INSERT (${columns(row.insert)}) ON TABLE ${table} TO ${target}`);
+    }
+    if (row.update.length) statements.push(`GRANT UPDATE (${columns(row.update)}) ON TABLE ${table} TO ${target}`);
+  }
+  if (selected.queue) statements.push(...buildPgBossQueueGrantStatements(role, selected.queue));
   return Object.freeze(statements);
 }

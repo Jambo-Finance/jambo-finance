@@ -1,19 +1,35 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, FileText, House, MessageSquare, Pencil, RefreshCw, Wallet } from 'lucide-react';
 import { Button } from '@/components/controls/button';
 import { IntakeRequestError, type IntakeReviewClient } from './intake-client';
+import { orderSubmittedFiles } from './intake-contracts';
 import type {
-  GuidedDocumentReceipt, GuidedDocumentSource, IntakeRecord, IntakeReview,
+  GuidedDocumentReceipt, GuidedDocumentSource, IntakeDocumentSnapshot, IntakeRecord, IntakeReview,
   IntakeReviewConfirmation, IntakeReviewRequirement, IntakeReviewSendInput,
 } from './intake-contracts';
 import { answered, getGuidedPersonAnswers, intakeSteps, type Step } from './intake-flow-model';
-import { getGuidedDocumentRequirements } from './intake-review-model';
+import { getGuidedDocumentRequirements, getIntakeReviewFileChoices, getStaffReadPrinted1099Choices,
+  matchesStaffReadPrinted1099File } from './intake-review-model';
 import { IntakeDisclosure, IntakeDisclosureAction, IntakeDisclosureGroup } from './intake-disclosures';
 import { intakeLabels } from './labels';
 import { residenceStates } from './residence-states';
 import './intake-summary.css';
+
+function documentPartLabel(part: GuidedDocumentReceipt['part'], locale: 'en' | 'sw'): string {
+  const labels = intakeLabels[locale];
+  return part === 'whole' ? labels.Review.fileParts.whole : labels.Documents.pageNumber.replace('{number}', part.slice(5));
+}
+
+function reviewFilePartLabel(file: GuidedDocumentReceipt, siblings: readonly GuidedDocumentReceipt[], locale: 'en' | 'sw') {
+  if (file.kind !== 'w2') return documentPartLabel(file.part, locale);
+  const documents = intakeLabels[locale].Documents;
+  const multiple = siblings.some(other => other.versionId !== file.versionId && other.kind === 'w2'
+    && other.owner === file.owner && other.source?.id === file.source?.id && other.formNumber === file.formNumber && other.part !== file.part);
+  if (file.part !== 'whole' || !multiple) return documentPartLabel(file.part, locale);
+  return file.contentType === 'application/pdf' ? documents.firstFile : documents.pageNumber.replace('{number}', '1');
+}
 
 type SavedAnswerPresentation = {
   requirementTitle: (requirement: Pick<IntakeReviewRequirement, 'source' | 'sourceId' | 'kind'>) => string;
@@ -21,24 +37,88 @@ type SavedAnswerPresentation = {
   personName: (id?: string) => string | null | undefined;
   answerSubject: (step: string) => string | null | undefined;
   answerValue: (step: string) => string;
+  answerEvidence: (step: string) => { label: string; replacesMissing: boolean } | null;
   answerSteps: Step[]; householdSteps: Step[]; incomeSteps: Step[];
   householdSummary: string; incomeSummary: string;
-  renderAnswerGroup: (steps: readonly Step[], presentation?: 'summary' | 'document') => ReactNode;
+  renderAnswerGroup: (steps: readonly Step[], presentation?: 'summary' | 'document', fieldLabels?: SavedAnswerFieldLabels) => ReactNode;
 };
-function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear'>, locale: 'en' | 'sw'): SavedAnswerPresentation {
+type SavedAnswerFieldLabels = Readonly<{
+  fields: Partial<Record<keyof typeof intakeLabels.en.guided.questions, string>>;
+  parentHome?: string;
+}>;
+function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear'>, locale: 'en' | 'sw',
+  selectedReview?: IntakeReview, personId?: string): SavedAnswerPresentation {
   const labels = intakeLabels[locale];
   const copy = labels.Review;
   const guidedCopy = labels.guided;
   const answers = intake.answers;
   const guided = answers.guided;
-  const spouse = guided?.joint ? savedAnswerPresentation({ ...intake, answers: getGuidedPersonAnswers(answers, 'spouse') }, locale) : null;
+  const spouse = guided?.joint ? savedAnswerPresentation({ ...intake, answers: getGuidedPersonAnswers(answers, 'spouse') },
+    locale, selectedReview, guided.joint.spouseId) : null;
   const choice = (value: string | undefined | null) => value && value in guidedCopy.choices
     ? guidedCopy.choices[value as keyof typeof guidedCopy.choices] : copy.notAnswered;
   const formTitle = (id: string) => {
-    const form = guided?.forms1099?.find(row => row.id === id);
+    const index = guided?.forms1099?.findIndex(row => row.id === id) ?? -1;
+    const form = guided?.forms1099?.[index];
     const type = form?.type ? guidedCopy.form1099Types[form.type] : copy.form1099;
-    return form?.payer?.trim() ? `${type} · ${form.payer}` : type;
+    if (!form) return type;
+    const number = guidedCopy.form1099Number.replace('{number}', String(index + 1));
+    const job = businessTitle(guided?.businesses?.findIndex(business => business.id === form.businessId) ?? -1);
+    const sender = form.payer?.trim() ? labels.Documents.formSender.replace('{name}', form.payer.trim()) : null;
+    return [number, type, job, sender].filter(Boolean).join(' · ');
   };
+  function employerTitle(index: number) {
+    const employer = guided?.employers?.[index];
+    return employer ? employer.name || guidedCopy.employerNumber.replace('{number}', String(index + 1)) : null;
+  }
+  function businessTitle(index: number) {
+    const business = guided?.businesses?.[index];
+    return business ? business.name.trim() || guidedCopy.businessNumber.replace('{number}', String(index + 1)) : null;
+  }
+  const selectedDefinitions = selectedReview ? getGuidedDocumentRequirements(selectedReview.answers) : [];
+  const selectedPrintedChoices = selectedReview ? getStaffReadPrinted1099Choices(selectedReview.answers) : [];
+  // Only the selected, server-projected package supplies display evidence.
+  // Editable draft answers alone do not identify a current received version.
+  function selectedSourceFiles(source: GuidedDocumentSource, kind: IntakeReviewRequirement['kind']) {
+    if (!selectedReview) return [];
+    const definition = selectedDefinitions.find(item => item.kind === kind
+      && item.source.type === source.type && item.source.id === source.id && item.source.record === source.record
+      && item.source.personId === source.personId);
+    const requirement = definition && selectedReview.requirements.find(item => item.id === definition.id
+      && item.kind === definition.kind && item.sourceId === definition.sourceId);
+    if (!requirement) return [];
+    return selectedReview.files.filter(file => requirement.versionIds.includes(file.versionId)
+      && file.receipt.versionId === file.versionId && file.receipt.state === 'received'
+      && file.kind === 'support' && file.owner === (source.personId ? 'spouse' : 'primary')
+      && file.formNumber === 1 && file.part === 'whole'
+      && file.source?.type === source.type && file.source.id === source.id
+      && file.source.record === source.record && file.source.personId === source.personId);
+  }
+  function answerEvidence(step: string): { label: string; replacesMissing: boolean } | null {
+    if (step.startsWith('spouse-')) return spouse?.answerEvidence(step.slice(7)) ?? null;
+    if (!selectedReview) return null;
+    const [base, index = '0'] = step.split(':'), row = Number(index);
+    const business = guided?.businesses?.[row], form = guided?.forms1099?.[row];
+    if (business && (base === 'business-income-records' || base === 'business-expense-records')) {
+      const expenses = base === 'business-expense-records';
+      const source = { type: 'business', id: business.id, record: expenses ? 'expenses' : 'income', ...(personId ? { personId } : {}) } as const;
+      if (selectedSourceFiles(source, expenses ? 'business-expenses' : 'business-income').length > 0) {
+        return { label: copy.received, replacesMissing: (expenses ? business.expenseRecords : business.incomeRecords) === undefined };
+      }
+    }
+    if (form && (base === 'form-1099-type' || base === 'form-1099-payer')) {
+      const choice = selectedPrintedChoices.find(item => item.active
+        && item.source.id === form.id && item.source.personId === personId);
+      const prefix = personId ? `spouse:${personId}:` : '';
+      const verified = selectedReview.questions.some(question => question.id === `${prefix}staff-read-1099-details:${form.id}`
+        && question.code === 'staff-read-1099-details' && question.sourceId === form.id);
+      if (choice && verified && selectedSourceFiles(choice.source, 'form1099').some(file => matchesStaffReadPrinted1099File(choice, file))) {
+        return { label: copy.questionCodes['staff-read-1099-details'],
+          replacesMissing: (base === 'form-1099-type' ? form.type : form.payer) === undefined };
+      }
+    }
+    return null;
+  }
   function sourceTitle(source: GuidedDocumentSource | undefined, kind: IntakeReviewRequirement['kind'] | 'support') {
     if (source?.personId && source.personId === guided?.joint?.spouseId && spouse) {
       const title = spouse.requirementTitle({ source: { ...source, personId: undefined }, sourceId: source.id,
@@ -47,12 +127,12 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       return `${guided.joint.spouseName || guidedCopy.joint.spouseIncome} · ${title}`;
     }
     if (source?.type === 'employer') {
-      const name = guided?.employers?.find(row => row.id === source.id)?.name;
+      const name = employerTitle(guided?.employers?.findIndex(row => row.id === source.id) ?? -1);
       return name ? `W-2 · ${name}` : copy.w2;
     }
     if (source?.type === 'form1099') return formTitle(source.id);
     if (source?.type === 'business') {
-      const name = guided?.businesses?.find(row => row.id === source.id)?.name;
+      const name = businessTitle(guided?.businesses?.findIndex(row => row.id === source.id) ?? -1);
       const record = source.record === 'expenses' ? copy.businessExpenses : copy.businessIncome;
       return name ? `${name} · ${record}` : record;
     }
@@ -68,7 +148,7 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
   const fileTitle = (file: GuidedDocumentReceipt) => file.source ? sourceTitle(file.source, file.kind)
     : file.caption?.trim() || sourceTitle(undefined, file.kind);
   const personName = (id?: string) => !id ? null : guided?.dependents?.find(row => row.id === id)?.name
-    || guided?.businesses?.find(row => row.id === id)?.name
+    || businessTitle(guided?.businesses?.findIndex(row => row.id === id) ?? -1)
     || (guided?.forms1099?.some(row => row.id === id) ? formTitle(id) : null)
     || (guided?.joint?.spouseId === id ? guided.joint.spouseName : spouse?.personName(id));
 
@@ -109,7 +189,10 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       case 'residence': return residenceStates.find(([code]) => code === answers.residenceState)?.[1] ?? copy.notAnswered;
       case 'wages': return choice(guided?.wages);
       case 'employer-count': return String(guided?.employers?.length ?? copy.notAnswered);
-      case 'employer-name': return guided?.employers?.[row]?.name || copy.notAnswered;
+      case 'employer-name': {
+        const name = guided?.employers?.[row]?.name;
+        return name === null ? guidedCopy.onW2 : name || copy.notAnswered;
+      }
       case 'business': return choice(guided?.business);
       case 'business-count': return String(guided?.businesses?.length ?? copy.notAnswered);
       case 'business-name': return business?.name || copy.notAnswered;
@@ -126,7 +209,7 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       case 'form-1099-payer': return form?.payer === null ? guidedCopy.choices.unsure : form?.payer || copy.notAnswered;
       case 'form-1099-business': return form?.businessId === null ? guidedCopy.form1099NotBusiness
         : form?.businessId === 'unsure' ? guidedCopy.choices.unsure
-          : guided?.businesses?.find(row => row.id === form?.businessId)?.name ?? copy.notAnswered;
+          : businessTitle(guided?.businesses?.findIndex(row => row.id === form?.businessId) ?? -1) ?? copy.notAnswered;
       case 'form-1099-purpose': return form?.purpose ? guidedCopy.form1099Purposes[form.purpose] : copy.notAnswered;
       default: return copy.notAnswered;
     }
@@ -138,9 +221,9 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
     if (rowText === undefined && (!base.startsWith('business-') || base === 'business-count')) return null;
     const row = Number(rowText);
     return base.startsWith('dependent-') ? guided?.dependents?.[row]?.name
-      : base.startsWith('business-') ? guided?.businesses?.[row]?.name
+      : base.startsWith('business-') ? businessTitle(row)
         : base.startsWith('form-1099-') ? formTitle(guided?.forms1099?.[row]?.id ?? '')
-          : guided?.employers?.[row]?.name;
+          : employerTitle(row);
   }
 
   const answerSteps = intakeSteps(answers, intake.taxYear).filter(step => step !== 'documents' && step !== 'review');
@@ -159,10 +242,11 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
     [guided?.wages, guided?.business, guided?.has1099Forms].includes('unsure') && guidedCopy.choices.unsure,
   ].filter(Boolean).join(' · ') || copy.noneListed;
 
-  function renderAnswerGroup(steps: readonly Step[], presentation: 'summary' | 'document' = 'summary') {
+  function renderAnswerGroup(steps: readonly Step[], presentation: 'summary' | 'document' = 'summary', fieldLabels?: SavedAnswerFieldLabels) {
     const groups = new Map<string, { title: string | null; steps: Step[] }>();
     for (const step of steps) {
-      const [base, rowText] = step.split(':');
+      const spouseStep = step.startsWith('spouse-');
+      const [base, rowText] = (spouseStep && fieldLabels ? step.slice(7) : step).split(':');
       const row = Number(rowText ?? 0);
       const subject = base.startsWith('spouse-') ? 'spouse'
         : base.startsWith('dependent-') && rowText !== undefined ? `dependent:${row}`
@@ -170,21 +254,28 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
           : base.startsWith('business-') && base !== 'business-count' ? `business:${row}`
             : base.startsWith('form-1099-') ? `form1099:${row}` : 'general';
       const title = (subject === 'spouse' ? `${guidedCopy.joint.spouseIncome}${guided?.joint?.spouseName ? ` · ${guided.joint.spouseName}` : ''}`
-        : subject.startsWith('business:') ? guided?.businesses?.[row]?.name : answerSubject(step)) ?? null;
-      const group = groups.get(subject) ?? { title, steps: [] as Step[] };
+        : !spouseStep && subject.startsWith('business:') ? businessTitle(row) : answerSubject(step)) ?? null;
+      const groupId = spouseStep && fieldLabels ? `spouse:${subject}` : subject;
+      const person = guided?.joint?.spouseName || guidedCopy.joint.spouseIncome;
+      const groupTitle = spouseStep && fieldLabels ? [person, title].filter(Boolean).join(' · ') : title;
+      const group = groups.get(groupId) ?? { title: groupTitle, steps: [] as Step[] };
       group.steps.push(step);
-      groups.set(subject, group);
+      groups.set(groupId, group);
     }
     const list = (steps: readonly Step[]) => <dl className='intake-review-answers'>
       {steps.map(step => {
         const spouseStep = step.startsWith('spouse-');
         const base = (spouseStep ? step.slice(7) : step).split(':')[0] as keyof typeof guidedCopy.questions;
         const question = base === 'home-costs' && guided?.qualifyingPerson === 'parent'
-          ? guidedCopy.parentHome : spouseStep && base in guidedCopy.spouseQuestions
-            ? guidedCopy.spouseQuestions[base as keyof typeof guidedCopy.spouseQuestions] : guidedCopy.questions[base];
+          ? fieldLabels?.parentHome ?? guidedCopy.parentHome
+          : fieldLabels?.fields[base] ?? (spouseStep && base in guidedCopy.spouseQuestions
+            ? guidedCopy.spouseQuestions[base as keyof typeof guidedCopy.spouseQuestions] : guidedCopy.questions[base]);
+        const evidence = answerEvidence(step);
         return <div key={step}>
           <dt>{question.replace('{year}', String(intake.taxYear))}</dt>
-          <dd>{answerValue(step)}</dd>
+          <dd>{evidence?.replacesMissing ? evidence.label : answerValue(step)}
+            {evidence && !evidence.replacesMissing && <span className='block text-sm text-muted-foreground'>{evidence.label}</span>}
+          </dd>
         </div>;
       })}
     </dl>;
@@ -200,7 +291,7 @@ function savedAnswerPresentation(intake: Pick<IntakeRecord, 'answers' | 'taxYear
       </IntakeDisclosure> : <div key={id}>{list(group.steps)}</div>)}</IntakeDisclosureGroup>;
   }
 
-  return { requirementTitle, fileTitle, personName, answerSubject, answerValue, answerSteps, householdSteps,
+  return { requirementTitle, fileTitle, personName, answerSubject, answerValue, answerEvidence, answerSteps, householdSteps,
     incomeSteps, householdSummary, incomeSummary, renderAnswerGroup };
 }
 
@@ -228,7 +319,7 @@ export function IntakeQuestionsDocuments({ intake, locale, collectionAvailable =
       <ul className='intake-review-detail grid min-w-0 gap-2'>{intake.documentReceipts!.map(file => <li key={file.versionId}
         data-review-file-version={file.versionId} className='grid gap-1 wrap-anywhere'>
         <strong>{fileTitle(file)}</strong><span className='text-sm text-muted-foreground'>
-          {review.fileParts[file.part]} · {review.received}</span>
+          {documentPartLabel(file.part, locale)} · {review.received}</span>
       </li>)}</ul>
     </IntakeDisclosure>}
   </section>;
@@ -312,13 +403,15 @@ export function IntakeQuestionsReview({ intake, locale, heading, disabled = fals
 
 /** The same saved answers and receipt titles are read-only in Staff Workspace. */
 export function IntakeSavedPackageSummary({ review, locale, showClientHint = true,
-  presentation = 'summary', sectionIdPrefix = 'intake-document' }: {
+  presentation = 'summary', sectionIdPrefix = 'intake-document', fieldLabels, separateJointIncome = false }: {
   review: IntakeReview; locale: 'en' | 'sw'; showClientHint?: boolean;
-  presentation?: 'summary' | 'document'; sectionIdPrefix?: string;
+  presentation?: 'summary' | 'document'; sectionIdPrefix?: string; fieldLabels?: SavedAnswerFieldLabels;
+  separateJointIncome?: boolean;
 }) {
-  const copy = intakeLabels[locale].Review;
+  const { Review: copy, Documents: documents } = intakeLabels[locale];
+  const separatePeople = presentation === 'document' && separateJointIncome;
   const { fileTitle, personName, householdSteps, incomeSteps, householdSummary, incomeSummary,
-    renderAnswerGroup } = savedAnswerPresentation(review, locale);
+    renderAnswerGroup } = savedAnswerPresentation(review, locale, review);
   const filesSummary = (review.files.length === 1 ? copy.oneFile : copy.fileCount).replace('{count}', String(review.files.length));
   const teamSummary = (review.questions.length === 1 ? copy.oneQuestion : copy.questionCount).replace('{count}', String(review.questions.length));
   function section(id: string, title: string, summary: string, icon: ReactNode, children: ReactNode) {
@@ -334,15 +427,24 @@ export function IntakeSavedPackageSummary({ review, locale, showClientHint = tru
   return (
       <div className={presentation === 'document' ? 'intake-document-sections' : 'intake-review-overview'}>
       {section('household', copy.household, householdSummary || copy.notAnswered, <House aria-hidden='true' size={20} />,
-        renderAnswerGroup(householdSteps, presentation))}
-      {section('income', copy.income, incomeSummary, <Wallet aria-hidden='true' size={20} />,
-        renderAnswerGroup(incomeSteps, presentation))}
+        renderAnswerGroup(householdSteps, presentation, fieldLabels))}
+      {separatePeople ? (['primary', 'spouse'] as const).map(person => {
+        const steps = incomeSteps.filter(step => step.startsWith('spouse-') === (person === 'spouse'));
+        return <Fragment key={person}>{section(`${person}-income`, documents.people[person], '', null,
+          steps.length > 0 ? renderAnswerGroup(steps, presentation, fieldLabels) : <p className='account-status'>{copy.notAnswered}</p>
+        )}</Fragment>;
+      }) : section('income', copy.income, incomeSummary, <Wallet aria-hidden='true' size={20} />,
+        renderAnswerGroup(incomeSteps, presentation, fieldLabels))}
       {section('files', copy.files, filesSummary, <FileText aria-hidden='true' size={20} />,
         review.files.length === 0 ? <p className='account-status'>{copy.noFiles}</p> : <ul className='grid min-w-0 gap-2'>
           {review.files.map(file => <li key={file.versionId} data-review-file-version={file.versionId}
             data-version-id={file.versionId} className='grid min-w-0 gap-1 wrap-anywhere'>
             <strong>{fileTitle(file)}</strong>
-            <span className='text-sm text-muted-foreground'>{copy.fileParts[file.part]} · {copy.received}
+            {separatePeople && <span className='text-sm text-muted-foreground'>
+              {documents.people[file.owner]} · {documents.uploadedBy} {documents.people[file.uploadedBy]}
+            </span>}
+            <span className='text-sm text-muted-foreground'>{review.draftFilesHash && file.kind === 'w2' && <>{intakeLabels[locale].Documents.formNumber.replace('{number}', String(file.formNumber))} · </>}
+              {review.draftFilesHash ? reviewFilePartLabel(file, review.files, locale) : documentPartLabel(file.part, locale)} · {copy.received}
               {file.contentType === 'application/pdf' ? ' · PDF' : ` · ${copy.photo}`}</span>
           </li>)}
         </ul>)}
@@ -368,10 +470,11 @@ export type IntakeReviewStepProps = {
   onDocuments: () => void;
   heading?: ReactNode;
   submissionMode?: boolean;
+  documentSnapshot?: IntakeDocumentSnapshot | null;
   practiceChecks?: { complete(signal: AbortSignal): Promise<void> };
 };
 
-type ReviewError = 'load' | 'changed' | 'unconfirmed' | 'rejected' | 'practice';
+type ReviewError = 'load' | 'changed' | 'unconfirmed' | 'rejected' | 'practice' | 'selection';
 
 function answerFingerprint(value: unknown): string {
   return JSON.stringify(value, (_key, entry: unknown) => {
@@ -388,6 +491,11 @@ function matchesConfirmation(confirmation: IntakeReviewConfirmation, intent: Int
     && confirmation.mode === 'local-rehearsal' && confirmation.caseStatus === 'DRAFT';
 }
 
+function reviewReadyForSend(review: IntakeReview) {
+  return review.gates.length === 5 && review.gates.every(gate => gate.status === 'ready')
+    && review.requirements.every(requirement => requirement.status === 'complete');
+}
+
 /** Every case, viewer and saved answer snapshot gets its own cancellable review. */
 export function IntakeReviewStep(props: IntakeReviewStepProps) {
   const identity = JSON.stringify([props.viewerUserId, props.intake.taxFilingCaseId, props.intake.revision,
@@ -395,7 +503,7 @@ export function IntakeReviewStep(props: IntakeReviewStepProps) {
   return <IntakeReviewContent key={identity} {...props} />;
 }
 
-function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onDocuments, heading, submissionMode = false, practiceChecks }: IntakeReviewStepProps) {
+function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onDocuments, heading, submissionMode = false, documentSnapshot, practiceChecks }: IntakeReviewStepProps) {
   const labels = intakeLabels[locale];
   const copy = labels.Review;
   const sendCopy = submissionMode ? labels.Submission : copy;
@@ -406,36 +514,53 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   const [reviewCurrent, setReviewCurrent] = useState(false);
   const [busy, setBusy] = useState<'read' | 'send' | 'practice' | null>('read');
   const [error, setError] = useState<ReviewError | null>(null);
-  const [confirmed, setConfirmed] = useState(false);
+  const [acknowledgedToken, setAcknowledgedToken] = useState<string | null>(null);
+  const [choosing, setChoosing] = useState<readonly string[] | null>(null);
+  const selectedVersions = useRef<readonly string[] | undefined>(undefined);
   const [intent, setIntent] = useState<IntakeReviewSendInput | null>(null);
   const retainedIntent = useRef<IntakeReviewSendInput | null>(null);
   const request = useRef<AbortController | null>(null);
   const generation = useRef(0);
+  const progressRequest = useRef<AbortController | null>(null);
+  const progressStopped = useRef(false);
+  const progressDeadline = useRef(0);
 
   const rememberIntent = useCallback((next: IntakeReviewSendInput | null) => {
     retainedIntent.current = next;
     setIntent(next);
   }, []);
 
-  const refresh = useCallback(async (completeChecks?: (signal: AbortSignal) => Promise<void>) => {
+  const refresh = useCallback(async (completeChecks?: (signal: AbortSignal) => Promise<void>, forChooser = false, progress = false) => {
     if (request.current) return;
+    if (progress && (progressStopped.current || document.visibilityState !== 'visible'
+      || Date.now() >= progressDeadline.current)) return;
+    if (!progress) {
+      progressStopped.current = false;
+      // A stopped worker must not create indefinite background reads. The
+      // existing manual Refresh starts another bounded observation period.
+      progressDeadline.current = Date.now() + 180_000;
+    }
     const controller = new AbortController();
     const epoch = ++generation.current;
     request.current = controller;
+    if (progress) progressRequest.current = controller;
     setBusy(completeChecks ? 'practice' : 'read');
     setReviewCurrent(false);
     setError(null);
-    setConfirmed(false);
     try {
       if (completeChecks) await completeChecks(controller.signal);
       controller.signal.throwIfAborted();
-      const next = await client.read({ taxFilingCaseId: caseId }, controller.signal);
+      const selectedVersionIds = forChooser ? undefined : selectedVersions.current;
+      const next = await client.read({ taxFilingCaseId: caseId, ...(selectedVersionIds && { selectedVersionIds }) }, controller.signal);
       controller.signal.throwIfAborted();
       if (generation.current !== epoch || request.current !== controller) return;
+      if (progress && (progressStopped.current || document.visibilityState !== 'visible')) return;
       if (next.viewerUserId !== viewerUserId || next.taxFilingCaseId !== caseId || next.revision !== revision
-        || answerFingerprint(next.answers) !== answersKey) {
+        || answerFingerprint(next.answers) !== answersKey || Boolean(next.draftFilesHash) !== Boolean(selectedVersionIds)
+        || selectedVersionIds && (next.files.length !== selectedVersionIds.length
+          || next.files.some((file, index) => file.versionId !== selectedVersionIds[index]))) {
         setReview(null);
-        setConfirmed(false);
+        setAcknowledgedToken(null);
         if (next.viewerUserId === viewerUserId && next.taxFilingCaseId === caseId) rememberIntent(null);
         setError('changed');
         return;
@@ -445,16 +570,21 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         || pending.reviewToken !== next.reviewToken)) rememberIntent(null);
       setReview(next);
       setReviewCurrent(true);
-      setConfirmed(false);
+      // Keep the checkbox only for the same ready package in this admission.
+      const readyToken = reviewReadyForSend(next) ? next.reviewToken : null;
+      setAcknowledgedToken(previous => previous === readyToken ? previous : null);
       if (retainedIntent.current) setError('unconfirmed');
     } catch (cause) {
       if (!controller.signal.aborted && generation.current === epoch) {
         // Keep only the last admitted display through a transport failure.
         // Explicit denial or invalid data still removes the previous snapshot.
         if (cause instanceof IntakeRequestError && cause.statusCode < 500) setReview(null);
-        setError(completeChecks ? 'practice' : 'load');
+        setAcknowledgedToken(null);
+        setError(completeChecks ? 'practice' : !forChooser && selectedVersions.current && cause instanceof IntakeRequestError
+          && cause.statusCode === 409 ? 'selection' : 'load');
       }
     } finally {
+      if (progressRequest.current === controller) progressRequest.current = null;
       if (generation.current === epoch && request.current === controller) {
         request.current = null;
         setBusy(null);
@@ -479,18 +609,42 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     };
   }, [cancelPending, refresh]);
 
-  const ready = Boolean(reviewCurrent && review && review.gates.length === 5 && review.gates.every(gate => gate.status === 'ready')
-    && review.requirements.every(requirement => requirement.status === 'complete'));
+  useEffect(() => {
+    const stopHiddenProgress = () => {
+      if (document.visibilityState === 'visible') return;
+      // The owning Account frame conceals and readmits private content. This
+      // component never resumes polling merely because a tab becomes visible.
+      progressStopped.current = true;
+      setAcknowledgedToken(null);
+      progressRequest.current?.abort();
+    };
+    document.addEventListener('visibilitychange', stopHiddenProgress);
+    return () => document.removeEventListener('visibilitychange', stopHiddenProgress);
+  }, []);
+
+  const ready = Boolean(choosing === null && reviewCurrent && review && reviewReadyForSend(review));
+  const confirmed = acknowledgedToken !== null && acknowledgedToken === review?.reviewToken;
   const currentConfirmation = review?.confirmation?.reviewToken === review?.reviewToken
     && review?.confirmation?.revision === review?.revision ? review?.confirmation : null;
+  useEffect(() => {
+    if (!reviewCurrent || !review || busy !== null || error !== null || intent !== null || choosing !== null
+      || currentConfirmation || review.files.length === 0 || progressStopped.current
+      || !review.gates.some(gate => gate.id === 'file-safety' && gate.status === 'pending')
+      || document.visibilityState !== 'visible') return;
+    const remaining = progressDeadline.current - Date.now();
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => { void refresh(undefined, false, true); }, Math.min(1500, remaining));
+    return () => clearTimeout(timer);
+  }, [busy, choosing, currentConfirmation, error, intent, refresh, review, reviewCurrent]);
   const retryMatches = Boolean(review && intent && intent.taxFilingCaseId === caseId
     && intent.expectedRevision === revision && intent.reviewToken === review.reviewToken);
 
   async function send(retry = false) {
-    if (request.current || !review || !ready || currentConfirmation) return;
+    if (request.current || document.visibilityState !== 'visible' || !review || !ready || currentConfirmation) return;
     const nextIntent = retry ? retainedIntent.current : !intent && confirmed ? Object.freeze({
       taxFilingCaseId: caseId, expectedRevision: review.revision, reviewToken: review.reviewToken,
       requestId: crypto.randomUUID(), confirmed: true as const,
+      ...(review.draftFilesHash && { selectedVersionIds: Object.freeze(review.files.map(file => file.versionId)) }),
     }) : null;
     if (!nextIntent || nextIntent.taxFilingCaseId !== caseId || nextIntent.expectedRevision !== revision
       || nextIntent.reviewToken !== review.reviewToken) return;
@@ -509,12 +663,12 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
       }
       setReview({ ...review, confirmation: result.confirmation });
       rememberIntent(null);
-      setConfirmed(false);
+      setAcknowledgedToken(null);
     } catch (cause) {
       if (!controller.signal.aborted && generation.current === epoch) {
         if (cause instanceof IntakeRequestError && cause.statusCode < 500) {
           rememberIntent(null);
-          setConfirmed(false);
+          setAcknowledgedToken(null);
           setReviewCurrent(false);
           setError('rejected');
         } else setError('unconfirmed');
@@ -528,15 +682,43 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
   }
 
   const answers = review?.answers ?? intake.answers;
-  const { requirementTitle } = savedAnswerPresentation({ ...intake, answers }, locale);
+  const { requirementTitle, fileTitle } = savedAnswerPresentation({ ...intake, answers }, locale);
+  const choices = choosing !== null && reviewCurrent && review && !review.draftFilesHash
+    ? getIntakeReviewFileChoices(review, documentSnapshot) : [];
+  const chosenIds = new Set(choosing);
+  const includedChoices = choices.filter(choice => choice.files.every(file => chosenIds.has(file.versionId)));
+  const includedIds = new Set(includedChoices.flatMap(choice => choice.files.map(file => file.versionId)));
+  const selectedFiles = review && includedIds.size > 0 ? orderSubmittedFiles(review.files.filter(file => includedIds.has(file.versionId))) : null;
+  const canApply = selectedFiles !== null && review?.requirements.every(requirement =>
+    includedChoices.some(choice => choice.requirementId === requirement.id));
+  function openChooser() {
+    if (request.current || retainedIntent.current) return;
+    setAcknowledgedToken(null);
+    setChoosing(selectedVersions.current ?? []);
+    if (!reviewCurrent || !review || selectedVersions.current) void refresh(undefined, true);
+  }
+  function applyFileSelection(ids: readonly string[] | undefined) {
+    if (request.current || retainedIntent.current) return;
+    setAcknowledgedToken(null);
+    selectedVersions.current = ids;
+    setChoosing(null);
+    setReview(null);
+    void refresh();
+  }
   const missing = review?.requirements.filter(requirement => requirement.status === 'missing') ?? [];
   const pendingGates = review?.gates.filter(gate => gate.status !== 'ready') ?? [];
   const completedGates = review?.gates.filter(gate => gate.status === 'ready') ?? [];
   const confirmationDate = review?.confirmation && new Intl.DateTimeFormat(locale === 'sw' ? 'sw-TZ' : 'en-US', {
     dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date(review.confirmation.sentAt));
-  const gateHelp = (gate: IntakeReview['gates'][number]) => gate.id === 'documents' && missing.length === 0
-    && !review?.questions.some(question => question.code === 'missing-answers') ? copy.waitingFileChecks : copy.gateHelp[gate.id];
+  function gateHelp(gate: IntakeReview['gates'][number]) {
+    if (gate.id !== 'documents' || missing.length > 0) return copy.gateHelp[gate.id];
+    if (gate.status === 'blocked' && review?.questions.some(question => question.code === 'joint-agreement')) {
+      return copy.questionCodes['joint-agreement'];
+    }
+    return review?.questions.some(question => question.code === 'missing-answers')
+      ? copy.gateHelp.documents : copy.waitingFileChecks;
+  }
 
 
   return <IntakeDisclosureGroup as='section' data-intake-review data-review-current={reviewCurrent} className='intake-review' aria-busy={busy !== null}>
@@ -547,23 +729,62 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
         <Pencil aria-hidden='true' size={16} />{copy.edit}
       </Button>
       <Button data-review-refresh variant='secondary' size='icon' aria-label={copy.refresh} title={copy.refresh}
-        aria-disabled={busy !== null} onClick={() => { if (busy === null) void refresh(); }}><RefreshCw aria-hidden='true' size={17} /></Button>
+        aria-disabled={busy !== null} onClick={() => { if (busy === null) void refresh(undefined, choosing !== null); }}><RefreshCw aria-hidden='true' size={17} /></Button>
     </div>
     </div>
     <div className='guided-intake-content' data-intake-scroll role='region' aria-labelledby='guided-intake-question'>
     <p className='account-status'>{sendCopy.practiceNotice}</p>
+    {submissionMode && documentSnapshot?.safety && choosing === null
+      && (review?.checklistVersion === 'guided-local-v3' && review.files.length > 0 || error === 'selection') && <div className='grid gap-2'>
+      {reviewCurrent && review?.draftFilesHash && <p role='status'>{labels.Submission.selectedFilesNotice}</p>}
+      <Button type='button' variant='secondary' data-review-choose-files disabled={busy !== null || intent !== null}
+        onClick={openChooser}>{labels.Submission.chooseFiles}</Button>
+    </div>}
+    {choosing !== null && <fieldset className='grid min-w-0 gap-2' disabled={busy !== null || intent !== null}>
+      <legend className='font-semibold'>{labels.Submission.chooseFiles}</legend>
+      <p className='account-status'>{labels.Submission.chooseFilesHint}</p>
+      {choices.map(choice => {
+        const first = choice.files[0];
+        return <label className='flex min-h-11 items-start gap-2 py-2' key={first.versionId}>
+          <input type='checkbox' data-review-file-choice={first.versionId}
+            checked={includedIds.has(first.versionId)} onChange={event => {
+              const checked = event.target.checked;
+              setChoosing(previous => {
+                const ids = new Set(previous);
+                for (const file of choice.files) {
+                  if (checked) ids.add(file.versionId);
+                  else ids.delete(file.versionId);
+                }
+                return [...ids];
+              });
+            }} />
+          <span className='grid gap-1 wrap-anywhere'>
+            <strong>{fileTitle(first)}{first.kind === 'w2' && <> · {labels.Documents.formNumber.replace('{number}', String(first.formNumber))}</>}</strong>
+            <span>{choice.files.map(file => reviewFilePartLabel(file, choice.files, locale)).join(' · ')}</span>
+          </span>
+        </label>;
+      })}
+      <div className='account-action-row'>
+        <Button type='button' data-review-apply-files disabled={!reviewCurrent || !canApply} onClick={() => {
+          if (selectedFiles && canApply) applyFileSelection(selectedFiles.map(file => file.versionId));
+        }}>{labels.Submission.reviewSelection}</Button>
+        <Button type='button' variant='secondary' data-review-all-files onClick={() => applyFileSelection(undefined)}>{labels.Submission.reviewAll}</Button>
+      </div>
+    </fieldset>}
     {!review && <div className='intake-review-placeholder' aria-hidden='true'>
       {[0, 1, 2, 3].map(row => <div key={row} className='intake-review-placeholder-row' />)}
     </div>}
-    {review && <>
-      {missing.length > 0 && <ul className='intake-review-missing' aria-label={copy.beforeSend}>
+    {review && choosing === null && <>
+      {missing.length > 0 && <section aria-labelledby='intake-review-missing-files'>
+      <h3 id='intake-review-missing-files'>{copy.filesStillNeeded}</h3>
+      <ul className='intake-review-missing' aria-labelledby='intake-review-missing-files'>
         {missing.map(requirement => <li key={requirement.id} data-review-missing={requirement.id}
           data-review-requirement={requirement.id} data-review-status={requirement.status}>
           <strong>{requirementTitle(requirement)}</strong><span>{copy.requirementStatus.missing}</span>
         </li>)}
-      </ul>}
+      </ul>
+      </section>}
       <div className='intake-review-layout'>
-      <IntakeSavedPackageSummary review={review} locale={locale} />
       <div className='intake-review-send-panel'>
       {(missing.length > 0 || pendingGates.length > 0) && <section className='intake-review-attention' aria-labelledby='intake-review-before-send'>
         <h3 id='intake-review-before-send'>{copy.beforeSend}</h3>
@@ -587,6 +808,7 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
           data-review-gate={gate.id} data-review-status={gate.status}>{copy.gates[gate.id]} · {copy.gateStatus.ready}</li>)}</ul>
       </IntakeDisclosure>}
       </div>
+      <IntakeSavedPackageSummary review={review} locale={locale} />
       </div>
       {review.confirmation && <section data-review-confirmation={review.confirmation.id} className='grid gap-2' role='status'>
         <h3 className='font-semibold'>{currentConfirmation ? sendCopy.confirmationTitle : sendCopy.previousConfirmation}</h3>
@@ -605,15 +827,17 @@ function IntakeReviewContent({ client, intake, viewerUserId, locale, onEdit, onD
     <footer className='intake-review-actions'>
         <div className='intake-review-confirmation-input'>
         <label className='flex min-h-11 items-center gap-2' htmlFor='intake-review-confirm'>
-          <input id='intake-review-confirm' data-review-confirm type='checkbox' checked={confirmed || Boolean(currentConfirmation)}
+          <input id='intake-review-confirm' data-review-confirm type='checkbox' checked={choosing === null && (confirmed || Boolean(currentConfirmation))}
             disabled={busy !== null || !ready || intent !== null || Boolean(currentConfirmation)}
-            aria-describedby='intake-review-confirm-hint' onChange={event => setConfirmed(event.target.checked)} />
+            aria-describedby='intake-review-confirm-hint'
+            onChange={event => setAcknowledgedToken(event.target.checked && ready && !request.current
+              && document.visibilityState === 'visible' ? review?.reviewToken ?? null : null)} />
           {copy.confirm}
         </label>
         </div>
         <div className='account-action-row'>
-        <Button data-review-documents variant='secondary' aria-label={copy.documents} disabled={busy !== null || intent !== null} onClick={onDocuments}>
-          <FileText aria-hidden='true' size={16} />{copy.documentsShort}
+        <Button data-review-documents variant='secondary' aria-label={copy.seeFileChecks} disabled={busy !== null || intent !== null} onClick={onDocuments}>
+          <FileText aria-hidden='true' size={16} />{copy.seeFileChecks}
         </Button>
         {intent ? <Button data-review-retry disabled={busy !== null || !ready || !retryMatches} onClick={() => void send(true)}>
           {busy === 'send' ? sendCopy.sending : copy.retry}

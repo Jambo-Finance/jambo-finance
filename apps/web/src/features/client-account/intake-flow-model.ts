@@ -19,6 +19,42 @@ export type PrimaryStep = BaseStep | `employer-name:${number}` | `business-name:
 export type JointStep = 'joint-spouse-name' | 'joint-agreement' | 'joint-marital-change'
   | 'joint-different-states' | 'joint-spouse-state' | 'joint-upload-choice';
 export type Step = PrimaryStep | JointStep | `spouse-${PrimaryStep}`;
+export type IntakePresentationGroup = Readonly<{ key: string; step: Step; steps: readonly Step[] }>;
+
+/** Presentation only: raw steps, applicability and saved answers remain unchanged. */
+export function intakePresentationGroups(steps: readonly Step[], grouped: boolean, earlyDocuments = false): readonly IntakePresentationGroup[] {
+  const groups = new Map<string, { key: string; step: Step; steps: Step[] }>();
+  for (const step of steps) {
+    const spouse = step.startsWith('spouse-') ? 'spouse-' : '';
+    const raw = spouse ? step.slice(7) : step;
+    const [base, index = '0'] = raw.split(':');
+    const key = !grouped ? step
+      : raw === 'filing' || raw === 'residence' ? 'filing'
+        : raw === 'dependents' || raw === 'dependent-count'
+          || earlyDocuments && (step === 'qualifying-person' || step === 'home-costs') ? 'dependents'
+          : base.startsWith('dependent-') ? `dependent:${index}`
+            : base.startsWith('business-') && base !== 'business-count' ? `${spouse}business:${index}`
+              : base.startsWith('form-1099-') ? `${spouse}form-1099:${index}` : step;
+    const group = groups.get(key);
+    if (group) group.steps.push(step);
+    else groups.set(key, { key, step, steps: [step] });
+  }
+  const ordered = [...groups.values()];
+  if (!grouped || !earlyDocuments) return ordered;
+  const incomeOverview = (step: Step) => ['wages', 'employer-count', 'business', 'business-count', 'forms-1099', 'forms-1099-count']
+    .includes(step.replace(/^spouse-/, '').split(':')[0]);
+  const incomeDetails = (group: IntakePresentationGroup) => group.steps.some(step => {
+    const base = step.replace(/^spouse-/, '').split(':')[0];
+    return base === 'employer-name' || base.startsWith('business-') && base !== 'business-count'
+      || base.startsWith('form-1099-');
+  });
+  const household = ordered.filter(group => !incomeDetails(group) && !group.steps.some(incomeOverview)
+    && group.step !== 'documents' && group.step !== 'review');
+  return [...household, { key: 'income-overview', step: 'wages', steps: steps.filter(incomeOverview) },
+    ...ordered.filter(group => group.step === 'documents'), ...ordered.filter(incomeDetails),
+    ...ordered.filter(group => group.step === 'review')];
+}
+
 export const jointFiling = z.enum(['single', 'headOfHousehold', 'marriedFilingJointly']);
 export const jointUploadChoice = z.enum(['primary', 'spouse', 'unsure']);
 export function isJointIntake(answers: IntakeAnswers): boolean {
@@ -134,7 +170,9 @@ function incomeSteps(answers: IntakeAnswers): Step[] {
     for (const [index, row] of answers.guided.forms1099?.entries() ?? []) {
       steps.push(`form-1099-type:${index}`, `form-1099-payer:${index}`);
       if (answers.guided.business === 'yes' && answers.guided.businesses?.length) steps.push(`form-1099-business:${index}`);
-      if (row.type === '1099-k') steps.push(`form-1099-purpose:${index}`);
+      if (row.type === '1099-k' || row.staffReadPrintedDetailsVersionId && (!row.type || row.type === 'unsure')) {
+        steps.push(`form-1099-purpose:${index}`);
+      }
     }
   }
   return steps;
@@ -176,7 +214,10 @@ export function answered(step: Step, answers: IntakeAnswers): boolean {
     case 'residence': return answers.residenceState !== null && stateCodes.has(answers.residenceState);
     case 'wages': return choice.safeParse(answers.guided?.wages).success;
     case 'employer-count': return sourceCount.safeParse(answers.guided?.employers?.length).success;
-    case 'employer-name': return businessActivity.safeParse(answers.guided?.employers?.[index]?.name).success;
+    case 'employer-name': {
+      const name = answers.guided?.employers?.[index]?.name;
+      return name === null || businessActivity.safeParse(name).success;
+    }
     case 'business': return choice.safeParse(answers.guided?.business).success;
     case 'business-count': return sourceCount.safeParse(answers.guided?.businesses?.length).success;
     case 'business-name': return businessActivity.safeParse(business?.name).success;
@@ -189,12 +230,25 @@ export function answered(step: Step, answers: IntakeAnswers): boolean {
     case 'business-vehicle-use': return choice.safeParse(business?.vehicleUse).success;
     case 'forms-1099': return choice.safeParse(answers.guided?.has1099Forms).success;
     case 'forms-1099-count': return sourceCount.safeParse(answers.guided?.forms1099?.length).success;
-    case 'form-1099-type': return form1099Type.safeParse(form1099?.type).success;
-    case 'form-1099-payer': return form1099?.payer === null || businessActivity.safeParse(form1099?.payer).success;
+    case 'form-1099-type': return Boolean(form1099?.staffReadPrintedDetailsVersionId) || form1099Type.safeParse(form1099?.type).success;
+    case 'form-1099-payer': return Boolean(form1099?.staffReadPrintedDetailsVersionId)
+      || form1099?.payer === null || businessActivity.safeParse(form1099?.payer).success;
     case 'form-1099-business': return form1099?.businessId === null || form1099?.businessId === 'unsure'
       || answers.guided?.business === 'yes' && !!answers.guided.businesses?.some(business => business.id === form1099?.businessId);
     case 'form-1099-purpose': return form1099Purpose.safeParse(form1099?.purpose).success;
     case 'documents':
     case 'review': return false;
   }
+}
+
+export function nextIntakeStep(step: Step, answers: IntakeAnswers, taxYear: number, collectsW2: boolean): Step | undefined {
+  const steps = intakeSteps(answers, taxYear);
+  const remaining = steps.slice(steps.indexOf(step) + 1);
+  if (collectsW2 && (step === 'wages' || step === 'spouse-wages')) {
+    const income = getGuidedIncome(answers, step === 'wages' ? 'primary' : 'spouse');
+    if (income.wages === 'yes' && income.employers?.length === 1 && income.employers[0].name === null) {
+      return remaining.find(candidate => !answered(candidate, answers));
+    }
+  }
+  return remaining[0];
 }

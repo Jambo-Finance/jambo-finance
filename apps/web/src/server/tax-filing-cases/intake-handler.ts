@@ -5,13 +5,14 @@ import type { IntakeErrorCode } from '../../features/client-account/intake-contr
 import { guidedIntakeMaximumBytes } from '../../features/client-account/intake-contracts';
 import { isSameOriginRequest, privateJson } from '../authentication/session-policy-handler';
 import { admitOwnIntake } from './intake-admission';
-import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnIntake, recordOwnIntakeUpload, reviewOwnGuidedIntake, saveOwnIntake, sendOwnGuidedIntake, upgradeOwnConfiguredIntakeVersions } from './intake';
+import { createOrResumeOwnIntake, listOwnIntakeDrafts, openOwnIntake, readOwnIntake, readOwnIntakeSubmissionReceipt, recordOwnIntakeUpload, reviewOwnGuidedIntake, saveOwnIntake, sendOwnGuidedIntake, upgradeOwnConfiguredIntakeVersions } from './intake';
 import { isQuestionsOnlyGuidedIntakeAdapter, mockIntakeDocuments, mockIntakeReview, type GuidedIntakeAdapter } from './intake-guided';
 import { readRequestBody } from './request';
 import type { LocalIntakeVersionsAdapter } from './intake-versions';
 
 const operations = { list: listOwnIntakeDrafts, admit: admitOwnIntake, open: openOwnIntake, read: readOwnIntake,
-  'create-or-resume': createOrResumeOwnIntake, 'upgrade-configured-versions': upgradeOwnConfiguredIntakeVersions, save: saveOwnIntake };
+  'create-or-resume': createOrResumeOwnIntake, 'upgrade-configured-versions': upgradeOwnConfiguredIntakeVersions,
+  'read-submission-receipt': readOwnIntakeSubmissionReceipt, save: saveOwnIntake };
 const conflictCodes: readonly IntakeErrorCode[] = ['INTAKE_SELECTION_REQUIRED', 'INTAKE_CHANGED', 'REQUEST_KEY_REUSED'];
 const failure = (code: IntakeErrorCode, status: number) => privateJson({ code }, status);
 
@@ -46,7 +47,7 @@ export function createIntakeRequestHandler(options: { origin: string; guided?: G
       const headers = new Headers(request.headers);
       const caseId = payload.input && typeof payload.input === 'object' && 'taxFilingCaseId' in payload.input
         ? (payload.input as { taxFilingCaseId?: unknown }).taxFilingCaseId : undefined;
-      if (typeof caseId === 'string' && options.suspendedGuidedCaseIds?.includes(caseId)) {
+      if (payload.operation !== 'read-submission-receipt' && typeof caseId === 'string' && options.suspendedGuidedCaseIds?.includes(caseId)) {
         await readOwnIntake(headers, { taxFilingCaseId: caseId }, {
           ...(options.guided ? { guided: options.guided } : {}), suspendedGuidedCaseIds: options.suspendedGuidedCaseIds,
         });

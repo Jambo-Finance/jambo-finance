@@ -1,5 +1,6 @@
-import { clientCaseConversationPath, clientCaseIntakePath, clientIntakePath, legacyClientIntakePath,
-  readClientCasePath, type ClientCasePath } from '../tax-filing-cases/client-routes';
+import { clientCaseConversationPath, clientCaseIntakePath, clientIntakePath, clientIntakeReceiptPath, clientW2IntakePath, legacyClientIntakePath,
+  readClientCasePath, readIntakeReceiptSelection, readW2Selection,
+  type ClientCasePath, type ClientIntakeReceiptPath, type ClientW2IntakePath } from '../tax-filing-cases/client-routes';
 import { isUuidV4 } from '../../lib/route-identifiers';
 
 export const defaultAuthenticationContinuation = '/dashboard';
@@ -14,7 +15,7 @@ export type AuthenticationContinuation = typeof authenticationDestinations[numbe
   | `/staff/work/conversations/${string}` | `/staff/work/general-support/${string}` | `/account/support/${string}`
   | `/staff/work/intake/${string}`
   | `/staff/work/intake/${string}/spouse-permission`
-  | ClientCasePath;
+  | ClientCasePath | ClientIntakeReceiptPath | ClientW2IntakePath;
 
 /** Accept only implemented protected pages, with no query, fragment or URL decoding. */
 export function authenticationContinuationForPathname(pathname: string): AuthenticationContinuation | null {
@@ -34,12 +35,19 @@ export function authenticationContinuationForPathname(pathname: string): Authent
     ? pathname as AuthenticationContinuation : null;
 }
 
-/** Only the Staff saved-submission view carries a selected record through sign-in. */
+/** Keep only an exact selection supported by the destination. */
 export function authenticationContinuationForLocation(
   pathname: string,
   parameters: Pick<URLSearchParams, 'getAll' | 'keys'>,
 ): AuthenticationContinuation | null {
   const destination = authenticationContinuationForPathname(pathname);
+  const caseRoute = readClientCasePath(pathname);
+  if (caseRoute?.page === 'intake') {
+    const receipt = readIntakeReceiptSelection(parameters);
+    if (receipt) return receipt.valid ? clientIntakeReceiptPath(caseRoute.caseId, receipt.receiptId) : null;
+    const selection = readW2Selection(parameters);
+    return selection ? clientW2IntakePath(caseRoute.caseId, selection) : destination;
+  }
   if (!destination || !/^\/staff\/work\/intake\/[^/]+$/.test(pathname)) return destination;
   if ([...parameters.keys()].some(key => key !== 'submissionId')) return null;
   const values = parameters.getAll('submissionId');
@@ -57,6 +65,16 @@ export function readAuthenticationContinuation(
   const destination = authenticationContinuationForPathname(values[0]);
   if (destination) return destination;
   // Match the canonical form without decoding or carrying any other query/hash.
+  const receipt = /^(\/dashboard\/tax-filing-cases\/([^/?#]+)\/intake)\?receiptId=([^/?&#]+)$/.exec(values[0]);
+  if (receipt?.[0] === values[0]) return clientIntakeReceiptPath(receipt[2], receipt[3]);
+  const w2 = values[0].indexOf('?w2=');
+  if (w2 >= 0) {
+    const pathname = values[0].slice(0, w2);
+    const caseRoute = readClientCasePath(pathname);
+    const parameters = new URLSearchParams([['w2', values[0].slice(w2 + 4)]]);
+    const selection = readW2Selection(parameters);
+    return caseRoute?.page === 'intake' && selection ? clientW2IntakePath(caseRoute.caseId, selection) : null;
+  }
   const submission = /^(\/staff\/work\/intake\/([^/?#]+))\?submissionId=([^/?&#]+)$/.exec(values[0]);
   return submission?.[0] === values[0] && isUuidV4(submission[2]) && isUuidV4(submission[3])
     ? values[0] as AuthenticationContinuation : null;

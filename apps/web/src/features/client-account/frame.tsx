@@ -2,13 +2,14 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { NextIntlClientProvider } from 'next-intl';
+import { useSearchParams } from 'next/navigation';
 import { Button } from '@/components/controls/button';
 import { Link, usePathname, useRouter } from '@/localization/navigation';
 import { AuthenticationFlowProvider } from '../authentication/flow-provider';
 import { AuthenticationContent } from '../authentication/authentication-flow';
 import { useSessionRedirect } from '../authentication/use-session-redirect';
 import { ReauthenticationDialog } from '../authentication/reauthentication-dialog';
-import { authenticationContinuationForPathname, defaultAuthenticationContinuation,
+import { authenticationContinuationForLocation, defaultAuthenticationContinuation,
   withAuthenticationContinuation, withClientRecovery } from '../authentication/continuation';
 import { clearClientRecovery, readAdmittedClientRecovery } from '../authentication/client-session-recovery';
 import { ClientDashboardSkeleton } from '../client-dashboard/dashboard';
@@ -18,7 +19,7 @@ import { ClientDashboardSessionLock, dashboardSessionRecovery } from '../client-
 import { CustomerSupportSkeleton } from '../general-support/customer-support-skeleton';
 import { ClientSessionLockButton, StaffSessionPanel } from '../staff-session/session-panel';
 import { ClientConversationSkeleton } from '../tax-filing-cases/client-conversation-skeleton';
-import { clientIntakePath, readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
+import { clientIntakePath, readClientCasePath, readClientIntakePath, readIntakeReceiptSelection } from '../tax-filing-cases/client-routes';
 import { useClientAccount } from './context';
 import { AccountOverviewSkeleton, IntakePageLoading } from './page-skeletons';
 import './account.css';
@@ -28,6 +29,12 @@ import '../authentication/screens.css';
 export function ClientAccountFrame({ children, intakePresentation }: { children: ReactNode; intakePresentation?: 'guided' | 'questions-only' }) {
   const { controller, state, labels, locale, navigationLabels, origin, authenticationMessages, intakeLabels } = useClientAccount();
   const router = useRouter(), pathname = usePathname();
+  const parameters = useSearchParams();
+  const selection = authenticationContinuationForLocation(pathname, parameters);
+  const caseRoute = readClientCasePath(pathname);
+  const receiptSelection = caseRoute?.page === 'intake' ? readIntakeReceiptSelection(parameters) : null;
+  const receiptPage = receiptSelection !== null;
+  const dedicatedIntakePage = receiptPage;
   const shell = useRef<HTMLDivElement>(null);
   const reopen = useRef<HTMLButtonElement>(null);
   const main = useRef<HTMLElement>(null);
@@ -112,15 +119,16 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const supportPage = pathname === '/account/support' || supportTicketPage;
   const conversationPage = readClientCasePath(pathname)?.page === 'conversation';
   const conversationDetail = conversationPage || supportTicketPage;
-  const intakeCaseMismatch = intakeRoute?.caseId != null && (intake.phase === 'selecting'
+  const intakeCaseMismatch = !dedicatedIntakePage && intakeRoute?.caseId != null && (intake.phase === 'selecting'
     || intake.phase === 'editing' && intake.intake?.taxFilingCaseId !== intakeRoute.caseId);
-  const loadingIntake = active && intakePage && (intake.phase === 'concealed' || intake.phase === 'summary'
+  const loadingIntake = active && intakePage && !dedicatedIntakePage && (intake.phase === 'concealed' || intake.phase === 'summary'
     || intake.phase === 'checking' || intakeCaseMismatch || (intake.phase === 'selecting' && intake.busy));
   const loadingDashboard = dashboardPage && (checkingAccess || active && (intake.phase === 'concealed' || intake.phase === 'checking'));
   const dashboardProfile = active && dashboardPage && !loadingDashboard ? state.profile : null;
   const reserveContentHeight = checkingAccess || loadingIntake || loadingDashboard;
-  const guidedIntake = intakePage && (intakePresentation === 'guided' || intakePresentation === 'questions-only'
+  const guidedIntake = intakePage && !dedicatedIntakePage && (intakePresentation === 'guided' || intakePresentation === 'questions-only'
     || intake.intake?.questionnaireMode === 'questions-only');
+  const toolbarInNavigation = guidedIntake && showSessionToolbar;
   // Keep structural row counts for skeleton geometry. Concealment removes
   // protected fields and actions from the document during readmission.
   if (dashboardProfile && intake.phase === 'summary' && lastDashboardRows !== intake.drafts.length) {
@@ -134,16 +142,21 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   const showPageHeading = (active || checkingAccess || Boolean(accessProblem)) && (overviewPage || intakePage);
   const dialog = state.reauthenticationMode === 'dialog' && reauthenticationKey !== null;
   const signInPath = '/sign-in?notice=session-ended';
-  const fullSignInHref = dashboardPage ? withAuthenticationContinuation(signInPath, defaultAuthenticationContinuation)
+  const selectedIntakeDestination = dedicatedIntakePage ? selection ?? undefined : undefined;
+  const fullSignInHref = dedicatedIntakePage ? withAuthenticationContinuation(signInPath, selectedIntakeDestination ?? defaultAuthenticationContinuation)
+    : dashboardPage ? withAuthenticationContinuation(signInPath, defaultAuthenticationContinuation)
     : withClientRecovery(signInPath);
-  const rememberRecovery = useCallback(() => controller.rememberRecovery(pathname), [controller, pathname]);
+  const selectedW2 = selection?.includes('?w2=') ? selection : undefined;
+  const rememberRecovery = useCallback(() => {
+    if (!dedicatedIntakePage) controller.rememberRecovery(pathname, selectedW2);
+  }, [controller, pathname, dedicatedIntakePage, selectedW2]);
   const newCaseSignInHref = useCallback(() => {
     // A fresh protected link has no earlier viewer to recover. The Case still
     // checks current participation after the new sign-in.
-    if (!conversationPage || controller.hasPriorAdmission(pathname)) return null;
-    const destination = authenticationContinuationForPathname(pathname);
-    return destination ? withAuthenticationContinuation(signInPath, destination) : null;
-  }, [controller, conversationPage, pathname, signInPath]);
+    if (dedicatedIntakePage && !selectedIntakeDestination) return fullSignInHref;
+    if (!(conversationPage || selectedW2 || selectedIntakeDestination) || controller.hasPriorAdmission(pathname)) return null;
+    return selection ? withAuthenticationContinuation(signInPath, selection) : null;
+  }, [controller, conversationPage, fullSignInHref, dedicatedIntakePage, selectedIntakeDestination, selectedW2, selection, pathname, signInPath]);
   const sessionEndedHref = useCallback(() => {
     const destination = newCaseSignInHref();
     if (destination) return destination;
@@ -156,7 +169,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
     else controller.reauthenticate('dialog');
   }, [controller, newCaseSignInHref, router]);
   useSessionRedirect({ controller: controller.session, disabled: signingOut || reauthenticationKey !== null || recoveringDashboard,
-    onReauthenticate: reauthenticateSession, sessionEndedHref });
+    onReauthenticate: reauthenticateSession, sessionEndedHref, continuation: selection });
 
   useEffect(() => {
     if (dialog && !state.reauthenticationOpen) reopen.current?.focus();
@@ -175,9 +188,11 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   }, [pathname, router, state.recoveryFallback]);
 
   useLayoutEffect(() => {
-    controller.setRecoveryPathname(pathname);
-    controller.setIntakeView(dashboardPage ? 'dashboard' : intakePage ? 'intake' : null, intakeRoute?.caseId);
-  }, [controller, dashboardPage, intakePage, intakeRoute?.caseId, pathname]);
+    // Requested pages and saved receipts have their own Case admission.
+    controller.setRecoveryPathname(dedicatedIntakePage ? defaultAuthenticationContinuation : pathname);
+    controller.setIntakeView(dashboardPage ? 'dashboard' : intakePage && !dedicatedIntakePage ? 'intake' : null,
+      dedicatedIntakePage ? null : intakeRoute?.caseId);
+  }, [controller, dashboardPage, intakePage, intakeRoute?.caseId, pathname, dedicatedIntakePage]);
 
   useLayoutEffect(() => {
     const frame = shell.current;
@@ -222,7 +237,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
       const pageStyle = getComputedStyle(page);
       const padding = Number.parseFloat(pageStyle.paddingBlockStart) + Number.parseFloat(pageStyle.paddingBlockEnd);
-      const toolbarHeight = toolbar?.getClientRects().length ? toolbar.getBoundingClientRect().height
+      const toolbarHeight = toolbar?.getClientRects().length && !masthead.contains(toolbar) ? toolbar.getBoundingClientRect().height
         + Number.parseFloat(getComputedStyle(toolbar).marginBlockEnd) : 0;
       const room = height - masthead.getBoundingClientRect().height - toolbarHeight - padding;
       const scene = page.querySelector('.guided-intake-scene');
@@ -273,7 +288,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       frame.style.removeProperty('--account-viewport-top');
       frame.style.removeProperty('--intake-scene-room');
     };
-  }, [conversationDetail, conversationPage, intakePage, showSessionToolbar]);
+  }, [conversationDetail, conversationPage, intakePage, showSessionToolbar, toolbarInNavigation]);
 
   useEffect(() => {
     const protectFocus = () => {
@@ -326,6 +341,12 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   function confirmLeaving() {
     return !intake.hasUnsavedWork || window.confirm(intakeLabels.leaveWarning);
   }
+  function confirmDashboardNavigation() {
+    if (intake.pendingOperation) return window.confirm(intakeLabels.saveUnconfirmed);
+    if (!confirmLeaving()) return false;
+    controller.intake.discardUnsavedAnswers();
+    return true;
+  }
   function reauthenticate() {
     controller.reauthenticate();
   }
@@ -335,33 +356,33 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
   }
   const skeletonPage = dashboardPage ? 'dashboard' : intakePage ? 'intake' : supportTicketPage ? 'support-ticket'
     : supportPage ? 'support' : conversationPage ? 'conversation' : 'overview';
+  const sessionPanel = showSessionToolbar ? <div ref={sessionToolbar} className='account-session' hidden={recoveringDashboard}>
+    <div hidden={Boolean(sessionProblem)}>
+      <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticateSession}
+        checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight}
+        lockInConversation={conversationPage} />
+    </div>
+  </div> : null;
 
   return <div ref={shell} className='client-account' data-dashboard-recovery={recoveringDashboard || undefined}
     data-guided-intake={guidedIntake || undefined} data-intake-placeholder={guidedIntake && reserveContentHeight || undefined}
     data-conversation-detail={conversationDetail || undefined} data-case-conversation={conversationPage || undefined}>
     <a className='account-skip' href='#account-content'>{dashboardPage ? dashboard.skipToContent : labels.skipToContent}</a>
     <ClientAccountNavigation locale={locale} labels={dashboard.navigation} preferences={navigationLabels}
-      beforeNavigate={confirmLeaving} />
+      beforeNavigate={confirmLeaving} beforeDashboardNavigate={intakePage ? confirmDashboardNavigation : undefined}
+      localeDestination={dedicatedIntakePage ? selectedIntakeDestination ?? defaultAuthenticationContinuation : selectedW2}
+      sessionToolbar={toolbarInNavigation ? sessionPanel : undefined} />
     <main ref={main} id='account-content' tabIndex={-1} className='account-main' data-dashboard={dashboardPage || undefined}
       data-dashboard-recovery={recoveringDashboard || undefined}>
-      {showSessionToolbar && <div ref={sessionToolbar} className='account-session' hidden={recoveringDashboard}>
-        <div hidden={Boolean(sessionProblem)}>
-          <StaffSessionPanel controller={controller.session} labels={labels.session} onReauthenticate={reauthenticateSession}
-            checkOnWindowFocus={!dashboardPage} onActivity={recordActivity} clientToolbar accessPending={reserveContentHeight}
-            lockInConversation={conversationPage} />
-        </div>
-      </div>}
+      {!toolbarInNavigation && sessionPanel}
       <p role='status' className='sr-only'>{checkingAccess ? labels.access.checking : (loadingIntake || loadingDashboard) ? intakeLabels.loading : ''}</p>
       {showPageHeading && <>
-        {intakePage && <Link href='/dashboard' className='account-back-link' onNavigate={event => {
-          if (intake.pendingOperation) {
-            if (!window.confirm(intakeLabels.saveUnconfirmed)) event.preventDefault();
-          } else if (!confirmLeaving()) event.preventDefault();
-          else controller.intake.discardUnsavedAnswers();
+        {intakePage && <Link href='/dashboard' className='account-back-link max-[42rem]:hidden!' onNavigate={event => {
+          if (!confirmDashboardNavigation()) event.preventDefault();
         }}>{dashboard.navigation.backToDashboard}</Link>}
         <header className='account-heading'>
-          <h1>{intakePage ? intakeLabels.title : labels.title}</h1>
-          <p>{intakePage ? intakeLabels.description : labels.description}</p>
+          <h1>{receiptPage ? dashboard.caseView.submissionReceipt : intakePage ? intakeLabels.title : labels.title}</h1>
+          {!dedicatedIntakePage && <p>{intakePage ? intakeLabels.description : labels.description}</p>}
         </header>
       </>}
       {recoveringDashboard ? <ClientDashboardSessionLock session={session} labels={dashboard} sessionLabels={labels.session}
@@ -388,7 +409,9 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
             <AuthenticationContent locale={locale} messages={authenticationMessages} />
           </NextIntlClientProvider>
         </AuthenticationFlowProvider>
-      </section> : active || checkingAccess ? <div key={intakePage ? clientIntakePath : pathname} ref={content} className='account-content'
+      </section> : active || checkingAccess ? <div
+        key={dedicatedIntakePage ? selectedIntakeDestination ?? `${pathname}:invalid-selection` : intakePage ? clientIntakePath : pathname}
+        ref={content} className='account-content'
         aria-busy={reserveContentHeight} data-reserve-height={reserveContentHeight || undefined}
         data-conversation-slot={conversationDetail || undefined}>
         {dashboardProfile && <ClientStaffWorkspaceLink
@@ -430,7 +453,7 @@ export function ClientAccountFrame({ children, intakePresentation }: { children:
       onClose={() => controller.closeReauthentication()} onExit={() => { rememberRecovery(); controller.closeReauthentication(); }}
       onSuspend={() => controller.session.conceal()}
       onAuthenticated={async status => {
-        const result = await controller.resumeAfterReauthentication(status, pathname);
+        const result = await controller.resumeAfterReauthentication(status, dedicatedIntakePage ? undefined : pathname);
         if (result === 'account-changed' || result === 'dashboard') {
           window.location.assign(`/${locale}${defaultAuthenticationContinuation}`);
         }

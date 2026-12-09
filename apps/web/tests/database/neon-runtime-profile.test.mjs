@@ -3,7 +3,9 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import test, { describe, before } from 'node:test';
 import { URL, fileURLToPath } from 'node:url';
-import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile } from '../../scripts/neon-runtime-profile.mjs';
+import { buildNeonRuntimeGrantStatements, getNeonRuntimeProfile,
+  buildNeonDocumentGrantStatements, getNeonDocumentProfile } from '../../scripts/neon-runtime-profile.mjs';
+import { buildGeneralSupportMailGrantStatements, buildPgBossQueueGrantStatements } from '../../scripts/general-support-mail-permissions.mjs';
 import { readNeonEffectivePrivileges, readPortableNeonSchema } from '../../scripts/preflight-neon-founders.mjs';
 import {
   assertDisposableCaseDatabaseClosed,
@@ -283,6 +285,134 @@ describe('Intake runtime profile', () => {
       assert.throws(() => normal.tables.find(row => row.table === intakeNames[0]).update.push('created_at'), TypeError);
       assert.throws(() => normal.tables.push({ table: 'forged' }), TypeError);
     }
+  });
+});
+
+describe('runtime profile cannot render injected roles or enable unreviewed document permissions', () => {
+  const role = 'fixture_document_runtime';
+  const safetyPrefix = 'tax_filing_case_document_';
+  const preparationPrefix = 'tax_filing_preparation_';
+  const revocation = ['revoked_at', 'revoked_by_user_id', 'revocation_reason'];
+  const byName = (profile, name) => profile.tables.find(row => row.table === name);
+
+  test('document capabilities are explicit, frozen and cannot broaden earlier runtime options', () => {
+    const options = { intake: true, guidedQuestions: true, staffWorkspace: true, intakeSubmissions: true,
+      intakeSpousePermissions: true, passkeyManagement: true, pendingSetupCancellation: true };
+    const priorProfile = JSON.stringify(getNeonRuntimeProfile(options));
+    const priorGrants = JSON.stringify(buildNeonRuntimeGrantStatements(role, options));
+    for (const profile of ['web', 'processor', 'operator']) {
+      const selected = getNeonDocumentProfile(profile);
+      assert.equal(selected.additive, true);
+      assert.equal(selected.profile, profile);
+      assert.equal(new Set(selected.tables.map(row => row.table)).size, selected.tables.length);
+      assert.ok(selected.tables.every(row => row.delete === false));
+      assert.throws(() => selected.tables.push({ table: 'injected' }), TypeError);
+      assert.throws(() => selected.tables[0].update.push('id'), TypeError);
+      for (const statement of buildNeonDocumentGrantStatements(role, profile)) {
+        assert.doesNotMatch(statement, /\b(?:DELETE|TRUNCATE|REFERENCES|TRIGGER|MAINTAIN|GRANT OPTION|CREATE|ALTER|ROLE)\b/);
+        assert.doesNotMatch(statement, /"(?:drizzle|account|session|passkey|mail_delivery|audit_event)"/);
+      }
+    }
+    assert.equal(JSON.stringify(getNeonRuntimeProfile(options)), priorProfile);
+    assert.equal(JSON.stringify(buildNeonRuntimeGrantStatements(role, options)), priorGrants);
+    assert.ok(!getNeonRuntimeProfile(options).tables.some(row => row.table.startsWith(safetyPrefix)
+      || row.table.startsWith(preparationPrefix)));
+    assert.throws(() => getNeonRuntimeProfile({ documentSafety: true }), /INVALID_RUNTIME_PROFILE_OPTIONS/);
+    for (const profile of ['', 'worker', null, {}, ['web']]) {
+      assert.throws(() => getNeonDocumentProfile(profile), /INVALID_DOCUMENT_RUNTIME_PROFILE/);
+      assert.throws(() => buildNeonDocumentGrantStatements(role, profile), /INVALID_DOCUMENT_RUNTIME_PROFILE/);
+    }
+    for (const invalidRole of ['', 'Role', 'runtime;GRANT ALL', 'x'.repeat(64), null]) {
+      assert.throws(() => buildNeonDocumentGrantStatements(invalidRole), /INVALID_RUNTIME_ROLE_IDENTIFIER/);
+      assert.throws(() => buildPgBossQueueGrantStatements(invalidRole), /INVALID_QUEUE_ROLE_IDENTIFIER/);
+    }
+  });
+
+  test('web upload and facts writes cannot administer grants or mutate retained safety history', () => {
+    const profile = getNeonDocumentProfile('web');
+    assert.equal(profile.tables.filter(row => row.table.startsWith(safetyPrefix)).length, 5);
+    assert.equal(profile.tables.filter(row => row.table.startsWith(preparationPrefix)).length, 8);
+    assert.deepEqual(profile.tables.filter(row => row.insert).map(row => row.table), [
+      `${safetyPrefix}version`, `${safetyPrefix}current`, `${preparationPrefix}fact_review`,
+    ]);
+    assert.deepEqual(profile.tables.filter(row => row.update.length).map(row => [row.table, row.update]), [
+      [`${safetyPrefix}current`, ['version_id', 'revision', 'updated_at']],
+      ['tax_filing_case', ['updated_at']], ['general_support_staff_access', ['updated_at']],
+    ]);
+    for (const name of [`${safetyPrefix}version`, `${safetyPrefix}processing_attempt`, `${safetyPrefix}processing_result`,
+      `${safetyPrefix}preview_grant`, `${preparationPrefix}fact_review`, `${preparationPrefix}fact_review_grant`]) {
+      assert.deepEqual(byName(profile, name).update, []);
+    }
+    assert.equal(byName(profile, `${safetyPrefix}preview_grant`).insert, false);
+    assert.equal(byName(profile, `${preparationPrefix}fact_review_grant`).insert, false);
+    assert.equal(byName(profile, `${preparationPrefix}worker`).insert, false);
+    assert.equal(profile.queue, 'producer');
+    assert.deepEqual(buildNeonDocumentGrantStatements(role, 'web').slice(-3), buildPgBossQueueGrantStatements(role, 'producer'));
+  });
+
+  test('processor can append exact attempts and results and reconcile jobs without Auth or pointer writes', () => {
+    const profile = getNeonDocumentProfile('processor');
+    assert.deepEqual(profile.tables.map(row => row.table), ['tax_filing_case', `${safetyPrefix}version`,
+      `${safetyPrefix}current`, `${safetyPrefix}processing_attempt`, `${safetyPrefix}processing_result`]);
+    assert.deepEqual(profile.tables.filter(row => row.insert).map(row => row.table), [
+      `${safetyPrefix}processing_attempt`, `${safetyPrefix}processing_result`,
+    ]);
+    assert.deepEqual(profile.tables.filter(row => row.update.length).map(row => [row.table, row.update]), [
+      ['tax_filing_case', ['updated_at']],
+    ]);
+    assert.deepEqual(buildNeonDocumentGrantStatements(role, 'processor').slice(-3), buildPgBossQueueGrantStatements(role, 'producer'));
+  });
+
+  test('setup operator inserts bounded authority records and can only revoke grants or end enrollment and assignment', () => {
+    const profile = getNeonDocumentProfile('operator');
+    for (const name of [`${safetyPrefix}preview_grant`, `${preparationPrefix}fact_review_grant`, 'tax_filing_case_intake_review_grant']) {
+      const row = byName(profile, name);
+      assert.ok(Array.isArray(row.insert));
+      assert.deepEqual(row.update, revocation);
+      assert.ok(!row.update.some(column => ['id', 'user_id', 'reviewer_user_id', 'membership_revision',
+        'version_id', 'case_id', 'expires_at', 'can_record', 'can_correct', 'can_approve'].includes(column)));
+    }
+    assert.deepEqual(byName(profile, `${preparationPrefix}worker`).update, ['revoked_at']);
+    assert.deepEqual(byName(profile, `${preparationPrefix}pickup`).update, ['ended_at']);
+    assert.ok(Array.isArray(byName(profile, `${preparationPrefix}access_review`).insert));
+    assert.ok(Array.isArray(byName(profile, `${preparationPrefix}case`).insert));
+    for (const name of [`${safetyPrefix}version`, `${safetyPrefix}current`, `${safetyPrefix}processing_attempt`,
+      `${safetyPrefix}processing_result`, `${preparationPrefix}fact_review`, `${preparationPrefix}action`]) {
+      assert.equal(byName(profile, name).insert, false);
+      assert.deepEqual(byName(profile, name).update, []);
+    }
+    assert.deepEqual(byName(profile, 'user').select, ['id', 'email_verified']);
+    assert.deepEqual(byName(profile, 'staff_workspace_membership').update, ['updated_at']);
+    assert.equal(profile.queue, null);
+    assert.ok(buildNeonDocumentGrantStatements(role, 'operator').every(statement => !statement.includes('application_jobs')));
+  });
+
+  test('document producer uses exactly the owning thirteen job columns including heartbeat and no queue administration', () => {
+    const grants = buildPgBossQueueGrantStatements(role, 'producer');
+    assert.deepEqual(grants, [
+      `GRANT USAGE ON SCHEMA "application_jobs" TO "${role}"`,
+      `GRANT INSERT ("id", "name", "data", "policy", "retry_limit", "retry_delay", "retry_backoff", "retry_delay_max", "expire_seconds", "heartbeat_seconds", "deletion_seconds", "keep_until", "start_after")
+      ON TABLE "application_jobs"."job" TO "${role}"`,
+      `GRANT SELECT ON TABLE "application_jobs"."job" TO "${role}"`,
+    ]);
+    assert.ok(grants.every(statement => !/UPDATE|DELETE|ALL TABLES|CREATE|"public"|"queue"/.test(statement)));
+  });
+
+  test('queue-only worker reuses released PgBoss rights without Mail or Auth permissions and leaves Mail defaults intact', () => {
+    const queue = buildPgBossQueueGrantStatements(role, 'worker');
+    assert.ok(queue.every(statement => statement.includes('"application_jobs"') && !statement.includes('"public"')));
+    for (const staffDelivery of [false, true]) {
+      const mail = buildGeneralSupportMailGrantStatements(role, 'worker', { staffDelivery });
+      assert.deepEqual(mail.filter(statement => statement.includes('ON TABLE "application_jobs"')
+        || statement.includes('ON ALL TABLES IN SCHEMA "application_jobs"')), queue.slice(1));
+      assert.ok(mail.some(statement => statement.includes('"public"."mail_delivery"')));
+    }
+    const oldWeb = buildGeneralSupportMailGrantStatements(role, 'web');
+    assert.ok(oldWeb.includes(`GRANT INSERT ("id", "name", "data", "policy", "retry_limit", "retry_delay", "retry_backoff", "retry_delay_max", "expire_seconds", "deletion_seconds", "keep_until", "start_after", "priority") ON TABLE "application_jobs"."job" TO "${role}"`));
+    const oldOperator = buildGeneralSupportMailGrantStatements(role, 'operator');
+    assert.ok(oldOperator.includes(`GRANT INSERT ("id", "name", "data", "policy", "retry_limit", "retry_delay", "retry_backoff", "retry_delay_max", "expire_seconds", "deletion_seconds", "keep_until", "start_after") ON TABLE "application_jobs"."job" TO "${role}"`));
+    assert.ok([...oldWeb, ...oldOperator].every(statement => !statement.includes('heartbeat_seconds')));
+    assert.throws(() => buildPgBossQueueGrantStatements(role, 'operator'), /INVALID_QUEUE_RUNTIME_PROFILE/);
   });
 });
 

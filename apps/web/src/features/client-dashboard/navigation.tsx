@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Logo } from '@/components/branding/logo';
 import { Button } from '@/components/controls/button';
 import { LanguageSelector } from '@/components/navigation/language-selector';
@@ -13,11 +13,15 @@ import { readClientCasePath, readClientIntakePath } from '../tax-filing-cases/cl
 import type { DashboardLabels } from './labels';
 import './navigation.css';
 
-export function ClientAccountNavigation({ locale, labels, preferences, beforeNavigate }: {
+export function ClientAccountNavigation({ locale, labels, preferences, beforeNavigate, beforeDashboardNavigate,
+  localeDestination, sessionToolbar }: {
   locale: Locale;
   labels: DashboardLabels['navigation'];
   preferences: { home: string; language: string; toNight: string; toDay: string };
   beforeNavigate: () => boolean;
+  beforeDashboardNavigate?: () => boolean;
+  localeDestination?: string;
+  sessionToolbar?: ReactNode;
 }) {
   const pathname = usePathname();
   const filing = readClientIntakePath(pathname) !== null || readClientCasePath(pathname) !== null;
@@ -30,20 +34,27 @@ export function ClientAccountNavigation({ locale, labels, preferences, beforeNav
     { href: '/about', label: labels.about },
     { href: '/blog', label: labels.blog },
   ];
+  const navigation = <nav className='client-account-navigation' aria-label={labels.label}>
+    {links.map(({ href, label }) => <Link key={href} href={href} prefetch={false}
+      aria-current={pathname === href ? 'page' : section === href ? 'location' : undefined}
+      onNavigate={event => {
+        const confirm = href === '/dashboard' ? beforeDashboardNavigate ?? beforeNavigate : beforeNavigate;
+        if (pathname !== href && !confirm()) event.preventDefault();
+      }}>
+      {label}
+    </Link>)}
+  </nav>;
 
   return <header className='account-masthead'>
     <div className='account-masthead-inner client-account-masthead-inner'>
       <Logo locale={locale} homeLabel={preferences.home} />
-      <nav className='client-account-navigation' aria-label={labels.label}>
-        {links.map(({ href, label }) => <Link key={href} href={href} prefetch={false}
-          aria-current={pathname === href ? 'page' : section === href ? 'location' : undefined}
-          onNavigate={event => { if (pathname !== href && !beforeNavigate()) event.preventDefault(); }}>
-          {label}
-        </Link>)}
-      </nav>
+      {sessionToolbar ? <div className='client-account-navigation-row'>
+        {navigation}
+        <div className='client-account-navigation-session' data-intake-session-in-navigation>{sessionToolbar}</div>
+      </div> : navigation}
       <div className='account-preferences'>
         <LanguageSelector currentLocale={locale} label={preferences.language} className='account-locale-select'
-          beforeChange={beforeNavigate} />
+          beforeChange={beforeNavigate} destination={localeDestination} />
         <ThemeSwitch labels={preferences} className='account-theme-button' />
       </div>
     </div>

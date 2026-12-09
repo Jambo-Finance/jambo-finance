@@ -1,11 +1,11 @@
-import { authenticationContinuationForPathname, defaultAuthenticationContinuation, type AuthenticationContinuation } from './continuation';
+import { authenticationContinuationForPathname, defaultAuthenticationContinuation, readAuthenticationContinuation, type AuthenticationContinuation } from './continuation';
 import { isUuidV4 } from '../../lib/route-identifiers';
 import { readClientCasePath, readClientIntakePath } from '../tax-filing-cases/client-routes';
 
 const key = 'jambo-finance:client-session-recovery';
 const lifetimeMs = 15 * 60 * 1000;
 
-type Target = { pathname: string; viewerUserId: string; draftId?: string };
+type Target = { pathname: string; viewerUserId: string; draftId?: string; selectedDestination?: AuthenticationContinuation };
 export type ClientSessionRecovery = Readonly<Target & {
   pathname: AuthenticationContinuation;
   expiresAt: number;
@@ -28,6 +28,11 @@ function normalizeDraft(pathname: string, draftId: unknown): string | undefined 
   return intake.caseId && intake.caseId !== id ? null : id;
 }
 
+function selectedW2Destination(pathname: string, value: unknown): AuthenticationContinuation | undefined {
+  if (typeof value !== 'string' || !value.startsWith(`${pathname}?w2=`)) return undefined;
+  return readAuthenticationContinuation(new URLSearchParams([['next', value]])) ?? undefined;
+}
+
 function read(): ClientSessionRecovery | null {
   try {
     const raw = window.sessionStorage.getItem(key);
@@ -42,7 +47,9 @@ function read(): ClientSessionRecovery | null {
       || value.expiresAt <= Date.now() || value.expiresAt > Date.now() + lifetimeMs) {
       window.sessionStorage.removeItem(key); return null;
     }
-    return { pathname, draftId, viewerUserId: value.viewerUserId, expiresAt: value.expiresAt, state: value.state };
+    const selectedDestination = selectedW2Destination(pathname, value.selectedDestination);
+    return { pathname, draftId, ...(selectedDestination && { selectedDestination }),
+      viewerUserId: value.viewerUserId, expiresAt: value.expiresAt, state: value.state };
   } catch { return null; }
 }
 
@@ -63,14 +70,15 @@ export function rememberClientRecovery(target: Target | null): boolean {
     || !target.viewerUserId.trim() || target.viewerUserId.length > 256) {
     write(null); return false;
   }
-  return write({ pathname, viewerUserId: target.viewerUserId, draftId,
+  const selectedDestination = selectedW2Destination(pathname, target.selectedDestination);
+  return write({ pathname, viewerUserId: target.viewerUserId, draftId, ...(selectedDestination && { selectedDestination }),
     expiresAt: Date.now() + lifetimeMs, state: 'pending' });
 }
 
 export function completeClientRecovery(viewerUserId: string | undefined): AuthenticationContinuation {
   const intent = read();
   if (intent?.state === 'pending' && intent.viewerUserId === viewerUserId && write({ ...intent, state: 'admitted' })) {
-    return intent.pathname;
+    return intent.selectedDestination ?? intent.pathname;
   }
   write(null);
   return defaultAuthenticationContinuation;
@@ -86,5 +94,5 @@ export function clearClientRecovery(intent: ClientSessionRecovery): void {
   const current = read();
   if (current && current.state === intent.state && current.pathname === intent.pathname
     && current.viewerUserId === intent.viewerUserId && current.draftId === intent.draftId
-    && current.expiresAt === intent.expiresAt) write(null);
+    && current.selectedDestination === intent.selectedDestination && current.expiresAt === intent.expiresAt) write(null);
 }

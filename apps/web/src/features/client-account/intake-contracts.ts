@@ -10,9 +10,12 @@ export const intakeFilingStatuses: readonly FilingStatus[] = ['single', 'married
 
 type GuidedChoice = 'yes' | 'no' | 'unsure';
 
-export type GuidedEmployer = Readonly<{ id: string; name: string }>;
+/** Null means the client chose to provide the name on this employer's W-2. */
+export type GuidedEmployer = Readonly<{ id: string; name: string | null }>;
 export type GuidedForm1099 = Readonly<{
   id: string;
+  /** Explicit client choice for one acknowledged current whole-form version, not a printed value or a safety grant. */
+  staffReadPrintedDetailsVersionId?: string;
   type?: '1099-nec' | '1099-misc' | '1099-k' | '1099-int' | '1099-div' | '1099-r' | '1099-g' | 'ssa-1099' | 'other' | 'unsure';
   payer?: string | null;
   /** Null means unrelated to a listed business; unsure remains a review answer. */
@@ -118,17 +121,101 @@ export type GuidedDocumentSource = Readonly<{
   personId?: string;
 }>;
 
+/** A stable upload slot within a form. A whole PDF may itself contain multiple rendered pages. */
+export type GuidedDocumentPart = 'whole' | `page-${number}`;
+
+export function isGuidedDocumentPart(value: unknown): value is GuidedDocumentPart {
+  if (value === 'whole') return true;
+  if (typeof value !== 'string' || !value.startsWith('page-')) return false;
+  const page = Number(value.slice(5));
+  return Number.isSafeInteger(page) && page > 0 && value === `page-${page}`;
+}
+
+export function isGuidedW2FormNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= guidedIntakeMaximumReceipts;
+}
+
+function w2PageNumber(part: GuidedDocumentPart): number {
+  return part === 'whole' ? 1 : Number(part.slice(5));
+}
+
+export function nextGuidedW2Part(parts: readonly GuidedDocumentPart[]): GuidedDocumentPart {
+  if (!parts.length) return 'whole';
+  const occupied = new Set(parts.map(w2PageNumber));
+  let next = 1;
+  while (occupied.has(next)) next++;
+  return `page-${next}`;
+}
+
+export function hasCompleteGuidedW2Parts(parts: readonly GuidedDocumentPart[]): boolean {
+  if (!parts.length) return false;
+  const occupied = new Set(parts.map(w2PageNumber));
+  // A legacy page-1 was submitted as the first half of a split form.
+  return (parts.includes('whole') || occupied.has(2)) && occupied.size === Math.max(...occupied);
+}
+
 export type GuidedDocumentReceipt = Readonly<{
   versionId: string;
   receipt: Readonly<{ documentId: string; versionId: string; sizeBytes: number; sha256: string; state: 'received' }>;
   kind: 'w2' | 'support';
   owner: 'primary' | 'spouse';
   uploadedBy: 'primary' | 'spouse';
-  formNumber: 1 | 2;
-  part: 'whole' | 'page-1' | 'page-2';
+  formNumber: number;
+  part: GuidedDocumentPart;
   caption: string | null;
   contentType: 'application/pdf' | 'image/jpeg' | 'image/png';
   source?: GuidedDocumentSource;
+}>;
+
+/** The caller selects exact submitted/current versions first. Slot "whole" is
+ * the original first file and may itself contain multiple rendered pages. */
+export function orderedGuidedW2FormFiles(files: readonly GuidedDocumentReceipt[]): GuidedDocumentReceipt[] | null {
+  const first = files[0];
+  const source = first?.source;
+  if (!first || !hasCompleteGuidedW2Parts(files.map(file => file.part))
+    || !isGuidedW2FormNumber(first.formNumber) || source?.type !== 'employer' || source.record !== 'w2') return null;
+  const ordered = [...files].sort((a, b) => w2PageNumber(a.part) - w2PageNumber(b.part));
+  return ordered.every((file, index) => file.kind === 'w2' && file.owner === first.owner && file.formNumber === first.formNumber
+    && file.source?.type === 'employer' && file.source.record === 'w2' && file.source.id === source.id
+    && file.source.personId === source.personId && file.versionId === file.receipt.versionId
+    && w2PageNumber(file.part) === index + 1) ? ordered : null;
+}
+
+/** A selected submission keeps group order from the draft. A retake can be
+ * acknowledged after later pages, so each whole W-2 uses its page slots. */
+export function orderSubmittedFiles(files: readonly GuidedDocumentReceipt[]): GuidedDocumentReceipt[] | null {
+  if (!files.length || !isGuidedDocumentReceipts(files)) return null;
+  const groups = new Map<string, GuidedDocumentReceipt[]>();
+  for (const file of files) {
+    const source = file.source;
+    const key = file.kind === 'w2' ? JSON.stringify([file.kind, file.owner, source?.type, source?.id,
+      source?.record, source?.personId, file.formNumber]) : file.versionId;
+    const group = groups.get(key);
+    if (group) group.push(file);
+    else groups.set(key, [file]);
+  }
+  const ordered: GuidedDocumentReceipt[] = [];
+  for (const group of groups.values()) {
+    const members = group[0].kind === 'w2' ? orderedGuidedW2FormFiles(group) : group;
+    if (!members) return null;
+    ordered.push(...members);
+  }
+  return ordered;
+}
+
+/** Current processing evidence is separate from immutable receipt/history.
+ * Missing evidence means pending. This projection grants no byte access. */
+export type IntakeDocumentSafety = Readonly<{
+  versionId: string;
+  documentId: string;
+  sha256: string;
+  sizeBytes: number;
+  /** Explicit current-slot selection; absent/false never permits preview. */
+  current?: boolean;
+  status: 'pending' | 'processing' | 'safe' | 'blocked' | 'failed';
+  reason: null | 'unsupported' | 'encrypted' | 'malware' | 'timeout' | 'unavailable' | 'integrity';
+  checkedAt: string | null;
+  preview: null | Readonly<{ id: string; pageCount: number; contentType: 'image/png' }>;
 }>;
 
 export type IntakeRecord = Omit<IntakeDraftSummary, 'answeredCount'> & {
@@ -156,6 +243,7 @@ export type IntakeDocumentSnapshot = Readonly<{
   actor: 'primary';
   onBehalfAllowed: boolean;
   items: readonly GuidedDocumentReceipt[];
+  safety?: readonly IntakeDocumentSafety[];
   failedUpload: null;
 }>;
 export type IntakeResult = { viewerUserId: string; intake: IntakeRecord; documents?: IntakeDocumentSnapshot };
@@ -226,14 +314,19 @@ export type IntakeReview = Readonly<{
   reviewToken: string;
   checklistVersion: 'guided-local-v1' | 'guided-local-v2' | 'guided-local-v3';
   files: readonly GuidedDocumentReceipt[];
+  /** Selected packages bind the entire saved draft without sharing its other file receipts. */
+  draftFilesHash?: string;
   requirements: readonly IntakeReviewRequirement[];
   questions: readonly IntakeReviewQuestion[];
   gates: readonly IntakeReviewGate[];
   confirmation: IntakeReviewConfirmation | null;
   versionSelection?: IntakeReviewVersionSelection;
 }>;
-export type IntakeReviewSendInput = Readonly<{
+export type IntakeReviewReadInput = Readonly<{
   taxFilingCaseId: string;
+  selectedVersionIds?: readonly string[];
+}>;
+export type IntakeReviewSendInput = IntakeReviewReadInput & Readonly<{
   expectedRevision: number;
   reviewToken: string;
   requestId: string;
@@ -290,11 +383,12 @@ const qualifyingPeople = new Set(['child', 'parent', 'other', 'none', 'unsure'])
 const businessPayments = new Set(['cash', 'card-app', 'check-bank', 'mixed', 'unsure']);
 const form1099Types = new Set(['1099-nec', '1099-misc', '1099-k', '1099-int', '1099-div', '1099-r', '1099-g', 'ssa-1099', 'other', 'unsure']);
 const form1099Purposes = new Set(['business', 'personal-sales', 'gifts-reimbursements', 'mixed', 'unsure']);
-function guidedForms1099(value: unknown): boolean {
+function guidedForms1099(value: unknown, version: 1 | 2 | 3): boolean {
   if (!Array.isArray(value) || value.length < 1 || value.length > 20) return false;
   const valid = value.every(row => guidedRecord(row) && guidedIdentifier(row.id)
     && Object.entries(row).every(([key, answer]) => {
       if (key === 'id') return true;
+      if (key === 'staffReadPrintedDetailsVersionId') return version === 3 && guidedIdentifier(answer);
       if (key === 'type') return form1099Types.has(answer as string);
       if (key === 'purpose') return form1099Purposes.has(answer as string);
       if (key === 'payer') return answer === null || typeof answer === 'string' && answer.length <= 120;
@@ -325,7 +419,8 @@ function guidedDependents(value: unknown): boolean {
 }
 function guidedSources(value: unknown, business: boolean, questionnaireVersion: 1 | 2 | 3): boolean {
   if (!Array.isArray(value) || value.length < 1 || value.length > 20) return false;
-  const valid = value.every(row => guidedRecord(row) && guidedIdentifier(row.id) && typeof row.name === 'string' && row.name.length <= 120
+  const valid = value.every(row => guidedRecord(row) && guidedIdentifier(row.id)
+    && (!business && row.name === null || typeof row.name === 'string' && row.name.length <= 120)
     && Object.entries(row).every(([key, answer]) => {
       if (key === 'id' || key === 'name') return true;
       if (business && key === 'vehicleUse') return questionnaireVersion >= 2
@@ -340,7 +435,7 @@ function guidedSources(value: unknown, business: boolean, questionnaireVersion: 
   return valid && new Set(value.map(row => row.id)).size === value.length;
 }
 function guidedIncomeEntry(key: string, answer: unknown, version: 1 | 2 | 3): boolean {
-  if (key === 'forms1099') return guidedForms1099(answer);
+  if (key === 'forms1099') return guidedForms1099(answer, version);
   if (key === 'employers' || key === 'businesses') return guidedSources(answer, key === 'businesses', version);
   if (typeof answer !== 'string') return false;
   if (key === 'businessActivity') return answer.trim().length > 0 && answer.length <= 120;
@@ -385,8 +480,9 @@ export function isGuidedDocumentReceipts(value: unknown): value is readonly Guid
       || !['w2', 'support'].includes(row.kind as string)
       || !['primary', 'spouse'].includes(row.owner as string)
       || !['primary', 'spouse'].includes(row.uploadedBy as string)
-      || ![1, 2].includes(row.formNumber as number)
-      || !['whole', 'page-1', 'page-2'].includes(row.part as string)
+      || !isGuidedW2FormNumber(row.formNumber)
+      || row.formNumber > 2 && (row.kind !== 'w2' || !row.source)
+      || !isGuidedDocumentPart(row.part)
       || !(row.caption === null || typeof row.caption === 'string' && row.caption.length <= 160)
       || !['application/pdf', 'image/jpeg', 'image/png'].includes(row.contentType as string)) return false;
     const receipt = row.receipt;
@@ -406,14 +502,43 @@ export function isGuidedDocumentReceipts(value: unknown): value is readonly Guid
   return valid && new Set(value.map(row => row.versionId)).size === value.length;
 }
 
+/** Validates the public projection only; the server owns trusted processor proof. */
+export function isIntakeDocumentSafety(value: unknown, files: readonly GuidedDocumentReceipt[]): value is readonly IntakeDocumentSafety[] {
+  if (!Array.isArray(value) || value.length > files.length) return false;
+  const keys = ['versionId', 'documentId', 'sha256', 'sizeBytes', 'status', 'reason', 'checkedAt', 'preview'];
+  const receipts = new Map(files.map(file => [file.versionId, file.receipt]));
+  const valid = value.every(row => {
+    if (!guidedRecord(row) || Object.keys(row).some(key => !keys.includes(key) && key !== 'current')
+      || keys.some(key => !Object.hasOwn(row, key)) || Object.hasOwn(row, 'current') && typeof row.current !== 'boolean') return false;
+    const receipt = typeof row.versionId === 'string' ? receipts.get(row.versionId) : undefined;
+    if (!receipt || row.documentId !== receipt.documentId || row.sha256 !== receipt.sha256 || row.sizeBytes !== receipt.sizeBytes) return false;
+    if (!['pending', 'processing', 'safe', 'blocked', 'failed'].includes(row.status as string)) return false;
+    if (row.status === 'pending' || row.status === 'processing') {
+      return row.reason === null && row.checkedAt === null && row.preview === null;
+    }
+    if (typeof row.checkedAt !== 'string' || !Number.isFinite(Date.parse(row.checkedAt))
+      || new Date(row.checkedAt).toISOString() !== row.checkedAt) return false;
+    if (row.status !== 'safe') return row.preview === null && (row.status === 'blocked'
+      ? ['unsupported', 'encrypted', 'malware'].includes(row.reason as string)
+      : ['timeout', 'unavailable', 'integrity'].includes(row.reason as string));
+    const preview = row.preview;
+    return row.current === true && row.reason === null && guidedRecord(preview) && Object.keys(preview).length === 3
+      && guidedIdentifier(preview.id) && preview.contentType === 'image/png'
+      && typeof preview.pageCount === 'number' && Number.isInteger(preview.pageCount)
+      && preview.pageCount >= 1 && preview.pageCount <= 20;
+  });
+  return valid && new Set(value.map(row => row.versionId)).size === value.length;
+}
+
 /** The fast projection can expose only immutable receipts from this exact admitted draft. */
 export function isIntakeDocumentSnapshot(value: unknown, result: Pick<IntakeResult, 'viewerUserId' | 'intake'>): value is IntakeDocumentSnapshot {
   const keys = ['viewerUserId', 'taxFilingCaseId', 'revision', 'actor', 'onBehalfAllowed', 'items', 'failedUpload'];
-  if (!guidedRecord(value) || Object.keys(value).length !== keys.length || !keys.every(key => Object.hasOwn(value, key))
+  if (!guidedRecord(value) || Object.keys(value).some(key => !keys.includes(key) && key !== 'safety') || !keys.every(key => Object.hasOwn(value, key))
     || result.intake.questionnaireMode !== 'questions-only' || value.viewerUserId !== result.viewerUserId
     || value.taxFilingCaseId !== result.intake.taxFilingCaseId || value.revision !== result.intake.revision
     || value.actor !== 'primary' || typeof value.onBehalfAllowed !== 'boolean' || value.failedUpload !== null
-    || !isGuidedDocumentReceipts(value.items)) return false;
+    || !isGuidedDocumentReceipts(value.items)
+    || Object.hasOwn(value, 'safety') && !isIntakeDocumentSafety(value.safety, value.items)) return false;
   const confirmed = new Map((result.intake.documentReceipts ?? []).map(file => [file.versionId, file]));
   return value.items.length === confirmed.size && value.items.every(file => {
     const saved = confirmed.get(file.versionId);

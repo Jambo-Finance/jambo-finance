@@ -5,7 +5,7 @@ import type { AccountSetupStatus } from '../authentication/contracts';
 import { reauthenticationProof, type ReauthenticationBinding, type ReauthenticationResult } from '../authentication/reauthentication-state';
 import { clearClientRecovery, completeClientRecovery, readAdmittedClientRecovery, rememberClientRecovery,
   type ClientSessionRecovery } from '../authentication/client-session-recovery';
-import { defaultAuthenticationContinuation } from '../authentication/continuation';
+import { defaultAuthenticationContinuation, type AuthenticationContinuation } from '../authentication/continuation';
 import type { DashboardClient } from '../client-dashboard/dashboard-client';
 import type { DashboardAdmission } from '../client-dashboard/dashboard-contract';
 import { createAccountSessionController, type AccountSessionPort } from '../staff-session/controller';
@@ -14,7 +14,10 @@ import { clientIntakePath, readClientIntakePath } from '../tax-filing-cases/clie
 import { createAccountClient, AccountRequestError, type AccountClient } from './account-client';
 import { createIntakeClient, type IntakeClient } from './intake-client';
 import { createIntakeController } from './intake-controller';
-import type { IntakeAdmission, IntakeOpenInput } from './intake-contracts';
+import type { GuidedDocumentSource, IntakeAdmission, IntakeOpenInput } from './intake-contracts';
+import type { Step } from './intake-flow-model';
+
+export type IntakeQuestionUpload = { step: Step; source: GuidedDocumentSource; openerId: string };
 
 type Snapshot = Readonly<{
   phase: 'checking' | 'active' | 'concealed' | 'unavailable' | 'signing-out' | 'logout-unconfirmed' | 'signed-out';
@@ -77,6 +80,8 @@ export function createClientAccountController(options: {
   let viewer: string | null = null;
   let intakeView: IntakeView | undefined;
   let intakeCaseId: string | null = null;
+  let documentReturn: { caseId: string; step: Step; viewer: AccountProfile['viewer'];
+    signInId: string; policy: AccountProfile['session']['policy']; upload?: IntakeQuestionUpload } | null = null;
   let recoveryPathname: string | undefined;
   let dashboardIntakeNavigation: DashboardIntakeNavigation | null = null;
   let pageAdmission: PageAdmission | null = null;
@@ -113,7 +118,7 @@ export function createClientAccountController(options: {
     // outcome or remount an admission path after an uncertain/confirmed logout.
     update({ phase: logoutState() ? snapshot.phase : 'concealed', profile: null, staffAccess: null, error: null, refreshing: false });
   }
-  function invalidate() { conceal(); viewer = null; lastAdmission = null; intake.invalidate(); }
+  function invalidate() { conceal(); documentReturn = null; viewer = null; lastAdmission = null; intake.invalidate(); }
   function deny() { invalidate(); update({ phase: 'unavailable', error: 'SESSION_REQUIRED' }); }
   const sessionPort = options.session ?? createAccountSessionHttpPort();
   const session = createAccountSessionController({
@@ -274,12 +279,16 @@ export function createClientAccountController(options: {
     scheduleIntakeActivity();
     return null;
   }
-  function recheckSession() {
+  function recheckSession(restoreAccount = false) {
     if (sessionRecheck) return sessionRecheck;
     conceal();
     sessionRecheck = Promise.resolve().then(async () => {
       try {
         await session.refresh();
+        // A returned file waits for a fresh profile when the current page has
+        // no bundled draft or Dashboard admission. Failures still need Retry.
+        if (restoreAccount && !disposed && snapshot.phase === 'concealed' && !logoutState()
+          && snapshot.reauthenticationKey === null && allowed(session.getSnapshot().phase)) await admit();
         // Conflicting server responses are not permission to retry forever.
         // Leave the concealed account recoverable through an explicit Retry.
         if (!disposed && snapshot.phase === 'concealed' && !logoutState()
@@ -302,6 +311,37 @@ export function createClientAccountController(options: {
   function currentIntakeViewer(expected: AccountProfile['viewer']) {
     const current = admittedIntakeViewer();
     return current?.userId === expected.userId && current.sessionId === expected.sessionId;
+  }
+  function rememberIntakeDocumentReturn(caseId: string, step: Step, upload?: Omit<IntakeQuestionUpload, 'step'>): boolean {
+    const admitted = admittedIntakeViewer(), profile = snapshot.profile, status = session.getSnapshot().status;
+    const draft = intake.getSnapshot();
+    if (!admitted || !profile || intakeView !== 'intake' || draft.intake?.taxFilingCaseId !== caseId
+      || !status?.signInId || status.signInId !== profile.session.signInId || status.policy !== profile.session.policy) return false;
+    if (upload && (!upload.openerId || snapshot.reauthenticationKey !== null || snapshot.recoveryFallback
+      || status.reason !== null || !['active', 'warning'].includes(status.state)
+      || typeof document !== 'undefined' && document.visibilityState !== 'visible'
+      || draft.phase !== 'editing' || draft.viewerUserId !== admitted.userId || draft.intake.questionnaireMode !== 'questions-only'
+      || draft.busy || draft.dirty || !['saved', 'idle'].includes(draft.saveState))) return false;
+    documentReturn = { caseId, step, viewer: admitted, signInId: status.signInId, policy: status.policy,
+      ...(upload ? { upload: Object.freeze({ step, source: Object.freeze({ ...upload.source }), openerId: upload.openerId }) } : {}) };
+    return true;
+  }
+  function intakeDocumentReturn(caseId: string): Step | null {
+    const status = session.getSnapshot().status;
+    return intakeView === 'intake' && documentReturn?.caseId === caseId && currentIntakeViewer(documentReturn.viewer)
+      && status?.signInId === documentReturn.signInId && status.policy === documentReturn.policy ? documentReturn.step : null;
+  }
+  function clearIntakeDocumentReturn(caseId: string) {
+    if (documentReturn?.caseId === caseId) documentReturn = null;
+  }
+  function intakeQuestionUpload(caseId: string): IntakeQuestionUpload | null {
+    const upload = documentReturn?.upload, draft = intake.getSnapshot(), status = session.getSnapshot().status;
+    return upload && intakeDocumentReturn(caseId) !== null && snapshot.reauthenticationKey === null && !snapshot.recoveryFallback
+      && status?.reason === null && ['active', 'warning'].includes(status.state)
+      && (typeof document === 'undefined' || document.visibilityState === 'visible')
+      && draft.phase === 'editing' && draft.viewerUserId === snapshot.profile?.viewer.userId
+      && draft.intake?.taxFilingCaseId === caseId && draft.intake.questionnaireMode === 'questions-only'
+      && !draft.busy && !draft.dirty && ['saved', 'idle'].includes(draft.saveState) ? upload : null;
   }
   function currentDashboardNavigation(navigation: DashboardIntakeNavigation) {
     const status = session.getSnapshot().status;
@@ -333,6 +373,7 @@ export function createClientAccountController(options: {
     const previousCaseId = intakeCaseId;
     intakeView = view;
     intakeCaseId = caseId;
+    if (view !== 'intake' || caseId !== null && documentReturn?.caseId !== caseId) documentReturn = null;
     // The chooser may adopt the URL of the draft it just read or created.
     // That is the same admitted form, with no further request or focus change.
     if (previousView === 'intake' && previousCaseId === null && view === 'intake'
@@ -574,7 +615,7 @@ export function createClientAccountController(options: {
         update({ recoveryFallback: true });
         return;
       }
-      acceptProfile(profile, admission?.view === 'dashboard' ? admission.data.staffAccess : null);
+      acceptProfile(profile, admission?.view === 'dashboard' && intakeView === 'dashboard' ? admission.data.staffAccess : null);
       if (disposed || started !== epoch || snapshot.phase !== 'active') return;
       if (admission?.view === 'dashboard' && intakeView === 'dashboard') {
         await intake.loadDashboard(profile.viewer.userId, admission.data.drafts);
@@ -584,10 +625,12 @@ export function createClientAccountController(options: {
     } catch (error) {
       if (disposed || active.signal.aborted || started !== epoch) return;
       intake.conceal();
-      if (error instanceof AccountRequestError && error.statusCode === 401) {
+      const denied = error instanceof AccountRequestError && error.statusCode === 401;
+      if (denied && !sessionRecheck) {
         void recheckSession(); return;
       }
-      update({ phase: 'unavailable', profile: null, error: error instanceof AccountRequestError ? error.code : 'ACCOUNT_UNAVAILABLE' });
+      update({ phase: 'unavailable', profile: null,
+        error: !denied && error instanceof AccountRequestError ? error.code : 'ACCOUNT_UNAVAILABLE' });
     }
   }
   let wasAllowed = false;
@@ -692,8 +735,9 @@ export function createClientAccountController(options: {
     const draftId = intakeRoute?.caseId ?? open.exactTaxFilingCaseId ?? open.preferredTaxFilingCaseId ?? priorDraft;
     return { pathname, viewerUserId: binding.userId, draftId };
   }
-  function rememberRecovery(pathname: string) {
-    rememberClientRecovery(recoveryTarget(pathname, reauthenticationBinding ?? lastAdmission));
+  function rememberRecovery(pathname: string, selectedDestination?: AuthenticationContinuation) {
+    const target = recoveryTarget(pathname, reauthenticationBinding ?? lastAdmission);
+    rememberClientRecovery(target && { ...target, selectedDestination });
   }
   async function resumeAfterReauthentication(status: AccountSetupStatus, pathname?: string): Promise<ReauthenticationResult> {
     const proof = reauthenticationProof(status), key = snapshot.reauthenticationKey;
@@ -752,12 +796,13 @@ export function createClientAccountController(options: {
   }
   return {
     session, intake, setIntakeView, openDashboardIntake, retryDashboardIntake, retryIntake, dashboardPendingSaveCaseId,
-    takeDashboardIntakeEntry, takeDashboardIntakeReturn,
+    takeDashboardIntakeEntry, takeDashboardIntakeReturn, rememberIntakeDocumentReturn,
+    intakeDocumentReturn, clearIntakeDocumentReturn, intakeQuestionUpload,
     getSnapshot: () => snapshot,
     getServerSnapshot: () => initial,
     subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; },
     conceal, invalidate, deny, refreshProfile, signOut, recordActivity, cancelDashboardResumeActivity,
-    refreshAccess: recheckSession,
+    refreshAccess: () => recheckSession(true),
     reauthenticate(mode: 'inline' | 'dialog' = 'inline') {
       if (disposed || logoutPromise || logoutState()) return;
       reauthenticationBinding = lastAdmission;

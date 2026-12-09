@@ -1,13 +1,52 @@
 // Pure source-reviewed candidate rights. This module never connects or applies
 // them; real target activation remains a separate owner-reviewed action.
 const quote = value => `"${value}"`;
-function roleName(role) {
-  if (typeof role !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/.test(role)) throw new Error('INVALID_MAIL_RUNTIME_ROLE');
+function roleName(role, error = 'INVALID_MAIL_RUNTIME_ROLE') {
+  if (typeof role !== 'string' || !/^[a-z_][a-z0-9_]{0,62}$/.test(role)) throw new Error(error);
   return quote(role);
 }
 function columns(names) { return names.map(quote).join(', '); }
 function columnGrant(action, table, names, role) {
   return `GRANT ${action} (${columns(names)}) ON TABLE "public".${quote(table)} TO ${role}`;
+}
+
+// Shared native queue lifecycle. Application payload permissions belong to the
+// caller's separate domain profile, never this queue-only capability.
+function queueWorkerGrantStatements(target) {
+  const statements = [];
+  statements.push(`GRANT SELECT ON ALL TABLES IN SCHEMA "application_jobs" TO ${target}`);
+  for (const table of ['job', 'job_common', 'job_dependency', 'warning', 'queue_stats', 'instance']) {
+    statements.push(`GRANT INSERT, UPDATE, DELETE ON TABLE "application_jobs".${quote(table)} TO ${target}`);
+  }
+  statements.push(`GRANT UPDATE (${columns(['deferred_count', 'blocked_count', 'queued_count', 'ready_count',
+      'warning_queued', 'active_count', 'failed_count', 'total_count', 'retained_count', 'retained_on', 'created_delta',
+      'completed_delta', 'failed_delta', 'delta_on', 'delta_seconds', 'wait_bins', 'run_bins', 'ready_oldest_seconds',
+      'ready_history', 'singletons_active', 'monitor_claim_on', 'monitor_on', 'maintain_on', 'updated_on'])})
+      ON TABLE "application_jobs"."queue" TO ${target}`);
+    // These are maintained library coordination stamps, not the schema-version
+    // number. Supervision needs them even when automatic migrations are disabled.
+  statements.push(`GRANT UPDATE (${columns(['monitor_backoff_on', 'reindex_on', 'flow_on', 'bam_on'])})
+      ON TABLE "application_jobs"."version" TO ${target}`);
+  return statements;
+}
+
+/** Pure rights for the existing fixed document producer or supervised native
+ * PgBoss worker. Neither variant creates queues, roles, schema or a connection. */
+export function buildPgBossQueueGrantStatements(role, profile = 'worker') {
+  const target = roleName(role, 'INVALID_QUEUE_ROLE_IDENTIFIER');
+  if (!['producer', 'worker'].includes(profile)) throw new Error('INVALID_QUEUE_RUNTIME_PROFILE');
+  const statements = [`GRANT USAGE ON SCHEMA "application_jobs" TO ${target}`];
+  if (profile === 'worker') {
+    statements.push(...queueWorkerGrantStatements(target));
+  } else {
+    // Exact same-transaction INSERT in the owning document-processing producer.
+    // It validates conflicts through job SELECT and does not call PgBoss.send.
+    statements.push(`GRANT INSERT (${columns(['id', 'name', 'data', 'policy', 'retry_limit', 'retry_delay', 'retry_backoff',
+      'retry_delay_max', 'expire_seconds', 'heartbeat_seconds', 'deletion_seconds', 'keep_until', 'start_after'])})
+      ON TABLE "application_jobs"."job" TO ${target}`);
+    statements.push(`GRANT SELECT ON TABLE "application_jobs"."job" TO ${target}`);
+  }
+  return Object.freeze(statements);
 }
 
 export function buildGeneralSupportMailGrantStatements(role, profile = 'web', { staffDelivery = false } = {}) {
@@ -65,21 +104,8 @@ export function buildGeneralSupportMailGrantStatements(role, profile = 'web', { 
       statements.push(columnGrant('UPDATE', 'staff_notice_delivery', ['state', 'attempts', 'attempt_token', 'lease_expires_at', 'completed_at', 'reason'], target));
       statements.push(`GRANT DELETE ON TABLE "public"."staff_push_subscription" TO ${target}`);
     }
-    // Maintained queue lifecycle only. No application-history DELETE, Auth UPDATE,
-    // schema creation or version migration is granted to the supervised worker.
-    statements.push(`GRANT SELECT ON ALL TABLES IN SCHEMA "application_jobs" TO ${target}`);
-    for (const table of ['job', 'job_common', 'job_dependency', 'warning', 'queue_stats', 'instance']) {
-      statements.push(`GRANT INSERT, UPDATE, DELETE ON TABLE "application_jobs".${quote(table)} TO ${target}`);
-    }
-    statements.push(`GRANT UPDATE (${columns(['deferred_count', 'blocked_count', 'queued_count', 'ready_count',
-      'warning_queued', 'active_count', 'failed_count', 'total_count', 'retained_count', 'retained_on', 'created_delta',
-      'completed_delta', 'failed_delta', 'delta_on', 'delta_seconds', 'wait_bins', 'run_bins', 'ready_oldest_seconds',
-      'ready_history', 'singletons_active', 'monitor_claim_on', 'monitor_on', 'maintain_on', 'updated_on'])})
-      ON TABLE "application_jobs"."queue" TO ${target}`);
-    // These are maintained library coordination stamps, not the schema-version
-    // number. Supervision needs them even when automatic migrations are disabled.
-    statements.push(`GRANT UPDATE (${columns(['monitor_backoff_on', 'reindex_on', 'flow_on', 'bam_on'])})
-      ON TABLE "application_jobs"."version" TO ${target}`);
+    // Keep the released Mail worker's exact queue statements and ordering.
+    statements.push(...queueWorkerGrantStatements(target));
   } else {
     statements.push(columnGrant('SELECT', 'mail_delivery', ['id', 'kind', 'source_id', 'ticket_id', 'state', 'attempts', 'revision',
       'last_failure_code', 'skip_reason', 'provider_message_id', 'last_attempt_at', 'accepted_at', 'failed_at', 'updated_at',

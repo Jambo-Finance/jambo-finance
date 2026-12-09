@@ -1,10 +1,11 @@
 import { readAccountSessionStatus } from '../staff-session/http-client';
 import { readAccountProfile } from './account-client';
-import { guidedIntakeMaximumBytes, guidedQuestionnaireVersion, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isIntakeDocumentSnapshot } from './intake-contracts';
+import { guidedIntakeMaximumBytes, guidedIntakeMaximumReceipts, guidedQuestionnaireVersion, isGuidedDocumentPart, isGuidedW2FormNumber, isGuidedIntakeAnswers, isGuidedDocumentReceipts, isGuidedIntakeReviewFacts, isIntakeDocumentSafety, isIntakeDocumentSnapshot } from './intake-contracts';
 import type {
+  GuidedDocumentPart, GuidedDocumentReceipt,
   IntakeAdmission, IntakeAdmissionDraft, IntakeAdmissionInput, IntakeAnswers, IntakeListInput, IntakeListResult,
   IntakeOpenInput, IntakeOpenResult, IntakeOperation, IntakeResult,
-  IntakeReview, IntakeReviewConfirmation, IntakeReviewSendInput, IntakeReviewSendResult,
+  IntakeReview, IntakeReviewConfirmation, IntakeReviewReadInput, IntakeReviewSendInput, IntakeReviewSendResult,
   IntakeUploadReceiptResult,
   IntakeReviewVersionSelection,
 } from './intake-contracts';
@@ -36,7 +37,7 @@ export type IntakeClient = {
 };
 
 export type IntakeReviewClient = {
-  read(input: { taxFilingCaseId: string }, signal: AbortSignal): Promise<IntakeReview>;
+  read(input: IntakeReviewReadInput, signal: AbortSignal): Promise<IntakeReview>;
   send(input: IntakeReviewSendInput, signal: AbortSignal): Promise<IntakeReviewSendResult>;
   upgradeConfiguredVersions?: IntakeConfiguredVersionsUpgrade;
 };
@@ -44,7 +45,8 @@ export type IntakeConfiguredVersionsUpgrade = (input: {
   taxFilingCaseId: string; expectedRevision: number; expectedSelectionId: string | null; requestId: string;
 }, signal: AbortSignal) => Promise<IntakeResult & { selectionId: string }>;
 type IntakeTransportOptions = { timeoutMilliseconds?: number; allowGuidedAnswers?: true; requireVersionSelection?: true };
-type IntakeTransportOperation = IntakeOperation | 'review' | 'send-review' | 'upgrade-configured-versions';
+type IntakeTransportOperation = IntakeOperation | 'review' | 'send-review' | 'upgrade-configured-versions'
+  | 'read-submission-receipt';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: unknown, keys: string[]): value is Record<string, unknown> => record(value)
@@ -168,6 +170,64 @@ async function during<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** Shared JSON response reader for Intake data and exact document acknowledgements. */
+async function requestIntakeJson(endpoint: string, body: string, parent: AbortSignal, timeout: number,
+  maximumResponseBytes: number): Promise<unknown> {
+  if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
+  let response: Response;
+  let outgoing: Promise<Response> | undefined;
+  try {
+    outgoing = fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { accept: 'application/json', 'content-type': 'application/json' },
+      body, signal });
+    response = await during(outgoing, signal);
+  } catch {
+    // An ignoring test/proxy transport may finish after cancellation. Release
+    // its response without parsing or publishing late private material.
+    void outgoing?.then(value => value.body?.cancel()).catch(() => {});
+    if (signal.aborted) aborted(parent, signal);
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 503);
+  }
+  if (response.status === 401 || response.status === 403) {
+    void response.body?.cancel().catch(() => {});
+    throw new IntakeRequestError(fallback(response.status), response.status);
+  }
+  if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const length = response.headers.get('content-length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumResponseBytes)) {
+    void response.body.cancel().catch(() => {});
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = []; let bytes = 0;
+  let value: unknown;
+  try {
+    while (true) {
+      const chunk = await during(reader.read(), signal);
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > maximumResponseBytes) throw new Error('Response limit exceeded.');
+      chunks.push(chunk.value);
+    }
+    const joined = new Uint8Array(bytes); let offset = 0;
+    for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joined));
+  } catch {
+    if (signal.aborted) aborted(parent, signal);
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+  if (signal.aborted) aborted(parent, signal);
+  if (!response.ok) {
+    const code = record(value) && typeof value.code === 'string' && codes.has(value.code) ? value.code : fallback(response.status);
+    throw new IntakeRequestError(code, response.status);
+  }
+  return value;
+}
+
 /** Both local adapters retain the same native cookies, bounds and cancellation. */
 function createIntakeTransport(endpoint: string, options: IntakeTransportOptions) {
   if (!/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(endpoint)) throw new Error('A same-origin absolute intake path is required.');
@@ -181,63 +241,81 @@ function createIntakeTransport(endpoint: string, options: IntakeTransportOptions
     if (allowGuided && new TextEncoder().encode(body).byteLength > guidedIntakeMaximumBytes) {
       throw new IntakeRequestError('INVALID_REQUEST', 400);
     }
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(timeout)]);
-    let response: Response;
-    let outgoing: Promise<Response> | undefined;
-    try {
-      outgoing = fetch(endpoint, { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body, signal });
-      response = await during(outgoing, signal);
-    } catch {
-      // An ignoring test/proxy transport may finish after cancellation. Release
-      // its response without parsing or publishing late private material.
-      void outgoing?.then(value => value.body?.cancel()).catch(() => {});
-      if (signal.aborted) aborted(parent, signal);
-      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 503);
-    }
-    if (response.status === 401 || response.status === 403) {
-      void response.body?.cancel().catch(() => {});
-      throw new IntakeRequestError(fallback(response.status), response.status);
-    }
-    if (response.redirected || !/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
-      void response.body?.cancel().catch(() => {});
-      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
-    }
-    const length = response.headers.get('content-length');
-    if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumResponseBytes)) {
-      void response.body.cancel().catch(() => {});
-      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = []; let bytes = 0;
-    let value: unknown;
-    try {
-      while (true) {
-        const chunk = await during(reader.read(), signal);
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        if (bytes > maximumResponseBytes) throw new Error('Response limit exceeded.');
-        chunks.push(chunk.value);
-      }
-      const joined = new Uint8Array(bytes); let offset = 0;
-      for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
-      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(joined));
-    } catch {
-      if (signal.aborted) aborted(parent, signal);
-      throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
-    } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
-    if (signal.aborted) aborted(parent, signal);
-    if (!response.ok) {
-      const code = record(value) && typeof value.code === 'string' && codes.has(value.code) ? value.code : fallback(response.status);
-      throw new IntakeRequestError(code, response.status);
-    }
+    const value = await requestIntakeJson(endpoint, body, parent, timeout, maximumResponseBytes);
     if (!exact(value, ['data'])) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
     return value.data;
   }
   return { request, allowGuided };
 }
 function requireInput(valid: boolean) { if (!valid) throw new IntakeRequestError('INVALID_REQUEST', 400); }
+
+/** Reads only the current-authorized PNG derivative, never original upload bytes. */
+export async function fetchIntakeDocumentPreview(input: {
+  caseId: string; versionId: string; previewId: string; page: number;
+}, parent: AbortSignal): Promise<Blob> {
+  if (parent.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+  requireInput(exact(input, ['caseId', 'versionId', 'previewId', 'page'])
+    && identifier(input.caseId) && identifier(input.versionId) && identifier(input.previewId)
+    && Number.isInteger(input.page) && input.page >= 1 && input.page <= 20);
+  // These per-page limits match the server's documentSafetyPolicy.
+  const maximumResponseBytes = 4 * 1024 * 1024;
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(15_000)]);
+  let response: Response;
+  let outgoing: Promise<Response> | undefined;
+  try {
+    const endpoint = `/api/account/intake/documents?caseId=${input.caseId}`;
+    outgoing = fetch(endpoint, {
+      method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { accept: 'image/png', 'content-type': 'application/json' },
+      body: JSON.stringify({ operation: 'preview', versionId: input.versionId,
+        previewId: input.previewId, page: input.page }), signal,
+    });
+    response = await during(outgoing, signal);
+  } catch {
+    void outgoing?.then(value => value.body?.cancel()).catch(() => {});
+    if (signal.aborted) aborted(parent, signal);
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 503);
+  }
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw new IntakeRequestError(fallback(response.status), response.status);
+  }
+  if (response.redirected || response.status !== 200
+    || !/^image\/png(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) {
+    void response.body?.cancel().catch(() => {});
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const length = response.headers.get('content-length');
+  if (length !== null && (!/^\d+$/.test(length) || Number(length) > maximumResponseBytes)) {
+    void response.body.cancel().catch(() => {});
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  let joined: Uint8Array<ArrayBuffer>;
+  try {
+    while (true) {
+      const chunk = await during(reader.read(), signal);
+      if (chunk.done) break;
+      bytes += chunk.value.byteLength;
+      if (bytes > maximumResponseBytes) throw new Error('Preview response limit exceeded.');
+      chunks.push(chunk.value);
+    }
+    joined = new Uint8Array(bytes);
+    let offset = 0;
+    for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (joined.byteLength < signature.length || signature.some((value, index) => joined[index] !== value)) {
+      throw new Error('Invalid PNG preview.');
+    }
+  } catch {
+    if (signal.aborted) aborted(parent, signal);
+    throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  } finally { void reader.cancel().catch(() => {}); reader.releaseLock(); }
+  if (signal.aborted) aborted(parent, signal);
+  return new Blob([joined], { type: 'image/png' });
+}
 
 /** Same-origin transport only. Native cookies identify the account. */
 export function createIntakeClient(endpoint = '/api/account/intake', options: IntakeTransportOptions = {}): IntakeClient {
@@ -279,11 +357,40 @@ export function createIntakeClient(endpoint = '/api/account/intake', options: In
 const reviewText = (value: unknown): value is string => typeof value === 'string'
   && value.length > 0 && value.length <= 256 && !/\p{Cc}/u.test(value);
 
+function validSelectedVersions(ids: unknown): ids is readonly string[] {
+  return Array.isArray(ids) && ids.length > 0 && ids.length <= guidedIntakeMaximumReceipts
+    && ids.every(identifier) && new Set(ids).size === ids.length;
+}
+
 function validConfirmation(value: unknown): value is IntakeReviewConfirmation {
   return exact(value, ['id', 'requestId', 'taxFilingCaseId', 'revision', 'reviewToken', 'sentAt', 'mode', 'caseStatus'])
     && identifier(value.id) && identifier(value.requestId) && identifier(value.taxFilingCaseId)
     && revision(value.revision) && reviewText(value.reviewToken) && instant(value.sentAt)
     && value.mode === 'local-rehearsal' && value.caseStatus === 'DRAFT';
+}
+
+export type IntakeSubmissionReceipt = Readonly<{
+  viewerUserId: string;
+  confirmation: Pick<IntakeReviewConfirmation, 'id' | 'taxFilingCaseId' | 'revision' | 'sentAt'>;
+  receivedFileCount: number;
+}>;
+
+export async function readIntakeSubmissionReceipt({ taxFilingCaseId, submissionId }: {
+  taxFilingCaseId: string; submissionId: string;
+}, signal: AbortSignal): Promise<IntakeSubmissionReceipt> {
+  requireInput(identifier(taxFilingCaseId) && identifier(submissionId));
+  const transport = createIntakeTransport('/api/account/intake', {});
+  const value = await transport.request('read-submission-receipt', { taxFilingCaseId, submissionId }, signal);
+  if (!exact(value, ['viewerUserId', 'confirmation', 'receivedFileCount']) || !viewerId(value.viewerUserId)
+    || !exact(value.confirmation, ['id', 'taxFilingCaseId', 'revision', 'sentAt'])
+    || value.confirmation.taxFilingCaseId !== taxFilingCaseId || value.confirmation.id !== submissionId
+    || typeof value.confirmation.revision !== 'number' || !revision(value.confirmation.revision)
+    || typeof value.confirmation.sentAt !== 'string' || !instant(value.confirmation.sentAt)
+    || typeof value.receivedFileCount !== 'number'
+    || !Number.isInteger(value.receivedFileCount) || value.receivedFileCount < 0
+    || value.receivedFileCount > guidedIntakeMaximumReceipts) throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
+  return { viewerUserId: value.viewerUserId, receivedFileCount: value.receivedFileCount,
+    confirmation: { id: submissionId, taxFilingCaseId, revision: value.confirmation.revision, sentAt: value.confirmation.sentAt } };
 }
 
 export function isIntakeReviewVersionSelection(value: unknown): value is IntakeReviewVersionSelection {
@@ -300,6 +407,10 @@ export function isIntakeReviewVersionSelection(value: unknown): value is IntakeR
 function validReview(value: unknown): value is IntakeReview {
   const keys = ['viewerUserId', 'taxFilingCaseId', 'taxYear', 'revision', 'answers', 'reviewToken',
     'checklistVersion', 'files', 'requirements', 'questions', 'gates', 'confirmation'];
+  if (record(value) && Object.hasOwn(value, 'draftFilesHash')) {
+    if (typeof value.draftFilesHash !== 'string' || !/^[0-9a-f]{64}$/.test(value.draftFilesHash)) return false;
+    keys.push('draftFilesHash');
+  }
   if (record(value) && Object.hasOwn(value, 'versionSelection')) {
     if (!isIntakeReviewVersionSelection(value.versionSelection)) return false;
     keys.push('versionSelection');
@@ -354,10 +465,14 @@ export function createIntakeReviewClient(endpoint = '/api/account/intake', optio
       });
     } } : {}),
     read(input, signal) {
-      requireLocalInput(identifier(input.taxFilingCaseId));
+      requireLocalInput(identifier(input.taxFilingCaseId)
+        && (input.selectedVersionIds === undefined || validSelectedVersions(input.selectedVersionIds)));
       const taxFilingCaseId = input.taxFilingCaseId;
-      return transport.request('review', { taxFilingCaseId }, signal).then(value => {
+      const ids = input.selectedVersionIds && [...input.selectedVersionIds];
+      return transport.request('review', { taxFilingCaseId, ...(ids && { selectedVersionIds: ids }) }, signal).then(value => {
         if (!validReview(value) || value.taxFilingCaseId !== taxFilingCaseId
+          || Boolean(value.draftFilesHash) !== Boolean(ids)
+          || ids && (value.files.length !== ids.length || value.files.some((file, index) => file.versionId !== ids[index]))
           || options.requireVersionSelection === true && !value.versionSelection) {
           throw new IntakeRequestError('INTAKE_UNAVAILABLE', 502);
         }
@@ -366,9 +481,11 @@ export function createIntakeReviewClient(endpoint = '/api/account/intake', optio
     },
     send(input, signal) {
       requireLocalInput(identifier(input.taxFilingCaseId) && identifier(input.requestId)
-        && revision(input.expectedRevision) && reviewText(input.reviewToken) && input.confirmed === true);
+        && revision(input.expectedRevision) && reviewText(input.reviewToken) && input.confirmed === true
+        && (input.selectedVersionIds === undefined || validSelectedVersions(input.selectedVersionIds)));
       const intent = { taxFilingCaseId: input.taxFilingCaseId, expectedRevision: input.expectedRevision,
-        reviewToken: input.reviewToken, requestId: input.requestId, confirmed: true as const };
+        reviewToken: input.reviewToken, requestId: input.requestId, confirmed: true as const,
+        ...(input.selectedVersionIds && { selectedVersionIds: [...input.selectedVersionIds] }) };
       return transport.request('send-review', intent, signal).then(value => {
         if (!exact(value, ['viewerUserId', 'confirmation']) || !viewerId(value.viewerUserId)
           || !validConfirmation(value.confirmation) || value.confirmation.taxFilingCaseId !== intent.taxFilingCaseId
